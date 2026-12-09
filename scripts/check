@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+echo "[1/5] cargo fmt --check"
+cargo fmt --all -- --check
+
+echo "[2/5] ./scripts/check-arch"
+./scripts/check-arch
+
+echo "[3/5] cargo clippy"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "[4/5] cargo test"
+cargo test --workspace
+
+echo "[5/5] cargo build --release"
+cargo build --workspace --release
+
+echo "All baro checks passed."

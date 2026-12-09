@@ -1,0 +1,5 @@
+//! Terminal UI for `baro` built on `Ratatui` following Tufte/Few hairline discipline.
+
+pub mod app;
+pub mod theme;
+pub mod ui;

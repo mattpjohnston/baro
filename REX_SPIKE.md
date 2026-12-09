@@ -1,0 +1,82 @@
+# Rex Architectural & UX Spike
+
+> Synthesis of Superlogical's **Rex** (`rex` CLI inspection, `~/.config/rex/init.lua` workflow patterns, and Superlogical architectural docs) translated into concrete design and engineering rules for **Baro**.
+
+---
+
+## Part 1 — Rex's Architecture Dissected
+
+Rex feels instantaneous across local Macs, headless Linux boxes, and iOS because the server/client boundary, host discovery, transport, and introspection are engineered as one cohesive system rather than bolted-on SSH wrappers.
+
+### 1. Persistent Server Owns State; Thin Clients Attach & Detach Instantly
+- **The pattern:** A background server (`rex server`) owns pseudo-terminals, scrollback buffers, and process lifetimes independently of any window. Closing the macOS app, dropping Wi-Fi, or closing the laptop lid never kills work; reopening simply reattaches to live state.
+- **Why it wins:** Most monitors (`htop`, `btop`, Activity Monitor) start recording from zero the second you open them. When your machine stutters and you launch `top` two seconds later, the spike is already gone.
+
+### 2. Single-Layer Zero-Double-Parsing Streaming
+- **The pattern:** Traditional remote terminals run `tmux` inside SSH inside a local GPU terminal—forcing double screen serialization, laggy scrollback, and broken key modifiers. Rex owns the PTY on the server and tees raw streams straight to native clients powered by `libghostty`.
+- **Why it wins:** Raw structured frames travel once over the wire; the native client renders directly on the GPU without intermediate text re-encoding.
+
+### 3. Home-Synced Host Registry & Multi-Endpoint Ordered Failover
+From `rex hosts --help` and `rex hosts add --help`:
+- **One shared peer list ("home"):** Hosts are stored on your designated "home" server so every client device sees the exact same labeled peers (`mbp-m4`, `linux-ml`, `win-gaming`).
+- **Ordered endpoint list per host (`LABEL ENDPOINT...`):** One host entry can carry multiple ranked endpoints—for example `unix:///tmp/rex.sock` (via an `ssh -L` tunnel), then a Tailscale endpoint, then `ssh://HOST`. If a local `unix://` socket doesn't exist on the current device, Rex skips it silently and tries the next endpoint.
+- **Offline queue + local override:** If your home server is unreachable, local host edits (`add`/`edit`/`remove`) take effect immediately on the current machine and sync upward the next time `rex hosts` reaches home. On label collision, the machine's own local host definition wins.
+- **Icon tagging (`--icon NAME`):** Peers carry semantic icons in the rail for instant visual parsing.
+
+### 4. Zero-Friction Lifecycle & Built-In Tailscale Transport
+From `rex --help`, `rex server --help`, and `rex server tailscale --help`:
+- **`--autostart` (default `true`):** Running `rex` transparently starts a missing local server without forcing a manual daemon setup step.
+- **One-command remote bootstrap (`rex server install ssh://HOST`):** Pushes/enables the daemon on another host over SSH, plus `install` / `uninstall` for boot-time persistence.
+- **First-class Tailscale node (`rex server tailscale`):** Supports `on`, `off`, `login`, `rename`, `--auth-key-file` (for headless servers), and `pair` (QR code for zero-config device enrollment)—eliminating manual firewall rules and port forwarding.
+
+### 5. Self-Documenting Control API, Event Stream & Unified Action Catalog
+From `rex api`, `rex events`, and `rex actions`:
+- **Self-documenting RPC (`rex api list | describe | call`):** The server exposes schemas, arguments, and examples dynamically matching the connected server version; CLI flags and automation derive from that schema.
+- **Line-buffered NDJSON event stream (`rex events --json`):** Flushes state transitions immediately per line so shell pipelines, external monitors, and AI agents react in real time (`jq -c 'select(...)'`) without polling.
+- **Unified action bus (`rex actions`, `rex -C CLIENT do ACTION`):** Keybindings, Command Palette items, Lua scripts, and external CLI calls all invoke the exact same named actions against either the server or a specific client (`-C`).
+
+### 6. Explicit Safety Boundary (`device-policy`)
+From `rex server device-policy`:
+- Remote surface exposure (`allow_tailscale`, `allow_anonymous`, full remote access) is governed by an explicit OS-level policy file/registry/profile so convenience never silently turns into an unsafe remote execution surface.
+
+---
+
+## Part 2 — Rex's UX & Design Craft Dissected
+
+### 1. Sidebar as a Live Map of Work + Activity Mode
+- Instead of cycling blindly through tabs, Rex puts a live map in a collapsible vertical rail.
+- **Activity Mode** pivots that map from static location to **attention state** (`Working`, `Waiting on you`, `Done`), backed by native OS notifications and dock badges only when something needs human eyes.
+
+### 2. Protocol Signals Over Fragile Heuristics (`OSC 7501` / `OSC 7577`)
+- Rather than scraping terminal screens with regexes to guess whether an agent is stuck, Rex defines `OSC 7501` so programs explicitly report `idle`, `working`, `blocked`, `done`, or `failed` (plus reason), and `OSC 7577` to reconstruct process resume state cleanly.
+
+### 3. Unified Chrome + Content Theming & Visual Calm
+- One theme system colors window chrome, sidebar, Command Palette, and viewport together (shipping 41 curated palettes + **Ghostty / iTerm2 theme file import**).
+- Exposes **`comfortable` vs. `compact` density**, opt-in glass/blur translucency, and **inactive appearance dimming** so background windows quiet down visually until needed.
+
+### 4. Command Palette, Inline Pickers & One-Shot Modal Leader Chords
+- `Cmd+Shift+P` / palette puts every server and client action behind fuzzy search; scripts can even trigger inline pickers (`ui.pick`, `ui.input`) inside the palette.
+- In `~/.config/rex/init.lua`, complex workflows stay calm without modifier gymnastics through **one-shot modal leader chords** (`ctrl+shift+g` enters `agents` mode once, followed by single-key `d`/`a`/`p`/`n`; `ctrl+shift+y` enters `layouts` mode once, followed by `d`/`r`/`s`).
+
+### 5. Spatial Floating Layers (`new_layer`)
+- Rex's `session.new_layer` spawns a centered, translucent floating layer (`bounds = { 0.12, 0.12, 0.76, 0.72 }`) over the workspace—ideal for quick scratchpads or usage HUDs (`rex-quota`) that appear instantaneously and vanish with `Esc` without disturbing your split layout.
+
+---
+
+## Part 3 — Translation Matrix for `baro`
+
+What Baro adopts directly, adapts to hardware telemetry, or intentionally leaves out so it stays laser-focused.
+
+| Capability | Decision | Concrete Design in `baro` |
+| :--- | :--- | :--- |
+| **Always-on persistent daemon (`--autostart`)** | **Adopt** | `barod` starts transparently on first run (or boots via `baro server install`) and maintains a continuous **15–60 min ring buffer** even when zero UI windows are open. Opening `baro` after a stutter already has the spike on screen. |
+| **Home-synced host registry + multi-endpoint failover** | **Adopt** | `baro hosts add LABEL ENDPOINT... --icon NAME` stores peers on a home server, queues offline edits, lets local definitions override home, and resolves endpoints in order (`unix://` skipped when missing → `ts://` → `ssh://`). |
+| **Zero-friction bootstrap & Tailscale node** | **Adopt** | `baro server install ssh://HOST` and built-in `baro server tailscale [on\|pair\|login]` with QR pairing / `--auth-key-file` (alongside zero-config `ssh://HOST` stdio transport). |
+| **Self-documenting RPC + NDJSON events + unified actions** | **Adopt** | `baro api [list\|describe\|call]`, streaming `baro events --json` (flushed per line for anomalies like `pressure_entered` or `dataloader_starved`), and `baro actions` / `baro -C CLIENT do ACTION`. |
+| **Explicit remote safety boundary** | **Adopt** | `baro server policy`: remote peer streams are **read-only telemetry by default**; `allow_remote_signals` (`SIGTERM`/`SIGKILL` tree actions) and `allow_tailscale` are opt-in policy flags. |
+| **Unified theming + Ghostty/Rex import + density + dimming** | **Adopt** | Import Ghostty/Rex/iTerm2 palettes alongside `baro-dark` and `baro-daylight`; toggle `comfortable` / `compact` density, subtle glass translucency, and inactive-window dimming (auto-waking on amber/coral pressure). |
+| **One-shot modal leader chords & Quick-Glance layer** | **Adopt** | Unified `baro` action registry driving Command Palette (`Cmd/Ctrl+K`), leader chords (e.g., `g` → jump to spike / host / lens), a global-hotkey GPUI **Quick-Glance floating layer**, and `contrib/rex/baro.lua` to launch `baro` inside a Rex `new_layer`. |
+| **Activity Mode (`Working` / `Waiting` / `Done`)** | **Adapt** | Becomes Baro's **Attention Mode** (`Pressured` / `Active` / `Idle`) with hysteresis and hover-freeze so rows stay calm and clickable. |
+| **Protocol signals over heuristics (`OSC 7501`)** | **Adapt** | Authoritative OS/kernel counters replace brittle heuristics: Linux `/proc/pressure/*` PSI + DRM `fdinfo`, sudoless macOS `IOReport` + `vm_statistics64`, Windows `PresentMonAPI2`. Plus optional read-only integration with `$REX_BLOCK` / `rex ls --json` so the **Agents Lens** enriches agent trees with their live Rex session label and `working` / `waiting` state. |
+| **Embedded terminal emulator (`libghostty`)** | **Skip** | Baro is a companion instrument, not a rival multiplexer. Run `baro` standalone in GPUI, inside any Rex block over SSH, or as a floating Rex layer via `baro.lua`. |
+| **Embedded Lua 5.1 VM** | **Skip (M0–M2)** | Start with clean declarative `config.toml` + typed `baro actions` + NDJSON `baro events --json` + `baro api` (so external Lua scripts in Rex or shell pipelines compose natively without embedding a VM on day one). |

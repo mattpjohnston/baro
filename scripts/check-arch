@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+for bin in cargo jq rg; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "check-arch: missing required tool '$bin'" >&2
+    exit 1
+  fi
+done
+
+echo "check-arch: verifying workspace lint inheritance..."
+for manifest in crates/*/Cargo.toml; do
+  if ! rg -q '^\[lints\]' "$manifest" || ! rg -q '^workspace\s*=\s*true' "$manifest"; then
+    echo "check-arch: $manifest must contain '[lints]' with 'workspace = true'" >&2
+    exit 1
+  fi
+done
+
+echo "check-arch: verifying crate dependency boundaries..."
+METADATA="$(cargo metadata --format-version 1 --no-deps)"
+
+check_forbidden_deps() {
+  local pkg="$1"
+  shift
+  local deps
+  deps="$(echo "$METADATA" | jq -r --arg p "$pkg" '.packages[] | select(.name == $p) | .dependencies[].name')"
+  for forbidden in "$@"; do
+    if echo "$deps" | grep -qx "$forbidden"; then
+      echo "check-arch: forbidden dependency '$forbidden' in package '$pkg'" >&2
+      exit 1
+    fi
+  done
+}
+
+check_forbidden_deps "baro-core" baro-collectors baro-tui ratatui crossterm gpui tokio libc
+check_forbidden_deps "baro-collectors" baro-tui ratatui crossterm gpui
+check_forbidden_deps "baro-tui" libc nix
+
+echo "check-arch: verifying kernel path reads stay inside baro-collectors..."
+for dir in crates/baro-core/src crates/baro-tui/src; do
+  if [[ -d "$dir" ]] && rg -n '"/proc/|"/sys/' "$dir"; then
+    echo "check-arch: kernel path read detected outside baro-collectors in $dir" >&2
+    exit 1
+  fi
+done
+
+echo "check-arch: verifying every #[allow(...)] carries a dated REASON comment..."
+python3 - <<'PY'
+import glob, re, sys
+
+allow_re = re.compile(r'#\[allow\(')
+reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
+violations = []
+
+for path in sorted(glob.glob('crates/**/src/**/*.rs', recursive=True)):
+    with open(path, 'r', encoding='utf-8') as f:
+        lines = f.readlines()
+    for idx, line in enumerate(lines):
+        if allow_re.search(line):
+            prev_line = lines[idx - 1] if idx > 0 else ''
+            if not (reason_re.search(line) or reason_re.search(prev_line)):
+                violations.append(f"{path}:{idx + 1}: {line.strip()}")
+
+if violations:
+    print("check-arch: #[allow(...)] requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
+    for v in violations:
+        print(f"  {v}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+echo "check-arch: OK"

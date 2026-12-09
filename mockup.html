@@ -1,0 +1,2958 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>baro — System &amp; Workload Monitor Mockup</title>
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-canvas: light-dark(#F5F6F8, #121417);
+      --bg-rail: light-dark(#ECEFF3, #171A1F);
+      --bg-hover: light-dark(#E3E7EE, #1E2229);
+      --bg-elevated: light-dark(#FFFFFF, #15181D);
+      --bg-chrome: light-dark(#E5E9F0, #0D0F12);
+      --border-hairline: light-dark(#D8DEE6, #272C35);
+      --border-strong: light-dark(#C3CCD8, #343B47);
+
+      --text-primary: light-dark(#171A1F, #E6E9EF);
+      --text-secondary: light-dark(#5A6475, #8B94A3);
+      --text-muted: light-dark(#7A8494, #636C7B);
+      --track-empty: light-dark(#DCE2EC, #2E3440);
+
+      --accent: light-dark(#3B6FD4, #6E9EF2);
+      --accent-soft: light-dark(rgba(59, 111, 212, 0.12), rgba(110, 158, 242, 0.14));
+
+      --status-healthy: light-dark(#2E8B63, #5FB38A);
+      --status-pressure: light-dark(#B87814, #D99B38);
+      --status-pressure-bg: light-dark(rgba(184, 120, 20, 0.10), rgba(217, 155, 56, 0.12));
+      --status-stall: light-dark(#C7383E, #E0565B);
+      --status-stall-bg: light-dark(rgba(199, 56, 62, 0.10), rgba(224, 86, 91, 0.13));
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --font-mono: 'Berkeley Mono', 'Iosevka', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --radius-window: 10px;
+      --radius-sm: 5px;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-chrome);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      background: none;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    .mono, .num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Quiet presentation bar above mockup stage */
+    .stage-shell {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 16px 20px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .stage-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 4px 2px;
+    }
+
+    .stage-left, .stage-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-rail);
+      border: 1px solid var(--border-hairline);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .segmented button {
+      padding: 5px 10px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .segmented button:hover {
+      color: var(--text-primary);
+    }
+
+    .segmented button[aria-pressed="true"] {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail);
+      font-size: 12px;
+      color: var(--text-secondary);
+      transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+    }
+
+    .pill-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+
+    .pill-btn strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .stage-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Native GPUI Window Frame */
+    .app-window {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-window);
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+      display: flex;
+      flex-direction: column;
+      min-height: 760px;
+    }
+
+    .app-titlebar {
+      height: 36px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-rail);
+      user-select: none;
+    }
+
+    .titlebar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .traffic-lights {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .traffic-lights span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--border-strong);
+      opacity: 0.75;
+    }
+
+    .rail-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      border-radius: 4px;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+
+    .rail-toggle-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .app-brand {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .app-brand-name {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+
+    .app-brand-host {
+      color: var(--text-secondary);
+    }
+
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      color: var(--text-secondary);
+    }
+
+    /* Main Workspace Grid */
+    .app-body {
+      display: grid;
+      grid-template-columns: 224px 1fr;
+      flex: 1;
+      min-height: 0;
+      position: relative;
+    }
+
+    .app-body.rail-collapsed {
+      grid-template-columns: 0 1fr;
+    }
+
+    .left-rail {
+      background: var(--bg-rail);
+      border-right: 1px solid var(--border-hairline);
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+      overflow: hidden;
+      transition: padding 140ms ease, opacity 120ms ease;
+    }
+
+    .app-body.rail-collapsed .left-rail {
+      padding: 14px 0;
+      border-right: none;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .rail-group {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .rail-group + .rail-group {
+      margin-top: 16px;
+    }
+
+    .rail-heading {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      padding: 0 8px 5px;
+    }
+
+    .rail-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      text-align: left;
+      color: var(--text-secondary);
+      transition: background-color 100ms ease, color 100ms ease;
+    }
+
+    .rail-item:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .rail-item[aria-current="true"] {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .rail-item-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .rail-item-stack {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 1px;
+    }
+
+    .rail-item-label {
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .rail-item-meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .rail-item-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .rail-item-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--status-healthy);
+    }
+
+    .status-dot[data-state="pressure"] {
+      background: var(--status-pressure);
+    }
+
+    .status-dot[data-state="stall"] {
+      background: var(--status-stall);
+    }
+
+    .rail-footer {
+      border-top: 1px solid var(--border-hairline);
+      padding: 12px 8px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .rail-footer-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Workspace Main Pane */
+    .workspace-wrap {
+      display: flex;
+      min-width: 0;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 14px 20px 12px;
+      gap: 14px;
+    }
+
+    /* Workspace Header */
+    .ws-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex-wrap: wrap;
+    }
+
+    .ws-identity {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .ws-host {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+
+    .ws-meta-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .ws-meta-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .ws-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .verdict-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail);
+      color: var(--text-primary);
+    }
+
+    .verdict-badge[data-state="pressure"] {
+      border-color: rgba(217, 155, 56, 0.35);
+      background: var(--status-pressure-bg);
+    }
+
+    .verdict-badge[data-state="stall"] {
+      border-color: rgba(224, 86, 91, 0.4);
+      background: var(--status-stall-bg);
+    }
+
+    /* Signature Pressure Ribbon */
+    .ribbon-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .ribbon-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .section-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .section-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .section-subtitle {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .ribbon-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .scrub-chip {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-rail);
+      color: var(--text-secondary);
+    }
+
+    .scrub-chip[data-scrubbed="true"] {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text-primary);
+    }
+
+    .inline-btn {
+      font-size: 11.5px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      background: transparent;
+    }
+
+    .inline-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+
+    .inline-btn.primary {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .ribbon-grid {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: crosshair;
+      user-select: none;
+      padding: 2px 0;
+    }
+
+    .ribbon-track {
+      display: grid;
+      grid-template-columns: 78px 1fr 138px;
+      align-items: center;
+      gap: 12px;
+      height: 22px;
+    }
+
+    .ribbon-label {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .ribbon-svg-wrap {
+      position: relative;
+      height: 20px;
+      width: 100%;
+    }
+
+    .ribbon-svg {
+      display: block;
+      width: 100%;
+      height: 20px;
+      overflow: visible;
+    }
+
+    .ribbon-readout {
+      display: flex;
+      align-items: baseline;
+      justify-content: flex-end;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .ribbon-val {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .ribbon-note {
+      color: var(--text-secondary);
+      font-size: 11px;
+    }
+
+    .ribbon-note[data-state="pressure"] {
+      color: var(--status-pressure);
+    }
+
+    .ribbon-note[data-state="stall"] {
+      color: var(--status-stall);
+    }
+
+    .ribbon-playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 1.5px;
+      background: var(--accent);
+      pointer-events: none;
+      opacity: 0.9;
+    }
+
+    .ribbon-axis {
+      display: grid;
+      grid-template-columns: 78px 1fr 138px;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .ribbon-axis-ticks {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .spike-markers {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+      align-items: center;
+    }
+
+    .spike-jump-btn {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid rgba(217, 155, 56, 0.35);
+      background: var(--status-pressure-bg);
+      color: var(--status-pressure);
+    }
+
+    .spike-jump-btn:hover {
+      filter: brightness(1.08);
+    }
+
+    /* Diagnostic Callout (appears only on genuine pressure/stalls) */
+    .anomaly-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 11px;
+      border-radius: 6px;
+      border: 1px solid rgba(217, 155, 56, 0.35);
+      background: var(--status-pressure-bg);
+      font-size: 12px;
+    }
+
+    .anomaly-banner[data-state="stall"] {
+      border-color: rgba(224, 86, 91, 0.4);
+      background: var(--status-stall-bg);
+    }
+
+    .anomaly-banner[hidden] {
+      display: none;
+    }
+
+    .anomaly-text {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-primary);
+    }
+
+    .anomaly-detail {
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    /* Subsystems Section (hairline rows, bullet gauges, no boxes) */
+    .subsystems-section {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .subsystems-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 2px;
+    }
+
+    .subsystems-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .subsystem-row {
+      display: grid;
+      grid-template-columns: 96px 150px 70px 1fr 84px;
+      align-items: center;
+      gap: 14px;
+      padding: 6px 6px;
+      border-top: 1px solid var(--border-hairline);
+      min-height: 31px;
+    }
+
+    .subsystem-row:first-child {
+      border-top: none;
+    }
+
+    .sub-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .bullet-track {
+      position: relative;
+      height: 5px;
+      background: var(--track-empty);
+      border-radius: 3px;
+      overflow: visible;
+    }
+
+    .bullet-fill {
+      height: 100%;
+      border-radius: 3px;
+      background: var(--accent);
+      transition: width 180ms ease;
+    }
+
+    .bullet-fill[data-state="pressure"] {
+      background: var(--status-pressure);
+    }
+
+    .bullet-fill[data-state="stall"] {
+      background: var(--status-stall);
+    }
+
+    .bullet-marker {
+      position: absolute;
+      top: -2px;
+      bottom: -2px;
+      width: 1.5px;
+      background: var(--text-secondary);
+      opacity: 0.7;
+    }
+
+    .sub-primary {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .sub-context {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sub-context[data-state="pressure"] {
+      color: var(--status-pressure);
+    }
+
+    .sub-context[data-state="stall"] {
+      color: var(--status-stall);
+    }
+
+    .sub-spark {
+      width: 84px;
+      height: 18px;
+      display: block;
+    }
+
+    /* Workloads Section */
+    .workloads-section {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      gap: 6px;
+    }
+
+    .workloads-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .freeze-pill {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-muted);
+      background: transparent;
+      transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+    }
+
+    .freeze-pill[data-frozen="true"] {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .workloads-table-head {
+      display: grid;
+      grid-template-columns: 1.4fr 1.2fr 56px 68px 72px 76px;
+      gap: 10px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .workloads-table-head span:nth-child(n+3) {
+      text-align: right;
+    }
+
+    .workloads-body {
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+    }
+
+    .attention-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 8px 3px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .workload-row {
+      display: grid;
+      grid-template-columns: 1.4fr 1.2fr 56px 68px 72px 76px;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 5.5px 8px;
+      text-align: left;
+      border-radius: 5px;
+      transition: background-color 80ms ease;
+    }
+
+    .workload-row:hover,
+    .workload-row[aria-selected="true"] {
+      background: var(--bg-hover);
+    }
+
+    .wl-name-cell {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wl-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wl-tag {
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--bg-rail);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .wl-tag[data-state="pressure"] {
+      border-color: rgba(217, 155, 56, 0.35);
+      color: var(--status-pressure);
+    }
+
+    .wl-tag[data-state="stall"] {
+      border-color: rgba(224, 86, 91, 0.4);
+      color: var(--status-stall);
+    }
+
+    .wl-cwd {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wl-num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: var(--text-primary);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .wl-num.muted {
+      color: var(--text-secondary);
+    }
+
+    .wl-num.warn {
+      color: var(--status-pressure);
+    }
+
+    .wl-num.crit {
+      color: var(--status-stall);
+    }
+
+    /* Footer Hints */
+    .ws-footer {
+      border-top: 1px solid var(--border-hairline);
+      padding-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .footer-keys {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .footer-key-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* Slide-over Inspector Drawer */
+    .inspector-drawer {
+      width: 332px;
+      background: var(--bg-rail);
+      border-left: 1px solid var(--border-hairline);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+    }
+
+    .inspector-drawer[hidden] {
+      display: none;
+    }
+
+    .inspector-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .inspector-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .inspector-sub {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .inspector-kv {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .kv-label {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .kv-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12.5px;
+      color: var(--text-primary);
+      margin-top: 1px;
+    }
+
+    .tree-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    .tree-node {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .tree-node-name {
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tree-node-stat {
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+
+    .danger-btn {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid rgba(224, 86, 91, 0.45);
+      background: var(--status-stall-bg);
+      color: var(--status-stall);
+      font-size: 12px;
+      font-weight: 500;
+      text-align: center;
+    }
+
+    .danger-btn:hover {
+      filter: brightness(1.08);
+    }
+
+    /* Terminal UI (Ratatui) Preview */
+    .tui-stage {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .tui-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .tui-frame {
+      background: #0E1013;
+      color: #E2E6EC;
+      border: 1px solid #272C35;
+      border-radius: 9px;
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      margin: 0 auto;
+      width: 100%;
+      transition: max-width 180ms ease;
+    }
+
+    .tui-frame[data-width="split"] {
+      max-width: 640px;
+    }
+
+    .tui-titlebar {
+      height: 32px;
+      background: #14171C;
+      border-bottom: 1px solid #222730;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #8B94A3;
+    }
+
+    .tui-pre {
+      margin: 0;
+      padding: 16px 18px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12.5px;
+      line-height: 1.48;
+      white-space: pre;
+      overflow-x: auto;
+      color: #E2E6EC;
+    }
+
+    .t-muted { color: #7C8594; }
+    .t-dim { color: #3B4250; }
+    .t-accent { color: #6E9EF2; }
+    .t-ok { color: #5FB38A; }
+    .t-warn { color: #D99B38; }
+    .t-crit { color: #E0565B; }
+    .t-bold { font-weight: 600; color: #F0F3F8; }
+
+    /* Gaming HUD (Windows Overlay) Preview */
+    .hud-stage {
+      position: relative;
+      min-height: 620px;
+      border-radius: var(--radius-window);
+      border: 1px solid var(--border-hairline);
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 72% 28%, rgba(110, 158, 242, 0.14), transparent 46%),
+        radial-gradient(circle at 26% 74%, rgba(217, 155, 56, 0.08), transparent 44%),
+        linear-gradient(155deg, #0D1117 0%, #151B24 48%, #0E1218 100%);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 18px;
+    }
+
+    .hud-overlay {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 16px;
+      padding: 8px 14px;
+      border-radius: 7px;
+      background: rgba(18, 20, 23, 0.78);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      color: #E6E9EF;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+
+    .hud-overlay[data-corner="right"] {
+      align-self: flex-end;
+    }
+
+    .hud-metric {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+
+    .hud-k {
+      color: #8B94A3;
+      font-size: 11px;
+    }
+
+    .hud-v {
+      color: #E6E9EF;
+      font-weight: 600;
+    }
+
+    .hud-v[data-state="pressure"] {
+      color: #D99B38;
+    }
+
+    .hud-v[data-state="stall"] {
+      color: #E0565B;
+    }
+
+    .hud-divider {
+      width: 1px;
+      height: 14px;
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    .hud-scene-center {
+      margin: auto;
+      text-align: center;
+      max-width: 520px;
+      color: #8B94A3;
+      font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .hud-scene-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .hud-btn {
+      padding: 6px 12px;
+      border-radius: 6px;
+      background: rgba(23, 26, 31, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #E6E9EF;
+      font-size: 12px;
+    }
+
+    .hud-btn:hover {
+      background: rgba(30, 34, 41, 0.95);
+    }
+
+    /* Command Palette Modal (<dialog>) */
+    dialog:modal {
+      overscroll-behavior: contain;
+      margin: 12vh auto auto;
+      padding: 0;
+      width: min(540px, calc(100vw - 32px));
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-rail);
+      color: var(--text-primary);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    }
+
+    dialog::backdrop {
+      background: rgba(8, 10, 12, 0.56);
+      backdrop-filter: blur(2px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .palette-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .palette-title-sr {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+    }
+
+    .palette-input {
+      width: 100%;
+      background: transparent;
+      border: none;
+      outline: none;
+      font-size: 13.5px;
+      color: var(--text-primary);
+    }
+
+    .palette-list {
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .palette-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      text-align: left;
+      width: 100%;
+    }
+
+    .palette-item:hover,
+    .palette-item[aria-selected="true"] {
+      background: var(--bg-hover);
+    }
+
+    .palette-item-label {
+      font-size: 12.5px;
+      color: var(--text-primary);
+    }
+
+    .palette-item-group {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .view-panel[hidden] {
+      display: none;
+    }
+
+    @media (max-width: 960px) {
+      .app-body {
+        grid-template-columns: 1fr;
+      }
+      .left-rail {
+        display: none;
+      }
+      .subsystem-row {
+        grid-template-columns: 82px 110px 64px 1fr;
+      }
+      .sub-spark {
+        display: none;
+      }
+      .workloads-table-head,
+      .workload-row {
+        grid-template-columns: 1.4fr 1fr 50px 60px 64px;
+      }
+      .workloads-table-head span:last-child,
+      .workload-row span:last-child {
+        display: none;
+      }
+      .inspector-drawer {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 10;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="stage-shell">
+    <div class="stage-bar">
+      <div class="stage-left">
+        <div class="segmented" role="group" aria-label="Surface preview">
+          <button type="button" data-view-btn="gui" aria-pressed="true">Desktop GUI (GPUI)</button>
+          <button type="button" data-view-btn="tui" aria-pressed="false">Terminal UI (Ratatui)</button>
+          <button type="button" data-view-btn="hud" aria-pressed="false">Gaming HUD (Windows)</button>
+        </div>
+
+        <button type="button" class="pill-btn" id="themeToggleBtn">
+          <span id="themeToggleLabel">Switch to Daylight</span>
+        </button>
+      </div>
+
+      <div class="stage-right">
+        <span class="stage-hint">Drag the Pressure ribbon to rewind time, switch peers in the rail, hover Workloads to freeze order, Ctrl+K for commands</span>
+      </div>
+    </div>
+
+    <!-- VIEW 1: DESKTOP GUI -->
+    <section class="view-panel" id="view-gui">
+      <div class="app-window">
+        <header class="app-titlebar">
+          <div class="titlebar-left">
+            <div class="traffic-lights" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <button type="button" class="rail-toggle-btn" id="railToggleBtn" title="Toggle host rail ([)">
+              <span>Rail</span>
+              <span class="kbd">[</span>
+            </button>
+            <div class="app-brand">
+              <span class="app-brand-name" id="guiBrandName">baro</span>
+              <span class="app-brand-host" id="guiTitleHost">mbp-m4</span>
+            </div>
+          </div>
+          <div class="titlebar-right">
+            <button type="button" class="rail-toggle-btn" id="openPaletteBtn">
+              <span>Commands</span>
+              <span class="kbd">Ctrl+K</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="app-body" id="appBody">
+          <aside class="left-rail" aria-label="Hosts and lenses">
+            <div>
+              <div class="rail-group">
+                <div class="rail-heading">Hosts</div>
+                <div id="hostList"></div>
+              </div>
+              <div class="rail-group">
+                <div class="rail-heading">Lenses</div>
+                <div id="lensList"></div>
+              </div>
+            </div>
+
+            <div class="rail-footer">
+              <div class="rail-footer-row">
+                <span>Mesh peers</span>
+                <span class="mono">3 live</span>
+              </div>
+              <div class="rail-footer-row">
+                <span>Delta stream</span>
+                <span class="mono" id="meshBandwidth">4.2 KB/s</span>
+              </div>
+              <div class="rail-footer-row">
+                <span>Peer rings</span>
+                <span class="mono">5m pre-warmed</span>
+              </div>
+            </div>
+          </aside>
+
+          <div class="workspace-wrap">
+            <main class="workspace">
+              <div class="ws-header">
+                <div class="ws-identity">
+                  <span class="ws-host" id="wsHostName">mbp-m4</span>
+                  <div class="ws-meta-group">
+                    <span class="ws-meta-item mono" id="wsTransport">local</span>
+                    <span class="ws-meta-item" id="wsHardware">Apple M4 Max</span>
+                    <span class="ws-meta-item mono" id="wsUptime">up 6d 14h</span>
+                    <span class="ws-meta-item mono" id="wsPower">42W (1h50m)</span>
+                  </div>
+                </div>
+                <div class="ws-actions">
+                  <div class="verdict-badge" id="verdictBadge" data-state="healthy">
+                    <span class="status-dot" id="verdictDot" data-state="healthy"></span>
+                    <span id="verdictText">Healthy</span>
+                  </div>
+                </div>
+              </div>
+
+              <section class="ribbon-section" aria-label="Pressure ribbon">
+                <div class="ribbon-top">
+                  <div class="section-title-group">
+                    <span class="section-title">Pressure ribbon</span>
+                    <span class="section-subtitle" id="ribbonSub">Drag anywhere along the timeline to inspect past spikes</span>
+                  </div>
+                  <div class="ribbon-controls">
+                    <div class="spike-markers">
+                      <button type="button" class="spike-jump-btn" id="jumpSpikeBtn">Inspect recent spike</button>
+                    </div>
+                    <span class="scrub-chip" id="scrubBadge" data-scrubbed="false">Live</span>
+                    <button type="button" class="inline-btn" id="pauseBtn">Pause</button>
+                    <button type="button" class="inline-btn primary" id="returnLiveBtn" hidden>Return to live</button>
+                  </div>
+                </div>
+
+                <div class="ribbon-grid" id="ribbonGrid">
+                  <div class="ribbon-track">
+                    <span class="ribbon-label" id="ribLabel0">CPU</span>
+                    <div class="ribbon-svg-wrap"><svg class="ribbon-svg" id="ribSvg0" viewBox="0 0 600 20" preserveAspectRatio="none"></svg></div>
+                    <div class="ribbon-readout"><span class="ribbon-val" id="ribVal0">38%</span><span class="ribbon-note" id="ribNote0">no stall</span></div>
+                  </div>
+                  <div class="ribbon-track">
+                    <span class="ribbon-label" id="ribLabel1">Memory</span>
+                    <div class="ribbon-svg-wrap"><svg class="ribbon-svg" id="ribSvg1" viewBox="0 0 600 20" preserveAspectRatio="none"></svg></div>
+                    <div class="ribbon-readout"><span class="ribbon-val" id="ribVal1">68%</span><span class="ribbon-note" id="ribNote1">18% press</span></div>
+                  </div>
+                  <div class="ribbon-track">
+                    <span class="ribbon-label" id="ribLabel2">GPU</span>
+                    <div class="ribbon-svg-wrap"><svg class="ribbon-svg" id="ribSvg2" viewBox="0 0 600 20" preserveAspectRatio="none"></svg></div>
+                    <div class="ribbon-readout"><span class="ribbon-val" id="ribVal2">14%</span><span class="ribbon-note" id="ribNote2">6W 54C</span></div>
+                  </div>
+                  <div class="ribbon-track">
+                    <span class="ribbon-label" id="ribLabel3">I/O</span>
+                    <div class="ribbon-svg-wrap"><svg class="ribbon-svg" id="ribSvg3" viewBox="0 0 600 20" preserveAspectRatio="none"></svg></div>
+                    <div class="ribbon-readout"><span class="ribbon-val" id="ribVal3">8%</span><span class="ribbon-note" id="ribNote3">0.2ms wait</span></div>
+                  </div>
+                </div>
+
+                <div class="ribbon-axis">
+                  <span></span>
+                  <div class="ribbon-axis-ticks">
+                    <span>-05:00</span>
+                    <span>-03:45</span>
+                    <span>-02:30</span>
+                    <span>-01:15</span>
+                    <span id="axisRightLabel">Live</span>
+                  </div>
+                  <span></span>
+                </div>
+              </section>
+
+              <div class="anomaly-banner" id="anomalyBanner" hidden data-state="pressure">
+                <div class="anomaly-text">
+                  <span class="status-dot" id="anomalyDot" data-state="pressure"></span>
+                  <strong id="anomalyTitle">Memory pressure rising</strong>
+                  <span class="anomaly-detail" id="anomalyDetail"></span>
+                </div>
+                <span class="anomaly-detail" id="anomalyTime"></span>
+              </div>
+
+              <section class="subsystems-section" aria-label="Subsystems">
+                <div class="subsystems-header">
+                  <div class="section-title-group">
+                    <span class="section-title">Subsystems</span>
+                    <span class="section-subtitle" id="activeLensSubtitle">Agents lens</span>
+                  </div>
+                </div>
+                <div class="subsystems-list" id="subsystemsList"></div>
+              </section>
+
+              <section class="workloads-section" aria-label="Workloads">
+                <div class="workloads-head">
+                  <div class="section-title-group">
+                    <span class="section-title">Workloads</span>
+                    <span class="section-subtitle">Grouped by session and directory</span>
+                  </div>
+                  <span class="freeze-pill" id="freezePill" data-frozen="false">Hover to freeze order</span>
+                </div>
+                <div class="workloads-table-head" id="workloadsTableHead">
+                  <span>Workload</span>
+                  <span>Directory</span>
+                  <span>Procs</span>
+                  <span>CPU</span>
+                  <span>Memory</span>
+                  <span id="wlExtraColHead">IO/Net</span>
+                </div>
+                <div class="workloads-body" id="workloadsBody"></div>
+              </section>
+
+              <footer class="ws-footer">
+                <div class="footer-keys">
+                  <span class="footer-key-item"><span class="kbd">1-4</span> Lenses</span>
+                  <span class="footer-key-item"><span class="kbd">Space</span> Pause</span>
+                  <span class="footer-key-item"><span class="kbd">[</span> Rail</span>
+                  <span class="footer-key-item"><span class="kbd">Enter</span> Inspect</span>
+                  <span class="footer-key-item"><span class="kbd">Ctrl+K</span> Commands</span>
+                </div>
+                <span id="footerModeLabel">Sudoless IOReport active</span>
+              </footer>
+            </main>
+
+            <aside class="inspector-drawer" id="inspectorDrawer" hidden aria-label="Workload inspector">
+              <div class="inspector-head">
+                <div>
+                  <div class="inspector-title" id="inspTitle">claude-code</div>
+                  <div class="inspector-sub" id="inspCwd">~/repos/baro</div>
+                </div>
+                <button type="button" class="inline-btn" id="closeInspectorBtn">Close</button>
+              </div>
+              <div class="inspector-kv" id="inspKv"></div>
+              <div>
+                <div class="rail-heading" style="padding: 0 0 6px;">Process tree</div>
+                <div class="tree-list" id="inspTree"></div>
+              </div>
+              <button type="button" class="danger-btn" id="killTreeBtn">Terminate workload tree</button>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: TERMINAL UI (RATATUI) -->
+    <section class="view-panel" id="view-tui" hidden>
+      <div class="tui-stage">
+        <div class="tui-toolbar">
+          <div class="stage-left">
+            <div class="segmented" role="group" aria-label="Terminal width">
+              <button type="button" data-tui-width="full" aria-pressed="true">Full terminal (110 cols)</button>
+              <button type="button" data-tui-width="split" aria-pressed="false">Rex split (68 cols)</button>
+            </div>
+            <button type="button" class="pill-btn" id="tuiSpikeBtn">Scrub to host spike</button>
+            <button type="button" class="pill-btn" id="tuiLiveBtn">Return to live</button>
+          </div>
+          <span class="stage-hint">Differential Ratatui cell rendering, inherits terminal palette by default</span>
+        </div>
+
+        <div class="tui-frame" id="tuiFrame" data-width="full">
+          <div class="tui-titlebar">
+            <span id="tuiWindowTitle">baro --host mbp-m4</span>
+            <span id="tuiSizeLabel">110 x 32</span>
+          </div>
+          <pre class="tui-pre" id="tuiCanvas"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: WINDOWS GAMING HUD -->
+    <section class="view-panel" id="view-hud" hidden>
+      <div class="hud-stage">
+        <div class="hud-overlay" id="hudOverlay" data-corner="left">
+          <span class="hud-metric"><span class="hud-k" id="hudBrandLabel">baro</span></span>
+          <span class="hud-divider"></span>
+          <span class="hud-metric"><span class="hud-k">Frametime</span><span class="hud-v" id="hudFt">8.1 ms</span></span>
+          <span class="hud-metric"><span class="hud-k">1% low</span><span class="hud-v" id="hudLow">108 fps</span></span>
+          <span class="hud-metric"><span class="hud-k">GPU busy</span><span class="hud-v" id="hudGpuBusy">6.9 ms</span></span>
+          <span class="hud-divider"></span>
+          <span class="hud-metric"><span class="hud-k">GPU</span><span class="hud-v" id="hudGpuTemp">68C 224W</span></span>
+          <span class="hud-metric"><span class="hud-k">CPU</span><span class="hud-v" id="hudCpuTemp">64C</span></span>
+          <span class="hud-metric"><span class="hud-k">Limit</span><span class="hud-v" id="hudLimit">None</span></span>
+        </div>
+
+        <div class="hud-scene-center">
+          <p style="margin:0;">Translucent click-through GPUI overlay on Windows (Intel PresentMonAPI2 + DX12). Stays out of the way until frame pacing or thermals cross threshold.</p>
+          <div class="hud-scene-controls">
+            <button type="button" class="hud-btn" id="hudStutterBtn">Simulate CPU-bound stutter</button>
+            <button type="button" class="hud-btn" id="hudCornerBtn">Toggle corner (Left / Right)</button>
+          </div>
+        </div>
+
+        <div style="font-family: var(--font-mono); font-size: 11px; color: #7C8594; display: flex; justify-content: space-between;">
+          <span>Ctrl+Shift+O toggles click-through overlay</span>
+          <span>PresentMonAPI2 stream at 10 Hz</span>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- COMMAND PALETTE (<dialog>) -->
+  <dialog id="palette" closedby="any" aria-labelledby="palette-title">
+    <h1 id="palette-title" class="palette-title-sr">Command palette</h1>
+    <div class="palette-head">
+      <input type="search" class="palette-input" id="paletteInput" placeholder="Switch host, lens, inspect spike, or toggle theme..." autofocus>
+      <form method="dialog">
+        <button type="submit" class="inline-btn">Close</button>
+      </form>
+    </div>
+    <div class="palette-list" id="paletteList"></div>
+  </dialog>
+
+  <script>
+    (() => {
+      const APP_NAME = "baro";
+
+      const LENSES = [
+        { id: "auto", key: "1", label: "Auto" },
+        { id: "agents", key: "2", label: "Agents" },
+        { id: "ml", key: "3", label: "ML & Compute" },
+        { id: "gaming", key: "4", label: "Gaming" }
+      ];
+
+      function generateSeries(len, fn) {
+        const out = [];
+        for (let i = 0; i < len; i++) out.push(fn(i));
+        return out;
+      }
+
+      const HOSTS = {
+        "mbp-m4": {
+          id: "mbp-m4",
+          name: "mbp-m4",
+          osLabel: "macOS",
+          transportLabel: "local",
+          hardware: "Apple M4 Max (16C / 40G)",
+          uptime: "up 6d 14h",
+          power: "42W (1h50m)",
+          baseWatts: 42,
+          defaultLens: "agents",
+          footerNote: "Sudoless IOReport + vm_statistics64 active",
+          spikeIndex: 87,
+          spikeLabel: "Memory pressure spike (-01:20)",
+          extraCol: "IO/Net",
+          tracks: [
+            { label: "CPU", values: generateSeries(120, i => Math.round(34 + Math.sin(i * 0.19) * 8 + (i >= 84 && i <= 91 ? (24 - Math.abs(87 - i) * 4) : 0))) },
+            { label: "Memory", values: generateSeries(120, i => Math.round(54 + i * 0.08 + (i >= 83 && i <= 92 ? (28 - Math.abs(87 - i) * 4.5) : 0))) },
+            { label: "GPU", values: generateSeries(120, i => Math.round(12 + Math.cos(i * 0.14) * 5 + (i >= 40 && i <= 54 ? 14 : 0))) },
+            { label: "I/O", values: generateSeries(120, i => Math.round(7 + Math.abs(Math.sin(i * 0.25)) * 6 + (i >= 85 && i <= 90 ? 34 : 0))) }
+          ],
+          workloads: [
+            {
+              id: "codex-web",
+              name: "codex",
+              cwd: "~/repos/web-app",
+              rexTag: "rex: agents/web",
+              procs: 11,
+              baseCpu: 86,
+              spikeCpu: 158,
+              baseMem: 3.1,
+              spikeMem: 6.4,
+              io: "1.4M/s",
+              fds: "142 FDs, 4 ports",
+              tree: [
+                { cmd: "codex-cli --full-auto", cpu: "14%", mem: "410 MB" },
+                { cmd: "node vitest --watch", cpu: "42%", mem: "2.1 GB" },
+                { cmd: "tsc --noEmit --watch", cpu: "26%", mem: "1.4 GB" },
+                { cmd: "mcp-playwright", cpu: "4%", mem: "380 MB" }
+              ]
+            },
+            {
+              id: "claude-baro",
+              name: "claude-code",
+              cwd: "~/repos/baro",
+              rexTag: "rex: agents/core",
+              procs: 14,
+              baseCpu: 74,
+              spikeCpu: 92,
+              baseMem: 2.9,
+              spikeMem: 3.4,
+              io: "0.8M/s",
+              fds: "118 FDs, 2 ports",
+              tree: [
+                { cmd: "claude --session core", cpu: "8%", mem: "360 MB" },
+                { cmd: "rust-analyzer", cpu: "44%", mem: "1.8 GB" },
+                { cmd: "cargo test --workspace", cpu: "19%", mem: "620 MB" },
+                { cmd: "node mcp-filesystem", cpu: "3%", mem: "120 MB" }
+              ]
+            },
+            {
+              id: "opencode-api",
+              name: "opencode",
+              cwd: "~/repos/api-v2",
+              rexTag: "rex: agents/api",
+              procs: 9,
+              baseCpu: 41,
+              spikeCpu: 48,
+              baseMem: 1.9,
+              spikeMem: 2.1,
+              io: "0.5M/s",
+              fds: "84 FDs, 3 ports",
+              tree: [
+                { cmd: "opencode serve", cpu: "6%", mem: "280 MB" },
+                { cmd: "uv run pytest", cpu: "29%", mem: "1.2 GB" },
+                { cmd: "ruff server", cpu: "6%", mem: "420 MB" }
+              ]
+            },
+            {
+              id: "docker-db",
+              name: "docker-services",
+              cwd: "postgres + redis",
+              rexTag: "orbstack",
+              procs: 9,
+              baseCpu: 14,
+              spikeCpu: 18,
+              baseMem: 2.2,
+              spikeMem: 2.2,
+              io: "12M/s",
+              fds: "210 FDs, 6 ports",
+              tree: [
+                { cmd: "postgres:17-alpine", cpu: "9%", mem: "1.6 GB" },
+                { cmd: "redis-server", cpu: "5%", mem: "600 MB" }
+              ]
+            },
+            {
+              id: "rex-term",
+              name: "rex-client",
+              cwd: "12 active panes",
+              rexTag: "local mux",
+              procs: 19,
+              baseCpu: 11,
+              spikeCpu: 14,
+              baseMem: 1.4,
+              spikeMem: 1.4,
+              io: "0.1M/s",
+              fds: "96 FDs, 1 port",
+              tree: [
+                { cmd: "rex-gui (Metal 120fps)", cpu: "8%", mem: "980 MB" },
+                { cmd: "zsh (12 shells)", cpu: "3%", mem: "420 MB" }
+              ]
+            },
+            {
+              id: "browser-arc",
+              name: "browser",
+              cwd: "18 tabs",
+              rexTag: "idle",
+              procs: 26,
+              baseCpu: 3,
+              spikeCpu: 4,
+              baseMem: 5.4,
+              spikeMem: 5.4,
+              io: "0.0M/s",
+              fds: "312 FDs, 0 ports",
+              tree: [
+                { cmd: "Browser Main", cpu: "2%", mem: "1.1 GB" },
+                { cmd: "Renderer Workers (18)", cpu: "1%", mem: "4.3 GB" }
+              ]
+            }
+          ]
+        },
+
+        "linux-ml": {
+          id: "linux-ml",
+          name: "linux-ml",
+          osLabel: "Linux",
+          transportLabel: "tailscale 4ms",
+          hardware: "Ryzen 7 5800X3D + RX 6800 XT",
+          uptime: "up 14d 03h",
+          power: "268W",
+          baseWatts: 268,
+          defaultLens: "ml",
+          footerNote: "Linux /proc/pressure PSI + DRM fdinfo + hwmon active",
+          spikeIndex: 79,
+          spikeLabel: "Dataloader I/O stall (-01:40)",
+          extraCol: "VRAM",
+          tracks: [
+            { label: "CPU", values: generateSeries(120, i => Math.round(62 + Math.sin(i * 0.16) * 6 + (i >= 75 && i <= 84 ? (26 - Math.abs(79 - i) * 4) : 0))) },
+            { label: "Memory", values: generateSeries(120, i => Math.round(70 + Math.cos(i * 0.09) * 3 + (i >= 76 && i <= 83 ? 8 : 0))) },
+            { label: "GPU", values: generateSeries(120, i => Math.round(94 - (i >= 75 && i <= 84 ? (60 - Math.abs(79 - i) * 8) : Math.abs(Math.sin(i * 0.2)) * 4))) },
+            { label: "I/O", values: generateSeries(120, i => Math.round(16 + Math.sin(i * 0.22) * 5 + (i >= 75 && i <= 84 ? (68 - Math.abs(79 - i) * 10) : 0))) }
+          ],
+          workloads: [
+            {
+              id: "train-vision",
+              name: "train_eval.py",
+              cwd: "~/work/vision-ft",
+              rexTag: "rocm: gfx1030",
+              procs: 6,
+              baseCpu: 390,
+              spikeCpu: 680,
+              baseMem: 24.1,
+              spikeMem: 27.6,
+              io: "13.2G",
+              fds: "184 FDs, 1 port",
+              tree: [
+                { cmd: "python3 train_eval.py --bf16", cpu: "145%", mem: "14.2 GB" },
+                { cmd: "dataloader worker x4", cpu: "235%", mem: "9.4 GB" },
+                { cmd: "tensorboard", cpu: "10%", mem: "510 MB" }
+              ]
+            },
+            {
+              id: "vllm-local",
+              name: "vllm-serve",
+              cwd: "~/work/serve",
+              rexTag: "systemd",
+              procs: 5,
+              baseCpu: 48,
+              spikeCpu: 52,
+              baseMem: 11.4,
+              spikeMem: 11.4,
+              io: "1.8G",
+              fds: "92 FDs, 2 ports",
+              tree: [
+                { cmd: "vllm.entrypoints.api", cpu: "42%", mem: "10.8 GB" },
+                { cmd: "ray::worker", cpu: "6%", mem: "620 MB" }
+              ]
+            },
+            {
+              id: "cargo-build",
+              name: "cargo-watch",
+              cwd: "~/repos/baro",
+              rexTag: "rex: dev",
+              procs: 8,
+              baseCpu: 42,
+              spikeCpu: 44,
+              baseMem: 1.8,
+              spikeMem: 1.9,
+              io: "0.0G",
+              fds: "64 FDs, 0 ports",
+              tree: [
+                { cmd: "cargo check --all-targets", cpu: "18%", mem: "680 MB" },
+                { cmd: "rustc (16 jobs)", cpu: "24%", mem: "1.1 GB" }
+              ]
+            },
+            {
+              id: "rex-daemon",
+              name: "rex-server",
+              cwd: "6 persistent sessions",
+              rexTag: "daemon",
+              procs: 9,
+              baseCpu: 2,
+              spikeCpu: 2,
+              baseMem: 0.3,
+              spikeMem: 0.3,
+              io: "0.0G",
+              fds: "48 FDs, 2 ports",
+              tree: [
+                { cmd: "rex-server --daemon", cpu: "1%", mem: "180 MB" },
+                { cmd: "ssh-agent + shells", cpu: "1%", mem: "120 MB" }
+              ]
+            }
+          ]
+        },
+
+        "win-gaming": {
+          id: "win-gaming",
+          name: "win-gaming",
+          osLabel: "Windows",
+          transportLabel: "ssh 12ms",
+          hardware: "7800X3D + RTX 4080 Super",
+          uptime: "up 4h 22m",
+          power: "312W",
+          baseWatts: 312,
+          defaultLens: "gaming",
+          footerNote: "Intel PresentMonAPI2 + DXGI + NVML active",
+          spikeIndex: 97,
+          spikeLabel: "CPU-bound frame stutter (-00:55)",
+          extraCol: "VRAM",
+          tracks: [
+            { label: "CPU", values: generateSeries(120, i => Math.round(46 + Math.sin(i * 0.18) * 6 + (i >= 94 && i <= 100 ? (38 - Math.abs(97 - i) * 7) : 0))) },
+            { label: "Memory", values: generateSeries(120, i => Math.round(58 + Math.cos(i * 0.08) * 2)) },
+            { label: "Frametime", values: generateSeries(120, i => Math.round(24 + Math.sin(i * 0.21) * 4 + (i >= 94 && i <= 100 ? (64 - Math.abs(97 - i) * 12) : 0))) },
+            { label: "I/O", values: generateSeries(120, i => Math.round(9 + Math.abs(Math.sin(i * 0.15)) * 4 + (i >= 95 && i <= 99 ? 28 : 0))) }
+          ],
+          workloads: [
+            {
+              id: "cyberpunk",
+              name: "Cyberpunk2077.exe",
+              cwd: "DX12 Fullscreen",
+              rexTag: "PresentMon PID 18420",
+              procs: 3,
+              baseCpu: 44,
+              spikeCpu: 82,
+              baseMem: 12.6,
+              spikeMem: 13.1,
+              io: "11.4G",
+              fds: "340 handles",
+              tree: [
+                { cmd: "Cyberpunk2077.exe (Render)", cpu: "31%", mem: "11.9 GB" },
+                { cmd: "REDlauncher", cpu: "1%", mem: "220 MB" },
+                { cmd: "NVENC ShadowPlay", cpu: "12%", mem: "480 MB" }
+              ]
+            },
+            {
+              id: "discord",
+              name: "Discord.exe",
+              cwd: "Voice + Overlay",
+              rexTag: "background",
+              procs: 6,
+              baseCpu: 6,
+              spikeCpu: 14,
+              baseMem: 1.1,
+              spikeMem: 1.2,
+              io: "0.2G",
+              fds: "96 handles",
+              tree: [
+                { cmd: "Discord.exe (WebRTC)", cpu: "4%", mem: "720 MB" },
+                { cmd: "DiscordOverlay", cpu: "2%", mem: "380 MB" }
+              ]
+            },
+            {
+              id: "steam",
+              name: "steam.exe",
+              cwd: "Shader Pre-Cache",
+              rexTag: "client",
+              procs: 5,
+              baseCpu: 3,
+              spikeCpu: 19,
+              baseMem: 0.7,
+              spikeMem: 0.9,
+              io: "0.1G",
+              fds: "78 handles",
+              tree: [
+                { cmd: "steam.exe", cpu: "2%", mem: "490 MB" },
+                { cmd: "steamwebhelper", cpu: "1%", mem: "230 MB" }
+              ]
+            }
+          ]
+        }
+      };
+
+      const state = {
+        view: "gui",
+        hostId: "mbp-m4",
+        lensId: "agents",
+        railCollapsed: false,
+        cursor: 119,
+        paused: false,
+        hoverFrozen: false,
+        selectedWorkloadId: null,
+        inspectorOpen: false,
+        killConfirmArmed: false,
+        terminatedIds: new Set(),
+        tuiWidth: "full",
+        hudCorner: "left",
+        hudStutter: false,
+        paletteSel: 0
+      };
+
+      const $ = id => document.getElementById(id);
+
+      // Theme handling (Modern Web Guidance compliant two-state toggle)
+      function getSystemScheme() {
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+
+      function getRenderedScheme() {
+        try {
+          const stored = localStorage.getItem("color-scheme");
+          if (stored === "dark" || stored === "light") return stored;
+        } catch {}
+        return getSystemScheme();
+      }
+
+      function syncThemeButton() {
+        const current = getRenderedScheme();
+        $("themeToggleLabel").textContent = current === "dark" ? "Switch to Daylight" : "Switch to Dark";
+      }
+
+      function toggleColorScheme() {
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        const rendered = getRenderedScheme();
+        const target = rendered === "dark" ? "light" : "dark";
+        const system = getSystemScheme();
+        try {
+          if (target !== system) {
+            localStorage.setItem("color-scheme", target);
+            meta.content = target;
+          } else {
+            localStorage.removeItem("color-scheme");
+            meta.content = "light dark";
+          }
+        } catch {
+          meta.content = target;
+        }
+        syncThemeButton();
+      }
+
+      window.addEventListener("storage", (e) => {
+        if (e.key === "color-scheme") {
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          meta.content = e.newValue ?? "light dark";
+          syncThemeButton();
+        }
+      });
+
+      // Build current snapshot view-model for active host + cursor + lens
+      function getHost() {
+        return HOSTS[state.hostId];
+      }
+
+      function formatOffsetSeconds(idx) {
+        const delta = Math.round((119 - idx) * 2.5);
+        if (delta <= 0) return "Live";
+        const m = String(Math.floor(delta / 60)).padStart(2, "0");
+        const s = String(delta % 60).padStart(2, "0");
+        return `-${m}:${s}`;
+      }
+
+      function computeFrameData(host, idx, lensId) {
+        const t = host.tracks;
+        const cpu = t[0].values[idx];
+        const mem = t[1].values[idx];
+        const gpu = t[2].values[idx];
+        const io = t[3].values[idx];
+        const effectiveLens = lensId === "auto" ? host.defaultLens : lensId;
+
+        let anomaly = null;
+        let verdictState = "healthy";
+        let verdictText = "Healthy";
+
+        if (host.id === "mbp-m4") {
+          const pressure = Math.max(8, Math.round((mem - 45) * 1.9));
+          if (pressure >= 60) {
+            verdictState = "pressure";
+            verdictText = "Memory pressured";
+            anomaly = {
+              state: "pressure",
+              title: "Unified memory pressure spike",
+              detail: `Compressed 16.8G, Swap 3.4G, Pageouts 48 MB/s from codex`
+            };
+          }
+          const sub = [
+            {
+              name: "CPU",
+              pct: cpu,
+              headroom: 88,
+              primary: `${cpu}%`,
+              state: cpu > 80 ? "pressure" : "healthy",
+              context: `P-cores ${Math.min(99, cpu + 12)}%  E-cores ${Math.max(10, cpu - 16)}%  ${54 + Math.round(cpu * 0.22)}C  no throttle`,
+              series: t[0].values
+            },
+            {
+              name: "Memory",
+              pct: mem,
+              headroom: 80,
+              primary: `${mem}%`,
+              state: pressure >= 60 ? "pressure" : "healthy",
+              context: pressure >= 60
+                ? `Pressure ${pressure}%  Compressed 16.8G  Swap 3.4G  pageouts active`
+                : `Pressure ${pressure}%  Compressed 9.2G  Swap 0.4G  no pageouts`,
+              series: t[1].values
+            },
+            {
+              name: "GPU / ANE",
+              pct: gpu,
+              headroom: 85,
+              primary: `${gpu}%`,
+              state: "healthy",
+              context: `GPU ${(gpu * 0.42).toFixed(1)}W  ANE 2.1W  54C  DRAM 42 GB/s`,
+              series: t[2].values
+            },
+            {
+              name: "Storage",
+              pct: io,
+              headroom: 75,
+              primary: `${io}%`,
+              state: io > 35 ? "pressure" : "healthy",
+              context: io > 35 ? `R 410M/s  W 890M/s  1.9ms wait (swap burst)` : `R 120M/s  W 45M/s  0.2ms wait`,
+              series: t[3].values
+            },
+            {
+              name: "Network",
+              pct: 12,
+              headroom: 90,
+              primary: "9.6M",
+              state: "healthy",
+              context: "Rx 8.4 Mbps  Tx 1.2 Mbps  0 drops",
+              series: generateSeries(120, k => 10 + Math.sin(k * 0.2) * 3)
+            }
+          ];
+          const ribbonMeta = [
+            { label: "CPU", val: `${cpu}%`, note: cpu > 80 ? "elevated" : "no stall", state: cpu > 80 ? "pressure" : "healthy" },
+            { label: "Memory", val: `${mem}%`, note: `${pressure}% press`, state: pressure >= 60 ? "pressure" : "healthy" },
+            { label: "GPU", val: `${gpu}%`, note: `${(gpu * 0.42).toFixed(0)}W 54C`, state: "healthy" },
+            { label: "I/O", val: `${io}%`, note: io > 35 ? "1.9ms wait" : "0.2ms wait", state: io > 35 ? "pressure" : "healthy" }
+          ];
+          return { effectiveLens, verdictState, verdictText, anomaly, sub, ribbonMeta };
+        }
+
+        if (host.id === "linux-ml") {
+          const ioPsiSome = Math.max(0, Math.round((io - 24) * 0.85));
+          const ioPsiFull = io > 50 ? Math.round((io - 50) * 0.4) : 0;
+          if (io > 45 && gpu < 65) {
+            verdictState = "stall";
+            verdictText = "Dataloader stall";
+            anomaly = {
+              state: "stall",
+              title: "Dataloader I/O starvation detected",
+              detail: `I/O PSI ${ioPsiSome}% some / ${ioPsiFull}% full while RX 6800 XT dipped to ${gpu}%`
+            };
+          }
+          const sub = [
+            {
+              name: "CPU",
+              pct: cpu,
+              headroom: 88,
+              primary: `${cpu}%`,
+              state: cpu > 82 ? "pressure" : "healthy",
+              context: `5800X3D 8C/16T  ${cpu > 82 ? "14% some PSI" : "0.0% PSI"}  ${58 + Math.round(cpu * 0.2)}C`,
+              series: t[0].values
+            },
+            {
+              name: "Memory",
+              pct: mem,
+              headroom: 85,
+              primary: `${mem}%`,
+              state: "healthy",
+              context: `Anon 41.2G  Cache 18.4G  ${io > 45 ? "6% some PSI" : "0% PSI"}  OOM safe`,
+              series: t[1].values
+            },
+            {
+              name: "GPU 0",
+              pct: gpu,
+              headroom: 96,
+              primary: `${gpu}%`,
+              state: gpu < 65 ? "pressure" : "healthy",
+              context: `RX 6800 XT  VRAM 15.0/16G  ${Math.round(95 + gpu * 1.35)}W  ${58 + Math.round(gpu * 0.2)}C junc  ${gpu < 65 ? "starved" : "no throttle"}`,
+              series: t[2].values
+            },
+            {
+              name: "Storage",
+              pct: io,
+              headroom: 70,
+              primary: `${io}%`,
+              state: io > 50 ? "stall" : io > 32 ? "pressure" : "healthy",
+              context: io > 50
+                ? `nvme0 R 2.8G/s  4.6ms wait  PSI ${ioPsiSome}% some / ${ioPsiFull}% full`
+                : `nvme0 R 640M/s  W 88M/s  0.3ms wait  0.0% PSI`,
+              series: t[3].values
+            },
+            {
+              name: "Network",
+              pct: 8,
+              headroom: 90,
+              primary: "14M",
+              state: "healthy",
+              context: "Rx 12.1 Mbps  Tx 1.9 Mbps  0 retransmits",
+              series: generateSeries(120, k => 8 + Math.cos(k * 0.17) * 2)
+            }
+          ];
+          const ribbonMeta = [
+            { label: "CPU", val: `${cpu}%`, note: cpu > 82 ? "14% psi" : "0.0% psi", state: cpu > 82 ? "pressure" : "healthy" },
+            { label: "Memory", val: `${mem}%`, note: "0% full", state: "healthy" },
+            { label: "GPU", val: `${gpu}%`, note: gpu < 65 ? "starved" : `${Math.round(95 + gpu * 1.35)}W 76C`, state: gpu < 65 ? "pressure" : "healthy" },
+            { label: "I/O", val: `${io}%`, note: io > 50 ? `${ioPsiFull}% full` : "0.0% psi", state: io > 50 ? "stall" : "healthy" }
+          ];
+          return { effectiveLens, verdictState, verdictText, anomaly, sub, ribbonMeta };
+        }
+
+        // win-gaming
+        const ftMs = Number((6.2 + (gpu / 100) * 17.5).toFixed(1));
+        const gpuBusyMs = Number((6.7 + (cpu > 70 ? 0.5 : 0.2)).toFixed(1));
+        const onePctLow = Math.max(38, Math.round(1000 / (ftMs * 1.15)));
+        const stutter = ftMs > 13.0;
+        if (stutter) {
+          verdictState = "stall";
+          verdictText = "CPU-bound stutter";
+          anomaly = {
+            state: "stall",
+            title: "CPU-bound frame pacing spike",
+            detail: `Frametime ${ftMs} ms (1% low ${onePctLow} fps) while GPU Busy stayed at ${gpuBusyMs} ms`
+          };
+        }
+        const sub = [
+          {
+            name: "Frametime",
+            pct: Math.min(98, Math.round((ftMs / 24) * 100)),
+            headroom: 69,
+            primary: `${ftMs} ms`,
+            state: stutter ? "stall" : "healthy",
+            context: `1% low ${onePctLow} fps  0.1% low ${Math.max(31, onePctLow - 12)} fps  GPU busy ${gpuBusyMs} ms`,
+            series: t[2].values
+          },
+          {
+            name: "GPU",
+            pct: stutter ? 61 : 88,
+            headroom: 95,
+            primary: stutter ? "61%" : "88%",
+            state: "healthy",
+            context: `RTX 4080S  VRAM 11.7/16G  224W  68C core / 79C hotspot  no throttle`,
+            series: generateSeries(120, k => 86 + Math.sin(k * 0.2) * 3)
+          },
+          {
+            name: "CPU",
+            pct: cpu,
+            headroom: 85,
+            primary: `${cpu}%`,
+            state: cpu > 74 ? "stall" : "healthy",
+            context: `7800X3D  64C pkg  5.05 GHz boost  ${cpu > 74 ? "main thread saturated" : "headroom ok"}`,
+            series: t[0].values
+          },
+          {
+            name: "Memory",
+            pct: mem,
+            headroom: 85,
+            primary: `${mem}%`,
+            state: "healthy",
+            context: `18.6 / 32 GB committed  DirectStorage active`,
+            series: t[1].values
+          },
+          {
+            name: "Storage",
+            pct: io,
+            headroom: 80,
+            primary: `${io}%`,
+            state: io > 30 ? "pressure" : "healthy",
+            context: io > 30 ? "NVMe asset stream burst  1.2ms queue" : "NVMe 240M/s  0.1ms queue",
+            series: t[3].values
+          }
+        ];
+        const ribbonMeta = [
+          { label: "CPU", val: `${cpu}%`, note: cpu > 74 ? "thread bound" : "64C ok", state: cpu > 74 ? "stall" : "healthy" },
+          { label: "Memory", val: `${mem}%`, note: "18.6G/32G", state: "healthy" },
+          { label: "Frametime", val: `${ftMs}ms`, note: `${onePctLow} 1% low`, state: stutter ? "stall" : "healthy" },
+          { label: "I/O", val: `${io}%`, note: io > 30 ? "asset burst" : "0.1ms", state: io > 30 ? "pressure" : "healthy" }
+        ];
+        return { effectiveLens, verdictState, verdictText, anomaly, sub, ribbonMeta };
+      }
+
+      function buildSparkPath(values, upToIdx, w, h) {
+        const slice = values.slice(0, upToIdx + 1);
+        const n = values.length;
+        const max = Math.max(100, ...values);
+        const pts = slice.map((v, i) => {
+          const x = (i / (n - 1)) * w;
+          const y = h - 2 - ((v / max) * (h - 4));
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        });
+        return pts.length > 1 ? `M ${pts.join(" L ")}` : `M 0,${h - 2} L 2,${h - 2}`;
+      }
+
+      function renderRibbonTracks(host, frame) {
+        const w = 600, h = 20;
+        host.tracks.forEach((track, i) => {
+          const svg = $(`ribSvg${i}`);
+          const values = track.values;
+          const pathD = buildSparkPath(values, values.length - 1, w, h);
+          const cursorX = (state.cursor / (values.length - 1)) * w;
+
+          // Build subtle threshold highlight segments where spikes happened
+          let segs = "";
+          values.forEach((v, k) => {
+            if (k === 0) return;
+            const hot = (host.id === "linux-ml" && i === 3 && v > 48) ||
+                        (host.id === "win-gaming" && i === 2 && v > 55);
+            const warm = !hot && ((i === 1 && host.id === "mbp-m4" && v > 70) ||
+                                  (i === 0 && v > 78) ||
+                                  (host.id === "linux-ml" && i === 2 && v < 65));
+            if (hot || warm) {
+              const x1 = ((k - 1) / (values.length - 1)) * w;
+              const y1 = h - 2 - ((values[k - 1] / 100) * (h - 4));
+              const x2 = (k / (values.length - 1)) * w;
+              const y2 = h - 2 - ((v / 100) * (h - 4));
+              const stroke = hot ? "var(--status-stall)" : "var(--status-pressure)";
+              segs += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="2" stroke-linecap="round"/>`;
+            }
+          });
+
+          svg.innerHTML = `
+            <line x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}" stroke="var(--track-empty)" stroke-width="1"/>
+            <path d="${pathD}" fill="none" stroke="var(--accent)" stroke-width="1.4" stroke-opacity="0.72"/>
+            ${segs}
+            <line x1="${cursorX.toFixed(1)}" y1="0" x2="${cursorX.toFixed(1)}" y2="${h}" stroke="var(--accent)" stroke-width="1.5"/>
+          `;
+
+          const meta = frame.ribbonMeta[i];
+          $(`ribLabel${i}`).textContent = meta.label;
+          $(`ribVal${i}`).textContent = meta.val;
+          const noteEl = $(`ribNote${i}`);
+          noteEl.textContent = meta.note;
+          noteEl.dataset.state = meta.state;
+        });
+      }
+
+      function getHostWatts(host, idx) {
+        const cpu = host.tracks[0].values[idx];
+        const gpu = host.tracks[2].values[idx];
+        if (host.id === "mbp-m4") return Math.round(18 + cpu * 0.48 + gpu * 0.42);
+        if (host.id === "linux-ml") return Math.round(92 + cpu * 0.65 + gpu * 1.35);
+        return Math.round(115 + cpu * 0.9 + gpu * 4.2);
+      }
+
+      function renderLeftRail() {
+        const hostList = $("hostList");
+        hostList.innerHTML = Object.values(HOSTS).map(h => {
+          const idx = h.id === state.hostId ? state.cursor : 119;
+          const f = computeFrameData(h, idx, state.lensId);
+          const watts = getHostWatts(h, idx);
+          return `
+            <button type="button" class="rail-item" data-host-id="${h.id}" aria-current="${h.id === state.hostId}">
+              <span class="rail-item-main">
+                <span class="status-dot" data-state="${f.verdictState}"></span>
+                <span class="rail-item-stack">
+                  <span class="rail-item-label">${h.name}</span>
+                  <span class="rail-item-meta">${h.transportLabel}</span>
+                </span>
+              </span>
+              <span class="rail-item-right">${watts}W</span>
+            </button>
+          `;
+        }).join("");
+
+        hostList.querySelectorAll("[data-host-id]").forEach(btn => {
+          btn.addEventListener("click", () => selectHost(btn.dataset.hostId));
+        });
+
+        const lensList = $("lensList");
+        const activeHost = getHost();
+        lensList.innerHTML = LENSES.map(l => {
+          const isEffective = state.lensId === "auto" && l.id === activeHost.defaultLens;
+          return `
+            <button type="button" class="rail-item" data-lens-id="${l.id}" aria-current="${l.id === state.lensId}">
+              <span class="rail-item-main">
+                <span class="kbd">${l.key}</span>
+                <span class="rail-item-label">${l.label}</span>
+              </span>
+              <span class="rail-item-sub">${isEffective ? "Active" : ""}</span>
+            </button>
+          `;
+        }).join("");
+
+        lensList.querySelectorAll("[data-lens-id]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.lensId = btn.dataset.lensId;
+            renderAll();
+          });
+        });
+      }
+
+      function getWorkloadRows(host, idx, frame) {
+        const isSpikeWindow = Math.abs(idx - host.spikeIndex) <= 4;
+        const factor = isSpikeWindow ? Math.max(0, 1 - Math.abs(idx - host.spikeIndex) * 0.2) : 0;
+
+        return host.workloads
+          .filter(w => !state.terminatedIds.has(w.id))
+          .map(w => {
+            const cpu = Math.round(w.baseCpu + (w.spikeCpu - w.baseCpu) * factor);
+            const mem = Number((w.baseMem + (w.spikeMem - w.baseMem) * factor).toFixed(1));
+            let bucket = "Idle";
+            if (factor > 0.35 && (w.id === "codex-web" || w.id === "train-vision" || w.id === "cyberpunk")) {
+              bucket = frame.verdictState === "stall" ? "Pressured" : "Pressured";
+            } else if (cpu >= 10) {
+              bucket = "Active";
+            }
+            return { ...w, cpu, mem, bucket };
+          });
+      }
+
+      function renderWorkloads(host, frame) {
+        $("wlExtraColHead").textContent = host.extraCol;
+        const rows = getWorkloadRows(host, state.cursor, frame);
+
+        const groups = ["Pressured", "Active", "Idle"];
+        const body = $("workloadsBody");
+        let html = "";
+
+        groups.forEach(group => {
+          const items = rows.filter(r => r.bucket === group);
+          if (items.length === 0) return;
+
+          html += `
+            <div class="attention-label">
+              <span class="status-dot" data-state="${group === "Pressured" ? frame.verdictState : "healthy"}" style="${group === "Idle" ? "opacity:0.35;" : ""}"></span>
+              <span>${group}</span>
+            </div>
+          `;
+
+          items.forEach(w => {
+            const selected = w.id === state.selectedWorkloadId;
+            const warnClass = group === "Pressured" ? (frame.verdictState === "stall" ? "crit" : "warn") : "";
+            html += `
+              <button type="button" class="workload-row" data-wl-id="${w.id}" aria-selected="${selected}">
+                <span class="wl-name-cell">
+                  <span class="wl-name">${w.name}</span>
+                  <span class="wl-tag" data-state="${group === "Pressured" ? frame.verdictState : "healthy"}">${w.rexTag}</span>
+                </span>
+                <span class="wl-cwd">${w.cwd}</span>
+                <span class="wl-num muted">${w.procs}</span>
+                <span class="wl-num ${warnClass}">${w.cpu}%</span>
+                <span class="wl-num ${warnClass}">${w.mem.toFixed(1)}G</span>
+                <span class="wl-num muted">${w.io}</span>
+              </button>
+            `;
+          });
+        });
+
+        body.innerHTML = html;
+
+        body.querySelectorAll("[data-wl-id]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.selectedWorkloadId = btn.dataset.wlId;
+            state.inspectorOpen = true;
+            state.killConfirmArmed = false;
+            renderAll();
+          });
+        });
+      }
+
+      function renderInspector(host, frame) {
+        const drawer = $("inspectorDrawer");
+        if (!state.inspectorOpen || !state.selectedWorkloadId) {
+          drawer.hidden = true;
+          return;
+        }
+        const rows = getWorkloadRows(host, state.cursor, frame);
+        const wl = rows.find(r => r.id === state.selectedWorkloadId);
+        if (!wl) {
+          drawer.hidden = true;
+          return;
+        }
+        drawer.hidden = false;
+        $("inspTitle").textContent = wl.name;
+        $("inspCwd").textContent = wl.cwd;
+        $("inspKv").innerHTML = `
+          <div><div class="kv-label">State</div><div class="kv-value">${wl.bucket}</div></div>
+          <div><div class="kv-label">Processes</div><div class="kv-value">${wl.procs}</div></div>
+          <div><div class="kv-label">Aggregate CPU</div><div class="kv-value">${wl.cpu}%</div></div>
+          <div><div class="kv-label">Physical footprint</div><div class="kv-value">${wl.mem.toFixed(1)} GB</div></div>
+          <div><div class="kv-label">Handles</div><div class="kv-value">${wl.fds}</div></div>
+          <div><div class="kv-label">Session</div><div class="kv-value">${wl.rexTag}</div></div>
+        `;
+        $("inspTree").innerHTML = wl.tree.map(n => `
+          <div class="tree-node">
+            <span class="tree-node-name">${n.cmd}</span>
+            <span class="tree-node-stat">${n.cpu}  ${n.mem}</span>
+          </div>
+        `).join("");
+
+        const killBtn = $("killTreeBtn");
+        killBtn.textContent = state.killConfirmArmed
+          ? `Confirm terminate (${wl.procs} procs)`
+          : "Terminate workload tree";
+      }
+
+      function renderSubsystems(frame) {
+        $("subsystemsList").innerHTML = frame.sub.map(s => {
+          const d = buildSparkPath(s.series, state.cursor, 84, 18);
+          return `
+            <div class="subsystem-row">
+              <span class="sub-name">${s.name}</span>
+              <div class="bullet-track">
+                <div class="bullet-fill" data-state="${s.state}" style="width:${Math.max(2, Math.min(100, s.pct))}%"></div>
+                <div class="bullet-marker" style="left:${s.headroom}%"></div>
+              </div>
+              <span class="sub-primary">${s.primary}</span>
+              <span class="sub-context" data-state="${s.state}">${s.context}</span>
+              <svg class="sub-spark" viewBox="0 0 84 18" preserveAspectRatio="none">
+                <path d="${d}" fill="none" stroke="${s.state === "stall" ? "var(--status-stall)" : s.state === "pressure" ? "var(--status-pressure)" : "var(--accent)"}" stroke-width="1.35"/>
+              </svg>
+            </div>
+          `;
+        }).join("");
+      }
+
+      function renderTui(host, frame) {
+        const activeName = APP_NAME;
+        const split = state.tuiWidth === "split";
+        $("tuiFrame").dataset.width = state.tuiWidth;
+        $("tuiWindowTitle").textContent = `${activeName} --host ${host.name}`;
+        $("tuiSizeLabel").textContent = split ? "68 x 26" : "110 x 32";
+
+        const offsetLabel = formatOffsetSeconds(state.cursor);
+        const verdictColor = frame.verdictState === "stall" ? "t-crit" : frame.verdictState === "pressure" ? "t-warn" : "t-ok";
+        const bar = pct => {
+          const width = split ? 10 : 16;
+          const fill = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
+          return `[${"█".repeat(fill)}${"░".repeat(width - fill)}]`;
+        };
+        const spark = arr => {
+          const glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+          const slice = arr.slice(Math.max(0, state.cursor - (split ? 8 : 24)), state.cursor + 1);
+          return slice.map(v => glyphs[Math.min(7, Math.floor((v / 100) * 7.99))]).join("");
+        };
+
+        const rows = getWorkloadRows(host, state.cursor, frame);
+        const divider = "─".repeat(split ? 64 : 104);
+
+        const lines = [];
+        if (split) {
+          lines.push(`<span class="t-bold">${activeName}</span>  <span class="t-accent">${host.name}</span>   ${host.power.padEnd(11)} <span class="${verdictColor}">● ${frame.verdictText}</span>   <span class="t-muted">${offsetLabel}</span>`);
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          frame.sub.slice(0, 4).forEach(s => {
+            const c = s.state === "stall" ? "t-crit" : s.state === "pressure" ? "t-warn" : "t-accent";
+            lines.push(`${s.name.padEnd(10)} ${s.primary.padStart(7)}  <span class="${c}">${bar(s.pct)}</span>  <span class="t-muted">${spark(s.series)}</span>`);
+          });
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          lines.push(`<span class="t-muted">${"Workload".padEnd(24)} ${"Procs".padStart(5)} ${"CPU".padStart(7)} ${"Mem".padStart(8)}</span>`);
+          rows.slice(0, 6).forEach(w => {
+            const c = w.bucket === "Pressured" ? (frame.verdictState === "stall" ? "t-crit" : "t-warn") : "";
+            lines.push(`<span class="${c}">${w.name.padEnd(24)}</span> ${String(w.procs).padStart(5)} <span class="${c}">${(w.cpu + "%").padStart(7)}</span> ${(w.mem.toFixed(1) + "G").padStart(8)}`);
+          });
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          lines.push(`<span class="t-muted">[1-4] Lens   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
+        } else {
+          const lensLabel = LENSES.find(l => l.id === frame.effectiveLens)?.label ?? "Auto";
+          lines.push(`<span class="t-bold">${activeName}</span>  <span class="t-accent">${host.name}</span>   ${host.uptime.padEnd(12)} ${host.power.padEnd(14)} ${lensLabel.padEnd(18)} <span class="${verdictColor}">● ${frame.verdictText}</span>   <span class="t-muted">${offsetLabel}</span>`);
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          frame.sub.forEach(s => {
+            const c = s.state === "stall" ? "t-crit" : s.state === "pressure" ? "t-warn" : "t-accent";
+            lines.push(`${s.name.padEnd(10)} ${s.primary.padStart(7)}  <span class="${c}">${bar(s.pct)}</span>  <span class="t-muted">${spark(s.series)}</span>  <span class="${s.state === "healthy" ? "t-muted" : c}">${s.context}</span>`);
+          });
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          lines.push(`<span class="t-muted">${"Workload".padEnd(22)} ${"Directory".padEnd(26)} ${"Procs".padStart(6)} ${"CPU".padStart(8)} ${"Memory".padStart(9)} ${host.extraCol.padStart(9)}</span>`);
+          ["Pressured", "Active", "Idle"].forEach(group => {
+            const groupItems = rows.filter(r => r.bucket === group);
+            if (!groupItems.length) return;
+            const gc = group === "Pressured" ? verdictColor : "t-muted";
+            lines.push(`<span class="${gc}"> ${group}</span>`);
+            groupItems.forEach(w => {
+              const c = group === "Pressured" ? verdictColor : "";
+              lines.push(`  ▸ <span class="${c}">${w.name.padEnd(19)}</span> <span class="t-muted">${w.cwd.padEnd(26)}</span> ${String(w.procs).padStart(6)} <span class="${c}">${(w.cpu + "%").padStart(8)}</span> ${(w.mem.toFixed(1) + "G").padStart(9)} ${w.io.padStart(9)}`);
+            });
+          });
+          lines.push(`<span class="t-dim">${divider}</span>`);
+          lines.push(`<span class="t-muted">[1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
+        }
+
+        $("tuiCanvas").innerHTML = lines.join("\n");
+      }
+
+      function renderHud() {
+        $("hudBrandLabel").textContent = APP_NAME;
+        $("hudOverlay").dataset.corner = state.hudCorner;
+        if (state.hudStutter) {
+          $("hudFt").textContent = "21.4 ms";
+          $("hudFt").dataset.state = "stall";
+          $("hudLow").textContent = "47 fps";
+          $("hudLow").dataset.state = "stall";
+          $("hudGpuBusy").textContent = "7.2 ms";
+          $("hudGpuBusy").dataset.state = "";
+          $("hudLimit").textContent = "CPU bound";
+          $("hudLimit").dataset.state = "pressure";
+        } else {
+          $("hudFt").textContent = "8.1 ms";
+          $("hudFt").dataset.state = "";
+          $("hudLow").textContent = "108 fps";
+          $("hudLow").dataset.state = "";
+          $("hudGpuBusy").textContent = "6.9 ms";
+          $("hudGpuBusy").dataset.state = "";
+          $("hudLimit").textContent = "None";
+          $("hudLimit").dataset.state = "";
+        }
+      }
+
+      function renderAll() {
+        const host = getHost();
+        const frame = computeFrameData(host, state.cursor, state.lensId);
+        const watts = getHostWatts(host, state.cursor);
+        const powerText = host.id === "mbp-m4" ? `${watts}W (1h50m)` : `${watts}W`;
+
+        $("guiBrandName").textContent = APP_NAME;
+        $("guiTitleHost").textContent = `${host.name} (${host.transportLabel})`;
+
+        $("appBody").classList.toggle("rail-collapsed", state.railCollapsed);
+
+        $("wsHostName").textContent = host.name;
+        $("wsTransport").textContent = host.transportLabel;
+        $("wsHardware").textContent = host.hardware;
+        $("wsUptime").textContent = host.uptime;
+        $("wsPower").textContent = powerText;
+        $("footerModeLabel").textContent = host.footerNote;
+
+        $("verdictBadge").dataset.state = frame.verdictState;
+        $("verdictDot").dataset.state = frame.verdictState;
+        $("verdictText").textContent = frame.verdictText;
+
+        const isLive = state.cursor === 119 && !state.paused;
+        const offsetText = formatOffsetSeconds(state.cursor);
+        $("scrubBadge").textContent = isLive ? "Live" : `Paused ${offsetText}`;
+        $("scrubBadge").dataset.scrubbed = String(!isLive);
+        $("axisRightLabel").textContent = isLive ? "Live" : offsetText;
+        $("pauseBtn").textContent = state.paused ? "Resume" : "Pause";
+        $("returnLiveBtn").hidden = isLive;
+        $("jumpSpikeBtn").textContent = host.spikeLabel;
+
+        const lensObj = LENSES.find(l => l.id === frame.effectiveLens);
+        $("activeLensSubtitle").textContent = state.lensId === "auto"
+          ? `Auto (${lensObj.label} lens)`
+          : `${lensObj.label} lens`;
+
+        const banner = $("anomalyBanner");
+        if (frame.anomaly) {
+          banner.hidden = false;
+          banner.dataset.state = frame.anomaly.state;
+          $("anomalyDot").dataset.state = frame.anomaly.state;
+          $("anomalyTitle").textContent = frame.anomaly.title;
+          $("anomalyDetail").textContent = frame.anomaly.detail;
+          $("anomalyTime").textContent = offsetText;
+        } else {
+          banner.hidden = true;
+        }
+
+        renderLeftRail();
+        renderRibbonTracks(host, frame);
+        renderSubsystems(frame);
+        renderWorkloads(host, frame);
+        renderInspector(host, frame);
+        renderTui(host, frame);
+        renderHud();
+      }
+
+      function selectHost(hostId) {
+        state.hostId = hostId;
+        state.lensId = HOSTS[hostId].defaultLens;
+        state.cursor = 119;
+        state.paused = false;
+        state.selectedWorkloadId = null;
+        state.inspectorOpen = false;
+        state.killConfirmArmed = false;
+        renderAll();
+      }
+
+      // View Switching
+      document.querySelectorAll("[data-view-btn]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.view = btn.dataset.viewBtn;
+          document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+          $("view-gui").hidden = state.view !== "gui";
+          $("view-tui").hidden = state.view !== "tui";
+          $("view-hud").hidden = state.view !== "hud";
+        });
+      });
+
+      $("themeToggleBtn").addEventListener("click", toggleColorScheme);
+
+      $("railToggleBtn").addEventListener("click", () => {
+        state.railCollapsed = !state.railCollapsed;
+        renderAll();
+      });
+
+      $("pauseBtn").addEventListener("click", () => {
+        state.paused = !state.paused;
+        renderAll();
+      });
+
+      $("returnLiveBtn").addEventListener("click", () => {
+        state.cursor = 119;
+        state.paused = false;
+        renderAll();
+      });
+
+      $("jumpSpikeBtn").addEventListener("click", () => {
+        state.cursor = getHost().spikeIndex;
+        state.paused = true;
+        renderAll();
+      });
+
+      // Ribbon Pointer Scrubbing
+      let scrubbing = false;
+      function scrubFromPointer(e) {
+        const rect = $("ribSvg0").getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        state.cursor = Math.round(rel * 119);
+        state.paused = state.cursor < 119;
+        renderAll();
+      }
+
+      $("ribbonGrid").addEventListener("pointerdown", e => {
+        scrubbing = true;
+        $("ribbonGrid").setPointerCapture(e.pointerId);
+        scrubFromPointer(e);
+      });
+
+      $("ribbonGrid").addEventListener("pointermove", e => {
+        if (scrubbing) scrubFromPointer(e);
+      });
+
+      $("ribbonGrid").addEventListener("pointerup", () => {
+        scrubbing = false;
+      });
+
+      // Hover-Freeze on Workloads
+      $("workloadsBody").addEventListener("mouseenter", () => {
+        state.hoverFrozen = true;
+        $("freezePill").dataset.frozen = "true";
+        $("freezePill").textContent = "Order frozen";
+      });
+
+      $("workloadsBody").addEventListener("mouseleave", () => {
+        state.hoverFrozen = false;
+        $("freezePill").dataset.frozen = "false";
+        $("freezePill").textContent = "Hover to freeze order";
+      });
+
+      // Inspector Controls
+      $("closeInspectorBtn").addEventListener("click", () => {
+        state.inspectorOpen = false;
+        state.killConfirmArmed = false;
+        renderAll();
+      });
+
+      $("killTreeBtn").addEventListener("click", () => {
+        if (!state.killConfirmArmed) {
+          state.killConfirmArmed = true;
+          renderInspector(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+          return;
+        }
+        state.terminatedIds.add(state.selectedWorkloadId);
+        state.inspectorOpen = false;
+        state.selectedWorkloadId = null;
+        state.killConfirmArmed = false;
+        renderAll();
+      });
+
+      // TUI Controls
+      document.querySelectorAll("[data-tui-width]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.tuiWidth = btn.dataset.tuiWidth;
+          document.querySelectorAll("[data-tui-width]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+          renderTui(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      });
+
+      $("tuiSpikeBtn").addEventListener("click", () => {
+        state.cursor = getHost().spikeIndex;
+        state.paused = true;
+        renderAll();
+      });
+
+      $("tuiLiveBtn").addEventListener("click", () => {
+        state.cursor = 119;
+        state.paused = false;
+        renderAll();
+      });
+
+      // Gaming HUD Controls
+      $("hudStutterBtn").addEventListener("click", () => {
+        state.hudStutter = !state.hudStutter;
+        $("hudStutterBtn").textContent = state.hudStutter ? "Clear CPU stutter" : "Simulate CPU-bound stutter";
+        renderHud();
+      });
+
+      $("hudCornerBtn").addEventListener("click", () => {
+        state.hudCorner = state.hudCorner === "left" ? "right" : "left";
+        renderHud();
+      });
+
+      // Command Palette (<dialog>)
+      const palette = $("palette");
+      const paletteInput = $("paletteInput");
+      const paletteList = $("paletteList");
+
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e, dlg) => {
+          const r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+          let pressedOutside = false;
+          dlg.addEventListener("pointerdown", e => { pressedOutside = outside(e, dlg); });
+          dlg.addEventListener("pointerup", e => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+        }
+      }
+
+      function getPaletteCommands() {
+        return [
+          { group: "Host", label: "Switch to mbp-m4 (macOS Agents)", run: () => selectHost("mbp-m4") },
+          { group: "Host", label: "Switch to linux-ml (Ryzen + RX 6800 XT)", run: () => selectHost("linux-ml") },
+          { group: "Host", label: "Switch to win-gaming (7800X3D + 4080S)", run: () => selectHost("win-gaming") },
+          { group: "Lens", label: "Auto lens (1)", run: () => { state.lensId = "auto"; renderAll(); } },
+          { group: "Lens", label: "Agents lens (2)", run: () => { state.lensId = "agents"; renderAll(); } },
+          { group: "Lens", label: "ML & Compute lens (3)", run: () => { state.lensId = "ml"; renderAll(); } },
+          { group: "Lens", label: "Gaming lens (4)", run: () => { state.lensId = "gaming"; renderAll(); } },
+          { group: "Timeline", label: `Inspect spike: ${getHost().spikeLabel}`, run: () => { state.cursor = getHost().spikeIndex; state.paused = true; renderAll(); } },
+          { group: "Timeline", label: "Return to live stream", run: () => { state.cursor = 119; state.paused = false; renderAll(); } },
+          { group: "Appearance", label: "Toggle Dark / Daylight theme", run: () => toggleColorScheme() },
+          { group: "Appearance", label: "Toggle host sidebar", run: () => { state.railCollapsed = !state.railCollapsed; renderAll(); } }
+        ];
+      }
+
+      function renderPaletteItems() {
+        const q = paletteInput.value.trim().toLowerCase();
+        const cmds = getPaletteCommands().filter(c => c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q));
+        if (state.paletteSel >= cmds.length) state.paletteSel = Math.max(0, cmds.length - 1);
+        paletteList.innerHTML = cmds.map((c, idx) => `
+          <button type="button" class="palette-item" data-cmd-idx="${idx}" aria-selected="${idx === state.paletteSel}">
+            <span class="palette-item-label">${c.label}</span>
+            <span class="palette-item-group">${c.group}</span>
+          </button>
+        `).join("");
+
+        paletteList.querySelectorAll("[data-cmd-idx]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const cmd = cmds[Number(btn.dataset.cmdIdx)];
+            palette.close();
+            cmd.run();
+          });
+        });
+      }
+
+      function openPalette() {
+        paletteInput.value = "";
+        state.paletteSel = 0;
+        renderPaletteItems();
+        palette.showModal();
+      }
+
+      $("openPaletteBtn").addEventListener("click", openPalette);
+      paletteInput.addEventListener("input", () => { state.paletteSel = 0; renderPaletteItems(); });
+
+      paletteInput.addEventListener("keydown", e => {
+        const items = paletteList.querySelectorAll("[data-cmd-idx]");
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          state.paletteSel = Math.min(items.length - 1, state.paletteSel + 1);
+          renderPaletteItems();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          state.paletteSel = Math.max(0, state.paletteSel - 1);
+          renderPaletteItems();
+        } else if (e.key === "Enter" && items[state.paletteSel]) {
+          e.preventDefault();
+          items[state.paletteSel].click();
+        }
+      });
+
+      // Global Keyboard Shortcuts
+      document.addEventListener("keydown", e => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          if (palette.open) palette.close();
+          else openPalette();
+          return;
+        }
+        if (palette.open) return;
+
+        if (e.key === "1") { state.lensId = "auto"; renderAll(); }
+        else if (e.key === "2") { state.lensId = "agents"; renderAll(); }
+        else if (e.key === "3") { state.lensId = "ml"; renderAll(); }
+        else if (e.key === "4") { state.lensId = "gaming"; renderAll(); }
+        else if (e.key === " ") {
+          if (document.activeElement.tagName !== "BUTTON") {
+            e.preventDefault();
+            state.paused = !state.paused;
+            renderAll();
+          }
+        } else if (e.key === "[") {
+          if (state.paused) {
+            state.cursor = Math.max(0, state.cursor - 1);
+          } else {
+            state.railCollapsed = !state.railCollapsed;
+          }
+          renderAll();
+        } else if (e.key === "]") {
+          if (state.paused) {
+            state.cursor = Math.min(119, state.cursor + 1);
+            if (state.cursor === 119) state.paused = false;
+            renderAll();
+          }
+        } else if (e.key === "Escape" && state.inspectorOpen) {
+          state.inspectorOpen = false;
+          state.killConfirmArmed = false;
+          renderAll();
+        }
+      });
+
+      // Subtle 1 Hz Live Tick across all peer ring buffers
+      setInterval(() => {
+        Object.values(HOSTS).forEach(host => {
+          const isCurrent = host.id === state.hostId;
+          if (isCurrent && (state.paused || state.cursor < 119 || state.hoverFrozen)) return;
+          host.tracks.forEach((tr, i) => {
+            const last = tr.values[tr.values.length - 1];
+            const target = host.id === "linux-ml" && i === 2 ? 93 : last;
+            const jitter = Math.round((Math.random() - 0.5) * 4 + (target - last) * 0.2);
+            const next = Math.max(4, Math.min(97, last + jitter));
+            tr.values.shift();
+            tr.values.push(next);
+          });
+          host.spikeIndex = Math.max(0, host.spikeIndex - 1);
+        });
+        const bw = (3.8 + Math.random() * 0.9).toFixed(1);
+        $("meshBandwidth").textContent = `${bw} KB/s`;
+        renderAll();
+      }, 1000);
+
+      syncThemeButton();
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

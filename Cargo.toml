@@ -1,0 +1,48 @@
+[workspace]
+members = [
+  "crates/baro-core",
+  "crates/baro-collectors",
+  "crates/baro-tui",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+repository = "https://github.com/mattpjohnston/baro"
+
+[workspace.dependencies]
+baro-core = { path = "crates/baro-core" }
+baro-collectors = { path = "crates/baro-collectors" }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+proptest = "1"
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+dead_code = "deny"
+unreachable_pub = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+float_cmp = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
