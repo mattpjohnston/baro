@@ -85,16 +85,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let capacity = std::num::NonZeroUsize::new(cli.history_frames.max(1))
         .unwrap_or(std::num::NonZeroUsize::MIN);
 
+    #[cfg(unix)]
     if cli.stdio && !cli.demo {
-        #[cfg(unix)]
-        {
-            let sock = cli
-                .socket
-                .clone()
-                .unwrap_or_else(barod::server::default_socket_path);
-            if sock.exists() && barod::server::proxy_stdio_to_unix(&sock).is_ok() {
-                return Ok(());
-            }
+        let sock = cli
+            .socket
+            .clone()
+            .unwrap_or_else(barod::server::default_socket_path);
+        if sock.exists() && barod::server::proxy_stdio_to_unix(&sock).is_ok() {
+            return Ok(());
         }
     }
 
