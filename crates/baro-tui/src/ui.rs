@@ -131,7 +131,7 @@ fn render_full(
     render_subsystems(frame, subs, state, snap, eval, palette, true);
     render_hairline(frame, r3, palette);
 
-    if state.inspector_open && area.width >= 112 {
+    if show_inspector && area.width >= 112 {
         let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
             .split(work_area);
         let left = cols.first().copied().unwrap_or(work_area);
@@ -444,7 +444,7 @@ fn bucket_history_tracks(
 
 fn ribbon_notes_and_gpu(
     snap: &SystemSnapshot,
-    eval: &EvaluatedView,
+    show_frametime: bool,
 ) -> (String, String, &'static str, String, String, String) {
     let cpu_note = snap.cpu.psi.map_or_else(
         || String::from("no psi"),
@@ -460,7 +460,6 @@ fn ribbon_notes_and_gpu(
             )
         },
     );
-    let show_frametime = eval.effective_lens == Lens::Gaming && snap.frame.is_some();
     let gpu_label = if show_frametime { "Frm " } else { "GPU " };
     let (gpu_val, gpu_note) = if let Some(f) = snap.frame.as_ref().filter(|_| show_frametime) {
         (
@@ -496,15 +495,12 @@ fn render_pressure_ribbon(
 ) {
     let active_idx = state.active_index().unwrap_or(0);
     let track_width = usize::from(area.width.saturating_sub(38)).clamp(12, 64);
-    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) = bucket_history_tracks(
-        &state.history,
-        track_width,
-        active_idx,
-        eval.effective_lens == Lens::Gaming,
-    );
+    let show_frametime = eval.effective_lens == Lens::Gaming && snap.frame.is_some();
+    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) =
+        bucket_history_tracks(&state.history, track_width, active_idx, show_frametime);
     let show_cursor = state.is_scrubbed();
     let (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note) =
-        ribbon_notes_and_gpu(snap, eval);
+        ribbon_notes_and_gpu(snap, show_frametime);
 
     let title_line = Line::from(vec![
         Span::styled(

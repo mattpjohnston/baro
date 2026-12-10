@@ -143,6 +143,28 @@ fn tui_renders_gaming_lens_and_all_themes() {
         .expect("Overridden GPU ribbon row");
     assert!(gpu_ribbon.contains('%'), "ribbon line was: {gpu_ribbon}");
     assert!(!gpu_ribbon.contains("ms"), "ribbon line was: {gpu_ribbon}");
+
+    // Forcing Lens::Gaming after game exits (active frame has frame: None while history has Some(_))
+    // also keeps label, value, and history track aligned on GPU %.
+    let mut exited = state.history.latest().expect("latest gaming").clone();
+    exited.timestamp_ms += 1_000;
+    exited.frame = None;
+    state.set_scrub_index(None);
+    state.lens = Lens::Gaming;
+    state.push_snapshot(exited);
+    let post_exit = render_to_string(&state, 110, 32);
+    let post_exit_ribbon = post_exit
+        .lines()
+        .find(|line| line.starts_with(" GPU "))
+        .expect("Post-exit GPU ribbon row");
+    assert!(
+        post_exit_ribbon.contains('%'),
+        "ribbon line was: {post_exit_ribbon}"
+    );
+    assert!(
+        !post_exit_ribbon.contains("ms"),
+        "ribbon line was: {post_exit_ribbon}"
+    );
 }
 
 #[test]
@@ -389,4 +411,34 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
     assert!(full110.contains("Filter: \"claude\""));
     let compact80 = render_to_string(&state, 80, 26);
     assert!(compact80.contains("Filter: \"claude\""));
+
+    // With inspector_open on 120 cols, matched selection renders "Inspector:" in the right 35%
+    // (placing "VRAM" inside the left 78 cols), whereas a zero-match filter drops the split
+    // so "VRAM" shifts right past col 78 into the reclaimed width.
+    state.inspector_open = true;
+    state.filter_text.clear();
+    let split_wide = render_to_string(&state, 120, 32);
+    assert!(split_wide.contains("Inspector:"));
+    let split_hdr = split_wide
+        .lines()
+        .find(|line| line.contains("Workload") && line.contains("Directory"))
+        .expect("split workload header row");
+    let split_vram_col = split_hdr.find("VRAM").expect("split VRAM col");
+    assert!(
+        split_vram_col < 78,
+        "expected VRAM inside 78-col left pane when split, got {split_vram_col}: {split_hdr}"
+    );
+
+    state.filter_text = String::from("no_such_workload_xyz");
+    let no_match_wide = render_to_string(&state, 120, 32);
+    assert!(!no_match_wide.contains("Inspector:"));
+    let wl_hdr = no_match_wide
+        .lines()
+        .find(|line| line.contains("Workload") && line.contains("Directory"))
+        .expect("workload header row");
+    let unsplit_vram_col = wl_hdr.find("VRAM").expect("unsplit VRAM col");
+    assert!(
+        unsplit_vram_col >= 78,
+        "expected VRAM >= col 78 when blank inspector split is dropped, got {unsplit_vram_col}: {wl_hdr}"
+    );
 }
