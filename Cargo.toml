@@ -17,13 +17,15 @@ baro-core = { path = "crates/baro-core" }
 baro-collectors = { path = "crates/baro-collectors" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
+nvml-wrapper = "0.13"
 proptest = "1"
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+unicode-width = "0.2"
 
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 dead_code = "deny"
 unreachable_pub = "deny"
 unused_imports = "deny"
@@ -38,6 +40,9 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+indexing_slicing = "deny"
 dbg_macro = "deny"
 float_cmp = "deny"
 print_stdout = "deny"

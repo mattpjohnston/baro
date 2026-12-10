@@ -1,5 +1,7 @@
+use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -38,7 +40,8 @@ impl Percent {
     #[must_use]
     pub fn new(raw: f32) -> Self {
         if raw.is_finite() {
-            Self(raw.clamp(0.0, 100.0))
+            let clamped = raw.clamp(0.0, 100.0);
+            Self(if clamped == 0.0 { 0.0 } else { clamped })
         } else {
             Self::ZERO
         }
@@ -55,7 +58,7 @@ impl Percent {
                 detail: "must be finite within 0.0..=100.0",
             });
         }
-        Ok(Self(raw))
+        Ok(Self(if raw == 0.0 { 0.0 } else { raw }))
     }
 
     /// Computes `(numerator / denominator) * 100.0`, returning `0%` if `denominator == 0`.
@@ -82,6 +85,84 @@ impl Serialize for Percent {
 }
 
 impl<'de> Deserialize<'de> for Percent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = f32::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Finite non-negative `f32` (for multi-core CPU%, FPS, etc.) with total ordering and no NaNs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NonNegF32(f32);
+
+impl NonNegF32 {
+    /// Zero value.
+    pub const ZERO: Self = Self(0.0);
+
+    /// Saturating constructor clamping negative/non-finite inputs to `+0.0`.
+    #[must_use]
+    pub fn new(raw: f32) -> Self {
+        if !raw.is_finite() || raw <= 0.0 {
+            Self::ZERO
+        } else {
+            Self(raw)
+        }
+    }
+
+    /// Fallible constructor rejecting non-finite or negative values.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidNumber`] when `raw` is non-finite or negative.
+    pub fn try_new(raw: f32) -> Result<Self, DomainError> {
+        if !raw.is_finite() || raw < 0.0 {
+            return Err(DomainError::InvalidNumber {
+                field: "non_neg_f32",
+                detail: "must be finite and >= 0.0",
+            });
+        }
+        Ok(Self(if raw == 0.0 { 0.0 } else { raw }))
+    }
+
+    /// Underlying finite non-negative float.
+    #[must_use]
+    pub const fn value(self) -> f32 {
+        self.0
+    }
+
+    /// Adds two finite non-negative numbers safely.
+    #[must_use]
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        Self::new(self.0 + rhs.0)
+    }
+}
+
+impl PartialEq for NonNegF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for NonNegF32 {}
+
+impl PartialOrd for NonNegF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NonNegF32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Serialize for NonNegF32 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for NonNegF32 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = f32::deserialize(deserializer)?;
         Self::try_new(raw).map_err(serde::de::Error::custom)
@@ -127,8 +208,8 @@ impl Watts {
     /// Saturating constructor clamping negative/non-finite inputs to `0.0`.
     #[must_use]
     pub fn new(raw: f32) -> Self {
-        if raw.is_finite() {
-            Self(raw.max(0.0))
+        if raw.is_finite() && raw > 0.0 {
+            Self(raw)
         } else {
             Self(0.0)
         }
@@ -153,11 +234,11 @@ impl<'de> Deserialize<'de> for Watts {
         if !raw.is_finite() || raw < 0.0 {
             return Err(serde::de::Error::custom("watts must be finite and >= 0.0"));
         }
-        Ok(Self(raw))
+        Ok(Self(if raw == 0.0 { 0.0 } else { raw }))
     }
 }
 
-/// Finite temperature in degrees Celsius bounded to `-100.0..=250.0`.
+/// Finite temperature in degrees Celsius strictly bounded to `-100.0..=250.0`.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Celsius(f32);
 
@@ -166,10 +247,25 @@ impl Celsius {
     #[must_use]
     pub fn new(raw: f32) -> Option<Self> {
         if raw.is_finite() {
-            Some(Self(raw.clamp(-100.0, 250.0)))
+            let clamped = raw.clamp(-100.0, 250.0);
+            Some(Self(if clamped == 0.0 { 0.0 } else { clamped }))
         } else {
             None
         }
+    }
+
+    /// Fallible constructor rejecting non-finite or out-of-range values.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidNumber`] when `raw` is non-finite or outside `-100.0..=250.0`.
+    pub fn try_new(raw: f32) -> Result<Self, DomainError> {
+        if !raw.is_finite() || !(-100.0..=250.0).contains(&raw) {
+            return Err(DomainError::InvalidNumber {
+                field: "celsius",
+                detail: "must be finite within -100.0..=250.0",
+            });
+        }
+        Ok(Self(if raw == 0.0 { 0.0 } else { raw }))
     }
 
     /// Raw degrees Celsius.
@@ -188,7 +284,7 @@ impl Serialize for Celsius {
 impl<'de> Deserialize<'de> for Celsius {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = f32::deserialize(deserializer)?;
-        Self::new(raw).ok_or_else(|| serde::de::Error::custom("celsius must be finite"))
+        Self::try_new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -203,8 +299,8 @@ impl Millis {
     /// Saturating constructor clamping negative/non-finite inputs to `0.0`.
     #[must_use]
     pub fn new(raw: f32) -> Self {
-        if raw.is_finite() {
-            Self(raw.max(0.0))
+        if raw.is_finite() && raw > 0.0 {
+            Self(raw)
         } else {
             Self::ZERO
         }
@@ -229,7 +325,7 @@ impl<'de> Deserialize<'de> for Millis {
         if !raw.is_finite() || raw < 0.0 {
             return Err(serde::de::Error::custom("millis must be finite and >= 0.0"));
         }
-        Ok(Self(raw))
+        Ok(Self(if raw == 0.0 { 0.0 } else { raw }))
     }
 }
 
@@ -349,7 +445,7 @@ impl HealthState {
     }
 }
 
-/// Rex-inspired semantic attention grouping for workloads.
+/// Semantic attention grouping for workloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum AttentionBucket {
     Pressured,
@@ -369,14 +465,39 @@ impl AttentionBucket {
     }
 }
 
-/// Linux Pressure Stall Information (`some` / `full` 10-second averages).
+/// Linux Pressure Stall Information (`some` optional for `full`-only files like `/proc/pressure/irq`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PsiMetric {
-    pub some_avg10: Percent,
+    pub some_avg10: Option<Percent>,
+    pub some_avg60: Option<Percent>,
+    pub some_avg300: Option<Percent>,
     pub full_avg10: Percent,
+    pub full_avg60: Percent,
+    pub full_avg300: Percent,
 }
 
-/// Static + slow-changing host metadata.
+impl PsiMetric {
+    /// Convenience constructor for tests and simulators.
+    #[must_use]
+    pub const fn new(some_avg10: Percent, full_avg10: Percent) -> Self {
+        Self {
+            some_avg10: Some(some_avg10),
+            some_avg60: None,
+            some_avg300: None,
+            full_avg10,
+            full_avg60: Percent::ZERO,
+            full_avg300: Percent::ZERO,
+        }
+    }
+
+    /// Returns `some_avg10` when present, or `full_avg10` for full-only PSI streams.
+    #[must_use]
+    pub fn primary_some(self) -> Percent {
+        self.some_avg10.unwrap_or(self.full_avg10)
+    }
+}
+
+/// Static and slow-changing host metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub id: HostId,
@@ -391,15 +512,18 @@ pub struct CpuMetrics {
     pub total_pct: Percent,
     pub per_core_pct: Vec<Percent>,
     pub temp_c: Option<Celsius>,
+    pub power_w: Option<Watts>,
     pub psi: Option<PsiMetric>,
+    pub irq_psi: Option<PsiMetric>,
     pub run_queue_len: u32,
 }
 
-/// Memory breakdown emphasizing working/reclaimable distinction and pressure.
+/// Memory breakdown keeping capacity utilization separate from OS pressure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryMetrics {
     pub total: Bytes,
     pub available: Bytes,
+    pub used_pct: Percent,
     pub active_anon: Bytes,
     pub cache: Bytes,
     pub swap_total: Bytes,
@@ -435,12 +559,13 @@ pub struct StorageMetrics {
     pub psi: Option<PsiMetric>,
 }
 
-/// Network throughput and packet drop counters.
+/// Interval-delta network throughput, drops, and errors across physical NICs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkMetrics {
     pub recv_bytes_per_sec: u64,
     pub send_bytes_per_sec: u64,
-    pub drop_count: u64,
+    pub drops_per_sec: u64,
+    pub errs_per_sec: u64,
 }
 
 /// Frame pacing metrics for Gaming Lens (`PresentMon` on Windows).
@@ -448,20 +573,20 @@ pub struct NetworkMetrics {
 pub struct FrameMetrics {
     pub frametime_ms: Millis,
     pub gpu_busy_ms: Millis,
-    pub one_pct_low_fps: f32,
+    pub one_pct_low_fps: NonNegF32,
     pub target_name: String,
 }
 
-/// Single OS process reading before tree rollup.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Single OS process reading before tree rollup (uses `Arc<str>` for cheap ring-buffer sharing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub pid: Pid,
     pub ppid: u32,
-    pub name: String,
-    pub cmdline: String,
-    pub cwd: Option<String>,
-    pub rex_block: Option<String>,
-    pub cpu_pct: f32,
+    pub name: Arc<str>,
+    pub cmdline: Arc<str>,
+    pub cwd: Option<Arc<str>>,
+    pub session_tag: Option<Arc<str>>,
+    pub cpu_pct: NonNegF32,
     pub rss: Bytes,
     pub vram: Bytes,
     pub io_bytes_per_sec: u64,
@@ -482,7 +607,7 @@ pub struct SystemSnapshot {
     pub collector_duration_us: u64,
 }
 
-/// Formats bytes/sec throughput cleanly (`120M/s`, `8.4K/s`).
+/// Formats bytes/sec throughput cleanly (`120M/s`, `8K/s`).
 #[must_use]
 pub fn format_rate(bytes_per_sec: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -501,7 +626,7 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-/// Formats seconds into concise uptime (`14d 03h`, `4h 22m`, `12m`).
+/// Formats seconds into concise uptime (`up 14d 03h`, `up 4h 22m`, `up 12m`).
 #[must_use]
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;

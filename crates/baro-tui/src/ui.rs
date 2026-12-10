@@ -3,21 +3,24 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use unicode_width::UnicodeWidthChar;
 
-use baro_core::lens::EvaluatedView;
+use baro_core::history::HistoryStore;
+use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::types::{
-    AttentionBucket, Celsius, GpuMetrics, HealthState, SystemSnapshot, Watts, format_rate,
-    format_uptime,
+    AttentionBucket, Bytes, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts,
+    format_rate, format_uptime,
 };
+use baro_core::workloads::StabilizedWorkload;
 
 use crate::app::{AppState, InputMode};
 use crate::theme::ThemePalette;
 
 const SPARK_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Renders the calm, borderless `baro` terminal dashboard across Full, Compact, and Rex Split sizes.
+/// Renders the calm, borderless `baro` terminal dashboard across Full, Compact, and Narrow Split sizes.
 pub fn render(frame: &mut Frame<'_>, state: &AppState) {
-    let palette = ThemePalette::from_kind(state.theme);
+    let palette = &state.palette;
     let area = frame.area();
 
     if palette.bg != Color::Reset {
@@ -42,11 +45,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     let is_compact = !is_full && area.width >= 70 && area.height >= 16;
 
     if is_full {
-        render_full(frame, area, state, snap, &eval, &palette);
+        render_full(frame, area, state, snap, &eval, palette);
     } else if is_compact {
-        render_compact(frame, area, state, snap, &eval, &palette);
+        render_compact(frame, area, state, snap, &eval, palette);
     } else {
-        render_narrow(frame, area, state, snap, &eval, &palette);
+        render_narrow(frame, area, state, snap, &eval, palette);
     }
 }
 
@@ -59,48 +62,89 @@ fn render_full(
     palette: &ThemePalette,
 ) {
     let has_anomaly = eval.anomaly.is_some();
+    let scrub_banner = u16::from(state.paused || state.scrub_timestamp_ms.is_some());
+    let ribbon_h = 5 + scrub_banner;
+    let sub_rows = subsystem_line_count(snap, eval, true);
+    let inline_insp_h = if state.inspector_open && area.width < 112 {
+        8
+    } else {
+        0
+    };
+
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(5),
+        Constraint::Length(ribbon_h),
         Constraint::Length(u16::from(has_anomaly)),
         Constraint::Length(1),
-        Constraint::Length(5),
+        Constraint::Length(sub_rows),
         Constraint::Length(1),
         Constraint::Min(4),
+        Constraint::Length(inline_insp_h),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(area);
 
-    render_header(frame, chunks[0], state, snap, eval, palette, false);
-    render_hairline(frame, chunks[1], palette);
-    render_pressure_ribbon(frame, chunks[2], state, snap, palette);
+    let [
+        hdr,
+        r1,
+        ribbon,
+        anom,
+        r2,
+        subs,
+        r3,
+        work_area,
+        insp_area,
+        r4,
+        ftr,
+    ] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+        chunks.get(5).copied().unwrap_or(area),
+        chunks.get(6).copied().unwrap_or(area),
+        chunks.get(7).copied().unwrap_or(area),
+        chunks.get(8).copied().unwrap_or(area),
+        chunks.get(9).copied().unwrap_or(area),
+        chunks.get(10).copied().unwrap_or(area),
+    ];
+
+    render_header(frame, hdr, state, snap, eval, palette, false);
+    render_hairline(frame, r1, palette);
+    render_pressure_ribbon(frame, ribbon, state, snap, eval, palette);
     if let Some(anomaly) = &eval.anomaly {
         render_anomaly(
             frame,
-            chunks[3],
+            anom,
             anomaly.state,
             &anomaly.title,
             &anomaly.detail,
             palette,
         );
     }
-    render_hairline(frame, chunks[4], palette);
-    render_subsystems(frame, chunks[5], state, snap, palette, true);
-    render_hairline(frame, chunks[6], palette);
+    render_hairline(frame, r2, palette);
+    render_subsystems(frame, subs, state, snap, eval, palette, true);
+    render_hairline(frame, r3, palette);
 
-    if state.inspector_open && chunks[7].width >= 106 {
-        let cols = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)])
-            .split(chunks[7]);
-        render_workloads(frame, cols[0], state, eval.health, palette, false);
-        render_inspector(frame, cols[1], state, palette);
+    if state.inspector_open && area.width >= 112 {
+        let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(work_area);
+        let left = cols.first().copied().unwrap_or(work_area);
+        let right = cols.get(1).copied().unwrap_or(work_area);
+        render_workloads(frame, left, state, eval, palette, false);
+        render_inspector(frame, right, state, palette);
     } else {
-        render_workloads(frame, chunks[7], state, eval.health, palette, false);
+        render_workloads(frame, work_area, state, eval, palette, false);
+        if inline_insp_h > 0 {
+            render_inspector(frame, insp_area, state, palette);
+        }
     }
 
-    render_hairline(frame, chunks[8], palette);
-    render_footer(frame, chunks[9], state, palette, false);
+    render_hairline(frame, r4, palette);
+    render_footer(frame, ftr, state, palette, false);
 }
 
 fn render_compact(
@@ -112,35 +156,54 @@ fn render_compact(
     palette: &ThemePalette,
 ) {
     let has_anomaly = eval.anomaly.is_some();
+    let sub_rows = subsystem_line_count(snap, eval, false);
+    let inline_insp_h = if state.inspector_open { 6 } else { 0 };
+
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(u16::from(has_anomaly)),
-        Constraint::Length(4),
+        Constraint::Length(sub_rows),
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(inline_insp_h),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(area);
 
-    render_header(frame, chunks[0], state, snap, eval, palette, false);
-    render_hairline(frame, chunks[1], palette);
+    let [hdr, r1, anom, subs, r2, work_area, insp_area, r3, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+        chunks.get(5).copied().unwrap_or(area),
+        chunks.get(6).copied().unwrap_or(area),
+        chunks.get(7).copied().unwrap_or(area),
+        chunks.get(8).copied().unwrap_or(area),
+    ];
+
+    render_header(frame, hdr, state, snap, eval, palette, false);
+    render_hairline(frame, r1, palette);
     if let Some(anomaly) = &eval.anomaly {
         render_anomaly(
             frame,
-            chunks[2],
+            anom,
             anomaly.state,
             &anomaly.title,
             &anomaly.detail,
             palette,
         );
     }
-    render_subsystems(frame, chunks[3], state, snap, palette, false);
-    render_hairline(frame, chunks[4], palette);
-    render_workloads(frame, chunks[5], state, eval.health, palette, false);
-    render_hairline(frame, chunks[6], palette);
-    render_footer(frame, chunks[7], state, palette, false);
+    render_subsystems(frame, subs, state, snap, eval, palette, false);
+    render_hairline(frame, r2, palette);
+    render_workloads(frame, work_area, state, eval, palette, false);
+    if inline_insp_h > 0 {
+        render_inspector(frame, insp_area, state, palette);
+    }
+    render_hairline(frame, r3, palette);
+    render_footer(frame, ftr, state, palette, false);
 }
 
 fn render_narrow(
@@ -151,22 +214,52 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
+    let inline_insp_h = if state.inspector_open && area.height >= 16 {
+        4
+    } else {
+        0
+    };
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Min(2),
+        Constraint::Length(inline_insp_h),
         Constraint::Length(1),
     ])
     .split(area);
 
-    render_header(frame, chunks[0], state, snap, eval, palette, true);
-    render_hairline(frame, chunks[1], palette);
-    render_subsystems_narrow(frame, chunks[2], snap, palette);
-    render_hairline(frame, chunks[3], palette);
-    render_workloads(frame, chunks[4], state, eval.health, palette, true);
-    render_footer(frame, chunks[5], state, palette, true);
+    let [hdr, r1, subs, r2, work_area, insp_area, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+        chunks.get(5).copied().unwrap_or(area),
+        chunks.get(6).copied().unwrap_or(area),
+    ];
+
+    render_header(frame, hdr, state, snap, eval, palette, true);
+    render_hairline(frame, r1, palette);
+    render_subsystems_narrow(frame, subs, snap, eval, palette);
+    render_hairline(frame, r2, palette);
+    render_workloads(frame, work_area, state, eval, palette, true);
+    if inline_insp_h > 0 {
+        render_inspector(frame, insp_area, state, palette);
+    }
+    render_footer(frame, ftr, state, palette, true);
+}
+
+fn subsystem_line_count(snap: &SystemSnapshot, eval: &EvaluatedView, is_full: bool) -> u16 {
+    let frame_row = u16::from(eval.effective_lens == Lens::Gaming && snap.frame.is_some());
+    let gpu_rows = if is_full && snap.gpus.len() > 1 {
+        snap.gpus.len().min(3) as u16
+    } else {
+        1
+    };
+    // CPU + Memory + GPU(s) + (Storage & Network separate in Full, merged in Compact).
+    2 + gpu_rows + frame_row + if is_full { 2 } else { 1 }
 }
 
 fn render_header(
@@ -250,28 +343,135 @@ fn render_hairline(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
     );
 }
 
-fn gpu_power_temp_str(gpu: &GpuMetrics) -> String {
-    let watts = gpu.power_w.map_or(0.0, Watts::value);
-    let temp = gpu
-        .junction_temp_c
-        .or(gpu.temp_c)
-        .map_or(0.0, Celsius::value);
-    format!("{watts:.0}W  {temp:.0}C")
+struct RibbonPoint {
+    value: f32,
+    state: HealthState,
 }
 
-fn collect_ribbon_series(history: &baro_core::history::HistoryStore) -> [Vec<f32>; 4] {
-    let mut cpu = Vec::with_capacity(history.len());
-    let mut mem = Vec::with_capacity(history.len());
-    let mut gpu = Vec::with_capacity(history.len());
-    let mut io = Vec::with_capacity(history.len());
-    for snap in history.iter() {
-        cpu.push(snap.cpu.total_pct.value());
-        mem.push(snap.memory.pressure_pct.value());
-        gpu.push(snap.gpus.first().map_or(0.0, |g| g.busy_pct.value()));
-        let psi = snap.storage.psi.map_or(0.0, |p| p.some_avg10.value());
-        io.push(snap.storage.busy_pct.value().max(psi));
+fn bucket_history_tracks(
+    history: &HistoryStore,
+    width: usize,
+    active_idx: usize,
+) -> ([Vec<RibbonPoint>; 4], usize) {
+    let len = history.len();
+    if len == 0 || width == 0 {
+        return ([Vec::new(), Vec::new(), Vec::new(), Vec::new()], 0);
     }
-    [cpu, mem, gpu, io]
+
+    let bucket_count = width.min(len);
+    let mut cpu = Vec::with_capacity(bucket_count);
+    let mut mem = Vec::with_capacity(bucket_count);
+    let mut gpu = Vec::with_capacity(bucket_count);
+    let mut io = Vec::with_capacity(bucket_count);
+
+    for b in 0..bucket_count {
+        let start = (b * len) / bucket_count;
+        let end = (((b + 1) * len) / bucket_count).max(start + 1).min(len);
+
+        let mut cpu_max = (0.0_f32, HealthState::Healthy);
+        let mut mem_max = (0.0_f32, HealthState::Healthy);
+        let mut gpu_max = (0.0_f32, HealthState::Healthy);
+        let mut io_max = (0.0_f32, HealthState::Healthy);
+
+        for idx in start..end {
+            let Some(frame) = history.get(idx) else {
+                continue;
+            };
+            let st = evaluate_subsystems(frame);
+            let cv = frame.cpu.total_pct.value();
+            if st.cpu > cpu_max.1 || (st.cpu == cpu_max.1 && cv >= cpu_max.0) {
+                cpu_max = (cv, st.cpu);
+            }
+            let mv = frame.memory.pressure_pct.value();
+            if st.memory > mem_max.1 || (st.memory == mem_max.1 && mv >= mem_max.0) {
+                mem_max = (mv, st.memory);
+            }
+            let gv = frame.frame.as_ref().map_or_else(
+                || frame.gpus.first().map_or(0.0, |g| g.busy_pct.value()),
+                |f| ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
+            );
+            if st.gpu > gpu_max.1 || (st.gpu == gpu_max.1 && gv >= gpu_max.0) {
+                gpu_max = (gv, st.gpu);
+            }
+            let iv = frame
+                .storage
+                .busy_pct
+                .value()
+                .max(frame.storage.psi.map_or(0.0, |p| p.primary_some().value()));
+            if st.storage > io_max.1 || (st.storage == io_max.1 && iv >= io_max.0) {
+                io_max = (iv, st.storage);
+            }
+        }
+
+        cpu.push(RibbonPoint {
+            value: cpu_max.0,
+            state: cpu_max.1,
+        });
+        mem.push(RibbonPoint {
+            value: mem_max.0,
+            state: mem_max.1,
+        });
+        gpu.push(RibbonPoint {
+            value: gpu_max.0,
+            state: gpu_max.1,
+        });
+        io.push(RibbonPoint {
+            value: io_max.0,
+            state: io_max.1,
+        });
+    }
+
+    let cursor_col = ((active_idx * bucket_count) / len).min(bucket_count.saturating_sub(1));
+    ([cpu, mem, gpu, io], cursor_col)
+}
+
+fn ribbon_notes_and_gpu(
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+) -> (String, String, &'static str, String, String, String) {
+    let cpu_note = snap.cpu.psi.map_or_else(
+        || String::from("no psi"),
+        |p| format!("{:.1}% psi", p.primary_some().value()),
+    );
+    let mem_note = snap.memory.psi.map_or_else(
+        || format!("{:.0}% press", snap.memory.pressure_pct.value()),
+        |p| {
+            format!(
+                "{:.1}% some  {:.1}% full",
+                p.primary_some().value(),
+                p.full_avg10.value()
+            )
+        },
+    );
+    let gpu_label = if eval.effective_lens == Lens::Gaming && snap.frame.is_some() {
+        "Frm "
+    } else {
+        "GPU "
+    };
+    let (gpu_val, gpu_note) = if let Some(f) = &snap.frame {
+        (
+            format!("{:>4.1}ms", f.frametime_ms.value()),
+            format!("busy {:.1}ms", f.gpu_busy_ms.value()),
+        )
+    } else {
+        let pct = snap.gpus.first().map_or(0.0, |g| g.busy_pct.value());
+        let note = snap
+            .gpus
+            .first()
+            .map_or_else(|| String::from("none"), gpu_power_temp_str);
+        (format!("{pct:3.0}%"), note)
+    };
+    let io_note = snap.storage.psi.map_or_else(
+        || format!("{:.1}ms wait", snap.storage.await_ms.value()),
+        |p| {
+            format!(
+                "{:.1}% psi  {:.1}ms",
+                p.primary_some().value(),
+                snap.storage.await_ms.value()
+            )
+        },
+    );
+    (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note)
 }
 
 fn render_pressure_ribbon(
@@ -279,40 +479,16 @@ fn render_pressure_ribbon(
     area: Rect,
     state: &AppState,
     snap: &SystemSnapshot,
+    eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
     let active_idx = state.active_index().unwrap_or(0);
-    let track_width = usize::from(area.width.saturating_sub(36)).clamp(12, 64);
-    let [cpu_vals, mem_vals, gpu_vals, io_vals] = collect_ribbon_series(&state.history);
-
-    let cpu_note = snap.cpu.psi.map_or_else(
-        || String::from("no psi"),
-        |p| format!("{:.1}% psi", p.some_avg10.value()),
-    );
-    let mem_note = snap.memory.psi.map_or_else(
-        || format!("{:.0}% press", snap.memory.pressure_pct.value()),
-        |p| {
-            format!(
-                "{:.1}% some  {:.1}% full",
-                p.some_avg10.value(),
-                p.full_avg10.value()
-            )
-        },
-    );
-    let gpu_note = snap
-        .gpus
-        .first()
-        .map_or_else(|| String::from("none"), gpu_power_temp_str);
-    let io_note = snap.storage.psi.map_or_else(
-        || format!("{:.1}ms wait", snap.storage.await_ms.value()),
-        |p| {
-            format!(
-                "{:.1}% psi  {:.1}ms",
-                p.some_avg10.value(),
-                snap.storage.await_ms.value()
-            )
-        },
-    );
+    let track_width = usize::from(area.width.saturating_sub(38)).clamp(12, 64);
+    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) =
+        bucket_history_tracks(&state.history, track_width, active_idx);
+    let show_cursor = state.paused || state.scrub_timestamp_ms.is_some();
+    let (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note) =
+        ribbon_notes_and_gpu(snap, eval);
 
     let title_line = Line::from(vec![
         Span::styled(
@@ -327,13 +503,13 @@ fn render_pressure_ribbon(
         ),
     ]);
 
-    let gpu_pct = snap.gpus.first().map_or(0.0, |g| g.busy_pct.value());
-    let rows = [
+    let cursor_opt = show_cursor.then_some(cursor_col);
+    let mut rows = vec![
         title_line,
         ribbon_line(
             "CPU ",
-            &cpu_vals,
-            active_idx,
+            &cpu_pts,
+            cursor_opt,
             track_width,
             format!("{:3.0}%", snap.cpu.total_pct.value()),
             cpu_note,
@@ -341,26 +517,26 @@ fn render_pressure_ribbon(
         ),
         ribbon_line(
             "Mem ",
-            &mem_vals,
-            active_idx,
+            &mem_pts,
+            cursor_opt,
             track_width,
             format!("{:3.0}%", snap.memory.pressure_pct.value()),
             mem_note,
             palette,
         ),
         ribbon_line(
-            "GPU ",
-            &gpu_vals,
-            active_idx,
+            gpu_label,
+            &gpu_pts,
+            cursor_opt,
             track_width,
-            format!("{gpu_pct:3.0}%"),
+            gpu_val,
             gpu_note,
             palette,
         ),
         ribbon_line(
             "I/O ",
-            &io_vals,
-            active_idx,
+            &io_pts,
+            cursor_opt,
             track_width,
             format!("{:3.0}%", snap.storage.busy_pct.value()),
             io_note,
@@ -368,48 +544,52 @@ fn render_pressure_ribbon(
         ),
     ];
 
-    frame.render_widget(Paragraph::new(rows.to_vec()), area);
+    if show_cursor {
+        let secs = state.history.offset_secs(active_idx).unwrap_or(0);
+        let pad = " ".repeat(5 + cursor_col);
+        rows.push(Line::from(Span::styled(
+            format!("{pad}▲ -{secs}s (scrubbed)"),
+            Style::default().fg(palette.accent),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 fn ribbon_line<'a>(
     label: &'a str,
-    values: &[f32],
-    active_idx: usize,
+    points: &[RibbonPoint],
+    cursor_col: Option<usize>,
     width: usize,
     val_text: String,
     note: String,
     palette: &ThemePalette,
 ) -> Line<'a> {
-    let start = values.len().saturating_sub(width);
-    let visible = &values[start..];
     let mut spans = vec![Span::styled(
         format!(" {label}"),
         Style::default().fg(palette.text_secondary),
     )];
 
-    for (pos, &val) in visible.iter().enumerate() {
-        let abs_idx = start + pos;
-        let glyph = spark_char(val);
-        let color = if abs_idx == active_idx && active_idx + 1 < values.len() {
-            palette.text_primary
-        } else if val >= 80.0 {
-            palette.stall
-        } else if val >= 60.0 {
-            palette.pressure
-        } else {
-            palette.accent
+    for (pos, pt) in points.iter().enumerate() {
+        let glyph = spark_char(pt.value);
+        let color = match pt.state {
+            HealthState::Healthy => palette.accent,
+            HealthState::Pressured => palette.pressure,
+            HealthState::Stalled => palette.stall,
         };
-        let style = if abs_idx == active_idx && active_idx + 1 < values.len() {
-            Style::default().fg(color).bg(palette.surface_hover)
+        let style = if cursor_col == Some(pos) {
+            Style::default()
+                .fg(palette.text_primary)
+                .bg(palette.surface_hover)
         } else {
             Style::default().fg(color)
         };
         spans.push(Span::styled(glyph.to_string(), style));
     }
 
-    if visible.len() < width {
+    if points.len() < width {
         spans.push(Span::styled(
-            " ".repeat(width - visible.len()),
+            " ".repeat(width - points.len()),
             Style::default().fg(palette.track_empty),
         ));
     }
@@ -447,70 +627,226 @@ fn render_anomaly(
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn subsystem_states(snap: &SystemSnapshot) -> (HealthState, HealthState, HealthState) {
-    let cpu_state = if snap.cpu.psi.is_some_and(|p| p.some_avg10.value() >= 35.0) {
-        HealthState::Pressured
-    } else {
-        HealthState::Healthy
-    };
-    let mem_state = if snap.memory.psi.is_some_and(|p| p.full_avg10.value() >= 5.0)
-        || snap.memory.pressure_pct.value() >= 82.0
-    {
-        HealthState::Stalled
-    } else if snap.memory.pressure_pct.value() >= 65.0 {
-        HealthState::Pressured
-    } else {
-        HealthState::Healthy
-    };
-    let io_state = if snap
-        .storage
-        .psi
-        .is_some_and(|p| p.full_avg10.value() >= 5.0)
-    {
-        HealthState::Stalled
-    } else if snap
-        .storage
-        .psi
-        .is_some_and(|p| p.some_avg10.value() >= 25.0)
-    {
-        HealthState::Pressured
-    } else {
-        HealthState::Healthy
-    };
-    (cpu_state, mem_state, io_state)
-}
-
 fn render_subsystems(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     snap: &SystemSnapshot,
+    eval: &EvaluatedView,
     palette: &ThemePalette,
-    show_network: bool,
+    is_full: bool,
 ) {
-    let (cpu_state, mem_state, io_state) = subsystem_states(snap);
+    let active_idx = state.active_index().unwrap_or(0);
+    let sub = eval.subsystems;
+    let mut lines = Vec::new();
+
+    append_frametime_row(&mut lines, state, snap, eval, active_idx, palette);
+
+    let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
+    let cpu_pwr = fmt_opt_watts(snap.cpu.power_w);
     let cpu_ctx = format!(
-        "{}C  runq {}  {}",
-        snap.cpu.temp_c.map_or(0, |t| t.value().round() as i32),
+        "{cpu_temp}  {cpu_pwr}  runq {}  {}",
         snap.cpu.run_queue_len,
-        snap.cpu
-            .psi
-            .map_or_else(String::new, |p| format!("{:.1}% psi", p.some_avg10.value()))
+        snap.cpu.psi.map_or_else(String::new, |p| format!(
+            "{:.1}% psi",
+            p.primary_some().value()
+        ))
     );
-    let mem_ctx = format!(
-        "Anon {}  Cache {}  Swap {}",
-        snap.memory.active_anon.format_compact(),
-        snap.memory.cache.format_compact(),
-        snap.memory.swap_used.format_compact()
+    let mem_ctx = if eval.effective_lens == Lens::Agents {
+        let comp = snap
+            .memory
+            .compressed
+            .map_or_else(|| String::from("--"), Bytes::format_compact);
+        format!(
+            "Used {:.0}%  Comp {comp}  Swap {}",
+            snap.memory.used_pct.value(),
+            snap.memory.swap_used.format_compact()
+        )
+    } else {
+        format!(
+            "Used {:.0}%  Anon {}  Cache {}  Swap {}",
+            snap.memory.used_pct.value(),
+            snap.memory.active_anon.format_compact(),
+            snap.memory.cache.format_compact(),
+            snap.memory.swap_used.format_compact()
+        )
+    };
+
+    let cpu_spark = recent_spark(&state.history, active_idx, 10, |s| s.cpu.total_pct.value());
+    let mem_spark = recent_spark(&state.history, active_idx, 10, |s| {
+        s.memory.pressure_pct.value()
+    });
+
+    lines.push(subsystem_line(
+        "CPU",
+        snap.cpu.total_pct.value(),
+        &format!("{:4.0}%", snap.cpu.total_pct.value()),
+        sub.cpu,
+        &cpu_spark,
+        &cpu_ctx,
+        palette,
+    ));
+    lines.push(subsystem_line(
+        "Memory",
+        snap.memory.pressure_pct.value(),
+        &format!("{:4.0}%", snap.memory.pressure_pct.value()),
+        sub.memory,
+        &mem_spark,
+        &mem_ctx,
+        palette,
+    ));
+
+    append_gpu_rows(
+        &mut lines, state, snap, sub.gpu, active_idx, is_full, palette,
     );
-    let (gpu_pct, gpu_state, gpu_ctx) = snap.gpus.first().map_or_else(
-        || (0.0, HealthState::Healthy, String::from("No discrete GPU")),
-        |g| {
-            let st = if g.throttled {
-                HealthState::Pressured
-            } else {
-                HealthState::Healthy
-            };
+    append_io_net_rows(&mut lines, state, snap, eval, active_idx, is_full, palette);
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn append_frametime_row(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    active_idx: usize,
+    palette: &ThemePalette,
+) {
+    if eval.effective_lens != Lens::Gaming {
+        return;
+    }
+    let Some(f) = &snap.frame else {
+        return;
+    };
+    let ft_spark = recent_spark(&state.history, active_idx, 10, |s| {
+        s.frame.as_ref().map_or(0.0, |fr| {
+            ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0)
+        })
+    });
+    let ft_ctx = format!(
+        "1% low {:.0} fps  GPU busy {:.1}ms  {}",
+        f.one_pct_low_fps.value(),
+        f.gpu_busy_ms.value(),
+        f.target_name
+    );
+    lines.push(subsystem_line(
+        "Frametime",
+        ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
+        &format!("{:>5.1}ms", f.frametime_ms.value()),
+        eval.subsystems.gpu,
+        &ft_spark,
+        &ft_ctx,
+        palette,
+    ));
+}
+
+fn append_io_net_rows(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    active_idx: usize,
+    is_full: bool,
+    palette: &ThemePalette,
+) {
+    let sub = eval.subsystems;
+    let io_spark = recent_spark(&state.history, active_idx, 10, |s| {
+        s.storage.busy_pct.value()
+    });
+    if is_full {
+        let io_ctx = format!(
+            "R {}  W {}  {:.1}ms wait",
+            format_rate(snap.storage.read_bytes_per_sec),
+            format_rate(snap.storage.write_bytes_per_sec),
+            snap.storage.await_ms.value()
+        );
+        lines.push(subsystem_line(
+            "Storage",
+            snap.storage.busy_pct.value(),
+            &format!("{:4.0}%", snap.storage.busy_pct.value()),
+            sub.storage,
+            &io_spark,
+            &io_ctx,
+            palette,
+        ));
+
+        let net_peak = history_net_peak(&state.history);
+        let net_total = snap
+            .network
+            .recv_bytes_per_sec
+            .saturating_add(snap.network.send_bytes_per_sec);
+        let net_pct = ((net_total as f64 / net_peak as f64) * 100.0).min(100.0) as f32;
+        let net_spark = recent_spark(&state.history, active_idx, 10, |s| {
+            let t = s
+                .network
+                .recv_bytes_per_sec
+                .saturating_add(s.network.send_bytes_per_sec);
+            ((t as f64 / net_peak as f64) * 100.0).min(100.0) as f32
+        });
+        let net_ctx = format!(
+            "Rx {}  Tx {}  {}/s drops",
+            format_rate(snap.network.recv_bytes_per_sec),
+            format_rate(snap.network.send_bytes_per_sec),
+            snap.network.drops_per_sec
+        );
+        lines.push(subsystem_line(
+            "Network",
+            net_pct,
+            &format!("{net_pct:4.0}%"),
+            sub.network,
+            &net_spark,
+            &net_ctx,
+            palette,
+        ));
+    } else {
+        // Compact mode merges Storage + Network on one line per DESIGN.md.
+        let io_net_ctx = format!(
+            "R {}  W {}  Rx {}  Tx {}",
+            format_rate(snap.storage.read_bytes_per_sec),
+            format_rate(snap.storage.write_bytes_per_sec),
+            format_rate(snap.network.recv_bytes_per_sec),
+            format_rate(snap.network.send_bytes_per_sec),
+        );
+        lines.push(subsystem_line(
+            "I/O & Net",
+            snap.storage.busy_pct.value(),
+            &format!("{:4.0}%", snap.storage.busy_pct.value()),
+            sub.storage.max(sub.network),
+            &io_spark,
+            &io_net_ctx,
+            palette,
+        ));
+    }
+}
+
+fn append_gpu_rows(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    gpu_state: HealthState,
+    active_idx: usize,
+    is_full: bool,
+    palette: &ThemePalette,
+) {
+    let gpu_spark = recent_spark(&state.history, active_idx, 10, |s| {
+        s.gpus.first().map_or(0.0, |g| g.busy_pct.value())
+    });
+
+    if snap.gpus.is_empty() {
+        lines.push(subsystem_line(
+            "GPU",
+            0.0,
+            "  -- ",
+            HealthState::Healthy,
+            &gpu_spark,
+            "No discrete GPU",
+            palette,
+        ));
+        return;
+    }
+
+    if is_full && snap.gpus.len() > 1 {
+        for g in snap.gpus.iter().take(3) {
             let ctx = format!(
                 "{}  {}/{}  {}",
                 g.name,
@@ -518,78 +854,50 @@ fn render_subsystems(
                 g.vram_total.format_compact(),
                 gpu_power_temp_str(g)
             );
-            (g.busy_pct.value(), st, ctx)
-        },
-    );
-    let io_ctx = format!(
-        "R {}  W {}  {:.1}ms wait",
-        format_rate(snap.storage.read_bytes_per_sec),
-        format_rate(snap.storage.write_bytes_per_sec),
-        snap.storage.await_ms.value()
-    );
-
-    let cpu_spark = recent_spark(&state.history, 10, |s| s.cpu.total_pct.value());
-    let mem_spark = recent_spark(&state.history, 10, |s| s.memory.pressure_pct.value());
-    let gpu_spark = recent_spark(&state.history, 10, |s| {
-        s.gpus.first().map_or(0.0, |g| g.busy_pct.value())
-    });
-    let io_spark = recent_spark(&state.history, 10, |s| s.storage.busy_pct.value());
-
-    let mut lines = vec![
-        subsystem_line(
-            "CPU",
-            snap.cpu.total_pct.value(),
-            cpu_state,
-            &cpu_spark,
-            &cpu_ctx,
-            palette,
-        ),
-        subsystem_line(
-            "Memory",
-            snap.memory.pressure_pct.value(),
-            mem_state,
-            &mem_spark,
-            &mem_ctx,
-            palette,
-        ),
-        subsystem_line("GPU", gpu_pct, gpu_state, &gpu_spark, &gpu_ctx, palette),
-        subsystem_line(
-            "Storage",
-            snap.storage.busy_pct.value(),
-            io_state,
-            &io_spark,
-            &io_ctx,
-            palette,
-        ),
-    ];
-
-    if show_network {
-        let net_ctx = format!(
-            "Rx {}  Tx {}  {} drops",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drop_count
+            let st = if g.throttled {
+                HealthState::Stalled
+            } else {
+                gpu_state
+            };
+            lines.push(subsystem_line(
+                "GPU",
+                g.busy_pct.value(),
+                &format!("{:4.0}%", g.busy_pct.value()),
+                st,
+                &gpu_spark,
+                &ctx,
+                palette,
+            ));
+        }
+    } else if let Some(g) = snap.gpus.first() {
+        let prefix = if snap.gpus.len() > 1 {
+            format!("{} GPUs  ", snap.gpus.len())
+        } else {
+            String::new()
+        };
+        let ctx = format!(
+            "{prefix}{}  {}/{}  {}",
+            g.name,
+            g.vram_used.format_compact(),
+            g.vram_total.format_compact(),
+            gpu_power_temp_str(g)
         );
         lines.push(subsystem_line(
-            "Network",
-            0.0,
-            if snap.network.drop_count > 0 {
-                HealthState::Pressured
-            } else {
-                HealthState::Healthy
-            },
-            "▁▁▁▁▁▁▁▁▁▁",
-            &net_ctx,
+            "GPU",
+            g.busy_pct.value(),
+            &format!("{:4.0}%", g.busy_pct.value()),
+            gpu_state,
+            &gpu_spark,
+            &ctx,
             palette,
         ));
     }
-
-    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn subsystem_line<'a>(
     name: &'a str,
     pct: f32,
+    val_label: &str,
     state: HealthState,
     spark: &str,
     context: &str,
@@ -610,7 +918,7 @@ fn subsystem_line<'a>(
             Style::default().fg(palette.text_primary),
         ),
         Span::styled(
-            format!("{pct:4.0}%  "),
+            format!("{val_label} "),
             Style::default().fg(palette.text_primary),
         ),
         Span::styled("[", Style::default().fg(palette.hairline)),
@@ -636,6 +944,7 @@ fn render_subsystems_narrow(
     frame: &mut Frame<'_>,
     area: Rect,
     snap: &SystemSnapshot,
+    eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
     let bar = |pct: f32| {
@@ -643,27 +952,38 @@ fn render_subsystems_narrow(
         format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
     };
     let gpu_pct = snap.gpus.first().map_or(0.0, |g| g.busy_pct.value());
+    let gpu_vram = snap
+        .gpus
+        .first()
+        .map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
+    let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
+
+    let gpu_or_frame_row = if eval.effective_lens == Lens::Gaming
+        && let Some(f) = &snap.frame
+    {
+        format!(
+            " Frame   {:4.1}ms  GPU busy {:.1}ms  {:.0}fps",
+            f.frametime_ms.value(),
+            f.gpu_busy_ms.value(),
+            f.one_pct_low_fps.value()
+        )
+    } else {
+        format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct))
+    };
+
     let lines = vec![
         Line::from(format!(
-            " CPU     {:3.0}%  {}  {}C",
+            " CPU     {:3.0}%  {}  {cpu_temp}",
             snap.cpu.total_pct.value(),
             bar(snap.cpu.total_pct.value()),
-            snap.cpu.temp_c.map_or(0, |t| t.value().round() as i32)
         )),
         Line::from(format!(
-            " Memory  {:3.0}%  {}  Avail {}",
+            " Memory  {:3.0}%  {}  Used {:.0}%",
             snap.memory.pressure_pct.value(),
             bar(snap.memory.pressure_pct.value()),
-            snap.memory.available.format_compact()
+            snap.memory.used_pct.value(),
         )),
-        Line::from(format!(
-            " GPU     {:3.0}%  {}  {}",
-            gpu_pct,
-            bar(gpu_pct),
-            snap.gpus
-                .first()
-                .map_or_else(String::new, |g| g.vram_used.format_compact())
-        )),
+        Line::from(gpu_or_frame_row),
         Line::from(format!(
             " I/O     {:3.0}%  {}  {:.1}ms",
             snap.storage.busy_pct.value(),
@@ -681,108 +1001,187 @@ fn render_workloads(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    health: HealthState,
+    eval: &EvaluatedView,
     palette: &ThemePalette,
     narrow: bool,
 ) {
-    let rows = state.filtered_workloads();
-    let mut lines: Vec<Line<'_>> = Vec::new();
+    let rows = state.display_workloads();
+    let sel_idx = state.selected_display_index();
+    let frozen_note = if state.stabilizer.is_hover_frozen() {
+        "  (order frozen)"
+    } else {
+        ""
+    };
 
     if narrow {
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {:<18} {:>5} {:>6} {:>7}",
-                "Workload", "Procs", "CPU", "Mem"
-            ),
-            Style::default().fg(palette.text_secondary),
-        )));
-    } else {
-        let frozen_note = if state.stabilizer.is_hover_frozen() {
-            "  (order frozen)"
-        } else {
-            ""
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(
-                    " {:<20} {:<24} {:>5} {:>7} {:>8} {:>7}",
-                    "Workload", "Directory", "Procs", "CPU", "Memory", "VRAM"
-                ),
-                Style::default().fg(palette.text_secondary),
-            ),
-            Span::styled(frozen_note, Style::default().fg(palette.accent)),
-        ]));
+        render_workloads_narrow(frame, area, &rows, sel_idx, eval.health, palette);
+        return;
     }
 
-    let mut row_idx = 0_usize;
-    for bucket in [
-        AttentionBucket::Pressured,
-        AttentionBucket::Active,
-        AttentionBucket::Idle,
-    ] {
-        let bucket_rows: Vec<_> = rows
-            .iter()
-            .filter(|r| r.bucket == bucket)
-            .copied()
-            .collect();
-        if bucket_rows.is_empty() {
-            continue;
-        }
-        if !narrow {
-            let bucket_color = match bucket {
-                AttentionBucket::Pressured => health_color(health, palette),
+    // Size columns dynamically to `area.width` so rows never clip even in 70-col Compact mode.
+    let fixed_cols = 4 + 28; // "  ▸ " (4) + Procs(6) + CPU(7) + Mem(8) + Extra(7) = 32
+    let flex = usize::from(area.width).saturating_sub(fixed_cols).max(20);
+    let name_w = (flex * 46 / 100).clamp(12, 22);
+    let dir_w = flex.saturating_sub(name_w + 1).clamp(8, 28);
+
+    let header = Line::from(vec![
+        Span::styled(
+            format!(
+                "    {:<name_w$} {:<dir_w$} {:>5} {:>6} {:>7} {:>7}",
+                "Workload",
+                "Directory",
+                "Procs",
+                "CPU",
+                "Memory",
+                eval.extra_col.header()
+            ),
+            Style::default().fg(palette.text_secondary),
+        ),
+        Span::styled(frozen_note, Style::default().fg(palette.accent)),
+    ]);
+
+    let mut body_lines: Vec<(Option<usize>, Line<'_>)> = Vec::new();
+    let mut prev_bucket: Option<AttentionBucket> = None;
+
+    for (row_idx, wl) in rows.iter().enumerate() {
+        if prev_bucket != Some(wl.bucket) {
+            let bucket_color = match wl.bucket {
+                AttentionBucket::Pressured => health_color(eval.health, palette),
                 AttentionBucket::Active | AttentionBucket::Idle => palette.text_secondary,
             };
-            lines.push(Line::from(Span::styled(
-                format!(" {}", bucket.label()),
-                Style::default().fg(bucket_color),
-            )));
+            body_lines.push((
+                None,
+                Line::from(Span::styled(
+                    format!(" {}", wl.bucket.label()),
+                    Style::default().fg(bucket_color),
+                )),
+            ));
+            prev_bucket = Some(wl.bucket);
         }
 
-        for wl in bucket_rows {
-            let is_sel = row_idx == state.selected_row;
+        let is_sel = sel_idx == Some(row_idx);
+        let row_bg = if is_sel {
+            palette.surface_hover
+        } else {
+            palette.bg
+        };
+        let name_color = if wl.bucket == AttentionBucket::Pressured {
+            health_color(eval.health, palette)
+        } else {
+            palette.text_primary
+        };
+
+        let extra_val = match eval.extra_col {
+            baro_core::lens::ExtraWorkloadColumn::Io
+            | baro_core::lens::ExtraWorkloadColumn::Footprint => {
+                format_rate(wl.group.io_bytes_per_sec)
+            }
+            baro_core::lens::ExtraWorkloadColumn::Vram => wl.group.vram.format_compact(),
+        };
+
+        let label_t = truncate(&wl.group.label, name_w);
+        let dir_t = truncate(&wl.group.directory, dir_w);
+        let text = format!(
+            "  ▸ {:<name_w$} {:<dir_w$} {:>5} {:>5.0}% {:>7} {:>7}",
+            label_t,
+            dir_t,
+            wl.group.proc_count,
+            wl.group.cpu_pct.value(),
+            wl.group.rss.format_compact(),
+            extra_val
+        );
+
+        body_lines.push((
+            Some(row_idx),
+            Line::from(Span::styled(
+                text,
+                Style::default().fg(name_color).bg(row_bg),
+            )),
+        ));
+    }
+
+    let visible_body = usize::from(area.height.saturating_sub(1));
+    let mut lines = vec![header];
+    lines.extend(windowed_body_lines(body_lines, sel_idx, visible_body));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_workloads_narrow(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: &[&StabilizedWorkload],
+    sel_idx: Option<usize>,
+    health: HealthState,
+    palette: &ThemePalette,
+) {
+    let name_w = usize::from(area.width).saturating_sub(24).clamp(10, 20);
+    let header = Line::from(Span::styled(
+        format!(
+            "   {:<name_w$} {:>5} {:>5} {:>7}",
+            "Workload", "Procs", "CPU", "Mem"
+        ),
+        Style::default().fg(palette.text_secondary),
+    ));
+
+    let body_lines: Vec<(Option<usize>, Line<'_>)> = rows
+        .iter()
+        .enumerate()
+        .map(|(row_idx, wl)| {
+            let is_sel = sel_idx == Some(row_idx);
             let row_bg = if is_sel {
                 palette.surface_hover
             } else {
                 palette.bg
             };
-            let name_color = if bucket == AttentionBucket::Pressured {
+            let color = if wl.bucket == AttentionBucket::Pressured {
                 health_color(health, palette)
             } else {
                 palette.text_primary
             };
-            let label_trunc = truncate(&wl.group.label, if narrow { 16 } else { 18 });
-            let dir_trunc = truncate(&wl.group.directory, 22);
+            let text = format!(
+                " ▸ {:<name_w$} {:>5} {:>4.0}% {:>7}",
+                truncate(&wl.group.label, name_w),
+                wl.group.proc_count,
+                wl.group.cpu_pct.value(),
+                wl.group.rss.format_compact()
+            );
+            (
+                Some(row_idx),
+                Line::from(Span::styled(text, Style::default().fg(color).bg(row_bg))),
+            )
+        })
+        .collect();
 
-            let line_text = if narrow {
-                format!(
-                    " ▸ {:<16} {:>5} {:>5.0}% {:>7}",
-                    label_trunc,
-                    wl.group.proc_count,
-                    wl.group.cpu_pct,
-                    wl.group.rss.format_compact()
-                )
-            } else {
-                format!(
-                    "  ▸ {:<18} {:<24} {:>5} {:>6.0}% {:>8} {:>7}",
-                    label_trunc,
-                    dir_trunc,
-                    wl.group.proc_count,
-                    wl.group.cpu_pct,
-                    wl.group.rss.format_compact(),
-                    wl.group.vram.format_compact()
-                )
-            };
-
-            lines.push(Line::from(Span::styled(
-                line_text,
-                Style::default().fg(name_color).bg(row_bg),
-            )));
-            row_idx += 1;
-        }
-    }
-
+    let visible_body = usize::from(area.height.saturating_sub(1));
+    let mut lines = vec![header];
+    lines.extend(windowed_body_lines(body_lines, sel_idx, visible_body));
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn windowed_body_lines(
+    items: Vec<(Option<usize>, Line<'_>)>,
+    sel_idx: Option<usize>,
+    visible_cap: usize,
+) -> Vec<Line<'_>> {
+    if visible_cap == 0 {
+        return Vec::new();
+    }
+    if items.len() <= visible_cap {
+        return items.into_iter().map(|(_, line)| line).collect();
+    }
+    let sel_line_pos = sel_idx
+        .and_then(|target| items.iter().position(|(r, _)| *r == Some(target)))
+        .unwrap_or(0);
+    let half = visible_cap / 2;
+    let max_start = items.len().saturating_sub(visible_cap);
+    let start = sel_line_pos.saturating_sub(half).min(max_start);
+
+    items
+        .into_iter()
+        .skip(start)
+        .take(visible_cap)
+        .map(|(_, line)| line)
+        .collect()
 }
 
 fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
@@ -803,11 +1202,12 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         )),
         Line::from(Span::styled(
             format!(
-                " State: {}  Procs: {}  CPU: {:.0}%  RSS: {}",
+                " State: {}  Procs: {}  CPU: {:.0}%  RSS: {}  I/O: {}",
                 wl.bucket.label(),
                 wl.group.proc_count,
-                wl.group.cpu_pct,
-                wl.group.rss.format_compact()
+                wl.group.cpu_pct.value(),
+                wl.group.rss.format_compact(),
+                format_rate(wl.group.io_bytes_per_sec)
             ),
             Style::default().fg(palette.text_secondary),
         )),
@@ -817,12 +1217,13 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         )),
     ];
 
-    for member in wl.group.members.iter().take(6) {
+    let max_members = usize::from(area.height.saturating_sub(4));
+    for member in wl.group.members.iter().take(max_members) {
         lines.push(Line::from(Span::styled(
             format!(
                 "  {:<16} {:>5.0}%  {:>6}",
                 truncate(&member.name, 16),
-                member.cpu_pct,
+                member.cpu_pct.value(),
                 member.rss.format_compact()
             ),
             Style::default().fg(palette.text_primary),
@@ -839,6 +1240,7 @@ fn render_footer(
     palette: &ThemePalette,
     narrow: bool,
 ) {
+    let width = usize::from(area.width);
     let line = if state.input_mode == InputMode::Filtering {
         Line::from(vec![
             Span::styled(" Filter: ", Style::default().fg(palette.accent)),
@@ -847,30 +1249,74 @@ fn render_footer(
                 Style::default().fg(palette.text_primary),
             ),
             Span::styled(
-                "  (Enter/Esc to confirm)",
+                "  (Enter/Esc confirm, Ctrl+U clear)",
                 Style::default().fg(palette.text_secondary),
             ),
         ])
-    } else if narrow {
-        Line::from(Span::styled(
-            " [1-4] Lens  [Space] Pause  [[ / ]] Scrub  [Enter] Inspect  [q] Quit",
-            Style::default().fg(palette.text_secondary),
-        ))
     } else {
+        const FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
+        const MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
+        const COMPACT_HINT: &str =
+            " [1-4] Lens  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
+        const NARROW_HINT: &str = " [1-4] Lens  [Enter] Inspect  [q] Quit";
+        const MIN_HINT: &str = " [q] Quit";
+
         let filter_suffix = if state.filter_text.is_empty() {
             String::new()
         } else {
             format!("  Filter: \"{}\"", state.filter_text)
         };
-        Line::from(vec![
-            Span::styled(
-                " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[ / ]] Scrub   [s] Peak spike   [f] Freeze order   [Enter] Inspect   [q] Quit",
-                Style::default().fg(palette.text_secondary),
-            ),
-            Span::styled(filter_suffix, Style::default().fg(palette.accent)),
-        ])
+        let hint = if !narrow && FULL_HINT.len() + filter_suffix.len() <= width {
+            FULL_HINT
+        } else if !narrow && MEDIUM_HINT.len() <= width {
+            MEDIUM_HINT
+        } else if COMPACT_HINT.len() <= width {
+            COMPACT_HINT
+        } else if NARROW_HINT.len() <= width {
+            NARROW_HINT
+        } else {
+            MIN_HINT
+        };
+        let mut spans = vec![Span::styled(
+            hint,
+            Style::default().fg(palette.text_secondary),
+        )];
+        if !filter_suffix.is_empty() && hint.len() + filter_suffix.len() <= width {
+            spans.push(Span::styled(
+                filter_suffix,
+                Style::default().fg(palette.accent),
+            ));
+        }
+        Line::from(spans)
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn gpu_power_temp_str(gpu: &GpuMetrics) -> String {
+    let pwr = fmt_opt_watts(gpu.power_w);
+    let temp = fmt_opt_temp(gpu.junction_temp_c.or(gpu.temp_c));
+    format!("{pwr}  {temp}")
+}
+
+fn fmt_opt_temp(temp: Option<Celsius>) -> String {
+    temp.map_or_else(|| String::from("--"), |t| format!("{:.0}C", t.value()))
+}
+
+fn fmt_opt_watts(watts: Option<Watts>) -> String {
+    watts.map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value()))
+}
+
+fn history_net_peak(history: &HistoryStore) -> u64 {
+    history
+        .iter()
+        .map(|s| {
+            s.network
+                .recv_bytes_per_sec
+                .saturating_add(s.network.send_bytes_per_sec)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(1_048_576)
 }
 
 fn health_color(health: HealthState, palette: &ThemePalette) -> Color {
@@ -884,18 +1330,19 @@ fn health_color(health: HealthState, palette: &ThemePalette) -> Color {
 fn spark_char(pct: f32) -> char {
     let norm = (pct / 100.0).clamp(0.0, 0.999);
     let idx = (norm * 8.0).floor() as usize;
-    SPARK_GLYPHS[idx.min(7)]
+    SPARK_GLYPHS.get(idx).copied().unwrap_or('█')
 }
 
 fn recent_spark(
-    history: &baro_core::history::HistoryStore,
+    history: &HistoryStore,
+    end_idx: usize,
     len: usize,
     extract: impl Fn(&SystemSnapshot) -> f32,
 ) -> String {
-    let total = history.len();
-    let start = total.saturating_sub(len);
+    let end = (end_idx + 1).min(history.len());
+    let start = end.saturating_sub(len);
     let mut out = String::with_capacity(len);
-    for idx in start..total {
+    for idx in start..end {
         if let Some(frame) = history.get(idx) {
             out.push(spark_char(extract(frame)));
         }
@@ -906,13 +1353,25 @@ fn recent_spark(
     out
 }
 
-fn truncate(input: &str, max_chars: usize) -> String {
-    let count = input.chars().count();
-    if count <= max_chars {
+fn truncate(input: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let total_width: usize = input.chars().filter_map(UnicodeWidthChar::width).sum();
+    if total_width <= max_cols {
         return input.to_string();
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut s: String = input.chars().take(keep).collect();
-    s.push('…');
-    s
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0_usize;
+    for ch in input.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }

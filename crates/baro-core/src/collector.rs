@@ -1,13 +1,13 @@
 use std::fmt;
 
-use crate::types::SystemSnapshot;
+use crate::types::{HostId, SystemSnapshot};
 
-/// Failure returned by a platform telemetry collector.
+/// Failure returned by a platform telemetry collector or peer stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectError {
-    /// Failed reading a kernel or OS source.
+    /// Failed reading a kernel, OS, or transport source.
     Io(String),
-    /// Malformed or unexpected kernel data format.
+    /// Malformed or unexpected data format.
     Parse(String),
     /// Platform backend is not implemented on this OS target.
     Unsupported(String),
@@ -32,4 +32,43 @@ pub trait Collector {
     /// # Errors
     /// Returns [`CollectError`] if reading or parsing core OS counters fails.
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError>;
+}
+
+/// Uniform peer/local host telemetry source enabling local and remote hosts to share one UI path.
+pub trait HostSource {
+    /// Stable host identifier.
+    fn host_id(&self) -> &HostId;
+
+    /// Fetches the latest snapshot for this host.
+    ///
+    /// # Errors
+    /// Returns [`CollectError`] if polling or transport fails.
+    fn poll(&mut self) -> Result<SystemSnapshot, CollectError>;
+}
+
+/// Adapts any local [`Collector`] into a [`HostSource`].
+#[derive(Debug)]
+pub struct LocalHostSource<C> {
+    host_id: HostId,
+    collector: C,
+}
+
+impl<C: Collector> LocalHostSource<C> {
+    /// Wraps a collector under a known [`HostId`].
+    #[must_use]
+    pub const fn new(host_id: HostId, collector: C) -> Self {
+        Self { host_id, collector }
+    }
+}
+
+impl<C: Collector> HostSource for LocalHostSource<C> {
+    fn host_id(&self) -> &HostId {
+        &self.host_id
+    }
+
+    fn poll(&mut self) -> Result<SystemSnapshot, CollectError> {
+        let snap = self.collector.collect()?;
+        self.host_id = snap.host.id.clone();
+        Ok(snap)
+    }
 }

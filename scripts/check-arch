@@ -4,71 +4,112 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-for bin in cargo jq rg; do
+for bin in cargo jq rg python3; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "check-arch: missing required tool '$bin'" >&2
     exit 1
   fi
 done
 
-echo "check-arch: verifying workspace lint inheritance..."
-for manifest in crates/*/Cargo.toml; do
-  if ! rg -q '^\[lints\]' "$manifest" || ! rg -q '^workspace\s*=\s*true' "$manifest"; then
-    echo "check-arch: $manifest must contain '[lints]' with 'workspace = true'" >&2
-    exit 1
-  fi
-done
-
-echo "check-arch: verifying crate dependency boundaries..."
-METADATA="$(cargo metadata --format-version 1 --no-deps)"
-
-check_forbidden_deps() {
-  local pkg="$1"
-  shift
-  local deps
-  deps="$(echo "$METADATA" | jq -r --arg p "$pkg" '.packages[] | select(.name == $p) | .dependencies[].name')"
-  for forbidden in "$@"; do
-    if echo "$deps" | grep -qx "$forbidden"; then
-      echo "check-arch: forbidden dependency '$forbidden' in package '$pkg'" >&2
-      exit 1
-    fi
-  done
-}
-
-check_forbidden_deps "baro-core" baro-collectors baro-tui ratatui crossterm gpui tokio libc
-check_forbidden_deps "baro-collectors" baro-tui ratatui crossterm gpui
-check_forbidden_deps "baro-tui" libc nix
-
-echo "check-arch: verifying kernel path reads stay inside baro-collectors..."
-for dir in crates/baro-core/src crates/baro-tui/src; do
-  if [[ -d "$dir" ]] && rg -n '"/proc/|"/sys/' "$dir"; then
-    echo "check-arch: kernel path read detected outside baro-collectors in $dir" >&2
-    exit 1
-  fi
-done
-
-echo "check-arch: verifying every #[allow(...)] carries a dated REASON comment..."
+echo "check-arch: verifying workspace lint inheritance and dependency boundaries..."
 python3 - <<'PY'
-import glob, re, sys
+import glob, json, re, subprocess, sys, tomllib
 
-allow_re = re.compile(r'#\[allow\(')
+for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
+    with open(manifest, 'rb') as f:
+        data = tomllib.load(f)
+    if data.get('lints', {}).get('workspace') is not True:
+        print(f"check-arch: {manifest} must contain '[lints]' with 'workspace = true'", file=sys.stderr)
+        sys.exit(1)
+
+meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1'], text=True)
+meta = json.loads(meta_raw)
+by_id = {pkg['id']: pkg for pkg in meta['packages']}
+by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
+nodes = {node['id']: node for node in meta['resolve']['nodes']}
+
+def normal_transitive_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    seen_ids: set[str] = set()
+    stack = [pkg['id']]
+    while stack:
+        cur = stack.pop()
+        node = nodes.get(cur)
+        if not node:
+            continue
+        for dep in node.get('deps', []):
+            kinds = dep.get('dep_kinds', [])
+            if any(k.get('kind') is None for k in kinds):
+                dep_id = dep['pkg']
+                if dep_id not in seen_ids:
+                    seen_ids.add(dep_id)
+                    stack.append(dep_id)
+    return {by_id[i]['name'] for i in seen_ids if i in by_id}
+
+def normal_direct_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
+
+transitive_forbidden = {
+    'baro-core': {'baro-collectors', 'baro-tui', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
+    'baro-collectors': {'baro-tui', 'ratatui', 'crossterm', 'gpui'},
+    'baro-tui': {'gpui'},
+}
+for pkg_name, forbidden in transitive_forbidden.items():
+    found = sorted(normal_transitive_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden transitive dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+
+direct_forbidden = {
+    'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
+}
+for pkg_name, forbidden in direct_forbidden.items():
+    found = sorted(normal_direct_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+
+suppression_re = re.compile(r'#\!?\s*\[\s*(?:allow|expect|cfg_attr\([^)]*(?:allow|expect))')
 reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
 violations = []
 
-for path in sorted(glob.glob('crates/**/src/**/*.rs', recursive=True)):
+for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
     with open(path, 'r', encoding='utf-8') as f:
         lines = f.readlines()
     for idx, line in enumerate(lines):
-        if allow_re.search(line):
+        if suppression_re.search(line):
             prev_line = lines[idx - 1] if idx > 0 else ''
             if not (reason_re.search(line) or reason_re.search(prev_line)):
                 violations.append(f"{path}:{idx + 1}: {line.strip()}")
 
 if violations:
-    print("check-arch: #[allow(...)] requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
+    print("check-arch: lint suppression requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
     for v in violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)
 PY
+
+echo "check-arch: verifying kernel path reads stay inside baro-collectors..."
+for dir in crates/baro-core/src crates/baro-tui/src; do
+  if [[ -d "$dir" ]] && rg -n '"/proc|"/sys' "$dir"; then
+    echo "check-arch: kernel path read detected outside baro-collectors in $dir" >&2
+    exit 1
+  fi
+done
+
+echo "check-arch: verifying no subprocess spawning in core or collectors..."
+for dir in crates/baro-core/src crates/baro-collectors/src; do
+  if [[ -d "$dir" ]] && rg -n 'std::process::Command|process::Command' "$dir"; then
+    echo "check-arch: forbidden Command usage detected in $dir" >&2
+    exit 1
+  fi
+done
+
+echo "check-arch: verifying borderless TUI constraint in baro-tui..."
+if [[ -d "crates/baro-tui/src" ]] && rg -n 'Block::bordered|Borders::ALL' crates/baro-tui/src; then
+  echo "check-arch: boxed border API detected in crates/baro-tui/src" >&2
+  exit 1
+fi
 
 echo "check-arch: OK"

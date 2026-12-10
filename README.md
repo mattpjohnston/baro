@@ -20,5 +20,14 @@ Baro keeps one calm structural frame while adapting its telemetry lens to what y
 | Platform | Reference Hardware / Context | Primary Workload | What Baro Surfaces First |
 | :--- | :--- | :--- | :--- |
 | **Linux** *(local dev box)* | AMD Ryzen 7 5800X3D (8C/16T), AMD Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21), live `/proc/pressure` PSI, Rust `1.100.1` | Heavy CPU/GPU ML & compute | Linux PSI (`some` / `full` CPU, Memory, I/O), multi-GPU utilization/VRAM/PCIe/power/thermals via DRM `fdinfo` + `sysfs` + `nvml`, dataloader starvation detection, anonymous RSS vs. page cache |
-| **macOS** | Apple Silicon MacBook | 10–15 concurrent AI coding agents | Sudoless `IOReport` P/E cluster + GPU + ANE wattage, Unified Memory Pressure & compressed/pageout rate, process-tree rollups grouped by session/cwd/Rex pane with one-key kill-tree |
+| **macOS** | Apple Silicon MacBook | 10–15 concurrent AI coding agents | Sudoless `IOReport` P/E cluster + GPU + ANE wattage, Unified Memory Pressure & compressed/pageout rate, process-tree rollups grouped by session/cwd/pane tag with one-key kill-tree |
 | **Windows** | Desktop gaming rig | High-refresh gaming performance | Intel `PresentMonAPI2` frametime (ms), 1% & 0.1% lows, `GPU Busy` vs. Frametime CPU/GPU bottleneck split, hotspot thermals, throttle flags, plus a translucent click-through HUD overlay |
+
+## Development
+
+Enable the repository git hooks once on a fresh clone, then run the full verification gate:
+
+```bash
+git config core.hooksPath .githooks
+./scripts/check
+```

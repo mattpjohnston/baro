@@ -11,12 +11,12 @@ echo "[2/5] ./scripts/check-arch"
 ./scripts/check-arch
 
 echo "[3/5] cargo clippy"
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 echo "[4/5] cargo test"
-cargo test --workspace
+cargo test --workspace --locked
 
 echo "[5/5] cargo build --release"
-cargo build --workspace --release
+cargo build --workspace --release --locked
 
 echo "All baro checks passed."

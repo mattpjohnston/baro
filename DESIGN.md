@@ -12,7 +12,7 @@ Baro exists because existing system monitors force a false choice between **date
 ### Why `btop` Feels Stressful & Cluttered
 - **Low data-ink ratio:** Nearly every metric sits inside nested rounded Unicode box borders with titles, sub-titles, and legends. More screen cells draw chrome than data.
 - **"Christmas tree" color noise:** Continuous neon rainbow gradients on CPU graphs, memory bars, and network boxes make an idle system look like a thermal emergency. When everything screams for attention, genuine bottlenecks become invisible.
-- **Brittle split-pane behavior:** Shrink a terminal or open a tmux/Rex split and `btop` squishes braille plots or collapses into unreadable boxes.
+- **Brittle split-pane behavior:** Shrink a terminal or open a narrow split pane and `btop` squishes braille plots or collapses into unreadable boxes.
 - **Heavy terminal redraws:** Repainting full-screen braille canvases every tick wastes bandwidth and feels sluggish over high-latency SSH connections.
 
 ### Three Deeper Design Flaws Both Tools Share
@@ -57,15 +57,15 @@ Baro borrows five core UX principles from Superlogical and Rex without copying t
 2. **Always-On Background Recording (`barod`):**
    Following Rex's persistent server model, `barod` keeps collecting a **15–60 minute ring buffer** even when zero UI windows are open (`--autostart` on first run). When a stutter happens and you summon Baro afterward, the spike is already captured in your Pressure Ribbon.
 3. **Native-first Craft & Quick-Glance Floating Layer:**
-   GPUI renders directly on **Metal (macOS)**, **Vulkan (Linux)**, and **DirectX 12 (Windows)** at up to 120 fps—no Electron, no WebView, no CSS layout reflow stutter. Window chrome respects each OS natively, with **`comfortable` vs. `compact` density**, opt-in glass translucency/blur, **inactive window dimming** (quieting unfocused monitors until an amber/coral anomaly wakes them), and a global-hotkey **Quick-Glance floating layer** (plus an optional `contrib/rex/baro.lua` helper to summon the TUI inside a Rex `new_layer`).
+   GPUI renders directly on **Metal (macOS)**, **Vulkan (Linux)**, and **DirectX 12 (Windows)** at up to 120 fps—no Electron, no WebView, no CSS layout reflow stutter. Window chrome respects each OS natively, with **`comfortable` vs. `compact` density**, opt-in glass translucency/blur, **inactive window dimming** (quieting unfocused monitors until an amber/coral anomaly wakes them), and a global-hotkey **Quick-Glance floating layer**.
 4. **Rex-style Activity & Attention Grouping:**
    Instead of letting `top`-style sorting jump rows out from under your pointer every second, Baro groups workloads into calm attention buckets inspired by Rex's Activity Mode:
    - **Pressured** (causing stalls, throttling, memory pressure, or dropped frames)
    - **Active** (meaningful ongoing CPU, GPU, or I/O activity)
    - **Idle** (parked background sessions)
    Rows use hysteresis (a brief 1-second spike does not promote/demote a row) and **automatic freeze-on-hover / freeze-on-select** so you never click or kill the wrong workload.
-5. **Agent-native Process Awareness (Rex-Aware):**
-   Baro groups process trees by parent session, terminal/Rex pane metadata (`$REX_BLOCK` and optional read-only `rex ls --json` session state when present), working directory (`cwd`), or container/cgroup. Fourteen spawned child processes (`node`, `python`, `mcp-server`, `rust-analyzer`) collapse into a single readable workload row like `claude-code  ~/repos/baro  14 procs` annotated with both resource pressure and Rex status (`working` / `waiting`).
+5. **Agent-native Process Awareness:**
+   Baro groups process trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container/cgroup without coupling to any specific multiplexer binary. Fourteen spawned child processes (`node`, `python`, `mcp-server`, `rust-analyzer`) collapse into a single readable workload row like `claude-code  ~/repos/baro  14 procs`.
 6. **Unified Action Registry, Leader Chords & Command Palette:**
    Keybindings, **one-shot modal leader chords** (e.g., leader key followed by `h` for host or `s` for spike), `Cmd/Ctrl+K` Command Palette (GUI), `/` or `:` (TUI), and CLI control (`baro -C <client> do ...`) all dispatch through the same typed action catalog.
 
@@ -119,8 +119,8 @@ Most remote monitors fail because switching machines feels like opening an SSH s
 | `status.stall` | `#C7383E` | Calibrated darker crimson for light contrast |
 
 #### Unified & TUI Theming
-- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty / Rex / iTerm2 theme file import**, alongside `comfortable` vs. `compact` density and **inactive window dimming** that wakes back to full contrast whenever an anomaly fires.
-- **TUI Default (`inherit-terminal`):** Uses terminal foreground/background and standard ANSI palette slots so Baro immediately matches Ghostty, Rex, or any user terminal colorscheme.
+- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty / iTerm2-compatible theme file import**, alongside `comfortable` vs. `compact` density and **inactive window dimming** that wakes back to full contrast whenever an anomaly fires.
+- **TUI Default (`inherit-terminal`):** Uses terminal foreground/background and standard ANSI palette slots so Baro immediately matches Ghostty, Kitty, Alacritty, or any user terminal colorscheme.
 - **Bundled Truecolor Themes:** Optional `baro-dark` and `baro-daylight` matching the exact hex tokens above for 24-bit terminals and GPUI.
 
 ### Typography
@@ -206,7 +206,7 @@ I/O   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▆▄▂�
   ▸ vllm-serve     ~/work/serve                      7      92%   12.4G   0.0G   18M
   ▸ cargo-watch    ~/repos/baro                      6      48%    1.8G   0.0G   42M
  Idle
-  ▸ rex-daemon     4 sessions                        9       2%    0.3G   0.0G    0M
+  ▸ tmux: server   4 sessions                        9       2%    0.3G   0.0G    0M
 ─────────────────────────────────────────────────────────────────────────────────────
  [1]Auto [2]Agents [3]ML [4]Game   [/]Filter  [Space]Pause  [[]Scrub  [Enter]Inspect
 ```
@@ -215,7 +215,7 @@ I/O   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▆▄▂�
 - Collapses the 5-minute ribbon into inline 8-character sparklines on each subsystem row.
 - Merges Storage and Network onto one compact `I/O & Net` line, keeping 5 rows for Workloads visible without overflow.
 
-#### 3. Narrow Split (`< 70 cols` inside tmux / Rex panes)
+#### 3. Narrow Split (`< 70 cols` inside terminal split panes)
 - Drops sparklines and secondary columns (`VRAM`, `IO`), keeping **Health + 4 single-line utilization/pressure indicators + Top 6 Workloads (`Name | CPU | Mem`)** cleanly aligned with zero text wrapping or box breakage.
 
 ---
@@ -230,7 +230,7 @@ The outer frame, navigation keys, and calm typography never change. Switching le
 
 ### Lens 2: Agents Lens (macOS & Multi-Agent Coding)
 Designed for running 10–15 concurrent coding agents, builds, LSPs, and local services:
-- **Process-Tree & Session Rollups (Rex-Aware):** Groups child trees by parent session, Rex/terminal metadata (`$REX_BLOCK` and optional read-only Rex session state), working directory (`cwd`), or container. Displays total child count, aggregate CPU, true physical memory footprint (`phys_footprint`), active subprocess command, and live Rex attention status (`working` / `waiting`) when available.
+- **Process-Tree & Session Rollups:** Groups child trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container without coupling to any multiplexer runtime. Displays total child count, aggregate CPU, true physical memory footprint (`phys_footprint`), and active subprocess command.
 - **Unified Memory Pressure (Real macOS Health):** Tracks kernel `memory_pressure`, Active vs. Wired vs. **Compressed RAM**, Swap Used, and **Pageout velocity** (surfacing the exact onset of macOS swap thrashing rather than misleading "RAM %").
 - **Apple Silicon Cluster Split (Sudoless):** P-core vs. E-core saturation, GPU and ANE power draw (watts), DRAM bandwidth, thermal throttling state, fan RPM, and battery discharge rate / time remaining—all collected via `IOReport` / `SMC` / `IOKit` without `sudo`.
 - **Intervention Controls:** Inspect open files/listening ports per agent tree (`Enter`) and send graceful `SIGTERM` or full process-group kill (`Shift+K`) to an entire stuck agent subtree in one confirmed step.

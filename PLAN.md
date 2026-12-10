@@ -7,8 +7,6 @@ Baro is organized as a **Rust workspace** (targeting Rust `1.100+` / 2024 editio
 ```text
 baro/
 ├── Cargo.toml
-├── contrib/
-│   └── rex/baro.lua       # Optional floating Rex layer & leader-chord integration
 ├── crates/
 │   ├── baro-core/         # Snapshot schema, HistoryStore, workload grouper, action registry, lens engine
 │   ├── baro-collectors/   # OS-gated telemetry backends (Linux, macOS, Windows) behind Collector trait
@@ -22,7 +20,7 @@ baro/
 #### `crates/baro-core`
 - **Normalized Snapshot Schema (`SystemSnapshot`):** Typed, allocation-lean structs for host metadata, CPU (aggregate + per-core/cluster), Memory (active, cached, wired, compressed, swap, pageouts, OS pressure), GPU/Accelerators (compute %, VRAM, power, temp, clocks, throttle flags, ECC, per-PID VRAM/engine ms), Frame Pacing (frametime, GPU Busy, 1%/0.1% lows), Storage I/O, Network, and raw Process records.
 - **Lock-free Ring Buffer (`HistoryStore`):** Pre-allocated circular buffer storing 5–15 minutes of 1 Hz snapshots (`300`–`900` frames) in a few megabytes of RAM, enabling zero-copy time-travel scrubbing (`Space`, `[` / `]`, or GUI drag).
-- **Workload & Process-Tree Grouper:** Collapses flat PIDs into logical workloads by parent session, terminal/Rex pane metadata, working directory (`cwd`), or cgroup/container. Maintains anti-jitter hysteresis and state classification (`Pressured`, `Active`, `Idle`).
+- **Workload & Process-Tree Grouper:** Collapses flat PIDs into logical workloads by parent session, generic pane/session metadata (`session_tag` from `BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, or `REX_BLOCK`), working directory (`cwd`), or cgroup/container. Maintains anti-jitter hysteresis and state classification (`Pressured`, `Active`, `Idle`).
 - **Lens & Anomaly Evaluator:** Computes Brendan Gregg USE states, Linux dataloader-starvation rules (`GPU util dip` + `CPU/IO PSI rise`), macOS swap-thrashing alerts, and Windows CPU-bound vs. GPU-bound frame-time deltas.
 
 #### `crates/baro-collectors`
@@ -43,14 +41,14 @@ OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a
 
 #### `crates/baro-tui`
 - Built on **`Ratatui`** + **`crossterm`** with differential cell rendering (fast over SSH and local terminals).
-- Responsive breakpoints: Full (`>= 100×30`), Compact (`80×24`), and Narrow Split (`< 70 cols`) for tmux and Rex panes.
-- `inherit-terminal` default theme plus `baro-dark` / `baro-daylight` and **Ghostty / Rex theme file import**.
-- Optional Kitty graphics / Sixel enhancement for high-DPI Pressure Ribbon rendering in supported terminals (such as Ghostty / Rex), falling back automatically to crisp Unicode block characters.
+- Responsive breakpoints: Full (`>= 100×30`), Compact (`80×24`), and Narrow Split (`< 70 cols`) for terminal split panes.
+- `inherit-terminal` default theme plus `baro-dark` / `baro-daylight` and **Ghostty / iTerm2-compatible theme file import**.
+- Optional Kitty graphics / Sixel enhancement for high-DPI Pressure Ribbon rendering in supported terminals (such as Ghostty or Kitty), falling back automatically to crisp Unicode block characters.
 
 #### `crates/baro-gui`
 - Built on standalone **`GPUI`** (`gpui.rs`, Apache-2.0) and **`GPUI Kit`** (`gpui-component` for virtualized `DataTable`, GPU-rendered line/area charts, and command palette).
 - Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps.
-- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty/Rex theme import, a global-hotkey **Quick-Glance floating layer**, and a translucent click-through Gaming HUD overlay window on Windows.
+- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty/iTerm2 theme import, a global-hotkey **Quick-Glance floating layer**, and a translucent click-through Gaming HUD overlay window on Windows.
 
 #### `crates/barod` & Cross-Host Transport
 Like Rex, `baro` treats localhost and remote machines identically through a unified **`HostSource`** trait in `baro-core`, backed by `barod` (the always-on collector and history daemon):
@@ -75,7 +73,7 @@ baro api [list|describe|call]     # Self-documenting server RPC introspection
 baro events [--json] [-S HOST]    # Line-buffered NDJSON anomaly & state stream
 baro actions [--json]             # Unified server + client action catalog
 baro -C <client> do <action>      # Drive a running GUI/TUI window programmatically
-baro config [check|reload]        # Declarative config.toml + Ghostty/Rex theme reload
+baro config [check|reload]        # Declarative config.toml + Ghostty/iTerm2 theme reload
 ```
 
 ---
@@ -104,17 +102,17 @@ A system monitor must never measurably perturb the workloads it observes:
 - **Verification:** `cargo test -p baro-core` covering ring-buffer wraparound, time-scrubbing lookups, multi-process agent tree grouping, and hysteresis stability.
 
 ### M1 — Linux Collector + `Ratatui` TUI MVP
-- Implement Linux `/proc`, `/proc/pressure/*` (PSI), `hwmon`, AMD `sysfs` + DRM `fdinfo`, and dynamic `nvml-wrapper` collectors in `baro-collectors`.
-- Build `baro-tui` with the calm borderless theme, Ghostty/Rex theme importer, responsive breakpoints, `Auto` + `ML & Compute` lenses, `Space` / `[` / `]` time-travel scrubbing, and add `contrib/rex/baro.lua` for launching `baro` in a Rex floating layer.
+- Implement Linux `/proc`, `/proc/pressure/*` (PSI), `hwmon`, AMD `sysfs` + DRM `fdinfo`, and dynamic `nvml-wrapper` collectors in `baro-collectors` behind `HostSource`.
+- Build `baro-tui` with the calm borderless theme, Ghostty-compatible theme file importer (`--theme-file`), responsive breakpoints, `Auto`, `Agents`, `ML & Compute`, and `Gaming` lenses, `Space` / `[` / `]` time-travel scrubbing, and generic multiplexer/terminal `session_tag` grouping.
 - **Verification (Live on Local Linux Box):** Run on the local **AMD Ryzen 7 5800X3D + Radeon RX 6800 / 6800 XT / 6900 XT** workstation under synthetic CPU, disk I/O, and GPU compute loads; confirm real PSI readings, AMD GPU VRAM/power/junction temps, per-process DRM attribution, and `< 0.5%` CPU / `< 15 MB` RSS overhead.
 
 ### M2 — `GPUI` Native Desktop App
-- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty/Rex theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, and `Cmd/Ctrl+K` command palette.
+- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty/iTerm2 theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, and `Cmd/Ctrl+K` command palette.
 - **Verification:** Launch natively via Vulkan on Linux (Wayland/X11); verify smooth 120 fps scrubbing, hover-freeze behavior, resize responsiveness, and `< 40 MB` RSS.
 
 ### M3 — macOS Collector & Agents Lens
 - Implement sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` + `vm_statistics64` + `libproc` collectors on macOS.
-- Enable the **Agents Lens** (P/E cluster + GPU + ANE watts, compressed/pageout memory pressure, session/`cwd`/Rex process-tree rollups, one-key kill-tree).
+- Enable the **Agents Lens** (P/E cluster + GPU + ANE watts, compressed/pageout memory pressure, session/`cwd`/pane-tag process-tree rollups, one-key kill-tree).
 - **Verification:** Test on Apple Silicon MacBook running 10–15 concurrent coding agent trees; verify zero `sudo` prompts, accurate `phys_footprint` sums, and Metal GPUI rendering.
 
 ### M4 — Windows Collector, Gaming Lens & Cross-Host Mesh (`barod`)

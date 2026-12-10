@@ -1,36 +1,56 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AttentionBucket, Bytes, Pid, ProcessSample};
+use crate::types::{AttentionBucket, Bytes, NonNegF32, Pid, ProcessSample};
+
+/// Primary subsystem causing pressure, used to attribute the right workloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PressureDomain {
+    #[default]
+    None,
+    Cpu,
+    Memory,
+    Gpu,
+    Io,
+}
+
+/// System-wide pressure context passed to workload classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PressureContext {
+    pub domain: PressureDomain,
+    pub total_ram: Bytes,
+}
 
 /// Individual process entry displayed inside a [`WorkloadGroup`] inspector.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessEntry {
     pub pid: Pid,
-    pub name: String,
-    pub cmdline: String,
-    pub cpu_pct: f32,
+    pub name: Arc<str>,
+    pub cmdline: Arc<str>,
+    pub cwd: Option<Arc<str>>,
+    pub cpu_pct: NonNegF32,
     pub rss: Bytes,
 }
 
-/// Collapsed workload tree grouping related processes by Rex block, root tree, or cwd.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Collapsed workload tree grouping related processes by session tag or process tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadGroup {
     pub id: String,
     pub label: String,
     pub directory: String,
-    pub rex_block: Option<String>,
+    pub session_tag: Option<String>,
     pub proc_count: usize,
-    pub cpu_pct: f32,
+    pub cpu_pct: NonNegF32,
     pub rss: Bytes,
     pub vram: Bytes,
     pub io_bytes_per_sec: u64,
     pub members: Vec<ProcessEntry>,
 }
 
-/// Workload paired with its stabilized Rex-style attention bucket.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Workload paired with its stabilized attention bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StabilizedWorkload {
     pub group: WorkloadGroup,
     pub bucket: AttentionBucket,
@@ -42,11 +62,11 @@ struct BucketTracker {
     pending: Option<(AttentionBucket, u8)>,
 }
 
-/// Maintains attention-bucket hysteresis and hover-freeze row stability across ticks.
+/// Maintains attention-bucket hysteresis and hover-freeze row/bucket stability across live ticks.
 #[derive(Debug, Clone, Default)]
 pub struct WorkloadStabilizer {
     trackers: HashMap<String, BucketTracker>,
-    frozen_order: Vec<String>,
+    frozen_entries: Vec<(String, AttentionBucket)>,
     hover_frozen: bool,
 }
 
@@ -59,114 +79,159 @@ impl WorkloadStabilizer {
         Self::default()
     }
 
-    /// Toggles hover/cursor row-order freeze so rows never jump under selection.
+    /// Toggles hover/cursor row-order and bucket freeze so rows never jump under selection.
     pub fn set_hover_frozen(&mut self, frozen: bool) {
         self.hover_frozen = frozen;
     }
 
-    /// Whether row ordering is currently locked.
+    /// Whether row ordering and buckets are currently locked.
     #[must_use]
     pub const fn is_hover_frozen(&self) -> bool {
         self.hover_frozen
     }
 
-    /// Updates attention classifications and returns stabilized, ordered workloads.
+    /// Updates attention classifications and returns stabilized workloads in canonical display order.
     pub fn update(
         &mut self,
         groups: Vec<WorkloadGroup>,
-        snapshot_pressured: bool,
+        ctx: PressureContext,
     ) -> Vec<StabilizedWorkload> {
         let mut live_ids = HashSet::with_capacity(groups.len());
-        let mut out = Vec::with_capacity(groups.len());
-
-        for group in groups {
+        for group in &groups {
             let _ = live_ids.insert(group.id.clone());
-            let target = classify_raw(&group, snapshot_pressured);
-            let bucket = self.step_tracker(&group.id, target);
-            out.push(StabilizedWorkload { group, bucket });
         }
 
-        self.trackers.retain(|id, _| live_ids.contains(id));
-
-        if self.hover_frozen && !self.frozen_order.is_empty() {
-            let order_index: HashMap<&str, usize> = self
-                .frozen_order
+        if self.hover_frozen && !self.frozen_entries.is_empty() {
+            let frozen_map: HashMap<&str, (usize, AttentionBucket)> = self
+                .frozen_entries
                 .iter()
                 .enumerate()
-                .map(|(i, id)| (id.as_str(), i))
+                .map(|(i, (id, b))| (id.as_str(), (i, *b)))
                 .collect();
+
+            let mut out = Vec::with_capacity(groups.len());
+            for group in groups {
+                let target = classify_raw(&group, ctx);
+                let live_bucket = step_tracker_map(&mut self.trackers, &group.id, target);
+                let bucket = frozen_map
+                    .get(group.id.as_str())
+                    .map_or(live_bucket, |&(_, frozen_b)| frozen_b);
+                out.push(StabilizedWorkload { group, bucket });
+            }
+            self.trackers.retain(|id, _| live_ids.contains(id));
+
             out.sort_by(|a, b| {
-                let ia = order_index
-                    .get(a.group.id.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                let ib = order_index
-                    .get(b.group.id.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                ia.cmp(&ib).then_with(|| a.group.id.cmp(&b.group.id))
+                let ia = frozen_map.get(a.group.id.as_str()).map(|&(i, _)| i);
+                let ib = frozen_map.get(b.group.id.as_str()).map(|&(i, _)| i);
+                match (ia, ib) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => compare_canonical(a, b),
+                }
             });
-        } else {
-            out.sort_by(|a, b| {
-                a.bucket
-                    .cmp(&b.bucket)
-                    .then_with(|| {
-                        b.group
-                            .cpu_pct
-                            .partial_cmp(&a.group.cpu_pct)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .then_with(|| b.group.rss.cmp(&a.group.rss))
-                    .then_with(|| a.group.id.cmp(&b.group.id))
-            });
-            self.frozen_order = out.iter().map(|w| w.group.id.clone()).collect();
+            return out;
         }
 
+        let mut out = Vec::with_capacity(groups.len());
+        for group in groups {
+            let target = classify_raw(&group, ctx);
+            let bucket = step_tracker_map(&mut self.trackers, &group.id, target);
+            out.push(StabilizedWorkload { group, bucket });
+        }
+        self.trackers.retain(|id, _| live_ids.contains(id));
+
+        out.sort_by(compare_canonical);
+        self.frozen_entries = out.iter().map(|w| (w.group.id.clone(), w.bucket)).collect();
         out
-    }
-
-    fn step_tracker(&mut self, id: &str, target: AttentionBucket) -> AttentionBucket {
-        if let Some(tracker) = self.trackers.get_mut(id) {
-            if tracker.current == target {
-                tracker.pending = None;
-                return tracker.current;
-            }
-            match tracker.pending {
-                Some((pending_bucket, count)) if pending_bucket == target => {
-                    let next_count = count.saturating_add(1);
-                    if next_count >= Self::HYSTERESIS_TICKS {
-                        tracker.current = target;
-                        tracker.pending = None;
-                    } else {
-                        tracker.pending = Some((target, next_count));
-                    }
-                }
-                _ => {
-                    tracker.pending = Some((target, 1));
-                }
-            }
-            tracker.current
-        } else {
-            self.trackers.insert(
-                id.to_string(),
-                BucketTracker {
-                    current: target,
-                    pending: None,
-                },
-            );
-            target
-        }
     }
 }
 
-fn classify_raw(group: &WorkloadGroup, snapshot_pressured: bool) -> AttentionBucket {
-    let high_pressure_actor = group.cpu_pct >= 120.0
-        || group.io_bytes_per_sec >= 50 * 1024 * 1024
-        || (group.vram.as_u64() >= 1024 * 1024 * 1024 && group.cpu_pct >= 50.0);
+fn step_tracker_map(
+    trackers: &mut HashMap<String, BucketTracker>,
+    id: &str,
+    target: AttentionBucket,
+) -> AttentionBucket {
+    if let Some(tracker) = trackers.get_mut(id) {
+        if tracker.current == target {
+            tracker.pending = None;
+            return tracker.current;
+        }
+        match tracker.pending {
+            Some((pending_bucket, count)) if pending_bucket == target => {
+                let next_count = count.saturating_add(1);
+                if next_count >= WorkloadStabilizer::HYSTERESIS_TICKS {
+                    tracker.current = target;
+                    tracker.pending = None;
+                } else {
+                    tracker.pending = Some((target, next_count));
+                }
+            }
+            _ => {
+                tracker.pending = Some((target, 1));
+            }
+        }
+        tracker.current
+    } else {
+        trackers.insert(
+            id.to_string(),
+            BucketTracker {
+                current: target,
+                pending: None,
+            },
+        );
+        target
+    }
+}
 
-    if snapshot_pressured && high_pressure_actor {
+/// Stateless classification for scrubbed historical frames so scrubbing never mutates live hysteresis.
+#[must_use]
+pub fn classify_historical(
+    groups: Vec<WorkloadGroup>,
+    ctx: PressureContext,
+) -> Vec<StabilizedWorkload> {
+    let mut out: Vec<StabilizedWorkload> = groups
+        .into_iter()
+        .map(|group| {
+            let bucket = classify_raw(&group, ctx);
+            StabilizedWorkload { group, bucket }
+        })
+        .collect();
+    out.sort_by(compare_canonical);
+    out
+}
+
+fn compare_canonical(a: &StabilizedWorkload, b: &StabilizedWorkload) -> std::cmp::Ordering {
+    a.bucket
+        .cmp(&b.bucket)
+        .then_with(|| b.group.cpu_pct.cmp(&a.group.cpu_pct))
+        .then_with(|| b.group.rss.cmp(&a.group.rss))
+        .then_with(|| a.group.id.cmp(&b.group.id))
+}
+
+fn classify_raw(group: &WorkloadGroup, ctx: PressureContext) -> AttentionBucket {
+    let is_actor = match ctx.domain {
+        PressureDomain::None => false,
+        PressureDomain::Cpu => group.cpu_pct.value() >= 95.0,
+        PressureDomain::Memory => {
+            let ram = ctx.total_ram.as_u64();
+            if ram > 0 {
+                u128::from(group.rss.as_u64()) * 100 >= u128::from(ram) * 15
+            } else {
+                group.rss.as_u64() >= 4 * 1024 * 1024 * 1024
+            }
+        }
+        PressureDomain::Gpu => group.vram.as_u64() >= 1_073_741_824,
+        PressureDomain::Io => {
+            group.io_bytes_per_sec >= 10 * 1024 * 1024 || group.cpu_pct.value() >= 120.0
+        }
+    };
+
+    if is_actor {
         AttentionBucket::Pressured
-    } else if group.cpu_pct >= 5.0 || group.io_bytes_per_sec >= 1_048_576 || group.vram.as_u64() > 0
+    } else if group.cpu_pct.value() >= 5.0
+        || group.io_bytes_per_sec >= 1_048_576
+        || group.vram.as_u64() > 0
     {
         AttentionBucket::Active
     } else {
@@ -174,7 +239,7 @@ fn classify_raw(group: &WorkloadGroup, snapshot_pressured: bool) -> AttentionBuc
     }
 }
 
-/// Groups raw OS processes into logical workloads by Rex block, root process tree, or directory.
+/// Groups raw OS processes into logical workloads by session tag or process tree.
 #[must_use]
 pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
     let by_pid: HashMap<u32, usize> = processes
@@ -186,21 +251,16 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
     let mut groups: HashMap<String, WorkloadGroup> = HashMap::new();
 
     for proc_sample in processes {
-        let (key, label, directory, rex_block) =
+        let (key, fallback_label, session_tag) =
             resolve_group_identity(proc_sample, &by_pid, processes);
-        let safe_cpu = if proc_sample.cpu_pct.is_finite() {
-            proc_sample.cpu_pct.max(0.0)
-        } else {
-            0.0
-        };
 
         let entry = groups.entry(key.clone()).or_insert_with(|| WorkloadGroup {
             id: key,
-            label,
-            directory,
-            rex_block,
+            label: fallback_label,
+            directory: String::new(),
+            session_tag,
             proc_count: 0,
-            cpu_pct: 0.0,
+            cpu_pct: NonNegF32::ZERO,
             rss: Bytes(0),
             vram: Bytes(0),
             io_bytes_per_sec: 0,
@@ -208,7 +268,7 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
         });
 
         entry.proc_count = entry.proc_count.saturating_add(1);
-        entry.cpu_pct += safe_cpu;
+        entry.cpu_pct = entry.cpu_pct.saturating_add(proc_sample.cpu_pct);
         entry.rss = Bytes(entry.rss.as_u64().saturating_add(proc_sample.rss.as_u64()));
         entry.vram = Bytes(
             entry
@@ -220,39 +280,53 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
             .io_bytes_per_sec
             .saturating_add(proc_sample.io_bytes_per_sec);
 
-        if entry.directory.is_empty()
-            && let Some(cwd) = proc_sample.cwd.as_deref()
-            && !cwd.is_empty()
-        {
-            entry.directory = cwd.to_string();
-        }
-
         entry.members.push(ProcessEntry {
             pid: proc_sample.pid,
-            name: proc_sample.name.clone(),
-            cmdline: proc_sample.cmdline.clone(),
-            cpu_pct: safe_cpu,
+            name: Arc::clone(&proc_sample.name),
+            cmdline: Arc::clone(&proc_sample.cmdline),
+            cwd: proc_sample.cwd.clone(),
+            cpu_pct: proc_sample.cpu_pct,
             rss: proc_sample.rss,
         });
     }
 
     let mut result: Vec<WorkloadGroup> = groups.into_values().collect();
     for group in &mut result {
-        if group.directory.is_empty() {
-            group.directory = String::from("-");
-        }
         group.members.sort_by(|a, b| {
             b.cpu_pct
-                .partial_cmp(&a.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .cmp(&a.cpu_pct)
                 .then_with(|| b.rss.cmp(&a.rss))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
+
+        // Pick label & directory deterministically from the primary non-shell member when available.
+        let primary = group
+            .members
+            .iter()
+            .find(|m| !is_shell(&m.name))
+            .or_else(|| group.members.first());
+
+        if let Some(m) = primary {
+            group.label = m.name.as_ref().to_string();
+            if let Some(cwd) = &m.cwd
+                && !cwd.is_empty()
+            {
+                group.directory = cwd.as_ref().to_string();
+            }
+        }
+        if group.directory.is_empty() {
+            group.directory = group
+                .members
+                .iter()
+                .find_map(|m| m.cwd.as_deref().filter(|c| !c.is_empty()))
+                .unwrap_or("-")
+                .to_string();
+        }
     }
+
     result.sort_by(|a, b| {
         b.cpu_pct
-            .partial_cmp(&a.cpu_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp(&a.cpu_pct)
             .then_with(|| b.rss.cmp(&a.rss))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -263,10 +337,10 @@ fn resolve_group_identity(
     sample: &ProcessSample,
     by_pid: &HashMap<u32, usize>,
     processes: &[ProcessSample],
-) -> (String, String, String, Option<String>) {
+) -> (String, String, Option<String>) {
     let mut visited = HashSet::new();
     let mut current = sample;
-    let mut rex_found = sample.rex_block.clone();
+    let initial_tag = sample.session_tag.clone();
     let _ = visited.insert(sample.pid.get());
 
     while current.ppid > 1 {
@@ -276,44 +350,59 @@ fn resolve_group_identity(
         let Some(&parent_idx) = by_pid.get(&current.ppid) else {
             break;
         };
-        let parent = &processes[parent_idx];
-        if rex_found.is_none() && parent.rex_block.is_some() {
-            rex_found.clone_from(&parent.rex_block);
-        }
+        let Some(parent) = processes.get(parent_idx) else {
+            break;
+        };
         if is_session_boundary(&parent.name) {
+            break;
+        }
+        if let Some(tag) = &initial_tag {
+            if parent.session_tag.as_deref() != Some(tag.as_ref()) {
+                break;
+            }
+        } else if parent.session_tag.is_some() {
             break;
         }
         current = parent;
     }
 
-    if let Some(block) = rex_found {
-        let dir = current
-            .cwd
-            .as_deref()
-            .or(sample.cwd.as_deref())
-            .unwrap_or("")
-            .to_string();
+    if let Some(tag) = initial_tag.or_else(|| current.session_tag.clone()) {
+        let tag_str = tag.as_ref().to_string();
         return (
-            format!("rex:{block}"),
-            current.name.clone(),
-            dir,
-            Some(block),
+            format!("session:{tag_str}"),
+            current.name.as_ref().to_string(),
+            Some(tag_str),
         );
     }
 
-    let dir = current
-        .cwd
-        .as_deref()
-        .or(sample.cwd.as_deref())
-        .unwrap_or("")
-        .to_string();
     let key = format!("tree:{}:{}", current.pid.get(), current.name);
-    (key, current.name.clone(), dir, None)
+    (key, current.name.as_ref().to_string(), None)
 }
 
 fn is_session_boundary(name: &str) -> bool {
     matches!(
         name,
-        "systemd" | "init" | "launchd" | "sshd" | "tmux: server" | "rex-server"
+        "systemd"
+            | "init"
+            | "launchd"
+            | "sshd"
+            | "tmux"
+            | "tmux: server"
+            | "zellij"
+            | "screen"
+            | "rex"
+            | "rex-server"
+            | "ghostty"
+            | "alacritty"
+            | "kitty"
+            | "wezterm"
+            | "hyprland"
+            | "gnome-shell"
+            | "kwin_wayland"
+            | "sway"
     )
+}
+
+fn is_shell(name: &str) -> bool {
+    matches!(name, "bash" | "zsh" | "sh" | "dash" | "fish" | "nu")
 }

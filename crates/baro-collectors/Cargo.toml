@@ -8,6 +8,9 @@ repository.workspace = true
 [dependencies]
 baro-core.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+nvml-wrapper.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 

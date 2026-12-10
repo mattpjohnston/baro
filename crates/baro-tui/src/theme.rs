@@ -4,7 +4,7 @@ use ratatui::style::Color;
 /// Selectable terminal theme modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ThemeKind {
-    /// Uses the host terminal's foreground/background and ANSI slots (default for Ghostty/Rex).
+    /// Uses the host terminal's foreground/background and ANSI slots.
     #[default]
     Inherit,
     /// Dark instrument truecolor palette (`#121417` canvas).
@@ -71,4 +71,90 @@ impl ThemePalette {
             },
         }
     }
+}
+
+/// Parses a Ghostty/iTerm2-compatible theme file (`background`, `foreground`, `selection-background`, `palette = N=#RRGGBB`).
+///
+/// # Errors
+/// Returns an error description if a color value is malformed or no recognized theme fields exist.
+pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
+    let mut palette = ThemePalette::from_kind(ThemeKind::Dark);
+    let mut saw_field = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let trimmed_raw = raw_line.trim();
+        let line_effective = if trimmed_raw.starts_with('#') {
+            continue;
+        } else if trimmed_raw.contains("=#") || trimmed_raw.contains("= #") {
+            trimmed_raw
+        } else {
+            line
+        };
+
+        let Some((key_raw, val_raw)) = line_effective.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+
+        match key {
+            "background" => {
+                palette.bg = parse_hex_color(val)?;
+                saw_field = true;
+            }
+            "foreground" => {
+                palette.text_primary = parse_hex_color(val)?;
+                saw_field = true;
+            }
+            "selection-background" => {
+                palette.surface_hover = parse_hex_color(val)?;
+                saw_field = true;
+            }
+            "palette" => {
+                let Some((slot_raw, hex_raw)) = val.split_once('=') else {
+                    return Err(format!("invalid palette entry: {val}"));
+                };
+                let slot: u8 = slot_raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid palette index: {slot_raw}"))?;
+                let color = parse_hex_color(hex_raw.trim())?;
+                saw_field = true;
+                match slot {
+                    1 => palette.stall = color,
+                    2 => palette.healthy = color,
+                    3 => palette.pressure = color,
+                    4 => palette.accent = color,
+                    7 => palette.text_secondary = color,
+                    8 => {
+                        palette.hairline = color;
+                        palette.track_empty = color;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_field {
+        return Err(String::from("theme file contains no recognized color keys"));
+    }
+    Ok(palette)
+}
+
+fn parse_hex_color(raw: &str) -> Result<Color, String> {
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() != 6 {
+        return Err(format!("expected 6-digit hex color, got '{raw}'"));
+    }
+    let r_str = hex.get(0..2).ok_or_else(|| String::from("slice bounds"))?;
+    let g_str = hex.get(2..4).ok_or_else(|| String::from("slice bounds"))?;
+    let b_str = hex.get(4..6).ok_or_else(|| String::from("slice bounds"))?;
+
+    let r = u8::from_str_radix(r_str, 16).map_err(|_| format!("invalid red hex: {raw}"))?;
+    let g = u8::from_str_radix(g_str, 16).map_err(|_| format!("invalid green hex: {raw}"))?;
+    let b = u8::from_str_radix(b_str, 16).map_err(|_| format!("invalid blue hex: {raw}"))?;
+    Ok(Color::Rgb(r, g, b))
 }

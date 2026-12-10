@@ -1,30 +1,49 @@
+use std::sync::Arc;
+
 use crate::collector::{CollectError, Collector};
 use crate::types::{
-    Bytes, Celsius, CpuMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, Millis,
-    NetworkMetrics, Percent, Pid, ProcessSample, PsiMetric, StorageMetrics, SystemSnapshot, Watts,
+    Bytes, Celsius, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, Millis,
+    NetworkMetrics, NonNegF32, Percent, Pid, ProcessSample, PsiMetric, StorageMetrics,
+    SystemSnapshot, Watts,
 };
 
-/// Deterministic seeded telemetry simulator for cross-platform `--demo` mode and contract tests.
+/// Selectable simulation scenario for cross-platform demos and UI verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimScenario {
+    #[default]
+    MlDataloader,
+    AgentsMemory,
+    GamingStutter,
+}
+
+/// Deterministic seeded telemetry simulator for `--demo` mode and contract tests.
 #[derive(Debug, Clone)]
 pub struct SimCollector {
     tick: u64,
     seed: u64,
+    scenario: SimScenario,
     base_timestamp_ms: u64,
 }
 
 impl SimCollector {
-    /// Creates a simulator starting at a deterministic seed.
+    /// Creates a simulator starting at a deterministic seed in the ML dataloader scenario.
     #[must_use]
     pub const fn new(seed: u64) -> Self {
+        Self::with_scenario(seed, SimScenario::MlDataloader)
+    }
+
+    /// Creates a simulator for a specific workload scenario.
+    #[must_use]
+    pub const fn with_scenario(seed: u64, scenario: SimScenario) -> Self {
         Self {
             tick: 0,
             seed,
+            scenario,
             base_timestamp_ms: 1_765_320_000_000,
         }
     }
 
-    /// Generates `count` historical snapshots including a realistic dataloader I/O stall around
-    /// two-thirds of the timeline so time-travel scrubbing can inspect a real spike immediately.
+    /// Generates `count` historical snapshots with periodic spikes around phase 80/120.
     #[must_use]
     pub fn preseed_history(&mut self, count: usize) -> Vec<SystemSnapshot> {
         let mut out = Vec::with_capacity(count);
@@ -36,7 +55,6 @@ impl SimCollector {
     }
 
     fn next_unit(&mut self) -> f32 {
-        // 64-bit LCG constants from Knuth.
         self.seed = self
             .seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -47,70 +65,66 @@ impl SimCollector {
 
     fn snapshot_for_tick(&mut self, tick: u64) -> SystemSnapshot {
         let jitter = (self.next_unit() - 0.5) * 4.0;
-        let spike_distance = tick.abs_diff(80);
-        let in_stall = tick <= 119 && spike_distance <= 4;
-        let stall_weight = if in_stall {
+        let phase = tick % 120;
+        let spike_distance = phase.abs_diff(80);
+        let spike_weight = if spike_distance <= 4 {
             1.0 - (spike_distance as f32) * 0.2
         } else {
             0.0
         };
 
+        match self.scenario {
+            SimScenario::MlDataloader => self.ml_snapshot(tick, jitter, spike_weight),
+            SimScenario::AgentsMemory => self.agents_snapshot(tick, jitter, spike_weight),
+            SimScenario::GamingStutter => self.gaming_snapshot(tick, jitter, spike_weight),
+        }
+    }
+
+    fn ml_snapshot(&self, tick: u64, jitter: f32, stall_weight: f32) -> SystemSnapshot {
+        let in_stall = stall_weight > 0.0;
         let cpu_total = Percent::new(58.0 + jitter + stall_weight * 28.0);
         let gpu_busy = Percent::new((94.0 + jitter * 0.5) - stall_weight * 58.0);
         let io_busy = Percent::new(16.0 + jitter.abs() + stall_weight * 66.0);
         let io_some = Percent::new(stall_weight * 44.0);
         let io_full = Percent::new(stall_weight * 12.0);
         let cpu_some = Percent::new(if in_stall { stall_weight * 18.0 } else { 0.4 });
-        let cpu_temp = Celsius::new(66.0 + stall_weight * 11.0);
-        let gpu_edge = Celsius::new(71.0 - stall_weight * 9.0);
-        let gpu_junc = Celsius::new(82.0 - stall_weight * 12.0);
-
-        let total_mem = 64 * 1024 * 1024 * 1024;
+        let total_mem = 64 * 1024 * 1024 * 1024_u64;
         let avail_mem = (22 * 1024 * 1024 * 1024_u64)
             .saturating_sub((stall_weight * 3.0 * 1_073_741_824.0) as u64);
-        let gpu_watts = 212.0 - stall_weight * 98.0;
-
-        let per_core: Vec<Percent> = (0..16)
-            .map(|c| {
-                let offset = ((c as f32) - 7.5) * 1.4;
-                Percent::new(cpu_total.value() + offset)
-            })
-            .collect();
-
-        let host_id = HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost());
 
         SystemSnapshot {
             timestamp_ms: self.base_timestamp_ms + tick * 1_000,
             host: HostInfo {
-                id: host_id,
+                id: HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Linux"),
                 hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT"),
                 uptime_secs: 14 * 86_400 + 3 * 3_600 + tick,
             },
             cpu: CpuMetrics {
                 total_pct: cpu_total,
-                per_core_pct: per_core,
-                temp_c: cpu_temp,
-                psi: Some(PsiMetric {
-                    some_avg10: cpu_some,
-                    full_avg10: Percent::ZERO,
-                }),
+                per_core_pct: per_core_series(16, cpu_total),
+                temp_c: Celsius::new(66.0 + stall_weight * 11.0),
+                power_w: Some(Watts::new(72.0 + stall_weight * 24.0)),
+                psi: Some(PsiMetric::new(cpu_some, Percent::ZERO)),
+                irq_psi: Some(PsiMetric::new(Percent::ZERO, Percent::ZERO)),
                 run_queue_len: if in_stall { 11 } else { 3 },
             },
             memory: MemoryMetrics {
                 total: Bytes(total_mem),
                 available: Bytes(avail_mem),
+                used_pct: Percent::from_ratio(total_mem - avail_mem, total_mem),
                 active_anon: Bytes(36 * 1024 * 1024 * 1024),
                 cache: Bytes(18 * 1024 * 1024 * 1024),
                 swap_total: Bytes(8 * 1024 * 1024 * 1024),
                 swap_used: Bytes(256 * 1024 * 1024),
                 compressed: None,
                 pageouts_per_sec: None,
-                pressure_pct: Percent::from_ratio(total_mem - avail_mem, total_mem),
-                psi: Some(PsiMetric {
-                    some_avg10: Percent::new(stall_weight * 8.0),
-                    full_avg10: Percent::ZERO,
-                }),
+                // Keep healthy memory pressure separate from occupancy (~8% when healthy).
+                pressure_pct: Percent::new(8.0 + stall_weight * 6.0),
+                psi: Some(PsiMetric::new(
+                    Percent::new(stall_weight * 8.0),
+                    Percent::ZERO,
+                )),
             },
             gpus: vec![GpuMetrics {
                 index: 0,
@@ -118,9 +132,9 @@ impl SimCollector {
                 busy_pct: gpu_busy,
                 vram_used: Bytes(13_421_772_800),
                 vram_total: Bytes(17_163_091_968),
-                power_w: Some(Watts::new(gpu_watts)),
-                temp_c: gpu_edge,
-                junction_temp_c: gpu_junc,
+                power_w: Some(Watts::new(212.0 - stall_weight * 98.0)),
+                temp_c: Celsius::new(71.0 - stall_weight * 9.0),
+                junction_temp_c: Celsius::new(82.0 - stall_weight * 12.0),
                 fan_rpm: Some(1_640),
                 throttled: false,
             }],
@@ -129,19 +143,170 @@ impl SimCollector {
                 write_bytes_per_sec: 88 * 1024 * 1024,
                 busy_pct: io_busy,
                 await_ms: Millis::new(0.3 + stall_weight * 4.4),
-                psi: Some(PsiMetric {
-                    some_avg10: io_some,
-                    full_avg10: io_full,
-                }),
+                psi: Some(PsiMetric::new(io_some, io_full)),
             },
             network: NetworkMetrics {
                 recv_bytes_per_sec: 12_400_000,
                 send_bytes_per_sec: 1_900_000,
-                drop_count: 0,
+                drops_per_sec: 0,
+                errs_per_sec: 0,
             },
             frame: None,
-            processes: sim_processes(stall_weight),
+            processes: ml_processes(stall_weight),
             collector_duration_us: 420,
+        }
+    }
+
+    fn agents_snapshot(&self, tick: u64, jitter: f32, press_weight: f32) -> SystemSnapshot {
+        let cpu_total = Percent::new(36.0 + jitter + press_weight * 40.0);
+        let total_mem = 64 * 1024 * 1024 * 1024_u64;
+        let avail_mem = (20 * 1024 * 1024 * 1024_u64)
+            .saturating_sub((press_weight * 14.0 * 1_073_741_824.0) as u64);
+        let mem_press = Percent::new(14.0 + press_weight * 58.0);
+
+        SystemSnapshot {
+            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            host: HostInfo {
+                id: HostId::new("mbp-m4").unwrap_or_else(|_| HostId::localhost()),
+                os_name: String::from("macOS"),
+                hardware_summary: String::from("Apple M4 Max (16C / 40G)"),
+                uptime_secs: 6 * 86_400 + 14 * 3_600 + tick,
+            },
+            cpu: CpuMetrics {
+                total_pct: cpu_total,
+                per_core_pct: per_core_series(16, cpu_total),
+                temp_c: Celsius::new(58.0 + press_weight * 18.0),
+                power_w: Some(Watts::new(26.0 + press_weight * 28.0)),
+                psi: None,
+                irq_psi: None,
+                run_queue_len: 4,
+            },
+            memory: MemoryMetrics {
+                total: Bytes(total_mem),
+                available: Bytes(avail_mem),
+                used_pct: Percent::from_ratio(total_mem - avail_mem, total_mem),
+                active_anon: Bytes(28 * 1024 * 1024 * 1024),
+                cache: Bytes(12 * 1024 * 1024 * 1024),
+                swap_total: Bytes(16 * 1024 * 1024 * 1024),
+                swap_used: Bytes(((0.4 + press_weight * 3.0) * 1_073_741_824.0) as u64),
+                compressed: Some(Bytes(((9.2 + press_weight * 7.6) * 1_073_741_824.0) as u64)),
+                pageouts_per_sec: Some((press_weight * 48.0 * 1024.0 * 1024.0) as u64),
+                pressure_pct: mem_press,
+                psi: None,
+            },
+            gpus: vec![GpuMetrics {
+                index: 0,
+                name: String::from("Apple M4 Max GPU"),
+                busy_pct: Percent::new(14.0 + jitter.abs()),
+                vram_used: Bytes(2 * 1024 * 1024 * 1024),
+                vram_total: Bytes(48 * 1024 * 1024 * 1024),
+                power_w: Some(Watts::new(6.0)),
+                temp_c: Celsius::new(54.0),
+                junction_temp_c: None,
+                fan_rpm: None,
+                throttled: false,
+            }],
+            storage: StorageMetrics {
+                read_bytes_per_sec: (120.0 + press_weight * 290.0) as u64 * 1024 * 1024,
+                write_bytes_per_sec: (45.0 + press_weight * 845.0) as u64 * 1024 * 1024,
+                busy_pct: Percent::new(8.0 + press_weight * 34.0),
+                await_ms: Millis::new(0.2 + press_weight * 1.7),
+                psi: None,
+            },
+            network: NetworkMetrics {
+                recv_bytes_per_sec: 1_050_000,
+                send_bytes_per_sec: 150_000,
+                drops_per_sec: 0,
+                errs_per_sec: 0,
+            },
+            frame: None,
+            processes: agent_processes(press_weight),
+            collector_duration_us: 380,
+        }
+    }
+
+    fn gaming_snapshot(&self, tick: u64, jitter: f32, stutter_weight: f32) -> SystemSnapshot {
+        let cpu_total = Percent::new(46.0 + jitter + stutter_weight * 42.0);
+        let ft_ms = 8.1 + jitter.abs() * 0.2 + stutter_weight * 13.3;
+        let gpu_busy_ms = 6.9 + stutter_weight * 0.3;
+        let one_pct = (1000.0 / (ft_ms * 1.15)).max(30.0);
+        let total_mem = 32 * 1024 * 1024 * 1024_u64;
+        let avail_mem = 13 * 1024 * 1024 * 1024_u64;
+
+        SystemSnapshot {
+            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            host: HostInfo {
+                id: HostId::new("win-gaming").unwrap_or_else(|_| HostId::localhost()),
+                os_name: String::from("Windows"),
+                hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super"),
+                uptime_secs: 4 * 3_600 + 22 * 60 + tick,
+            },
+            cpu: CpuMetrics {
+                total_pct: cpu_total,
+                per_core_pct: per_core_series(16, cpu_total),
+                temp_c: Celsius::new(64.0 + stutter_weight * 12.0),
+                power_w: Some(Watts::new(78.0 + stutter_weight * 34.0)),
+                psi: None,
+                irq_psi: None,
+                run_queue_len: 3,
+            },
+            memory: MemoryMetrics {
+                total: Bytes(total_mem),
+                available: Bytes(avail_mem),
+                used_pct: Percent::from_ratio(total_mem - avail_mem, total_mem),
+                active_anon: Bytes(18 * 1024 * 1024 * 1024),
+                cache: Bytes(6 * 1024 * 1024 * 1024),
+                swap_total: Bytes(8 * 1024 * 1024 * 1024),
+                swap_used: Bytes(0),
+                compressed: None,
+                pageouts_per_sec: None,
+                pressure_pct: Percent::new(12.0),
+                psi: None,
+            },
+            gpus: vec![GpuMetrics {
+                index: 0,
+                name: String::from("RTX 4080 Super"),
+                busy_pct: Percent::new(88.0 - stutter_weight * 27.0),
+                vram_used: Bytes(11_700 * 1024 * 1024),
+                vram_total: Bytes(16 * 1024 * 1024 * 1024),
+                power_w: Some(Watts::new(224.0 - stutter_weight * 48.0)),
+                temp_c: Celsius::new(68.0),
+                junction_temp_c: Celsius::new(79.0),
+                fan_rpm: Some(1_520),
+                throttled: false,
+            }],
+            storage: StorageMetrics {
+                read_bytes_per_sec: (240.0 + stutter_weight * 900.0) as u64 * 1024 * 1024,
+                write_bytes_per_sec: 12 * 1024 * 1024,
+                busy_pct: Percent::new(9.0 + stutter_weight * 28.0),
+                await_ms: Millis::new(0.1 + stutter_weight * 1.1),
+                psi: None,
+            },
+            network: NetworkMetrics {
+                recv_bytes_per_sec: 450_000,
+                send_bytes_per_sec: 120_000,
+                drops_per_sec: 0,
+                errs_per_sec: 0,
+            },
+            frame: Some(FrameMetrics {
+                frametime_ms: Millis::new(ft_ms),
+                gpu_busy_ms: Millis::new(gpu_busy_ms),
+                one_pct_low_fps: NonNegF32::new(one_pct),
+                target_name: String::from("Cyberpunk2077.exe"),
+            }),
+            processes: vec![ProcessSample {
+                pid: Pid::new(18420).unwrap_or(Pid::ONE),
+                ppid: 1,
+                name: Arc::from("Cyberpunk2077.exe"),
+                cmdline: Arc::from("Cyberpunk2077.exe -dx12"),
+                cwd: Some(Arc::from("C:\\Games\\Cyberpunk 2077")),
+                session_tag: None,
+                cpu_pct: NonNegF32::new(44.0 + stutter_weight * 58.0),
+                rss: Bytes(12_600 * 1024 * 1024),
+                vram: Bytes(11_400 * 1024 * 1024),
+                io_bytes_per_sec: (40.0 + stutter_weight * 280.0) as u64 * 1024 * 1024,
+            }],
+            collector_duration_us: 390,
         }
     }
 }
@@ -154,16 +319,25 @@ impl Collector for SimCollector {
     }
 }
 
-fn sim_processes(stall_weight: f32) -> Vec<ProcessSample> {
+fn per_core_series(count: usize, avg: Percent) -> Vec<Percent> {
+    (0..count)
+        .map(|c| {
+            let offset = ((c as f32) - (count as f32) * 0.5) * 1.4;
+            Percent::new(avg.value() + offset)
+        })
+        .collect()
+}
+
+fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
     vec![
         ProcessSample {
             pid: Pid::new(1010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: String::from("train_eval.py"),
-            cmdline: String::from("python3 train_eval.py --bf16"),
-            cwd: Some(String::from("~/work/vision-ft")),
-            rex_block: None,
-            cpu_pct: 145.0 + stall_weight * 90.0,
+            name: Arc::from("train_eval.py"),
+            cmdline: Arc::from("python3 train_eval.py --bf16"),
+            cwd: Some(Arc::from("~/work/vision-ft")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(145.0 + stall_weight * 90.0),
             rss: Bytes(14 * 1024 * 1024 * 1024),
             vram: Bytes(13_100_000_000),
             io_bytes_per_sec: (120.0 + stall_weight * 480.0) as u64 * 1024 * 1024,
@@ -171,11 +345,11 @@ fn sim_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(1011).unwrap_or(Pid::ONE),
             ppid: 1010,
-            name: String::from("pt_data_worker"),
-            cmdline: String::from("python3 -m torch.utils.data"),
-            cwd: Some(String::from("~/work/vision-ft")),
-            rex_block: None,
-            cpu_pct: 235.0 + stall_weight * 210.0,
+            name: Arc::from("pt_data_worker"),
+            cmdline: Arc::from("python3 -m torch.utils.data"),
+            cwd: Some(Arc::from("~/work/vision-ft")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(235.0 + stall_weight * 210.0),
             rss: Bytes(9 * 1024 * 1024 * 1024),
             vram: Bytes(0),
             io_bytes_per_sec: (300.0 + stall_weight * 1_600.0) as u64 * 1024 * 1024,
@@ -183,11 +357,11 @@ fn sim_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(2010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: String::from("claude"),
-            cmdline: String::from("claude --session baro"),
-            cwd: Some(String::from("~/repos/baro")),
-            rex_block: Some(String::from("agents/core")),
-            cpu_pct: 12.0,
+            name: Arc::from("claude"),
+            cmdline: Arc::from("claude --session baro"),
+            cwd: Some(Arc::from("~/repos/baro")),
+            session_tag: Some(Arc::from("agents/core")),
+            cpu_pct: NonNegF32::new(12.0),
             rss: Bytes(360 * 1024 * 1024),
             vram: Bytes(0),
             io_bytes_per_sec: 512 * 1024,
@@ -195,26 +369,55 @@ fn sim_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(2011).unwrap_or(Pid::ONE),
             ppid: 2010,
-            name: String::from("rust-analyzer"),
-            cmdline: String::from("rust-analyzer --stdio"),
-            cwd: Some(String::from("~/repos/baro")),
-            rex_block: Some(String::from("agents/core")),
-            cpu_pct: 48.0,
+            name: Arc::from("rust-analyzer"),
+            cmdline: Arc::from("rust-analyzer --stdio"),
+            cwd: Some(Arc::from("~/repos/baro")),
+            session_tag: Some(Arc::from("agents/core")),
+            cpu_pct: NonNegF32::new(48.0),
             rss: Bytes(1_800 * 1024 * 1024),
             vram: Bytes(0),
             io_bytes_per_sec: 128 * 1024,
         },
+    ]
+}
+
+fn agent_processes(press_weight: f32) -> Vec<ProcessSample> {
+    vec![
         ProcessSample {
-            pid: Pid::new(3010).unwrap_or(Pid::ONE),
+            pid: Pid::new(4010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: String::from("rex-server"),
-            cmdline: String::from("rex-server --daemon"),
-            cwd: Some(String::from("~/")),
-            rex_block: None,
-            cpu_pct: 1.5,
-            rss: Bytes(180 * 1024 * 1024),
+            name: Arc::from("codex"),
+            cmdline: Arc::from("codex-cli --full-auto"),
+            cwd: Some(Arc::from("~/repos/web-app")),
+            session_tag: Some(Arc::from("agents/web")),
+            cpu_pct: NonNegF32::new(44.0 + press_weight * 48.0),
+            rss: Bytes(((3.2 + press_weight * 8.4) * 1_073_741_824.0) as u64),
             vram: Bytes(0),
-            io_bytes_per_sec: 0,
+            io_bytes_per_sec: 1_400_000,
+        },
+        ProcessSample {
+            pid: Pid::new(4011).unwrap_or(Pid::ONE),
+            ppid: 4010,
+            name: Arc::from("vitest"),
+            cmdline: Arc::from("node vitest --watch"),
+            cwd: Some(Arc::from("~/repos/web-app")),
+            session_tag: Some(Arc::from("agents/web")),
+            cpu_pct: NonNegF32::new(42.0 + press_weight * 30.0),
+            rss: Bytes(((2.1 + press_weight * 6.0) * 1_073_741_824.0) as u64),
+            vram: Bytes(0),
+            io_bytes_per_sec: 900_000,
+        },
+        ProcessSample {
+            pid: Pid::new(4020).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from("claude"),
+            cmdline: Arc::from("claude --session baro"),
+            cwd: Some(Arc::from("~/repos/baro")),
+            session_tag: Some(Arc::from("agents/baro")),
+            cpu_pct: NonNegF32::new(36.0),
+            rss: Bytes(2 * 1024 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 600_000,
         },
     ]
 }

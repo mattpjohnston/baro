@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
-use crate::types::SystemSnapshot;
+use crate::types::{Percent, SystemSnapshot};
 
 /// Fixed-capacity ring buffer storing recent [`SystemSnapshot`] history for time-travel scrubbing.
 #[derive(Debug, Clone)]
@@ -23,16 +23,19 @@ impl HistoryStore {
     /// Creates a ring buffer sized for 5 minutes at 1 Hz (300 frames).
     #[must_use]
     pub fn default_five_minutes() -> Self {
-        // 300 is strictly non-zero.
         let cap = NonZeroUsize::MIN.saturating_add(299);
         Self::new(cap)
     }
 
     /// Pushes a snapshot, enforcing monotonic timestamps and bounded ring capacity.
     pub fn push(&mut self, mut snapshot: SystemSnapshot) {
-        if let Some(prev) = self.frames.back()
+        if let Some(prev) = self.frames.back_mut()
             && snapshot.timestamp_ms <= prev.timestamp_ms
         {
+            if prev.timestamp_ms == u64::MAX {
+                *prev = snapshot;
+                return;
+            }
             snapshot.timestamp_ms = prev.timestamp_ms.saturating_add(1);
         }
 
@@ -60,6 +63,18 @@ impl HistoryStore {
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&SystemSnapshot> {
         self.frames.get(index)
+    }
+
+    /// Resolves the index matching `timestamp_ms`, or the oldest retained frame if evicted.
+    #[must_use]
+    pub fn index_by_timestamp(&self, timestamp_ms: u64) -> Option<usize> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let pos = self
+            .frames
+            .partition_point(|frame| frame.timestamp_ms < timestamp_ms);
+        Some(pos.min(self.frames.len().saturating_sub(1)))
     }
 
     /// Number of stored frames.
@@ -99,25 +114,19 @@ impl HistoryStore {
         self.frames
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                pressure_score(a)
-                    .partial_cmp(&pressure_score(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
             .map(|(idx, _)| idx)
     }
 }
 
 fn pressure_score(s: &SystemSnapshot) -> f32 {
-    let cpu_psi = s.cpu.psi.map_or(0.0, |p| p.some_avg10.value());
-    let mem_psi = s
-        .memory
-        .psi
-        .map_or(0.0, |p| p.some_avg10.value() + p.full_avg10.value() * 2.0);
-    let io_psi = s
-        .storage
-        .psi
-        .map_or(0.0, |p| p.some_avg10.value() + p.full_avg10.value() * 2.0);
+    let cpu_psi = s.cpu.psi.map_or(0.0, |p| p.primary_some().value());
+    let mem_psi = s.memory.psi.map_or(0.0, |p| {
+        p.primary_some().value() + p.full_avg10.value() * 2.0
+    });
+    let io_psi = s.storage.psi.map_or(0.0, |p| {
+        p.primary_some().value() + p.full_avg10.value() * 2.0
+    });
     let frame_penalty = s
         .frame
         .as_ref()
@@ -125,3 +134,6 @@ fn pressure_score(s: &SystemSnapshot) -> f32 {
 
     cpu_psi + mem_psi + io_psi + s.memory.pressure_pct.value() * 0.4 + frame_penalty
 }
+
+// Keep `Percent` import referenced cleanly when compiled standalone.
+const _: Percent = Percent::ZERO;

@@ -38,23 +38,41 @@ pub struct MemInfoRaw {
     pub swap_free_bytes: u64,
 }
 
-/// Cumulative block storage counters across physical whole-disk devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DiskTotalsRaw {
+/// Per-device block storage cumulative counters from `diskstats`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiskDeviceRaw {
+    pub name: String,
+    pub reads_completed: u64,
+    pub read_time_ms: u64,
+    pub writes_completed: u64,
+    pub write_time_ms: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub io_ticks_ms: u64,
 }
 
-/// Cumulative network counters across non-loopback interfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NetTotalsRaw {
+/// Per-interface cumulative network counters from `net/dev`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetIfaceRaw {
+    pub name: String,
     pub recv_bytes: u64,
+    pub recv_errs: u64,
+    pub recv_drops: u64,
     pub send_bytes: u64,
-    pub drop_count: u64,
+    pub send_errs: u64,
+    pub send_drops: u64,
 }
 
-/// Parsed fields from a single per-process procfs `stat` file.
+/// Parsed fields from a single DRM `fdinfo` descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DrmFdInfo {
+    pub pdev: Option<String>,
+    pub client_id: Option<String>,
+    pub vram_bytes: u64,
+    pub engine_ns: u64,
+}
+
+/// Parsed fields from a single per-process procfs `stat` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcPidStatRaw {
     pub pid: u32,
@@ -62,38 +80,73 @@ pub struct ProcPidStatRaw {
     pub ppid: u32,
     pub utime: u64,
     pub stime: u64,
+    pub starttime: u64,
+    pub rss_pages: u64,
 }
 
-/// Parses a kernel PSI file (`some avg10=...` and optional `full avg10=...`).
+/// Parses a kernel PSI file (supporting blank lines and `full`-only streams like `irq`).
 #[must_use]
 pub fn parse_psi(content: &str) -> Option<PsiMetric> {
-    let mut some_avg10 = None;
-    let mut full_avg10 = Percent::ZERO;
+    let mut saw_any = false;
+    let mut some_10 = None;
+    let mut some_60 = None;
+    let mut some_300 = None;
+    let mut full_10 = Percent::ZERO;
+    let mut full_60 = Percent::ZERO;
+    let mut full_300 = Percent::ZERO;
 
     for line in content.lines() {
         let mut words = line.split_whitespace();
-        let kind = words.next()?;
+        let Some(kind) = words.next() else {
+            continue;
+        };
+        if kind != "some" && kind != "full" {
+            continue;
+        }
+        saw_any = true;
         for token in words {
-            if let Some(raw_val) = token.strip_prefix("avg10=")
-                && let Ok(parsed) = raw_val.parse::<f32>()
+            if let Some(raw) = token.strip_prefix("avg10=")
+                && let Ok(parsed) = raw.parse::<f32>()
             {
                 let pct = Percent::new(parsed);
                 if kind == "some" {
-                    some_avg10 = Some(pct);
-                } else if kind == "full" {
-                    full_avg10 = pct;
+                    some_10 = Some(pct);
+                } else {
+                    full_10 = pct;
+                }
+            } else if let Some(raw) = token.strip_prefix("avg60=")
+                && let Ok(parsed) = raw.parse::<f32>()
+            {
+                let pct = Percent::new(parsed);
+                if kind == "some" {
+                    some_60 = Some(pct);
+                } else {
+                    full_60 = pct;
+                }
+            } else if let Some(raw) = token.strip_prefix("avg300=")
+                && let Ok(parsed) = raw.parse::<f32>()
+            {
+                let pct = Percent::new(parsed);
+                if kind == "some" {
+                    some_300 = Some(pct);
+                } else {
+                    full_300 = pct;
                 }
             }
         }
     }
 
-    some_avg10.map(|some| PsiMetric {
-        some_avg10: some,
-        full_avg10,
+    saw_any.then_some(PsiMetric {
+        some_avg10: some_10,
+        some_avg60: some_60,
+        some_avg300: some_300,
+        full_avg10: full_10,
+        full_avg60: full_60,
+        full_avg300: full_300,
     })
 }
 
-/// Parses `/proc/meminfo` (KiB lines) into normalized byte quantities.
+/// Parses procfs memory lines (KiB) into normalized byte quantities.
 #[must_use]
 pub fn parse_meminfo(content: &str) -> Option<MemInfoRaw> {
     let mut total_kib: Option<u64> = None;
@@ -104,6 +157,7 @@ pub fn parse_meminfo(content: &str) -> Option<MemInfoRaw> {
     let mut inactive_anon_kib: u64 = 0;
     let mut buffers_kib: u64 = 0;
     let mut cached_kib: u64 = 0;
+    let mut shmem_kib: u64 = 0;
     let mut sreclaimable_kib: u64 = 0;
     let mut swap_total_kib: u64 = 0;
     let mut swap_free_kib: u64 = 0;
@@ -128,6 +182,7 @@ pub fn parse_meminfo(content: &str) -> Option<MemInfoRaw> {
             "Inactive(anon)" => inactive_anon_kib = val,
             "Buffers" => buffers_kib = val,
             "Cached" => cached_kib = val,
+            "Shmem" => shmem_kib = val,
             "SReclaimable" => sreclaimable_kib = val,
             "SwapTotal" => swap_total_kib = val,
             "SwapFree" => swap_free_kib = val,
@@ -136,10 +191,15 @@ pub fn parse_meminfo(content: &str) -> Option<MemInfoRaw> {
     }
 
     let total = total_kib?;
-    let available = avail_kib.unwrap_or(free_kib + buffers_kib + cached_kib);
-    let anon = anon_pages_kib.unwrap_or(active_anon_kib.saturating_add(inactive_anon_kib));
+    let reclaimable_cached = cached_kib.saturating_sub(shmem_kib);
+    let available = avail_kib.unwrap_or_else(|| {
+        free_kib
+            .saturating_add(buffers_kib)
+            .saturating_add(reclaimable_cached)
+    });
+    let anon = anon_pages_kib.unwrap_or_else(|| active_anon_kib.saturating_add(inactive_anon_kib));
     let cache = buffers_kib
-        .saturating_add(cached_kib)
+        .saturating_add(reclaimable_cached)
         .saturating_add(sreclaimable_kib);
 
     Some(MemInfoRaw {
@@ -167,7 +227,10 @@ pub fn parse_proc_stat(content: &str) -> Option<CpuStatRaw> {
 
         if tag == "cpu" {
             aggregate = parse_cpu_tick_columns(parts);
-        } else if tag.starts_with("cpu") && tag[3..].bytes().all(|b| b.is_ascii_digit()) {
+        } else if let Some(rest) = tag.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
             if let Some(ticks) = parse_cpu_tick_columns(parts) {
                 per_core.push(ticks);
             }
@@ -219,35 +282,39 @@ pub fn parse_uptime_secs(content: &str) -> Option<u64> {
     }
 }
 
-/// Parses whole-disk read/write bytes and active I/O milliseconds from `diskstats`.
+/// Parses per-device block storage statistics while excluding partitions and `NVMe` multipath controllers.
 #[must_use]
-pub fn parse_diskstats(content: &str) -> DiskTotalsRaw {
-    let mut totals = DiskTotalsRaw::default();
+pub fn parse_diskstats(content: &str) -> Vec<DiskDeviceRaw> {
+    let mut devices = Vec::new();
 
     for line in content.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 13 {
+        let Some(&dev_name) = cols.get(2) else {
             continue;
-        }
-        let dev_name = cols[2];
-        if !is_whole_block_device(dev_name) {
+        };
+        if cols.len() < 13 || !is_whole_block_device(dev_name) {
             continue;
         }
 
-        let sectors_read = cols[5].parse::<u64>().unwrap_or(0);
-        let sectors_written = cols[9].parse::<u64>().unwrap_or(0);
-        let io_ticks_ms = cols[12].parse::<u64>().unwrap_or(0);
+        let parse_col = |idx: usize| -> u64 {
+            cols.get(idx)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
 
-        totals.read_bytes = totals
-            .read_bytes
-            .saturating_add(sectors_read.saturating_mul(512));
-        totals.write_bytes = totals
-            .write_bytes
-            .saturating_add(sectors_written.saturating_mul(512));
-        totals.io_ticks_ms = totals.io_ticks_ms.saturating_add(io_ticks_ms);
+        devices.push(DiskDeviceRaw {
+            name: dev_name.to_string(),
+            reads_completed: parse_col(3),
+            read_bytes: parse_col(5).saturating_mul(512),
+            read_time_ms: parse_col(6),
+            writes_completed: parse_col(7),
+            write_bytes: parse_col(9).saturating_mul(512),
+            write_time_ms: parse_col(10),
+            io_ticks_ms: parse_col(12),
+        });
     }
 
-    totals
+    devices
 }
 
 fn is_whole_block_device(name: &str) -> bool {
@@ -261,7 +328,20 @@ fn is_whole_block_device(name: &str) -> bool {
     {
         return false;
     }
-    if (name.starts_with("nvme") || name.starts_with("mmcblk"))
+    if let Some(after_nvme) = name.strip_prefix("nvme") {
+        // Filter multipath controller entries like `nvme0c0n1` (`c` before `n`).
+        if after_nvme.contains('c') {
+            return false;
+        }
+        if let Some((_, tail)) = name.rsplit_once('p')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        return true;
+    }
+    if name.starts_with("mmcblk")
         && let Some((_, tail)) = name.rsplit_once('p')
     {
         return tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit());
@@ -273,10 +353,25 @@ fn is_whole_block_device(name: &str) -> bool {
         || !name.bytes().last().is_some_and(|b| b.is_ascii_digit())
 }
 
-/// Parses non-loopback network RX/TX bytes and dropped packets from `net/dev`.
+/// Identifies common virtual, container-bridge, and tunnel network interfaces.
 #[must_use]
-pub fn parse_net_dev(content: &str) -> NetTotalsRaw {
-    let mut totals = NetTotalsRaw::default();
+pub fn is_virtual_iface_name(name: &str) -> bool {
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("veth")
+        || name.starts_with("virbr")
+        || name.starts_with("vnet")
+        || name.starts_with("tailscale")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+}
+
+/// Parses per-interface network counters from `net/dev`.
+#[must_use]
+pub fn parse_net_dev(content: &str) -> Vec<NetIfaceRaw> {
+    let mut ifaces = Vec::new();
 
     for line in content.lines() {
         let Some((iface_raw, rest)) = line.split_once(':') else {
@@ -291,55 +386,80 @@ pub fn parse_net_dev(content: &str) -> NetTotalsRaw {
             continue;
         }
 
-        let rx_bytes = cols[0].parse::<u64>().unwrap_or(0);
-        let rx_drop = cols[3].parse::<u64>().unwrap_or(0);
-        let tx_bytes = cols[8].parse::<u64>().unwrap_or(0);
-        let tx_drop = cols[11].parse::<u64>().unwrap_or(0);
+        let parse_col = |idx: usize| -> u64 {
+            cols.get(idx)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
 
-        totals.recv_bytes = totals.recv_bytes.saturating_add(rx_bytes);
-        totals.send_bytes = totals.send_bytes.saturating_add(tx_bytes);
-        totals.drop_count = totals
-            .drop_count
-            .saturating_add(rx_drop)
-            .saturating_add(tx_drop);
+        ifaces.push(NetIfaceRaw {
+            name: iface.to_string(),
+            recv_bytes: parse_col(0),
+            recv_errs: parse_col(2),
+            recv_drops: parse_col(3),
+            send_bytes: parse_col(8),
+            send_errs: parse_col(10),
+            send_drops: parse_col(11),
+        });
     }
 
-    totals
+    ifaces
 }
 
-/// Extracts `drm-memory-vram` usage in bytes from a Linux DRM `fdinfo` file.
+/// Parses a single Linux DRM `fdinfo` descriptor including `drm-pdev`, `drm-client-id`, VRAM, and engines.
 #[must_use]
-pub fn parse_drm_fdinfo(content: &str) -> u64 {
-    let mut vram_bytes = 0_u64;
+pub fn parse_drm_fdinfo(content: &str) -> DrmFdInfo {
+    let mut info = DrmFdInfo::default();
+    let mut resident_vram = None;
+    let mut memory_vram = 0_u64;
 
     for line in content.lines() {
-        let Some((key, val)) = line.split_once(':') else {
+        let Some((key_raw, val_raw)) = line.split_once(':') else {
             continue;
         };
-        if key.trim() != "drm-memory-vram" {
-            continue;
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+
+        match key {
+            "drm-pdev" if !val.is_empty() => info.pdev = Some(val.to_string()),
+            "drm-client-id" if !val.is_empty() => info.client_id = Some(val.to_string()),
+            "drm-resident-vram" => {
+                resident_vram = Some(parse_sized_bytes(val));
+            }
+            "drm-memory-vram" => {
+                memory_vram = parse_sized_bytes(val);
+            }
+            _ if key.starts_with("drm-engine-") => {
+                let ns = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                info.engine_ns = info.engine_ns.saturating_add(ns);
+            }
+            _ => {}
         }
-        let mut parts = val.split_whitespace();
-        let Some(num_str) = parts.next() else {
-            continue;
-        };
-        let Ok(num) = num_str.parse::<u64>() else {
-            continue;
-        };
-        let unit = parts.next().unwrap_or("B");
-        let mult = match unit {
-            "KiB" | "kB" => 1024,
-            "MiB" | "MB" => 1024 * 1024,
-            "GiB" | "GB" => 1024 * 1024 * 1024,
-            _ => 1,
-        };
-        vram_bytes = vram_bytes.saturating_add(num.saturating_mul(mult));
     }
 
-    vram_bytes
+    info.vram_bytes = resident_vram.unwrap_or(memory_vram);
+    info
 }
 
-/// Parses a single `/proc/<pid>/stat` line safely even when `comm` contains spaces or `)`.
+fn parse_sized_bytes(val: &str) -> u64 {
+    let mut parts = val.split_whitespace();
+    let Some(num) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return 0;
+    };
+    let mult = match parts.next().unwrap_or("B") {
+        "KiB" | "kB" => 1024,
+        "MiB" | "MB" => 1024 * 1024,
+        "GiB" | "GB" => 1024 * 1024 * 1024,
+        _ => 1,
+    };
+    num.saturating_mul(mult)
+}
+
+/// Parses a single process `stat` line safely including spaces/parentheses in `comm`, `starttime`, and `rss_pages`.
 #[must_use]
 pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
     let open_paren = content.find('(')?;
@@ -348,16 +468,21 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
         return None;
     }
 
-    let proc_id = content[..open_paren].trim().parse::<u32>().ok()?;
-    let comm = content[open_paren + 1..close_paren].to_string();
-    let tail: Vec<&str> = content[close_paren + 1..].split_whitespace().collect();
-    if tail.len() < 13 {
-        return None;
-    }
+    let proc_id = content.get(..open_paren)?.trim().parse::<u32>().ok()?;
+    let comm = content.get(open_paren + 1..close_paren)?.to_string();
+    let tail: Vec<&str> = content.get(close_paren + 1..)?.split_whitespace().collect();
 
-    let parent_pid = tail[1].parse::<u32>().ok()?;
-    let utime = tail[11].parse::<u64>().ok()?;
-    let stime = tail[12].parse::<u64>().ok()?;
+    let parent_pid = tail.get(1)?.parse::<u32>().ok()?;
+    let utime = tail.get(11)?.parse::<u64>().ok()?;
+    let stime = tail.get(12)?.parse::<u64>().ok()?;
+    let starttime = tail
+        .get(19)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let rss_pages = tail
+        .get(21)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
 
     Some(ProcPidStatRaw {
         pid: proc_id,
@@ -365,33 +490,56 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
         ppid: parent_pid,
         utime,
         stime,
+        starttime,
+        rss_pages,
     })
 }
 
-/// Parses `VmRSS` in bytes from `/proc/<pid>/status`.
+/// Parses process cumulative `read_bytes` and `write_bytes` from procfs `io`.
 #[must_use]
-pub fn parse_proc_status_rss_bytes(content: &str) -> u64 {
+pub fn parse_proc_io(content: &str) -> Option<(u64, u64)> {
+    let mut read_bytes = None;
+    let mut write_bytes = None;
+
     for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:")
-            && let Some(kib_str) = rest.split_whitespace().next()
-            && let Ok(kib) = kib_str.parse::<u64>()
-        {
-            return kib.saturating_mul(1024);
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let trimmed = val.trim();
+        match key {
+            "read_bytes" => read_bytes = trimmed.parse::<u64>().ok(),
+            "write_bytes" => write_bytes = trimmed.parse::<u64>().ok(),
+            _ => {}
         }
     }
-    0
+
+    Some((read_bytes?, write_bytes?))
 }
 
-/// Extracts `REX_BLOCK` from NUL-delimited process environment bytes.
+/// Extracts generic terminal/multiplexer workload tag from NUL-delimited process environment bytes.
 #[must_use]
-pub fn parse_environ_rex_block(bytes: &[u8]) -> Option<String> {
+pub fn parse_environ_session_tag(bytes: &[u8]) -> Option<String> {
+    let mut baro_tag = None;
+    let mut tmux_tag = None;
+    let mut zellij_tag = None;
+    let mut rex_tag = None;
+
     for chunk in bytes.split(|b| *b == 0) {
-        if let Some(val) = chunk.strip_prefix(b"REX_BLOCK=") {
-            let text = String::from_utf8_lossy(val).trim().to_string();
-            if !text.is_empty() {
-                return Some(text);
-            }
+        if let Some(val) = chunk.strip_prefix(b"BARO_WORKLOAD=") {
+            baro_tag = non_empty_lossy(val);
+        } else if let Some(val) = chunk.strip_prefix(b"TMUX_PANE=") {
+            tmux_tag = non_empty_lossy(val).map(|v| format!("tmux:{v}"));
+        } else if let Some(val) = chunk.strip_prefix(b"ZELLIJ_SESSION_NAME=") {
+            zellij_tag = non_empty_lossy(val).map(|v| format!("zellij:{v}"));
+        } else if let Some(val) = chunk.strip_prefix(b"REX_BLOCK=") {
+            rex_tag = non_empty_lossy(val);
         }
     }
-    None
+
+    baro_tag.or(tmux_tag).or(zellij_tag).or(rex_tag)
+}
+
+fn non_empty_lossy(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
