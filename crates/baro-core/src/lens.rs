@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::{GpuMetrics, HealthState, Lens, SystemSnapshot, Watts};
@@ -108,23 +110,23 @@ fn resolve_lens(snapshot: &SystemSnapshot, requested: Lens) -> Lens {
     if active_compute_gpu {
         return Lens::MlCompute;
     }
-    if snapshot
+    let distinct_sessions: HashSet<&str> = snapshot
         .processes
         .iter()
-        .filter(|p| p.session_tag.is_some())
-        .count()
-        >= 2
-    {
+        .filter_map(|p| p.session_tag.as_deref())
+        .collect();
+    if distinct_sessions.len() >= 2 {
         return Lens::Agents;
     }
     Lens::Auto
 }
 
-fn detect_dataloader_starved(
+fn gpu_dataloader_state(
     snapshot: &SystemSnapshot,
+    gpu: &GpuMetrics,
     io_some: f32,
     io_full: f32,
-) -> Option<(&GpuMetrics, HealthState)> {
+) -> Option<HealthState> {
     const FOUR_GIB: u64 = 4 * 1_073_741_824;
     const TWO_GIB: u64 = 2 * 1_073_741_824;
 
@@ -135,17 +137,42 @@ fn detect_dataloader_starved(
         .processes
         .iter()
         .any(|p| p.vram.as_u64() >= TWO_GIB);
-    let starved_gpu = snapshot.gpus.iter().find(|g| {
-        g.vram_used.as_u64() >= FOUR_GIB
-            && g.busy_pct.value() < 65.0
-            && (g.busy_pct.value() >= 5.0 || has_compute_proc)
-    })?;
-    let severity = if io_full >= 5.0 {
+    let is_starved = gpu.vram_used.as_u64() >= FOUR_GIB
+        && gpu.busy_pct.value() < 65.0
+        && (gpu.busy_pct.value() >= 5.0 || has_compute_proc);
+    if !is_starved {
+        return None;
+    }
+    Some(if io_full >= 5.0 {
         HealthState::Stalled
     } else {
         HealthState::Pressured
-    };
-    Some((starved_gpu, severity))
+    })
+}
+
+/// Evaluates an individual GPU's health state without masking per-device faults on multi-GPU hosts.
+#[must_use]
+pub fn evaluate_gpu_health(snapshot: &SystemSnapshot, gpu: &GpuMetrics) -> HealthState {
+    if gpu.throttled {
+        return HealthState::Stalled;
+    }
+    let io_some = snapshot
+        .storage
+        .psi
+        .map_or(0.0, |p| p.primary_some().value());
+    let io_full = snapshot.storage.psi.map_or(0.0, |p| p.full_avg10.value());
+    gpu_dataloader_state(snapshot, gpu, io_some, io_full).unwrap_or(HealthState::Healthy)
+}
+
+fn detect_dataloader_starved(
+    snapshot: &SystemSnapshot,
+    io_some: f32,
+    io_full: f32,
+) -> Option<(&GpuMetrics, HealthState)> {
+    snapshot
+        .gpus
+        .iter()
+        .find_map(|g| gpu_dataloader_state(snapshot, g, io_some, io_full).map(|state| (g, state)))
 }
 
 /// Evaluates per-subsystem health strictly from saturation/pressure/errors rather than raw occupancy.
@@ -348,9 +375,12 @@ fn push_subsystem_anomalies(
 
     if subsystems.cpu != HealthState::Healthy {
         let cpu_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
+        let cpu_full = snapshot.cpu.psi.map_or(0.0, |p| p.full_avg10.value());
         let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
         let title = if irq_full >= 10.0 {
             "Hardware IRQ contention stall"
+        } else if irq_full >= 3.0 && cpu_some < 35.0 && cpu_full < 5.0 {
+            "Hardware IRQ contention"
         } else {
             "CPU run-queue saturation"
         };

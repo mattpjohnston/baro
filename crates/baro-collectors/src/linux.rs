@@ -43,6 +43,7 @@ struct CachedProcMeta {
     cwd: Option<Arc<str>>,
     dri_fds: Vec<OsString>,
     io_denied: bool,
+    last_io_bps: u64,
     last_refresh_tick: u64,
     last_fd_scan_tick: u64,
 }
@@ -79,7 +80,13 @@ impl ScratchBuffers {
     fn read_small_str(&mut self, path: &Path) -> std::io::Result<&str> {
         self.text.clear();
         let mut file = File::open(path)?;
-        let n = file.read(&mut self.small_buf)?;
+        let n = loop {
+            match file.read(&mut self.small_buf) {
+                Ok(count) => break count,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        };
         if n < self.small_buf.len()
             && let Some(slice) = self.small_buf.get(..n)
             && let Ok(text) = std::str::from_utf8(slice)
@@ -503,6 +510,9 @@ fn compute_net_deltas(
 ) -> (NetworkMetrics, HashMap<String, NetIfaceRaw>) {
     let mut next_map = HashMap::with_capacity(ifaces.len());
     for iface in ifaces {
+        if is_virtual_iface_name(&iface.name) {
+            continue;
+        }
         let is_phys = *physical_cache
             .entry(iface.name.clone())
             .or_insert_with(|| is_physical_iface(&iface.name));
@@ -510,6 +520,7 @@ fn compute_net_deltas(
             next_map.insert(iface.name.clone(), iface.clone());
         }
     }
+    physical_cache.retain(|name, _| ifaces.iter().any(|iface| iface.name == *name));
     // Container fallback: when no sysfs `device` NICs exist, keep non-virtual/non-loopback links.
     if next_map.is_empty() {
         for iface in ifaces {
@@ -564,8 +575,10 @@ fn compute_net_deltas(
     }
 
     let rate_floor = |delta: u64| -> u64 {
-        if delta == 0 || dt < 0.5 {
+        if delta == 0 {
             0
+        } else if dt < 1.0 {
+            delta
         } else {
             ((delta as f64 / dt).round() as u64).max(1)
         }
@@ -986,14 +999,19 @@ fn collect_single_process(
     let _ = proc_dir.pop();
     let stat = parse_proc_pid_stat_ref(stat_res.ok()?)?;
 
-    if stat.pid == 2 || stat.ppid == 2 || (stat.flags & PF_KTHREAD) != 0 || stat.vsize == 0 {
+    let is_kthread = stat.pid == 2 || stat.ppid == 2 || (stat.flags & PF_KTHREAD) != 0;
+    if is_kthread {
         let _ = ctx.known_kthreads.insert(pid_raw);
         let _ = out.seen_kthreads.insert(pid_raw);
         return None;
     }
     let _ = ctx.known_kthreads.remove(&pid_raw);
+    if stat.vsize == 0 {
+        return None;
+    }
 
     let parent_pid = stat.ppid;
+    let stat_state = stat.state;
     let starttime = stat.starttime;
     let proc_tick_sum = stat.utime.saturating_add(stat.stime);
     let rss = stat.rss_pages.saturating_mul(ctx.page_size_bytes);
@@ -1020,29 +1038,30 @@ fn collect_single_process(
         key,
         proc_dir,
         fresh_name,
+        is_active_or_new,
         ctx.tick_counter,
         ctx.scratch,
     );
-    let io_bps = if meta.io_denied
-        || (!is_active_or_new && (ctx.tick_counter.saturating_add(u64::from(pid_raw))) % 4 != 0)
-    {
-        0
-    } else {
-        match collect_proc_io_rate(proc_dir, key, ctx.prev_io, ctx.scratch, ctx.now) {
-            Ok(rate) => rate,
-            Err(true) => {
-                meta.io_denied = true;
-                0
-            }
-            Err(false) => 0,
-        }
+    let mut io_sample = ProcIoSample {
+        prev_io: ctx.prev_io,
+        scratch: ctx.scratch,
+        now: ctx.now,
+        tick_counter: ctx.tick_counter,
     };
+    let io_bps = sample_proc_io(
+        &mut io_sample,
+        proc_dir,
+        key,
+        meta,
+        is_active_or_new,
+        stat_state,
+    );
 
-    let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &meta.dri_fds, ctx.scratch);
+    let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
     if stale_fds {
-        meta.dri_fds = scan_dri_fds(proc_dir);
+        meta.dri_fds = scan_dri_fds(proc_dir, ctx.scratch);
         meta.last_fd_scan_tick = ctx.tick_counter;
-        let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &meta.dri_fds, ctx.scratch);
+        let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
         vram = refreshed_vram;
     }
     if let Some(&nvml_vram) = ctx.nvml_proc_vram.get(&pid_raw) {
@@ -1061,6 +1080,43 @@ fn collect_single_process(
         vram: Bytes(vram),
         io_bytes_per_sec: io_bps,
     })
+}
+
+struct ProcIoSample<'a> {
+    prev_io: &'a mut HashMap<(u32, u64), (u64, Instant)>,
+    scratch: &'a mut ScratchBuffers,
+    now: Instant,
+    tick_counter: u64,
+}
+
+fn sample_proc_io(
+    io: &mut ProcIoSample<'_>,
+    proc_dir: &mut PathBuf,
+    key: (u32, u64),
+    meta: &mut CachedProcMeta,
+    is_active_or_new: bool,
+    stat_state: char,
+) -> u64 {
+    if meta.io_denied {
+        return 0;
+    }
+    let staggered = (io.tick_counter.saturating_add(u64::from(key.0))) % 4 == 0;
+    if !is_active_or_new && meta.last_io_bps == 0 && stat_state != 'D' && !staggered {
+        return 0;
+    }
+    match collect_proc_io_rate(proc_dir, key, io.prev_io, io.scratch, io.now) {
+        Ok(rate) => {
+            meta.last_io_bps = rate;
+            rate
+        }
+        Err(perm_denied) => {
+            if perm_denied {
+                meta.io_denied = true;
+            }
+            meta.last_io_bps = 0;
+            0
+        }
+    }
 }
 
 fn collect_proc_io_rate(
@@ -1097,6 +1153,7 @@ fn get_or_refresh_meta<'a>(
     key: (u32, u64),
     proc_dir: &mut PathBuf,
     fresh_name: Option<Arc<str>>,
+    is_active_or_new: bool,
     tick_counter: u64,
     scratch: &mut ScratchBuffers,
 ) -> &'a mut CachedProcMeta {
@@ -1108,13 +1165,20 @@ fn get_or_refresh_meta<'a>(
                 *entry = read_fresh_proc_meta(proc_dir, name, tick_counter, scratch);
                 return entry;
             }
-            if tick_counter.saturating_sub(entry.last_fd_scan_tick) >= 30
-                && (tick_counter.saturating_add(u64::from(key.0))) % 30 == 0
-            {
-                entry.dri_fds = scan_dri_fds(proc_dir);
+            let fd_age = tick_counter.saturating_sub(entry.last_fd_scan_tick);
+            let fast_gpu_scan = entry.dri_fds.is_empty()
+                && is_active_or_new
+                && fd_age >= 5
+                && (tick_counter.saturating_add(u64::from(key.0))) % 10 == 0;
+            let slow_fd_scan =
+                fd_age >= 10 && (tick_counter.saturating_add(u64::from(key.0))) % 30 == 0;
+            if fast_gpu_scan || slow_fd_scan {
+                entry.dri_fds = scan_dri_fds(proc_dir, scratch);
                 entry.last_fd_scan_tick = tick_counter;
             }
-            if tick_counter.saturating_sub(entry.last_refresh_tick) >= 5 {
+            if tick_counter.saturating_sub(entry.last_refresh_tick) >= 2
+                && (tick_counter.saturating_add(u64::from(key.0))) % 5 == 0
+            {
                 proc_dir.push("cwd");
                 entry.cwd = fs::read_link(&*proc_dir)
                     .ok()
@@ -1170,7 +1234,7 @@ fn read_fresh_proc_meta(
         .map(Arc::from);
     let _ = proc_dir.pop();
 
-    let dri_fds = scan_dri_fds(proc_dir);
+    let dri_fds = scan_dri_fds(proc_dir, scratch);
 
     CachedProcMeta {
         name,
@@ -1179,12 +1243,13 @@ fn read_fresh_proc_meta(
         cwd,
         dri_fds,
         io_denied: false,
+        last_io_bps: 0,
         last_refresh_tick: tick_counter,
         last_fd_scan_tick: tick_counter,
     }
 }
 
-fn scan_dri_fds(proc_dir: &mut PathBuf) -> Vec<OsString> {
+fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> Vec<OsString> {
     proc_dir.push("fd");
     let fd_iter = fs::read_dir(&*proc_dir).ok();
     let Some(fd_dir) = fd_iter else {
@@ -1192,7 +1257,7 @@ fn scan_dri_fds(proc_dir: &mut PathBuf) -> Vec<OsString> {
         return Vec::new();
     };
 
-    let mut dri_fds = Vec::new();
+    let mut candidates = Vec::new();
     for entry in fd_dir.flatten() {
         let fd_name = entry.file_name();
         proc_dir.push(&fd_name);
@@ -1202,16 +1267,43 @@ fn scan_dri_fds(proc_dir: &mut PathBuf) -> Vec<OsString> {
             continue;
         };
         if target.to_string_lossy().starts_with("/dev/dri/") {
-            dri_fds.push(fd_name);
+            candidates.push(fd_name);
         }
     }
     let _ = proc_dir.pop();
-    dri_fds
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let mut supported = Vec::with_capacity(candidates.len());
+    proc_dir.push("fdinfo");
+    for fd_name in candidates {
+        proc_dir.push(&fd_name);
+        let read_res = scratch.read_small_str(proc_dir);
+        let _ = proc_dir.pop();
+        if let Ok(text) = read_res
+            && parse_drm_fdinfo(text).has_drm_fields()
+        {
+            supported.push(fd_name);
+        }
+    }
+    let _ = proc_dir.pop();
+    supported
+}
+
+fn fd_still_points_to_dri(proc_dir: &mut PathBuf, fd_name: &OsString) -> bool {
+    proc_dir.push("fd");
+    proc_dir.push(fd_name);
+    let still_dri =
+        fs::read_link(&*proc_dir).is_ok_and(|tgt| tgt.to_string_lossy().starts_with("/dev/dri/"));
+    let _ = proc_dir.pop();
+    let _ = proc_dir.pop();
+    still_dri
 }
 
 fn read_proc_drm_vram(
     proc_dir: &mut PathBuf,
-    dri_fds: &[OsString],
+    dri_fds: &mut Vec<OsString>,
     scratch: &mut ScratchBuffers,
 ) -> (u64, bool) {
     if dri_fds.is_empty() {
@@ -1220,8 +1312,9 @@ fn read_proc_drm_vram(
 
     let mut clients: HashMap<(String, String), u64> = HashMap::new();
     let mut stale_fds = false;
+    let mut non_fdinfo_indices = Vec::new();
     proc_dir.push("fdinfo");
-    for fd_name in dri_fds {
+    for (idx, fd_name) in dri_fds.iter().enumerate() {
         proc_dir.push(fd_name);
         let read_res = scratch.read_small_str(proc_dir);
         let _ = proc_dir.pop();
@@ -1230,12 +1323,8 @@ fn read_proc_drm_vram(
             continue;
         };
         let parsed = parse_drm_fdinfo(text);
-        if parsed.client_id.is_none()
-            && parsed.pdev.is_none()
-            && parsed.vram_bytes == 0
-            && parsed.engine_ns == 0
-        {
-            stale_fds = true;
+        if !parsed.has_drm_fields() {
+            non_fdinfo_indices.push(idx);
             continue;
         }
         if parsed.vram_bytes == 0 {
@@ -1254,8 +1343,221 @@ fn read_proc_drm_vram(
     }
     let _ = proc_dir.pop();
 
+    for idx in non_fdinfo_indices.into_iter().rev() {
+        let fd_name = dri_fds.swap_remove(idx);
+        if !fd_still_points_to_dri(proc_dir, &fd_name) {
+            stale_fds = true;
+        }
+    }
+
     (
         clients.into_values().fold(0_u64, u64::saturating_add),
         stale_fds,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn net_deltas_preserve_subsecond_drops_skip_virtual_and_prune_departed_nics() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(250);
+        let mut cache = HashMap::new();
+        let first = vec![
+            NetIfaceRaw {
+                name: String::from("eth0"),
+                recv_bytes: 1_000,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 500,
+                send_errs: 0,
+                send_drops: 0,
+            },
+            NetIfaceRaw {
+                name: String::from("veth1234"),
+                recv_bytes: 100,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 100,
+                send_errs: 0,
+                send_drops: 0,
+            },
+            NetIfaceRaw {
+                name: String::from("ephemeral0"),
+                recv_bytes: 10,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 10,
+                send_errs: 0,
+                send_drops: 0,
+            },
+        ];
+
+        let (_m0, prev_map) = compute_net_deltas(None, &first, &mut cache, t0);
+        assert!(!cache.contains_key("veth1234"));
+        assert!(cache.contains_key("eth0"));
+        assert!(cache.contains_key("ephemeral0"));
+
+        let second = vec![
+            NetIfaceRaw {
+                name: String::from("eth0"),
+                recv_bytes: 2_000,
+                recv_errs: 1,
+                recv_drops: 2,
+                send_bytes: 500,
+                send_errs: 0,
+                send_drops: 1,
+            },
+            NetIfaceRaw {
+                name: String::from("veth1234"),
+                recv_bytes: 500,
+                recv_errs: 99,
+                recv_drops: 99,
+                send_bytes: 500,
+                send_errs: 0,
+                send_drops: 0,
+            },
+        ];
+
+        let (m1, _next) = compute_net_deltas(Some(&(prev_map, t0)), &second, &mut cache, t1);
+        assert_eq!(m1.drops_per_sec, 3);
+        assert_eq!(m1.errs_per_sec, 1);
+        assert!(!cache.contains_key("ephemeral0"));
+        assert!(!cache.contains_key("veth1234"));
+    }
+
+    #[test]
+    fn non_fdinfo_drm_driver_does_not_loop_rescan_while_reused_fd_does() {
+        let base = std::env::temp_dir().join("baro_dri_fd_unit_test");
+        let _ = fs::remove_dir_all(&base);
+        let _guard = TempDirGuard(base.clone());
+
+        fs::create_dir_all(base.join("fd")).expect("mkdir fd");
+        fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
+        symlink("/dev/dri/card0", base.join("fd/3")).expect("symlink card0");
+        symlink("/dev/dri/renderD128", base.join("fd/4")).expect("symlink renderD128");
+        fs::write(base.join("fdinfo/3"), "pos:\t0\nflags:\t02000002\n").expect("write fdinfo 3");
+        fs::write(
+            base.join("fdinfo/4"),
+            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:28:00.0\ndrm-client-id:\t9\ndrm-resident-vram:\t1024 MiB\n",
+        )
+        .expect("write fdinfo 4");
+
+        let mut proc_dir = base.clone();
+        let mut scratch = ScratchBuffers::new();
+
+        // scan_dri_fds filters out non-fdinfo fd 3 and keeps amdgpu fd 4.
+        let scanned = scan_dri_fds(&mut proc_dir, &mut scratch);
+        assert_eq!(scanned, vec![OsString::from("4")]);
+
+        // Even if fd 3 is present in dri_fds while still pointing to /dev/dri/*,
+        // read_proc_drm_vram drops it cleanly without flagging stale_fds = true.
+        let mut dri_fds = vec![OsString::from("3"), OsString::from("4")];
+        let (vram, stale) = read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut scratch);
+        assert_eq!(vram, 1024 * 1024 * 1024);
+        assert!(!stale);
+        assert_eq!(dri_fds, vec![OsString::from("4")]);
+
+        // If fd 4 is closed and reused for /dev/null (no drm-* keys), stale_fds = true triggers rescan.
+        fs::remove_file(base.join("fd/4")).expect("unlink fd 4");
+        symlink("/dev/null", base.join("fd/4")).expect("symlink null");
+        fs::write(base.join("fdinfo/4"), "pos:\t0\nflags:\t02000002\n")
+            .expect("overwrite fdinfo 4");
+        let (vram2, stale2) = read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut scratch);
+        assert_eq!(vram2, 0);
+        assert!(stale2);
+        assert_eq!(dri_fds, [] as [OsString; 0]);
+    }
+
+    #[test]
+    fn active_d_state_process_is_not_staggered_to_zero_io() {
+        let key = (42_u32, 999_u64);
+        let base = std::env::temp_dir().join("baro_io_state_unit_test");
+        let _ = fs::remove_dir_all(&base);
+        let _guard = TempDirGuard(base.clone());
+        fs::create_dir_all(&base).expect("mkdir");
+        fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 5000\n").expect("write io 1");
+
+        let mut prev_io = HashMap::new();
+        let mut scratch = ScratchBuffers::new();
+        let t0 = Instant::now();
+        let mut meta = CachedProcMeta {
+            name: Arc::from("dd"),
+            cmdline: Arc::from("dd"),
+            session_tag: None,
+            cwd: None,
+            dri_fds: Vec::new(),
+            io_denied: false,
+            last_io_bps: 0,
+            last_refresh_tick: 1,
+            last_fd_scan_tick: 1,
+        };
+        let mut proc_dir = base.clone();
+
+        // Tick 1 (tick_counter=1, (1+42)%4 != 0) primes baseline on 'D' state despite !is_active_or_new.
+        let r0 = sample_proc_io(
+            &mut ProcIoSample {
+                prev_io: &mut prev_io,
+                scratch: &mut scratch,
+                now: t0,
+                tick_counter: 1,
+            },
+            &mut proc_dir,
+            key,
+            &mut meta,
+            false,
+            'D',
+        );
+        assert_eq!(r0, 0);
+        assert!(prev_io.contains_key(&key));
+
+        // Tick 2 (tick_counter=2, (2+42)%4 == 0; wait use tick_counter=3 so (3+42)%4 != 0!)
+        fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 1005000\n").expect("write io 2");
+        let r1 = sample_proc_io(
+            &mut ProcIoSample {
+                prev_io: &mut prev_io,
+                scratch: &mut scratch,
+                now: t0 + Duration::from_secs(1),
+                tick_counter: 3,
+            },
+            &mut proc_dir,
+            key,
+            &mut meta,
+            false,
+            'D',
+        );
+        assert_eq!(r1, 1_000_000);
+        assert_eq!(meta.last_io_bps, 1_000_000);
+
+        // Tick 3: even after leaving 'D' state ('S') with 0 CPU ticks and non-staggered tick 4+1=5,
+        // last_io_bps > 0 keeps sampling continuously so hysteresis never flickers to 0.
+        fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 2005000\n").expect("write io 3");
+        let r2 = sample_proc_io(
+            &mut ProcIoSample {
+                prev_io: &mut prev_io,
+                scratch: &mut scratch,
+                now: t0 + Duration::from_secs(2),
+                tick_counter: 4,
+            },
+            &mut proc_dir,
+            key,
+            &mut meta,
+            false,
+            'S',
+        );
+        assert_eq!(r2, 1_000_000);
+    }
 }

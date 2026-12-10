@@ -312,3 +312,49 @@ fn wide_unicode_cjk_names_keep_columns_aligned_and_multi_gpu_renders_indexed_lab
     assert_ne!(hdr_fg, palette.healthy);
     assert_eq!(hdr_fg, palette.pressure);
 }
+
+#[test]
+fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() {
+    use baro_core::collector::Collector;
+    use baro_core::types::Percent;
+
+    let mut sim = SimCollector::new(5);
+    let mut snap = sim.collect().expect("snap");
+    let base_gpu = snap.gpus.first().expect("gpu0").clone();
+    let mut gpu0 = base_gpu.clone();
+    gpu0.index = 0;
+    gpu0.busy_pct = Percent::new(10.0);
+    gpu0.throttled = true;
+    let mut gpu1 = base_gpu.clone();
+    gpu1.index = 1;
+    gpu1.busy_pct = Percent::new(88.0);
+    let mut gpu2 = base_gpu.clone();
+    gpu2.index = 2;
+    gpu2.busy_pct = Percent::new(5.0);
+    let mut gpu3 = base_gpu;
+    gpu3.index = 3;
+    gpu3.busy_pct = Percent::new(2.0);
+    snap.gpus = vec![gpu0, gpu1, gpu2, gpu3];
+
+    let mut state = AppState::with_history(vec![snap], ThemePalette::from_kind(ThemeKind::Dark));
+    state.filter_text = String::from("训练任务");
+    state.last_poll_error = Some(String::from("transient"));
+
+    let wide = render_to_string(&state, 140, 36);
+    let gpu_ribbon = wide
+        .lines()
+        .find(|line| line.starts_with(" GPU "))
+        .expect("GPU ribbon row");
+    assert!(gpu_ribbon.contains(" 88%"), "ribbon line was: {gpu_ribbon}");
+    assert!(wide.contains("(+1 more)"));
+    assert!(wide.contains("Poll err"));
+
+    // Compact mode also shows busiest GPU (`88%`) with `4 GPUs` prefix.
+    let compact = render_to_string(&state, 90, 26);
+    assert!(compact.contains("4 GPUs"));
+    assert!(compact.contains("   88%"));
+
+    // At compact 68-column width, CJK filter yields to Poll err instead of silently dropping it.
+    let tight = render_to_string(&state, 68, 28);
+    assert!(tight.contains("Poll err"));
+}

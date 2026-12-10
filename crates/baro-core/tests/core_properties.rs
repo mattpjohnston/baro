@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use baro_core::collector::{HostSource, LocalHostSource};
 use baro_core::history::HistoryStore;
-use baro_core::lens::evaluate;
+use baro_core::lens::{evaluate, evaluate_gpu_health};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
     AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, NonNegF32, Percent, Pid,
@@ -478,4 +478,85 @@ fn grouping_inherits_session_keeps_shallow_label_and_freeze_avoids_duplicate_hea
     assert_eq!(src.host_id().as_str(), "localhost");
     let snap = src.poll().expect("local host poll");
     assert_eq!(src.host_id().as_str(), snap.host.id.as_str());
+}
+
+#[test]
+fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isolates_faults() {
+    let mut base = SimCollector::new(1).preseed_history(1).remove(0);
+    base.gpus.clear();
+    base.processes = vec![
+        ProcessSample {
+            pid: Pid::new(100).expect("pid"),
+            ppid: 1,
+            name: Arc::from("bash"),
+            cmdline: Arc::from("bash"),
+            cwd: None,
+            session_tag: Some(Arc::from("tmux:%1")),
+            cpu_pct: NonNegF32::new(1.0),
+            rss: Bytes(10_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+        ProcessSample {
+            pid: Pid::new(101).expect("pid"),
+            ppid: 100,
+            name: Arc::from("vim"),
+            cmdline: Arc::from("vim"),
+            cwd: None,
+            session_tag: Some(Arc::from("tmux:%1")),
+            cpu_pct: NonNegF32::new(2.0),
+            rss: Bytes(20_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+    ];
+    let one_pane = evaluate(&base, Lens::Auto);
+    assert_eq!(one_pane.effective_lens, Lens::Auto);
+
+    // Distinct session tags engage Agents lens.
+    if let Some(p1) = base.processes.get_mut(1) {
+        p1.session_tag = Some(Arc::from("tmux:%2"));
+    }
+    let two_panes = evaluate(&base, Lens::Auto);
+    assert_eq!(two_panes.effective_lens, Lens::Agents);
+
+    // Moderate IRQ PSI with low CPU PSI reports Hardware IRQ contention (not CPU saturation).
+    base.processes.clear();
+    base.cpu.psi = Some(PsiMetric::new(Percent::new(4.0), Percent::new(0.0)));
+    base.cpu.irq_psi = Some(PsiMetric::new(Percent::new(5.0), Percent::new(5.0)));
+    let irq_eval = evaluate(&base, Lens::Auto);
+    assert_eq!(irq_eval.health, HealthState::Pressured);
+    assert_eq!(
+        irq_eval.anomaly.expect("irq anomaly").title,
+        "Hardware IRQ contention"
+    );
+
+    // Per-GPU health evaluates each GPU independently even when another GPU is throttled.
+    let mut multi = SimCollector::new(2).preseed_history(1).remove(0);
+    let gpu0 = multi.gpus.first().expect("gpu0").clone();
+    let mut gpu1 = gpu0.clone();
+    let mut gpu2 = gpu0.clone();
+    let mut throttled = gpu0;
+    throttled.throttled = true;
+    gpu1.index = 1;
+    gpu1.vram_used = Bytes(8 * 1_073_741_824);
+    gpu1.busy_pct = Percent::new(15.0);
+    gpu2.index = 2;
+    gpu2.vram_used = Bytes(100_000_000);
+    gpu2.busy_pct = Percent::new(0.0);
+    multi.storage.psi = Some(PsiMetric::new(Percent::new(35.0), Percent::new(0.0)));
+    multi.gpus = vec![throttled, gpu1, gpu2];
+
+    assert_eq!(
+        evaluate_gpu_health(&multi, multi.gpus.first().expect("gpu0")),
+        HealthState::Stalled
+    );
+    assert_eq!(
+        evaluate_gpu_health(&multi, multi.gpus.get(1).expect("gpu1")),
+        HealthState::Pressured
+    );
+    assert_eq!(
+        evaluate_gpu_health(&multi, multi.gpus.get(2).expect("gpu2")),
+        HealthState::Healthy
+    );
 }

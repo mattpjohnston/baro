@@ -71,6 +71,98 @@ for pkg_name, forbidden in direct_forbidden.items():
         sys.exit(1)
 
 reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
+char_lit_re = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[nrt\\'\"0])|[^'\\\n])'")
+raw_str_re = re.compile(r'[bc]?r(#*)"')
+
+def is_ident_boundary(text: str, idx: int) -> bool:
+    return idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == '_')
+
+def scan_attribute(src: str, bracket_idx: int):
+    n = len(src)
+    depth = 1
+    k = bracket_idx + 1
+    attr_in_str = False
+    attr_raw_hashes = None
+    attr_line_comment = False
+    attr_block = 0
+    cleaned = []
+
+    while k < n and depth > 0:
+        c = src[k]
+        if attr_line_comment:
+            if c == '\n':
+                attr_line_comment = False
+                cleaned.append('\n')
+            k += 1
+            continue
+        if attr_block > 0:
+            if src.startswith('/*', k):
+                attr_block += 1
+                k += 2
+            elif src.startswith('*/', k):
+                attr_block -= 1
+                if attr_block == 0:
+                    cleaned.append(' ')
+                k += 2
+            else:
+                k += 1
+            continue
+        if attr_raw_hashes is not None:
+            close_pat = '"' + ('#' * attr_raw_hashes)
+            if src.startswith(close_pat, k):
+                cleaned.append(close_pat)
+                k += len(close_pat)
+                attr_raw_hashes = None
+            else:
+                cleaned.append(c)
+                k += 1
+            continue
+        if attr_in_str:
+            if c == '\\' and k + 1 < n:
+                cleaned.append(src[k : k + 2])
+                k += 2
+            else:
+                cleaned.append(c)
+                if c == '"':
+                    attr_in_str = False
+                k += 1
+            continue
+        if src.startswith('//', k):
+            attr_line_comment = True
+            k += 2
+            continue
+        if src.startswith('/*', k):
+            attr_block = 1
+            k += 2
+            continue
+        if is_ident_boundary(src, k):
+            cm = char_lit_re.match(src, k)
+            if cm:
+                cleaned.append(cm.group(0))
+                k = cm.end()
+                continue
+            rm = raw_str_re.match(src, k)
+            if rm:
+                attr_raw_hashes = len(rm.group(1))
+                cleaned.append(rm.group(0))
+                k = rm.end()
+                continue
+        if c == '"':
+            attr_in_str = True
+            cleaned.append(c)
+            k += 1
+            continue
+        if c == '[':
+            depth += 1
+        elif c == ']':
+            depth -= 1
+            if depth == 0:
+                k += 1
+                break
+        cleaned.append(c)
+        k += 1
+
+    return k, ''.join(cleaned)
 
 def iter_rust_attributes(src: str):
     n = len(src)
@@ -135,11 +227,15 @@ def iter_rust_attributes(src: str):
             block_comment_depth = 1
             i += 2
             continue
-        if src.startswith(('r"', 'r#', 'br"', 'br#', 'cr"', 'cr#'), i):
-            m = re.match(r'[bc]?r(#*)"', src[i:])
-            if m:
-                raw_hashes = len(m.group(1))
-                i += len(m.group(0))
+        if is_ident_boundary(src, i):
+            cm = char_lit_re.match(src, i)
+            if cm:
+                i = cm.end()
+                continue
+            rm = raw_str_re.match(src, i)
+            if rm:
+                raw_hashes = len(rm.group(1))
+                i = rm.end()
                 continue
         if ch == '"':
             in_string = True
@@ -153,54 +249,7 @@ def iter_rust_attributes(src: str):
             while j < n and src[j] in ' \t\r\n':
                 j += 1
             if j < n and src[j] == '[':
-                depth = 1
-                k = j + 1
-                attr_in_str = False
-                attr_line_comment = False
-                attr_block = 0
-                while k < n and depth > 0:
-                    c = src[k]
-                    if attr_line_comment:
-                        if c == '\n':
-                            attr_line_comment = False
-                        k += 1
-                        continue
-                    if attr_block > 0:
-                        if src.startswith('/*', k):
-                            attr_block += 1
-                            k += 2
-                        elif src.startswith('*/', k):
-                            attr_block -= 1
-                            k += 2
-                        else:
-                            k += 1
-                        continue
-                    if attr_in_str:
-                        if c == '\\' and k + 1 < n:
-                            k += 2
-                        else:
-                            if c == '"':
-                                attr_in_str = False
-                            k += 1
-                        continue
-                    if src.startswith('//', k):
-                        attr_line_comment = True
-                        k += 2
-                        continue
-                    if src.startswith('/*', k):
-                        attr_block = 1
-                        k += 2
-                        continue
-                    if c == '"':
-                        attr_in_str = True
-                        k += 1
-                        continue
-                    if c == '[':
-                        depth += 1
-                    elif c == ']':
-                        depth -= 1
-                    k += 1
-                body = src[j + 1 : max(j + 1, k - 1)]
+                k, body = scan_attribute(src, j)
                 yield start_line, body
                 line += advance_lines(i, k)
                 i = k
@@ -210,8 +259,7 @@ def iter_rust_attributes(src: str):
         i += 1
 
 def is_lint_suppression(body: str) -> bool:
-    stripped = re.sub(r'//.*', '', body)
-    stripped = re.sub(r'\s+', ' ', stripped).strip()
+    stripped = re.sub(r'\s+', ' ', body).strip()
     if re.match(r'^(?:allow|expect)\s*\(', stripped):
         return True
     if re.match(r'^cfg_attr\s*\(', stripped) and re.search(r'\b(?:allow|expect)\s*\(', stripped):

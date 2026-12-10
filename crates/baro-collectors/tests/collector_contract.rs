@@ -105,11 +105,12 @@ fn parsers_handle_real_linux_fixtures_and_edge_cases() {
     assert!(parse_meminfo("MemTotal: 0 kB\nMemFree: 0 kB\n").is_none());
 
     let pid_stat = parse_proc_pid_stat(
-        "4242 (Web Content (isolated)) S 100 100 100 0 -1 4194304 10 0 0 0 120 35 0 0 20 0 1 0 98765 4096 512",
+        "4242 (Web Content (isolated)) D 100 100 100 0 -1 4194304 10 0 0 0 120 35 0 0 20 0 1 0 98765 4096 512",
     )
-    .expect("pid stat handles spaces, parens, flags, starttime, vsize, rss");
+    .expect("pid stat handles spaces, parens, state, flags, starttime, vsize, rss");
     assert_eq!(pid_stat.pid, 4242);
     assert_eq!(pid_stat.comm, "Web Content (isolated)");
+    assert_eq!(pid_stat.state, 'D');
     assert_eq!(pid_stat.ppid, 100);
     assert_eq!(pid_stat.flags, 4_194_304);
     assert_eq!(pid_stat.starttime, 98765);
@@ -143,9 +144,12 @@ fn parsers_handle_real_linux_fixtures_and_edge_cases() {
          drm-memory-vram:\t4096 KiB\n\
          drm-engine-gfx:\t1200 ns\n",
     );
+    assert!(fdinfo.has_drm_fields());
     assert_eq!(fdinfo.client_id.as_deref(), Some("42"));
     assert_eq!(fdinfo.vram_bytes, 2048 * 1024);
     assert_eq!(fdinfo.engine_ns, 1200);
+    assert!(parse_drm_fdinfo("drm-driver:\tamdgpu\n").has_drm_fields());
+    assert!(!parse_drm_fdinfo("pos:\t0\nflags:\t02000002\n").has_drm_fields());
 
     assert_eq!(
         parse_proc_io("rchar: 10\nread_bytes: 4096\nwrite_bytes: 8192\n"),

@@ -66,10 +66,23 @@ pub struct NetIfaceRaw {
 /// Parsed fields from a single DRM `fdinfo` descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DrmFdInfo {
+    pub has_driver: bool,
     pub pdev: Option<String>,
     pub client_id: Option<String>,
     pub vram_bytes: u64,
     pub engine_ns: u64,
+}
+
+impl DrmFdInfo {
+    /// Returns `true` when `fdinfo` exposed at least one DRM driver telemetry key.
+    #[must_use]
+    pub const fn has_drm_fields(&self) -> bool {
+        self.has_driver
+            || self.client_id.is_some()
+            || self.pdev.is_some()
+            || self.vram_bytes > 0
+            || self.engine_ns > 0
+    }
 }
 
 /// Borrowed zero-allocation view of per-process procfs `stat` fields.
@@ -77,6 +90,7 @@ pub struct DrmFdInfo {
 pub struct ProcPidStatRef<'a> {
     pub pid: u32,
     pub comm: &'a str,
+    pub state: char,
     pub ppid: u32,
     pub flags: u64,
     pub utime: u64,
@@ -91,6 +105,7 @@ pub struct ProcPidStatRef<'a> {
 pub struct ProcPidStatRaw {
     pub pid: u32,
     pub comm: String,
+    pub state: char,
     pub ppid: u32,
     pub flags: u64,
     pub utime: u64,
@@ -439,6 +454,7 @@ pub fn parse_drm_fdinfo(content: &str) -> DrmFdInfo {
         let val = val_raw.trim();
 
         match key {
+            "drm-driver" if !val.is_empty() => info.has_driver = true,
             "drm-pdev" if !val.is_empty() => info.pdev = Some(val.to_string()),
             "drm-client-id" if !val.is_empty() => info.client_id = Some(val.to_string()),
             "drm-resident-vram" => {
@@ -490,6 +506,7 @@ pub fn parse_proc_pid_stat_ref(content: &str) -> Option<ProcPidStatRef<'_>> {
     let comm = content.get(open_paren + 1..close_paren)?;
     let tail_str = content.get(close_paren + 1..)?;
 
+    let mut state: Option<char> = None;
     let mut parent_pid: Option<u32> = None;
     let mut flags: u64 = 0;
     let mut utime: Option<u64> = None;
@@ -500,6 +517,7 @@ pub fn parse_proc_pid_stat_ref(content: &str) -> Option<ProcPidStatRef<'_>> {
 
     for (idx, tok) in tail_str.split_whitespace().enumerate() {
         match idx {
+            0 => state = tok.chars().next(),
             1 => parent_pid = tok.parse::<u32>().ok(),
             6 => flags = tok.parse::<u64>().unwrap_or(0),
             11 => utime = tok.parse::<u64>().ok(),
@@ -517,6 +535,7 @@ pub fn parse_proc_pid_stat_ref(content: &str) -> Option<ProcPidStatRef<'_>> {
     Some(ProcPidStatRef {
         pid: proc_id,
         comm,
+        state: state?,
         ppid: parent_pid?,
         flags,
         utime: utime?,
@@ -534,6 +553,7 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
     Some(ProcPidStatRaw {
         pid: r.pid,
         comm: r.comm.to_string(),
+        state: r.state,
         ppid: r.ppid,
         flags: r.flags,
         utime: r.utime,

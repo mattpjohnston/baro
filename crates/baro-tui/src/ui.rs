@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use baro_core::history::HistoryStore;
-use baro_core::lens::{EvaluatedView, evaluate_subsystems};
+use baro_core::lens::{EvaluatedView, evaluate_gpu_health, evaluate_subsystems};
 use baro_core::types::{
     AttentionBucket, Bytes, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts,
     format_rate, format_uptime,
@@ -470,11 +470,9 @@ fn ribbon_notes_and_gpu(
             format!("busy {:.1}ms", f.gpu_busy_ms.value()),
         )
     } else {
-        let pct = snap.gpus.first().map_or(0.0, |g| g.busy_pct.value());
-        let note = snap
-            .gpus
-            .first()
-            .map_or_else(|| String::from("none"), gpu_power_temp_str);
+        let primary = busiest_gpu(&snap.gpus);
+        let pct = primary.map_or(0.0, |g| g.busy_pct.value());
+        let note = primary.map_or_else(|| String::from("none"), gpu_power_temp_str);
         (format!("{pct:3.0}%"), note)
     };
     let io_note = snap.storage.psi.map_or_else(
@@ -892,26 +890,25 @@ fn append_gpu_rows(
     }
 
     if is_full && snap.gpus.len() > 1 {
-        let any_throttled = snap.gpus.iter().any(|g| g.throttled);
+        let extra_gpus = snap.gpus.len().saturating_sub(3);
         for (idx, g) in snap.gpus.iter().take(3).enumerate() {
             let label = format!("GPU {idx}");
             let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
                 s.gpus.get(idx).map_or(0.0, |gpu| gpu.busy_pct.value())
             });
+            let more = if idx == 2 && extra_gpus > 0 {
+                format!("  (+{extra_gpus} more)")
+            } else {
+                String::new()
+            };
             let ctx = format!(
-                "{}  {}/{}  {}",
+                "{}  {}/{}  {}{more}",
                 g.name,
                 g.vram_used.format_compact(),
                 g.vram_total.format_compact(),
                 gpu_power_temp_str(g)
             );
-            let st = if g.throttled {
-                HealthState::Stalled
-            } else if gpu_state == HealthState::Stalled && any_throttled {
-                HealthState::Healthy
-            } else {
-                gpu_state
-            };
+            let st = evaluate_gpu_health(snap, g);
             lines.push(subsystem_line(
                 &SubsystemRow {
                     name: &label,
@@ -925,7 +922,7 @@ fn append_gpu_rows(
                 palette,
             ));
         }
-    } else if let Some(g) = snap.gpus.first() {
+    } else if let Some(g) = busiest_gpu(&snap.gpus) {
         let prefix = if snap.gpus.len() > 1 {
             format!("{} GPUs  ", snap.gpus.len())
         } else {
@@ -951,6 +948,16 @@ fn append_gpu_rows(
             palette,
         ));
     }
+}
+
+fn busiest_gpu(gpus: &[GpuMetrics]) -> Option<&GpuMetrics> {
+    gpus.iter().reduce(|best, g| {
+        if g.busy_pct.value() > best.busy_pct.value() {
+            g
+        } else {
+            best
+        }
+    })
 }
 
 struct SubsystemRow<'a> {
@@ -1015,11 +1022,9 @@ fn render_subsystems_narrow(
         let filled = ((pct / 100.0) * 10.0).round().clamp(0.0, 10.0) as usize;
         format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
     };
-    let gpu_pct = snap.gpus.first().map_or(0.0, |g| g.busy_pct.value());
-    let gpu_vram = snap
-        .gpus
-        .first()
-        .map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
+    let primary_gpu = busiest_gpu(&snap.gpus);
+    let gpu_pct = primary_gpu.map_or(0.0, |g| g.busy_pct.value());
+    let gpu_vram = primary_gpu.map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
 
     let gpu_or_frame_row = if eval.effective_lens == Lens::Gaming
@@ -1362,33 +1367,37 @@ fn render_footer(
         } else {
             ""
         };
+        let err_w = display_width(err_suffix);
         let filter_suffix = if state.filter_text.is_empty() {
             String::new()
         } else {
             format!("  Filter: \"{}\"", state.filter_text)
         };
-        let hint = if !narrow && FULL_HINT.len() + filter_suffix.len() + err_suffix.len() <= width {
+        let filter_w = display_width(&filter_suffix);
+        let hint = if !narrow && FULL_HINT.len() + filter_w + err_w <= width {
             FULL_HINT
-        } else if !narrow && MEDIUM_HINT.len() + err_suffix.len() <= width {
+        } else if !narrow && MEDIUM_HINT.len() + err_w <= width {
             MEDIUM_HINT
-        } else if COMPACT_HINT.len() <= width {
+        } else if COMPACT_HINT.len() + err_w <= width {
             COMPACT_HINT
-        } else if NARROW_HINT.len() <= width {
+        } else if NARROW_HINT.len() + err_w <= width {
             NARROW_HINT
         } else {
             MIN_HINT
         };
+        let mut used_w = hint.len();
         let mut spans = vec![Span::styled(
             hint,
             Style::default().fg(palette.text_secondary),
         )];
-        if !filter_suffix.is_empty() && hint.len() + filter_suffix.len() <= width {
+        if !filter_suffix.is_empty() && used_w + filter_w + err_w <= width {
+            used_w += filter_w;
             spans.push(Span::styled(
-                filter_suffix.clone(),
+                filter_suffix,
                 Style::default().fg(palette.accent),
             ));
         }
-        if !err_suffix.is_empty() && hint.len() + filter_suffix.len() + err_suffix.len() <= width {
+        if !err_suffix.is_empty() && used_w + err_w <= width {
             spans.push(Span::styled(
                 err_suffix,
                 Style::default().fg(palette.pressure),
