@@ -1,0 +1,20 @@
+[package]
+name = "barod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "barod"
+path = "src/main.rs"
+
+[dependencies]
+baro-collectors.workspace = true
+baro-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

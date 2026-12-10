@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 baro-core.workspace = true
 baro-collectors.workspace = true
+barod.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true

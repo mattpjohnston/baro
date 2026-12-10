@@ -1,11 +1,16 @@
+use std::mem;
+use std::num::NonZeroUsize;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::history::HistoryStore;
+use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate};
-use baro_core::types::{Lens, SystemSnapshot};
+use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{
     StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
 };
+use barod::client::PeerUpdate;
 
 use crate::theme::{ThemeKind, ThemePalette};
 
@@ -17,12 +22,13 @@ pub enum LoopAction {
     Quit,
 }
 
-/// Interactive input mode for the bottom status/filter line.
+/// Interactive input mode for the bottom status/filter line and switcher panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputMode {
     #[default]
     Normal,
     Filtering,
+    HostSwitcher,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -35,7 +41,34 @@ pub enum PlaybackMode {
     },
 }
 
-/// Pure, testable TUI state machine.
+#[derive(Debug)]
+struct PeerSlot {
+    label: HostId,
+    status: PeerStatus,
+    history: HistoryStore,
+    stabilizer: WorkloadStabilizer,
+    playback: PlaybackMode,
+    last_poll_error: Option<String>,
+    selected_workload_id: Option<String>,
+    cached_workloads: Vec<StabilizedWorkload>,
+}
+
+impl PeerSlot {
+    fn new(label: HostId, status: PeerStatus, cap: NonZeroUsize) -> Self {
+        Self {
+            label,
+            status,
+            history: HistoryStore::new(cap),
+            stabilizer: WorkloadStabilizer::new(),
+            playback: PlaybackMode::Live,
+            last_poll_error: None,
+            selected_workload_id: None,
+            cached_workloads: Vec::new(),
+        }
+    }
+}
+
+/// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
 #[derive(Debug)]
 pub struct AppState {
     pub history: HistoryStore,
@@ -49,16 +82,19 @@ pub struct AppState {
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
+    peers: Vec<PeerSlot>,
+    active_host: usize,
+    pub host_picker_idx: usize,
 }
 
 impl AppState {
-    /// Creates an empty TUI state with a built-in [`ThemeKind`].
+    /// Creates an empty single-host TUI state with a built-in [`ThemeKind`].
     #[must_use]
     pub fn new(theme: ThemeKind) -> Self {
         Self::with_palette(ThemePalette::from_kind(theme))
     }
 
-    /// Creates an empty TUI state with an explicit [`ThemePalette`].
+    /// Creates an empty single-host TUI state with an explicit [`ThemePalette`].
     #[must_use]
     pub fn with_palette(palette: ThemePalette) -> Self {
         Self {
@@ -73,6 +109,50 @@ impl AppState {
             palette,
             last_poll_error: None,
             cached_workloads: Vec::new(),
+            peers: vec![PeerSlot::new(
+                HostId::localhost(),
+                PeerStatus::Local,
+                NonZeroUsize::MIN,
+            )],
+            active_host: 0,
+            host_picker_idx: 0,
+        }
+    }
+
+    /// Creates multi-host TUI state preallocated for instant `< 8ms` host switching.
+    #[must_use]
+    pub fn with_peers(
+        specs: Vec<(HostId, PeerStatus)>,
+        active_host: usize,
+        palette: ThemePalette,
+    ) -> Self {
+        if specs.is_empty() {
+            return Self::with_palette(palette);
+        }
+        let cap = NonZeroUsize::MIN.saturating_add(899);
+        let clamped = active_host.min(specs.len().saturating_sub(1));
+        let mut peers: Vec<PeerSlot> = specs
+            .into_iter()
+            .map(|(label, status)| PeerSlot::new(label, status, cap))
+            .collect();
+        if let Some(active_slot) = peers.get_mut(clamped) {
+            active_slot.history = HistoryStore::new(NonZeroUsize::MIN);
+        }
+        Self {
+            history: HistoryStore::default_fifteen_minutes(),
+            stabilizer: WorkloadStabilizer::new(),
+            lens: Lens::Auto,
+            playback: PlaybackMode::Live,
+            selected_workload_id: None,
+            inspector_open: false,
+            input_mode: InputMode::Normal,
+            filter_text: String::new(),
+            palette,
+            last_poll_error: None,
+            cached_workloads: Vec::new(),
+            peers,
+            active_host: clamped,
+            host_picker_idx: clamped,
         }
     }
 
@@ -84,6 +164,167 @@ impl AppState {
             state.push_snapshot(frame);
         }
         state
+    }
+
+    /// Total number of configured peers (1 in single-host mode).
+    #[must_use]
+    pub fn host_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Index of the currently focused peer in `0..host_count()`.
+    #[must_use]
+    pub const fn active_host_index(&self) -> usize {
+        self.active_host
+    }
+
+    /// Switches focused host in O(1) while preserving each host's ring buffer, cursor, and workloads.
+    pub fn switch_host(&mut self, next_idx: usize) {
+        if next_idx >= self.peers.len() || next_idx == self.active_host {
+            return;
+        }
+        let prev_idx = self.active_host;
+        if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
+            mem::swap(&mut self.history, &mut prev_slot.history);
+            mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
+            mem::swap(&mut self.playback, &mut prev_slot.playback);
+            mem::swap(&mut self.last_poll_error, &mut prev_slot.last_poll_error);
+            mem::swap(
+                &mut self.selected_workload_id,
+                &mut prev_slot.selected_workload_id,
+            );
+            mem::swap(&mut self.cached_workloads, &mut prev_slot.cached_workloads);
+        }
+        if let Some(next_slot) = self.peers.get_mut(next_idx) {
+            mem::swap(&mut self.history, &mut next_slot.history);
+            mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
+            mem::swap(&mut self.playback, &mut next_slot.playback);
+            mem::swap(&mut self.last_poll_error, &mut next_slot.last_poll_error);
+            mem::swap(
+                &mut self.selected_workload_id,
+                &mut next_slot.selected_workload_id,
+            );
+            mem::swap(&mut self.cached_workloads, &mut next_slot.cached_workloads);
+        }
+        self.active_host = next_idx;
+        self.host_picker_idx = next_idx;
+        self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Updates transport status for peer `host_idx`.
+    pub fn set_peer_status(&mut self, host_idx: usize, status: PeerStatus) {
+        let err_msg = match &status {
+            PeerStatus::Reconnecting { last_error } => last_error.clone(),
+            _ => None,
+        };
+        if let Some(slot) = self.peers.get_mut(host_idx) {
+            slot.status = status;
+            if host_idx == self.active_host {
+                if err_msg.is_some() {
+                    self.last_poll_error = err_msg;
+                } else {
+                    self.last_poll_error = None;
+                }
+            } else {
+                slot.last_poll_error = err_msg;
+            }
+        }
+    }
+
+    /// Appends one backfill batch into peer `host_idx` cleanly without displacing the active view.
+    pub fn push_peer_backfill(&mut self, host_idx: usize, frames: Vec<SystemSnapshot>) {
+        if host_idx == self.active_host {
+            for snap in frames {
+                self.push_snapshot(snap);
+            }
+            return;
+        }
+        let Some(slot) = self.peers.get_mut(host_idx) else {
+            return;
+        };
+        slot.last_poll_error = None;
+        for snap in frames {
+            slot.history.push(snap);
+        }
+    }
+
+    /// Appends a live snapshot for peer `host_idx`.
+    pub fn push_peer_snapshot(&mut self, host_idx: usize, snapshot: SystemSnapshot) {
+        if host_idx == self.active_host {
+            self.push_snapshot(snapshot);
+            return;
+        }
+        let Some(slot) = self.peers.get_mut(host_idx) else {
+            return;
+        };
+        slot.last_poll_error = None;
+        slot.history.push(snapshot);
+    }
+
+    /// Applies a [`PeerUpdate`] received from `barod::client::MultiHostManager`.
+    pub fn apply_peer_update(&mut self, update: PeerUpdate) {
+        match update {
+            PeerUpdate::Backfill {
+                host_idx,
+                frames,
+                status,
+            } => {
+                self.set_peer_status(host_idx, status);
+                self.push_peer_backfill(host_idx, frames);
+            }
+            PeerUpdate::Tick {
+                host_idx,
+                snapshot,
+                status,
+            } => {
+                self.set_peer_status(host_idx, status);
+                self.push_peer_snapshot(host_idx, *snapshot);
+            }
+            PeerUpdate::Status { host_idx, status } => {
+                self.set_peer_status(host_idx, status);
+            }
+        }
+    }
+
+    /// Summaries of all configured peers for header indicators and Host Switcher rendering.
+    #[must_use]
+    pub fn peer_summaries(&self) -> Vec<PeerSummary> {
+        self.peers
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let hist = if idx == self.active_host {
+                    &self.history
+                } else {
+                    &slot.history
+                };
+                let latest = hist.latest();
+                let (health, total_power_w) = match latest.map(|s| evaluate(s, self.lens)) {
+                    Some(ev) => (ev.health, ev.total_power_w),
+                    None => (HealthState::Healthy, None),
+                };
+                PeerSummary {
+                    label: slot.label.clone(),
+                    status: slot.status.clone(),
+                    health,
+                    total_power_w,
+                    cpu_pct: latest.map(|s| s.cpu.total_pct),
+                    frame_count: hist.len(),
+                    last_timestamp_ms: latest.map(|s| s.timestamp_ms),
+                }
+            })
+            .collect()
+    }
+
+    /// Highest non-healthy severity across inactive background peers (`None` when all healthy).
+    #[must_use]
+    pub fn any_background_peer_alert(&self) -> Option<HealthState> {
+        self.peer_summaries()
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != self.active_host)
+            .filter_map(|(_, sum)| (sum.health != HealthState::Healthy).then_some(sum.health))
+            .max()
     }
 
     /// Whether playback is currently paused / pinned at a scrubbed frame.
@@ -104,6 +345,11 @@ impl AppState {
     /// Appends a live snapshot into history and updates workloads cleanly without scrub drift.
     pub fn push_snapshot(&mut self, snapshot: SystemSnapshot) {
         self.last_poll_error = None;
+        if self.peers.len() == 1
+            && let Some(slot) = self.peers.get_mut(0)
+        {
+            slot.label = snapshot.host.id.clone();
+        }
         let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
         self.history.push(snapshot);
         match self.playback {
@@ -226,8 +472,10 @@ impl AppState {
             return LoopAction::Quit;
         }
 
-        if self.input_mode == InputMode::Filtering {
-            return self.handle_filter_key(key);
+        match self.input_mode {
+            InputMode::Filtering => return self.handle_filter_key(key),
+            InputMode::HostSwitcher => return self.handle_host_switcher_key(key),
+            InputMode::Normal => {}
         }
 
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
@@ -240,6 +488,16 @@ impl AppState {
 
         match key.code {
             KeyCode::Char('q') if plain_mod => return LoopAction::Quit,
+            KeyCode::Char('h' | 'H') if plain_mod => {
+                self.host_picker_idx = self.active_host;
+                self.input_mode = InputMode::HostSwitcher;
+                return LoopAction::Redraw;
+            }
+            KeyCode::Tab if plain_mod && self.peers.len() > 1 => {
+                let next = (self.active_host + 1) % self.peers.len();
+                self.switch_host(next);
+                return LoopAction::Redraw;
+            }
             KeyCode::Char(ch @ ('1' | '2' | '3' | '4')) if plain_mod => {
                 if let Some(lens) = Lens::from_key(ch) {
                     self.lens = lens;
@@ -326,6 +584,37 @@ impl AppState {
             }
             KeyCode::Char(']') => {
                 self.step_scrub(1);
+                LoopAction::Redraw
+            }
+            _ => LoopAction::Ignore,
+        }
+    }
+
+    fn handle_host_switcher_key(&mut self, key: KeyEvent) -> LoopAction {
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        let count = self.peers.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h' | 'H') if plain_mod => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            KeyCode::Char('q') if plain_mod => LoopAction::Quit,
+            KeyCode::Down | KeyCode::Char('j') if plain_mod => {
+                self.host_picker_idx = (self.host_picker_idx + 1).min(count - 1);
+                LoopAction::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') if plain_mod => {
+                self.host_picker_idx = self.host_picker_idx.saturating_sub(1);
+                LoopAction::Redraw
+            }
+            KeyCode::Tab if plain_mod => {
+                self.host_picker_idx = (self.host_picker_idx + 1) % count;
+                LoopAction::Redraw
+            }
+            KeyCode::Enter if plain_mod => {
+                let target = self.host_picker_idx;
+                self.input_mode = InputMode::Normal;
+                self.switch_host(target);
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,

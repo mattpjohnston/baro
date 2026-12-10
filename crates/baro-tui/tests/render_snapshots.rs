@@ -3,11 +3,14 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 
+use baro_core::history::HistoryStore;
+use baro_core::hosts::PeerStatus;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{AttentionBucket, Lens};
+use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Percent};
 use baro_tui::app::{AppState, InputMode, LoopAction};
 use baro_tui::theme::{ThemeKind, ThemePalette, parse_ghostty_theme};
 use baro_tui::ui;
+use barod::client::PeerUpdate;
 
 fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16, x_end: u16) -> String {
     use unicode_width::UnicodeWidthStr;
@@ -463,4 +466,156 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
         unsplit_vram_col >= 78,
         "expected VRAM >= col 78 when blank inspector split is dropped, got {unsplit_vram_col}: {wl_hdr}"
     );
+}
+
+fn seed_labeled_peer_frames(
+    seed: u64,
+    scenario: SimScenario,
+    label: &str,
+    count: usize,
+) -> Vec<baro_core::types::SystemSnapshot> {
+    let mut sim = SimCollector::with_scenario(seed, scenario);
+    let mut frames = sim.preseed_history(count);
+    let id = HostId::new(label).unwrap_or_else(|_| HostId::localhost());
+    for snap in &mut frames {
+        snap.host.id = id.clone();
+    }
+    frames
+}
+
+#[test]
+fn multi_host_switcher_and_tab_cycle_preserve_buffers() {
+    let hosts = vec![
+        (HostId::new("ml-rig-01").expect("h0"), PeerStatus::Local),
+        (
+            HostId::new("mac-studio").expect("h1"),
+            PeerStatus::Connecting,
+        ),
+        (
+            HostId::new("gaming-pc").expect("h2"),
+            PeerStatus::Connecting,
+        ),
+    ];
+    let mut state = AppState::with_peers(hosts, 0, ThemePalette::from_kind(ThemeKind::Dark));
+
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: seed_labeled_peer_frames(11, SimScenario::MlDataloader, "ml-rig-01", 30),
+        status: PeerStatus::Local,
+    });
+
+    // Seed peer 1 with a pressured background latest frame so ambient alert lights up on host 0.
+    let mut frames1 = seed_labeled_peer_frames(19, SimScenario::AgentsMemory, "mac-studio", 20);
+    if let Some(last) = frames1.last_mut() {
+        last.memory.pressure_pct = Percent::new(82.0);
+        last.memory.swap_used = last.memory.swap_total;
+    }
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: frames1,
+        status: PeerStatus::Connected {
+            rtt_ms: Some(4),
+            transport: String::from("tcp"),
+        },
+    });
+
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 2,
+        frames: seed_labeled_peer_frames(31, SimScenario::GamingStutter, "gaming-pc", 15),
+        status: PeerStatus::Reconnecting {
+            last_error: Some(String::from("timeout")),
+        },
+    });
+
+    assert!(
+        matches!(
+            state.any_background_peer_alert(),
+            Some(HealthState::Pressured | HealthState::Stalled)
+        ),
+        "expected Pressured or Stalled background alert"
+    );
+
+    let normal_view = render_to_string(&state, 110, 32);
+    assert_no_box_corners(&normal_view);
+    assert!(normal_view.contains("ml-rig-01 (1/3) ●"));
+    assert!(normal_view.contains("[h] Hosts"));
+
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('h'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::HostSwitcher);
+
+    let full_switcher = render_to_string(&state, 110, 32);
+    assert_no_box_corners(&full_switcher);
+    assert!(full_switcher.contains("mac-studio"));
+    assert!(full_switcher.contains("tcp 4ms"));
+    assert!(full_switcher.contains("reconnecting"));
+    assert!(full_switcher.contains("[j/k] Select"));
+
+    let narrow_switcher = render_to_string(&state, 60, 20);
+    assert_no_box_corners(&narrow_switcher);
+    assert!(narrow_switcher.contains("ml-rig-01"));
+    assert!(narrow_switcher.contains("gaming-pc"));
+
+    // Move to `mac-studio` (`j`) and press `Enter` -> pre-warmed ring buffer immediately ready.
+    state.handle_key(key_press(KeyCode::Char('j')));
+    state.handle_key(key_press(KeyCode::Enter));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.active_host_index(), 1);
+    assert_eq!(state.history.len(), 20);
+    assert!(render_to_string(&state, 110, 32).contains("mac-studio (2/3)"));
+
+    // Cycle with `Tab` across remaining peers while keeping each peer's ring buffer intact.
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Tab)),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.active_host_index(), 2);
+    assert_eq!(state.history.len(), 15);
+    assert!(render_to_string(&state, 110, 32).contains("gaming-pc (3/3)"));
+
+    state.handle_key(key_press(KeyCode::Tab));
+    assert_eq!(state.active_host_index(), 0);
+    assert_eq!(state.history.len(), 30);
+    let _ = HistoryStore::default_fifteen_minutes();
+}
+
+#[test]
+fn empty_connecting_peer_allows_host_switcher_escape() {
+    let mut state = AppState::with_peers(
+        vec![
+            (
+                HostId::new("offline-node").expect("off"),
+                PeerStatus::Connecting,
+            ),
+            (HostId::new("local").expect("loc"), PeerStatus::Local),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: seed_labeled_peer_frames(5, SimScenario::MlDataloader, "local", 5),
+        status: PeerStatus::Local,
+    });
+
+    let connecting = render_to_string(&state, 80, 24);
+    assert!(connecting.contains("offline-node"));
+    assert!(connecting.contains("[h] Hosts"));
+
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('h'))),
+        LoopAction::Redraw
+    );
+    let switcher = render_to_string(&state, 80, 24);
+    assert_no_box_corners(&switcher);
+    assert!(switcher.contains("offline-node"));
+    assert!(switcher.contains("local"));
+
+    state.handle_key(key_press(KeyCode::Char('j')));
+    state.handle_key(key_press(KeyCode::Enter));
+    assert_eq!(state.active_host_index(), 1);
+    assert_eq!(state.history.len(), 5);
+    assert!(render_to_string(&state, 80, 24).contains("local (2/2)"));
 }

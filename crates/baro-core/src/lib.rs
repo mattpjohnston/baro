@@ -2,7 +2,9 @@
 
 pub mod collector;
 pub mod history;
+pub mod hosts;
 pub mod lens;
+pub mod protocol;
 pub mod sim;
 pub mod types;
 pub mod workloads;

@@ -27,6 +27,27 @@ impl HistoryStore {
         Self::new(cap)
     }
 
+    /// Creates a ring buffer sized for 15 minutes at 1 Hz (900 frames).
+    #[must_use]
+    pub fn default_fifteen_minutes() -> Self {
+        let cap = NonZeroUsize::MIN.saturating_add(899);
+        Self::new(cap)
+    }
+
+    /// Returns chronological snapshots strictly newer than `since_ts_ms` (or all retained frames when `None`).
+    #[must_use]
+    pub fn backfill_since(&self, since_ts_ms: Option<u64>) -> Vec<SystemSnapshot> {
+        match since_ts_ms {
+            None => self.frames.iter().cloned().collect(),
+            Some(since) => {
+                let start = self
+                    .frames
+                    .partition_point(|frame| frame.timestamp_ms <= since);
+                self.frames.range(start..).cloned().collect()
+            }
+        }
+    }
+
     /// Pushes a snapshot, enforcing monotonic timestamps and bounded ring capacity.
     pub fn push(&mut self, mut snapshot: SystemSnapshot) {
         if let Some(prev) = self.frames.back_mut()

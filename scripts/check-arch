@@ -51,9 +51,10 @@ def normal_direct_deps(pkg_name: str) -> set[str]:
     return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
 
 transitive_forbidden = {
-    'baro-core': {'baro-collectors', 'baro-tui', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
-    'baro-collectors': {'baro-tui', 'ratatui', 'crossterm', 'gpui'},
+    'baro-core': {'baro-collectors', 'baro-tui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
+    'baro-collectors': {'baro-tui', 'barod', 'ratatui', 'crossterm', 'gpui'},
     'baro-tui': {'gpui'},
+    'barod': {'baro-tui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
 }
 for pkg_name, forbidden in transitive_forbidden.items():
     found = sorted(normal_transitive_deps(pkg_name) & forbidden)
@@ -322,7 +323,7 @@ def check_forbidden_pattern(banner: str, dirs: list[str], pattern: str, err_fmt:
 
 check_forbidden_pattern(
     "verifying kernel path reads stay inside baro-collectors...",
-    ["crates/baro-core/src", "crates/baro-tui/src"],
+    ["crates/baro-core/src", "crates/baro-tui/src", "crates/barod/src"],
     r'"/proc|"/sys',
     "kernel path read detected outside baro-collectors in {dir}",
 )

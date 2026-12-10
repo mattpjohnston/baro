@@ -1,9 +1,15 @@
+use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use baro_core::collector::{HostSource, LocalHostSource};
 use baro_core::history::HistoryStore;
+use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::lens::{evaluate, evaluate_gpu_health};
+use baro_core::protocol::{
+    DeltaDecoder, DeltaEncoder, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, ServerMessage,
+    StreamFrame, encode_message, read_frame, write_frame,
+};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
     AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, NonNegF32, Percent, Pid,
@@ -632,4 +638,179 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
         evaluate_gpu_health(&single, single.gpus.first().expect("single gpu")),
         HealthState::Healthy
     );
+}
+
+#[test]
+fn protocol_delta_codec_preserves_snapshots_and_backfill_orders_cleanly() {
+    let mut sim = SimCollector::new(11);
+    let mut frames = sim.preseed_history(6);
+    // Inject execve metadata change, spawned PID, and exited PID on later frames.
+    if let Some(f3) = frames.get_mut(3)
+        && let Some(p0) = f3.processes.first_mut()
+    {
+        p0.name = Arc::from("python3-worker");
+        p0.cmdline = Arc::from("python3 -m train --step 2");
+    }
+    if let Some(f4) = frames.get_mut(4) {
+        let _ = f4.processes.pop();
+    }
+
+    let mut tx_enc = DeltaEncoder::new();
+    let mut rx_dec = DeltaDecoder::new();
+
+    // First frame must encode as Full, while subsequent frames encode as smaller Deltas.
+    let mut wire = Vec::new();
+    let mut first_bytes = 0_usize;
+    for (idx, snap) in frames.iter().enumerate() {
+        let frame = tx_enc.encode(snap);
+        let msg = ServerMessage::Tick(frame.clone());
+        let packet = encode_message(&msg).expect("encode msg");
+        if idx == 0 {
+            assert!(matches!(frame, StreamFrame::Full(_)));
+            first_bytes = packet.len();
+        } else {
+            assert!(matches!(frame, StreamFrame::Delta(_)));
+            if idx != 3 {
+                assert!(
+                    packet.len() < first_bytes,
+                    "expected delta < full {} bytes, got {}",
+                    first_bytes,
+                    packet.len()
+                );
+            }
+        }
+        write_frame(&mut wire, &msg).expect("write framed msg");
+
+        let mut expected = snap.clone();
+        expected.processes.sort_by_key(|p| p.pid.get());
+        let restored = rx_dec.decode(frame).expect("decode msg");
+        assert_eq!(restored, expected);
+    }
+
+    // Framed reader decodes all messages in order and returns Ok(None) cleanly at EOF.
+    let mut cursor = Cursor::new(wire);
+    let mut read_count = 0_usize;
+    while let Some(msg) = read_frame::<_, ServerMessage>(&mut cursor).expect("read framed") {
+        assert!(matches!(msg, ServerMessage::Tick(_)));
+        read_count += 1;
+    }
+    assert_eq!(read_count, frames.len());
+}
+
+#[test]
+fn protocol_delta_shrinks_idle_snapshots_guards_framing_and_orders_backfill() {
+    let mut sim = SimCollector::new(11);
+    let frames = sim.preseed_history(6);
+
+    // With 150 mostly-idle processes (realistic OS snapshot), steady-state deltas shrink > 4x.
+    let mut big_0 = frames.first().expect("f0").clone();
+    big_0.processes = (10_u32..160_u32)
+        .map(|raw| ProcessSample {
+            pid: Pid::new(raw).expect("pid"),
+            ppid: 1,
+            name: Arc::from("idle-worker-daemon"),
+            cmdline: Arc::from("/usr/bin/idle-worker --config /etc/baro/worker.toml --daemon"),
+            cwd: Some(Arc::from("/var/lib/idle-worker")),
+            session_tag: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes(12_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        })
+        .collect();
+    let mut big_1 = big_0.clone();
+    big_1.timestamp_ms += 1_000;
+    big_1.host.uptime_secs += 1;
+    if let Some(active) = big_1.processes.first_mut() {
+        active.cpu_pct = NonNegF32::new(42.5);
+    }
+    let mut big_enc = DeltaEncoder::new();
+    let full_bytes = encode_message(&ServerMessage::Tick(big_enc.encode(&big_0)))
+        .expect("full")
+        .len();
+    let delta_bytes = encode_message(&ServerMessage::Tick(big_enc.encode(&big_1)))
+        .expect("delta")
+        .len();
+    assert!(
+        delta_bytes * 4 < full_bytes,
+        "expected >4x shrinkage on 150-proc delta: full={full_bytes}, delta={delta_bytes}"
+    );
+
+    // Reject delta before baseline and oversized frame headers before allocation.
+    let mut fresh_dec = DeltaDecoder::new();
+    let second_delta = {
+        let mut enc2 = DeltaEncoder::new();
+        let _ = enc2.encode(frames.first().expect("f0"));
+        enc2.encode(frames.get(1).expect("f1"))
+    };
+    assert_eq!(
+        fresh_dec.decode(second_delta),
+        Err(ProtocolError::DeltaWithoutBaseline)
+    );
+    let oversized = u32::try_from(MAX_FRAME_BYTES + 1)
+        .expect("u32 max check")
+        .to_be_bytes();
+    let mut bad_cur = Cursor::new(oversized.as_slice());
+    assert!(matches!(
+        read_frame::<_, ServerMessage>(&mut bad_cur),
+        Err(ProtocolError::FrameTooLarge(_))
+    ));
+    assert_eq!(PROTOCOL_VERSION, 1);
+
+    // HistoryStore backfill returns strictly newer chronological frames.
+    let mut store = HistoryStore::default_fifteen_minutes();
+    for snap in &frames {
+        store.push(snap.clone());
+    }
+    let cutoff = frames.get(2).expect("f2").timestamp_ms;
+    let tail = store.backfill_since(Some(cutoff));
+    assert_eq!(tail.len(), 3);
+    assert_eq!(
+        tail.first().expect("t0").timestamp_ms,
+        frames.get(3).expect("f3").timestamp_ms
+    );
+}
+
+#[test]
+fn endpoint_parser_validates_schemes_blocks_ssh_injection_and_persists_registry() {
+    assert!(matches!(
+        Endpoint::parse("unix:///tmp/barod.sock").expect("unix"),
+        Endpoint::Unix(_)
+    ));
+    assert!(matches!(
+        Endpoint::parse("tcp://127.0.0.1:47621").expect("tcp"),
+        Endpoint::Tcp { port: 47621, .. }
+    ));
+    let ssh = Endpoint::parse("ssh://matt@linux-ml:2222?bin=/usr/local/bin/barod").expect("ssh");
+    assert_eq!(
+        ssh.to_string(),
+        "ssh://matt@linux-ml:2222?bin=/usr/local/bin/barod"
+    );
+
+    // Block missing schemes, SSH option injection, spaces, control chars, and shell metachars.
+    for bad in [
+        "",
+        "linux-ml",
+        "http://example.com",
+        "ssh://-oProxyCommand=id",
+        "ssh://user@-badhost",
+        "ssh://host;whoami",
+        "ssh://host with spaces",
+        "tcp://127.0.0.1:0",
+    ] {
+        assert!(Endpoint::parse(bad).is_err(), "expected error for `{bad}`");
+    }
+
+    let mut reg = HostRegistry::default();
+    reg.upsert(HostEntry {
+        label: HostId::new("linux-ml").expect("host id"),
+        endpoints: vec![Endpoint::parse("unix:///tmp/ml.sock").expect("unix"), ssh],
+        icon: Some(String::from("gpu")),
+    });
+    assert_eq!(reg.list().len(), 1);
+    let json = serde_json::to_string(&reg).expect("serialize registry");
+    let decoded: HostRegistry = serde_json::from_str(&json).expect("deserialize registry");
+    assert_eq!(decoded, reg);
+    assert!(reg.remove("linux-ml"));
+    assert_eq!(reg.list(), []);
 }

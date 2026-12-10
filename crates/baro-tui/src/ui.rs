@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use baro_core::history::HistoryStore;
+use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_gpu_health, evaluate_subsystems};
 use baro_core::types::{
     AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts, format_rate,
@@ -31,9 +32,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     let Some(snap) = state.active_snapshot() else {
-        let empty = Paragraph::new("Collecting initial telemetry...")
-            .style(Style::default().fg(palette.text_secondary));
-        frame.render_widget(empty, area);
+        render_empty_state(frame, area, state, palette);
         return;
     };
 
@@ -65,7 +64,9 @@ fn render_full(
     let scrub_banner = u16::from(state.is_scrubbed());
     let ribbon_h = 5 + scrub_banner;
     let sub_rows = subsystem_line_count(snap, eval, true);
-    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let show_inspector = state.input_mode != InputMode::HostSwitcher
+        && state.inspector_open
+        && state.selected_workload().is_some();
     let reserved = 1 + 1 + ribbon_h + u16::from(has_anomaly) + 1 + sub_rows + 1 + 1 + 1;
     let inline_insp_h = if show_inspector && area.width < 112 {
         area.height.saturating_sub(reserved + 4).min(8)
@@ -131,7 +132,9 @@ fn render_full(
     render_subsystems(frame, subs, state, snap, eval, palette, true);
     render_hairline(frame, r3, palette);
 
-    if show_inspector && area.width >= 112 {
+    if state.input_mode == InputMode::HostSwitcher {
+        render_host_switcher(frame, work_area, state, palette);
+    } else if show_inspector && area.width >= 112 {
         let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
             .split(work_area);
         let left = cols.first().copied().unwrap_or(work_area);
@@ -159,7 +162,9 @@ fn render_compact(
 ) {
     let has_anomaly = eval.anomaly.is_some();
     let sub_rows = subsystem_line_count(snap, eval, false);
-    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let show_inspector = state.input_mode != InputMode::HostSwitcher
+        && state.inspector_open
+        && state.selected_workload().is_some();
     let reserved = 1 + 1 + u16::from(has_anomaly) + sub_rows + 1 + 1 + 1;
     let inline_insp_h = if show_inspector {
         area.height.saturating_sub(reserved + 3).min(6)
@@ -206,9 +211,13 @@ fn render_compact(
     }
     render_subsystems(frame, subs, state, snap, eval, palette, false);
     render_hairline(frame, r2, palette);
-    render_workloads(frame, work_area, state, eval, palette, false);
-    if inline_insp_h > 0 {
-        render_inspector(frame, insp_area, state, palette);
+    if state.input_mode == InputMode::HostSwitcher {
+        render_host_switcher(frame, work_area, state, palette);
+    } else {
+        render_workloads(frame, work_area, state, eval, palette, false);
+        if inline_insp_h > 0 {
+            render_inspector(frame, insp_area, state, palette);
+        }
     }
     render_hairline(frame, r3, palette);
     render_footer(frame, ftr, state, palette, false);
@@ -222,7 +231,9 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let show_inspector = state.input_mode != InputMode::HostSwitcher
+        && state.inspector_open
+        && state.selected_workload().is_some();
     let inline_insp_h = if show_inspector && area.height >= 13 {
         area.height.saturating_sub(10).min(4)
     } else {
@@ -253,9 +264,13 @@ fn render_narrow(
     render_hairline(frame, r1, palette);
     render_subsystems_narrow(frame, subs, snap, eval, palette);
     render_hairline(frame, r2, palette);
-    render_workloads(frame, work_area, state, eval, palette, true);
-    if inline_insp_h > 0 {
-        render_inspector(frame, insp_area, state, palette);
+    if state.input_mode == InputMode::HostSwitcher {
+        render_host_switcher(frame, work_area, state, palette);
+    } else {
+        render_workloads(frame, work_area, state, eval, palette, true);
+        if inline_insp_h > 0 {
+            render_inspector(frame, insp_area, state, palette);
+        }
     }
     render_footer(frame, ftr, state, palette, true);
 }
@@ -301,8 +316,24 @@ fn render_header(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(snap.host.id.as_str(), Style::default().fg(palette.accent)),
-        Span::raw("   "),
     ];
+    if state.host_count() > 1 {
+        spans.push(Span::styled(
+            format!(
+                " ({}/{})",
+                state.active_host_index() + 1,
+                state.host_count()
+            ),
+            Style::default().fg(palette.text_secondary),
+        ));
+        if let Some(bg_alert) = state.any_background_peer_alert() {
+            spans.push(Span::styled(
+                " ●",
+                Style::default().fg(health_color(bg_alert, palette)),
+            ));
+        }
+    }
+    spans.push(Span::raw("   "));
     if !narrow {
         spans.push(Span::styled(
             format_uptime(snap.host.uptime_secs),
@@ -1370,14 +1401,18 @@ fn render_footer(
                 Style::default().fg(palette.text_secondary),
             ),
         ])
+    } else if state.input_mode == InputMode::HostSwitcher {
+        Line::from(vec![
+            Span::styled(" Hosts: ", Style::default().fg(palette.accent)),
+            Span::styled(
+                truncate(
+                    "[j/k] Select  [Enter] Switch  [Tab] Next  [Esc/h] Close",
+                    width.saturating_sub(8),
+                ),
+                Style::default().fg(palette.text_secondary),
+            ),
+        ])
     } else {
-        const FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
-        const MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
-        const COMPACT_HINT: &str =
-            " [1-4] Lens  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
-        const NARROW_HINT: &str = " [1-4] Lens  [Enter] Inspect  [q] Quit";
-        const MIN_HINT: &str = " [q] Quit";
-
         let err_suffix = if state.last_poll_error.is_some() {
             "  Poll err"
         } else {
@@ -1390,11 +1425,7 @@ fn render_footer(
             format!("  Filter: \"{}\"", state.filter_text)
         };
         let filter_w = display_width(&filter_suffix);
-        let candidates: &[&str] = if narrow {
-            &[COMPACT_HINT, NARROW_HINT, MIN_HINT]
-        } else {
-            &[FULL_HINT, MEDIUM_HINT, COMPACT_HINT, NARROW_HINT, MIN_HINT]
-        };
+        let candidates = normal_footer_candidates(state.host_count(), narrow);
         let hint = candidates
             .iter()
             .copied()
@@ -1405,7 +1436,7 @@ fn render_footer(
                     .copied()
                     .find(|h| h.len() + err_w <= width)
             })
-            .unwrap_or(MIN_HINT);
+            .unwrap_or(" [q] Quit");
         let mut used_w = hint.len();
         let mut spans = vec![Span::styled(
             hint,
@@ -1427,6 +1458,261 @@ fn render_footer(
         Line::from(spans)
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn normal_footer_candidates(host_count: usize, narrow: bool) -> &'static [&'static str] {
+    const FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
+    const MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
+    const COMPACT_HINT: &str = " [1-4] Lens  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
+    const NARROW_HINT: &str = " [1-4] Lens  [Enter] Inspect  [q] Quit";
+    const MIN_HINT: &str = " [q] Quit";
+
+    const MULTI_FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [h] Hosts   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
+    const MULTI_MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [h] Hosts  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
+    const MULTI_COMPACT_HINT: &str =
+        " [1-4] Lens  [h] Hosts  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
+    const MULTI_NARROW_HINT: &str = " [1-4] Lens  [h] Hosts  [Enter] Inspect  [q] Quit";
+
+    if host_count > 1 {
+        if narrow {
+            &[MULTI_COMPACT_HINT, MULTI_NARROW_HINT, MIN_HINT]
+        } else {
+            &[
+                MULTI_FULL_HINT,
+                MULTI_MEDIUM_HINT,
+                MULTI_COMPACT_HINT,
+                MULTI_NARROW_HINT,
+                MIN_HINT,
+            ]
+        }
+    } else if narrow {
+        &[COMPACT_HINT, NARROW_HINT, MIN_HINT]
+    } else {
+        &[FULL_HINT, MEDIUM_HINT, COMPACT_HINT, NARROW_HINT, MIN_HINT]
+    }
+}
+
+fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    if state.input_mode == InputMode::HostSwitcher {
+        if area.height < 6 {
+            render_host_switcher(frame, area, state, palette);
+            return;
+        }
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let [hdr, r1, body, r2, ftr] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+            chunks.get(3).copied().unwrap_or(area),
+            chunks.get(4).copied().unwrap_or(area),
+        ];
+        let title = Line::from(vec![
+            Span::styled(
+                " baro  ",
+                Style::default()
+                    .fg(palette.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "Hosts ({}/{})",
+                    state.active_host_index() + 1,
+                    state.host_count()
+                ),
+                Style::default().fg(palette.accent),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(title), hdr);
+        render_hairline(frame, r1, palette);
+        render_host_switcher(frame, body, state, palette);
+        render_hairline(frame, r2, palette);
+        render_footer(frame, ftr, state, palette, area.width < 70);
+        return;
+    }
+
+    if state.host_count() > 1 {
+        let summaries = state.peer_summaries();
+        let active_summary = summaries.get(state.active_host_index());
+        let label = active_summary.map_or("peer", |s| s.label.as_str());
+        let (_, status_str, status_color) = active_summary.map_or(
+            ("○", String::from("connecting"), palette.text_secondary),
+            |s| peer_status_meta(&s.status, palette),
+        );
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    " baro  ",
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(label, Style::default().fg(palette.accent)),
+                Span::raw("  "),
+                Span::styled(format!("● {status_str}"), Style::default().fg(status_color)),
+            ]),
+            Line::from(Span::styled(
+                " [h] Hosts  [Tab] Next  [q] Quit",
+                Style::default().fg(palette.text_secondary),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let empty = Paragraph::new("Collecting initial telemetry...")
+        .style(Style::default().fg(palette.text_secondary));
+    frame.render_widget(empty, area);
+}
+
+fn render_host_switcher(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let summaries = state.peer_summaries();
+    let active_idx = state.active_host_index();
+    let wide = area.width >= 68;
+    let hdr_text = if wide {
+        format!(
+            "    {:<20}  {:<18}  {:<9}  {:>4}  {:>5}  {:>5}",
+            "Host", "Transport", "Health", "CPU", "Power", "Buf"
+        )
+    } else {
+        format!(
+            "   {:<14} {:<14} {:<9} {:>4}",
+            "Host", "Transport", "Health", "CPU"
+        )
+    };
+    let header = Line::from(Span::styled(
+        truncate(&hdr_text, usize::from(area.width)),
+        Style::default()
+            .fg(palette.text_secondary)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    let body_rows: Vec<(Option<usize>, Line<'_>)> = summaries
+        .iter()
+        .enumerate()
+        .map(|(idx, peer)| {
+            (
+                Some(idx),
+                host_switcher_row_line(idx, peer, active_idx, state.host_picker_idx, wide, palette),
+            )
+        })
+        .collect();
+
+    let visible_body = usize::from(area.height.saturating_sub(1));
+    let mut lines = vec![header];
+    lines.extend(windowed_body_lines(
+        body_rows,
+        Some(state.host_picker_idx),
+        visible_body,
+    ));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn host_switcher_row_line(
+    idx: usize,
+    peer: &PeerSummary,
+    active_idx: usize,
+    picker_idx: usize,
+    wide: bool,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let cursor = if idx == picker_idx { '▸' } else { ' ' };
+    let active = if idx == active_idx { '*' } else { ' ' };
+    let row_bg = if idx == picker_idx {
+        palette.surface_hover
+    } else {
+        palette.bg
+    };
+    let (dot, transport_str, status_color) = peer_status_meta(&peer.status, palette);
+    let health_str = if peer.frame_count == 0 {
+        "--"
+    } else {
+        peer.health.label()
+    };
+    let h_color = if peer.frame_count == 0 {
+        palette.text_secondary
+    } else {
+        health_color(peer.health, palette)
+    };
+    let cpu_str = peer
+        .cpu_pct
+        .map_or_else(|| String::from("--"), |c| format!("{:.0}%", c.value()));
+    let row_style = Style::default().fg(palette.text_primary).bg(row_bg);
+    let sec_style = Style::default().fg(palette.text_secondary).bg(row_bg);
+
+    if wide {
+        Line::from(vec![
+            Span::styled(
+                format!(" {cursor}{active} "),
+                Style::default().fg(palette.accent).bg(row_bg),
+            ),
+            Span::styled(pad_right(peer.label.as_str(), 20), row_style),
+            Span::styled("  ", row_style),
+            Span::styled(
+                format!("{dot} "),
+                Style::default().fg(status_color).bg(row_bg),
+            ),
+            Span::styled(pad_right(&transport_str, 16), sec_style),
+            Span::styled("  ", row_style),
+            Span::styled(
+                pad_right(health_str, 9),
+                Style::default().fg(h_color).bg(row_bg),
+            ),
+            Span::styled("  ", row_style),
+            Span::styled(format!("{cpu_str:>4}  "), row_style),
+            Span::styled(
+                format!("{:>5}  ", fmt_opt_watts(peer.total_power_w)),
+                sec_style,
+            ),
+            Span::styled(format!("{:>4}f", peer.frame_count), sec_style),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!("{cursor}{active} "),
+                Style::default().fg(palette.accent).bg(row_bg),
+            ),
+            Span::styled(pad_right(peer.label.as_str(), 14), row_style),
+            Span::styled(" ", row_style),
+            Span::styled(
+                format!("{dot} "),
+                Style::default().fg(status_color).bg(row_bg),
+            ),
+            Span::styled(pad_right(&transport_str, 12), sec_style),
+            Span::styled(" ", row_style),
+            Span::styled(
+                pad_right(health_str, 9),
+                Style::default().fg(h_color).bg(row_bg),
+            ),
+            Span::styled(format!(" {cpu_str:>4}"), row_style),
+        ])
+    }
+}
+
+fn peer_status_meta(status: &PeerStatus, palette: &ThemePalette) -> (&'static str, String, Color) {
+    match status {
+        PeerStatus::Local => ("●", String::from("local"), palette.healthy),
+        PeerStatus::Connecting => ("○", String::from("connecting"), palette.text_secondary),
+        PeerStatus::Connected { rtt_ms, transport } => {
+            let desc = rtt_ms.map_or_else(|| transport.clone(), |ms| format!("{transport} {ms}ms"));
+            ("●", desc, palette.healthy)
+        }
+        PeerStatus::Reconnecting { .. } => ("●", String::from("reconnecting"), palette.pressure),
+    }
 }
 
 fn gpu_power_temp_str(gpu: &GpuMetrics) -> String {

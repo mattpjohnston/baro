@@ -1,0 +1,505 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{
+    Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, NetworkMetrics,
+    NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
+};
+
+/// Wire protocol version exchanged between `barod` servers and clients.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Failure encoding, decoding, or framing `barod` wire messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    Io(String),
+    Codec(String),
+    TimedOut,
+    FrameTooLarge(usize),
+    UnexpectedEof,
+    DeltaWithoutBaseline,
+    UnknownDeltaPid(u32),
+    VersionMismatch { server: u32, client: u32 },
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "protocol I/O error: {msg}"),
+            Self::Codec(msg) => write!(f, "protocol codec error: {msg}"),
+            Self::TimedOut => f.write_str("protocol read timed out at frame boundary"),
+            Self::FrameTooLarge(sz) => {
+                write!(
+                    f,
+                    "frame length {sz} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                )
+            }
+            Self::UnexpectedEof => f.write_str("unexpected EOF mid-frame"),
+            Self::DeltaWithoutBaseline => {
+                f.write_str("received snapshot delta before initial full frame")
+            }
+            Self::UnknownDeltaPid(pid) => {
+                write!(f, "delta referenced unknown pid {pid}")
+            }
+            Self::VersionMismatch { server, client } => write!(
+                f,
+                "protocol version mismatch (server v{server}, client v{client})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// Process identity and slowly changing attributes sent only when added or mutated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessMeta {
+    pub pid: Pid,
+    pub ppid: u32,
+    pub name: Arc<str>,
+    pub cmdline: Arc<str>,
+    pub cwd: Option<Arc<str>>,
+    pub session_tag: Option<Arc<str>>,
+}
+
+/// Numeric per-process delta emitted when metrics change from the prior tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessMetricsDelta {
+    pub pid: Pid,
+    pub cpu_pct: NonNegF32,
+    pub rss: Bytes,
+    pub vram: Bytes,
+    pub io_bytes_per_sec: u64,
+}
+
+/// Compact snapshot update transmitting only changed process metadata and counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotDelta {
+    pub timestamp_ms: u64,
+    pub uptime_secs: u64,
+    pub cpu: CpuMetrics,
+    pub memory: MemoryMetrics,
+    pub gpus: Vec<GpuMetrics>,
+    pub storage: StorageMetrics,
+    pub network: NetworkMetrics,
+    pub frame: Option<FrameMetrics>,
+    pub collector_duration_us: u64,
+    pub meta_upserts: Vec<ProcessMeta>,
+    pub removed_pids: Vec<u32>,
+    pub metric_updates: Vec<ProcessMetricsDelta>,
+}
+
+/// Framed snapshot entry inside backfill batches or live ticks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StreamFrame {
+    Full(Box<SystemSnapshot>),
+    Delta(Box<SnapshotDelta>),
+}
+
+/// Client-to-server RPC request message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientRequest {
+    Subscribe {
+        protocol_version: u32,
+        since_ts_ms: Option<u64>,
+    },
+    RequestBackfill {
+        protocol_version: u32,
+        since_ts_ms: Option<u64>,
+    },
+    Ping {
+        nonce: u64,
+    },
+}
+
+/// Server-to-client RPC response / stream message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ServerMessage {
+    Hello {
+        protocol_version: u32,
+        host_id: HostId,
+        history_len: usize,
+        history_capacity: usize,
+        tick_ms: u64,
+    },
+    Backfill {
+        frames: Vec<StreamFrame>,
+    },
+    Tick(StreamFrame),
+    Pong {
+        nonce: u64,
+        server_ts_ms: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.
+#[derive(Debug, Default)]
+pub struct DeltaEncoder {
+    last_host_identity: Option<(HostId, String, String)>,
+    procs: HashMap<u32, ProcessSample>,
+}
+
+impl DeltaEncoder {
+    /// Creates an encoder with no baseline frame yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Encodes a snapshot as either an initial [`StreamFrame::Full`] or a [`StreamFrame::Delta`].
+    pub fn encode(&mut self, snap: &SystemSnapshot) -> StreamFrame {
+        let same_host = self
+            .last_host_identity
+            .as_ref()
+            .is_some_and(|(id, os, hw)| {
+                *id == snap.host.id && *os == snap.host.os_name && *hw == snap.host.hardware_summary
+            });
+
+        if !same_host {
+            self.reset_from_snapshot(snap);
+            return StreamFrame::Full(Box::new(snap.clone()));
+        }
+
+        let mut seen = HashSet::with_capacity(snap.processes.len());
+        let mut meta_upserts = Vec::new();
+        let mut metric_updates = Vec::new();
+
+        for proc_sample in &snap.processes {
+            let pid_raw = proc_sample.pid.get();
+            let _ = seen.insert(pid_raw);
+            match self.procs.get(&pid_raw) {
+                None => {
+                    meta_upserts.push(meta_from_sample(proc_sample));
+                    metric_updates.push(metrics_from_sample(proc_sample));
+                }
+                Some(prev) => {
+                    if !same_meta(prev, proc_sample) {
+                        meta_upserts.push(meta_from_sample(proc_sample));
+                    }
+                    if !same_metrics(prev, proc_sample) {
+                        metric_updates.push(metrics_from_sample(proc_sample));
+                    }
+                }
+            }
+            let _ = self.procs.insert(pid_raw, proc_sample.clone());
+        }
+
+        let removed_pids: Vec<u32> = self
+            .procs
+            .keys()
+            .copied()
+            .filter(|pid| !seen.contains(pid))
+            .collect();
+        for pid in &removed_pids {
+            let _ = self.procs.remove(pid);
+        }
+
+        StreamFrame::Delta(Box::new(SnapshotDelta {
+            timestamp_ms: snap.timestamp_ms,
+            uptime_secs: snap.host.uptime_secs,
+            cpu: snap.cpu.clone(),
+            memory: snap.memory.clone(),
+            gpus: snap.gpus.clone(),
+            storage: snap.storage.clone(),
+            network: snap.network.clone(),
+            frame: snap.frame.clone(),
+            collector_duration_us: snap.collector_duration_us,
+            meta_upserts,
+            removed_pids,
+            metric_updates,
+        }))
+    }
+
+    /// Encodes a chronological batch of backfill snapshots sharing encoder state.
+    pub fn encode_batch(&mut self, snaps: &[SystemSnapshot]) -> Vec<StreamFrame> {
+        snaps.iter().map(|snap| self.encode(snap)).collect()
+    }
+
+    fn reset_from_snapshot(&mut self, snap: &SystemSnapshot) {
+        self.last_host_identity = Some((
+            snap.host.id.clone(),
+            snap.host.os_name.clone(),
+            snap.host.hardware_summary.clone(),
+        ));
+        self.procs.clear();
+        self.procs.reserve(snap.processes.len());
+        for proc_sample in &snap.processes {
+            let _ = self
+                .procs
+                .insert(proc_sample.pid.get(), proc_sample.clone());
+        }
+    }
+}
+
+/// Stateful per-connection decoder reconstructing complete snapshots from full and delta frames.
+#[derive(Debug, Default)]
+pub struct DeltaDecoder {
+    host: Option<HostInfo>,
+    procs: HashMap<u32, ProcessSample>,
+}
+
+impl DeltaDecoder {
+    /// Creates an empty decoder awaiting a baseline [`StreamFrame::Full`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies one incoming [`StreamFrame`] and reconstructs the normalized [`SystemSnapshot`].
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::DeltaWithoutBaseline`] or [`ProtocolError::UnknownDeltaPid`] if deltas arrive out of order.
+    pub fn decode(&mut self, frame: StreamFrame) -> Result<SystemSnapshot, ProtocolError> {
+        match frame {
+            StreamFrame::Full(snap) => {
+                self.host = Some(snap.host.clone());
+                self.procs.clear();
+                self.procs.reserve(snap.processes.len());
+                for proc_sample in &snap.processes {
+                    let _ = self
+                        .procs
+                        .insert(proc_sample.pid.get(), proc_sample.clone());
+                }
+                Ok(*snap)
+            }
+            StreamFrame::Delta(delta) => {
+                let Some(mut host) = self.host.clone() else {
+                    return Err(ProtocolError::DeltaWithoutBaseline);
+                };
+                host.uptime_secs = delta.uptime_secs;
+                self.host = Some(host.clone());
+
+                for pid in delta.removed_pids {
+                    let _ = self.procs.remove(&pid);
+                }
+
+                for meta in delta.meta_upserts {
+                    let entry = self
+                        .procs
+                        .entry(meta.pid.get())
+                        .or_insert_with(|| ProcessSample {
+                            pid: meta.pid,
+                            ppid: meta.ppid,
+                            name: Arc::clone(&meta.name),
+                            cmdline: Arc::clone(&meta.cmdline),
+                            cwd: meta.cwd.clone(),
+                            session_tag: meta.session_tag.clone(),
+                            cpu_pct: NonNegF32::ZERO,
+                            rss: Bytes(0),
+                            vram: Bytes(0),
+                            io_bytes_per_sec: 0,
+                        });
+                    entry.ppid = meta.ppid;
+                    entry.name = meta.name;
+                    entry.cmdline = meta.cmdline;
+                    entry.cwd = meta.cwd;
+                    entry.session_tag = meta.session_tag;
+                }
+
+                for upd in delta.metric_updates {
+                    let Some(entry) = self.procs.get_mut(&upd.pid.get()) else {
+                        return Err(ProtocolError::UnknownDeltaPid(upd.pid.get()));
+                    };
+                    entry.cpu_pct = upd.cpu_pct;
+                    entry.rss = upd.rss;
+                    entry.vram = upd.vram;
+                    entry.io_bytes_per_sec = upd.io_bytes_per_sec;
+                }
+
+                let mut processes: Vec<ProcessSample> = self.procs.values().cloned().collect();
+                processes.sort_by_key(|p| p.pid.get());
+
+                Ok(SystemSnapshot {
+                    timestamp_ms: delta.timestamp_ms,
+                    host,
+                    cpu: delta.cpu,
+                    memory: delta.memory,
+                    gpus: delta.gpus,
+                    storage: delta.storage,
+                    network: delta.network,
+                    frame: delta.frame,
+                    processes,
+                    collector_duration_us: delta.collector_duration_us,
+                })
+            }
+        }
+    }
+}
+
+/// Serializes any serde message to compact binary bytes via `postcard`.
+///
+/// # Errors
+/// Returns [`ProtocolError::Codec`] or [`ProtocolError::FrameTooLarge`] on encoding failure or size overflow.
+pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = postcard::to_stdvec(msg).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(bytes.len()));
+    }
+    Ok(bytes)
+}
+
+/// Writes one length-prefixed (`u32` big-endian) `postcard` frame and flushes `writer`.
+///
+/// # Errors
+/// Returns [`ProtocolError`] if serialization, sizing, or writing fails.
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), ProtocolError> {
+    let payload = encode_message(msg)?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge(payload.len()))?;
+    write_all_retry(writer, &len.to_be_bytes())?;
+    write_all_retry(writer, &payload)?;
+    writer
+        .flush()
+        .map_err(|err| ProtocolError::Io(err.to_string()))
+}
+
+/// Reads one length-prefixed `postcard` frame, returning `Ok(None)` on clean EOF at the frame boundary.
+///
+/// # Errors
+/// Returns [`ProtocolError`] on partial headers/bodies, oversized lengths, I/O failures, or decode errors.
+pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+) -> Result<Option<T>, ProtocolError> {
+    let Some(header) = read_header_or_eof(reader)? else {
+        return Ok(None);
+    };
+    let len = usize::try_from(u32::from_be_bytes(header))
+        .map_err(|_| ProtocolError::FrameTooLarge(usize::MAX))?;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut buf = vec![0_u8; len];
+    read_exact_retry(reader, &mut buf)?;
+    let msg = postcard::from_bytes(&buf).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+    Ok(Some(msg))
+}
+
+fn read_header_or_eof<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>, ProtocolError> {
+    let mut header = [0_u8; 4];
+    let mut filled = 0_usize;
+    while filled < header.len() {
+        let Some(slice) = header.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(slice) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(ProtocolError::UnexpectedEof);
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && filled == 0 =>
+            {
+                return Err(ProtocolError::TimedOut);
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) => return Err(ProtocolError::Io(err.to_string())),
+        }
+    }
+    Ok(Some(header))
+}
+
+fn read_exact_retry<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<(), ProtocolError> {
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => return Err(ProtocolError::UnexpectedEof),
+            Ok(n) => {
+                let Some(rest) = buf.get_mut(n..) else {
+                    return Err(ProtocolError::UnexpectedEof);
+                };
+                buf = rest;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(ProtocolError::Io(err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> Result<(), ProtocolError> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => return Err(ProtocolError::Io(String::from("write returned 0 bytes"))),
+            Ok(n) => {
+                let Some(rest) = buf.get(n..) else {
+                    return Err(ProtocolError::Io(String::from("write slice overflow")));
+                };
+                buf = rest;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(ProtocolError::Io(err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn same_meta(a: &ProcessSample, b: &ProcessSample) -> bool {
+    a.ppid == b.ppid
+        && a.name == b.name
+        && a.cmdline == b.cmdline
+        && a.cwd == b.cwd
+        && a.session_tag == b.session_tag
+}
+
+fn same_metrics(a: &ProcessSample, b: &ProcessSample) -> bool {
+    a.cpu_pct.value().to_bits() == b.cpu_pct.value().to_bits()
+        && a.rss == b.rss
+        && a.vram == b.vram
+        && a.io_bytes_per_sec == b.io_bytes_per_sec
+}
+
+fn meta_from_sample(sample: &ProcessSample) -> ProcessMeta {
+    ProcessMeta {
+        pid: sample.pid,
+        ppid: sample.ppid,
+        name: Arc::clone(&sample.name),
+        cmdline: Arc::clone(&sample.cmdline),
+        cwd: sample.cwd.clone(),
+        session_tag: sample.session_tag.clone(),
+    }
+}
+
+fn metrics_from_sample(sample: &ProcessSample) -> ProcessMetricsDelta {
+    ProcessMetricsDelta {
+        pid: sample.pid,
+        cpu_pct: sample.cpu_pct,
+        rss: sample.rss,
+        vram: sample.vram,
+        io_bytes_per_sec: sample.io_bytes_per_sec,
+    }
+}
+
+/// Validates that `server_ver == PROTOCOL_VERSION`, returning a typed mismatch error otherwise.
+///
+/// # Errors
+/// Returns [`ProtocolError::VersionMismatch`] when versions differ.
+pub const fn check_protocol_version(peer_version: u32) -> Result<(), ProtocolError> {
+    if peer_version == PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(ProtocolError::VersionMismatch {
+            server: PROTOCOL_VERSION,
+            client: peer_version,
+        })
+    }
+}
+
+/// Converts a generic `io::Error` cleanly without losing context.
+#[must_use]
+pub fn io_err(err: &io::Error) -> ProtocolError {
+    ProtocolError::Io(err.to_string())
+}
