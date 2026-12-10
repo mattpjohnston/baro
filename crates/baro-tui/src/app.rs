@@ -51,6 +51,7 @@ struct PeerSlot {
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
+    live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
 }
 
@@ -65,6 +66,7 @@ impl PeerSlot {
             last_poll_error: None,
             selected_workload_id: None,
             cached_workloads: Vec::new(),
+            live_workloads: Vec::new(),
             last_stabilized_ts: None,
         }
     }
@@ -84,6 +86,7 @@ pub struct AppState {
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
+    live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
     peers: Vec<PeerSlot>,
     active_host: usize,
@@ -112,6 +115,7 @@ impl AppState {
             palette,
             last_poll_error: None,
             cached_workloads: Vec::new(),
+            live_workloads: Vec::new(),
             last_stabilized_ts: None,
             peers: vec![PeerSlot::new(
                 HostId::localhost(),
@@ -154,6 +158,7 @@ impl AppState {
             palette,
             last_poll_error: None,
             cached_workloads: Vec::new(),
+            live_workloads: Vec::new(),
             last_stabilized_ts: None,
             peers,
             active_host: clamped,
@@ -205,6 +210,7 @@ impl AppState {
                 &mut prev_slot.selected_workload_id,
             );
             mem::swap(&mut self.cached_workloads, &mut prev_slot.cached_workloads);
+            mem::swap(&mut self.live_workloads, &mut prev_slot.live_workloads);
             mem::swap(
                 &mut self.last_stabilized_ts,
                 &mut prev_slot.last_stabilized_ts,
@@ -220,6 +226,7 @@ impl AppState {
                 &mut next_slot.selected_workload_id,
             );
             mem::swap(&mut self.cached_workloads, &mut next_slot.cached_workloads);
+            mem::swap(&mut self.live_workloads, &mut next_slot.live_workloads);
             mem::swap(
                 &mut self.last_stabilized_ts,
                 &mut next_slot.last_stabilized_ts,
@@ -718,20 +725,20 @@ impl AppState {
             return;
         };
         let snap_ts = snap.timestamp_ms;
-        if !historical
-            && self.last_stabilized_ts == Some(snap_ts)
-            && !self.cached_workloads.is_empty()
-        {
+        if !historical && self.last_stabilized_ts == Some(snap_ts) {
+            self.cached_workloads = self.live_workloads.clone();
+            self.reconcile_selection();
             return;
         }
         let eval = evaluate(snap, self.lens);
         let groups = group_workloads(&snap.processes);
         self.cached_workloads = if historical {
-            self.last_stabilized_ts = None;
             classify_historical(groups, eval.pressure_context)
         } else {
             self.last_stabilized_ts = Some(snap_ts);
-            self.stabilizer.update(groups, eval.pressure_context)
+            let updated = self.stabilizer.update(groups, eval.pressure_context);
+            self.live_workloads.clone_from(&updated);
+            updated
         };
         self.reconcile_selection();
     }

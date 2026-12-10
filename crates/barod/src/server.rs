@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::fs::{self, DirBuilder};
@@ -25,7 +25,8 @@ use baro_core::types::{HostId, SystemSnapshot};
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
 
-const MAX_CONCURRENT_CLIENTS: usize = 64;
+const MAX_TCP_CLIENTS: usize = 64;
+const MAX_UNIX_CLIENTS: usize = 32;
 const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +38,7 @@ pub struct DaemonConfig {
     pub history_capacity: NonZeroUsize,
     pub preseed: Vec<SystemSnapshot>,
     pub max_backfill_batch_bytes: usize,
+    pub client_idle_timeout: Duration,
 }
 
 impl Default for DaemonConfig {
@@ -46,6 +48,7 @@ impl Default for DaemonConfig {
             history_capacity: NonZeroUsize::MIN.saturating_add(899),
             preseed: Vec::new(),
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            client_idle_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -62,24 +65,29 @@ struct DaemonShared {
     state: Mutex<DaemonState>,
     changed: Condvar,
     shutdown: AtomicBool,
-    active_clients: AtomicUsize,
+    active_tcp_clients: AtomicUsize,
+    active_unix_clients: AtomicUsize,
     tick_ms: u64,
     max_backfill_batch_bytes: usize,
+    client_idle_timeout: Duration,
 }
 
-struct ClientSlotGuard(Arc<DaemonShared>);
+struct ClientSlotGuard {
+    shared: Arc<DaemonShared>,
+    is_unix: bool,
+}
 
 impl ClientSlotGuard {
-    fn try_acquire(shared: Arc<DaemonShared>) -> Option<Self> {
-        let mut cur = shared.active_clients.load(Ordering::Acquire);
-        while cur < MAX_CONCURRENT_CLIENTS {
-            match shared.active_clients.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self(shared)),
+    fn try_acquire(shared: Arc<DaemonShared>, is_unix: bool) -> Option<Self> {
+        let (counter, limit) = if is_unix {
+            (&shared.active_unix_clients, MAX_UNIX_CLIENTS)
+        } else {
+            (&shared.active_tcp_clients, MAX_TCP_CLIENTS)
+        };
+        let mut cur = counter.load(Ordering::Acquire);
+        while cur < limit {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self { shared, is_unix }),
                 Err(observed) => cur = observed,
             }
         }
@@ -89,7 +97,12 @@ impl ClientSlotGuard {
 
 impl Drop for ClientSlotGuard {
     fn drop(&mut self) {
-        let _ = self.0.active_clients.fetch_sub(1, Ordering::AcqRel);
+        let counter = if self.is_unix {
+            &self.shared.active_unix_clients
+        } else {
+            &self.shared.active_tcp_clients
+        };
+        let _ = counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -133,9 +146,11 @@ impl DaemonServer {
             }),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
-            active_clients: AtomicUsize::new(0),
+            active_tcp_clients: AtomicUsize::new(0),
+            active_unix_clients: AtomicUsize::new(0),
             tick_ms,
             max_backfill_batch_bytes: config.max_backfill_batch_bytes,
+            client_idle_timeout: config.client_idle_timeout,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -226,7 +241,7 @@ impl DaemonServer {
     pub fn serve_stdio(&self) -> Result<(), ProtocolError> {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        serve_stream(stdin.lock(), stdout.lock(), &self.shared, false)
+        serve_stream(stdin.lock(), stdout.lock(), &self.shared, false, None)
     }
 }
 
@@ -317,7 +332,9 @@ fn request_shutdown(shared: &Arc<DaemonShared>) {
 }
 
 fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
-    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared)) else {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared), false) else {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = write_frame(
             &mut stream,
             &ServerMessage::Error {
@@ -333,11 +350,12 @@ fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
     let _ = writer.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
     let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
+    let idle = Some(shared.client_idle_timeout);
     let _ = thread::Builder::new()
         .name(String::from("barod-tcp-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, false);
+            let _ = serve_stream(stream, writer, &shared, false, idle);
         });
 }
 
@@ -346,13 +364,25 @@ fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        match fs::symlink_metadata(parent) {
+        match fs::metadata(parent) {
             Ok(meta) => {
-                if !meta.file_type().is_dir() {
+                if !meta.is_dir() {
                     return Err(io::Error::new(
                         ErrorKind::AlreadyExists,
                         format!("socket parent is not a directory: {}", parent.display()),
                     ));
+                }
+                if default_socket_path().parent() == Some(parent) {
+                    let sym = fs::symlink_metadata(parent)?;
+                    if !sym.file_type().is_dir() || (sym.permissions().mode() & 0o077) != 0 {
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!(
+                                "unsafe ownership or permissions on socket directory: {}",
+                                parent.display()
+                            ),
+                        ));
+                    }
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -403,7 +433,9 @@ fn accept_unix_loop(listener: &UnixListener, shared: &Arc<DaemonShared>) {
 
 #[cfg(unix)]
 fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
-    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared)) else {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared), true) else {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = write_frame(
             &mut stream,
             &ServerMessage::Error {
@@ -419,11 +451,12 @@ fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
     let _ = writer.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
     let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
+    let idle = Some(shared.client_idle_timeout);
     let _ = thread::Builder::new()
         .name(String::from("barod-unix-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, true);
+            let _ = serve_stream(stream, writer, &shared, true, idle);
         });
 }
 
@@ -432,16 +465,26 @@ fn serve_stream<R: Read, W: Write>(
     mut writer: W,
     shared: &Arc<DaemonShared>,
     allow_shutdown: bool,
+    idle_timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
+    let mut last_activity = Instant::now();
     while !shared.shutdown.load(Ordering::Acquire) {
         let req = match read_frame_bounded::<_, ClientRequest>(
             &mut reader,
             SERVER_MID_FRAME_TIMEOUT,
             Some(&shared.shutdown),
         ) {
-            Ok(Some(req)) => req,
+            Ok(Some(req)) => {
+                last_activity = Instant::now();
+                req
+            }
             Ok(None) => return Ok(()),
-            Err(ProtocolError::TimedOut) => continue,
+            Err(ProtocolError::TimedOut) => {
+                if idle_timeout.is_some_and(|limit| last_activity.elapsed() >= limit) {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(err) => return Err(err),
         };
         match req {
@@ -616,28 +659,33 @@ fn stream_subscription<W: Write>(
 #[cfg(unix)]
 pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
     let mut write_sock = read_sock.try_clone()?;
+    let stdout_lock = Arc::new(Mutex::new(()));
+    let in_stdout_lock = Arc::clone(&stdout_lock);
     let _in_thread = thread::Builder::new()
         .name(String::from("barod-stdio-in"))
         .spawn(move || {
+            use baro_core::protocol::read_frame;
             let mut stdin = io::stdin().lock();
-            let mut buf = [0_u8; 8192];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let Some(chunk) = buf.get(..n) else {
-                            break;
-                        };
-                        if write_sock.write_all(chunk).is_err() || write_sock.flush().is_err() {
-                            break;
-                        }
-                    }
+            while let Ok(Some(req)) = read_frame::<_, ClientRequest>(&mut stdin) {
+                if matches!(req, ClientRequest::Shutdown) {
+                    let _guard = in_stdout_lock.lock();
+                    let mut stdout = io::stdout().lock();
+                    let _ = write_frame(
+                        &mut stdout,
+                        &ServerMessage::Error {
+                            message: String::from("shutdown is disabled over stdio proxy"),
+                        },
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
+                if write_frame(&mut write_sock, &req).is_err() {
+                    break;
                 }
             }
             let _ = write_sock.shutdown(std::net::Shutdown::Write);
         })?;
 
-    let mut stdout = io::stdout().lock();
     let mut out_buf = [0_u8; 16384];
     loop {
         match read_sock.read(&mut out_buf) {
@@ -646,6 +694,8 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                 let Some(chunk) = out_buf.get(..n) else {
                     break;
                 };
+                let _guard = stdout_lock.lock();
+                let mut stdout = io::stdout().lock();
                 match stdout.write_all(chunk).and_then(|()| stdout.flush()) {
                     Ok(()) => {}
                     Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(()),

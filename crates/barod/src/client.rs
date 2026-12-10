@@ -23,6 +23,7 @@ use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const MID_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -271,12 +272,10 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
 // REASON(2026-12-10): `--autostart` spawns a detached sibling `barod` daemon on first TUI launch.
 #[allow(clippy::disallowed_types)]
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
-    let mut cmd = std::process::Command::new(bin);
-    #[cfg(unix)]
-    cmd.arg("--socket").arg(socket_path);
-    #[cfg(not(unix))]
-    let _ = socket_path;
-    cmd.stdin(Stdio::null())
+    std::process::Command::new(bin)
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1123,9 +1122,10 @@ fn stream_endpoint(
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
-    if let Err(err) = read_hello_with_timeout(stream, ctx.shutdown) {
-        return StreamOutcome::HandshakeFailed(err);
-    }
+    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown) {
+        Ok(ms) => ms,
+        Err(err) => return StreamOutcome::HandshakeFailed(err),
+    };
     *backoff_ms = 500;
 
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
@@ -1141,7 +1141,8 @@ fn stream_endpoint(
     let mut decoder = DeltaDecoder::new();
     let mut batch = Vec::new();
     loop {
-        match read_msg_with_timeout(stream, ctx.shutdown) {
+        let bf_deadline = Instant::now() + MID_FRAME_TIMEOUT;
+        match read_msg_with_deadline(stream, ctx.shutdown, Some(bf_deadline)) {
             Err(err) => return StreamOutcome::Disconnected(err),
             Ok(None) => {
                 return StreamOutcome::Disconnected(CollectError::Io(String::from(
@@ -1189,7 +1190,7 @@ fn stream_endpoint(
         return StreamOutcome::ChannelClosed;
     }
 
-    stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts)
+    stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts, tick_ms)
 }
 
 fn stream_live_ticks(
@@ -1198,9 +1199,12 @@ fn stream_live_ticks(
     status: &PeerStatus,
     decoder: &mut DeltaDecoder,
     last_seen_ts: &mut Option<u64>,
+    tick_ms: u64,
 ) -> StreamOutcome {
+    let live_idle_timeout = Duration::from_millis(tick_ms.saturating_mul(5).max(15_000));
     while !ctx.shutdown.load(Ordering::Acquire) {
-        let msg = match read_msg_with_timeout(stream, ctx.shutdown) {
+        let dl = Instant::now() + live_idle_timeout;
+        let msg = match read_msg_with_deadline(stream, ctx.shutdown, Some(dl)) {
             Ok(Some(msg)) => msg,
             Ok(None) => {
                 return StreamOutcome::Disconnected(CollectError::Io(String::from(
@@ -1245,34 +1249,44 @@ fn stream_live_ticks(
 fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
-) -> Result<(), CollectError> {
-    let Some(msg) = read_msg_with_timeout(stream, shutdown)? else {
+) -> Result<u64, CollectError> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let Some(msg) = read_msg_with_deadline(stream, shutdown, Some(deadline))? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };
     match msg {
         ServerMessage::Hello {
-            protocol_version, ..
+            protocol_version,
+            tick_ms,
+            ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 return Err(CollectError::Parse(format!(
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
                 )));
             }
-            Ok(())
+            Ok(tick_ms)
         }
         ServerMessage::Error { message } => Err(CollectError::Io(message)),
         _ => Err(CollectError::Parse(String::from("expected hello"))),
     }
 }
 
-fn read_msg_with_timeout(
+fn read_msg_with_deadline(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> Result<Option<ServerMessage>, CollectError> {
     while !shutdown.load(Ordering::Acquire) {
         match read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, Some(shutdown)) {
             Ok(msg) => return Ok(msg),
-            Err(ProtocolError::TimedOut) => {}
+            Err(ProtocolError::TimedOut) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+            }
             Err(err) => return Err(CollectError::Io(err.to_string())),
         }
     }
@@ -1286,5 +1300,56 @@ fn sleep_with_stop(duration: Duration, shutdown: &AtomicBool) {
         let chunk = step.min(duration.saturating_sub(elapsed));
         thread::sleep(chunk);
         elapsed += chunk;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    // REASON(2026-12-10): Unit test verifies ChildRegistry kill-before-join teardown against a hanging child process.
+    #[allow(clippy::disallowed_types)]
+    fn manager_drop_kills_registered_blocked_child_immediately() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let children: ChildRegistry = Arc::default();
+        if let Ok(mut list) = children.lock() {
+            list.push(Arc::clone(&slot));
+        }
+
+        let mut ssh_stream = BarodStream::Ssh(SshStream {
+            child: slot,
+            stdin,
+            stdout,
+        });
+        let handle = thread::spawn(move || {
+            let mut buf = [0_u8; 8];
+            let _ = ssh_stream.read(&mut buf);
+        });
+
+        let (_tx, rx) = mpsc::channel();
+        let manager = MultiHostManager {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            children,
+            handles: vec![handle],
+            rx,
+        };
+
+        let t0 = Instant::now();
+        drop(manager);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "MultiHostManager::drop stalled for {:?} with hanging child",
+            t0.elapsed()
+        );
     }
 }

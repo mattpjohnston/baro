@@ -1035,3 +1035,71 @@ fn protocol_edge_errors_and_chunked_backfill() {
     }
     assert_eq!(decoded_count, sim_frames.len());
 }
+
+#[test]
+fn protocol_mid_body_timeouts_and_oversized_chunk_rejection() {
+    // Complete 4-byte header arrives, then body stalls past deadline (read_exact_bounded).
+    let sample = ServerMessage::Pong {
+        nonce: 7,
+        server_ts_ms: 8,
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &sample).expect("write");
+    let hdr = wire.get(..4).expect("hdr").to_vec();
+    let partial_body = wire.get(4..5).expect("b0").to_vec();
+
+    let mut body_stall = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(hdr.clone()),
+            Ok(partial_body.clone()),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stall1")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stall2")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stall3")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stall4")),
+        ]),
+    };
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut body_stall, Duration::from_millis(12), None),
+        Err(ProtocolError::Io(_))
+    ));
+
+    // Mid-body WouldBlock exits immediately with TimedOut when shutdown flag is set.
+    let stop = AtomicBool::new(true);
+    let mut body_shutdown = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(hdr),
+            Ok(partial_body),
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "wait")),
+        ]),
+    };
+    assert_eq!(
+        read_frame_bounded::<_, ServerMessage>(
+            &mut body_shutdown,
+            Duration::from_secs(5),
+            Some(&stop),
+        ),
+        Err(ProtocolError::TimedOut)
+    );
+
+    // Single StreamFrame larger than MAX_FRAME_BYTES is rejected with FrameTooLarge.
+    let mut huge_snap = SimCollector::new(1).preseed_history(1).remove(0);
+    let long_cmd: Arc<str> = Arc::from("x".repeat(512));
+    huge_snap.processes = (1_u32..=9_000_u32)
+        .map(|raw| ProcessSample {
+            pid: Pid::new(raw).expect("pid"),
+            ppid: 1,
+            name: Arc::from("worker"),
+            cmdline: Arc::clone(&long_cmd),
+            cwd: None,
+            session_tag: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes(1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        })
+        .collect();
+    assert!(matches!(
+        chunk_backfill_frames(vec![StreamFrame::Full(Box::new(huge_snap))], 512 * 1024),
+        Err(ProtocolError::FrameTooLarge(_))
+    ));
+}

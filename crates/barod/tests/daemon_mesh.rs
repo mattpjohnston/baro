@@ -60,6 +60,7 @@ fn spawn_sim_tcp_server_with_batch(
             history_capacity: cap,
             preseed,
             max_backfill_batch_bytes,
+            client_idle_timeout: Duration::from_secs(10),
         },
     )?;
     let (addr, handle) = server.serve_tcp("127.0.0.1:0")?;
@@ -321,12 +322,22 @@ fn chunked_backfill_clock_stepback_and_tcp_shutdown_rejection() {
 
 #[test]
 fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
     let addr = listener.local_addr().expect("addr");
+    let stop_accept = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_accept);
     let accept_thread = std::thread::spawn(move || {
-        // Hold accepted connection open silently without replying until client disconnects.
+        // Hold accepted connection silently for >= 5s unless signaled to verify drop unblocks on its own.
         if let Ok((_sock, _peer)) = listener.accept() {
-            std::thread::sleep(Duration::from_millis(800));
+            let start = Instant::now();
+            while !thread_stop.load(AtomicOrdering::Acquire)
+                && start.elapsed() < Duration::from_secs(6)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     });
 
@@ -341,37 +352,145 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
     std::thread::sleep(Duration::from_millis(120));
     let drop_start = Instant::now();
     drop(manager);
+    let drop_elapsed = drop_start.elapsed();
+    stop_accept.store(true, AtomicOrdering::Release);
     assert!(
-        drop_start.elapsed() < Duration::from_secs(2),
-        "drop took {:?} against silent peer",
-        drop_start.elapsed()
+        drop_elapsed < Duration::from_secs(1),
+        "drop took {drop_elapsed:?} against silent 6s peer"
     );
     let _ = accept_thread.join();
 }
 
+#[test]
+fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+    let bh_addr = blackhole.local_addr().expect("addr");
+    let stop_bh = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_bh);
+    let bh_thread = std::thread::spawn(move || {
+        if let Ok((_sock, _peer)) = blackhole.accept() {
+            while !thread_stop.load(AtomicOrdering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+
+    let (server, live_addr, accept_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 15, "failover-live", 6).expect("spawn");
+    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+        label: HostId::new("failover-live").expect("id"),
+        endpoints: vec![
+            Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: bh_addr.port(),
+            },
+            Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: live_addr.port(),
+            },
+        ],
+    }]);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut got_backfill = false;
+    while Instant::now() < deadline && !got_backfill {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Backfill { frames, .. } = upd {
+                assert!(frames.len() >= 6);
+                got_backfill = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        got_backfill,
+        "failed to fail over past silent blackhole endpoint"
+    );
+
+    drop(manager);
+    stop_bh.store(true, AtomicOrdering::Release);
+    server.shutdown();
+    let _ = accept_h.join();
+    let _ = bh_thread.join();
+}
+
+#[test]
+fn idle_tcp_clients_expire_and_release_pool_cap() {
+    let mut sim = SimCollector::with_scenario(21, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(3);
+    let cap = NonZeroUsize::MIN.saturating_add(31);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 1_000,
+            history_capacity: cap,
+            preseed,
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            client_idle_timeout: Duration::from_millis(250),
+        },
+    )
+    .expect("spawn idle cap server");
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+
+    let mut idle_conns = Vec::with_capacity(64);
+    for _ in 0..64 {
+        idle_conns.push(std::net::TcpStream::connect(addr).expect("idle connect"));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+
+    // 65th TCP client is immediately rejected while all 64 slots are busy.
+    let mut rejected = std::net::TcpStream::connect(addr).expect("65th connect");
+    let _ = rejected.set_read_timeout(Some(Duration::from_secs(2)));
+    let err_msg =
+        read_frame_bounded::<_, ServerMessage>(&mut rejected, Duration::from_secs(2), None)
+            .expect("read rejection error");
+    assert!(matches!(err_msg, Some(ServerMessage::Error { .. })));
+    drop(rejected);
+
+    // Wait past client_idle_timeout (250ms) + socket read timeout (500ms); idle slots clear out.
+    std::thread::sleep(Duration::from_millis(950));
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+    let probe = probe_endpoints(&[ep]).expect("probe succeeds once idle clients expire");
+    assert!(probe.history_len >= 3);
+
+    drop(idle_conns);
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
 #[cfg(unix)]
 #[test]
-fn unix_socket_safety_and_stop_local_daemon_guards() {
-    use std::os::unix::fs::PermissionsExt;
+fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
 
     use barod::client::stop_local_daemon;
     use barod::server::pid_path_for_socket;
 
-    let sock_path = unique_sock_path("barod_guard");
-    let parent = sock_path.parent().expect("sock parent");
-    std::fs::create_dir_all(parent).expect("create parent");
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    let base_dir = unique_sock_path("barod_guard")
+        .parent()
+        .expect("sock parent")
+        .to_path_buf();
+    let sock_path = base_dir.join("barod.sock");
+    std::fs::create_dir_all(&base_dir).expect("create parent");
+    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
 
     // H3: Refuse non-socket path without deleting it, and leave pre-existing parent mode untouched.
     std::fs::write(&sock_path, b"keep-me").expect("regular file");
-    let (server, _tcp_addr, tcp_h) =
+    let (server, tcp_addr, tcp_h) =
         spawn_sim_tcp_server(SimScenario::MlDataloader, 3, "guard-box", 3).expect("spawn");
     let err = server
         .serve_unix(&sock_path)
         .expect_err("must reject regular file");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&sock_path).expect("intact"), b"keep-me");
-    let parent_mode = std::fs::metadata(parent)
+    let parent_mode = std::fs::metadata(&base_dir)
         .expect("meta")
         .permissions()
         .mode()
@@ -379,22 +498,47 @@ fn unix_socket_safety_and_stop_local_daemon_guards() {
     assert_eq!(parent_mode, 0o755);
     std::fs::remove_file(&sock_path).expect("rm regular file");
 
-    // H4: Reject pid 0 and stale pid files when no socket listens.
-    let pid_path = pid_path_for_socket(&sock_path);
-    std::fs::write(&pid_path, "0\n").expect("write pid 0");
-    assert!(stop_local_daemon(&sock_path).is_err());
-    std::fs::write(&pid_path, "999999\n").expect("stale pid");
-    assert!(stop_local_daemon(&sock_path).is_err());
+    // M2: Reject pid 0 when a live listener accepts and closes without ShutdownAck (exercises parse_nonzero_pid).
+    let pid_zero_sock = base_dir.join("pid_zero.sock");
+    let pid_zero_file = pid_path_for_socket(&pid_zero_sock);
+    std::fs::write(&pid_zero_file, "0\n").expect("write pid 0");
+    let zero_listener = UnixListener::bind(&pid_zero_sock).expect("bind silent listener");
+    let zero_accept = std::thread::spawn(move || {
+        let _ = zero_listener.accept();
+    });
+    let zero_err = stop_local_daemon(&pid_zero_sock).expect_err("pid 0 rejected");
+    assert_eq!(
+        zero_err.kind(),
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "").kind()
+    );
+    let _ = zero_accept.join();
+    let _ = std::fs::remove_file(&pid_zero_sock);
+    let _ = std::fs::remove_file(&pid_zero_file);
 
-    // Live unix socket writes atomic PID and shuts down cleanly via RPC.
-    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
-    let stopped_pid = stop_local_daemon(&sock_path).expect("stop live daemon via rpc");
+    // M1: Serving through a symlinked parent directory (macOS `/tmp -> private/tmp`) succeeds cleanly.
+    let link_parent = base_dir.join("sym_tmp");
+    let real_parent = base_dir.join("real_tmp");
+    std::fs::create_dir_all(&real_parent).expect("real parent");
+    symlink(&real_parent, &link_parent).expect("create symlink parent");
+    let sym_sock = link_parent.join("barod.sock");
+    let unix_h = server
+        .serve_unix(&sym_sock)
+        .expect("serve via symlink parent");
+
+    // H2: Saturate all 64 TCP slots, then confirm Unix admin stop_local_daemon still succeeds.
+    let mut tcp_conns = Vec::with_capacity(64);
+    for _ in 0..64 {
+        tcp_conns.push(std::net::TcpStream::connect(tcp_addr).expect("saturate tcp"));
+    }
+    let stopped_pid =
+        stop_local_daemon(&sym_sock).expect("unix stop succeeds despite TCP saturation");
     assert_eq!(stopped_pid, std::process::id());
+    drop(tcp_conns);
     let _ = unix_h.join();
     let _ = tcp_h.join();
-    assert!(!sock_path.exists());
-    assert!(!pid_path.exists());
-    let _ = std::fs::remove_dir_all(parent);
+    assert!(!sym_sock.exists());
+    assert!(!pid_path_for_socket(&sym_sock).exists());
+    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 #[cfg(unix)]
@@ -479,6 +623,59 @@ fn stdio_proxy_flushes_small_frames_and_exits_cleanly_without_spawning() {
     broken_srv.shutdown();
     let _ = broken_unix_h.join();
     let _ = broken_tcp_h.join();
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-10): Integration test invokes compiled barod --stdio binary to verify Shutdown RPC blocking.
+#[allow(clippy::disallowed_types)]
+fn stdio_proxy_blocks_remote_shutdown_request() {
+    use std::process::{Command, Stdio};
+
+    let sock_path = unique_sock_path("barod_stdio_shutdown_block");
+    let (server, _tcp_addr, tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 12, "stdio-sec", 3).expect("spawn");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn barod stdio");
+    let mut child_in = child.stdin.take().expect("stdin");
+    let mut child_out = child.stdout.take().expect("stdout");
+
+    // L2: ClientRequest::Shutdown must be rejected by stdio proxy and never shut down warm daemon.
+    write_frame(&mut child_in, &ClientRequest::Shutdown).expect("write shutdown");
+    let err_msg =
+        read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(3), None)
+            .expect("read shutdown rejection");
+    assert!(matches!(err_msg, Some(ServerMessage::Error { .. })));
+
+    // Subsequent Ping through the same proxy confirms stream and warm daemon remain healthy.
+    write_frame(&mut child_in, &ClientRequest::Ping { nonce: 5150 }).expect("write ping");
+    let pong = read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(3), None)
+        .expect("read pong");
+    assert!(matches!(
+        pong,
+        Some(ServerMessage::Pong { nonce: 5150, .. })
+    ));
+
+    drop(child_in);
+    let _ = child.wait();
+    let probe = probe_endpoints(&[Endpoint::Unix(sock_path.clone())]).expect("daemon still live");
+    assert!(probe.history_len >= 3);
+
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
     if let Some(parent) = sock_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
     }

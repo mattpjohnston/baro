@@ -1578,9 +1578,17 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
         return;
     }
 
-    let empty = Paragraph::new("Collecting initial telemetry...")
-        .style(Style::default().fg(palette.text_secondary));
-    frame.render_widget(empty, area);
+    let mut lines = vec![Line::from(Span::styled(
+        "Collecting initial telemetry...",
+        Style::default().fg(palette.text_secondary),
+    ))];
+    if let Some(err) = &state.last_poll_error {
+        lines.push(Line::from(Span::styled(
+            truncate(err, usize::from(area.width).saturating_sub(1)),
+            Style::default().fg(palette.pressure),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_host_switcher(

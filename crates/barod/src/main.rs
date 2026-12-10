@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use baro_collectors::NativeCollector;
-use baro_core::protocol::MAX_BACKFILL_BATCH_BYTES;
 use baro_core::sim::{SimCollector, SimScenario};
 use barod::server::{DaemonConfig, DaemonServer};
 use clap::{Parser, ValueEnum};
@@ -106,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick_ms: cli.tick_ms.max(50),
             history_capacity: capacity,
             preseed,
-            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            ..DaemonConfig::default()
         };
         DaemonServer::spawn(sim, config)?
     } else {
@@ -114,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick_ms: cli.tick_ms.max(50),
             history_capacity: capacity,
             preseed: Vec::new(),
-            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            ..DaemonConfig::default()
         };
         DaemonServer::spawn(NativeCollector::new(), config)?
     };

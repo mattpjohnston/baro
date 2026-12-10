@@ -689,6 +689,13 @@ fn empty_reconnecting_peer_ignores_filter_shows_error_and_ignores_h_repeat() {
     );
     assert_eq!(state.input_mode, InputMode::Normal);
 
+    // L4(c): Single-host empty state also surfaces last_poll_error cleanly.
+    let mut single_empty = AppState::new(ThemeKind::Dark);
+    single_empty.last_poll_error = Some(String::from("collector startup timeout"));
+    let single_rendered = render_to_string(&single_empty, 80, 24);
+    assert!(single_rendered.contains("Collecting initial telemetry"));
+    assert!(single_rendered.contains("collector startup timeout"));
+
     // L2: Initial `h` Press opens HostSwitcher; held `h` Repeat must not close it cleanly.
     assert_eq!(
         state.handle_key(key_press(KeyCode::Char('h'))),
@@ -707,6 +714,8 @@ fn empty_reconnecting_peer_ignores_filter_shows_error_and_ignores_h_repeat() {
 
 #[test]
 fn backfill_and_rapid_host_switching_isolate_scrub_and_hysteresis() {
+    use std::sync::Arc;
+
     let mut state = AppState::with_peers(
         vec![
             (HostId::new("peer-0").expect("p0"), PeerStatus::Local),
@@ -715,50 +724,102 @@ fn backfill_and_rapid_host_switching_isolate_scrub_and_hysteresis() {
         0,
         ThemePalette::from_kind(ThemeKind::Dark),
     );
-    let mut frames0 = seed_labeled_peer_frames(11, SimScenario::MlDataloader, "peer-0", 10);
-    // Boost CPU on only the very last frame to confirm hysteresis stays single-tick after backfill + Tab cycles.
-    if let Some(last) = frames0.last_mut()
-        && let Some(p0) = last.processes.first_mut()
-    {
-        p0.cpu_pct = baro_core::types::NonNegF32::new(260.0);
-    }
-    state.apply_peer_update(PeerUpdate::Backfill {
-        host_idx: 0,
-        frames: frames0,
-        status: PeerStatus::Local,
-    });
-    let buckets_before: Vec<_> = state
-        .display_workloads()
-        .into_iter()
-        .map(|w| (w.group.id.clone(), w.bucket))
-        .collect();
 
+    // Build a realistic baseline frame with one idle worker process so initial bucket is Idle.
+    let mut base = seed_labeled_peer_frames(11, SimScenario::MlDataloader, "peer-0", 1).remove(0);
+    base.timestamp_ms = 1_000;
+    base.cpu.psi = None;
+    base.cpu.irq_psi = None;
+    base.cpu.total_pct = Percent::new(10.0);
+    base.memory.psi = None;
+    base.storage.psi = None;
+    base.processes = vec![baro_core::types::ProcessSample {
+        pid: baro_core::types::Pid::new(42).expect("pid"),
+        ppid: 1,
+        name: Arc::from("trainer"),
+        cmdline: Arc::from("trainer --step"),
+        cwd: Some(Arc::from("/tmp")),
+        session_tag: None,
+        cpu_pct: baro_core::types::NonNegF32::ZERO,
+        rss: baro_core::types::Bytes(64_000_000),
+        vram: baro_core::types::Bytes(0),
+        io_bytes_per_sec: 0,
+    }];
+    state.push_peer_snapshot(0, base.clone());
+    assert_eq!(
+        state.display_workloads().first().expect("wl").bucket,
+        AttentionBucket::Idle
+    );
+
+    // Seed peer-1 with separate frames.
     state.apply_peer_update(PeerUpdate::Backfill {
         host_idx: 1,
         frames: seed_labeled_peer_frames(29, SimScenario::AgentsMemory, "peer-1", 10),
         status: PeerStatus::Local,
     });
 
-    // Scrub peer 1 back and leave peer 0 live; isolate PlaybackMode::Scrubbed cleanly.
+    // Push 1 pressured tick -> enters pending Pressured (count = 1), NOT yet promoted!
+    let mut spike1 = base.clone();
+    spike1.timestamp_ms = 2_000;
+    spike1.cpu.psi = Some(baro_core::types::PsiMetric::new(
+        Percent::new(35.0),
+        Percent::ZERO,
+    ));
+    spike1.cpu.total_pct = Percent::new(98.0);
+    if let Some(p0) = spike1.processes.first_mut() {
+        p0.cpu_pct = baro_core::types::NonNegF32::new(260.0);
+    }
+    state.push_peer_snapshot(0, spike1.clone());
+    assert_ne!(
+        state.display_workloads().first().expect("wl1").bucket,
+        AttentionBucket::Pressured,
+        "1 pressured tick must stay pending behind hysteresis"
+    );
+
+    // Scrub peer 1 back and leave peer 0 live; rapid Tab cycles + scrub->live on peer 0 must NOT promote!
     state.handle_key(key_press(KeyCode::Tab));
     assert_eq!(state.active_host_index(), 1);
     state.handle_key(key_press(KeyCode::Char('[')));
     assert!(state.is_scrubbed());
 
-    // Rapid Tab cycles must never promote peer-0 workloads from repeated calls on unchanged snapshot.
     for _ in 0..6 {
         state.handle_key(key_press(KeyCode::Tab));
         assert_eq!(state.active_host_index(), 0);
         assert!(!state.is_scrubbed());
+        assert_ne!(
+            state
+                .display_workloads()
+                .first()
+                .expect("still pending")
+                .bucket,
+            AttentionBucket::Pressured
+        );
         state.handle_key(key_press(KeyCode::Tab));
         assert_eq!(state.active_host_index(), 1);
         assert!(state.is_scrubbed());
     }
+
+    // L1: Scrubbing back and returning to live on peer 0 without a new snapshot also must NOT step hysteresis!
     state.handle_key(key_press(KeyCode::Tab));
-    let buckets_after: Vec<_> = state
-        .display_workloads()
-        .into_iter()
-        .map(|w| (w.group.id.clone(), w.bucket))
-        .collect();
-    assert_eq!(buckets_before, buckets_after);
+    state.handle_key(key_press(KeyCode::Char('[')));
+    assert!(state.is_scrubbed());
+    state.handle_key(key_press(KeyCode::Char('l')));
+    assert!(!state.is_scrubbed());
+    assert_ne!(
+        state
+            .display_workloads()
+            .first()
+            .expect("after scrub return")
+            .bucket,
+        AttentionBucket::Pressured
+    );
+
+    // One genuinely new pressured tick now fulfills 2-tick hysteresis and promotes to Pressured.
+    let mut spike2 = spike1;
+    spike2.timestamp_ms = 3_000;
+    state.push_peer_snapshot(0, spike2);
+    assert_eq!(
+        state.display_workloads().first().expect("promoted").bucket,
+        AttentionBucket::Pressured
+    );
 }
