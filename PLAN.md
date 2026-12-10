@@ -21,23 +21,24 @@ baro/
 - **Normalized Snapshot Schema (`SystemSnapshot`):** Typed, allocation-lean structs for host metadata, CPU (aggregate + per-core/cluster), Memory (active, cached, wired, compressed, swap, pageouts, OS pressure), GPU/Accelerators (compute %, VRAM, power, temp, clocks, throttle flags, ECC, per-PID VRAM/engine ms), Frame Pacing (frametime, GPU Busy, 1%/0.1% lows), Storage I/O, Network, and raw Process records.
 - **Lock-free Ring Buffer (`HistoryStore`):** Pre-allocated circular buffer storing 5–15 minutes of 1 Hz snapshots (`300`–`900` frames) in a few megabytes of RAM, enabling zero-copy time-travel scrubbing (`Space`, `[` / `]`, or GUI drag).
 - **Workload & Process-Tree Grouper:** Collapses flat PIDs into logical workloads by parent session, generic pane/session metadata (`session_tag` from `BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, or `REX_BLOCK`), working directory (`cwd`), or cgroup/container. Maintains anti-jitter hysteresis and state classification (`Pressured`, `Active`, `Idle`).
-- **Lens & Anomaly Evaluator:** Computes Brendan Gregg USE states, Linux dataloader-starvation rules (`GPU util dip` + `CPU/IO PSI rise`), macOS swap-thrashing alerts, and Windows CPU-bound vs. GPU-bound frame-time deltas.
+- **Lens & Anomaly Evaluator:** Computes Brendan Gregg USE states, cross-platform dataloader-starvation rules (`GPU util dip` + host CPU/IO/storage pressure rise), swap/memory-pressure thrashing alerts, and CPU-bound vs. GPU-bound frame-time deltas across all three operating systems.
 
 #### `crates/baro-collectors`
-OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a clean `Collector` trait so downstream crates compile cleanly anywhere:
+OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a clean `Collector` trait so downstream crates compile cleanly and power all four lenses (`Auto`, `Agents`, `ML & Compute`, `Gaming`) anywhere:
 - **Linux (`target_os = "linux"`):**
   - Direct `/proc` parsing (`/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/proc/<pid>/*`) with reused scratch buffers—zero subprocess spawning.
-  - `/proc/pressure/{cpu,memory,io,irq}` for kernel PSI (`some` / `full` avg10/avg60/avg300).
+  - `/proc/pressure/{cpu,memory,io,irq}` for kernel PSI (`some` / `full` avg10/avg60/avg300) and `session_tag` / `cwd` / cgroup agent tree rollups.
   - **AMD / Intel GPUs without root:** Direct DRM `fdinfo` (`/proc/<pid>/fdinfo/<fd>`) for per-process engine time & VRAM, plus `sysfs` (`drm/card*/device/*`, `gpu_metrics`) and `hwmon` for edge/junction temps, power, clocks, and fans.
   - **NVIDIA GPUs:** `nvml-wrapper` with dynamic `libnvidia-ml.so` loading so binaries run identically on machines without NVIDIA drivers.
+  - **Frame Pacing (`FrameMetrics`):** Opt-in lightweight Vulkan/OpenGL present-timing layer (`baro-frame-layer` / MangoHud-compatible shm/pipe using `vkQueuePresentKHR`, `VK_EXT_present_timing`, and Wayland `wp_presentation`) delivering `Frametime`, `GPU Busy`, and `1%` lows to Gaming Lens identically on Linux.
 - **macOS (`target_os = "macos"`):**
-  - **Sudoless Apple Silicon telemetry:** `macmon` / `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` for P-core/E-core cluster frequencies and residency, GPU & ANE wattage, DRAM bandwidth, fan RPM, and die temperatures without `sudo`.
+  - **Sudoless Apple Silicon telemetry:** `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` for P-core/E-core cluster frequencies and residency, GPU & ANE wattage, DRAM bandwidth, fan RPM, and die temperatures without `sudo`.
   - **Real Memory Pressure:** `mach` `vm_statistics64` for active, wired, compressed RAM, swap usage, pageout velocity, and kernel memory pressure level.
-  - **Process Trees & Footprints:** `libproc` (`proc_pidinfo`, `proc_pid_rusage`) for true `ri_phys_footprint`, parent PID chain, working directory (`cwd`), and open FD/socket counts.
+  - **Process Trees, Compute & Frame Pacing:** `libproc` (`proc_pidinfo`, `proc_pid_rusage`) for true `ri_phys_footprint`, parent PID chain, working directory (`cwd`), and open FD/socket counts, paired with zero-TCC `IOAccelerator` `AppUsage` (`accumulatedGPUTime` / `lastSubmittedTime`) + opt-in Metal drawable/HUD pacing for ML & Compute and Gaming lenses without triggering Screen Recording permissions.
 - **Windows (`target_os = "windows"`):**
-  - **Frame Pacing & Gaming Telemetry:** Intel `PresentMonAPI2` SDK via FFI (`libloading` over `PresentMonAPI2Loader.dll` / `PresentMonAPI2.dll`) for per-frame `Frametime (ms)`, `GPU Busy (ms)`, sliding-window `1%` & `0.1%` lows, and GPU sensor telemetry.
-  - **Fallbacks & Hardware:** DXGI / `D3DKMT` + dynamically loaded `nvml-wrapper` when PresentMon Service is absent.
-  - **System & Processes:** Win32 / PDH APIs (`GetSystemTimes`, `GlobalMemoryStatusEx`, process snapshots, disk/network counters).
+  - **Frame Pacing & Gaming Telemetry:** Intel `PresentMonAPI2` SDK via FFI (`libloading` over `PresentMonAPI2Loader.dll` / `PresentMonAPI2.dll`) for per-frame `Frametime (ms)`, `GPU Busy (ms)`, and sliding-window `1%` lows.
+  - **Compute, Fallbacks & Hardware:** DXGI / `D3DKMT` + dynamically loaded `nvml-wrapper` for per-process VRAM/utilization across ML & Compute and Gaming fallbacks.
+  - **System & Agent Trees:** Win32 / Job Object / PDH APIs (`GetSystemTimes`, `GlobalMemoryStatusEx`, process snapshots, `WorkingSetPrivate`, commit pressure, disk/network counters) powering Agents and Auto lenses.
 
 #### `crates/baro-tui`
 - Built on **`Ratatui`** + **`crossterm`** with differential cell rendering (fast over SSH and local terminals).
@@ -48,7 +49,7 @@ OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a
 #### `crates/baro-gui`
 - Built on standalone **`GPUI`** (`gpui.rs`, Apache-2.0) and **`GPUI Kit`** (`gpui-component` for virtualized `DataTable`, GPU-rendered line/area charts, and command palette).
 - Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps.
-- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty theme import, a global-hotkey **Quick-Glance floating layer**, and a translucent click-through Gaming HUD overlay window on Windows.
+- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty theme import, a global-hotkey **Quick-Glance floating layer**, and the **cross-platform translucent click-through Gaming HUD overlay** (Wayland `zwlr_layer_shell_v1` / X11 shape on Linux, `NSPanel` with `ignoresMouseEvents` on macOS, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` on Windows).
 
 #### `crates/barod` & Cross-Host Transport
 Like Rex, `baro` treats localhost and remote machines identically through a unified **`HostSource`** trait in `baro-core`, backed by `barod` (the always-on collector and history daemon):
@@ -106,19 +107,18 @@ A system monitor must never measurably perturb the workloads it observes:
 - Build `baro-tui` with the calm borderless theme, Ghostty-compatible theme file importer (`--theme-file`), responsive breakpoints, `Auto`, `Agents`, `ML & Compute`, and `Gaming` lenses, `Space` / `[` / `]` time-travel scrubbing, and generic multiplexer/terminal `session_tag` grouping.
 - **Verification (Live on Local Linux Box):** Run on the local **AMD Ryzen 7 5800X3D + Radeon RX 6800 / 6800 XT / 6900 XT** workstation under synthetic CPU, disk I/O, and GPU compute loads; confirm real PSI readings, AMD GPU VRAM/power/junction temps, per-process DRM attribution, and `< 0.5%` CPU / `< 15 MB` RSS overhead.
 
-### M2 — `GPUI` Native Desktop App
-- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, and `Cmd/Ctrl+K` command palette.
-- **Verification:** Launch natively via Vulkan on Linux (Wayland/X11); verify smooth 120 fps scrubbing, hover-freeze behavior, resize responsiveness, and `< 40 MB` RSS.
+### M2 — `GPUI` Native Desktop App & Cross-Platform HUD Overlay
+- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, `Cmd/Ctrl+K` command palette, and the **cross-platform click-through Gaming HUD overlay** (`Ctrl/Cmd+Shift+O`) supporting Wayland/X11, macOS `NSPanel`, and Windows topmost layered windows.
+- **Verification:** Launch natively via Vulkan on Linux (Wayland/X11) and verify smooth 120 fps scrubbing, hover-freeze behavior, resize responsiveness, click-through overlay toggle, and `< 40 MB` RSS.
 
-### M3 — macOS Collector & Agents Lens
-- Implement sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` + `vm_statistics64` + `libproc` collectors on macOS.
-- Enable the **Agents Lens** (P/E cluster + GPU + ANE watts, compressed/pageout memory pressure, session/`cwd`/pane-tag process-tree rollups, one-key kill-tree).
-- **Verification:** Test on Apple Silicon MacBook running 10–15 concurrent coding agent trees; verify zero `sudo` prompts, accurate `phys_footprint` sums, and Metal GPUI rendering.
+### M3 — macOS Collector (Full Lens Parity)
+- Implement sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` + `vm_statistics64` + `libproc` + `IOAccelerator` `AppUsage` collectors on macOS powering **Agents**, **ML & Compute** (Metal GPU + ANE + Unified Memory), and **Gaming** (opt-in Metal frame pacing without triggering Screen Recording permissions).
+- **Verification:** Test on Apple Silicon MacBook running 10–15 concurrent coding agent trees, MLX/Metal compute workloads, and Metal gaming; verify zero `sudo` or Screen Recording prompts, accurate `phys_footprint` sums, all 4 lenses working identically, and Metal GPUI + `NSPanel` HUD rendering.
 
-### M4 — Windows Collector, Gaming Lens & Cross-Host Mesh (`barod`)
-- Implement Windows Win32/PDH + DXGI/`nvml-wrapper` + `PresentMonAPI2` FFI collector and **Gaming Lens** (`Frametime`, `GPU Busy`, `1%` / `0.1%` lows, hotspot thermals, throttle flags, translucent click-through HUD overlay).
+### M4 — Windows Collector, Linux Frame-Pacing Provider & Cross-Host Mesh (`barod`)
+- Implement Windows Win32/Job Object/PDH + DXGI/`nvml-wrapper` + `PresentMonAPI2` FFI collector covering all 4 lenses (`Auto`, `Agents`, `ML & Compute`, `Gaming`), plus the opt-in Linux Vulkan/OpenGL present-timing provider (`baro-frame-layer` / MangoHud-compatible shm stream) for live Gaming `FrameMetrics` parity on Linux.
 - Implement `barod` delta streaming + `RequestBackfill` over SSH stdio (`barod --stdio`) and Tailscale/QUIC, wiring live peer background streams into the GUI left rail and TUI host switcher.
-- **Verification:** Test on Windows gaming PC during live DirectX/Vulkan workloads; stream `linux-ml` + `win-gaming` simultaneously into the MacBook GPUI rail and confirm `< 8 ms` instant host switching and zero-gap reconnect backfill.
+- **Verification:** Test on Windows gaming PC during live DirectX/Vulkan workloads and Linux during live Vulkan/Steam play; stream `linux-ml` + `win-gaming` + `mbp-m4` simultaneously into any host UI and confirm `< 8 ms` instant host switching and zero-gap reconnect backfill.
 
 ---
 
@@ -127,6 +127,7 @@ A system monitor must never measurably perturb the workloads it observes:
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
 | **`GPUI` pre-1.0 API churn** | Upstream `gpui.rs` / `gpui-component` breaking changes during active development | Pin exact crate revisions in `Cargo.lock` / workspace deps, and isolate all GPUI types inside `crates/baro-gui` behind pure view-model structs exported by `baro-core`. |
-| **macOS private `IOReport` symbol shifts** | OS updates can rename or hide `AppleCLPC` channel IDs or private `dyld` symbols | Resolve symbols dynamically with defensive bounds checks; fall back gracefully to public `mach` (`vm_statistics64`, `host_processor_info`) and `IOKit` sensors so Baro never panics or demands `sudo`. |
-| **Windows `PresentMonService` absence** | Target machine may not have Intel PresentMon Service installed or running | Load `PresentMonAPI2Loader.dll` dynamically via `libloading`; when unavailable, fall back cleanly to DXGI/D3DKMT + `nvml-wrapper` + PDH and clearly surface `"PresentMon unavailable (install service for frametime / GPU Busy)"` in the UI. |
-| **Multi-platform build dependencies** | Compiling OS-specific FFI (`IOReport`, `PresentMon`, `drm`) breaking cross-platform builds | Strictly gate each backend module with `#[cfg(target_os = "...")]` and zero compile-time C SDK links for optional vendor libraries (always dynamic `libloading`). |
+| **macOS private `IOReport` / `IOAccelerator` shifts & TCC prompts** | OS updates can rename channels, while capture APIs trigger Screen Recording prompts | Resolve `IOReport` and `IOAccelerator` symbols dynamically with defensive bounds checks; avoid `CGDisplayStream` by default in favor of zero-TCC `IOAccelerator` `AppUsage` + `IOReport` / Metal diagnostics, falling back cleanly to public `mach` and `IOKit`. |
+| **Linux & Windows external frame-pacing provider availability** | Games launched without `baro-frame-layer` on Linux or `PresentMonService` on Windows lack external present events | Dynamically probe `PresentMonAPI2Loader.dll` (falling back to DXGI/`D3DKMT` + `nvml-wrapper` on Windows) and the opt-in Linux present-timing shm/pipe (falling back to DRM `fdinfo` + calm `"Waiting for active frame stream"` status row when absent). |
+| **Click-through overlay differences across compositors** | Wayland compositors without `zwlr_layer_shell_v1` restrict positioning and click-through input masks | Detect compositor capability at runtime: use layer-shell empty input region on Wayland (`zwlr_layer_shell_v1`), XShape + `_NET_WM_STATE_ABOVE` on X11, `NSPanel` (`ignoresMouseEvents`) on macOS, and `WS_EX_TRANSPARENT \| WS_EX_TOPMOST` on Windows, falling back to non-activating floating mode when compositors disallow click-through. |
+| **Multi-platform build dependencies** | Compiling OS-specific FFI (`IOReport`, `PresentMon`, `drm`, `wayland-client`) breaking cross-platform builds | Strictly gate each backend module with `#[cfg(target_os = "...")]` and zero compile-time C SDK links for optional vendor libraries (always dynamic `libloading`). |

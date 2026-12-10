@@ -1631,7 +1631,7 @@
       </div>
     </section>
 
-    <!-- VIEW 3: WINDOWS GAMING HUD -->
+    <!-- VIEW 3: CROSS-PLATFORM GAMING HUD -->
     <section class="view-panel" id="view-hud" hidden>
       <div class="hud-stage">
         <div class="hud-overlay" id="hudOverlay" data-corner="left">
@@ -1647,7 +1647,7 @@
         </div>
 
         <div class="hud-scene-center">
-          <p style="margin:0;">Translucent click-through GPUI overlay on Windows (Intel PresentMonAPI2 + DX12). Stays out of the way until frame pacing or thermals cross threshold.</p>
+          <p style="margin:0;">Translucent click-through GPUI overlay across Windows, Linux, and macOS. Stays out of the way until frame pacing or thermals cross threshold.</p>
           <div class="hud-scene-controls">
             <button type="button" class="hud-btn" id="hudStutterBtn">Simulate CPU-bound stutter</button>
             <button type="button" class="hud-btn" id="hudCornerBtn">Toggle corner (Left / Right)</button>
@@ -1655,8 +1655,8 @@
         </div>
 
         <div style="font-family: var(--font-mono); font-size: 11px; color: #7C8594; display: flex; justify-content: space-between;">
-          <span>Ctrl+Shift+O toggles click-through overlay</span>
-          <span>PresentMonAPI2 stream at 10 Hz</span>
+          <span>Ctrl/Cmd+Shift+O toggles click-through overlay</span>
+          <span>PresentMonAPI2 / Vulkan layer / Metal stream at 10 Hz</span>
         </div>
       </div>
     </section>

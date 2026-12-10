@@ -154,6 +154,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
 
     state.lens = Lens::Gaming;
     let post_exit = render_to_string(&state, 110, 32);
+    assert!(post_exit.contains("Waiting for active frame stream"));
     let post_exit_ribbon = post_exit
         .lines()
         .find(|line| line.starts_with(" GPU "))
@@ -174,6 +175,18 @@ fn tui_renders_gaming_lens_and_all_themes() {
         .find(|line| line.starts_with(" GPU "))
         .expect("ML post-exit GPU ribbon row");
     assert_eq!(post_exit_ribbon, ml_post_exit_ribbon);
+
+    // Agents Lens displays Anon working set instead of "Comp --" when compressed RAM is absent (Linux/Windows).
+    let mut linux_agents = SimCollector::with_scenario(2, SimScenario::AgentsMemory)
+        .preseed_history(1)
+        .remove(0);
+    linux_agents.memory.compressed = None;
+    let mut agent_state =
+        AppState::with_history(vec![linux_agents], ThemePalette::from_kind(ThemeKind::Dark));
+    agent_state.lens = Lens::Agents;
+    let agents_view = render_to_string(&agent_state, 110, 32);
+    assert!(agents_view.contains("Anon "));
+    assert!(!agents_view.contains("Comp --"));
 }
 
 #[test]

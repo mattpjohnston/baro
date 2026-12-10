@@ -8,8 +8,8 @@ use unicode_width::UnicodeWidthChar;
 use baro_core::history::HistoryStore;
 use baro_core::lens::{EvaluatedView, evaluate_gpu_health, evaluate_subsystems};
 use baro_core::types::{
-    AttentionBucket, Bytes, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts,
-    format_rate, format_uptime,
+    AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts, format_rate,
+    format_uptime,
 };
 use baro_core::workloads::StabilizedWorkload;
 
@@ -261,7 +261,7 @@ fn render_narrow(
 }
 
 fn subsystem_line_count(snap: &SystemSnapshot, eval: &EvaluatedView, is_full: bool) -> u16 {
-    let frame_row = u16::from(eval.effective_lens == Lens::Gaming && snap.frame.is_some());
+    let frame_row = u16::from(eval.effective_lens == Lens::Gaming);
     let gpu_rows = if is_full && snap.gpus.len() > 1 {
         snap.gpus.len().min(3) as u16
     } else {
@@ -666,15 +666,21 @@ fn render_subsystems(
         ))
     );
     let mem_ctx = if eval.effective_lens == Lens::Agents {
-        let comp = snap
-            .memory
-            .compressed
-            .map_or_else(|| String::from("--"), Bytes::format_compact);
-        format!(
-            "Used {:.0}%  Comp {comp}  Swap {}",
-            snap.memory.used_pct.value(),
-            snap.memory.swap_used.format_compact()
-        )
+        if let Some(comp) = snap.memory.compressed {
+            format!(
+                "Used {:.0}%  Comp {}  Swap {}",
+                snap.memory.used_pct.value(),
+                comp.format_compact(),
+                snap.memory.swap_used.format_compact()
+            )
+        } else {
+            format!(
+                "Used {:.0}%  Anon {}  Swap {}",
+                snap.memory.used_pct.value(),
+                snap.memory.active_anon.format_compact(),
+                snap.memory.swap_used.format_compact()
+            )
+        }
     } else {
         format!(
             "Used {:.0}%  Anon {}  Cache {}  Swap {}",
@@ -737,33 +743,45 @@ fn append_frametime_row(
     if eval.effective_lens != Lens::Gaming {
         return;
     }
-    let Some(f) = &snap.frame else {
-        return;
-    };
     let spark_len = if is_full { 10 } else { 8 };
     let ft_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.frame.as_ref().map_or(0.0, |fr| {
             ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0)
         })
     });
-    let ft_ctx = format!(
-        "1% low {:.0} fps  GPU busy {:.1}ms  {}",
-        f.one_pct_low_fps.value(),
-        f.gpu_busy_ms.value(),
-        f.target_name
-    );
-    lines.push(subsystem_line(
-        &SubsystemRow {
-            name: "Frametime",
-            pct: ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
-            val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
-            state: eval.subsystems.gpu,
-            spark: &ft_spark,
-            context: &ft_ctx,
-            is_full,
-        },
-        palette,
-    ));
+    if let Some(f) = &snap.frame {
+        let ft_ctx = format!(
+            "1% low {:.0} fps  GPU busy {:.1}ms  {}",
+            f.one_pct_low_fps.value(),
+            f.gpu_busy_ms.value(),
+            f.target_name
+        );
+        lines.push(subsystem_line(
+            &SubsystemRow {
+                name: "Frametime",
+                pct: ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
+                val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
+                state: eval.subsystems.gpu,
+                spark: &ft_spark,
+                context: &ft_ctx,
+                is_full,
+            },
+            palette,
+        ));
+    } else {
+        lines.push(subsystem_line(
+            &SubsystemRow {
+                name: "Frametime",
+                pct: 0.0,
+                val_label: "    --",
+                state: HealthState::Healthy,
+                spark: &ft_spark,
+                context: "Waiting for active frame stream",
+                is_full,
+            },
+            palette,
+        ));
+    }
 }
 
 fn append_io_net_rows(

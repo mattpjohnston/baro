@@ -29,10 +29,9 @@ Baro's information architecture is built on four established engineering and vis
 ### 1. Brendan Gregg's USE Method + OS Pressure Signals
 For every primary hardware subsystem (**CPU**, **Memory**, **GPU/Compute**, **Storage I/O**, **Network**), Baro pairs three orthogonal signals:
 - **Utilization:** Fraction of capacity actively busy.
-- **Saturation / Pressure:** Time work spent *waiting* in a queue or stalled on a resource:
-  - *Linux:* `/proc/pressure/{cpu,memory,io,irq}` (`some` and `full` stall percentages over 10s / 60s / 300s).
-  - *macOS:* Kernel `memory_pressure` level, compressed memory ratio, and swap pageout velocity.
-  - *Windows:* PresentMon `GPU Busy (ms)` compared directly against total `Frametime (ms)` to prove CPU-bound vs. GPU-bound frame stalls.
+- **Saturation / Pressure:** Time work spent *waiting* in a queue or stalled on a resource across every lens and platform:
+  - *CPU / Memory / I/O:* Linux `/proc/pressure/{cpu,memory,io,irq}` (`some` / `full` over 10s / 60s / 300s), macOS kernel `memory_pressure` / compressed ratio / pageout velocity, Windows commit/pagefile pressure + PDH disk/processor queues.
+  - *Frame Pacing (`Frametime` vs. `GPU Busy`):* Windows (`PresentMonAPI2`), Linux (Vulkan/OpenGL present-timing layer via `VK_EXT_present_timing` / Wayland `wp_presentation`), and macOS (`IOAccelerator` GPU time + Metal drawable/HUD pacing). Comparing total `Frametime (ms)` against `GPU Busy (ms)` proves CPU-bound vs. GPU-bound frame stalls identically everywhere.
 - **Errors & Throttling:** Dropped frames, thermal/power/voltage throttle flags (`THM`, `PWR`, `VREL`), ECC errors, TCP retransmits, or OOM proximity.
 
 ### 2. Edward Tufte & Stephen Few (Information Density Without Noise)
@@ -222,28 +221,39 @@ I/O   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▆▄▂�
 
 ## 7. Adaptive Workload Lenses (Detailed Specification)
 
-The outer frame, navigation keys, and calm typography never change. Switching lenses (`1`–`4`, or automatic detection in `Auto`) swaps the middle subsystem telemetry and workload columns to answer the exact bottleneck question for that workload.
+Every lens (`1` Auto, `2` Agents, `3` ML & Compute, `4` Gaming) and every view (including the click-through Gaming HUD overlay and Detail Inspector) is **cross-platform with identical features and layout across Windows, Linux, and macOS**.
+
+The outer frame, navigation keys, and calm typography never change. Switching lenses (`1`–`4`, or automatic detection in `Auto`) swaps the middle subsystem telemetry and workload columns to answer the exact bottleneck question for that workload, regardless of which OS host you are viewing.
 
 ### Lens 1: Auto / General
-- **When active:** Default everyday monitoring; automatically recommends or engages a specialized lens when a strong signal appears (e.g., `>= 3` active agent trees, sustained CUDA/ROCm GPU compute, or a fullscreen DirectX/Vulkan game PID).
+- **When active:** Default everyday monitoring; automatically recommends or engages a specialized lens when a strong signal appears (`>= 2` distinct `session_tag` groups for `Agents`, sustained high GPU/VRAM compute for `ML & Compute`, or an active frame-pacing stream for `Gaming`).
 - **Focus:** Clean USE + Pressure across CPU, Memory, GPU, Storage, Network, plus Attention-grouped Workloads (`Pressured` / `Active` / `Idle`).
 
-### Lens 2: Agents Lens (macOS & Multi-Agent Coding)
-Designed for running 10–15 concurrent coding agents, builds, LSPs, and local services:
-- **Process-Tree & Session Rollups:** Groups child trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container without coupling to any multiplexer runtime. Displays total child count, aggregate CPU, true physical memory footprint (`phys_footprint`), and active subprocess command.
-- **Unified Memory Pressure (Real macOS Health):** Tracks kernel `memory_pressure`, Active vs. Wired vs. **Compressed RAM**, Swap Used, and **Pageout velocity** (surfacing the exact onset of macOS swap thrashing rather than misleading "RAM %").
-- **Apple Silicon Cluster Split (Sudoless):** P-core vs. E-core saturation, GPU and ANE power draw (watts), DRAM bandwidth, thermal throttling state, fan RPM, and battery discharge rate / time remaining—all collected via `IOReport` / `SMC` / `IOKit` without `sudo`.
-- **Intervention Controls:** Inspect open files/listening ports per agent tree (`Enter`) and send graceful `SIGTERM` or full process-group kill (`Shift+K`) to an entire stuck agent subtree in one confirmed step.
+### Lens 2: Agents Lens (Multi-Agent Coding & Concurrent Workloads)
+Available identically across macOS, Linux, and Windows for running 10–15 concurrent coding agents, builds, LSPs, and local services:
+- **Process-Tree & Session Rollups:** Groups child trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container/cgroup without coupling to any multiplexer runtime. Displays total child count, aggregate CPU, private/physical memory footprint, and active subprocess command.
+- **Memory & Pressure Focus:** Shows macOS kernel `memory_pressure` + **Compressed RAM** + swap pageouts on Apple Silicon, `Anon` working set + memory PSI + swap on Linux, and `WorkingSetPrivate` + commit pressure + pagefile I/O on Windows.
+- **Platform Core / Accelerator Detail:** P-core vs. E-core cluster split, GPU, and ANE watts on Apple Silicon (via sudoless `IOReport` / `SMC` / `IOKit`); core/CCD run-queue saturation and PSI on Linux/x86; Win32 processor queue + Job Object rollups on Windows.
+- **Intervention Controls:** Inspect open files/listening ports per agent tree (`Enter`) and send graceful termination or full process-group kill (`Shift+K`) in one confirmed step.
 
-### Lens 3: ML & Compute Lens (Linux Multi-GPU & Training)
-Designed for training, fine-tuning, evaluation, and heavy compilation on Linux workstations and servers:
-- **Multi-GPU Compute Matrix:** Per-GPU compute/shader utilization, VRAM allocated vs. total, memory bandwidth, PCIe link rate/throughput, power draw vs. TDP cap, edge/junction thermals, throttle flags, and ECC error counts (via `nvml-wrapper` for NVIDIA and DRM `fdinfo` + `sysfs`/`hwmon` for AMD Radeon/Instinct without root).
-- **Linux PSI & Dataloader Starvation Detector:** Reads `/proc/pressure/{cpu,memory,io,irq}` (`some` / `full`). Automatically flags the classic ML pipeline bottleneck—**GPU utilization dipping while CPU or Disk I/O PSI rises**—telling you at a glance that your dataloader or storage pipeline is starving the GPU.
-- **Memory & Topology:** Anonymous RSS vs. Linux Page Cache + OOM-killer proximity score; optional per-CCD / NUMA node core heatmap on `Enter` drill-down (e.g., spotting single-CCX saturation on Ryzen X3D chips).
+### Lens 3: ML & Compute Lens (Multi-GPU, Neural Engine & Training Pipelines)
+Available identically across Linux, macOS, and Windows for local training, fine-tuning, LLM serving (PyTorch, ROCm, CUDA, MLX, CoreML/MPS, DirectML), and heavy compilation:
+- **Compute Accelerator Matrix:** Per-GPU/accelerator utilization, allocated vs. total VRAM/unified memory, memory bandwidth, PCIe link/throughput (where hardware exposes it), power draw vs. cap, edge/junction thermals, throttle flags, and ECC counts.
+- **Pipeline Starvation Detector:** Compares accelerator busy % against host CPU and storage pressure/wait (`GPU util dip` + `CPU/IO PSI` on Linux, storage/pageout stall on macOS Unified Memory, PDH/DirectStorage wait on Windows) to spot dataloader or memory-bandwidth starvation immediately.
+- **Memory & Topology:** Anonymous/wired working set vs. cache headroom and per-core/CCD or cluster heatmaps on `Enter` drill-down.
 
-### Lens 4: Gaming Lens (Windows Performance & Overlay)
-Designed for diagnosing frame pacing, micro-stutters, and thermals during live play:
-- **True Frame-Pacing Telemetry (Intel `PresentMonAPI2`):** Displays live **Frametime (ms)**, **1% Low**, **0.1% Low**, and FPS equivalent—never naive average FPS alone.
-- **Instant CPU-Bound vs. GPU-Bound Diagnosis:** Places **GPU Busy (ms)** directly alongside total **Frametime (ms)**. When `Frametime >> GPU Busy`, the game is CPU/main-thread bound; when `GPU Busy ≈ Frametime`, the GPU is the limiter.
-- **Thermal, Clock & Budget Headroom:** GPU core and hotspot temp, CPU package temp, VRAM dedicated vs. OS budget, shader/memory clocks, board power (W), fan RPM, and active throttle reasons (`PWR`, `THM`, `VREL`, `IDLE`).
-- **Translucent Click-Through HUD Overlay (GUI):** A single hotkey (`Ctrl+Shift+O`) detaches a minimal borderless corner strip on Windows (`Frametime | 1% Low | GPU Busy | CPU/GPU °C`) that stays legible over borderless/fullscreen games without stealing focus.
+### Lens 4: Gaming Lens (Frame Pacing, Thermals & Click-Through Overlay)
+Available identically across Windows, Linux, and macOS for diagnosing frame pacing, micro-stutters, and thermals during live play—whether running localhost or inspecting a peer host:
+- **True Frame-Pacing Telemetry:** Displays live **Frametime (ms)**, **1% Low**, **0.1% Low**, **GPU Busy (ms)**, and target executable name everywhere—never naive average FPS alone.
+- **Instant CPU-Bound vs. GPU-Bound Diagnosis:** Places **GPU Busy (ms)** directly alongside total **Frametime (ms)**. When `Frametime >> GPU Busy`, the game is CPU/main-thread bound; when `GPU Busy ≈ Frametime`, the GPU is the limiter. When no active frame provider is attached yet, shows a calm `"Waiting for active frame stream"` row so Gaming Lens layout stays consistent across all OSes.
+- **Thermal, Clock & Budget Headroom:** GPU core and hotspot/junction temp, CPU package temp, VRAM/unified budget, shader/memory clocks, board power (W), fan RPM, and active throttle reasons (`PWR`, `THM`, `VREL`, `IDLE`).
+- **Cross-Platform Translucent Click-Through HUD Overlay (GUI):** A single hotkey (`Ctrl/Cmd+Shift+O`) detaches the same minimal borderless corner strip (`Frametime | 1% Low | GPU Busy | CPU/GPU °C`) across **all three operating systems** without stealing focus or intercepting game input.
+
+### Cross-Platform Lens × OS Backend Matrix
+
+| Feature / View | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| **Agents Tree + Memory Pressure** | `/proc` trees + `cgroup v2` + `session_tag` + Memory PSI | `libproc` (`ri_phys_footprint`) + `IOReport` P/E/ANE + compressed/pageouts (sudoless) | Win32 / Job Object trees + `WorkingSetPrivate` + commit/pagefile pressure |
+| **ML & Compute Matrix** | AMD DRM `fdinfo` + `sysfs`/`hwmon` + dynamic `nvml-wrapper` + PSI dataloader detector | `IOReport` Metal GPU & ANE + `IOAccelerator` `AppUsage` per-PID GPU time (MLX / MPS / CoreML) | Dynamic `nvml-wrapper` + DXGI / `D3DKMT` per-PID VRAM/engines + PDH dataloader detector |
+| **Gaming Frame Pacing (`FrameMetrics`)** | Opt-in Vulkan/OpenGL present-timing layer (`VK_EXT_present_timing` / Wayland `wp_presentation` / MangoHud-compatible shm/pipe), graceful fallback to waiting row | Zero-TCC `IOAccelerator` `AppUsage` (`accumulatedGPUTime` / `lastSubmittedTime`) + `IOReport` + opt-in Metal drawable/HUD pacing (no Screen Recording prompt) | Dynamic `PresentMonAPI2` FFI (`libloading`) with DXGI / `D3DKMT` + `nvml-wrapper` fallback |
+| **Click-Through HUD Overlay (`GPUI`)** | Wayland `zwlr_layer_shell_v1` (empty input region) / X11 `_NET_WM_STATE_ABOVE` + XShape click-through | `NSPanel` (`.nonactivatingPanel`, `.fullScreenAuxiliary`, `.canJoinAllSpaces`, `ignoresMouseEvents = true`) | Borderless layered topmost window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE`) |

@@ -573,7 +573,7 @@ pub struct NetworkMetrics {
     pub errs_per_sec: u64,
 }
 
-/// Frame pacing metrics for Gaming Lens (`PresentMon` on Windows).
+/// Cross-platform frame pacing metrics for Gaming Lens (`PresentMon` on Windows, Vulkan/OpenGL layer on Linux, Metal/IOAccelerator on macOS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameMetrics {
     pub frametime_ms: Millis,

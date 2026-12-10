@@ -11,17 +11,17 @@ Like Rex, Baro treats local and remote machines as equal peers over a background
 - **[DESIGN.md](DESIGN.md)** — Product thesis, why `htop` and `btop` fail, research-backed information architecture, Superlogical/Rex UX principles and cross-host mesh guarantees, color/typography tokens, wireframes for GUI and TUI, and adaptive workload lenses.
 - **[PLAN.md](PLAN.md)** — Rust workspace architecture, cross-platform telemetry backends (`Linux`, `macOS`, `Windows`), `barod` daemon, CLI surface and SSH/Tailscale mesh transport, performance budgets, phased milestones, and technical risk mitigations.
 - **[REX_SPIKE.md](REX_SPIKE.md)** — Deep architectural and UX dissection of Superlogical's Rex and what `baro` adopts, adapts, or intentionally skips.
-- **[mockup.html](mockup.html)** — Self-contained interactive prototype for Desktop GUI (GPUI), Terminal UI (Ratatui), and Windows Gaming HUD.
+- **[mockup.html](mockup.html)** — Self-contained interactive prototype for Desktop GUI (GPUI), Terminal UI (Ratatui), and click-through Gaming HUD Overlay.
 
-## Target Machines & Personas
+## Cross-Platform Lenses & Reference Hardware
 
-Baro keeps one calm structural frame while adapting its telemetry lens to what you are actually doing on each platform:
+Every Baro workload lens (`Auto`, `Agents`, `ML & Compute`, and `Gaming`, including the click-through Gaming HUD overlay) offers the exact same views and controls across **Linux, macOS, and Windows**. Each platform backend populates normalized telemetry feeds dynamically so any view works seamlessly on your local machine or across remote peers:
 
-| Platform | Reference Hardware / Context | Primary Workload | What Baro Surfaces First |
+| Platform | Reference Hardware | Common Focus | Native Telemetry Sources Across All 4 Lenses |
 | :--- | :--- | :--- | :--- |
-| **Linux** *(local dev box)* | AMD Ryzen 7 5800X3D (8C/16T), AMD Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21), live `/proc/pressure` PSI, Rust `1.100.1` | Heavy CPU/GPU ML & compute | Linux PSI (`some` / `full` CPU, Memory, I/O), multi-GPU utilization/VRAM/PCIe/power/thermals via DRM `fdinfo` + `sysfs` + `nvml`, dataloader starvation detection, anonymous RSS vs. page cache |
-| **macOS** | Apple Silicon MacBook | 10–15 concurrent AI coding agents | Sudoless `IOReport` P/E cluster + GPU + ANE wattage, Unified Memory Pressure & compressed/pageout rate, process-tree rollups grouped by session/cwd/pane tag with one-key kill-tree |
-| **Windows** | Desktop gaming rig | High-refresh gaming performance | Intel `PresentMonAPI2` frametime (ms), 1% & 0.1% lows, `GPU Busy` vs. Frametime CPU/GPU bottleneck split, hotspot thermals, throttle flags, plus a translucent click-through HUD overlay |
+| **Linux** *(local dev box)* | AMD Ryzen 7 5800X3D (8C/16T), AMD Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21), live `/proc/pressure` PSI, Rust `1.100.1` | Heavy CPU/GPU ML, agents, and Linux gaming | Linux PSI (`some`/`full` CPU, Memory, I/O, IRQ), DRM `fdinfo` + `sysfs`/`hwmon` + dynamic `nvml-wrapper`, `/proc` tree & `session_tag` rollups, opt-in Vulkan/OpenGL present-timing stream (`VK_EXT_present_timing` / `wp_presentation`) + Wayland/X11 click-through HUD |
+| **macOS** | Apple Silicon MacBook | 10–15 concurrent AI coding agents, Metal/MLX compute, and Metal gaming | Sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` P/E clusters & ANE/GPU watts, Unified Memory pressure & pageout velocity, `libproc` (`ri_phys_footprint`) agent trees, `IOAccelerator` `AppUsage` + Metal pacing + `NSPanel` click-through HUD |
+| **Windows** | Desktop gaming & GPU workstation | High-refresh gaming, local compute, and multi-process workflows | Intel `PresentMonAPI2` FFI (`Frametime`, `1%` low, `GPU Busy`), DXGI/`D3DKMT` + dynamic `nvml-wrapper`, Win32/Job Object/PDH process trees & commit pressure, topmost layered click-through HUD |
 
 ## Development
 
