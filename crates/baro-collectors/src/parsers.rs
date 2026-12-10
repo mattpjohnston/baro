@@ -72,15 +72,31 @@ pub struct DrmFdInfo {
     pub engine_ns: u64,
 }
 
+/// Borrowed zero-allocation view of per-process procfs `stat` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcPidStatRef<'a> {
+    pub pid: u32,
+    pub comm: &'a str,
+    pub ppid: u32,
+    pub flags: u64,
+    pub utime: u64,
+    pub stime: u64,
+    pub starttime: u64,
+    pub vsize: u64,
+    pub rss_pages: u64,
+}
+
 /// Parsed fields from a single per-process procfs `stat` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcPidStatRaw {
     pub pid: u32,
     pub comm: String,
     pub ppid: u32,
+    pub flags: u64,
     pub utime: u64,
     pub stime: u64,
     pub starttime: u64,
+    pub vsize: u64,
     pub rss_pages: u64,
 }
 
@@ -103,7 +119,6 @@ pub fn parse_psi(content: &str) -> Option<PsiMetric> {
         if kind != "some" && kind != "full" {
             continue;
         }
-        saw_any = true;
         for token in words {
             if let Some(raw) = token.strip_prefix("avg10=")
                 && let Ok(parsed) = raw.parse::<f32>()
@@ -114,6 +129,7 @@ pub fn parse_psi(content: &str) -> Option<PsiMetric> {
                 } else {
                     full_10 = pct;
                 }
+                saw_any = true;
             } else if let Some(raw) = token.strip_prefix("avg60=")
                 && let Ok(parsed) = raw.parse::<f32>()
             {
@@ -123,6 +139,7 @@ pub fn parse_psi(content: &str) -> Option<PsiMetric> {
                 } else {
                     full_60 = pct;
                 }
+                saw_any = true;
             } else if let Some(raw) = token.strip_prefix("avg300=")
                 && let Ok(parsed) = raw.parse::<f32>()
             {
@@ -132,6 +149,7 @@ pub fn parse_psi(content: &str) -> Option<PsiMetric> {
                 } else {
                     full_300 = pct;
                 }
+                saw_any = true;
             }
         }
     }
@@ -190,7 +208,7 @@ pub fn parse_meminfo(content: &str) -> Option<MemInfoRaw> {
         }
     }
 
-    let total = total_kib?;
+    let total = total_kib.filter(|&t| t > 0)?;
     let reclaimable_cached = cached_kib.saturating_sub(shmem_kib);
     let available = avail_kib.unwrap_or_else(|| {
         free_kib
@@ -459,9 +477,9 @@ fn parse_sized_bytes(val: &str) -> u64 {
     num.saturating_mul(mult)
 }
 
-/// Parses a single process `stat` line safely including spaces/parentheses in `comm`, `starttime`, and `rss_pages`.
+/// Parses a single process `stat` line cleanly in one pass with zero heap allocations.
 #[must_use]
-pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
+pub fn parse_proc_pid_stat_ref(content: &str) -> Option<ProcPidStatRef<'_>> {
     let open_paren = content.find('(')?;
     let close_paren = content.rfind(')')?;
     if close_paren <= open_paren {
@@ -469,29 +487,60 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
     }
 
     let proc_id = content.get(..open_paren)?.trim().parse::<u32>().ok()?;
-    let comm = content.get(open_paren + 1..close_paren)?.to_string();
-    let tail: Vec<&str> = content.get(close_paren + 1..)?.split_whitespace().collect();
+    let comm = content.get(open_paren + 1..close_paren)?;
+    let tail_str = content.get(close_paren + 1..)?;
 
-    let parent_pid = tail.get(1)?.parse::<u32>().ok()?;
-    let utime = tail.get(11)?.parse::<u64>().ok()?;
-    let stime = tail.get(12)?.parse::<u64>().ok()?;
-    let starttime = tail
-        .get(19)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let rss_pages = tail
-        .get(21)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let mut parent_pid: Option<u32> = None;
+    let mut flags: u64 = 0;
+    let mut utime: Option<u64> = None;
+    let mut stime: Option<u64> = None;
+    let mut starttime: u64 = 0;
+    let mut vsize: u64 = 0;
+    let mut rss_pages: u64 = 0;
 
-    Some(ProcPidStatRaw {
+    for (idx, tok) in tail_str.split_whitespace().enumerate() {
+        match idx {
+            1 => parent_pid = tok.parse::<u32>().ok(),
+            6 => flags = tok.parse::<u64>().unwrap_or(0),
+            11 => utime = tok.parse::<u64>().ok(),
+            12 => stime = tok.parse::<u64>().ok(),
+            19 => starttime = tok.parse::<u64>().unwrap_or(0),
+            20 => vsize = tok.parse::<u64>().unwrap_or(0),
+            21 => {
+                rss_pages = tok.parse::<u64>().unwrap_or(0);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    Some(ProcPidStatRef {
         pid: proc_id,
         comm,
-        ppid: parent_pid,
-        utime,
-        stime,
+        ppid: parent_pid?,
+        flags,
+        utime: utime?,
+        stime: stime?,
         starttime,
+        vsize,
         rss_pages,
+    })
+}
+
+/// Parses a single process `stat` line into an owned [`ProcPidStatRaw`].
+#[must_use]
+pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStatRaw> {
+    let r = parse_proc_pid_stat_ref(content)?;
+    Some(ProcPidStatRaw {
+        pid: r.pid,
+        comm: r.comm.to_string(),
+        ppid: r.ppid,
+        flags: r.flags,
+        utime: r.utime,
+        stime: r.stime,
+        starttime: r.starttime,
+        vsize: r.vsize,
+        rss_pages: r.rss_pages,
     })
 }
 
@@ -521,20 +570,30 @@ pub fn parse_proc_io(content: &str) -> Option<(u64, u64)> {
 pub fn parse_environ_session_tag(bytes: &[u8]) -> Option<String> {
     let mut baro_tag = None;
     let mut tmux_tag = None;
-    let mut zellij_tag = None;
+    let mut zellij_session = None;
+    let mut zellij_pane = None;
     let mut rex_tag = None;
 
     for chunk in bytes.split(|b| *b == 0) {
         if let Some(val) = chunk.strip_prefix(b"BARO_WORKLOAD=") {
-            baro_tag = non_empty_lossy(val);
+            baro_tag = non_empty_lossy(val).map(|v| format!("baro:{v}"));
         } else if let Some(val) = chunk.strip_prefix(b"TMUX_PANE=") {
             tmux_tag = non_empty_lossy(val).map(|v| format!("tmux:{v}"));
         } else if let Some(val) = chunk.strip_prefix(b"ZELLIJ_SESSION_NAME=") {
-            zellij_tag = non_empty_lossy(val).map(|v| format!("zellij:{v}"));
+            zellij_session = non_empty_lossy(val);
+        } else if let Some(val) = chunk.strip_prefix(b"ZELLIJ_PANE_ID=") {
+            zellij_pane = non_empty_lossy(val);
         } else if let Some(val) = chunk.strip_prefix(b"REX_BLOCK=") {
-            rex_tag = non_empty_lossy(val);
+            rex_tag = non_empty_lossy(val).map(|v| format!("rex:{v}"));
         }
     }
+
+    let zellij_tag = match (zellij_session, zellij_pane) {
+        (Some(sess), Some(pane)) => Some(format!("zellij:{sess}:{pane}")),
+        (Some(sess), None) => Some(format!("zellij:{sess}")),
+        (None, Some(pane)) => Some(format!("zellij:pane:{pane}")),
+        (None, None) => None,
+    };
 
     baro_tag.or(tmux_tag).or(zellij_tag).or(rex_tag)
 }

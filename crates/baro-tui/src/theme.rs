@@ -73,7 +73,7 @@ impl ThemePalette {
     }
 }
 
-/// Parses a Ghostty/iTerm2-compatible theme file (`background`, `foreground`, `selection-background`, `palette = N=#RRGGBB`).
+/// Parses a Ghostty color theme file (`background`, `foreground`, `selection-background`, `palette = N=#RRGGBB`).
 ///
 /// # Errors
 /// Returns an error description if a color value is malformed or no recognized theme fields exist.
@@ -82,17 +82,12 @@ pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
     let mut saw_field = false;
 
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        let trimmed_raw = raw_line.trim();
-        let line_effective = if trimmed_raw.starts_with('#') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
-        } else if trimmed_raw.contains("=#") || trimmed_raw.contains("= #") {
-            trimmed_raw
-        } else {
-            line
-        };
+        }
 
-        let Some((key_raw, val_raw)) = line_effective.split_once('=') else {
+        let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
             continue;
         };
         let key = key_raw.trim();
@@ -100,15 +95,15 @@ pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
 
         match key {
             "background" => {
-                palette.bg = parse_hex_color(val)?;
+                palette.bg = parse_hex_color(extract_value_token(val))?;
                 saw_field = true;
             }
             "foreground" => {
-                palette.text_primary = parse_hex_color(val)?;
+                palette.text_primary = parse_hex_color(extract_value_token(val))?;
                 saw_field = true;
             }
             "selection-background" => {
-                palette.surface_hover = parse_hex_color(val)?;
+                palette.surface_hover = parse_hex_color(extract_value_token(val))?;
                 saw_field = true;
             }
             "palette" => {
@@ -119,7 +114,7 @@ pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
                     .trim()
                     .parse()
                     .map_err(|_| format!("invalid palette index: {slot_raw}"))?;
-                let color = parse_hex_color(hex_raw.trim())?;
+                let color = parse_hex_color(extract_value_token(hex_raw))?;
                 saw_field = true;
                 match slot {
                     1 => palette.stall = color,
@@ -142,6 +137,15 @@ pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
         return Err(String::from("theme file contains no recognized color keys"));
     }
     Ok(palette)
+}
+
+fn extract_value_token(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    let stop = trimmed
+        .char_indices()
+        .find(|&(idx, ch)| ch.is_whitespace() || (idx > 0 && ch == '#'))
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    trimmed.get(..stop).unwrap_or(trimmed)
 }
 
 fn parse_hex_color(raw: &str) -> Result<Color, String> {

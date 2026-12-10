@@ -13,8 +13,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use baro_collectors::NativeCollector;
-use baro_core::collector::Collector;
+use baro_core::collector::{Collector, HostSource, LocalHostSource};
 use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::HostId;
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::theme::{ThemeKind, ThemePalette, parse_ghostty_theme};
 use baro_tui::ui;
@@ -60,7 +61,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ThemeKind::Inherit)]
     theme: ThemeKind,
 
-    /// Optional Ghostty/iTerm2-compatible color theme file overriding `--theme`.
+    /// Optional Ghostty color theme file overriding `--theme`.
     #[arg(long)]
     theme_file: Option<PathBuf>,
 
@@ -101,8 +102,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        let host_id = preseed
+            .last()
+            .map_or_else(HostId::localhost, |s| s.host.id.clone());
         let state = AppState::with_history(preseed, palette);
-        run_tui(sim, state, cli.tick_ms.max(100), false)?;
+        run_tui(
+            LocalHostSource::new(host_id, sim),
+            state,
+            cli.tick_ms.max(100),
+            false,
+        )?;
     } else {
         let mut native = NativeCollector::new();
         if cli.once {
@@ -116,9 +125,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Paint frame 0 immediately without sleeping so TUI startup stays fast; collect first delta at 150ms.
         let first = native.collect()?;
+        let host_id = first.host.id.clone();
         let mut state = AppState::with_palette(palette);
         state.push_snapshot(first);
-        run_tui(native, state, cli.tick_ms.max(100), true)?;
+        run_tui(
+            LocalHostSource::new(host_id, native),
+            state,
+            cli.tick_ms.max(100),
+            true,
+        )?;
     }
 
     Ok(())
@@ -157,7 +172,7 @@ fn emit_once(
 }
 
 fn run_tui(
-    mut collector: impl Collector,
+    mut source: impl HostSource,
     mut state: AppState,
     tick_ms: u64,
     fast_first_delta: bool,
@@ -172,22 +187,33 @@ fn run_tui(
         } else {
             tick_rate
         };
+    let mut needs_redraw = true;
 
     loop {
-        terminal.draw(|frame| ui::render(frame, &state))?;
+        if needs_redraw {
+            terminal.draw(|frame| ui::render(frame, &state))?;
+            needs_redraw = false;
+        }
 
         let timeout = next_tick.saturating_duration_since(Instant::now());
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
-            && state.handle_key(key) == LoopAction::Quit
-        {
-            break;
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) => match state.handle_key(key) {
+                    LoopAction::Quit => break,
+                    LoopAction::Redraw => needs_redraw = true,
+                    LoopAction::Ignore => {}
+                },
+                Event::Resize(_, _) => needs_redraw = true,
+                _ => {}
+            }
         }
 
         if Instant::now() >= next_tick {
-            if let Ok(snap) = collector.collect() {
-                state.push_snapshot(snap);
+            match source.poll() {
+                Ok(snap) => state.push_snapshot(snap),
+                Err(err) => state.last_poll_error = Some(err.to_string()),
             }
+            needs_redraw = true;
             next_tick = Instant::now() + tick_rate;
         }
     }

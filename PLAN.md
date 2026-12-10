@@ -42,13 +42,13 @@ OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a
 #### `crates/baro-tui`
 - Built on **`Ratatui`** + **`crossterm`** with differential cell rendering (fast over SSH and local terminals).
 - Responsive breakpoints: Full (`>= 100×30`), Compact (`80×24`), and Narrow Split (`< 70 cols`) for terminal split panes.
-- `inherit-terminal` default theme plus `baro-dark` / `baro-daylight` and **Ghostty / iTerm2-compatible theme file import**.
+- `inherit-terminal` default theme plus `baro-dark` / `baro-daylight` and **Ghostty `key = value` theme file import**.
 - Optional Kitty graphics / Sixel enhancement for high-DPI Pressure Ribbon rendering in supported terminals (such as Ghostty or Kitty), falling back automatically to crisp Unicode block characters.
 
 #### `crates/baro-gui`
 - Built on standalone **`GPUI`** (`gpui.rs`, Apache-2.0) and **`GPUI Kit`** (`gpui-component` for virtualized `DataTable`, GPU-rendered line/area charts, and command palette).
 - Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps.
-- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty/iTerm2 theme import, a global-hotkey **Quick-Glance floating layer**, and a translucent click-through Gaming HUD overlay window on Windows.
+- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty theme import, a global-hotkey **Quick-Glance floating layer**, and a translucent click-through Gaming HUD overlay window on Windows.
 
 #### `crates/barod` & Cross-Host Transport
 Like Rex, `baro` treats localhost and remote machines identically through a unified **`HostSource`** trait in `baro-core`, backed by `barod` (the always-on collector and history daemon):
@@ -73,7 +73,7 @@ baro api [list|describe|call]     # Self-documenting server RPC introspection
 baro events [--json] [-S HOST]    # Line-buffered NDJSON anomaly & state stream
 baro actions [--json]             # Unified server + client action catalog
 baro -C <client> do <action>      # Drive a running GUI/TUI window programmatically
-baro config [check|reload]        # Declarative config.toml + Ghostty/iTerm2 theme reload
+baro config [check|reload]        # Declarative config.toml + Ghostty theme reload
 ```
 
 ---
@@ -107,7 +107,7 @@ A system monitor must never measurably perturb the workloads it observes:
 - **Verification (Live on Local Linux Box):** Run on the local **AMD Ryzen 7 5800X3D + Radeon RX 6800 / 6800 XT / 6900 XT** workstation under synthetic CPU, disk I/O, and GPU compute loads; confirm real PSI readings, AMD GPU VRAM/power/junction temps, per-process DRM attribution, and `< 0.5%` CPU / `< 15 MB` RSS overhead.
 
 ### M2 — `GPUI` Native Desktop App
-- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty/iTerm2 theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, and `Cmd/Ctrl+K` command palette.
+- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, and `Cmd/Ctrl+K` command palette.
 - **Verification:** Launch natively via Vulkan on Linux (Wayland/X11); verify smooth 120 fps scrubbing, hover-freeze behavior, resize responsiveness, and `< 40 MB` RSS.
 
 ### M3 — macOS Collector & Agents Lens

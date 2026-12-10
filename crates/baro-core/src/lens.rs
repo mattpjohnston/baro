@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::{HealthState, Lens, SystemSnapshot, Watts};
+use crate::types::{GpuMetrics, HealthState, Lens, SystemSnapshot, Watts};
 use crate::workloads::{PressureContext, PressureDomain};
 
 /// Concrete bottleneck or throttle diagnosis produced by lens evaluation.
@@ -36,7 +36,7 @@ impl ExtraWorkloadColumn {
         match self {
             Self::Io => "I/O",
             Self::Vram => "VRAM",
-            Self::Footprint => "IO/Net",
+            Self::Footprint => "Disk IO",
         }
     }
 }
@@ -90,17 +90,22 @@ pub fn evaluate(snapshot: &SystemSnapshot, requested: Lens) -> EvaluatedView {
 }
 
 fn resolve_lens(snapshot: &SystemSnapshot, requested: Lens) -> Lens {
+    const FOUR_GIB: u64 = 4 * 1_073_741_824;
+
     if requested != Lens::Auto {
         return requested;
     }
     if snapshot.frame.is_some() {
         return Lens::Gaming;
     }
-    if snapshot
-        .gpus
+    let active_compute_gpu = snapshot.gpus.iter().any(|g| {
+        g.busy_pct.value() >= 35.0
+            || (g.vram_used.as_u64() >= FOUR_GIB && g.busy_pct.value() >= 15.0)
+    }) || snapshot
+        .processes
         .iter()
-        .any(|g| g.busy_pct.value() >= 25.0 || g.vram_used.as_u64() >= 1_073_741_824)
-    {
+        .any(|p| p.vram.as_u64() >= FOUR_GIB);
+    if active_compute_gpu {
         return Lens::MlCompute;
     }
     if snapshot
@@ -115,14 +120,43 @@ fn resolve_lens(snapshot: &SystemSnapshot, requested: Lens) -> Lens {
     Lens::Auto
 }
 
+fn detect_dataloader_starved(
+    snapshot: &SystemSnapshot,
+    io_some: f32,
+    io_full: f32,
+) -> Option<(&GpuMetrics, HealthState)> {
+    const FOUR_GIB: u64 = 4 * 1_073_741_824;
+    const TWO_GIB: u64 = 2 * 1_073_741_824;
+
+    if io_some < 25.0 && io_full < 5.0 {
+        return None;
+    }
+    let has_compute_proc = snapshot
+        .processes
+        .iter()
+        .any(|p| p.vram.as_u64() >= TWO_GIB);
+    let starved_gpu = snapshot.gpus.iter().find(|g| {
+        g.vram_used.as_u64() >= FOUR_GIB
+            && g.busy_pct.value() < 65.0
+            && (g.busy_pct.value() >= 5.0 || has_compute_proc)
+    })?;
+    let severity = if io_full >= 5.0 {
+        HealthState::Stalled
+    } else {
+        HealthState::Pressured
+    };
+    Some((starved_gpu, severity))
+}
+
 /// Evaluates per-subsystem health strictly from saturation/pressure/errors rather than raw occupancy.
 #[must_use]
 pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
     let cpu_psi_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
     let cpu_psi_full = snapshot.cpu.psi.map_or(0.0, |p| p.full_avg10.value());
-    let cpu = if cpu_psi_full >= 5.0 {
+    let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
+    let cpu = if cpu_psi_full >= 5.0 || irq_full >= 10.0 {
         HealthState::Stalled
-    } else if cpu_psi_some >= 35.0 {
+    } else if cpu_psi_some >= 35.0 || irq_full >= 3.0 {
         HealthState::Pressured
     } else {
         HealthState::Healthy
@@ -160,23 +194,20 @@ pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
     };
 
     let any_throttled = snapshot.gpus.iter().any(|g| g.throttled);
-    let dataloader_starved = snapshot
-        .gpus
-        .iter()
-        .any(|g| g.vram_used.as_u64() >= 1_073_741_824 && g.busy_pct.value() < 65.0)
-        && (io_some >= 25.0 || io_full >= 5.0);
+    let dl_state = detect_dataloader_starved(snapshot, io_some, io_full).map(|(_, s)| s);
     let frame_stutter = snapshot.frame.as_ref().is_some_and(|f| {
         let ft = f.frametime_ms.value();
         ft > 13.0 && f.gpu_busy_ms.value() < ft * 0.65
     });
 
-    let gpu = if any_throttled || frame_stutter {
+    let mut gpu = if any_throttled || frame_stutter {
         HealthState::Stalled
-    } else if dataloader_starved {
-        HealthState::Pressured
     } else {
         HealthState::Healthy
     };
+    if let Some(dl) = dl_state {
+        gpu = gpu.max(dl);
+    }
 
     let network = if snapshot.network.drops_per_sec > 0 || snapshot.network.errs_per_sec > 0 {
         HealthState::Pressured
@@ -197,21 +228,23 @@ fn detect_anomaly(
     snapshot: &SystemSnapshot,
     subsystems: SubsystemStates,
 ) -> (Option<Anomaly>, PressureDomain) {
+    let mut candidates: Vec<(Anomaly, PressureDomain)> = Vec::with_capacity(6);
+
     if let Some(frame) = &snapshot.frame {
         let ft = frame.frametime_ms.value();
         let gpu_busy = frame.gpu_busy_ms.value();
         if ft > 13.0 && gpu_busy < ft * 0.65 {
-            return (
-                Some(Anomaly {
+            candidates.push((
+                Anomaly {
                     state: HealthState::Stalled,
                     title: String::from("CPU-bound frame pacing spike"),
                     detail: format!(
                         "Frametime {ft:.1} ms (1% low {:.0} fps) while GPU busy stayed at {gpu_busy:.1} ms",
                         frame.one_pct_low_fps.value()
                     ),
-                }),
+                },
                 PressureDomain::Cpu,
-            );
+            ));
         }
     }
 
@@ -221,46 +254,54 @@ fn detect_anomaly(
         .map_or(0.0, |p| p.primary_some().value());
     let io_full = snapshot.storage.psi.map_or(0.0, |p| p.full_avg10.value());
 
-    if let Some(starved_gpu) = snapshot
-        .gpus
-        .iter()
-        .find(|g| g.vram_used.as_u64() >= 1_073_741_824 && g.busy_pct.value() < 65.0)
-        && (io_some >= 25.0 || io_full >= 5.0)
-    {
-        return (
-            Some(Anomaly {
-                state: HealthState::Stalled,
+    if let Some((starved_gpu, dl_state)) = detect_dataloader_starved(snapshot, io_some, io_full) {
+        candidates.push((
+            Anomaly {
+                state: dl_state,
                 title: String::from("Dataloader I/O starvation detected"),
                 detail: format!(
                     "I/O PSI {io_some:.0}% some / {io_full:.0}% full while {} dipped to {:.0}%",
                     starved_gpu.name,
                     starved_gpu.busy_pct.value()
                 ),
-            }),
+            },
             PressureDomain::Io,
-        );
+        ));
     }
 
     if let Some(throttled_gpu) = snapshot.gpus.iter().find(|g| g.throttled) {
-        return (
-            Some(Anomaly {
+        candidates.push((
+            Anomaly {
                 state: HealthState::Stalled,
                 title: String::from("GPU thermal or power throttling"),
                 detail: format!("{} is currently throttling", throttled_gpu.name),
-            }),
+            },
             PressureDomain::Gpu,
-        );
+        ));
     }
 
-    detect_subsystem_anomaly(snapshot, subsystems, io_some, io_full)
+    push_subsystem_anomalies(&mut candidates, snapshot, subsystems, io_some, io_full);
+
+    // Pick the highest-severity anomaly (`Stalled` beats `Pressured`), keeping list order on ties.
+    let mut best: Option<(Anomaly, PressureDomain)> = None;
+    for item in candidates {
+        match &best {
+            None => best = Some(item),
+            Some((cur, _)) if item.0.state > cur.state => best = Some(item),
+            Some(_) => {}
+        }
+    }
+
+    best.map_or((None, PressureDomain::None), |(a, d)| (Some(a), d))
 }
 
-fn detect_subsystem_anomaly(
+fn push_subsystem_anomalies(
+    candidates: &mut Vec<(Anomaly, PressureDomain)>,
     snapshot: &SystemSnapshot,
     subsystems: SubsystemStates,
     io_some: f32,
     io_full: f32,
-) -> (Option<Anomaly>, PressureDomain) {
+) {
     if subsystems.memory != HealthState::Healthy {
         let mem_some = snapshot
             .memory
@@ -273,17 +314,17 @@ fn detect_subsystem_anomaly(
         } else {
             "Memory pressure rising"
         };
-        return (
-            Some(Anomaly {
+        candidates.push((
+            Anomaly {
                 state: subsystems.memory,
                 title: String::from(title),
                 detail: format!(
                     "Pressure {mem_press:.0}%, PSI {mem_some:.0}% some / {mem_full:.0}% full, swap {}",
                     snapshot.memory.swap_used.format_compact()
                 ),
-            }),
+            },
             PressureDomain::Memory,
-        );
+        ));
     }
 
     if subsystems.storage != HealthState::Healthy {
@@ -292,49 +333,53 @@ fn detect_subsystem_anomaly(
         } else {
             "Storage I/O saturation"
         };
-        return (
-            Some(Anomaly {
+        candidates.push((
+            Anomaly {
                 state: subsystems.storage,
                 title: String::from(title),
                 detail: format!(
                     "I/O PSI {io_some:.0}% some / {io_full:.0}% full, await {:.1}ms",
                     snapshot.storage.await_ms.value()
                 ),
-            }),
+            },
             PressureDomain::Io,
-        );
+        ));
     }
 
     if subsystems.cpu != HealthState::Healthy {
         let cpu_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
-        return (
-            Some(Anomaly {
+        let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
+        let title = if irq_full >= 10.0 {
+            "Hardware IRQ contention stall"
+        } else {
+            "CPU run-queue saturation"
+        };
+        candidates.push((
+            Anomaly {
                 state: subsystems.cpu,
-                title: String::from("CPU run-queue saturation"),
+                title: String::from(title),
                 detail: format!(
-                    "CPU PSI {cpu_some:.1}% some (runq {})",
+                    "CPU PSI {cpu_some:.1}% some, IRQ PSI {irq_full:.1}% (runq {})",
                     snapshot.cpu.run_queue_len
                 ),
-            }),
+            },
             PressureDomain::Cpu,
-        );
+        ));
     }
 
     if subsystems.network != HealthState::Healthy {
-        return (
-            Some(Anomaly {
+        candidates.push((
+            Anomaly {
                 state: subsystems.network,
                 title: String::from("Network packet drops detected"),
                 detail: format!(
                     "{}/s drops, {}/s errors",
                     snapshot.network.drops_per_sec, snapshot.network.errs_per_sec
                 ),
-            }),
+            },
             PressureDomain::None,
-        );
+        ));
     }
-
-    (None, PressureDomain::None)
 }
 
 fn sum_power(snapshot: &SystemSnapshot) -> Option<Watts> {

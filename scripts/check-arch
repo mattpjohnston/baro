@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-for bin in cargo jq rg python3; do
+for bin in cargo rg python3; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "check-arch: missing required tool '$bin'" >&2
     exit 1
@@ -22,7 +22,7 @@ for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
         print(f"check-arch: {manifest} must contain '[lints]' with 'workspace = true'", file=sys.stderr)
         sys.exit(1)
 
-meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1'], text=True)
+meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
 meta = json.loads(meta_raw)
 by_id = {pkg['id']: pkg for pkg in meta['packages']}
 by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
@@ -70,18 +70,165 @@ for pkg_name, forbidden in direct_forbidden.items():
         print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
         sys.exit(1)
 
-suppression_re = re.compile(r'#\!?\s*\[\s*(?:allow|expect|cfg_attr\([^)]*(?:allow|expect))')
 reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
-violations = []
 
+def iter_rust_attributes(src: str):
+    n = len(src)
+    i = 0
+    line = 1
+    in_line_comment = False
+    block_comment_depth = 0
+    in_string = False
+    raw_hashes = None
+
+    def advance_lines(start_idx: int, end_idx: int) -> int:
+        return src.count('\n', start_idx, end_idx)
+
+    while i < n:
+        ch = src[i]
+        if in_line_comment:
+            if ch == '\n':
+                in_line_comment = False
+                line += 1
+            i += 1
+            continue
+        if block_comment_depth > 0:
+            if src.startswith('/*', i):
+                block_comment_depth += 1
+                i += 2
+            elif src.startswith('*/', i):
+                block_comment_depth -= 1
+                i += 2
+            else:
+                if ch == '\n':
+                    line += 1
+                i += 1
+            continue
+        if raw_hashes is not None:
+            close_pat = '"' + ('#' * raw_hashes)
+            if src.startswith(close_pat, i):
+                i += len(close_pat)
+                raw_hashes = None
+            else:
+                if ch == '\n':
+                    line += 1
+                i += 1
+            continue
+        if in_string:
+            if ch == '\\' and i + 1 < n:
+                if src[i + 1] == '\n':
+                    line += 1
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            elif ch == '\n':
+                line += 1
+            i += 1
+            continue
+
+        if src.startswith('//', i):
+            in_line_comment = True
+            i += 2
+            continue
+        if src.startswith('/*', i):
+            block_comment_depth = 1
+            i += 2
+            continue
+        if src.startswith(('r"', 'r#', 'br"', 'br#', 'cr"', 'cr#'), i):
+            m = re.match(r'[bc]?r(#*)"', src[i:])
+            if m:
+                raw_hashes = len(m.group(1))
+                i += len(m.group(0))
+                continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == '#':
+            start_line = line
+            j = i + 1
+            if j < n and src[j] == '!':
+                j += 1
+            while j < n and src[j] in ' \t\r\n':
+                j += 1
+            if j < n and src[j] == '[':
+                depth = 1
+                k = j + 1
+                attr_in_str = False
+                attr_line_comment = False
+                attr_block = 0
+                while k < n and depth > 0:
+                    c = src[k]
+                    if attr_line_comment:
+                        if c == '\n':
+                            attr_line_comment = False
+                        k += 1
+                        continue
+                    if attr_block > 0:
+                        if src.startswith('/*', k):
+                            attr_block += 1
+                            k += 2
+                        elif src.startswith('*/', k):
+                            attr_block -= 1
+                            k += 2
+                        else:
+                            k += 1
+                        continue
+                    if attr_in_str:
+                        if c == '\\' and k + 1 < n:
+                            k += 2
+                        else:
+                            if c == '"':
+                                attr_in_str = False
+                            k += 1
+                        continue
+                    if src.startswith('//', k):
+                        attr_line_comment = True
+                        k += 2
+                        continue
+                    if src.startswith('/*', k):
+                        attr_block = 1
+                        k += 2
+                        continue
+                    if c == '"':
+                        attr_in_str = True
+                        k += 1
+                        continue
+                    if c == '[':
+                        depth += 1
+                    elif c == ']':
+                        depth -= 1
+                    k += 1
+                body = src[j + 1 : max(j + 1, k - 1)]
+                yield start_line, body
+                line += advance_lines(i, k)
+                i = k
+                continue
+        if ch == '\n':
+            line += 1
+        i += 1
+
+def is_lint_suppression(body: str) -> bool:
+    stripped = re.sub(r'//.*', '', body)
+    stripped = re.sub(r'\s+', ' ', stripped).strip()
+    if re.match(r'^(?:allow|expect)\s*\(', stripped):
+        return True
+    if re.match(r'^cfg_attr\s*\(', stripped) and re.search(r'\b(?:allow|expect)\s*\(', stripped):
+        return True
+    return False
+
+violations = []
 for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
     with open(path, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
-    for idx, line in enumerate(lines):
-        if suppression_re.search(line):
-            prev_line = lines[idx - 1] if idx > 0 else ''
-            if not (reason_re.search(line) or reason_re.search(prev_line)):
-                violations.append(f"{path}:{idx + 1}: {line.strip()}")
+        src = f.read()
+    lines = src.splitlines()
+    for start_line, body in iter_rust_attributes(src):
+        if is_lint_suppression(body):
+            cur = lines[start_line - 1] if 0 <= start_line - 1 < len(lines) else ''
+            prev = lines[start_line - 2] if 0 <= start_line - 2 < len(lines) else ''
+            if not (reason_re.search(cur) or reason_re.search(prev)):
+                violations.append(f"{path}:{start_line}: {cur.strip()}")
 
 if violations:
     print("check-arch: lint suppression requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
@@ -100,14 +247,14 @@ done
 
 echo "check-arch: verifying no subprocess spawning in core or collectors..."
 for dir in crates/baro-core/src crates/baro-collectors/src; do
-  if [[ -d "$dir" ]] && rg -n 'std::process::Command|process::Command' "$dir"; then
+  if [[ -d "$dir" ]] && rg -n 'std::process::|\bCommand::new\b' "$dir"; then
     echo "check-arch: forbidden Command usage detected in $dir" >&2
     exit 1
   fi
 done
 
 echo "check-arch: verifying borderless TUI constraint in baro-tui..."
-if [[ -d "crates/baro-tui/src" ]] && rg -n 'Block::bordered|Borders::ALL' crates/baro-tui/src; then
+if [[ -d "crates/baro-tui/src" ]] && rg -n '\.borders\(|Block::bordered|Borders::' crates/baro-tui/src; then
   echo "check-arch: boxed border API detected in crates/baro-tui/src" >&2
   exit 1
 fi

@@ -19,14 +19,19 @@ use baro_core::types::{
 use crate::parsers::{
     CpuStatRaw, DiskDeviceRaw, MemInfoRaw, NetIfaceRaw, is_virtual_iface_name, parse_diskstats,
     parse_drm_fdinfo, parse_environ_session_tag, parse_meminfo, parse_net_dev, parse_proc_io,
-    parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
+    parse_proc_pid_stat_ref, parse_proc_stat, parse_psi, parse_uptime_secs,
 };
 
 #[derive(Debug, Clone)]
 struct DrmCardInfo {
     card_num: u32,
-    dev_dir: PathBuf,
-    hwmon_dir: Option<PathBuf>,
+    busy_path: PathBuf,
+    vram_used_path: PathBuf,
+    vram_total: u64,
+    edge_temp_path: Option<PathBuf>,
+    junction_temp_path: Option<PathBuf>,
+    power_path: Option<PathBuf>,
+    fan_rpm_path: Option<PathBuf>,
     name: String,
 }
 
@@ -37,12 +42,15 @@ struct CachedProcMeta {
     session_tag: Option<Arc<str>>,
     cwd: Option<Arc<str>>,
     dri_fds: Vec<OsString>,
+    io_denied: bool,
     last_refresh_tick: u64,
+    last_fd_scan_tick: u64,
 }
 
 struct ScratchBuffers {
     text: String,
     bytes: Vec<u8>,
+    small_buf: [u8; 4096],
 }
 
 impl std::fmt::Debug for ScratchBuffers {
@@ -56,6 +64,7 @@ impl ScratchBuffers {
         Self {
             text: String::with_capacity(8192),
             bytes: Vec::with_capacity(8192),
+            small_buf: [0; 4096],
         }
     }
 
@@ -63,6 +72,27 @@ impl ScratchBuffers {
         self.text.clear();
         let mut file = File::open(path)?;
         let _ = file.read_to_string(&mut self.text)?;
+        Ok(&self.text)
+    }
+
+    /// Single-`read(2)` fast path for small procfs/sysfs records (`< 4 KiB`), falling back to EOF.
+    fn read_small_str(&mut self, path: &Path) -> std::io::Result<&str> {
+        self.text.clear();
+        let mut file = File::open(path)?;
+        let n = file.read(&mut self.small_buf)?;
+        if n < self.small_buf.len()
+            && let Some(slice) = self.small_buf.get(..n)
+            && let Ok(text) = std::str::from_utf8(slice)
+        {
+            self.text.push_str(text);
+            return Ok(&self.text);
+        }
+        self.bytes.clear();
+        if let Some(head) = self.small_buf.get(..n) {
+            self.bytes.extend_from_slice(head);
+        }
+        let _ = file.read_to_end(&mut self.bytes)?;
+        self.text.push_str(&String::from_utf8_lossy(&self.bytes));
         Ok(&self.text)
     }
 
@@ -84,6 +114,8 @@ pub struct LinuxCollector {
     prev_proc_ticks: HashMap<(u32, u64), u64>,
     prev_proc_io: HashMap<(u32, u64), (u64, Instant)>,
     proc_meta: HashMap<(u32, u64), CachedProcMeta>,
+    known_kthreads: HashSet<u32>,
+    physical_ifaces: HashMap<String, bool>,
     tick_counter: u64,
     page_size_bytes: u64,
     cpu_temp_path: Option<PathBuf>,
@@ -123,6 +155,8 @@ impl LinuxCollector {
             prev_proc_ticks: HashMap::new(),
             prev_proc_io: HashMap::new(),
             proc_meta: HashMap::new(),
+            known_kthreads: HashSet::with_capacity(384),
+            physical_ifaces: HashMap::new(),
             tick_counter: 0,
             page_size_bytes,
             cpu_temp_path,
@@ -134,7 +168,7 @@ impl LinuxCollector {
         }
     }
 
-    fn host_identity(&mut self, gpu_names: &[String]) -> (HostId, String, String) {
+    fn host_identity(&mut self, first_gpu_name: Option<&str>) -> (HostId, String, String) {
         if let Some(cached) = &self.host_info_cache {
             return cached.clone();
         }
@@ -144,7 +178,7 @@ impl LinuxCollector {
             .unwrap_or_else(HostId::localhost);
 
         let cpu_model = read_cpu_model_name().unwrap_or_else(|| String::from("Linux x86_64"));
-        let hw_summary = if let Some(first_gpu) = gpu_names.first() {
+        let hw_summary = if let Some(first_gpu) = first_gpu_name {
             format!("{cpu_model} / {first_gpu}")
         } else {
             cpu_model
@@ -158,7 +192,7 @@ impl LinuxCollector {
         let path = self.rapl_energy_path.as_ref()?;
         let energy_uj = self
             .scratch
-            .read_to_string(path)
+            .read_small_str(path)
             .ok()?
             .trim()
             .parse::<u64>()
@@ -207,7 +241,7 @@ impl Collector for LinuxCollector {
 
         let uptime_secs = self
             .scratch
-            .read_to_string(Path::new("/proc/uptime"))
+            .read_small_str(Path::new("/proc/uptime"))
             .ok()
             .and_then(parse_uptime_secs)
             .unwrap_or(0);
@@ -234,13 +268,15 @@ impl Collector for LinuxCollector {
             .scratch
             .read_to_string(Path::new("/proc/net/dev"))
             .map_or_default(parse_net_dev);
-        let (network, next_net) = compute_net_deltas(self.prev_net.as_ref(), &net_ifaces, start);
+        let (network, next_net) = compute_net_deltas(
+            self.prev_net.as_ref(),
+            &net_ifaces,
+            &mut self.physical_ifaces,
+            start,
+        );
 
         let memory = build_memory_metrics(mem_raw, mem_psi);
-        let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
-        if let Some(nvml) = &self.nvml {
-            append_nvml_gpus(nvml, &mut gpus);
-        }
+        let (gpus, nvml_proc_vram) = self.collect_gpus();
 
         let cpu_temp_c = self
             .cpu_temp_path
@@ -252,6 +288,8 @@ impl Collector for LinuxCollector {
             prev_ticks: &mut self.prev_proc_ticks,
             prev_io: &mut self.prev_proc_io,
             meta_cache: &mut self.proc_meta,
+            known_kthreads: &mut self.known_kthreads,
+            nvml_proc_vram: &nvml_proc_vram,
             scratch: &mut self.scratch,
             total_cpu_delta,
             cpu_cores,
@@ -265,8 +303,8 @@ impl Collector for LinuxCollector {
         self.prev_disks = Some((next_disks, start));
         self.prev_net = Some((next_net, start));
 
-        let gpu_names: Vec<String> = gpus.iter().map(|g| g.name.clone()).collect();
-        let (host_id, os_name, hardware_summary) = self.host_identity(&gpu_names);
+        let (host_id, os_name, hardware_summary) =
+            self.host_identity(gpus.first().map(|g| g.name.as_str()));
         let elapsed_us = start.elapsed().as_micros() as u64;
 
         Ok(SystemSnapshot {
@@ -297,8 +335,19 @@ impl Collector for LinuxCollector {
     }
 }
 
+impl LinuxCollector {
+    fn collect_gpus(&mut self) -> (Vec<GpuMetrics>, HashMap<u32, u64>) {
+        let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
+        let nvml_proc_vram = self
+            .nvml
+            .as_ref()
+            .map_or_else(HashMap::new, |nvml| append_nvml_gpus(nvml, &mut gpus));
+        (gpus, nvml_proc_vram)
+    }
+}
+
 fn read_psi_file(scratch: &mut ScratchBuffers, path: &Path) -> Option<PsiMetric> {
-    scratch.read_to_string(path).ok().and_then(parse_psi)
+    scratch.read_small_str(path).ok().and_then(parse_psi)
 }
 
 fn build_memory_metrics(mem_raw: MemInfoRaw, mem_psi: Option<PsiMetric>) -> MemoryMetrics {
@@ -449,12 +498,24 @@ fn is_physical_iface(name: &str) -> bool {
 fn compute_net_deltas(
     prev: Option<&(HashMap<String, NetIfaceRaw>, Instant)>,
     ifaces: &[NetIfaceRaw],
+    physical_cache: &mut HashMap<String, bool>,
     now: Instant,
 ) -> (NetworkMetrics, HashMap<String, NetIfaceRaw>) {
     let mut next_map = HashMap::with_capacity(ifaces.len());
     for iface in ifaces {
-        if is_physical_iface(&iface.name) {
+        let is_phys = *physical_cache
+            .entry(iface.name.clone())
+            .or_insert_with(|| is_physical_iface(&iface.name));
+        if is_phys {
             next_map.insert(iface.name.clone(), iface.clone());
+        }
+    }
+    // Container fallback: when no sysfs `device` NICs exist, keep non-virtual/non-loopback links.
+    if next_map.is_empty() {
+        for iface in ifaces {
+            if !is_virtual_iface_name(&iface.name) {
+                next_map.insert(iface.name.clone(), iface.clone());
+            }
         }
     }
 
@@ -502,12 +563,20 @@ fn compute_net_deltas(
             .saturating_add(cur.send_errs.saturating_sub(p.send_errs));
     }
 
+    let rate_floor = |delta: u64| -> u64 {
+        if delta == 0 || dt < 0.5 {
+            0
+        } else {
+            ((delta as f64 / dt).round() as u64).max(1)
+        }
+    };
+
     (
         NetworkMetrics {
             recv_bytes_per_sec: (d_rx as f64 / dt) as u64,
             send_bytes_per_sec: (d_tx as f64 / dt) as u64,
-            drops_per_sec: (d_drops as f64 / dt).round() as u64,
-            errs_per_sec: (d_errs as f64 / dt).round() as u64,
+            drops_per_sec: rate_floor(d_drops),
+            errs_per_sec: rate_floor(d_errs),
         },
         next_map,
     )
@@ -570,7 +639,7 @@ fn discover_rapl_path() -> Option<PathBuf> {
 }
 
 fn read_hwmon_temp_millic(scratch: &mut ScratchBuffers, path: &Path) -> Option<Celsius> {
-    let raw = scratch.read_to_string(path).ok()?;
+    let raw = scratch.read_small_str(path).ok()?;
     let millic = raw.trim().parse::<f32>().ok()?;
     Celsius::new(millic / 1000.0)
 }
@@ -596,19 +665,32 @@ fn discover_drm_cards() -> Vec<DrmCardInfo> {
             continue;
         };
         let dev_dir = path.join("device");
-        if !dev_dir.join("gpu_busy_percent").exists() {
+        let busy_path = dev_dir.join("gpu_busy_percent");
+        if !busy_path.exists() {
             continue;
         }
         let hwmon_dir = fs::read_dir(dev_dir.join("hwmon"))
             .ok()
             .and_then(|mut it| it.find_map(Result::ok))
             .map(|e| e.path());
+        let (edge_temp_path, junction_temp_path, power_path, fan_rpm_path) = hwmon_dir
+            .as_deref()
+            .map_or((None, None, None, None), discover_hwmon_sensor_paths);
         let gpu_name = read_gpu_name(&dev_dir);
+        let vram_total = fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
 
         cards.push(DrmCardInfo {
             card_num,
-            dev_dir,
-            hwmon_dir,
+            busy_path,
+            vram_used_path: dev_dir.join("mem_info_vram_used"),
+            vram_total,
+            edge_temp_path,
+            junction_temp_path,
+            power_path,
+            fan_rpm_path,
             name: gpu_name,
         });
     }
@@ -617,31 +699,87 @@ fn discover_drm_cards() -> Vec<DrmCardInfo> {
     cards
 }
 
+fn discover_hwmon_sensor_paths(
+    hwmon_dir: &Path,
+) -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+) {
+    let mut edge = None;
+    let mut junction = None;
+
+    for idx in 1..=6 {
+        let label_path = hwmon_dir.join(format!("temp{idx}_label"));
+        let input_path = hwmon_dir.join(format!("temp{idx}_input"));
+        if !input_path.exists() {
+            continue;
+        }
+        if let Ok(label) = fs::read_to_string(&label_path) {
+            match label.trim() {
+                "edge" => edge = Some(input_path),
+                "junction" => junction = Some(input_path),
+                _ if idx == 1 && edge.is_none() => edge = Some(input_path),
+                _ => {}
+            }
+        } else if idx == 1 && edge.is_none() {
+            edge = Some(input_path);
+        }
+    }
+
+    let power_avg = hwmon_dir.join("power1_average");
+    let power_in = hwmon_dir.join("power1_input");
+    let power_path = if power_avg.exists() {
+        Some(power_avg)
+    } else if power_in.exists() {
+        Some(power_in)
+    } else {
+        None
+    };
+
+    let fan_in = hwmon_dir.join("fan1_input");
+    let fan_rpm_path = fan_in.exists().then_some(fan_in);
+
+    (edge, junction, power_path, fan_rpm_path)
+}
+
 fn read_amd_gpus(cards: &[DrmCardInfo], scratch: &mut ScratchBuffers) -> Vec<GpuMetrics> {
     let mut gpus = Vec::with_capacity(cards.len());
 
     for (seq_idx, card) in cards.iter().enumerate() {
         let busy_pct = scratch
-            .read_to_string(&card.dev_dir.join("gpu_busy_percent"))
+            .read_small_str(&card.busy_path)
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map_or(Percent::ZERO, Percent::new);
 
         let vram_used = scratch
-            .read_to_string(&card.dev_dir.join("mem_info_vram_used"))
+            .read_small_str(&card.vram_used_path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let vram_total = scratch
-            .read_to_string(&card.dev_dir.join("mem_info_vram_total"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let vram_total = card.vram_total;
 
-        let (temp_c, junction_temp_c, power_w, fan_rpm) = card
-            .hwmon_dir
+        let temp_c = card
+            .edge_temp_path
             .as_deref()
-            .map_or((None, None, None, None), |hw| read_gpu_hwmon(hw, scratch));
+            .and_then(|p| read_hwmon_temp_millic(scratch, p));
+        let junction_temp_c = card
+            .junction_temp_path
+            .as_deref()
+            .and_then(|p| read_hwmon_temp_millic(scratch, p));
+        let power_w = card
+            .power_path
+            .as_deref()
+            .and_then(|p| scratch.read_small_str(p).ok())
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|uw| Watts::new(uw / 1_000_000.0));
+        let fan_rpm = card
+            .fan_rpm_path
+            .as_deref()
+            .and_then(|p| scratch.read_small_str(p).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
 
         let throttled = junction_temp_c.is_some_and(|t| t.value() >= 105.0);
 
@@ -662,11 +800,20 @@ fn read_amd_gpus(cards: &[DrmCardInfo], scratch: &mut ScratchBuffers) -> Vec<Gpu
     gpus
 }
 
-fn append_nvml_gpus(nvml: &nvml_wrapper::Nvml, gpus: &mut Vec<GpuMetrics>) {
+fn append_nvml_gpus(nvml: &nvml_wrapper::Nvml, gpus: &mut Vec<GpuMetrics>) -> HashMap<u32, u64> {
+    use nvml_wrapper::bitmasks::device::ThrottleReasons;
+    use nvml_wrapper::enums::device::UsedGpuMemory;
+
+    let mut proc_vram: HashMap<u32, u64> = HashMap::new();
     let Ok(count) = nvml.device_count() else {
-        return;
+        return proc_vram;
     };
     let base_idx = gpus.len() as u32;
+    let fault_mask = ThrottleReasons::HW_SLOWDOWN
+        | ThrottleReasons::SW_THERMAL_SLOWDOWN
+        | ThrottleReasons::HW_THERMAL_SLOWDOWN
+        | ThrottleReasons::HW_POWER_BRAKE_SLOWDOWN;
+
     for i in 0..count {
         let Ok(dev) = nvml.device_by_index(i) else {
             continue;
@@ -684,10 +831,29 @@ fn append_nvml_gpus(nvml: &nvml_wrapper::Nvml, gpus: &mut Vec<GpuMetrics>) {
             .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
             .ok()
             .and_then(|c| Celsius::new(c as f32));
-        let fan_rpm = dev.fan_speed(0).ok();
-        let throttled = dev.current_throttle_reasons().is_ok_and(|r| {
-            !r.is_empty() && r != nvml_wrapper::bitmasks::device::ThrottleReasons::GPU_IDLE
-        });
+        let fan_rpm = dev.fan_speed_rpm(0).ok();
+        let throttled = dev
+            .current_throttle_reasons()
+            .is_ok_and(|r| r.intersects(fault_mask));
+
+        let mut per_gpu_procs: HashMap<u32, u64> = HashMap::new();
+        for p in dev
+            .running_compute_processes()
+            .into_iter()
+            .flatten()
+            .chain(dev.running_graphics_processes().into_iter().flatten())
+        {
+            if let UsedGpuMemory::Used(bytes) = p.used_gpu_memory {
+                let slot = per_gpu_procs.entry(p.pid).or_insert(0);
+                if bytes > *slot {
+                    *slot = bytes;
+                }
+            }
+        }
+        for (pid, bytes) in per_gpu_procs {
+            let slot = proc_vram.entry(pid).or_insert(0);
+            *slot = slot.saturating_add(bytes);
+        }
 
         gpus.push(GpuMetrics {
             index: base_idx + i,
@@ -702,6 +868,8 @@ fn append_nvml_gpus(nvml: &nvml_wrapper::Nvml, gpus: &mut Vec<GpuMetrics>) {
             throttled,
         });
     }
+
+    proc_vram
 }
 
 fn read_gpu_name(dev: &Path) -> String {
@@ -737,51 +905,12 @@ fn lookup_amd_pci_name(pci_id: &str) -> Option<&'static str> {
     }
 }
 
-fn read_gpu_hwmon(
-    hwmon_dir: &Path,
-    scratch: &mut ScratchBuffers,
-) -> (Option<Celsius>, Option<Celsius>, Option<Watts>, Option<u32>) {
-    let mut edge = None;
-    let mut junction = None;
-
-    for idx in 1..=6 {
-        let label = scratch
-            .read_to_string(&hwmon_dir.join(format!("temp{idx}_label")))
-            .ok()
-            .map(|s| s.trim().to_string());
-        let temp = read_hwmon_temp_millic(scratch, &hwmon_dir.join(format!("temp{idx}_input")));
-        match label.as_deref() {
-            Some("edge") => edge = temp,
-            Some("junction") => junction = temp,
-            _ if idx == 1 && edge.is_none() => edge = temp,
-            _ => {}
-        }
-    }
-
-    let microwatts = scratch
-        .read_to_string(&hwmon_dir.join("power1_average"))
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .or_else(|| {
-            scratch
-                .read_to_string(&hwmon_dir.join("power1_input"))
-                .ok()
-                .and_then(|s| s.trim().parse::<f32>().ok())
-        });
-    let power_w = microwatts.map(|uw| Watts::new(uw / 1_000_000.0));
-
-    let fan_rpm = scratch
-        .read_to_string(&hwmon_dir.join("fan1_input"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
-
-    (edge, junction, power_w, fan_rpm)
-}
-
 struct ProcessCollectCtx<'a> {
     prev_ticks: &'a mut HashMap<(u32, u64), u64>,
     prev_io: &'a mut HashMap<(u32, u64), (u64, Instant)>,
     meta_cache: &'a mut HashMap<(u32, u64), CachedProcMeta>,
+    known_kthreads: &'a mut HashSet<u32>,
+    nvml_proc_vram: &'a HashMap<u32, u64>,
     scratch: &'a mut ScratchBuffers,
     total_cpu_delta: Option<u64>,
     cpu_cores: usize,
@@ -790,15 +919,22 @@ struct ProcessCollectCtx<'a> {
     now: Instant,
 }
 
+struct ProcTickState {
+    live_keys: HashSet<(u32, u64)>,
+    seen_kthreads: HashSet<u32>,
+}
+
 fn collect_processes(ctx: &mut ProcessCollectCtx<'_>) -> Vec<ProcessSample> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };
 
-    let mut samples = Vec::with_capacity(200);
-    let mut next_ticks = HashMap::with_capacity(200);
-    let mut next_io = HashMap::with_capacity(200);
-    let mut live_keys = HashSet::with_capacity(200);
+    let mut samples = Vec::with_capacity(256);
+    let mut out = ProcTickState {
+        live_keys: HashSet::with_capacity(256),
+        seen_kthreads: HashSet::with_capacity(ctx.known_kthreads.len().max(256)),
+    };
+    let mut proc_dir = PathBuf::from("/proc");
 
     for entry in entries.flatten() {
         let fname = entry.file_name();
@@ -815,118 +951,168 @@ fn collect_processes(ctx: &mut ProcessCollectCtx<'_>) -> Vec<ProcessSample> {
             continue;
         };
 
-        let mut proc_dir = entry.path();
-        proc_dir.push("stat");
-        let Ok(stat_text) = ctx.scratch.read_to_string(&proc_dir) else {
-            continue;
-        };
-        let _ = proc_dir.pop();
-        let Some(stat) = parse_proc_pid_stat(stat_text) else {
-            continue;
-        };
-
-        // Filter out kernel threads (`kthreadd` and zero-RSS kernel workers).
-        if stat.pid == 2 || stat.ppid == 2 || stat.rss_pages == 0 {
+        if ctx.known_kthreads.contains(&pid_raw)
+            && (ctx.tick_counter.saturating_add(u64::from(pid_raw))) % 30 != 0
+        {
+            let _ = out.seen_kthreads.insert(pid_raw);
             continue;
         }
 
-        let key = (pid_raw, stat.starttime);
-        let _ = live_keys.insert(key);
-        let proc_tick_sum = stat.utime.saturating_add(stat.stime);
-        next_ticks.insert(key, proc_tick_sum);
-
-        let cpu_pct = match (ctx.prev_ticks.get(&key), ctx.total_cpu_delta) {
-            (Some(&prev), Some(total_dt)) if total_dt > 0 => {
-                let d_proc = proc_tick_sum.saturating_sub(prev) as f32;
-                NonNegF32::new((d_proc / (total_dt as f32)) * (ctx.cpu_cores as f32) * 100.0)
-            }
-            _ => NonNegF32::ZERO,
-        };
-
-        let rss = stat.rss_pages.saturating_mul(ctx.page_size_bytes);
-        let io_bps = collect_proc_io_rate(
-            &mut proc_dir,
-            key,
-            ctx.prev_io,
-            &mut next_io,
-            ctx.scratch,
-            ctx.now,
-        );
-
-        let meta = get_or_refresh_meta(
-            ctx.meta_cache,
-            key,
-            &mut proc_dir,
-            &stat.comm,
-            ctx.tick_counter,
-            ctx.scratch,
-        );
-        let vram = read_proc_drm_vram(&mut proc_dir, &meta.dri_fds, ctx.scratch);
-
-        samples.push(ProcessSample {
-            pid,
-            ppid: stat.ppid,
-            name: Arc::clone(&meta.name),
-            cmdline: Arc::clone(&meta.cmdline),
-            cwd: meta.cwd.clone(),
-            session_tag: meta.session_tag.clone(),
-            cpu_pct,
-            rss: Bytes(rss),
-            vram: Bytes(vram),
-            io_bytes_per_sec: io_bps,
-        });
+        proc_dir.push(pid_str);
+        if let Some(sample) = collect_single_process(ctx, &mut proc_dir, pid, pid_raw, &mut out) {
+            samples.push(sample);
+        }
+        let _ = proc_dir.pop();
     }
 
-    *ctx.prev_ticks = next_ticks;
-    *ctx.prev_io = next_io;
-    ctx.meta_cache.retain(|k, _| live_keys.contains(k));
+    ctx.prev_ticks.retain(|k, _| out.live_keys.contains(k));
+    ctx.prev_io.retain(|k, _| out.live_keys.contains(k));
+    ctx.meta_cache.retain(|k, _| out.live_keys.contains(k));
+    ctx.known_kthreads.retain(|k| out.seen_kthreads.contains(k));
+    samples
+}
 
-    truncate_preserving_ancestors(samples, 160, 120)
+fn collect_single_process(
+    ctx: &mut ProcessCollectCtx<'_>,
+    proc_dir: &mut PathBuf,
+    pid: Pid,
+    pid_raw: u32,
+    out: &mut ProcTickState,
+) -> Option<ProcessSample> {
+    const PF_KTHREAD: u64 = 0x0020_0000;
+
+    proc_dir.push("stat");
+    let stat_res = ctx.scratch.read_small_str(proc_dir);
+    let _ = proc_dir.pop();
+    let stat = parse_proc_pid_stat_ref(stat_res.ok()?)?;
+
+    if stat.pid == 2 || stat.ppid == 2 || (stat.flags & PF_KTHREAD) != 0 || stat.vsize == 0 {
+        let _ = ctx.known_kthreads.insert(pid_raw);
+        let _ = out.seen_kthreads.insert(pid_raw);
+        return None;
+    }
+    let _ = ctx.known_kthreads.remove(&pid_raw);
+
+    let parent_pid = stat.ppid;
+    let starttime = stat.starttime;
+    let proc_tick_sum = stat.utime.saturating_add(stat.stime);
+    let rss = stat.rss_pages.saturating_mul(ctx.page_size_bytes);
+    let key = (pid_raw, starttime);
+    let fresh_name: Option<Arc<str>> = match ctx.meta_cache.get(&key) {
+        Some(existing) if existing.name.as_ref() == stat.comm => None,
+        _ => Some(Arc::from(stat.comm)),
+    };
+
+    let _ = out.live_keys.insert(key);
+    let prev_ticks_opt = ctx.prev_ticks.insert(key, proc_tick_sum);
+    let d_proc = prev_ticks_opt.map_or(0, |prev| proc_tick_sum.saturating_sub(prev));
+    let is_active_or_new = d_proc > 0 || prev_ticks_opt.is_none();
+
+    let cpu_pct = match (prev_ticks_opt, ctx.total_cpu_delta) {
+        (Some(_), Some(total_dt)) if total_dt > 0 => {
+            NonNegF32::new(((d_proc as f32) / (total_dt as f32)) * (ctx.cpu_cores as f32) * 100.0)
+        }
+        _ => NonNegF32::ZERO,
+    };
+
+    let meta = get_or_refresh_meta(
+        ctx.meta_cache,
+        key,
+        proc_dir,
+        fresh_name,
+        ctx.tick_counter,
+        ctx.scratch,
+    );
+    let io_bps = if meta.io_denied
+        || (!is_active_or_new && (ctx.tick_counter.saturating_add(u64::from(pid_raw))) % 4 != 0)
+    {
+        0
+    } else {
+        match collect_proc_io_rate(proc_dir, key, ctx.prev_io, ctx.scratch, ctx.now) {
+            Ok(rate) => rate,
+            Err(true) => {
+                meta.io_denied = true;
+                0
+            }
+            Err(false) => 0,
+        }
+    };
+
+    let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &meta.dri_fds, ctx.scratch);
+    if stale_fds {
+        meta.dri_fds = scan_dri_fds(proc_dir);
+        meta.last_fd_scan_tick = ctx.tick_counter;
+        let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &meta.dri_fds, ctx.scratch);
+        vram = refreshed_vram;
+    }
+    if let Some(&nvml_vram) = ctx.nvml_proc_vram.get(&pid_raw) {
+        vram = vram.saturating_add(nvml_vram);
+    }
+
+    Some(ProcessSample {
+        pid,
+        ppid: parent_pid,
+        name: Arc::clone(&meta.name),
+        cmdline: Arc::clone(&meta.cmdline),
+        cwd: meta.cwd.clone(),
+        session_tag: meta.session_tag.clone(),
+        cpu_pct,
+        rss: Bytes(rss),
+        vram: Bytes(vram),
+        io_bytes_per_sec: io_bps,
+    })
 }
 
 fn collect_proc_io_rate(
     proc_dir: &mut PathBuf,
     key: (u32, u64),
-    prev_io: &HashMap<(u32, u64), (u64, Instant)>,
-    next_io: &mut HashMap<(u32, u64), (u64, Instant)>,
+    prev_io: &mut HashMap<(u32, u64), (u64, Instant)>,
     scratch: &mut ScratchBuffers,
     now: Instant,
-) -> u64 {
+) -> Result<u64, bool> {
     proc_dir.push("io");
-    let io_res = scratch.read_to_string(proc_dir);
+    let io_res = scratch.read_small_str(proc_dir);
     let _ = proc_dir.pop();
-    let Ok(io_text) = io_res else {
-        return 0;
+    let io_text = match io_res {
+        Ok(text) => text,
+        Err(err) => return Err(err.kind() == std::io::ErrorKind::PermissionDenied),
     };
     let Some((read_b, write_b)) = parse_proc_io(io_text) else {
-        return 0;
+        return Ok(0);
     };
     let total_b = read_b.saturating_add(write_b);
-    next_io.insert(key, (total_b, now));
+    let prev_sample = prev_io.insert(key, (total_b, now));
 
-    if let Some(&(prev_b, prev_at)) = prev_io.get(&key) {
+    if let Some((prev_b, prev_at)) = prev_sample {
         let dt = now.duration_since(prev_at).as_secs_f64();
         if dt > 0.001 {
-            return (total_b.saturating_sub(prev_b) as f64 / dt) as u64;
+            return Ok((total_b.saturating_sub(prev_b) as f64 / dt) as u64);
         }
     }
-    0
+    Ok(0)
 }
 
 fn get_or_refresh_meta<'a>(
     cache: &'a mut HashMap<(u32, u64), CachedProcMeta>,
     key: (u32, u64),
     proc_dir: &mut PathBuf,
-    comm: &str,
+    fresh_name: Option<Arc<str>>,
     tick_counter: u64,
     scratch: &mut ScratchBuffers,
-) -> &'a CachedProcMeta {
+) -> &'a mut CachedProcMeta {
     match cache.entry(key) {
         Entry::Occupied(occupied) => {
             let entry = occupied.into_mut();
-            let staggered_due = (tick_counter.saturating_add(u64::from(key.0))) % 5 == 0;
-            if staggered_due || !entry.dri_fds.is_empty() {
+            if let Some(name) = fresh_name {
+                // Process `execve()` or `PR_SET_NAME` mutated image/env in place under the same `(pid, starttime)`.
+                *entry = read_fresh_proc_meta(proc_dir, name, tick_counter, scratch);
+                return entry;
+            }
+            if tick_counter.saturating_sub(entry.last_fd_scan_tick) >= 30
+                && (tick_counter.saturating_add(u64::from(key.0))) % 30 == 0
+            {
                 entry.dri_fds = scan_dri_fds(proc_dir);
+                entry.last_fd_scan_tick = tick_counter;
             }
             if tick_counter.saturating_sub(entry.last_refresh_tick) >= 5 {
                 proc_dir.push("cwd");
@@ -939,71 +1125,87 @@ fn get_or_refresh_meta<'a>(
             entry
         }
         Entry::Vacant(vacant) => {
-            let name: Arc<str> = Arc::from(comm);
-            proc_dir.push("cmdline");
-            let cmdline: Arc<str> = scratch.read_to_bytes(proc_dir).map_or_else(
-                |_| Arc::clone(&name),
-                |bytes| {
-                    let text = bytes
-                        .split(|b| *b == 0)
-                        .filter(|part| !part.is_empty())
-                        .map(|part| String::from_utf8_lossy(part).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if text.is_empty() {
-                        Arc::clone(&name)
-                    } else {
-                        Arc::from(text)
-                    }
-                },
-            );
-            let _ = proc_dir.pop();
-
-            proc_dir.push("cwd");
-            let cwd = fs::read_link(&*proc_dir)
-                .ok()
-                .map(|p| Arc::from(p.to_string_lossy().as_ref()));
-            let _ = proc_dir.pop();
-
-            proc_dir.push("environ");
-            let session_tag = scratch
-                .read_to_bytes(proc_dir)
-                .ok()
-                .and_then(parse_environ_session_tag)
-                .map(Arc::from);
-            let _ = proc_dir.pop();
-
-            let dri_fds = scan_dri_fds(proc_dir);
-
-            vacant.insert(CachedProcMeta {
-                name,
-                cmdline,
-                session_tag,
-                cwd,
-                dri_fds,
-                last_refresh_tick: tick_counter,
-            })
+            let name = fresh_name.unwrap_or_else(|| Arc::from(""));
+            vacant.insert(read_fresh_proc_meta(proc_dir, name, tick_counter, scratch))
         }
+    }
+}
+
+fn read_fresh_proc_meta(
+    proc_dir: &mut PathBuf,
+    name: Arc<str>,
+    tick_counter: u64,
+    scratch: &mut ScratchBuffers,
+) -> CachedProcMeta {
+    proc_dir.push("cmdline");
+    let cmdline: Arc<str> = scratch.read_to_bytes(proc_dir).map_or_else(
+        |_| Arc::clone(&name),
+        |bytes| {
+            let text = bytes
+                .split(|b| *b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.is_empty() {
+                Arc::clone(&name)
+            } else {
+                Arc::from(text)
+            }
+        },
+    );
+    let _ = proc_dir.pop();
+
+    proc_dir.push("cwd");
+    let cwd = fs::read_link(&*proc_dir)
+        .ok()
+        .map(|p| Arc::from(p.to_string_lossy().as_ref()));
+    let _ = proc_dir.pop();
+
+    proc_dir.push("environ");
+    let session_tag = scratch
+        .read_to_bytes(proc_dir)
+        .ok()
+        .and_then(parse_environ_session_tag)
+        .map(Arc::from);
+    let _ = proc_dir.pop();
+
+    let dri_fds = scan_dri_fds(proc_dir);
+
+    CachedProcMeta {
+        name,
+        cmdline,
+        session_tag,
+        cwd,
+        dri_fds,
+        io_denied: false,
+        last_refresh_tick: tick_counter,
+        last_fd_scan_tick: tick_counter,
     }
 }
 
 fn scan_dri_fds(proc_dir: &mut PathBuf) -> Vec<OsString> {
     proc_dir.push("fd");
     let fd_iter = fs::read_dir(&*proc_dir).ok();
-    let _ = proc_dir.pop();
     let Some(fd_dir) = fd_iter else {
+        let _ = proc_dir.pop();
         return Vec::new();
     };
 
     let mut dri_fds = Vec::new();
     for entry in fd_dir.flatten() {
-        let Ok(target) = fs::read_link(entry.path()) else {
+        let fd_name = entry.file_name();
+        proc_dir.push(&fd_name);
+        let tgt_res = fs::read_link(&*proc_dir);
+        let _ = proc_dir.pop();
+        let Ok(target) = tgt_res else {
             continue;
         };
         if target.to_string_lossy().starts_with("/dev/dri/") {
-            dri_fds.push(entry.file_name());
+            dri_fds.push(fd_name);
         }
     }
+    let _ = proc_dir.pop();
     dri_fds
 }
 
@@ -1011,21 +1213,31 @@ fn read_proc_drm_vram(
     proc_dir: &mut PathBuf,
     dri_fds: &[OsString],
     scratch: &mut ScratchBuffers,
-) -> u64 {
+) -> (u64, bool) {
     if dri_fds.is_empty() {
-        return 0;
+        return (0, false);
     }
 
     let mut clients: HashMap<(String, String), u64> = HashMap::new();
+    let mut stale_fds = false;
     proc_dir.push("fdinfo");
     for fd_name in dri_fds {
         proc_dir.push(fd_name);
-        let read_res = scratch.read_to_string(proc_dir);
+        let read_res = scratch.read_small_str(proc_dir);
         let _ = proc_dir.pop();
         let Ok(text) = read_res else {
+            stale_fds = true;
             continue;
         };
         let parsed = parse_drm_fdinfo(text);
+        if parsed.client_id.is_none()
+            && parsed.pdev.is_none()
+            && parsed.vram_bytes == 0
+            && parsed.engine_ns == 0
+        {
+            stale_fds = true;
+            continue;
+        }
         if parsed.vram_bytes == 0 {
             continue;
         }
@@ -1042,64 +1254,8 @@ fn read_proc_drm_vram(
     }
     let _ = proc_dir.pop();
 
-    clients.into_values().sum()
-}
-
-fn truncate_preserving_ancestors(
-    samples: Vec<ProcessSample>,
-    max_total: usize,
-    keep_top: usize,
-) -> Vec<ProcessSample> {
-    if samples.len() <= max_total {
-        return samples;
-    }
-
-    let by_pid: HashMap<u32, usize> = samples
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.pid.get(), i))
-        .collect();
-
-    let mut ranked: Vec<usize> = (0..samples.len()).collect();
-    ranked.sort_by(|&a, &b| {
-        let Some(sa) = samples.get(a) else {
-            return std::cmp::Ordering::Equal;
-        };
-        let Some(sb) = samples.get(b) else {
-            return std::cmp::Ordering::Equal;
-        };
-        sb.cpu_pct
-            .cmp(&sa.cpu_pct)
-            .then_with(|| sb.vram.cmp(&sa.vram))
-            .then_with(|| sb.io_bytes_per_sec.cmp(&sa.io_bytes_per_sec))
-            .then_with(|| sb.rss.cmp(&sa.rss))
-    });
-
-    let mut keep = vec![false; samples.len()];
-    for &idx in ranked.iter().take(keep_top) {
-        if let Some(slot) = keep.get_mut(idx) {
-            *slot = true;
-        }
-        let mut cur_idx = idx;
-        let mut visited = HashSet::new();
-        while let Some(proc_item) = samples.get(cur_idx) {
-            if !visited.insert(proc_item.pid.get()) || proc_item.ppid <= 1 {
-                break;
-            }
-            let Some(&parent_idx) = by_pid.get(&proc_item.ppid) else {
-                break;
-            };
-            if let Some(slot) = keep.get_mut(parent_idx) {
-                *slot = true;
-            }
-            cur_idx = parent_idx;
-        }
-    }
-
-    samples
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| keep.get(*idx).copied().unwrap_or(false))
-        .map(|(_, s)| s)
-        .collect()
+    (
+        clients.into_values().fold(0_u64, u64::saturating_add),
+        stale_fds,
+    )
 }

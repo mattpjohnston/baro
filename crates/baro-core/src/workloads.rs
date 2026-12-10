@@ -108,14 +108,19 @@ impl WorkloadStabilizer {
                 .enumerate()
                 .map(|(i, (id, b))| (id.as_str(), (i, *b)))
                 .collect();
+            let tail_bucket = self
+                .frozen_entries
+                .last()
+                .map_or(AttentionBucket::Idle, |&(_, b)| b);
 
             let mut out = Vec::with_capacity(groups.len());
             for group in groups {
                 let target = classify_raw(&group, ctx);
-                let live_bucket = step_tracker_map(&mut self.trackers, &group.id, target);
+                let _ = step_tracker_map(&mut self.trackers, &group.id, target);
+                // Keep newly spawned rows grouped under the trailing bucket so no duplicate headers appear.
                 let bucket = frozen_map
                     .get(group.id.as_str())
-                    .map_or(live_bucket, |&(_, frozen_b)| frozen_b);
+                    .map_or(tail_bucket, |&(_, frozen_b)| frozen_b);
                 out.push(StabilizedWorkload { group, bucket });
             }
             self.trackers.retain(|id, _| live_ids.contains(id));
@@ -299,12 +304,26 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
                 .then_with(|| a.pid.cmp(&b.pid))
         });
 
-        // Pick label & directory deterministically from the primary non-shell member when available.
+        let member_pids: HashSet<u32> = group.members.iter().map(|m| m.pid.get()).collect();
+        // Pick label & directory from the shallowest non-shell member so CPU bursts in children never flicker names.
         let primary = group
             .members
             .iter()
-            .find(|m| !is_shell(&m.name))
-            .or_else(|| group.members.first());
+            .filter(|m| !is_shell(&m.name))
+            .min_by_key(|m| {
+                (
+                    member_depth(m.pid.get(), &member_pids, &by_pid, processes),
+                    m.pid.get(),
+                )
+            })
+            .or_else(|| {
+                group.members.iter().min_by_key(|m| {
+                    (
+                        member_depth(m.pid.get(), &member_pids, &by_pid, processes),
+                        m.pid.get(),
+                    )
+                })
+            });
 
         if let Some(m) = primary {
             group.label = m.name.as_ref().to_string();
@@ -333,14 +352,44 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
     result
 }
 
+fn member_depth(
+    pid: u32,
+    member_pids: &HashSet<u32>,
+    by_pid: &HashMap<u32, usize>,
+    processes: &[ProcessSample],
+) -> usize {
+    let mut depth = 0_usize;
+    let mut cur_pid = pid;
+    let mut visited = HashSet::new();
+    let _ = visited.insert(cur_pid);
+    while let Some(&idx) = by_pid.get(&cur_pid)
+        && let Some(proc_item) = processes.get(idx)
+        && proc_item.ppid > 1
+        && member_pids.contains(&proc_item.ppid)
+        && visited.insert(proc_item.ppid)
+    {
+        depth = depth.saturating_add(1);
+        cur_pid = proc_item.ppid;
+    }
+    depth
+}
+
 fn resolve_group_identity(
     sample: &ProcessSample,
     by_pid: &HashMap<u32, usize>,
     processes: &[ProcessSample],
 ) -> (String, String, Option<String>) {
+    if let Some(tag) = &sample.session_tag {
+        let tag_str = tag.as_ref().to_string();
+        return (
+            format!("session:{tag_str}"),
+            sample.name.as_ref().to_string(),
+            Some(tag_str),
+        );
+    }
+
     let mut visited = HashSet::new();
     let mut current = sample;
-    let initial_tag = sample.session_tag.clone();
     let _ = visited.insert(sample.pid.get());
 
     while current.ppid > 1 {
@@ -356,23 +405,16 @@ fn resolve_group_identity(
         if is_session_boundary(&parent.name) {
             break;
         }
-        if let Some(tag) = &initial_tag {
-            if parent.session_tag.as_deref() != Some(tag.as_ref()) {
-                break;
-            }
-        } else if parent.session_tag.is_some() {
-            break;
+        // Children whose `environ` failed with EACCES/env-i inherit their pre-boundary ancestor tag.
+        if let Some(tag) = &parent.session_tag {
+            let tag_str = tag.as_ref().to_string();
+            return (
+                format!("session:{tag_str}"),
+                parent.name.as_ref().to_string(),
+                Some(tag_str),
+            );
         }
         current = parent;
-    }
-
-    if let Some(tag) = initial_tag.or_else(|| current.session_tag.clone()) {
-        let tag_str = tag.as_ref().to_string();
-        return (
-            format!("session:{tag_str}"),
-            current.name.as_ref().to_string(),
-            Some(tag_str),
-        );
     }
 
     let key = format!("tree:{}:{}", current.pid.get(), current.name);
@@ -396,6 +438,9 @@ fn is_session_boundary(name: &str) -> bool {
             | "alacritty"
             | "kitty"
             | "wezterm"
+            | "wezterm-gui"
+            | "wezterm-mux-server"
+            | "Hyprland"
             | "hyprland"
             | "gnome-shell"
             | "kwin_wayland"

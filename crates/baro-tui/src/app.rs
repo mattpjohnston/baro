@@ -12,7 +12,8 @@ use crate::theme::{ThemeKind, ThemePalette};
 /// Outcome of handling a keyboard event in the TUI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopAction {
-    Continue,
+    Ignore,
+    Redraw,
     Quit,
 }
 
@@ -24,19 +25,29 @@ pub enum InputMode {
     Filtering,
 }
 
+/// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackMode {
+    #[default]
+    Live,
+    Scrubbed {
+        timestamp_ms: u64,
+    },
+}
+
 /// Pure, testable TUI state machine.
 #[derive(Debug)]
 pub struct AppState {
     pub history: HistoryStore,
     pub stabilizer: WorkloadStabilizer,
     pub lens: Lens,
-    pub scrub_timestamp_ms: Option<u64>,
-    pub paused: bool,
+    pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
     pub input_mode: InputMode,
     pub filter_text: String,
     pub palette: ThemePalette,
+    pub last_poll_error: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
 }
 
@@ -54,13 +65,13 @@ impl AppState {
             history: HistoryStore::default_five_minutes(),
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
-            scrub_timestamp_ms: None,
-            paused: false,
+            playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
             palette,
+            last_poll_error: None,
             cached_workloads: Vec::new(),
         }
     }
@@ -75,18 +86,34 @@ impl AppState {
         state
     }
 
+    /// Whether playback is currently paused / pinned at a scrubbed frame.
+    #[must_use]
+    pub const fn is_scrubbed(&self) -> bool {
+        matches!(self.playback, PlaybackMode::Scrubbed { .. })
+    }
+
+    /// Pinned timestamp in milliseconds when scrubbed.
+    #[must_use]
+    pub const fn scrub_timestamp_ms(&self) -> Option<u64> {
+        match self.playback {
+            PlaybackMode::Live => None,
+            PlaybackMode::Scrubbed { timestamp_ms } => Some(timestamp_ms),
+        }
+    }
+
     /// Appends a live snapshot into history and updates workloads cleanly without scrub drift.
     pub fn push_snapshot(&mut self, snapshot: SystemSnapshot) {
+        self.last_poll_error = None;
         let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
         self.history.push(snapshot);
-        if !self.paused && self.scrub_timestamp_ms.is_none() {
-            self.recompute_workloads(false);
-        } else if let Some(pinned_ts) = self.scrub_timestamp_ms
-            && self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts
-        {
-            // Pinned frame was evicted off the left edge; refresh historical workloads to match.
-            self.scrub_timestamp_ms = Some(pinned_ts);
-            self.recompute_workloads(true);
+        match self.playback {
+            PlaybackMode::Live => self.recompute_workloads(false),
+            PlaybackMode::Scrubbed { .. } => {
+                // If the pinned frame was evicted off the left edge, re-evaluate the new oldest frame.
+                if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
+                    self.recompute_workloads(true);
+                }
+            }
         }
     }
 
@@ -96,10 +123,11 @@ impl AppState {
         if self.history.is_empty() {
             return None;
         }
-        if let Some(ts) = self.scrub_timestamp_ms {
-            self.history.index_by_timestamp(ts)
-        } else {
-            Some(self.history.len().saturating_sub(1))
+        match self.playback {
+            PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
+            PlaybackMode::Scrubbed { timestamp_ms } => {
+                self.history.index_by_timestamp(timestamp_ms)
+            }
         }
     }
 
@@ -119,9 +147,12 @@ impl AppState {
     pub fn set_scrub_index(&mut self, index: Option<usize>) {
         if let Some(idx) = index {
             let clamped = idx.min(self.history.len().saturating_sub(1));
-            self.scrub_timestamp_ms = self.history.get(clamped).map(|s| s.timestamp_ms);
-            self.paused = true;
-            self.recompute_workloads(true);
+            if let Some(snap) = self.history.get(clamped) {
+                self.playback = PlaybackMode::Scrubbed {
+                    timestamp_ms: snap.timestamp_ms,
+                };
+                self.recompute_workloads(true);
+            }
         } else {
             self.return_to_live();
         }
@@ -136,8 +167,7 @@ impl AppState {
 
     /// Resumes live streaming at the newest frame.
     pub fn return_to_live(&mut self) {
-        self.scrub_timestamp_ms = None;
-        self.paused = false;
+        self.playback = PlaybackMode::Live;
         self.recompute_workloads(false);
     }
 
@@ -151,6 +181,14 @@ impl AppState {
                 needle.is_empty()
                     || w.group.label.to_ascii_lowercase().contains(&needle)
                     || w.group.directory.to_ascii_lowercase().contains(&needle)
+                    || w.group
+                        .session_tag
+                        .as_deref()
+                        .is_some_and(|tag| tag.to_ascii_lowercase().contains(&needle))
+                    || w.group
+                        .members
+                        .iter()
+                        .any(|m| m.name.to_ascii_lowercase().contains(&needle))
             })
             .collect()
     }
@@ -181,7 +219,7 @@ impl AppState {
     /// Processes one keyboard event while filtering release/duplicate repeats and invalid modifiers.
     pub fn handle_key(&mut self, key: KeyEvent) -> LoopAction {
         if key.kind == KeyEventKind::Release {
-            return LoopAction::Continue;
+            return LoopAction::Ignore;
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -192,65 +230,106 @@ impl AppState {
             return self.handle_filter_key(key);
         }
 
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         if key.kind == KeyEventKind::Repeat {
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-                KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-                KeyCode::Char('[') => self.step_scrub(-1),
-                KeyCode::Char(']') => self.step_scrub(1),
-                _ => {}
+            if !plain_mod {
+                return LoopAction::Ignore;
             }
-            return LoopAction::Continue;
+            return self.handle_repeat_key(key.code);
         }
 
-        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         match key.code {
             KeyCode::Char('q') if plain_mod => return LoopAction::Quit,
             KeyCode::Char(ch @ ('1' | '2' | '3' | '4')) if plain_mod => {
                 if let Some(lens) = Lens::from_key(ch) {
                     self.lens = lens;
-                    self.recompute_workloads(self.scrub_timestamp_ms.is_some());
+                    return LoopAction::Redraw;
                 }
+                return LoopAction::Ignore;
             }
             KeyCode::Char(' ') if plain_mod => {
-                if self.paused || self.scrub_timestamp_ms.is_some() {
+                if self.is_scrubbed() {
                     self.return_to_live();
                 } else {
                     self.set_scrub_index(self.active_index());
                 }
+                return LoopAction::Redraw;
             }
-            KeyCode::Char('[') if plain_mod => self.step_scrub(-1),
-            KeyCode::Char(']') if plain_mod => self.step_scrub(1),
-            KeyCode::Char('s') if plain_mod => self.jump_to_peak_spike(),
-            KeyCode::Char('l' | 'L') if plain_mod => self.return_to_live(),
+            KeyCode::Char('[') if plain_mod => {
+                self.step_scrub(-1);
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char(']') if plain_mod => {
+                self.step_scrub(1);
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char('s') if plain_mod => {
+                self.jump_to_peak_spike();
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char('l' | 'L') if plain_mod => {
+                self.return_to_live();
+                return LoopAction::Redraw;
+            }
             KeyCode::Char('/') if plain_mod => {
                 self.input_mode = InputMode::Filtering;
+                return LoopAction::Redraw;
             }
             KeyCode::Char('f') if plain_mod => {
                 let frozen = !self.stabilizer.is_hover_frozen();
                 self.stabilizer.set_hover_frozen(frozen);
+                return LoopAction::Redraw;
             }
-            KeyCode::Down => self.move_selection(1),
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Char('j') if plain_mod => self.move_selection(1),
-            KeyCode::Char('k') if plain_mod => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') if plain_mod => {
+                self.move_selection(1);
+                return LoopAction::Redraw;
+            }
+            KeyCode::Up | KeyCode::Char('k') if plain_mod => {
+                self.move_selection(-1);
+                return LoopAction::Redraw;
+            }
             KeyCode::Enter if plain_mod => {
                 if self.selected_workload().is_some() {
                     self.inspector_open = !self.inspector_open;
+                    return LoopAction::Redraw;
                 }
             }
             KeyCode::Esc if plain_mod => {
                 if self.inspector_open {
                     self.inspector_open = false;
+                    return LoopAction::Redraw;
                 } else if !self.filter_text.is_empty() {
                     self.filter_text.clear();
                     self.reconcile_selection();
+                    return LoopAction::Redraw;
                 }
             }
             _ => {}
         }
 
-        LoopAction::Continue
+        LoopAction::Ignore
+    }
+
+    fn handle_repeat_key(&mut self, code: KeyCode) -> LoopAction {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_selection(1);
+                LoopAction::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_selection(-1);
+                LoopAction::Redraw
+            }
+            KeyCode::Char('[') => {
+                self.step_scrub(-1);
+                LoopAction::Redraw
+            }
+            KeyCode::Char(']') => {
+                self.step_scrub(1);
+                LoopAction::Redraw
+            }
+            _ => LoopAction::Ignore,
+        }
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> LoopAction {
@@ -258,22 +337,25 @@ impl AppState {
         match key.code {
             KeyCode::Esc | KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
             }
             KeyCode::Backspace => {
                 let _ = self.filter_text.pop();
                 self.reconcile_selection();
+                LoopAction::Redraw
             }
             KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                 self.filter_text.clear();
                 self.reconcile_selection();
+                LoopAction::Redraw
             }
             KeyCode::Char(ch) if plain_mod && key.kind == KeyEventKind::Press => {
                 self.filter_text.push(ch);
                 self.reconcile_selection();
+                LoopAction::Redraw
             }
-            _ => {}
+            _ => LoopAction::Ignore,
         }
-        LoopAction::Continue
     }
 
     fn step_scrub(&mut self, delta: isize) {

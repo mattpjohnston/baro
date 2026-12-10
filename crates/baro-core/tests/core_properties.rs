@@ -1,12 +1,13 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use baro_core::collector::{HostSource, LocalHostSource};
 use baro_core::history::HistoryStore;
 use baro_core::lens::evaluate;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
-    AttentionBucket, Bytes, Celsius, HealthState, Lens, NonNegF32, Percent, Pid, ProcessSample,
-    PsiMetric,
+    AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, NonNegF32, Percent, Pid,
+    ProcessSample, PsiMetric,
 };
 use baro_core::workloads::{
     PressureContext, PressureDomain, WorkloadGroup, WorkloadStabilizer, classify_historical,
@@ -339,4 +340,142 @@ fn standalone_io_psi_and_gpu_throttle_and_memory_rss_actor_work() {
         hist.first().expect("hog").bucket,
         AttentionBucket::Pressured
     );
+}
+
+#[test]
+fn history_preserves_monotonicity_across_u64_max_and_nonneg_saturates() {
+    let mut sim = SimCollector::new(3);
+    let base = sim.preseed_history(1).remove(0);
+    let mut store = HistoryStore::new(NonZeroUsize::new(4).expect("non-zero"));
+
+    for ts in [100_u64, u64::MAX, 50_u64, 200_u64] {
+        let mut s = base.clone();
+        s.timestamp_ms = ts;
+        store.push(s);
+    }
+
+    let timestamps: Vec<u64> = store.iter().map(|s| s.timestamp_ms).collect();
+    assert_eq!(timestamps, vec![100, u64::MAX]);
+    assert_eq!(store.index_by_timestamp(u64::MAX), Some(1));
+    assert_eq!(store.index_by_timestamp(50), Some(0));
+
+    let saturated = NonNegF32::new(f32::MAX).saturating_add(NonNegF32::new(f32::MAX));
+    assert_eq!(saturated.value(), f32::MAX);
+}
+
+#[test]
+fn lens_resolves_agents_without_desktop_vram_hijack_and_ranks_stalls_first() {
+    let mut agents = SimCollector::with_scenario(4, SimScenario::AgentsMemory);
+    let frames = agents.preseed_history(5);
+    let eval = evaluate(frames.first().expect("agent frame"), Lens::Auto);
+    assert_eq!(eval.effective_lens, Lens::Agents);
+
+    // Idle 2 GiB desktop GPU + IO PSI must not trigger ML dataloader starvation.
+    let mut desktop = SimCollector::new(2).preseed_history(1).remove(0);
+    desktop.gpus.first_mut().expect("gpu").vram_used = Bytes(2 * 1_073_741_824);
+    desktop.gpus.first_mut().expect("gpu").busy_pct = Percent::new(2.0);
+    desktop.storage.psi = Some(PsiMetric::new(Percent::new(30.0), Percent::new(0.0)));
+    desktop.processes.clear();
+    let d_eval = evaluate(&desktop, Lens::Auto);
+    assert_eq!(d_eval.effective_lens, Lens::Auto);
+    assert_eq!(d_eval.health, HealthState::Pressured);
+
+    // Pressured memory must not hide a Stalled storage subsystem.
+    let mut mixed = desktop;
+    mixed.gpus.clear();
+    mixed.memory.psi = Some(PsiMetric::new(Percent::new(24.0), Percent::new(0.0)));
+    mixed.storage.psi = Some(PsiMetric::new(Percent::new(30.0), Percent::new(12.0)));
+    let m_eval = evaluate(&mixed, Lens::Auto);
+    assert_eq!(m_eval.health, HealthState::Stalled);
+    assert_eq!(m_eval.pressure_context.domain, PressureDomain::Io);
+    assert!(
+        m_eval
+            .anomaly
+            .expect("stall anomaly")
+            .title
+            .contains("Storage I/O stall")
+    );
+}
+
+#[test]
+fn grouping_inherits_session_keeps_shallow_label_and_freeze_avoids_duplicate_headers() {
+    let samples = vec![
+        ProcessSample {
+            pid: Pid::new(10).expect("pid"),
+            ppid: 1,
+            name: Arc::from("Hyprland"),
+            cmdline: Arc::from("Hyprland"),
+            cwd: Some(Arc::from("/")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(2.0),
+            rss: Bytes(100_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+        ProcessSample {
+            pid: Pid::new(20).expect("pid"),
+            ppid: 10,
+            name: Arc::from("claude"),
+            cmdline: Arc::from("claude"),
+            cwd: Some(Arc::from("/home/matt/repos/baro")),
+            session_tag: Some(Arc::from("baro:agent-1")),
+            cpu_pct: NonNegF32::new(5.0),
+            rss: Bytes(200_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+        ProcessSample {
+            pid: Pid::new(30).expect("pid"),
+            ppid: 20,
+            name: Arc::from("rustc"),
+            cmdline: Arc::from("rustc --crate-name baro"),
+            cwd: Some(Arc::from("/tmp/rustc")),
+            // Simulate EACCES on child /proc/<pid>/environ while parent is tagged.
+            session_tag: None,
+            cpu_pct: NonNegF32::new(320.0),
+            rss: Bytes(900_000_000),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+    ];
+
+    let groups = group_workloads(&samples);
+    let agent = groups
+        .iter()
+        .find(|g| g.session_tag.as_deref() == Some("baro:agent-1"))
+        .expect("agent group merged");
+    assert_eq!(agent.proc_count, 2);
+    assert_eq!(agent.label, "claude");
+    assert_eq!(agent.directory, "/home/matt/repos/baro");
+
+    // Hover-frozen mode with newly arrived workload keeps bucket sequence contiguous.
+    let mk = |id: &str, cpu: f32| WorkloadGroup {
+        id: id.to_string(),
+        label: id.to_string(),
+        directory: String::from("/tmp"),
+        session_tag: None,
+        proc_count: 1,
+        cpu_pct: NonNegF32::new(cpu),
+        rss: Bytes(100_000_000),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+        members: vec![],
+    };
+    let mut stab = WorkloadStabilizer::new();
+    let _ = stab.update(vec![mk("old", 1.0)], PressureContext::default());
+    stab.set_hover_frozen(true);
+    let out = stab.update(
+        vec![mk("old", 1.0), mk("new_hot", 50.0)],
+        PressureContext::default(),
+    );
+    assert_eq!(out.len(), 2);
+    assert_eq!(out.first().expect("first").bucket, AttentionBucket::Idle);
+    assert_eq!(out.get(1).expect("second").bucket, AttentionBucket::Idle);
+
+    // LocalHostSource updates its host_id dynamically from polled snapshots.
+    let sim = SimCollector::new(1);
+    let mut src = LocalHostSource::new(HostId::localhost(), sim);
+    assert_eq!(src.host_id().as_str(), "localhost");
+    let snap = src.poll().expect("local host poll");
+    assert_eq!(src.host_id().as_str(), snap.host.id.as_str());
 }

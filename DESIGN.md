@@ -119,7 +119,7 @@ Most remote monitors fail because switching machines feels like opening an SSH s
 | `status.stall` | `#C7383E` | Calibrated darker crimson for light contrast |
 
 #### Unified & TUI Theming
-- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty / iTerm2-compatible theme file import**, alongside `comfortable` vs. `compact` density and **inactive window dimming** that wakes back to full contrast whenever an anomaly fires.
+- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty `key = value` theme file import**, alongside `comfortable` vs. `compact` density and **inactive window dimming** that wakes back to full contrast whenever an anomaly fires.
 - **TUI Default (`inherit-terminal`):** Uses terminal foreground/background and standard ANSI palette slots so Baro immediately matches Ghostty, Kitty, Alacritty, or any user terminal colorscheme.
 - **Bundled Truecolor Themes:** Optional `baro-dark` and `baro-daylight` matching the exact hex tokens above for 24-bit terminals and GPUI.
 

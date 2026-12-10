@@ -129,10 +129,15 @@ impl NonNegF32 {
         self.0
     }
 
-    /// Adds two finite non-negative numbers safely.
+    /// Adds two finite non-negative numbers safely, saturating overflow to `f32::MAX`.
     #[must_use]
     pub fn saturating_add(self, rhs: Self) -> Self {
-        Self::new(self.0 + rhs.0)
+        let sum = self.0 + rhs.0;
+        if sum.is_finite() {
+            Self::new(sum)
+        } else {
+            Self(f32::MAX)
+        }
     }
 }
 

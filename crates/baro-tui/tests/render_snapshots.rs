@@ -9,6 +9,28 @@ use baro_tui::app::{AppState, InputMode, LoopAction};
 use baro_tui::theme::{ThemeKind, ThemePalette, parse_ghostty_theme};
 use baro_tui::ui;
 
+fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16, x_end: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut row = String::new();
+    let mut skip = 0_usize;
+    for x in 0..x_end {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if let Some(cell) = buf.cell((x, y)) {
+            let sym = cell.symbol();
+            let w = sym.width();
+            if w > 1 {
+                skip = w - 1;
+            }
+            row.push_str(sym);
+        }
+    }
+    row
+}
+
 fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test backend init");
@@ -19,11 +41,7 @@ fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
 
     let mut out = String::new();
     for y in 0..height {
-        for x in 0..width {
-            if let Some(cell) = buf.cell((x, y)) {
-                out.push_str(cell.symbol());
-            }
-        }
+        out.push_str(&buffer_row_text(buf, y, width));
         out.push('\n');
     }
     out
@@ -81,7 +99,14 @@ fn tui_renders_healthy_spikes_and_breakpoints_without_clipping() {
     assert!(split.contains("Inspector:"));
     assert!(split.contains("[q] Quit"));
 
-    // 5. Tiny terminal (40x12) must not panic or fail.
+    // 5. Minimum Full (100x26) and Compact (80x16) breakpoints with anomaly + scrub + Inspector must still keep Footer visible.
+    state.inspector_open = true;
+    let min_full = render_to_string(&state, 100, 26);
+    assert!(min_full.contains("[q] Quit"));
+    let min_compact = render_to_string(&state, 80, 16);
+    assert!(min_compact.contains("[q] Quit"));
+
+    // 6. Tiny terminal (40x12) must not panic or fail.
     state.inspector_open = false;
     let tiny = render_to_string(&state, 40, 12);
     assert_no_box_corners(&tiny);
@@ -109,16 +134,23 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
     let frames = sim.preseed_history(120);
     let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit));
 
-    // Release event must never toggle pause or trigger quit (H2).
+    // Release event returns LoopAction::Ignore so TUI skips redundant redraws (M7).
     let mut release_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
     release_q.kind = KeyEventKind::Release;
-    assert_eq!(state.handle_key(release_q), LoopAction::Continue);
+    assert_eq!(state.handle_key(release_q), LoopAction::Ignore);
 
-    // Ctrl+Q must NOT quit (H2).
+    // Ctrl+Q must NOT quit and returns Ignore.
     assert_eq!(
         state.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
-        LoopAction::Continue
+        LoopAction::Ignore
     );
+
+    // Repeat with Ctrl modifier must NOT move selection (M4).
+    let initial_sel = state.selected_display_index();
+    let mut repeat_ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    repeat_ctrl_j.kind = KeyEventKind::Repeat;
+    assert_eq!(state.handle_key(repeat_ctrl_j), LoopAction::Ignore);
+    assert_eq!(state.selected_display_index(), initial_sel);
 
     // Filter mode ignores Alt+x and Ctrl+U clears filter.
     state.handle_key(key_press(KeyCode::Char('/')));
@@ -150,16 +182,36 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
 
     // Jump to spike (`s`), step forward (`]`), resume live (`Space`), switch lens (`2`), quit (`q`).
     state.handle_key(key_press(KeyCode::Char('s')));
-    assert!(state.paused);
-    assert!(state.scrub_timestamp_ms.is_some());
+    assert!(state.is_scrubbed());
+    assert!(state.scrub_timestamp_ms().is_some());
     state.handle_key(key_press(KeyCode::Char('[')));
     state.handle_key(key_press(KeyCode::Char(']')));
     state.handle_key(key_press(KeyCode::Char(' ')));
-    assert!(!state.paused);
-    assert!(state.scrub_timestamp_ms.is_none());
+    assert!(!state.is_scrubbed());
+    assert!(state.scrub_timestamp_ms().is_none());
 
-    state.handle_key(key_press(KeyCode::Char('2')));
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('2'))),
+        LoopAction::Redraw
+    );
     assert_eq!(state.lens, Lens::Agents);
+
+    // Switching lenses (`1`-`4`) must NOT advance live hysteresis when a peak stall frame arrives (M4).
+    let mut stall_sim = SimCollector::new(7);
+    let stalled_snap = stall_sim.preseed_history(81).pop().expect("peak frame");
+    state.push_snapshot(stalled_snap);
+    let after_one_tick = state.display_workloads().first().expect("first").bucket;
+    state.handle_key(key_press(KeyCode::Char('3')));
+    state.handle_key(key_press(KeyCode::Char('1')));
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .expect("still same bucket")
+            .bucket,
+        after_one_tick
+    );
+
     assert_eq!(
         state.handle_key(key_press(KeyCode::Char('q'))),
         LoopAction::Quit
@@ -170,10 +222,10 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
 fn ghostty_theme_importer_parses_hex_and_ansi_slots() {
     let theme_txt = "\
         # Comment\n\
-        background = #1a1b26\n\
-        foreground = #c0caf5\n\
+        background =  #1a1b26  # inline comment\n\
+        foreground =\t#c0caf5 # tail comment\n\
         selection-background = #283457\n\
-        palette = 1=#f7768e\n\
+        palette = 1 = #f7768e # red\n\
         palette = 2=#9ece6a\n\
         palette = 3=#e0af68\n\
         palette = 4=#7aa2f7\n\
@@ -184,4 +236,79 @@ fn ghostty_theme_importer_parses_hex_and_ansi_slots() {
     assert_eq!(pal.accent, Color::Rgb(0x7a, 0xa2, 0xf7));
     assert_eq!(pal.pressure, Color::Rgb(0xe0, 0xaf, 0x68));
     assert_eq!(pal.stall, Color::Rgb(0xf7, 0x76, 0x8e));
+}
+
+#[test]
+fn wide_unicode_cjk_names_keep_columns_aligned_and_multi_gpu_renders_indexed_labels() {
+    use baro_core::collector::Collector;
+
+    let mut sim = SimCollector::new(3);
+    let mut frames = sim.preseed_history(81);
+    let stall_last = frames.last_mut().expect("stall frame");
+    if let Some(gpu0) = stall_last.gpus.first().cloned() {
+        let mut gpu1 = gpu0;
+        gpu1.index = 1;
+        gpu1.busy_pct = baro_core::types::Percent::new(12.0);
+        stall_last.gpus.push(gpu1);
+    }
+    if let Some(proc0) = stall_last.processes.first_mut() {
+        proc0.name = std::sync::Arc::from("训练任务_worker_alpha");
+        proc0.cwd = Some(std::sync::Arc::from("/home/工作/vision"));
+        proc0.session_tag = Some(std::sync::Arc::from("baro:train"));
+    }
+
+    let palette = ThemePalette::from_kind(ThemeKind::Dark);
+    let mut state = AppState::with_history(frames, palette);
+    state.inspector_open = true;
+
+    let rendered = render_to_string(&state, 120, 34);
+    assert!(rendered.contains("GPU 0"));
+    assert!(rendered.contains("GPU 1"));
+    assert!(rendered.contains("训练"));
+    assert!(rendered.contains("Session: baro:train"));
+    assert!(rendered.contains("1010"));
+
+    // Confirm CJK workload row `%` sits at the exact same terminal cell x as ASCII workload row.
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).expect("test backend");
+    terminal
+        .draw(|frame| ui::render(frame, &state))
+        .expect("draw succeeds");
+    let buf = terminal.backend().buffer();
+    let find_row = |needle: &str| -> u16 {
+        (0..34_u16)
+            .find(|&y| buffer_row_text(buf, y, 78).contains(needle))
+            .expect("row found")
+    };
+    let cjk_y = find_row("训练");
+    let ascii_y = find_row("claude");
+    let pct_x = |y: u16| -> u16 {
+        (0..78_u16)
+            .find(|&x| buf.cell((x, y)).is_some_and(|c| c.symbol() == "%"))
+            .expect("pct cell")
+    };
+    assert_eq!(pct_x(cjk_y), pct_x(ascii_y));
+
+    // Hover-freeze Pressured row then push a genuinely Healthy snap with the same workload:
+    // Pressured row must NOT render in green (`palette.healthy`)!
+    state.stabilizer.set_hover_frozen(true);
+    let mut healthy_snap = SimCollector::new(3).collect().expect("healthy tick 0");
+    healthy_snap.timestamp_ms += 200_000;
+    if let Some(proc0) = healthy_snap.processes.first_mut() {
+        proc0.session_tag = Some(std::sync::Arc::from("baro:train"));
+    }
+    assert_eq!(
+        baro_core::lens::evaluate(&healthy_snap, Lens::Auto).health,
+        baro_core::types::HealthState::Healthy
+    );
+    state.push_snapshot(healthy_snap);
+    let mut t2 = Terminal::new(TestBackend::new(120, 34)).expect("t2");
+    t2.draw(|frame| ui::render(frame, &state)).expect("draw t2");
+    let buf2 = t2.backend().buffer();
+    let pressured_y = (0..34_u16)
+        .find(|&y| buffer_row_text(buf2, y, 78).contains(" Pressured"))
+        .expect("Pressured bucket still frozen");
+    let hdr_fg = buf2.cell((1, pressured_y)).expect("cell").fg;
+    assert_ne!(hdr_fg, palette.healthy);
+    assert_eq!(hdr_fg, palette.pressure);
 }

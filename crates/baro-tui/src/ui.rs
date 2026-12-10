@@ -62,11 +62,13 @@ fn render_full(
     palette: &ThemePalette,
 ) {
     let has_anomaly = eval.anomaly.is_some();
-    let scrub_banner = u16::from(state.paused || state.scrub_timestamp_ms.is_some());
+    let scrub_banner = u16::from(state.is_scrubbed());
     let ribbon_h = 5 + scrub_banner;
     let sub_rows = subsystem_line_count(snap, eval, true);
-    let inline_insp_h = if state.inspector_open && area.width < 112 {
-        8
+    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let reserved = 1 + 1 + ribbon_h + u16::from(has_anomaly) + 1 + sub_rows + 1 + 1 + 1;
+    let inline_insp_h = if show_inspector && area.width < 112 {
+        area.height.saturating_sub(reserved + 4).min(8)
     } else {
         0
     };
@@ -157,7 +159,13 @@ fn render_compact(
 ) {
     let has_anomaly = eval.anomaly.is_some();
     let sub_rows = subsystem_line_count(snap, eval, false);
-    let inline_insp_h = if state.inspector_open { 6 } else { 0 };
+    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let reserved = 1 + 1 + u16::from(has_anomaly) + sub_rows + 1 + 1 + 1;
+    let inline_insp_h = if show_inspector {
+        area.height.saturating_sub(reserved + 3).min(6)
+    } else {
+        0
+    };
 
     let chunks = Layout::vertical([
         Constraint::Length(1),
@@ -214,8 +222,9 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let inline_insp_h = if state.inspector_open && area.height >= 16 {
-        4
+    let show_inspector = state.inspector_open && state.selected_workload().is_some();
+    let inline_insp_h = if show_inspector && area.height >= 13 {
+        area.height.saturating_sub(10).min(4)
     } else {
         0
     };
@@ -272,7 +281,8 @@ fn render_header(
     narrow: bool,
 ) {
     let status_color = health_color(eval.health, palette);
-    let offset_str = match (state.paused, state.active_index()) {
+    let scrubbed = state.is_scrubbed();
+    let offset_str = match (scrubbed, state.active_index()) {
         (true, Some(idx)) => {
             let secs = state.history.offset_secs(idx).unwrap_or(0);
             format!("Paused -{secs}s")
@@ -322,7 +332,7 @@ fn render_header(
     spans.push(Span::raw("   "));
     spans.push(Span::styled(
         offset_str,
-        Style::default().fg(if state.paused {
+        Style::default().fg(if scrubbed {
             palette.accent
         } else {
             palette.text_secondary
@@ -387,7 +397,13 @@ fn bucket_history_tracks(
                 mem_max = (mv, st.memory);
             }
             let gv = frame.frame.as_ref().map_or_else(
-                || frame.gpus.first().map_or(0.0, |g| g.busy_pct.value()),
+                || {
+                    frame
+                        .gpus
+                        .iter()
+                        .map(|g| g.busy_pct.value())
+                        .fold(0.0_f32, f32::max)
+                },
                 |f| ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
             );
             if st.gpu > gpu_max.1 || (st.gpu == gpu_max.1 && gv >= gpu_max.0) {
@@ -486,7 +502,7 @@ fn render_pressure_ribbon(
     let track_width = usize::from(area.width.saturating_sub(38)).clamp(12, 64);
     let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) =
         bucket_history_tracks(&state.history, track_width, active_idx);
-    let show_cursor = state.paused || state.scrub_timestamp_ms.is_some();
+    let show_cursor = state.is_scrubbed();
     let (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note) =
         ribbon_notes_and_gpu(snap, eval);
 
@@ -638,9 +654,10 @@ fn render_subsystems(
 ) {
     let active_idx = state.active_index().unwrap_or(0);
     let sub = eval.subsystems;
+    let spark_len = if is_full { 10 } else { 8 };
     let mut lines = Vec::new();
 
-    append_frametime_row(&mut lines, state, snap, eval, active_idx, palette);
+    append_frametime_row(&mut lines, state, snap, eval, active_idx, is_full, palette);
 
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
     let cpu_pwr = fmt_opt_watts(snap.cpu.power_w);
@@ -672,27 +689,35 @@ fn render_subsystems(
         )
     };
 
-    let cpu_spark = recent_spark(&state.history, active_idx, 10, |s| s.cpu.total_pct.value());
-    let mem_spark = recent_spark(&state.history, active_idx, 10, |s| {
+    let cpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
+        s.cpu.total_pct.value()
+    });
+    let mem_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.memory.pressure_pct.value()
     });
 
     lines.push(subsystem_line(
-        "CPU",
-        snap.cpu.total_pct.value(),
-        &format!("{:4.0}%", snap.cpu.total_pct.value()),
-        sub.cpu,
-        &cpu_spark,
-        &cpu_ctx,
+        &SubsystemRow {
+            name: "CPU",
+            pct: snap.cpu.total_pct.value(),
+            val_label: &format!("{:5.0}%", snap.cpu.total_pct.value()),
+            state: sub.cpu,
+            spark: &cpu_spark,
+            context: &cpu_ctx,
+            is_full,
+        },
         palette,
     ));
     lines.push(subsystem_line(
-        "Memory",
-        snap.memory.pressure_pct.value(),
-        &format!("{:4.0}%", snap.memory.pressure_pct.value()),
-        sub.memory,
-        &mem_spark,
-        &mem_ctx,
+        &SubsystemRow {
+            name: "Memory",
+            pct: snap.memory.pressure_pct.value(),
+            val_label: &format!("{:5.0}%", snap.memory.pressure_pct.value()),
+            state: sub.memory,
+            spark: &mem_spark,
+            context: &mem_ctx,
+            is_full,
+        },
         palette,
     ));
 
@@ -710,6 +735,7 @@ fn append_frametime_row(
     snap: &SystemSnapshot,
     eval: &EvaluatedView,
     active_idx: usize,
+    is_full: bool,
     palette: &ThemePalette,
 ) {
     if eval.effective_lens != Lens::Gaming {
@@ -718,7 +744,8 @@ fn append_frametime_row(
     let Some(f) = &snap.frame else {
         return;
     };
-    let ft_spark = recent_spark(&state.history, active_idx, 10, |s| {
+    let spark_len = if is_full { 10 } else { 8 };
+    let ft_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.frame.as_ref().map_or(0.0, |fr| {
             ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0)
         })
@@ -730,12 +757,15 @@ fn append_frametime_row(
         f.target_name
     );
     lines.push(subsystem_line(
-        "Frametime",
-        ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
-        &format!("{:>5.1}ms", f.frametime_ms.value()),
-        eval.subsystems.gpu,
-        &ft_spark,
-        &ft_ctx,
+        &SubsystemRow {
+            name: "Frametime",
+            pct: ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
+            val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
+            state: eval.subsystems.gpu,
+            spark: &ft_spark,
+            context: &ft_ctx,
+            is_full,
+        },
         palette,
     ));
 }
@@ -750,7 +780,8 @@ fn append_io_net_rows(
     palette: &ThemePalette,
 ) {
     let sub = eval.subsystems;
-    let io_spark = recent_spark(&state.history, active_idx, 10, |s| {
+    let spark_len = if is_full { 10 } else { 8 };
+    let io_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.storage.busy_pct.value()
     });
     if is_full {
@@ -761,12 +792,15 @@ fn append_io_net_rows(
             snap.storage.await_ms.value()
         );
         lines.push(subsystem_line(
-            "Storage",
-            snap.storage.busy_pct.value(),
-            &format!("{:4.0}%", snap.storage.busy_pct.value()),
-            sub.storage,
-            &io_spark,
-            &io_ctx,
+            &SubsystemRow {
+                name: "Storage",
+                pct: snap.storage.busy_pct.value(),
+                val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
+                state: sub.storage,
+                spark: &io_spark,
+                context: &io_ctx,
+                is_full: true,
+            },
             palette,
         ));
 
@@ -776,7 +810,7 @@ fn append_io_net_rows(
             .recv_bytes_per_sec
             .saturating_add(snap.network.send_bytes_per_sec);
         let net_pct = ((net_total as f64 / net_peak as f64) * 100.0).min(100.0) as f32;
-        let net_spark = recent_spark(&state.history, active_idx, 10, |s| {
+        let net_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
             let t = s
                 .network
                 .recv_bytes_per_sec
@@ -790,16 +824,18 @@ fn append_io_net_rows(
             snap.network.drops_per_sec
         );
         lines.push(subsystem_line(
-            "Network",
-            net_pct,
-            &format!("{net_pct:4.0}%"),
-            sub.network,
-            &net_spark,
-            &net_ctx,
+            &SubsystemRow {
+                name: "Network",
+                pct: net_pct,
+                val_label: &format!("{:>6}", format_rate(net_total)),
+                state: sub.network,
+                spark: &net_spark,
+                context: &net_ctx,
+                is_full: true,
+            },
             palette,
         ));
     } else {
-        // Compact mode merges Storage + Network on one line per DESIGN.md.
         let io_net_ctx = format!(
             "R {}  W {}  Rx {}  Tx {}",
             format_rate(snap.storage.read_bytes_per_sec),
@@ -808,12 +844,15 @@ fn append_io_net_rows(
             format_rate(snap.network.send_bytes_per_sec),
         );
         lines.push(subsystem_line(
-            "I/O & Net",
-            snap.storage.busy_pct.value(),
-            &format!("{:4.0}%", snap.storage.busy_pct.value()),
-            sub.storage.max(sub.network),
-            &io_spark,
-            &io_net_ctx,
+            &SubsystemRow {
+                name: "I/O & Net",
+                pct: snap.storage.busy_pct.value(),
+                val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
+                state: sub.storage.max(sub.network),
+                spark: &io_spark,
+                context: &io_net_ctx,
+                is_full: false,
+            },
             palette,
         ));
     }
@@ -828,25 +867,37 @@ fn append_gpu_rows(
     is_full: bool,
     palette: &ThemePalette,
 ) {
-    let gpu_spark = recent_spark(&state.history, active_idx, 10, |s| {
-        s.gpus.first().map_or(0.0, |g| g.busy_pct.value())
+    let spark_len = if is_full { 10 } else { 8 };
+    let gpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
+        s.gpus
+            .iter()
+            .map(|g| g.busy_pct.value())
+            .fold(0.0_f32, f32::max)
     });
 
     if snap.gpus.is_empty() {
         lines.push(subsystem_line(
-            "GPU",
-            0.0,
-            "  -- ",
-            HealthState::Healthy,
-            &gpu_spark,
-            "No discrete GPU",
+            &SubsystemRow {
+                name: "GPU",
+                pct: 0.0,
+                val_label: "    --",
+                state: HealthState::Healthy,
+                spark: &gpu_spark,
+                context: "No discrete GPU",
+                is_full,
+            },
             palette,
         ));
         return;
     }
 
     if is_full && snap.gpus.len() > 1 {
-        for g in snap.gpus.iter().take(3) {
+        let any_throttled = snap.gpus.iter().any(|g| g.throttled);
+        for (idx, g) in snap.gpus.iter().take(3).enumerate() {
+            let label = format!("GPU {idx}");
+            let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
+                s.gpus.get(idx).map_or(0.0, |gpu| gpu.busy_pct.value())
+            });
             let ctx = format!(
                 "{}  {}/{}  {}",
                 g.name,
@@ -856,16 +907,21 @@ fn append_gpu_rows(
             );
             let st = if g.throttled {
                 HealthState::Stalled
+            } else if gpu_state == HealthState::Stalled && any_throttled {
+                HealthState::Healthy
             } else {
                 gpu_state
             };
             lines.push(subsystem_line(
-                "GPU",
-                g.busy_pct.value(),
-                &format!("{:4.0}%", g.busy_pct.value()),
-                st,
-                &gpu_spark,
-                &ctx,
+                &SubsystemRow {
+                    name: &label,
+                    pct: g.busy_pct.value(),
+                    val_label: &format!("{:5.0}%", g.busy_pct.value()),
+                    state: st,
+                    spark: &single_spark,
+                    context: &ctx,
+                    is_full: true,
+                },
                 palette,
             ));
         }
@@ -883,30 +939,38 @@ fn append_gpu_rows(
             gpu_power_temp_str(g)
         );
         lines.push(subsystem_line(
-            "GPU",
-            g.busy_pct.value(),
-            &format!("{:4.0}%", g.busy_pct.value()),
-            gpu_state,
-            &gpu_spark,
-            &ctx,
+            &SubsystemRow {
+                name: "GPU",
+                pct: g.busy_pct.value(),
+                val_label: &format!("{:5.0}%", g.busy_pct.value()),
+                state: gpu_state,
+                spark: &gpu_spark,
+                context: &ctx,
+                is_full,
+            },
             palette,
         ));
     }
 }
 
-fn subsystem_line<'a>(
+struct SubsystemRow<'a> {
     name: &'a str,
     pct: f32,
-    val_label: &str,
+    val_label: &'a str,
     state: HealthState,
-    spark: &str,
-    context: &str,
-    palette: &ThemePalette,
-) -> Line<'a> {
-    let filled = ((pct / 100.0) * 14.0).round().clamp(0.0, 14.0) as usize;
+    spark: &'a str,
+    context: &'a str,
+    is_full: bool,
+}
+
+fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'static> {
+    let bar_cols = if row.is_full { 14 } else { 10 };
+    let filled = ((row.pct / 100.0) * (bar_cols as f32))
+        .round()
+        .clamp(0.0, bar_cols as f32) as usize;
     let bar_fill = "█".repeat(filled);
-    let bar_empty = "░".repeat(14 - filled);
-    let color = match state {
+    let bar_empty = "░".repeat(bar_cols - filled);
+    let color = match row.state {
         HealthState::Healthy => palette.accent,
         HealthState::Pressured => palette.pressure,
         HealthState::Stalled => palette.stall,
@@ -914,11 +978,11 @@ fn subsystem_line<'a>(
 
     Line::from(vec![
         Span::styled(
-            format!(" {name:<9}"),
+            format!(" {:<9}", row.name),
             Style::default().fg(palette.text_primary),
         ),
         Span::styled(
-            format!("{val_label} "),
+            format!("{} ", row.val_label),
             Style::default().fg(palette.text_primary),
         ),
         Span::styled("[", Style::default().fg(palette.hairline)),
@@ -926,12 +990,12 @@ fn subsystem_line<'a>(
         Span::styled(bar_empty, Style::default().fg(palette.track_empty)),
         Span::styled("]  ", Style::default().fg(palette.hairline)),
         Span::styled(
-            format!("{spark}  "),
+            format!("{}  ", row.spark),
             Style::default().fg(palette.text_secondary),
         ),
         Span::styled(
-            context.to_string(),
-            Style::default().fg(if state == HealthState::Healthy {
+            row.context.to_string(),
+            Style::default().fg(if row.state == HealthState::Healthy {
                 palette.text_secondary
             } else {
                 color
@@ -971,30 +1035,45 @@ fn render_subsystems_narrow(
         format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct))
     };
 
+    let sub_color = |st: HealthState| match st {
+        HealthState::Healthy => palette.text_primary,
+        HealthState::Pressured => palette.pressure,
+        HealthState::Stalled => palette.stall,
+    };
+
     let lines = vec![
-        Line::from(format!(
-            " CPU     {:3.0}%  {}  {cpu_temp}",
-            snap.cpu.total_pct.value(),
-            bar(snap.cpu.total_pct.value()),
+        Line::from(Span::styled(
+            format!(
+                " CPU     {:3.0}%  {}  {cpu_temp}",
+                snap.cpu.total_pct.value(),
+                bar(snap.cpu.total_pct.value()),
+            ),
+            Style::default().fg(sub_color(eval.subsystems.cpu)),
         )),
-        Line::from(format!(
-            " Memory  {:3.0}%  {}  Used {:.0}%",
-            snap.memory.pressure_pct.value(),
-            bar(snap.memory.pressure_pct.value()),
-            snap.memory.used_pct.value(),
+        Line::from(Span::styled(
+            format!(
+                " Memory  {:3.0}%  {}  Used {:.0}%",
+                snap.memory.pressure_pct.value(),
+                bar(snap.memory.pressure_pct.value()),
+                snap.memory.used_pct.value(),
+            ),
+            Style::default().fg(sub_color(eval.subsystems.memory)),
         )),
-        Line::from(gpu_or_frame_row),
-        Line::from(format!(
-            " I/O     {:3.0}%  {}  {:.1}ms",
-            snap.storage.busy_pct.value(),
-            bar(snap.storage.busy_pct.value()),
-            snap.storage.await_ms.value()
+        Line::from(Span::styled(
+            gpu_or_frame_row,
+            Style::default().fg(sub_color(eval.subsystems.gpu)),
+        )),
+        Line::from(Span::styled(
+            format!(
+                " I/O     {:3.0}%  {}  {:.1}ms",
+                snap.storage.busy_pct.value(),
+                bar(snap.storage.busy_pct.value()),
+                snap.storage.await_ms.value()
+            ),
+            Style::default().fg(sub_color(eval.subsystems.storage)),
         )),
     ];
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().fg(palette.text_primary)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_workloads(
@@ -1012,24 +1091,29 @@ fn render_workloads(
     } else {
         ""
     };
+    let pressured_color = if eval.health == HealthState::Stalled {
+        palette.stall
+    } else {
+        palette.pressure
+    };
 
     if narrow {
-        render_workloads_narrow(frame, area, &rows, sel_idx, eval.health, palette);
+        render_workloads_narrow(frame, area, &rows, sel_idx, pressured_color, palette);
         return;
     }
 
-    // Size columns dynamically to `area.width` so rows never clip even in 70-col Compact mode.
-    let fixed_cols = 4 + 28; // "  ▸ " (4) + Procs(6) + CPU(7) + Mem(8) + Extra(7) = 32
+    // Fixed non-flex cols: "  ▸ " (4) + " " (1) + "Procs"(6) + "CPU"(7) + "Memory"(8) + "Extra"(8) = 34.
+    let fixed_cols = 34_usize;
     let flex = usize::from(area.width).saturating_sub(fixed_cols).max(20);
     let name_w = (flex * 46 / 100).clamp(12, 22);
-    let dir_w = flex.saturating_sub(name_w + 1).clamp(8, 28);
+    let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
     let header = Line::from(vec![
         Span::styled(
             format!(
-                "    {:<name_w$} {:<dir_w$} {:>5} {:>6} {:>7} {:>7}",
-                "Workload",
-                "Directory",
+                "    {} {} {:>5} {:>6} {:>7} {:>7}",
+                pad_right("Workload", name_w),
+                pad_right("Directory", dir_w),
                 "Procs",
                 "CPU",
                 "Memory",
@@ -1046,7 +1130,7 @@ fn render_workloads(
     for (row_idx, wl) in rows.iter().enumerate() {
         if prev_bucket != Some(wl.bucket) {
             let bucket_color = match wl.bucket {
-                AttentionBucket::Pressured => health_color(eval.health, palette),
+                AttentionBucket::Pressured => pressured_color,
                 AttentionBucket::Active | AttentionBucket::Idle => palette.text_secondary,
             };
             body_lines.push((
@@ -1066,7 +1150,7 @@ fn render_workloads(
             palette.bg
         };
         let name_color = if wl.bucket == AttentionBucket::Pressured {
-            health_color(eval.health, palette)
+            pressured_color
         } else {
             palette.text_primary
         };
@@ -1079,12 +1163,10 @@ fn render_workloads(
             baro_core::lens::ExtraWorkloadColumn::Vram => wl.group.vram.format_compact(),
         };
 
-        let label_t = truncate(&wl.group.label, name_w);
-        let dir_t = truncate(&wl.group.directory, dir_w);
         let text = format!(
-            "  ▸ {:<name_w$} {:<dir_w$} {:>5} {:>5.0}% {:>7} {:>7}",
-            label_t,
-            dir_t,
+            "  ▸ {} {} {:>5} {:>5.0}% {:>7} {:>7}",
+            pad_right(&wl.group.label, name_w),
+            pad_right(&wl.group.directory, dir_w),
             wl.group.proc_count,
             wl.group.cpu_pct.value(),
             wl.group.rss.format_compact(),
@@ -1111,14 +1193,17 @@ fn render_workloads_narrow(
     area: Rect,
     rows: &[&StabilizedWorkload],
     sel_idx: Option<usize>,
-    health: HealthState,
+    pressured_color: Color,
     palette: &ThemePalette,
 ) {
     let name_w = usize::from(area.width).saturating_sub(24).clamp(10, 20);
     let header = Line::from(Span::styled(
         format!(
-            "   {:<name_w$} {:>5} {:>5} {:>7}",
-            "Workload", "Procs", "CPU", "Mem"
+            "   {} {:>5} {:>5} {:>7}",
+            pad_right("Workload", name_w),
+            "Procs",
+            "CPU",
+            "Mem"
         ),
         Style::default().fg(palette.text_secondary),
     ));
@@ -1134,13 +1219,13 @@ fn render_workloads_narrow(
                 palette.bg
             };
             let color = if wl.bucket == AttentionBucket::Pressured {
-                health_color(health, palette)
+                pressured_color
             } else {
                 palette.text_primary
             };
             let text = format!(
-                " ▸ {:<name_w$} {:>5} {:>4.0}% {:>7}",
-                truncate(&wl.group.label, name_w),
+                " ▸ {} {:>5} {:>4.0}% {:>7}",
+                pad_right(&wl.group.label, name_w),
                 wl.group.proc_count,
                 wl.group.cpu_pct.value(),
                 wl.group.rss.format_compact()
@@ -1189,19 +1274,28 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         return;
     };
 
+    let max_cols = usize::from(area.width).saturating_sub(1);
     let mut lines = vec![
         Line::from(Span::styled(
-            format!(" Inspector: {}", wl.group.label),
+            truncate(&format!(" Inspector: {}", wl.group.label), max_cols),
             Style::default()
                 .fg(palette.text_primary)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!(" Directory: {}", wl.group.directory),
+            truncate(&format!(" Directory: {}", wl.group.directory), max_cols),
             Style::default().fg(palette.text_secondary),
         )),
-        Line::from(Span::styled(
-            format!(
+    ];
+    if let Some(tag) = &wl.group.session_tag {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" Session: {tag}"), max_cols),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        truncate(
+            &format!(
                 " State: {}  Procs: {}  CPU: {:.0}%  RSS: {}  I/O: {}",
                 wl.bucket.label(),
                 wl.group.proc_count,
@@ -1209,20 +1303,22 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
                 wl.group.rss.format_compact(),
                 format_rate(wl.group.io_bytes_per_sec)
             ),
-            Style::default().fg(palette.text_secondary),
-        )),
-        Line::from(Span::styled(
-            " Process tree",
-            Style::default().fg(palette.accent),
-        )),
-    ];
+            max_cols,
+        ),
+        Style::default().fg(palette.text_secondary),
+    )));
+    lines.push(Line::from(Span::styled(
+        " Process tree",
+        Style::default().fg(palette.accent),
+    )));
 
-    let max_members = usize::from(area.height.saturating_sub(4));
+    let max_members = usize::from(area.height).saturating_sub(lines.len());
     for member in wl.group.members.iter().take(max_members) {
         lines.push(Line::from(Span::styled(
             format!(
-                "  {:<16} {:>5.0}%  {:>6}",
-                truncate(&member.name, 16),
+                "  {:<7} {} {:>5.0}%  {:>6}",
+                member.pid.get(),
+                pad_right(&member.name, 14),
                 member.cpu_pct.value(),
                 member.rss.format_compact()
             ),
@@ -1261,14 +1357,19 @@ fn render_footer(
         const NARROW_HINT: &str = " [1-4] Lens  [Enter] Inspect  [q] Quit";
         const MIN_HINT: &str = " [q] Quit";
 
+        let err_suffix = if state.last_poll_error.is_some() {
+            "  Poll err"
+        } else {
+            ""
+        };
         let filter_suffix = if state.filter_text.is_empty() {
             String::new()
         } else {
             format!("  Filter: \"{}\"", state.filter_text)
         };
-        let hint = if !narrow && FULL_HINT.len() + filter_suffix.len() <= width {
+        let hint = if !narrow && FULL_HINT.len() + filter_suffix.len() + err_suffix.len() <= width {
             FULL_HINT
-        } else if !narrow && MEDIUM_HINT.len() <= width {
+        } else if !narrow && MEDIUM_HINT.len() + err_suffix.len() <= width {
             MEDIUM_HINT
         } else if COMPACT_HINT.len() <= width {
             COMPACT_HINT
@@ -1283,8 +1384,14 @@ fn render_footer(
         )];
         if !filter_suffix.is_empty() && hint.len() + filter_suffix.len() <= width {
             spans.push(Span::styled(
-                filter_suffix,
+                filter_suffix.clone(),
                 Style::default().fg(palette.accent),
+            ));
+        }
+        if !err_suffix.is_empty() && hint.len() + filter_suffix.len() + err_suffix.len() <= width {
+            spans.push(Span::styled(
+                err_suffix,
+                Style::default().fg(palette.pressure),
             ));
         }
         Line::from(spans)
@@ -1353,12 +1460,25 @@ fn recent_spark(
     out
 }
 
+fn display_width(input: &str) -> usize {
+    input.chars().filter_map(UnicodeWidthChar::width).sum()
+}
+
+fn pad_right(input: &str, width: usize) -> String {
+    let trunc = truncate(input, width);
+    let w = display_width(&trunc);
+    if w < width {
+        format!("{trunc}{}", " ".repeat(width - w))
+    } else {
+        trunc
+    }
+}
+
 fn truncate(input: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
-    let total_width: usize = input.chars().filter_map(UnicodeWidthChar::width).sum();
-    if total_width <= max_cols {
+    if display_width(input) <= max_cols {
         return input.to_string();
     }
     let budget = max_cols.saturating_sub(1);

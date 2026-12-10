@@ -51,7 +51,7 @@ From `rex server device-policy`:
 - Rather than scraping terminal screens with regexes to guess whether an agent is stuck, Rex defines `OSC 7501` so programs explicitly report `idle`, `working`, `blocked`, `done`, or `failed` (plus reason), and `OSC 7577` to reconstruct process resume state cleanly.
 
 ### 3. Unified Chrome + Content Theming & Visual Calm
-- One theme system colors window chrome, sidebar, Command Palette, and viewport together (shipping 41 curated palettes + **Ghostty / iTerm2 theme file import**).
+- One theme system colors window chrome, sidebar, Command Palette, and viewport together (shipping 41 curated palettes + **Ghostty `key = value` theme file import**).
 - Exposes **`comfortable` vs. `compact` density**, opt-in glass/blur translucency, and **inactive appearance dimming** so background windows quiet down visually until needed.
 
 ### 4. Command Palette, Inline Pickers & One-Shot Modal Leader Chords
@@ -74,7 +74,7 @@ What Baro adopts directly, adapts to hardware telemetry, or intentionally leaves
 | **Zero-friction bootstrap & Tailscale node** | **Adopt** | `baro server install ssh://HOST` and built-in `baro server tailscale [on\|pair\|login]` with QR pairing / `--auth-key-file` (alongside zero-config `ssh://HOST` stdio transport). |
 | **Self-documenting RPC + NDJSON events + unified actions** | **Adopt** | `baro api [list\|describe\|call]`, streaming `baro events --json` (flushed per line for anomalies like `pressure_entered` or `dataloader_starved`), and `baro actions` / `baro -C CLIENT do ACTION`. |
 | **Explicit remote safety boundary** | **Adopt** | `baro server policy`: remote peer streams are **read-only telemetry by default**; `allow_remote_signals` (`SIGTERM`/`SIGKILL` tree actions) and `allow_tailscale` are opt-in policy flags. |
-| **Unified theming + Ghostty import + density + dimming** | **Adopt** | Import Ghostty/iTerm2-compatible palettes (`background`, `foreground`, `palette = N=#rrggbb`) alongside `baro-dark` and `baro-daylight`; toggle `comfortable` / `compact` density, subtle glass translucency, and inactive-window dimming (auto-waking on amber/coral pressure). |
+| **Unified theming + Ghostty import + density + dimming** | **Adopt** | Import Ghostty `key = value` palettes (`background`, `foreground`, `palette = N=#rrggbb`) alongside `baro-dark` and `baro-daylight`; toggle `comfortable` / `compact` density, subtle glass translucency, and inactive-window dimming (auto-waking on amber/coral pressure). |
 | **One-shot modal leader chords & Quick-Glance layer** | **Adopt** | Unified `baro` action registry driving Command Palette (`Cmd/Ctrl+K`), leader chords (e.g., `g` → jump to spike / host / lens), and a global-hotkey GPUI **Quick-Glance floating layer** without bundling multiplexer plugins inside `baro`. |
 | **Activity Mode (`Working` / `Waiting` / `Done`)** | **Adapt** | Becomes Baro's **Attention Mode** (`Pressured` / `Active` / `Idle`) with hysteresis and hover-freeze so rows stay calm and clickable. |
 | **Protocol signals over heuristics (`OSC 7501`)** | **Adapt** | Authoritative OS/kernel counters replace brittle heuristics: Linux `/proc/pressure/*` PSI + DRM `fdinfo`, sudoless macOS `IOReport` + `vm_statistics64`, Windows `PresentMonAPI2`. Generic env pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`) enrich **Agents Lens** tree grouping without runtime coupling or shelling out to any multiplexer CLI. |
