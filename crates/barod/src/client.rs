@@ -407,10 +407,7 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        write_frame(&mut stream, &ClientRequest::Shutdown)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-
-        let ack_pid =
+        let ack_pid = if write_frame(&mut stream, &ClientRequest::Shutdown).is_ok() {
             match read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
             {
                 Ok(Some(ServerMessage::ShutdownAck { pid })) => parse_nonzero_u32(pid)?,
@@ -421,7 +418,11 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
                     let raw = fs::read_to_string(&pid_file)?;
                     parse_nonzero_pid(&raw)?
                 }
-            };
+            }
+        } else {
+            let raw = fs::read_to_string(&pid_file)?;
+            parse_nonzero_pid(&raw)?
+        };
         drop(stream);
 
         for _ in 0..25 {

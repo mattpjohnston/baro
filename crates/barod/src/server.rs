@@ -686,27 +686,78 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
             let _ = write_sock.shutdown(std::net::Shutdown::Write);
         })?;
 
-    let mut out_buf = [0_u8; 16384];
-    loop {
-        match read_sock.read(&mut out_buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let Some(chunk) = out_buf.get(..n) else {
-                    break;
-                };
-                let _guard = stdout_lock.lock();
-                let mut stdout = io::stdout().lock();
-                match stdout.write_all(chunk).and_then(|()| stdout.flush()) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(()),
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+    while let Some((header, payload)) = read_raw_frame(&mut read_sock)? {
+        let _guard = stdout_lock.lock();
+        let mut stdout = io::stdout().lock();
+        match stdout
+            .write_all(&header)
+            .and_then(|()| stdout.write_all(&payload))
+            .and_then(|()| stdout.flush())
+        {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(()),
             Err(err) => return Err(err),
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_raw_frame<R: Read>(reader: &mut R) -> io::Result<Option<([u8; 4], Vec<u8>)>> {
+    use baro_core::protocol::MAX_FRAME_BYTES;
+
+    let mut header = [0_u8; 4];
+    let mut filled = 0_usize;
+    while filled < header.len() {
+        let Some(slice) = header.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(slice) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated frame header",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "frame length overflows pointer width",
+        )
+    })?;
+    if len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame length {len} exceeds {MAX_FRAME_BYTES}"),
+        ));
+    }
+
+    let mut payload = vec![0_u8; len];
+    let mut offset = 0_usize;
+    while offset < payload.len() {
+        let Some(rest) = payload.get_mut(offset..) else {
+            break;
+        };
+        match reader.read(rest) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated frame payload",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some((header, payload)))
 }
 
 fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {

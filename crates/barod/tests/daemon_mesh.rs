@@ -19,15 +19,12 @@ use barod::server::{DaemonConfig, DaemonServer};
 static TEST_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
-fn unique_sock_path(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+fn unique_sock_path(tag: &str) -> PathBuf {
+    let pid = std::process::id();
     let seq = TEST_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir()
-        .join(format!("{prefix}_{nanos}_{seq}"))
-        .join("barod.sock")
+        .join(format!("b_{tag}_{pid}_{seq}"))
+        .join("b.sock")
 }
 
 fn spawn_sim_tcp_server_with_batch(
@@ -211,7 +208,7 @@ fn multi_host_manager_streams_backfill_and_live_ticks_from_multiple_daemons() {
 fn unix_socket_server_sets_private_permissions_and_registry_roundtrips_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    let sock_path = unique_sock_path("barod_unix_e2e");
+    let sock_path = unique_sock_path("u");
     let (server, _tcp_addr, tcp_h) =
         spawn_sim_tcp_server(SimScenario::AgentsMemory, 9, "mac-agent", 5).expect("spawn unix");
     let unix_h = server.serve_unix(&sock_path).expect("serve unix");
@@ -328,10 +325,13 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
     let addr = listener.local_addr().expect("addr");
     let stop_accept = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_accept);
+    let thread_accepted = Arc::clone(&accepted);
     let accept_thread = std::thread::spawn(move || {
         // Hold accepted connection silently for >= 5s unless signaled to verify drop unblocks on its own.
         if let Ok((_sock, _peer)) = listener.accept() {
+            thread_accepted.store(true, AtomicOrdering::Release);
             let start = Instant::now();
             while !thread_stop.load(AtomicOrdering::Acquire)
                 && start.elapsed() < Duration::from_secs(6)
@@ -344,12 +344,19 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
     let manager = MultiHostManager::start(vec![PeerSpec::Remote {
         label: HostId::new("blackhole").expect("id"),
         endpoints: vec![Endpoint::Tcp {
-            host: String::from("localhost"),
+            host: String::from("127.0.0.1"),
             port: addr.port(),
         }],
     }]);
 
-    std::thread::sleep(Duration::from_millis(120));
+    let wait_start = Instant::now();
+    while !accepted.load(AtomicOrdering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        accepted.load(AtomicOrdering::Acquire),
+        "manager did not connect to blackhole listener within 2s"
+    );
     let drop_start = Instant::now();
     drop(manager);
     let drop_elapsed = drop_start.elapsed();
@@ -473,7 +480,7 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     use barod::client::stop_local_daemon;
     use barod::server::pid_path_for_socket;
 
-    let base_dir = unique_sock_path("barod_guard")
+    let base_dir = unique_sock_path("g")
         .parent()
         .expect("sock parent")
         .to_path_buf();
@@ -504,7 +511,12 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     std::fs::write(&pid_zero_file, "0\n").expect("write pid 0");
     let zero_listener = UnixListener::bind(&pid_zero_sock).expect("bind silent listener");
     let zero_accept = std::thread::spawn(move || {
-        let _ = zero_listener.accept();
+        use std::io::Read;
+
+        if let Ok((mut peer, _addr)) = zero_listener.accept() {
+            let mut buf = [0_u8; 64];
+            let _ = peer.read(&mut buf);
+        }
     });
     let zero_err = stop_local_daemon(&pid_zero_sock).expect_err("pid 0 rejected");
     assert_eq!(
@@ -548,7 +560,7 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
 fn stdio_proxy_flushes_small_frames_and_exits_cleanly_without_spawning() {
     use std::process::{Command, Stdio};
 
-    let sock_path = unique_sock_path("barod_stdio_proxy");
+    let sock_path = unique_sock_path("sp");
     let (server, _tcp_addr, tcp_h) =
         spawn_sim_tcp_server(SimScenario::MlDataloader, 4, "stdio-box", 3).expect("spawn");
     let unix_h = server.serve_unix(&sock_path).expect("serve unix");
@@ -635,7 +647,7 @@ fn stdio_proxy_flushes_small_frames_and_exits_cleanly_without_spawning() {
 fn stdio_proxy_blocks_remote_shutdown_request() {
     use std::process::{Command, Stdio};
 
-    let sock_path = unique_sock_path("barod_stdio_shutdown_block");
+    let sock_path = unique_sock_path("sb");
     let (server, _tcp_addr, tcp_h) =
         spawn_sim_tcp_server(SimScenario::MlDataloader, 12, "stdio-sec", 3).expect("spawn");
     let unix_h = server.serve_unix(&sock_path).expect("serve unix");
