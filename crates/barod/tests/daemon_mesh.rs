@@ -13,9 +13,8 @@ use baro_core::types::{HostId, SystemSnapshot};
 use barod::client::{
     MultiHostManager, PeerSpec, PeerUpdate, connect_ordered, fetch_backfill_snapshots,
     fetch_latest_snapshot, load_host_registry, probe_endpoints, save_host_registry,
-    stop_local_daemon,
 };
-use barod::server::{DaemonConfig, DaemonServer, pid_path_for_socket};
+use barod::server::{DaemonConfig, DaemonServer};
 
 static TEST_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -354,6 +353,9 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
 #[test]
 fn unix_socket_safety_and_stop_local_daemon_guards() {
     use std::os::unix::fs::PermissionsExt;
+
+    use barod::client::stop_local_daemon;
+    use barod::server::pid_path_for_socket;
 
     let sock_path = unique_sock_path("barod_guard");
     let parent = sock_path.parent().expect("sock parent");
