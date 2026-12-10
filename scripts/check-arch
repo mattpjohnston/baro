@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-for bin in cargo rg python3; do
+for bin in cargo python3; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "check-arch: missing required tool '$bin'" >&2
     exit 1
@@ -13,7 +13,7 @@ done
 
 echo "check-arch: verifying workspace lint inheritance and dependency boundaries..."
 python3 - <<'PY'
-import glob, json, re, subprocess, sys, tomllib
+import glob, json, os, re, subprocess, sys, tomllib
 
 for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
     with open(manifest, 'rb') as f:
@@ -301,28 +301,43 @@ if violations:
     for v in violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)
+
+def check_forbidden_pattern(banner: str, dirs: list[str], pattern: str, err_fmt: str) -> None:
+    print(f"check-arch: {banner}", flush=True)
+    regex = re.compile(pattern)
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        hits = []
+        for path in sorted(glob.glob(f"{d}/**/*.rs", recursive=True)):
+            with open(path, 'r', encoding='utf-8') as f:
+                for lineno, line_text in enumerate(f, 1):
+                    if regex.search(line_text):
+                        hits.append(f"{path}:{lineno}:{line_text.rstrip()}")
+        if hits:
+            for hit in hits:
+                print(hit)
+            print(f"check-arch: {err_fmt.format(dir=d)}", file=sys.stderr)
+            sys.exit(1)
+
+check_forbidden_pattern(
+    "verifying kernel path reads stay inside baro-collectors...",
+    ["crates/baro-core/src", "crates/baro-tui/src"],
+    r'"/proc|"/sys',
+    "kernel path read detected outside baro-collectors in {dir}",
+)
+check_forbidden_pattern(
+    "verifying no subprocess spawning in core or collectors...",
+    ["crates/baro-core/src", "crates/baro-collectors/src"],
+    r'std::process::|\bCommand::new\b',
+    "forbidden Command usage detected in {dir}",
+)
+check_forbidden_pattern(
+    "verifying borderless TUI constraint in baro-tui...",
+    ["crates/baro-tui/src"],
+    r'\.borders\(|Block::bordered|Borders::',
+    "boxed border API detected in {dir}",
+)
 PY
-
-echo "check-arch: verifying kernel path reads stay inside baro-collectors..."
-for dir in crates/baro-core/src crates/baro-tui/src; do
-  if [[ -d "$dir" ]] && rg -n '"/proc|"/sys' "$dir"; then
-    echo "check-arch: kernel path read detected outside baro-collectors in $dir" >&2
-    exit 1
-  fi
-done
-
-echo "check-arch: verifying no subprocess spawning in core or collectors..."
-for dir in crates/baro-core/src crates/baro-collectors/src; do
-  if [[ -d "$dir" ]] && rg -n 'std::process::|\bCommand::new\b' "$dir"; then
-    echo "check-arch: forbidden Command usage detected in $dir" >&2
-    exit 1
-  fi
-done
-
-echo "check-arch: verifying borderless TUI constraint in baro-tui..."
-if [[ -d "crates/baro-tui/src" ]] && rg -n '\.borders\(|Block::bordered|Borders::' crates/baro-tui/src; then
-  echo "check-arch: boxed border API detected in crates/baro-tui/src" >&2
-  exit 1
-fi
 
 echo "check-arch: OK"
