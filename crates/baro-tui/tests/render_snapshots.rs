@@ -145,13 +145,14 @@ fn tui_renders_gaming_lens_and_all_themes() {
     assert!(!gpu_ribbon.contains("ms"), "ribbon line was: {gpu_ribbon}");
 
     // Forcing Lens::Gaming after game exits (active frame has frame: None while history has Some(_))
-    // also keeps label, value, and history track aligned on GPU %.
+    // must match Lens::MlCompute verbatim on the GPU ribbon row, locking down sparkline glyphs too.
     let mut exited = state.history.latest().expect("latest gaming").clone();
     exited.timestamp_ms += 1_000;
     exited.frame = None;
     state.set_scrub_index(None);
-    state.lens = Lens::Gaming;
     state.push_snapshot(exited);
+
+    state.lens = Lens::Gaming;
     let post_exit = render_to_string(&state, 110, 32);
     let post_exit_ribbon = post_exit
         .lines()
@@ -165,6 +166,14 @@ fn tui_renders_gaming_lens_and_all_themes() {
         !post_exit_ribbon.contains("ms"),
         "ribbon line was: {post_exit_ribbon}"
     );
+
+    state.lens = Lens::MlCompute;
+    let ml_post_exit = render_to_string(&state, 110, 32);
+    let ml_post_exit_ribbon = ml_post_exit
+        .lines()
+        .find(|line| line.starts_with(" GPU "))
+        .expect("ML post-exit GPU ribbon row");
+    assert_eq!(post_exit_ribbon, ml_post_exit_ribbon);
 }
 
 #[test]
