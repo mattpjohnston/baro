@@ -77,6 +77,30 @@ raw_str_re = re.compile(r'[bc]?r(#*)"')
 def is_ident_boundary(text: str, idx: int) -> bool:
     return idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == '_')
 
+def skip_ws_and_comments(src: str, idx: int) -> int:
+    n = len(src)
+    while idx < n:
+        if src[idx] in ' \t\r\n':
+            idx += 1
+        elif src.startswith('//', idx):
+            nl = src.find('\n', idx + 2)
+            idx = n if nl == -1 else nl + 1
+        elif src.startswith('/*', idx):
+            depth = 1
+            idx += 2
+            while idx < n and depth > 0:
+                if src.startswith('/*', idx):
+                    depth += 1
+                    idx += 2
+                elif src.startswith('*/', idx):
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+        else:
+            break
+    return idx
+
 def scan_attribute(src: str, bracket_idx: int):
     n = len(src)
     depth = 1
@@ -110,21 +134,19 @@ def scan_attribute(src: str, bracket_idx: int):
         if attr_raw_hashes is not None:
             close_pat = '"' + ('#' * attr_raw_hashes)
             if src.startswith(close_pat, k):
-                cleaned.append(close_pat)
+                cleaned.append(' "" ')
                 k += len(close_pat)
                 attr_raw_hashes = None
             else:
-                cleaned.append(c)
                 k += 1
             continue
         if attr_in_str:
             if c == '\\' and k + 1 < n:
-                cleaned.append(src[k : k + 2])
                 k += 2
             else:
-                cleaned.append(c)
                 if c == '"':
                     attr_in_str = False
+                    cleaned.append(' "" ')
                 k += 1
             continue
         if src.startswith('//', k):
@@ -138,18 +160,16 @@ def scan_attribute(src: str, bracket_idx: int):
         if is_ident_boundary(src, k):
             cm = char_lit_re.match(src, k)
             if cm:
-                cleaned.append(cm.group(0))
+                cleaned.append(" '' ")
                 k = cm.end()
                 continue
             rm = raw_str_re.match(src, k)
             if rm:
                 attr_raw_hashes = len(rm.group(1))
-                cleaned.append(rm.group(0))
                 k = rm.end()
                 continue
         if c == '"':
             attr_in_str = True
-            cleaned.append(c)
             k += 1
             continue
         if c == '[':
@@ -243,11 +263,9 @@ def iter_rust_attributes(src: str):
             continue
         if ch == '#':
             start_line = line
-            j = i + 1
+            j = skip_ws_and_comments(src, i + 1)
             if j < n and src[j] == '!':
-                j += 1
-            while j < n and src[j] in ' \t\r\n':
-                j += 1
+                j = skip_ws_and_comments(src, j + 1)
             if j < n and src[j] == '[':
                 k, body = scan_attribute(src, j)
                 yield start_line, body

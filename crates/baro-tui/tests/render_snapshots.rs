@@ -354,7 +354,22 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
     assert!(compact.contains("4 GPUs"));
     assert!(compact.contains("   88%"));
 
-    // At compact 68-column width, CJK filter yields to Poll err instead of silently dropping it.
-    let tight = render_to_string(&state, 68, 28);
-    assert!(tight.contains("Poll err"));
+    // At width 68, NARROW_HINT (38) + CJK filter (20 cols, 24 UTF-8 bytes) + Poll err (10) == 68
+    // so display-width accounting fits both Filter and Poll err without dropping either.
+    let tight68 = render_to_string(&state, 68, 28);
+    assert!(tight68.contains("Filter: \"训练任务\""));
+    assert!(tight68.contains("Poll err"));
+
+    // At width 38 (MIN_HINT 9 + 20 + 10 = 39 > 38), Filter yields cleanly while Poll err stays.
+    let tiny = render_to_string(&state, 38, 28);
+    assert!(!tiny.contains("Filter:"));
+    assert!(tiny.contains("Poll err"));
+
+    // Active ASCII filter must remain visible on standard Full (110) and Compact (80) widths.
+    state.filter_text = String::from("claude");
+    state.last_poll_error = None;
+    let full110 = render_to_string(&state, 110, 28);
+    assert!(full110.contains("Filter: \"claude\""));
+    let compact80 = render_to_string(&state, 80, 26);
+    assert!(compact80.contains("Filter: \"claude\""));
 }

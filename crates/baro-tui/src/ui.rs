@@ -1374,17 +1374,22 @@ fn render_footer(
             format!("  Filter: \"{}\"", state.filter_text)
         };
         let filter_w = display_width(&filter_suffix);
-        let hint = if !narrow && FULL_HINT.len() + filter_w + err_w <= width {
-            FULL_HINT
-        } else if !narrow && MEDIUM_HINT.len() + err_w <= width {
-            MEDIUM_HINT
-        } else if COMPACT_HINT.len() + err_w <= width {
-            COMPACT_HINT
-        } else if NARROW_HINT.len() + err_w <= width {
-            NARROW_HINT
+        let candidates: &[&str] = if narrow {
+            &[COMPACT_HINT, NARROW_HINT, MIN_HINT]
         } else {
-            MIN_HINT
+            &[FULL_HINT, MEDIUM_HINT, COMPACT_HINT, NARROW_HINT, MIN_HINT]
         };
+        let hint = candidates
+            .iter()
+            .copied()
+            .find(|h| h.len() + filter_w + err_w <= width)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|h| h.len() + err_w <= width)
+            })
+            .unwrap_or(MIN_HINT);
         let mut used_w = hint.len();
         let mut spans = vec![Span::styled(
             hint,

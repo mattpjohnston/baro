@@ -520,10 +520,12 @@ fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isol
     let two_panes = evaluate(&base, Lens::Auto);
     assert_eq!(two_panes.effective_lens, Lens::Agents);
 
-    // Moderate IRQ PSI with low CPU PSI reports Hardware IRQ contention (not CPU saturation).
+    // Realistic full-only IRQ PSI checks all three CPU/IRQ contention title branches.
     base.processes.clear();
+    let mut irq_psi = PsiMetric::new(Percent::ZERO, Percent::new(5.0));
+    irq_psi.some_avg10 = None;
     base.cpu.psi = Some(PsiMetric::new(Percent::new(4.0), Percent::new(0.0)));
-    base.cpu.irq_psi = Some(PsiMetric::new(Percent::new(5.0), Percent::new(5.0)));
+    base.cpu.irq_psi = Some(irq_psi);
     let irq_eval = evaluate(&base, Lens::Auto);
     assert_eq!(irq_eval.health, HealthState::Pressured);
     assert_eq!(
@@ -531,11 +533,34 @@ fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isol
         "Hardware IRQ contention"
     );
 
-    // Per-GPU health evaluates each GPU independently even when another GPU is throttled.
+    if let Some(irq) = &mut base.cpu.irq_psi {
+        irq.full_avg10 = Percent::new(12.0);
+    }
+    let irq_stall = evaluate(&base, Lens::Auto);
+    assert_eq!(irq_stall.health, HealthState::Stalled);
+    assert_eq!(
+        irq_stall.anomaly.expect("irq stall").title,
+        "Hardware IRQ contention stall"
+    );
+
+    if let Some(irq) = &mut base.cpu.irq_psi {
+        irq.full_avg10 = Percent::new(5.0);
+    }
+    base.cpu.psi = Some(PsiMetric::new(Percent::new(40.0), Percent::new(0.0)));
+    let cpu_sat = evaluate(&base, Lens::Auto);
+    assert_eq!(
+        cpu_sat.anomaly.expect("cpu sat").title,
+        "CPU run-queue saturation"
+    );
+}
+
+#[test]
+fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     let mut multi = SimCollector::new(2).preseed_history(1).remove(0);
     let gpu0 = multi.gpus.first().expect("gpu0").clone();
     let mut gpu1 = gpu0.clone();
     let mut gpu2 = gpu0.clone();
+    let mut gpu3_parked = gpu0.clone();
     let mut throttled = gpu0;
     throttled.throttled = true;
     gpu1.index = 1;
@@ -544,8 +569,14 @@ fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isol
     gpu2.index = 2;
     gpu2.vram_used = Bytes(100_000_000);
     gpu2.busy_pct = Percent::new(0.0);
+    gpu3_parked.index = 3;
+    gpu3_parked.vram_used = Bytes(8 * 1_073_741_824);
+    gpu3_parked.busy_pct = Percent::new(0.0);
     multi.storage.psi = Some(PsiMetric::new(Percent::new(35.0), Percent::new(0.0)));
-    multi.gpus = vec![throttled, gpu1, gpu2];
+    multi.gpus = vec![throttled, gpu1, gpu2, gpu3_parked];
+    if let Some(proc0) = multi.processes.first_mut() {
+        proc0.vram = Bytes(4 * 1_073_741_824);
+    }
 
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.first().expect("gpu0")),
@@ -557,6 +588,10 @@ fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isol
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(2).expect("gpu2")),
+        HealthState::Healthy
+    );
+    assert_eq!(
+        evaluate_gpu_health(&multi, multi.gpus.get(3).expect("gpu3")),
         HealthState::Healthy
     );
 }

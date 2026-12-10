@@ -577,7 +577,7 @@ fn compute_net_deltas(
     let rate_floor = |delta: u64| -> u64 {
         if delta == 0 {
             0
-        } else if dt < 1.0 {
+        } else if dt < 0.2 {
             delta
         } else {
             ((delta as f64 / dt).round() as u64).max(1)
@@ -1359,9 +1359,12 @@ fn read_proc_drm_vram(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirGuard(PathBuf);
 
@@ -1369,6 +1372,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn make_unique_temp_dir(prefix: &str) -> TempDirGuard {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for _ in 0..1_000 {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!("{prefix}_{nanos}_{seq}"));
+            let res = fs::create_dir(&candidate);
+            match res {
+                Ok(()) => return TempDirGuard(candidate),
+                Err(ref err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => res.expect("create unique temp dir"),
+            }
+        }
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fallback = std::env::temp_dir().join(format!("{prefix}_{nanos}_{seq}"));
+        fs::create_dir(&fallback).expect("create unique temp dir fallback");
+        TempDirGuard(fallback)
     }
 
     #[test]
@@ -1432,18 +1456,32 @@ mod tests {
             },
         ];
 
-        let (m1, _next) = compute_net_deltas(Some(&(prev_map, t0)), &second, &mut cache, t1);
-        assert_eq!(m1.drops_per_sec, 3);
-        assert_eq!(m1.errs_per_sec, 1);
+        let (m1, prev_map2) = compute_net_deltas(Some(&(prev_map, t0)), &second, &mut cache, t1);
+        assert_eq!(m1.drops_per_sec, 12);
+        assert_eq!(m1.errs_per_sec, 4);
         assert!(!cache.contains_key("ephemeral0"));
         assert!(!cache.contains_key("veth1234"));
+
+        // Tiny warmup window (< 0.2s) clamps raw delta instead of amplifying 1 drop to 13/s.
+        let t2 = t1 + Duration::from_millis(80);
+        let third = vec![NetIfaceRaw {
+            name: String::from("eth0"),
+            recv_bytes: 2_100,
+            recv_errs: 1,
+            recv_drops: 3,
+            send_bytes: 500,
+            send_errs: 0,
+            send_drops: 1,
+        }];
+        let (m2, _next) = compute_net_deltas(Some(&(prev_map2, t1)), &third, &mut cache, t2);
+        assert_eq!(m2.drops_per_sec, 1);
+        assert_eq!(m2.errs_per_sec, 0);
     }
 
     #[test]
     fn non_fdinfo_drm_driver_does_not_loop_rescan_while_reused_fd_does() {
-        let base = std::env::temp_dir().join("baro_dri_fd_unit_test");
-        let _ = fs::remove_dir_all(&base);
-        let _guard = TempDirGuard(base.clone());
+        let guard = make_unique_temp_dir("baro_dri_test");
+        let base = &guard.0;
 
         fs::create_dir_all(base.join("fd")).expect("mkdir fd");
         fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
@@ -1485,10 +1523,8 @@ mod tests {
     #[test]
     fn active_d_state_process_is_not_staggered_to_zero_io() {
         let key = (42_u32, 999_u64);
-        let base = std::env::temp_dir().join("baro_io_state_unit_test");
-        let _ = fs::remove_dir_all(&base);
-        let _guard = TempDirGuard(base.clone());
-        fs::create_dir_all(&base).expect("mkdir");
+        let guard = make_unique_temp_dir("baro_io_test");
+        let base = &guard.0;
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 5000\n").expect("write io 1");
 
         let mut prev_io = HashMap::new();
@@ -1507,7 +1543,7 @@ mod tests {
         };
         let mut proc_dir = base.clone();
 
-        // Tick 1 (tick_counter=1, (1+42)%4 != 0) primes baseline on 'D' state despite !is_active_or_new.
+        // Tick 1 (tick_counter=1, (1+42)%4 == 3): primes baseline on 'D' state despite !is_active_or_new.
         let r0 = sample_proc_io(
             &mut ProcIoSample {
                 prev_io: &mut prev_io,
@@ -1524,7 +1560,7 @@ mod tests {
         assert_eq!(r0, 0);
         assert!(prev_io.contains_key(&key));
 
-        // Tick 2 (tick_counter=2, (2+42)%4 == 0; wait use tick_counter=3 so (3+42)%4 != 0!)
+        // Tick 2 (tick_counter=3, (3+42)%4 == 1): polled on 'D' state despite non-staggered parity.
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 1005000\n").expect("write io 2");
         let r1 = sample_proc_io(
             &mut ProcIoSample {
@@ -1542,8 +1578,8 @@ mod tests {
         assert_eq!(r1, 1_000_000);
         assert_eq!(meta.last_io_bps, 1_000_000);
 
-        // Tick 3: even after leaving 'D' state ('S') with 0 CPU ticks and non-staggered tick 4+1=5,
-        // last_io_bps > 0 keeps sampling continuously so hysteresis never flickers to 0.
+        // Tick 3 (tick_counter=4, (4+42)%4 == 2): after leaving 'D' to 'S' with 0 CPU ticks,
+        // last_io_bps > 0 keeps polling continuously so hysteresis never flickers to 0.
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 2005000\n").expect("write io 3");
         let r2 = sample_proc_io(
             &mut ProcIoSample {
@@ -1559,5 +1595,102 @@ mod tests {
             'S',
         );
         assert_eq!(r2, 1_000_000);
+
+        // Tick 4 (tick_counter=5, (5+42)%4 == 3): unchanged counters drop last_io_bps back to 0.
+        let r3 = sample_proc_io(
+            &mut ProcIoSample {
+                prev_io: &mut prev_io,
+                scratch: &mut scratch,
+                now: t0 + Duration::from_secs(3),
+                tick_counter: 5,
+            },
+            &mut proc_dir,
+            key,
+            &mut meta,
+            false,
+            'S',
+        );
+        assert_eq!(r3, 0);
+        assert_eq!(meta.last_io_bps, 0);
+
+        // Tick 5 (tick_counter=7, (7+42)%4 == 1): idle 'S' proc with last_io_bps == 0 skips non-staggered read.
+        fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 3005000\n").expect("write io 5");
+        let r4 = sample_proc_io(
+            &mut ProcIoSample {
+                prev_io: &mut prev_io,
+                scratch: &mut scratch,
+                now: t0 + Duration::from_secs(4),
+                tick_counter: 7,
+            },
+            &mut proc_dir,
+            key,
+            &mut meta,
+            false,
+            'S',
+        );
+        assert_eq!(r4, 0);
+    }
+
+    #[test]
+    fn zombie_without_kthread_flag_is_excluded_without_caching_in_known_kthreads() {
+        let guard = make_unique_temp_dir("baro_zombie_test");
+        let base = &guard.0;
+        let mut prev_ticks = HashMap::new();
+        let mut prev_io = HashMap::new();
+        let mut meta_cache = HashMap::new();
+        let mut known_kthreads = HashSet::new();
+        let nvml_proc_vram = HashMap::new();
+        let mut scratch = ScratchBuffers::new();
+        let mut out = ProcTickState {
+            live_keys: HashSet::new(),
+            seen_kthreads: HashSet::new(),
+        };
+
+        // Userspace zombie ('Z', vsize=0, flags=0): excluded cleanly without kthread caching.
+        fs::write(
+            base.join("stat"),
+            "500 (defunct_child) Z 1 500 500 0 -1 0 0 0 0 0 1 0 0 0 20 0 1 0 1234 0 0",
+        )
+        .expect("write zombie stat");
+        let mut proc_dir = base.clone();
+        let mut ctx = ProcessCollectCtx {
+            prev_ticks: &mut prev_ticks,
+            prev_io: &mut prev_io,
+            meta_cache: &mut meta_cache,
+            known_kthreads: &mut known_kthreads,
+            nvml_proc_vram: &nvml_proc_vram,
+            scratch: &mut scratch,
+            total_cpu_delta: Some(100),
+            cpu_cores: 4,
+            page_size_bytes: 4096,
+            tick_counter: 1,
+            now: Instant::now(),
+        };
+        let zombie = collect_single_process(
+            &mut ctx,
+            &mut proc_dir,
+            Pid::new(500).expect("pid 500"),
+            500,
+            &mut out,
+        );
+        assert!(zombie.is_none());
+        assert!(!ctx.known_kthreads.contains(&500));
+
+        // Real kernel thread (PF_KTHREAD=0x0020_0000): excluded AND cached in known_kthreads.
+        fs::write(
+            base.join("stat"),
+            "501 (kworker/0:0) I 2 0 0 0 -1 2097152 0 0 0 0 0 2 0 0 20 0 1 0 100 0 0",
+        )
+        .expect("write kthread stat");
+        let kthread = collect_single_process(
+            &mut ctx,
+            &mut proc_dir,
+            Pid::new(501).expect("pid 501"),
+            501,
+            &mut out,
+        );
+        assert!(kthread.is_none());
+        assert!(ctx.known_kthreads.contains(&501));
+        assert!(out.seen_kthreads.contains(&501));
     }
 }

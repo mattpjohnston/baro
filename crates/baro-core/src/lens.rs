@@ -133,10 +133,11 @@ fn gpu_dataloader_state(
     if io_some < 25.0 && io_full < 5.0 {
         return None;
     }
-    let has_compute_proc = snapshot
-        .processes
-        .iter()
-        .any(|p| p.vram.as_u64() >= TWO_GIB);
+    let has_compute_proc = snapshot.gpus.len() == 1
+        && snapshot
+            .processes
+            .iter()
+            .any(|p| p.vram.as_u64() >= TWO_GIB);
     let is_starved = gpu.vram_used.as_u64() >= FOUR_GIB
         && gpu.busy_pct.value() < 65.0
         && (gpu.busy_pct.value() >= 5.0 || has_compute_proc);
