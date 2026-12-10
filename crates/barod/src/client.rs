@@ -1,10 +1,11 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,16 +14,23 @@ use std::os::unix::net::UnixStream;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
-use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
+use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
 use baro_core::protocol::{
-    ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage, read_frame,
-    write_frame,
+    ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
+    read_frame_bounded, write_frame,
 };
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const MID_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type ChildSlot = Arc<Mutex<Option<Child>>>;
+type ChildRegistry = Arc<Mutex<Vec<ChildSlot>>>;
 
 /// Bidirectional transport stream over Unix socket, TCP socket, or SSH stdio subprocess.
 #[derive(Debug)]
@@ -36,15 +44,19 @@ pub enum BarodStream {
 /// Child SSH tunnel stream carrying `barod --stdio` packets, cleaned up on drop.
 #[derive(Debug)]
 pub struct SshStream {
-    child: Child,
+    child: ChildSlot,
     stdin: ChildStdin,
     stdout: ChildStdout,
 }
 
 impl Drop for SshStream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -88,6 +100,15 @@ impl BarodStream {
             Self::Ssh(_) => Ok(()),
         }
     }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(timeout),
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            Self::Ssh(_) => Ok(()),
+        }
+    }
 }
 
 /// Metadata returned when probing an endpoint (`baro hosts check` / `baro server status`).
@@ -111,7 +132,7 @@ pub fn connect_ordered(endpoints: &[Endpoint]) -> Result<(BarodStream, String), 
 
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
-        match connect_single(ep) {
+        match connect_single(ep, None, None) {
             Ok((stream, label)) => return Ok((stream, label)),
             Err(err) => last_err = format!("{ep}: {err}"),
         }
@@ -119,42 +140,91 @@ pub fn connect_ordered(endpoints: &[Endpoint]) -> Result<(BarodStream, String), 
     Err(CollectError::Io(last_err))
 }
 
-fn connect_single(endpoint: &Endpoint) -> io::Result<(BarodStream, String)> {
+fn connect_single(
+    endpoint: &Endpoint,
+    children: Option<&ChildRegistry>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
-        Endpoint::Tcp { host, port } => {
-            let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
-            let Some(&first_addr) = addrs.first() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("could not resolve {host}:{port}"),
-                ));
-            };
-            let stream = TcpStream::connect_timeout(&first_addr, CONNECT_TIMEOUT)?;
-            Ok((BarodStream::Tcp(stream), String::from("tcp")))
-        }
+        Endpoint::Tcp { host, port } => connect_tcp(host, *port),
         Endpoint::Ssh {
             target,
             port,
             remote_bin,
-        } => {
-            let bin = remote_bin.as_deref().unwrap_or("barod");
-            let mut child = spawn_ssh_stdio_command(target, *port, bin)?;
-            let Some(stdin) = child.stdin.take() else {
-                return Err(io::Error::other("ssh stdin unavailable"));
-            };
-            let Some(stdout) = child.stdout.take() else {
-                return Err(io::Error::other("ssh stdout unavailable"));
-            };
-            Ok((
-                BarodStream::Ssh(SshStream {
-                    child,
-                    stdin,
-                    stdout,
-                }),
-                String::from("ssh"),
-            ))
+        } => connect_ssh(target, *port, remote_bin.as_deref(), children, shutdown),
+    }
+}
+
+fn connect_tcp(host: &str, port: u16) -> io::Result<(BarodStream, String)> {
+    let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("could not resolve {host}:{port}"),
+        ));
+    }
+    let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok((BarodStream::Tcp(stream), String::from("tcp"))),
+            Err(err) => last_err = err,
         }
+    }
+    Err(last_err)
+}
+
+fn connect_ssh(
+    target: &str,
+    port: Option<u16>,
+    remote_bin: Option<&str>,
+    children: Option<&ChildRegistry>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
+    let bin = remote_bin.unwrap_or("barod");
+    validate_ssh_components(target, Some(bin))
+        .map_err(|err| io::Error::new(ErrorKind::InvalidInput, err.to_string()))?;
+
+    let mut child = spawn_ssh_stdio_command(target, port, bin)?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("ssh stdin unavailable"));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("ssh stdout unavailable"));
+    };
+
+    let slot = Arc::new(Mutex::new(Some(child)));
+    if let Some(reg) = children {
+        if let Ok(mut list) = reg.lock() {
+            list.retain(|entry| entry.lock().is_ok_and(|guard| guard.is_some()));
+            list.push(Arc::clone(&slot));
+        }
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            kill_child_slot(&slot);
+            return Err(io::Error::new(ErrorKind::Interrupted, "shutting down"));
+        }
+    }
+
+    Ok((
+        BarodStream::Ssh(SshStream {
+            child: slot,
+            stdin,
+            stdout,
+        }),
+        String::from("ssh"),
+    ))
+}
+
+fn kill_child_slot(slot: &ChildSlot) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -167,7 +237,7 @@ fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
 #[cfg(not(unix))]
 fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
     Err(io::Error::new(
-        io::ErrorKind::Unsupported,
+        ErrorKind::Unsupported,
         format!(
             "unix sockets unavailable on this platform ({})",
             path.display()
@@ -183,6 +253,10 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=5")
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
         .arg("-T");
     if let Some(p) = port {
         cmd.arg("-p").arg(p.to_string());
@@ -194,14 +268,15 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
         .spawn()
 }
 
-#[cfg(unix)]
 // REASON(2026-12-10): `--autostart` spawns a detached sibling `barod` daemon on first TUI launch.
 #[allow(clippy::disallowed_types)]
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
-    std::process::Command::new(bin)
-        .arg("--socket")
-        .arg(socket_path)
-        .stdin(Stdio::null())
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(unix)]
+    cmd.arg("--socket").arg(socket_path);
+    #[cfg(not(unix))]
+    let _ = socket_path;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -209,12 +284,12 @@ fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Chil
 
 // REASON(2026-12-10): `baro server stop` signals the recorded local daemon PID to shut down cleanly.
 #[allow(clippy::disallowed_types)]
-fn stop_pid_signal(pid: u32) -> io::Result<()> {
+fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
     #[cfg(unix)]
     {
         let status = std::process::Command::new("kill")
             .arg("-TERM")
-            .arg(pid.to_string())
+            .arg(pid.get().to_string())
             .status()?;
         if !status.success() {
             return Err(io::Error::other(format!(
@@ -227,7 +302,7 @@ fn stop_pid_signal(pid: u32) -> io::Result<()> {
     {
         let status = std::process::Command::new("taskkill")
             .arg("/PID")
-            .arg(pid.to_string())
+            .arg(pid.get().to_string())
             .arg("/F")
             .status()?;
         if !status.success() {
@@ -237,20 +312,11 @@ fn stop_pid_signal(pid: u32) -> io::Result<()> {
     }
 }
 
-/// Ensures a local `barod` daemon is running at `socket_path` when `autostart` is enabled on Unix.
+/// Ensures a local `barod` daemon is running (`socket_path` on Unix or default TCP on Windows) when `autostart` is enabled.
 ///
 /// # Errors
 /// Returns an `io::Error` if connecting and starting the daemon both fail.
 pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = (socket_path, autostart);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unix daemon autostart requires unix platform",
-        ))
-    }
-
     #[cfg(unix)]
     {
         if UnixStream::connect(socket_path).is_ok() {
@@ -258,44 +324,152 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
         }
         if !autostart {
             return Err(io::Error::new(
-                io::ErrorKind::NotFound,
+                ErrorKind::NotFound,
                 format!("no daemon at {}", socket_path.display()),
             ));
         }
-
         let bin_path = resolve_barod_binary();
-        let _child = spawn_local_daemon_command(&bin_path, socket_path)?;
+        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
         for _ in 0..24 {
             if UnixStream::connect(socket_path).is_ok() {
                 return Ok(());
             }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(io::Error::other(format!(
+                    "barod exited prematurely during startup ({status})"
+                )));
+            }
             thread::sleep(Duration::from_millis(25));
         }
         Err(io::Error::new(
-            io::ErrorKind::TimedOut,
+            ErrorKind::TimedOut,
             "barod daemon did not open socket within 600ms",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let tcp_addr = crate::server::default_tcp_addr();
+        if TcpStream::connect_timeout(
+            &tcp_addr
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?,
+            Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        if !autostart {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no daemon listening on {tcp_addr}"),
+            ));
+        }
+        let bin_path = resolve_barod_binary();
+        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
+        let sock_addr: SocketAddr = tcp_addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?;
+        for _ in 0..24 {
+            if TcpStream::connect_timeout(&sock_addr, Duration::from_millis(100)).is_ok() {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(io::Error::other(format!(
+                    "barod exited prematurely during startup ({status})"
+                )));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "barod daemon did not bind TCP port within 600ms",
         ))
     }
 }
 
-/// Stops the local `barod` daemon recorded beside `socket_path`, returning the signaled PID.
+/// Stops a live local `barod` daemon cleanly via authenticated Unix `Shutdown` RPC or verified PID signal.
 ///
 /// # Errors
-/// Returns an `io::Error` when no daemon PID file exists or signaling fails.
+/// Returns an `io::Error` if no live daemon responds, if a `.pid` file is malformed/`0`, or signaling fails.
 pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
     let pid_file = crate::server::pid_path_for_socket(socket_path);
-    let raw = fs::read_to_string(&pid_file)?;
-    let pid = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pid file"))?;
-    stop_pid_signal(pid)?;
-    let _ = fs::remove_file(&pid_file);
-    let _ = fs::remove_file(socket_path);
-    Ok(pid)
+
+    #[cfg(unix)]
+    {
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no live daemon at {}", socket_path.display()),
+            ));
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        write_frame(&mut stream, &ClientRequest::Shutdown)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let ack_pid =
+            match read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
+            {
+                Ok(Some(ServerMessage::ShutdownAck { pid })) => parse_nonzero_u32(pid)?,
+                Ok(Some(ServerMessage::Error { message })) => {
+                    return Err(io::Error::other(message));
+                }
+                _ => {
+                    let raw = fs::read_to_string(&pid_file)?;
+                    parse_nonzero_pid(&raw)?
+                }
+            };
+        drop(stream);
+
+        for _ in 0..25 {
+            if UnixStream::connect(socket_path).is_err() {
+                let _ = fs::remove_file(&pid_file);
+                let _ = fs::remove_file(socket_path);
+                return Ok(ack_pid.get());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        stop_pid_signal(ack_pid)?;
+        let _ = fs::remove_file(&pid_file);
+        let _ = fs::remove_file(socket_path);
+        Ok(ack_pid.get())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let raw = fs::read_to_string(&pid_file)?;
+        let pid = parse_nonzero_pid(&raw)?;
+        let ep = Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        if probe_endpoints(&[ep]).is_err() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "pid file present but local TCP barod is not responding",
+            ));
+        }
+        stop_pid_signal(pid)?;
+        let _ = fs::remove_file(&pid_file);
+        Ok(pid.get())
+    }
 }
 
-#[cfg(unix)]
+fn parse_nonzero_pid(raw: &str) -> io::Result<NonZeroU32> {
+    let val = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid pid file"))?;
+    parse_nonzero_u32(val)
+}
+
+fn parse_nonzero_u32(val: u32) -> io::Result<NonZeroU32> {
+    NonZeroU32::new(val).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "pid 0 is invalid"))
+}
+
 fn resolve_barod_binary() -> PathBuf {
     let exe_name = if cfg!(windows) { "barod.exe" } else { "barod" };
     if let Ok(cur) = std::env::current_exe()
@@ -309,54 +483,67 @@ fn resolve_barod_binary() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
+fn try_endpoints_rpc<T>(
+    endpoints: &[Endpoint],
+    mut action: impl FnMut(&mut BarodStream, &str) -> Result<T, CollectError>,
+) -> Result<T, CollectError> {
+    if endpoints.is_empty() {
+        return Err(CollectError::Io(String::from("no endpoints configured")));
+    }
+    let mut last_err = String::from("no endpoint succeeded");
+    for ep in endpoints {
+        match connect_single(ep, None, None) {
+            Err(err) => last_err = format!("{ep}: {err}"),
+            Ok((mut stream, transport)) => {
+                let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+                match action(&mut stream, &transport) {
+                    Ok(res) => return Ok(res),
+                    Err(err) => last_err = format!("{ep}: {err}"),
+                }
+            }
+        }
+    }
+    Err(CollectError::Io(last_err))
+}
+
 /// Probes an ordered endpoint list with `Ping` + empty `RequestBackfill` and reports latency and ring size.
 ///
 /// # Errors
 /// Returns [`CollectError`] on connection, protocol, or server error.
 pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectError> {
-    let (mut stream, transport) = connect_ordered(endpoints)?;
-    let t0 = Instant::now();
-    write_frame(&mut stream, &ClientRequest::Ping { nonce: 1 })
+    try_endpoints_rpc(endpoints, |stream, transport| {
+        let t0 = Instant::now();
+        write_frame(stream, &ClientRequest::Ping { nonce: 1 })
+            .map_err(|e| CollectError::Io(e.to_string()))?;
+        let pong: Option<ServerMessage> = read_frame_bounded(stream, RPC_TIMEOUT, None)
+            .map_err(|e| CollectError::Parse(e.to_string()))?;
+        if !matches!(pong, Some(ServerMessage::Pong { nonce: 1, .. })) {
+            return Err(CollectError::Parse(String::from(
+                "unexpected ping response",
+            )));
+        }
+        let rtt_ms = t0.elapsed().as_millis() as u32;
+
+        write_frame(
+            stream,
+            &ClientRequest::RequestBackfill {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms: Some(u64::MAX),
+            },
+        )
         .map_err(|e| CollectError::Io(e.to_string()))?;
-    let pong: Option<ServerMessage> =
-        read_frame(&mut stream).map_err(|e| CollectError::Parse(e.to_string()))?;
-    if !matches!(pong, Some(ServerMessage::Pong { nonce: 1, .. })) {
-        return Err(CollectError::Parse(String::from(
-            "unexpected ping response",
-        )));
-    }
-    let rtt_ms = t0.elapsed().as_millis() as u32;
 
-    write_frame(
-        &mut stream,
-        &ClientRequest::RequestBackfill {
-            protocol_version: PROTOCOL_VERSION,
-            since_ts_ms: Some(u64::MAX),
-        },
-    )
-    .map_err(|e| CollectError::Io(e.to_string()))?;
-
-    let Some(hello) = read_frame::<_, ServerMessage>(&mut stream)
-        .map_err(|e| CollectError::Parse(e.to_string()))?
-    else {
-        return Err(CollectError::Io(String::from("closed before hello")));
-    };
-    match hello {
-        ServerMessage::Hello {
-            host_id,
-            history_len,
-            history_capacity,
-            ..
-        } => Ok(EndpointProbe {
-            host_id,
-            transport,
+        let details = read_hello_rpc(stream)?;
+        drain_backfill_chunks(stream)?;
+        Ok(EndpointProbe {
+            host_id: details.host_id,
+            transport: transport.to_string(),
             rtt_ms,
-            history_len,
-            history_capacity,
-        }),
-        ServerMessage::Error { message } => Err(CollectError::Io(message)),
-        _ => Err(CollectError::Parse(String::from("expected server hello"))),
-    }
+            history_len: details.history_len,
+            history_capacity: details.history_capacity,
+        })
+    })
 }
 
 /// Fetches backfill snapshots and returns the latest full snapshot (`--host ... --once`).
@@ -371,7 +558,7 @@ pub fn fetch_latest_snapshot(endpoints: &[Endpoint]) -> Result<SystemSnapshot, C
         .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
 }
 
-/// Fetches all buffered snapshots newer than `since_ts_ms` via `RequestBackfill`.
+/// Fetches all buffered snapshots newer than `since_ts_ms` via chunked `RequestBackfill`.
 ///
 /// # Errors
 /// Returns [`CollectError`] if transport, protocol handshake, or decoding fails.
@@ -379,28 +566,58 @@ pub fn fetch_backfill_snapshots(
     endpoints: &[Endpoint],
     since_ts_ms: Option<u64>,
 ) -> Result<Vec<SystemSnapshot>, CollectError> {
-    let (mut stream, _) = connect_ordered(endpoints)?;
-    write_frame(
-        &mut stream,
-        &ClientRequest::RequestBackfill {
-            protocol_version: PROTOCOL_VERSION,
-            since_ts_ms,
-        },
-    )
-    .map_err(|e| CollectError::Io(e.to_string()))?;
+    try_endpoints_rpc(endpoints, |stream, _| {
+        write_frame(
+            stream,
+            &ClientRequest::RequestBackfill {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms,
+            },
+        )
+        .map_err(|e| CollectError::Io(e.to_string()))?;
 
-    read_hello_msg(&mut stream)?;
-    let Some(ServerMessage::Backfill { frames }) = read_frame::<_, ServerMessage>(&mut stream)
-        .map_err(|e| CollectError::Parse(e.to_string()))?
-    else {
-        return Err(CollectError::Parse(String::from("expected backfill batch")));
-    };
-    decode_batch(frames).map_err(|e| CollectError::Parse(e.to_string()))
+        let _hello = read_hello_rpc(stream)?;
+        let mut decoder = DeltaDecoder::new();
+        let mut out = Vec::new();
+        loop {
+            let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
+                .map_err(|e| CollectError::Parse(e.to_string()))?
+            else {
+                return Err(CollectError::Parse(String::from(
+                    "closed before backfill finished",
+                )));
+            };
+            match msg {
+                ServerMessage::Backfill { frames, done } => {
+                    for frame in frames {
+                        let snap = decoder
+                            .decode(frame)
+                            .map_err(|e| CollectError::Parse(e.to_string()))?;
+                        out.push(snap);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                ServerMessage::Error { message } => return Err(CollectError::Io(message)),
+                _ => {
+                    return Err(CollectError::Parse(String::from("expected backfill batch")));
+                }
+            }
+        }
+        Ok(out)
+    })
 }
 
-fn read_hello_msg(stream: &mut BarodStream) -> Result<(HostId, u64), CollectError> {
-    let Some(msg) =
-        read_frame::<_, ServerMessage>(stream).map_err(|e| CollectError::Io(e.to_string()))?
+struct HelloDetails {
+    host_id: HostId,
+    history_len: usize,
+    history_capacity: usize,
+}
+
+fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError> {
+    let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+        .map_err(|e| CollectError::Io(e.to_string()))?
     else {
         return Err(CollectError::Io(String::from(
             "peer closed during handshake",
@@ -410,7 +627,8 @@ fn read_hello_msg(stream: &mut BarodStream) -> Result<(HostId, u64), CollectErro
         ServerMessage::Hello {
             protocol_version,
             host_id,
-            tick_ms,
+            history_len,
+            history_capacity,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -418,22 +636,28 @@ fn read_hello_msg(stream: &mut BarodStream) -> Result<(HostId, u64), CollectErro
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
                 )));
             }
-            Ok((host_id, tick_ms))
+            Ok(HelloDetails {
+                host_id,
+                history_len,
+                history_capacity,
+            })
         }
         ServerMessage::Error { message } => Err(CollectError::Io(message)),
         _ => Err(CollectError::Parse(String::from("expected server hello"))),
     }
 }
 
-fn decode_batch(
-    frames: Vec<baro_core::protocol::StreamFrame>,
-) -> Result<Vec<SystemSnapshot>, ProtocolError> {
-    let mut decoder = DeltaDecoder::new();
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        out.push(decoder.decode(frame)?);
+fn drain_backfill_chunks(stream: &mut BarodStream) -> Result<(), CollectError> {
+    while let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+        .map_err(|e| CollectError::Parse(e.to_string()))?
+    {
+        match msg {
+            ServerMessage::Backfill { done: false, .. } => {}
+            ServerMessage::Error { message } => return Err(CollectError::Io(message)),
+            _ => break,
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Default config path (`BARO_HOSTS_PATH`, `$XDG_CONFIG_HOME/baro/hosts.json`, or `~/.config/baro/hosts.json`).
@@ -473,10 +697,10 @@ pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
     }
     let text = fs::read_to_string(path)?;
     serde_json::from_str(&text)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))
 }
 
-/// Atomically persists [`HostRegistry`] via temporary file rename.
+/// Atomically persists [`HostRegistry`] via process-unique temporary file rename.
 ///
 /// # Errors
 /// Returns an `io::Error` if directory creation, serialization, or rename fails.
@@ -485,14 +709,22 @@ pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(registry)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{json}\n"))?;
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    if let Err(err) = fs::write(&tmp, format!("{json}\n")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     #[cfg(windows)]
     if path.exists() {
         let _ = fs::remove_file(path);
     }
-    fs::rename(&tmp, path)
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Peer stream specification passed to [`MultiHostManager::start`].
@@ -541,6 +773,7 @@ pub enum PeerUpdate {
 #[derive(Debug)]
 pub struct MultiHostManager {
     shutdown: Arc<AtomicBool>,
+    children: ChildRegistry,
     handles: Vec<JoinHandle<()>>,
     rx: mpsc::Receiver<PeerUpdate>,
 }
@@ -551,14 +784,18 @@ impl MultiHostManager {
     pub fn start(specs: Vec<PeerSpec>) -> Self {
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let children: ChildRegistry = Arc::default();
         let mut handles = Vec::with_capacity(specs.len());
 
         for (host_idx, spec) in specs.into_iter().enumerate() {
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&shutdown);
+            let worker_children = Arc::clone(&children);
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("baro-peer-{host_idx}"))
-                .spawn(move || run_peer_worker(host_idx, spec, &worker_tx, &worker_stop))
+                .spawn(move || {
+                    run_peer_worker(host_idx, spec, &worker_tx, &worker_stop, &worker_children);
+                })
             {
                 handles.push(handle);
             }
@@ -566,6 +803,7 @@ impl MultiHostManager {
 
         Self {
             shutdown,
+            children,
             handles,
             rx,
         }
@@ -585,6 +823,22 @@ impl MultiHostManager {
 impl Drop for MultiHostManager {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        let slots: Vec<ChildSlot> = match self.children.lock() {
+            Ok(mut guard) => guard.drain(..).collect(),
+            Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+        };
+        let mut to_reap = Vec::new();
+        for slot in slots {
+            if let Ok(mut guard) = slot.lock()
+                && let Some(mut child) = guard.take()
+            {
+                let _ = child.kill();
+                to_reap.push(child);
+            }
+        }
+        for mut child in to_reap {
+            let _ = child.wait();
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -596,6 +850,7 @@ fn run_peer_worker(
     spec: PeerSpec,
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
+    children: &ChildRegistry,
 ) {
     match spec {
         PeerSpec::DemoSimulated {
@@ -604,21 +859,22 @@ fn run_peer_worker(
             scenario,
             preseed_count,
             tick_ms,
-        } => run_demo_worker(
-            host_idx,
-            &label,
-            seed,
-            scenario,
-            preseed_count,
-            tick_ms,
-            tx,
-            shutdown,
-        ),
+        } => {
+            let ctx = DemoContext {
+                host_idx,
+                label: &label,
+                seed,
+                scenario,
+                preseed_count,
+                tick_ms,
+            };
+            run_demo_worker(&ctx, tx, shutdown);
+        }
         PeerSpec::Remote {
             label: _,
             endpoints,
         } => {
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, None);
+            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None);
         }
         PeerSpec::LocalDaemonOrFallback {
             label: _,
@@ -627,36 +883,38 @@ fn run_peer_worker(
             autostart,
             tick_ms,
         } => {
-            let mut endpoints = vec![Endpoint::Unix(socket_path.clone())];
+            let mut endpoints = if cfg!(unix) {
+                vec![Endpoint::Unix(socket_path.clone())]
+            } else {
+                Vec::new()
+            };
             if let Some(tcp_ep) = tcp_fallback.and_then(|raw| Endpoint::parse(&raw).ok()) {
                 endpoints.push(tcp_ep);
             }
             let _ = ensure_local_daemon(&socket_path, autostart);
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, Some(tick_ms));
+            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, Some(tick_ms));
         }
     }
 }
 
-// REASON(2026-12-10): Explicit simulation parameters keep demo worker self-contained without a throwaway struct.
-#[allow(clippy::too_many_arguments)]
-fn run_demo_worker(
+struct DemoContext<'a> {
     host_idx: usize,
-    label: &HostId,
+    label: &'a HostId,
     seed: u64,
     scenario: SimScenario,
     preseed_count: usize,
     tick_ms: u64,
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
-) {
-    let mut sim = SimCollector::with_scenario(seed, scenario);
-    let mut preseed = sim.preseed_history(preseed_count.max(1));
+}
+
+fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdown: &AtomicBool) {
+    let mut sim = SimCollector::with_scenario(ctx.seed, ctx.scenario);
+    let mut preseed = sim.preseed_history(ctx.preseed_count.max(1));
     for frame in &mut preseed {
-        frame.host.id = label.clone();
+        frame.host.id = ctx.label.clone();
     }
     if tx
         .send(PeerUpdate::Backfill {
-            host_idx,
+            host_idx: ctx.host_idx,
             frames: preseed,
             status: PeerStatus::Local,
         })
@@ -665,17 +923,17 @@ fn run_demo_worker(
         return;
     }
 
-    let sleep_dur = Duration::from_millis(tick_ms.max(100));
+    let sleep_dur = Duration::from_millis(ctx.tick_ms.max(100));
     while !shutdown.load(Ordering::Acquire) {
         sleep_with_stop(sleep_dur, shutdown);
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         if let Ok(mut snap) = sim.collect() {
-            snap.host.id = label.clone();
+            snap.host.id = ctx.label.clone();
             if tx
                 .send(PeerUpdate::Tick {
-                    host_idx,
+                    host_idx: ctx.host_idx,
                     snapshot: Box::new(snap),
                     status: PeerStatus::Local,
                 })
@@ -749,92 +1007,129 @@ fn run_local_collector_worker(
     }
 }
 
+enum StreamOutcome {
+    ChannelClosed,
+    HandshakeFailed(CollectError),
+    Disconnected(CollectError),
+}
+
+struct StreamCtx<'a> {
+    host_idx: usize,
+    tx: &'a mpsc::Sender<PeerUpdate>,
+    shutdown: &'a AtomicBool,
+    is_local: bool,
+}
+
 fn run_remote_worker(
     host_idx: usize,
     endpoints: &[Endpoint],
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
+    children: &ChildRegistry,
     local_fallback_tick_ms: Option<u64>,
 ) {
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
-    let is_local = local_fallback_tick_ms.is_some();
+    let mut ever_connected = false;
+    let ctx = StreamCtx {
+        host_idx,
+        tx,
+        shutdown,
+        is_local: local_fallback_tick_ms.is_some(),
+    };
 
     while !shutdown.load(Ordering::Acquire) {
-        let t0 = Instant::now();
-        match connect_ordered(endpoints) {
-            Err(err) => {
-                if let Some(tick_ms) = local_fallback_tick_ms {
-                    run_local_collector_worker(host_idx, tick_ms, tx, shutdown);
-                    return;
-                }
-                if tx
-                    .send(PeerUpdate::Status {
-                        host_idx,
-                        status: PeerStatus::Reconnecting {
-                            last_error: Some(err.to_string()),
-                        },
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
-                backoff_ms = (backoff_ms * 2).min(5_000);
+        let mut last_err = String::from("no endpoints configured");
+        let mut handshaked = false;
+
+        for ep in endpoints {
+            if shutdown.load(Ordering::Acquire) {
+                return;
             }
-            Ok((mut stream, transport)) => {
-                backoff_ms = 500;
-                let _ = stream.set_read_timeout(Some(STREAM_READ_TIMEOUT));
-                let res = stream_connected_peer(
-                    host_idx,
-                    &mut stream,
-                    &transport,
-                    t0,
-                    &mut last_seen_ts,
-                    tx,
-                    shutdown,
-                    is_local,
-                );
-                if res.is_err() && !shutdown.load(Ordering::Acquire) {
-                    if let Err(err) = res {
-                        let _ = tx.send(PeerUpdate::Status {
-                            host_idx,
-                            status: PeerStatus::Reconnecting {
-                                last_error: Some(err.to_string()),
-                            },
-                        });
-                    }
-                    sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
+            let t0 = Instant::now();
+            let (mut stream, transport) = match connect_single(ep, Some(children), Some(shutdown)) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    last_err = format!("{ep}: {err}");
+                    continue;
+                }
+            };
+            let _ = stream.set_read_timeout(Some(STREAM_READ_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+
+            match stream_endpoint(
+                &ctx,
+                &mut stream,
+                &transport,
+                t0,
+                &mut last_seen_ts,
+                &mut backoff_ms,
+            ) {
+                StreamOutcome::ChannelClosed => return,
+                StreamOutcome::HandshakeFailed(err) => {
+                    last_err = format!("{ep}: {err}");
+                }
+                StreamOutcome::Disconnected(err) => {
+                    handshaked = true;
+                    ever_connected = true;
+                    last_err = format!("{ep}: {err}");
+                    break;
                 }
             }
         }
+
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if !ever_connected
+            && !handshaked
+            && let Some(tick_ms) = local_fallback_tick_ms
+        {
+            run_local_collector_worker(host_idx, tick_ms, tx, shutdown);
+            return;
+        }
+
+        if tx
+            .send(PeerUpdate::Status {
+                host_idx,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(last_err),
+                },
+            })
+            .is_err()
+        {
+            return;
+        }
+        sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
+        backoff_ms = (backoff_ms * 2).min(5_000);
     }
 }
 
-// REASON(2026-12-10): Keeps remote subscription state machine localized without extra wrapper structs.
-#[allow(clippy::too_many_arguments)]
-fn stream_connected_peer(
-    host_idx: usize,
+fn stream_endpoint(
+    ctx: &StreamCtx<'_>,
     stream: &mut BarodStream,
     transport: &str,
     connect_started: Instant,
     last_seen_ts: &mut Option<u64>,
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
-    is_local: bool,
-) -> Result<(), CollectError> {
-    write_frame(
+    backoff_ms: &mut u64,
+) -> StreamOutcome {
+    if let Err(err) = write_frame(
         stream,
         &ClientRequest::Subscribe {
             protocol_version: PROTOCOL_VERSION,
             since_ts_ms: *last_seen_ts,
         },
-    )
-    .map_err(|e| CollectError::Io(e.to_string()))?;
+    ) {
+        return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
+    }
 
-    read_hello_with_timeout(stream, shutdown)?;
+    if let Err(err) = read_hello_with_timeout(stream, ctx.shutdown) {
+        return StreamOutcome::HandshakeFailed(err);
+    }
+    *backoff_ms = 500;
+
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
-    let status = if is_local {
+    let status = if ctx.is_local {
         PeerStatus::Local
     } else {
         PeerStatus::Connected {
@@ -843,58 +1138,108 @@ fn stream_connected_peer(
         }
     };
 
-    let Some(ServerMessage::Backfill { frames }) = read_msg_with_timeout(stream, shutdown)? else {
-        return Err(CollectError::Io(String::from("expected initial backfill")));
-    };
-
     let mut decoder = DeltaDecoder::new();
-    let mut batch = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let snap = decoder
-            .decode(frame)
-            .map_err(|e| CollectError::Parse(e.to_string()))?;
-        *last_seen_ts = Some(snap.timestamp_ms);
-        batch.push(snap);
+    let mut batch = Vec::new();
+    loop {
+        match read_msg_with_timeout(stream, ctx.shutdown) {
+            Err(err) => return StreamOutcome::Disconnected(err),
+            Ok(None) => {
+                return StreamOutcome::Disconnected(CollectError::Io(String::from(
+                    "peer disconnected during backfill",
+                )));
+            }
+            Ok(Some(ServerMessage::Backfill { frames, done })) => {
+                for frame in frames {
+                    match decoder.decode(frame) {
+                        Ok(snap) => {
+                            *last_seen_ts = Some(snap.timestamp_ms);
+                            batch.push(snap);
+                        }
+                        Err(err) => {
+                            return StreamOutcome::Disconnected(CollectError::Parse(
+                                err.to_string(),
+                            ));
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Ok(Some(ServerMessage::Error { message })) => {
+                return StreamOutcome::Disconnected(CollectError::Io(message));
+            }
+            Ok(Some(_)) => {
+                return StreamOutcome::Disconnected(CollectError::Parse(String::from(
+                    "expected backfill batch",
+                )));
+            }
+        }
     }
-    if tx
+
+    if ctx
+        .tx
         .send(PeerUpdate::Backfill {
-            host_idx,
+            host_idx: ctx.host_idx,
             frames: batch,
             status: status.clone(),
         })
         .is_err()
     {
-        return Ok(());
+        return StreamOutcome::ChannelClosed;
     }
 
-    while !shutdown.load(Ordering::Acquire) {
-        let Some(msg) = read_msg_with_timeout(stream, shutdown)? else {
-            return Err(CollectError::Io(String::from("peer disconnected")));
+    stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts)
+}
+
+fn stream_live_ticks(
+    ctx: &StreamCtx<'_>,
+    stream: &mut BarodStream,
+    status: &PeerStatus,
+    decoder: &mut DeltaDecoder,
+    last_seen_ts: &mut Option<u64>,
+) -> StreamOutcome {
+    while !ctx.shutdown.load(Ordering::Acquire) {
+        let msg = match read_msg_with_timeout(stream, ctx.shutdown) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => {
+                return StreamOutcome::Disconnected(CollectError::Io(String::from(
+                    "peer disconnected",
+                )));
+            }
+            Err(err) => return StreamOutcome::Disconnected(err),
         };
         match msg {
             ServerMessage::Tick(frame) => {
-                let snap = decoder
-                    .decode(frame)
-                    .map_err(|e| CollectError::Parse(e.to_string()))?;
+                let snap = match decoder.decode(frame) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return StreamOutcome::Disconnected(CollectError::Parse(e.to_string()));
+                    }
+                };
                 *last_seen_ts = Some(snap.timestamp_ms);
-                if tx
+                if ctx
+                    .tx
                     .send(PeerUpdate::Tick {
-                        host_idx,
+                        host_idx: ctx.host_idx,
                         snapshot: Box::new(snap),
                         status: status.clone(),
                     })
                     .is_err()
                 {
-                    return Ok(());
+                    return StreamOutcome::ChannelClosed;
                 }
             }
-            ServerMessage::Error { message } => return Err(CollectError::Io(message)),
+            ServerMessage::Error { message } => {
+                return StreamOutcome::Disconnected(CollectError::Io(message));
+            }
             ServerMessage::Pong { .. }
             | ServerMessage::Hello { .. }
-            | ServerMessage::Backfill { .. } => {}
+            | ServerMessage::Backfill { .. }
+            | ServerMessage::ShutdownAck { .. } => {}
         }
     }
-    Ok(())
+    StreamOutcome::ChannelClosed
 }
 
 fn read_hello_with_timeout(
@@ -925,7 +1270,7 @@ fn read_msg_with_timeout(
     shutdown: &AtomicBool,
 ) -> Result<Option<ServerMessage>, CollectError> {
     while !shutdown.load(Ordering::Acquire) {
-        match read_frame::<_, ServerMessage>(stream) {
+        match read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, Some(shutdown)) {
             Ok(msg) => return Ok(msg),
             Err(ProtocolError::TimedOut) => {}
             Err(err) => return Err(CollectError::Io(err.to_string())),

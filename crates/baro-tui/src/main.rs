@@ -183,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let palette = load_palette(&cli)?;
 
-    if cli.demo && cli.demo_multi_host {
+    if cli.demo_multi_host {
         return handle_demo_multi(&cli, palette);
     }
 
@@ -339,11 +339,17 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
         ServerAction::Start { socket } => {
             let sock = socket.clone().unwrap_or_else(default_socket_path);
             ensure_local_daemon(&sock, true)?;
-            let probe = probe_endpoints(&[Endpoint::Unix(sock.clone())])?;
+            #[cfg(unix)]
+            let (probe_ep, desc) = (Endpoint::Unix(sock.clone()), sock.display().to_string());
+            #[cfg(not(unix))]
+            let (probe_ep, desc) = {
+                let addr = default_tcp_addr();
+                (Endpoint::parse(&format!("tcp://{addr}"))?, addr)
+            };
+            let probe = probe_endpoints(&[probe_ep])?;
             writeln!(
                 out,
-                "barod listening on {} (host={}, transport={}, history={}/{})",
-                sock.display(),
+                "barod listening on {desc} (host={}, transport={}, history={}/{})",
                 probe.host_id.as_str(),
                 probe.transport,
                 probe.history_len,
@@ -434,9 +440,25 @@ fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std
     run_tui_multi(&manager, state)
 }
 
+struct LivePeerPlan {
+    specs: Vec<PeerSpec>,
+    initial_slots: Vec<(HostId, PeerStatus)>,
+    active_idx: usize,
+}
+
 fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::error::Error>> {
-    let tick_ms = cli.tick_ms.max(100);
     let registry = load_host_registry(&default_hosts_registry_path())?;
+    let plan = build_live_peer_specs(cli, &registry)?;
+    let state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette);
+    let manager = MultiHostManager::start(plan.specs);
+    run_tui_multi(&manager, state)
+}
+
+fn build_live_peer_specs(
+    cli: &Cli,
+    registry: &baro_core::hosts::HostRegistry,
+) -> Result<LivePeerPlan, Box<dyn std::error::Error>> {
+    let tick_ms = cli.tick_ms.max(100);
     let local_label = HostId::new("local")?;
 
     let mut labels: Vec<HostId> = vec![local_label.clone()];
@@ -460,30 +482,41 @@ fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::e
     }
 
     for raw in &cli.peers {
-        let (label, endpoints) = parse_peer_spec(raw, &registry)?;
+        let (label, endpoints) = parse_peer_spec(raw, registry)?;
         upsert_peer_spec(&mut labels, &mut specs, &mut statuses, label, endpoints);
     }
 
     let active_idx = if let Some(target) = &cli.host {
-        if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
+        if target.contains("://") {
+            let (label, endpoints) = resolve_target_endpoints(target, registry)?;
+            upsert_peer_spec(
+                &mut labels,
+                &mut specs,
+                &mut statuses,
+                label.clone(),
+                endpoints,
+            );
+            labels
+                .iter()
+                .position(|id| id == &label)
+                .unwrap_or_else(|| specs.len().saturating_sub(1))
+        } else if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
             pos
         } else {
-            let (label, endpoints) = resolve_target_endpoints(target, &registry)?;
-            if let Some(pos) = labels.iter().position(|id| id == &label) {
-                pos
-            } else {
-                upsert_peer_spec(&mut labels, &mut specs, &mut statuses, label, endpoints);
-                specs.len().saturating_sub(1)
-            }
+            let (label, endpoints) = resolve_target_endpoints(target, registry)?;
+            upsert_peer_spec(&mut labels, &mut specs, &mut statuses, label, endpoints);
+            specs.len().saturating_sub(1)
         }
     } else {
         0
     };
 
     let initial_slots: Vec<(HostId, PeerStatus)> = labels.into_iter().zip(statuses).collect();
-    let state = AppState::with_peers(initial_slots, active_idx, palette);
-    let manager = MultiHostManager::start(specs);
-    run_tui_multi(&manager, state)
+    Ok(LivePeerPlan {
+        specs,
+        initial_slots,
+        active_idx,
+    })
 }
 
 fn upsert_peer_spec(
@@ -511,7 +544,9 @@ fn parse_peer_spec(
     raw: &str,
     registry: &baro_core::hosts::HostRegistry,
 ) -> Result<(HostId, Vec<Endpoint>), Box<dyn std::error::Error>> {
-    if let Some((raw_label, rest)) = raw.split_once('=') {
+    if let Some((raw_label, rest)) = raw.split_once('=')
+        && !raw_label.contains("://")
+    {
         let label = HostId::new(raw_label)?;
         let mut endpoints = Vec::new();
         for part in rest.split(',') {
@@ -671,4 +706,59 @@ fn run_tui_multi(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use baro_core::hosts::HostRegistry;
+
+    use super::*;
+
+    #[test]
+    fn parse_peer_spec_preserves_ssh_bin_query_and_explicit_host_uri_overrides_collision() {
+        let mut registry = HostRegistry::default();
+        registry.upsert(HostEntry {
+            label: HostId::new("linux-ml").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("linux-ml"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+
+        // H5: Plain ssh:// URI containing `?bin=` query param must not split on `=`.
+        let (derived_label, eps) =
+            parse_peer_spec("ssh://matt@linux-ml?bin=/usr/local/bin/barod", &registry)
+                .expect("ssh bin uri");
+        assert_eq!(derived_label.as_str(), "linux-ml");
+        assert_eq!(
+            eps,
+            vec![Endpoint::Ssh {
+                target: String::from("matt@linux-ml"),
+                port: None,
+                remote_bin: Some(String::from("/usr/local/bin/barod")),
+            }]
+        );
+
+        // Aliased multi-endpoint `--peer label=uri1,uri2` works cleanly alongside `?bin=`.
+        let (alias, multi_eps) = parse_peer_spec(
+            "gpu=ssh://matt@linux-ml?bin=/opt/barod,tcp://10.0.0.5:47621",
+            &registry,
+        )
+        .expect("aliased peer");
+        assert_eq!(alias.as_str(), "gpu");
+        assert_eq!(multi_eps.len(), 2);
+
+        // M7: `-S tcp://linux-ml:47699` updates colliding registry entry endpoints instead of keeping port 47621.
+        let cli = Cli::try_parse_from(["baro", "-S", "tcp://linux-ml:47699"]).expect("cli");
+        let plan = build_live_peer_specs(&cli, &registry).expect("specs");
+        assert_eq!(plan.active_idx, 1);
+        assert!(matches!(
+            plan.specs.get(plan.active_idx),
+            Some(PeerSpec::Remote { endpoints, .. }) if endpoints == &vec![Endpoint::Tcp {
+                host: String::from("linux-ml"),
+                port: 47699,
+            }]
+        ));
+    }
 }

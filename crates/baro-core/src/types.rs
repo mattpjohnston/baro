@@ -15,12 +15,19 @@ pub enum DomainError {
     },
     /// Identifier was empty or whitespace-only.
     EmptyIdentifier { field: &'static str },
+    /// Identifier contained forbidden characters (such as control characters or ANSI escapes).
+    InvalidIdentifier {
+        field: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidNumber { field, detail } => write!(f, "invalid {field}: {detail}"),
+            Self::InvalidNumber { field, detail } | Self::InvalidIdentifier { field, detail } => {
+                write!(f, "invalid {field}: {detail}")
+            }
             Self::EmptyIdentifier { field } => write!(f, "{field} cannot be empty"),
         }
     }
@@ -372,11 +379,18 @@ impl HostId {
     /// Validates and normalizes a host identifier.
     ///
     /// # Errors
-    /// Returns [`DomainError::EmptyIdentifier`] when trimmed input is empty.
+    /// Returns [`DomainError::EmptyIdentifier`] when trimmed input is empty, or
+    /// [`DomainError::InvalidIdentifier`] when it contains control characters.
     pub fn new(raw: impl Into<String>) -> Result<Self, DomainError> {
         let trimmed = raw.into().trim().to_string();
         if trimmed.is_empty() {
             return Err(DomainError::EmptyIdentifier { field: "host_id" });
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(DomainError::InvalidIdentifier {
+                field: "host_id",
+                detail: "control characters are forbidden",
+            });
         }
         Ok(Self(trimmed))
     }

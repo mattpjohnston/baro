@@ -5,13 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baro_core::hosts::Endpoint;
+use baro_core::protocol::{
+    ClientRequest, MAX_BACKFILL_BATCH_BYTES, ServerMessage, read_frame_bounded, write_frame,
+};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 use barod::client::{
     MultiHostManager, PeerSpec, PeerUpdate, connect_ordered, fetch_backfill_snapshots,
     fetch_latest_snapshot, load_host_registry, probe_endpoints, save_host_registry,
+    stop_local_daemon,
 };
-use barod::server::{DaemonConfig, DaemonServer};
+use barod::server::{DaemonConfig, DaemonServer, pid_path_for_socket};
 
 static TEST_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -22,14 +26,17 @@ fn unique_sock_path(prefix: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let seq = TEST_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}_{nanos}_{seq}.sock"))
+    std::env::temp_dir()
+        .join(format!("{prefix}_{nanos}_{seq}"))
+        .join("barod.sock")
 }
 
-fn spawn_sim_tcp_server(
+fn spawn_sim_tcp_server_with_batch(
     scenario: SimScenario,
     seed: u64,
     host_label: &str,
     preseed_len: usize,
+    max_backfill_batch_bytes: usize,
 ) -> Result<
     (
         DaemonServer,
@@ -53,10 +60,33 @@ fn spawn_sim_tcp_server(
             tick_ms: 60,
             history_capacity: cap,
             preseed,
+            max_backfill_batch_bytes,
         },
     )?;
     let (addr, handle) = server.serve_tcp("127.0.0.1:0")?;
     Ok((server, addr, handle))
+}
+
+fn spawn_sim_tcp_server(
+    scenario: SimScenario,
+    seed: u64,
+    host_label: &str,
+    preseed_len: usize,
+) -> Result<
+    (
+        DaemonServer,
+        std::net::SocketAddr,
+        std::thread::JoinHandle<()>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    spawn_sim_tcp_server_with_batch(
+        scenario,
+        seed,
+        host_label,
+        preseed_len,
+        MAX_BACKFILL_BATCH_BYTES,
+    )
 }
 
 #[test]
@@ -215,6 +245,9 @@ fn unix_socket_server_sets_private_permissions_and_registry_roundtrips_cleanly()
     let _ = unix_h.join();
     let _ = tcp_h.join();
     assert!(!sock_path.exists());
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
 }
 
 #[test]
@@ -251,4 +284,200 @@ fn save_host_registry_overwrites_existing_file_cleanly() {
     let reloaded = load_host_registry(&reg_path).expect("reload overwritten");
     assert_eq!(reloaded, reg);
     let _ = std::fs::remove_file(&reg_path);
+}
+
+#[test]
+fn chunked_backfill_clock_stepback_and_tcp_shutdown_rejection() {
+    let (server, addr, accept_h) =
+        spawn_sim_tcp_server_with_batch(SimScenario::MlDataloader, 11, "chunk-box", 20, 1024)
+            .expect("spawn chunked");
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+
+    // H2: All 20+ frames reassemble across multi-chunk Backfill batches.
+    let all = fetch_backfill_snapshots(std::slice::from_ref(&ep), None).expect("chunked backfill");
+    assert!(all.len() >= 20, "got {} frames", all.len());
+
+    // M8: If client last_ts is ahead of server clock (step-back/restart), daemon still backfills.
+    let future_ts = all.last().expect("last").timestamp_ms + 50_000;
+    let recovered = fetch_backfill_snapshots(std::slice::from_ref(&ep), Some(future_ts))
+        .expect("stepback backfill");
+    assert!(recovered.len() >= 20);
+
+    // H4: TCP listeners reject ClientRequest::Shutdown.
+    let (mut stream, _) = connect_ordered(std::slice::from_ref(&ep)).expect("tcp connect");
+    write_frame(&mut stream, &ClientRequest::Shutdown).expect("write shutdown");
+    let resp = read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
+        .expect("read shutdown error");
+    assert!(matches!(resp, Some(ServerMessage::Error { .. })));
+
+    let probe = probe_endpoints(&[ep]).expect("server still up after rejected tcp shutdown");
+    assert!(probe.history_len >= 20);
+
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+    let addr = listener.local_addr().expect("addr");
+    let accept_thread = std::thread::spawn(move || {
+        // Hold accepted connection open silently without replying until client disconnects.
+        if let Ok((_sock, _peer)) = listener.accept() {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    });
+
+    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+        label: HostId::new("blackhole").expect("id"),
+        endpoints: vec![Endpoint::Tcp {
+            host: String::from("localhost"),
+            port: addr.port(),
+        }],
+    }]);
+
+    std::thread::sleep(Duration::from_millis(120));
+    let drop_start = Instant::now();
+    drop(manager);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "drop took {:?} against silent peer",
+        drop_start.elapsed()
+    );
+    let _ = accept_thread.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_safety_and_stop_local_daemon_guards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sock_path = unique_sock_path("barod_guard");
+    let parent = sock_path.parent().expect("sock parent");
+    std::fs::create_dir_all(parent).expect("create parent");
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+    // H3: Refuse non-socket path without deleting it, and leave pre-existing parent mode untouched.
+    std::fs::write(&sock_path, b"keep-me").expect("regular file");
+    let (server, _tcp_addr, tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 3, "guard-box", 3).expect("spawn");
+    let err = server
+        .serve_unix(&sock_path)
+        .expect_err("must reject regular file");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&sock_path).expect("intact"), b"keep-me");
+    let parent_mode = std::fs::metadata(parent)
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(parent_mode, 0o755);
+    std::fs::remove_file(&sock_path).expect("rm regular file");
+
+    // H4: Reject pid 0 and stale pid files when no socket listens.
+    let pid_path = pid_path_for_socket(&sock_path);
+    std::fs::write(&pid_path, "0\n").expect("write pid 0");
+    assert!(stop_local_daemon(&sock_path).is_err());
+    std::fs::write(&pid_path, "999999\n").expect("stale pid");
+    assert!(stop_local_daemon(&sock_path).is_err());
+
+    // Live unix socket writes atomic PID and shuts down cleanly via RPC.
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+    let stopped_pid = stop_local_daemon(&sock_path).expect("stop live daemon via rpc");
+    assert_eq!(stopped_pid, std::process::id());
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
+    assert!(!sock_path.exists());
+    assert!(!pid_path.exists());
+    let _ = std::fs::remove_dir_all(parent);
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-10): Integration test invokes compiled barod --stdio binary to verify LineWriter flushing and EOF handling.
+#[allow(clippy::disallowed_types)]
+fn stdio_proxy_flushes_small_frames_and_exits_cleanly_without_spawning() {
+    use std::process::{Command, Stdio};
+
+    let sock_path = unique_sock_path("barod_stdio_proxy");
+    let (server, _tcp_addr, tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 4, "stdio-box", 3).expect("spawn");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    // 1. Small binary Ping->Pong flushes immediately with stdin open; server exit exits proxy without deadlock.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn barod stdio");
+    let mut child_in = child.stdin.take().expect("stdin");
+    let mut child_out = child.stdout.take().expect("stdout");
+
+    write_frame(&mut child_in, &ClientRequest::Ping { nonce: 777 }).expect("write ping");
+    let pong = read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(3), None)
+        .expect("read pong");
+    assert!(matches!(pong, Some(ServerMessage::Pong { nonce: 777, .. })));
+
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let exited = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        exited.is_some(),
+        "barod --stdio hung instead of exiting on daemon EOF"
+    );
+    drop(child_in);
+
+    // 2. Client stdout BrokenPipe exits proxy cleanly without spawning a stray DaemonServer.
+    let (broken_srv, _broken_tcp, broken_tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 8, "stdio-box-2", 4).expect("spawn 2");
+    let broken_unix_h = broken_srv.serve_unix(&sock_path).expect("serve unix 2");
+    let mut broken_child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn barod stdio 2");
+    let mut c2_in = broken_child.stdin.take().expect("c2 stdin");
+    let mut c2_out = broken_child.stdout.take().expect("c2 stdout");
+    write_frame(&mut c2_in, &ClientRequest::Ping { nonce: 888 }).expect("write ping 2");
+    let _ = read_frame_bounded::<_, ServerMessage>(&mut c2_out, Duration::from_secs(3), None)
+        .expect("read pong 2");
+    drop(c2_out);
+    write_frame(&mut c2_in, &ClientRequest::Ping { nonce: 889 }).expect("trigger broken pipe");
+    let broken_status = broken_child.wait().expect("wait broken child");
+    assert!(
+        broken_status.success(),
+        "broken pipe should exit 0, got {broken_status}"
+    );
+    drop(c2_in);
+
+    broken_srv.shutdown();
+    let _ = broken_unix_h.join();
+    let _ = broken_tcp_h.join();
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
 }

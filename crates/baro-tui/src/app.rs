@@ -51,6 +51,7 @@ struct PeerSlot {
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
+    last_stabilized_ts: Option<u64>,
 }
 
 impl PeerSlot {
@@ -64,6 +65,7 @@ impl PeerSlot {
             last_poll_error: None,
             selected_workload_id: None,
             cached_workloads: Vec::new(),
+            last_stabilized_ts: None,
         }
     }
 }
@@ -82,6 +84,7 @@ pub struct AppState {
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
+    last_stabilized_ts: Option<u64>,
     peers: Vec<PeerSlot>,
     active_host: usize,
     pub host_picker_idx: usize,
@@ -109,6 +112,7 @@ impl AppState {
             palette,
             last_poll_error: None,
             cached_workloads: Vec::new(),
+            last_stabilized_ts: None,
             peers: vec![PeerSlot::new(
                 HostId::localhost(),
                 PeerStatus::Local,
@@ -150,6 +154,7 @@ impl AppState {
             palette,
             last_poll_error: None,
             cached_workloads: Vec::new(),
+            last_stabilized_ts: None,
             peers,
             active_host: clamped,
             host_picker_idx: clamped,
@@ -178,6 +183,12 @@ impl AppState {
         self.active_host
     }
 
+    /// Display label configured for the currently focused peer.
+    #[must_use]
+    pub fn active_host_label(&self) -> Option<&str> {
+        self.peers.get(self.active_host).map(|s| s.label.as_str())
+    }
+
     /// Switches focused host in O(1) while preserving each host's ring buffer, cursor, and workloads.
     pub fn switch_host(&mut self, next_idx: usize) {
         if next_idx >= self.peers.len() || next_idx == self.active_host {
@@ -194,6 +205,10 @@ impl AppState {
                 &mut prev_slot.selected_workload_id,
             );
             mem::swap(&mut self.cached_workloads, &mut prev_slot.cached_workloads);
+            mem::swap(
+                &mut self.last_stabilized_ts,
+                &mut prev_slot.last_stabilized_ts,
+            );
         }
         if let Some(next_slot) = self.peers.get_mut(next_idx) {
             mem::swap(&mut self.history, &mut next_slot.history);
@@ -205,6 +220,10 @@ impl AppState {
                 &mut next_slot.selected_workload_id,
             );
             mem::swap(&mut self.cached_workloads, &mut next_slot.cached_workloads);
+            mem::swap(
+                &mut self.last_stabilized_ts,
+                &mut next_slot.last_stabilized_ts,
+            );
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
@@ -233,9 +252,28 @@ impl AppState {
 
     /// Appends one backfill batch into peer `host_idx` cleanly without displacing the active view.
     pub fn push_peer_backfill(&mut self, host_idx: usize, frames: Vec<SystemSnapshot>) {
+        if frames.is_empty() {
+            return;
+        }
         if host_idx == self.active_host {
+            self.last_poll_error = None;
+            let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
+            if let Some(last) = frames.last()
+                && self.peers.len() == 1
+                && let Some(slot) = self.peers.get_mut(0)
+            {
+                slot.label = last.host.id.clone();
+            }
             for snap in frames {
-                self.push_snapshot(snap);
+                self.history.push(snap);
+            }
+            match self.playback {
+                PlaybackMode::Live => self.recompute_workloads(false),
+                PlaybackMode::Scrubbed { .. } => {
+                    if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
+                        self.recompute_workloads(true);
+                    }
+                }
             }
             return;
         }
@@ -529,7 +567,7 @@ impl AppState {
                 self.return_to_live();
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('/') if plain_mod => {
+            KeyCode::Char('/') if plain_mod && self.active_snapshot().is_some() => {
                 self.input_mode = InputMode::Filtering;
                 return LoopAction::Redraw;
             }
@@ -592,13 +630,14 @@ impl AppState {
 
     fn handle_host_switcher_key(&mut self, key: KeyEvent) -> LoopAction {
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        let is_press = key.kind == KeyEventKind::Press;
         let count = self.peers.len().max(1);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('h' | 'H') if plain_mod => {
+            KeyCode::Esc | KeyCode::Char('h' | 'H') if plain_mod && is_press => {
                 self.input_mode = InputMode::Normal;
                 LoopAction::Redraw
             }
-            KeyCode::Char('q') if plain_mod => LoopAction::Quit,
+            KeyCode::Char('q') if plain_mod && is_press => LoopAction::Quit,
             KeyCode::Down | KeyCode::Char('j') if plain_mod => {
                 self.host_picker_idx = (self.host_picker_idx + 1).min(count - 1);
                 LoopAction::Redraw
@@ -611,7 +650,7 @@ impl AppState {
                 self.host_picker_idx = (self.host_picker_idx + 1) % count;
                 LoopAction::Redraw
             }
-            KeyCode::Enter if plain_mod => {
+            KeyCode::Enter if plain_mod && is_press => {
                 let target = self.host_picker_idx;
                 self.input_mode = InputMode::Normal;
                 self.switch_host(target);
@@ -678,11 +717,20 @@ impl AppState {
             self.selected_workload_id = None;
             return;
         };
+        let snap_ts = snap.timestamp_ms;
+        if !historical
+            && self.last_stabilized_ts == Some(snap_ts)
+            && !self.cached_workloads.is_empty()
+        {
+            return;
+        }
         let eval = evaluate(snap, self.lens);
         let groups = group_workloads(&snap.processes);
         self.cached_workloads = if historical {
+            self.last_stabilized_ts = None;
             classify_historical(groups, eval.pressure_context)
         } else {
+            self.last_stabilized_ts = Some(snap_ts);
             self.stabilizer.update(groups, eval.pressure_context)
         };
         self.reconcile_selection();

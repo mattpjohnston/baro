@@ -2,28 +2,33 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::fs;
+use std::fs::{self, DirBuilder};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::history::HistoryStore;
 use baro_core::protocol::{
-    ClientRequest, DeltaEncoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    check_protocol_version, read_frame, write_frame,
+    ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
+    ServerMessage, check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
 use baro_core::types::{HostId, SystemSnapshot};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
+
+const MAX_CONCURRENT_CLIENTS: usize = 64;
+const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -31,6 +36,7 @@ pub struct DaemonConfig {
     pub tick_ms: u64,
     pub history_capacity: NonZeroUsize,
     pub preseed: Vec<SystemSnapshot>,
+    pub max_backfill_batch_bytes: usize,
 }
 
 impl Default for DaemonConfig {
@@ -39,6 +45,7 @@ impl Default for DaemonConfig {
             tick_ms: 1_000,
             history_capacity: NonZeroUsize::MIN.saturating_add(899),
             preseed: Vec::new(),
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
         }
     }
 }
@@ -55,7 +62,35 @@ struct DaemonShared {
     state: Mutex<DaemonState>,
     changed: Condvar,
     shutdown: AtomicBool,
+    active_clients: AtomicUsize,
     tick_ms: u64,
+    max_backfill_batch_bytes: usize,
+}
+
+struct ClientSlotGuard(Arc<DaemonShared>);
+
+impl ClientSlotGuard {
+    fn try_acquire(shared: Arc<DaemonShared>) -> Option<Self> {
+        let mut cur = shared.active_clients.load(Ordering::Acquire);
+        while cur < MAX_CONCURRENT_CLIENTS {
+            match shared.active_clients.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(shared)),
+                Err(observed) => cur = observed,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        let _ = self.0.active_clients.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Persistent in-memory telemetry recorder serving multiple local and remote clients cleanly.
@@ -98,7 +133,9 @@ impl DaemonServer {
             }),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            active_clients: AtomicUsize::new(0),
             tick_ms,
+            max_backfill_batch_bytes: config.max_backfill_batch_bytes,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -133,8 +170,7 @@ impl DaemonServer {
 
     /// Requests graceful shutdown and notifies blocked subscribers.
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.changed.notify_all();
+        request_shutdown(&self.shared);
     }
 
     /// Binds a local TCP listener (returning its actual port for `127.0.0.1:0` test servers).
@@ -160,8 +196,18 @@ impl DaemonServer {
     pub fn serve_unix(&self, path: &Path) -> io::Result<JoinHandle<()>> {
         prepare_unix_socket_path(path)?;
         let listener = UnixListener::bind(path)?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
         listener.set_nonblocking(true)?;
+
+        let pid_path = pid_path_for_socket(path);
+        let pid_tmp = pid_path.with_extension("pid.tmp");
+        if fs::write(&pid_tmp, format!("{}\n", std::process::id())).is_ok() {
+            let _ = fs::rename(&pid_tmp, &pid_path);
+        }
+
         let shared = Arc::clone(&self.shared);
         let sock_path = path.to_path_buf();
         thread::Builder::new()
@@ -169,6 +215,7 @@ impl DaemonServer {
             .spawn(move || {
                 accept_unix_loop(&listener, &shared);
                 let _ = fs::remove_file(&sock_path);
+                let _ = fs::remove_file(&pid_path);
             })
     }
 
@@ -179,7 +226,7 @@ impl DaemonServer {
     pub fn serve_stdio(&self) -> Result<(), ProtocolError> {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        serve_stream(stdin.lock(), stdout.lock(), &self.shared)
+        serve_stream(stdin.lock(), stdout.lock(), &self.shared, false)
     }
 }
 
@@ -192,7 +239,7 @@ impl Drop for DaemonServer {
     }
 }
 
-/// Default per-user Unix socket location (`$XDG_RUNTIME_DIR/baro/barod.sock` or temp fallback).
+/// Default per-user Unix socket location (`$XDG_RUNTIME_DIR/baro/barod.sock` or per-user temp subdir).
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
@@ -200,7 +247,19 @@ pub fn default_socket_path() -> PathBuf {
     {
         return PathBuf::from(runtime).join("baro/barod.sock");
     }
-    std::env::temp_dir().join("baro/barod.sock")
+    let raw_user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| String::from("user"));
+    let sanitized: String = raw_user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let user_dir = if sanitized.is_empty() {
+        String::from("baro-user")
+    } else {
+        format!("baro-{sanitized}")
+    };
+    std::env::temp_dir().join(user_dir).join("barod.sock")
 }
 
 /// PID file path corresponding to `socket_path`.
@@ -247,33 +306,84 @@ fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
     }
 }
 
-fn spawn_tcp_client(stream: TcpStream, shared: Arc<DaemonShared>) {
+fn request_shutdown(shared: &Arc<DaemonShared>) {
+    let guard = match shared.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    shared.shutdown.store(true, Ordering::Release);
+    drop(guard);
+    shared.changed.notify_all();
+}
+
+fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared)) else {
+        let _ = write_frame(
+            &mut stream,
+            &ServerMessage::Error {
+                message: String::from("too many active subscribers"),
+            },
+        );
+        return;
+    };
     let Ok(writer) = stream.try_clone() else {
         return;
     };
     let _ = stream.set_nonblocking(false);
     let _ = writer.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
+    let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
     let _ = thread::Builder::new()
         .name(String::from("barod-tcp-client"))
         .spawn(move || {
-            let _ = serve_stream(stream, writer, &shared);
+            let _guard = slot;
+            let _ = serve_stream(stream, writer, &shared, false);
         });
 }
 
 #[cfg(unix)]
 fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(
-                ErrorKind::AddrInUse,
-                format!("daemon already listening at {}", path.display()),
-            ));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("socket parent is not a directory: {}", parent.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) => return Err(err),
         }
-        fs::remove_file(path)?;
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("refusing to unlink non-socket path {}", path.display()),
+                ));
+            }
+            if UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!("daemon already listening at {}", path.display()),
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     Ok(())
 }
@@ -292,16 +402,28 @@ fn accept_unix_loop(listener: &UnixListener, shared: &Arc<DaemonShared>) {
 }
 
 #[cfg(unix)]
-fn spawn_unix_client(stream: UnixStream, shared: Arc<DaemonShared>) {
+fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared)) else {
+        let _ = write_frame(
+            &mut stream,
+            &ServerMessage::Error {
+                message: String::from("too many active subscribers"),
+            },
+        );
+        return;
+    };
     let Ok(writer) = stream.try_clone() else {
         return;
     };
     let _ = stream.set_nonblocking(false);
     let _ = writer.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
+    let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
     let _ = thread::Builder::new()
         .name(String::from("barod-unix-client"))
         .spawn(move || {
-            let _ = serve_stream(stream, writer, &shared);
+            let _guard = slot;
+            let _ = serve_stream(stream, writer, &shared, true);
         });
 }
 
@@ -309,10 +431,18 @@ fn serve_stream<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     shared: &Arc<DaemonShared>,
+    allow_shutdown: bool,
 ) -> Result<(), ProtocolError> {
     while !shared.shutdown.load(Ordering::Acquire) {
-        let Some(req) = read_frame::<_, ClientRequest>(&mut reader)? else {
-            return Ok(());
+        let req = match read_frame_bounded::<_, ClientRequest>(
+            &mut reader,
+            SERVER_MID_FRAME_TIMEOUT,
+            Some(&shared.shutdown),
+        ) {
+            Ok(Some(req)) => req,
+            Ok(None) => return Ok(()),
+            Err(ProtocolError::TimedOut) => continue,
+            Err(err) => return Err(err),
         };
         match req {
             ClientRequest::Ping { nonce } => {
@@ -327,6 +457,25 @@ fn serve_stream<R: Read, W: Write>(
                         server_ts_ms,
                     },
                 )?;
+            }
+            ClientRequest::Shutdown => {
+                if !allow_shutdown {
+                    write_frame(
+                        &mut writer,
+                        &ServerMessage::Error {
+                            message: String::from("shutdown requires local unix socket"),
+                        },
+                    )?;
+                    return Ok(());
+                }
+                write_frame(
+                    &mut writer,
+                    &ServerMessage::ShutdownAck {
+                        pid: std::process::id(),
+                    },
+                )?;
+                request_shutdown(shared);
+                return Ok(());
             }
             ClientRequest::RequestBackfill {
                 protocol_version,
@@ -371,18 +520,24 @@ fn send_hello_and_backfill<W: Write>(
     since_ts_ms: Option<u64>,
     encoder: &mut DeltaEncoder,
 ) -> Result<(u64, Option<u64>), ProtocolError> {
-    let (host_id, history_len, capacity, seq, backfill_snaps) = {
+    let (host_id, history_len, capacity, seq, backfill_snaps, latest_ts) = {
         let guard = match shared.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let snaps = guard.history.backfill_since(since_ts_ms);
+        let srv_latest = guard.history.latest().map(|s| s.timestamp_ms);
+        let effective_since = match (since_ts_ms, srv_latest) {
+            (Some(req_ts), Some(latest)) if req_ts != u64::MAX && req_ts > latest => None,
+            _ => since_ts_ms,
+        };
+        let snaps = guard.history.backfill_since(effective_since);
         (
             guard.host_id.clone(),
             guard.history.len(),
             guard.history.capacity(),
             guard.seq,
             snaps,
+            srv_latest,
         )
     };
 
@@ -397,12 +552,19 @@ fn send_hello_and_backfill<W: Write>(
         },
     )?;
 
-    let last_sent_ts = backfill_snaps
-        .last()
-        .map(|s| s.timestamp_ms)
-        .or(since_ts_ms);
-    let frames = encoder.encode_batch(&backfill_snaps);
-    write_frame(writer, &ServerMessage::Backfill { frames })?;
+    let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
+    let encoded_frames = encoder.encode_batch(&backfill_snaps);
+    let batches = chunk_backfill_frames(encoded_frames, shared.max_backfill_batch_bytes)?;
+    let last_idx = batches.len().saturating_sub(1);
+    for (idx, frames) in batches.into_iter().enumerate() {
+        write_frame(
+            writer,
+            &ServerMessage::Backfill {
+                frames,
+                done: idx == last_idx,
+            },
+        )?;
+    }
     Ok((seq, last_sent_ts))
 }
 
@@ -447,28 +609,54 @@ fn stream_subscription<W: Write>(
     Ok(())
 }
 
-/// Proxies stdin/stdout directly to a live Unix socket daemon when one is already warm.
+/// Proxies stdin/stdout over an already-connected local Unix socket with explicit flushes after every read chunk.
 ///
 /// # Errors
-/// Returns an `io::Error` if connecting fails or stream forwarding aborts unexpectedly.
+/// Returns an `io::Error` if cloning the socket or reading/writing fails (cleanly returns `Ok(())` on EOF / `BrokenPipe`).
 #[cfg(unix)]
-pub fn proxy_stdio_to_unix(path: &Path) -> io::Result<()> {
-    let mut read_sock = UnixStream::connect(path)?;
+pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
     let mut write_sock = read_sock.try_clone()?;
-
-    let in_thread = thread::Builder::new()
+    let _in_thread = thread::Builder::new()
         .name(String::from("barod-stdio-in"))
         .spawn(move || {
             let mut stdin = io::stdin().lock();
-            let _ = io::copy(&mut stdin, &mut write_sock);
+            let mut buf = [0_u8; 8192];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Some(chunk) = buf.get(..n) else {
+                            break;
+                        };
+                        if write_sock.write_all(chunk).is_err() || write_sock.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             let _ = write_sock.shutdown(std::net::Shutdown::Write);
         })?;
 
     let mut stdout = io::stdout().lock();
-    let copy_res = io::copy(&mut read_sock, &mut stdout);
-    let _ = stdout.flush();
-    let _ = in_thread.join();
-    copy_res.map(|_| ())
+    let mut out_buf = [0_u8; 16384];
+    loop {
+        match read_sock.read(&mut out_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(chunk) = out_buf.get(..n) else {
+                    break;
+                };
+                match stdout.write_all(chunk).and_then(|()| stdout.flush()) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {

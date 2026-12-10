@@ -619,3 +619,146 @@ fn empty_connecting_peer_allows_host_switcher_escape() {
     assert_eq!(state.history.len(), 5);
     assert!(render_to_string(&state, 80, 24).contains("local (2/2)"));
 }
+
+#[test]
+fn host_switcher_avoids_clipping_at_70_cols_and_header_matches_aliased_label() {
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("alias-gpu").expect("a0"), PeerStatus::Local),
+            (
+                HostId::new("storage-nas").expect("a1"),
+                PeerStatus::Connected {
+                    rtt_ms: Some(9),
+                    transport: String::from("ssh"),
+                },
+            ),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    // Underlying OS hostname differs from the user-configured registry alias.
+    let frames = seed_labeled_peer_frames(7, SimScenario::MlDataloader, "real-os-name", 30);
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames,
+        status: PeerStatus::Local,
+    });
+
+    let normal_header = render_to_string(&state, 90, 26);
+    assert!(normal_header.contains("alias-gpu (1/2)"));
+
+    state.handle_key(key_press(KeyCode::Char('h')));
+    // M5: At width 70, narrow host switcher renders without Buf column clipping.
+    let compact70 = render_to_string(&state, 70, 24);
+    assert_no_box_corners(&compact70);
+    assert!(compact70.contains("alias-gpu"));
+    assert!(compact70.contains("storage-nas"));
+    assert!(!compact70.contains("Power"));
+
+    // At width 75, full columns including Buf (`30f`) fit without clipping.
+    let wide75 = render_to_string(&state, 75, 24);
+    assert_no_box_corners(&wide75);
+    assert!(wide75.contains("Buf"));
+    assert!(wide75.contains("30f"));
+}
+
+#[test]
+fn empty_reconnecting_peer_ignores_filter_shows_error_and_ignores_h_repeat() {
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("remote-a").expect("r0"), PeerStatus::Connecting),
+            (HostId::new("local").expect("r1"), PeerStatus::Local),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.apply_peer_update(PeerUpdate::Status {
+        host_idx: 0,
+        status: PeerStatus::Reconnecting {
+            last_error: Some(String::from("ssh permission denied")),
+        },
+    });
+
+    // M6: Error string displays on connecting view and `/` does not trap input in Filtering.
+    let rendered = render_to_string(&state, 80, 24);
+    assert!(rendered.contains("reconnecting"));
+    assert!(rendered.contains("ssh permission denied"));
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('/'))),
+        LoopAction::Ignore
+    );
+    assert_eq!(state.input_mode, InputMode::Normal);
+
+    // L2: Initial `h` Press opens HostSwitcher; held `h` Repeat must not close it cleanly.
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('h'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::HostSwitcher);
+    let repeat_h = KeyEvent {
+        code: KeyCode::Char('h'),
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Repeat,
+        state: crossterm::event::KeyEventState::NONE,
+    };
+    assert_eq!(state.handle_key(repeat_h), LoopAction::Ignore);
+    assert_eq!(state.input_mode, InputMode::HostSwitcher);
+}
+
+#[test]
+fn backfill_and_rapid_host_switching_isolate_scrub_and_hysteresis() {
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("peer-0").expect("p0"), PeerStatus::Local),
+            (HostId::new("peer-1").expect("p1"), PeerStatus::Local),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let mut frames0 = seed_labeled_peer_frames(11, SimScenario::MlDataloader, "peer-0", 10);
+    // Boost CPU on only the very last frame to confirm hysteresis stays single-tick after backfill + Tab cycles.
+    if let Some(last) = frames0.last_mut()
+        && let Some(p0) = last.processes.first_mut()
+    {
+        p0.cpu_pct = baro_core::types::NonNegF32::new(260.0);
+    }
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: frames0,
+        status: PeerStatus::Local,
+    });
+    let buckets_before: Vec<_> = state
+        .display_workloads()
+        .into_iter()
+        .map(|w| (w.group.id.clone(), w.bucket))
+        .collect();
+
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: seed_labeled_peer_frames(29, SimScenario::AgentsMemory, "peer-1", 10),
+        status: PeerStatus::Local,
+    });
+
+    // Scrub peer 1 back and leave peer 0 live; isolate PlaybackMode::Scrubbed cleanly.
+    state.handle_key(key_press(KeyCode::Tab));
+    assert_eq!(state.active_host_index(), 1);
+    state.handle_key(key_press(KeyCode::Char('[')));
+    assert!(state.is_scrubbed());
+
+    // Rapid Tab cycles must never promote peer-0 workloads from repeated calls on unchanged snapshot.
+    for _ in 0..6 {
+        state.handle_key(key_press(KeyCode::Tab));
+        assert_eq!(state.active_host_index(), 0);
+        assert!(!state.is_scrubbed());
+        state.handle_key(key_press(KeyCode::Tab));
+        assert_eq!(state.active_host_index(), 1);
+        assert!(state.is_scrubbed());
+    }
+    state.handle_key(key_press(KeyCode::Tab));
+    let buckets_after: Vec<_> = state
+        .display_workloads()
+        .into_iter()
+        .map(|w| (w.group.id.clone(), w.bucket))
+        .collect();
+    assert_eq!(buckets_before, buckets_after);
+}

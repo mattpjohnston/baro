@@ -1,10 +1,15 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use baro_collectors::NativeCollector;
+use baro_core::protocol::MAX_BACKFILL_BATCH_BYTES;
 use baro_core::sim::{SimCollector, SimScenario};
-use barod::server::{DaemonConfig, DaemonServer, pid_path_for_socket};
+use barod::server::{DaemonConfig, DaemonServer};
 use clap::{Parser, ValueEnum};
+
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(not(unix))]
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum CliScenario {
@@ -56,28 +61,26 @@ struct Cli {
     demo_scenario: CliScenario,
 }
 
+#[cfg(not(unix))]
 struct PidFileGuard(PathBuf);
 
+#[cfg(not(unix))]
 impl PidFileGuard {
     fn write(socket_path: &Path) -> Option<Self> {
-        let pid_path = pid_path_for_socket(socket_path);
+        let pid_path = barod::server::pid_path_for_socket(socket_path);
         if let Some(parent) = pid_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        // NOTE: write_pid uses std::process::id only in the standalone `barod` daemon entrypoint.
-        fs::write(&pid_path, format!("{}\n", current_pid())).ok()?;
+        fs::write(&pid_path, format!("{}\n", std::process::id())).ok()?;
         Some(Self(pid_path))
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
-}
-
-fn current_pid() -> u32 {
-    std::process::id()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -91,8 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .socket
             .clone()
             .unwrap_or_else(barod::server::default_socket_path);
-        if sock.exists() && barod::server::proxy_stdio_to_unix(&sock).is_ok() {
-            return Ok(());
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) {
+            return Ok(barod::server::proxy_stdio_to_unix_stream(stream)?);
         }
     }
 
@@ -103,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick_ms: cli.tick_ms.max(50),
             history_capacity: capacity,
             preseed,
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
         };
         DaemonServer::spawn(sim, config)?
     } else {
@@ -110,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick_ms: cli.tick_ms.max(50),
             history_capacity: capacity,
             preseed: Vec::new(),
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
         };
         DaemonServer::spawn(NativeCollector::new(), config)?
     };
@@ -125,23 +130,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         accept_handles.push(handle);
     }
 
-    let pid_sock = cli
+    let sock_path = cli
         .socket
         .clone()
         .unwrap_or_else(barod::server::default_socket_path);
 
     #[cfg(unix)]
     if cli.tcp.is_none() || cli.socket.is_some() {
-        accept_handles.push(server.serve_unix(&pid_sock)?);
+        accept_handles.push(server.serve_unix(&sock_path)?);
     }
 
     #[cfg(not(unix))]
-    if cli.tcp.is_none() {
+    let _pid_guard = if cli.tcp.is_none() {
         let (_bound, handle) = server.serve_tcp(&barod::server::default_tcp_addr())?;
         accept_handles.push(handle);
-    }
-
-    let _pid_guard = PidFileGuard::write(&pid_sock);
+        PidFileGuard::write(&sock_path)
+    } else {
+        None
+    };
 
     for h in accept_handles {
         let _ = h.join();

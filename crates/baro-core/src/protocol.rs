@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +18,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Target serialized size ceiling per chunked `Backfill` batch (512 KiB, well under `MAX_FRAME_BYTES`).
+pub const MAX_BACKFILL_BATCH_BYTES: usize = 512 * 1024;
+
+const DEFAULT_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failure encoding, decoding, or framing `barod` wire messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +125,7 @@ pub enum ClientRequest {
     Ping {
         nonce: u64,
     },
+    Shutdown,
 }
 
 /// Server-to-client RPC response / stream message.
@@ -131,11 +140,15 @@ pub enum ServerMessage {
     },
     Backfill {
         frames: Vec<StreamFrame>,
+        done: bool,
     },
     Tick(StreamFrame),
     Pong {
         nonce: u64,
         server_ts_ms: u64,
+    },
+    ShutdownAck {
+        pid: u32,
     },
     Error {
         message: String,
@@ -336,6 +349,42 @@ impl DeltaDecoder {
     }
 }
 
+/// Splits encoded backfill frames into bounded batches below `MAX_FRAME_BYTES`.
+///
+/// # Errors
+/// Returns [`ProtocolError::Codec`] or [`ProtocolError::FrameTooLarge`] if a single frame exceeds the wire limit.
+pub fn chunk_backfill_frames(
+    frames: Vec<StreamFrame>,
+    max_batch_bytes: usize,
+) -> Result<Vec<Vec<StreamFrame>>, ProtocolError> {
+    if frames.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+    let limit = max_batch_bytes.clamp(1024, MAX_FRAME_BYTES.saturating_sub(256));
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 16_usize;
+
+    for frame in frames {
+        let encoded =
+            postcard::to_stdvec(&frame).map_err(|e| ProtocolError::Codec(e.to_string()))?;
+        let frame_bytes = encoded.len();
+        if frame_bytes.saturating_add(64) > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge(frame_bytes));
+        }
+        if !current.is_empty() && current_bytes.saturating_add(frame_bytes) > limit {
+            batches.push(mem::take(&mut current));
+            current_bytes = 16;
+        }
+        current_bytes = current_bytes.saturating_add(frame_bytes.saturating_add(8));
+        current.push(frame);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
 /// Serializes any serde message to compact binary bytes via `postcard`.
 ///
 /// # Errors
@@ -363,14 +412,28 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<()
         .map_err(|err| ProtocolError::Io(err.to_string()))
 }
 
-/// Reads one length-prefixed `postcard` frame, returning `Ok(None)` on clean EOF at the frame boundary.
+/// Reads one length-prefixed `postcard` frame with the default 10-second mid-frame deadline.
 ///
 /// # Errors
 /// Returns [`ProtocolError`] on partial headers/bodies, oversized lengths, I/O failures, or decode errors.
 pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(
     reader: &mut R,
 ) -> Result<Option<T>, ProtocolError> {
-    let Some(header) = read_header_or_eof(reader)? else {
+    read_frame_bounded(reader, DEFAULT_MID_FRAME_TIMEOUT, None)
+}
+
+/// Reads one length-prefixed frame with bounded mid-frame retry on `WouldBlock`/`TimedOut` and optional shutdown wakeups.
+///
+/// # Errors
+/// Returns [`ProtocolError`] on frame boundary timeout, mid-frame stall past `mid_frame_timeout`, EOF, size overflow, or decode failure.
+pub fn read_frame_bounded<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+    mid_frame_timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<T>, ProtocolError> {
+    let mut deadline: Option<Instant> = None;
+    let Some(header) = read_header_bounded(reader, &mut deadline, mid_frame_timeout, shutdown)?
+    else {
         return Ok(None);
     };
     let len = usize::try_from(u32::from_be_bytes(header))
@@ -379,12 +442,17 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(
         return Err(ProtocolError::FrameTooLarge(len));
     }
     let mut buf = vec![0_u8; len];
-    read_exact_retry(reader, &mut buf)?;
+    read_exact_bounded(reader, &mut buf, &mut deadline, mid_frame_timeout, shutdown)?;
     let msg = postcard::from_bytes(&buf).map_err(|e| ProtocolError::Codec(e.to_string()))?;
     Ok(Some(msg))
 }
 
-fn read_header_or_eof<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>, ProtocolError> {
+fn read_header_bounded<R: Read>(
+    reader: &mut R,
+    deadline: &mut Option<Instant>,
+    mid_frame_timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<[u8; 4]>, ProtocolError> {
     let mut header = [0_u8; 4];
     let mut filled = 0_usize;
     while filled < header.len() {
@@ -398,32 +466,61 @@ fn read_header_or_eof<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>, Protoc
                 }
                 return Err(ProtocolError::UnexpectedEof);
             }
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err)
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && filled == 0 =>
-            {
-                return Err(ProtocolError::TimedOut);
+            Ok(n) => {
+                if deadline.is_none() {
+                    *deadline = Some(Instant::now() + mid_frame_timeout);
+                }
+                filled += n;
             }
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if filled == 0 || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(ProtocolError::TimedOut);
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame header read timed out",
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Err(err) => return Err(ProtocolError::Io(err.to_string())),
         }
     }
     Ok(Some(header))
 }
 
-fn read_exact_retry<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<(), ProtocolError> {
+fn read_exact_bounded<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    deadline: &mut Option<Instant>,
+    mid_frame_timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<(), ProtocolError> {
     while !buf.is_empty() {
         match reader.read(buf) {
             Ok(0) => return Err(ProtocolError::UnexpectedEof),
             Ok(n) => {
+                if deadline.is_none() {
+                    *deadline = Some(Instant::now() + mid_frame_timeout);
+                }
                 let Some(rest) = buf.get_mut(n..) else {
                     return Err(ProtocolError::UnexpectedEof);
                 };
                 buf = rest;
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(ProtocolError::TimedOut);
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame body read timed out",
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Err(err) => return Err(ProtocolError::Io(err.to_string())),
         }
     }

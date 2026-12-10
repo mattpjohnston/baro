@@ -1,7 +1,8 @@
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::types::{HealthState, HostId, Percent, Watts};
 
@@ -32,7 +33,7 @@ impl fmt::Display for EndpointParseError {
 impl std::error::Error for EndpointParseError {}
 
 /// Ordered connection endpoint for a local or remote `barod` peer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum Endpoint {
     /// Local Unix domain socket (or ssh-forwarded socket).
     Unix(PathBuf),
@@ -46,7 +47,77 @@ pub enum Endpoint {
     },
 }
 
+#[derive(Deserialize)]
+enum RawEndpoint {
+    Unix(PathBuf),
+    Tcp {
+        host: String,
+        port: u16,
+    },
+    Ssh {
+        target: String,
+        port: Option<u16>,
+        remote_bin: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for Endpoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawEndpoint::deserialize(deserializer)?;
+        let endpoint = match raw {
+            RawEndpoint::Unix(path) => Self::Unix(path),
+            RawEndpoint::Tcp { host, port } => Self::Tcp { host, port },
+            RawEndpoint::Ssh {
+                target,
+                port,
+                remote_bin,
+            } => Self::Ssh {
+                target,
+                port,
+                remote_bin,
+            },
+        };
+        endpoint.validate().map_err(serde::de::Error::custom)?;
+        Ok(endpoint)
+    }
+}
+
 impl Endpoint {
+    /// Validates all internal fields of an [`Endpoint`] after parsing or deserialization.
+    ///
+    /// # Errors
+    /// Returns [`EndpointParseError`] if any field is empty, has port `0`, or contains unsafe tokens.
+    pub fn validate(&self) -> Result<(), EndpointParseError> {
+        match self {
+            Self::Unix(path) => {
+                let raw = path.as_os_str().to_string_lossy();
+                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                    return Err(EndpointParseError::InvalidTarget(String::from(
+                        "unix socket path cannot be empty or contain control characters",
+                    )));
+                }
+                Ok(())
+            }
+            Self::Tcp { host, port } => {
+                validate_tcp_host(host)?;
+                if *port == 0 {
+                    return Err(EndpointParseError::InvalidPort(String::from("0")));
+                }
+                Ok(())
+            }
+            Self::Ssh {
+                target,
+                port,
+                remote_bin,
+            } => {
+                if *port == Some(0) {
+                    return Err(EndpointParseError::InvalidPort(String::from("0")));
+                }
+                validate_ssh_components(target, remote_bin.as_deref())
+            }
+        }
+    }
+
     /// Parses and validates an endpoint URI at the user/config boundary.
     ///
     /// # Errors
@@ -64,12 +135,14 @@ impl Endpoint {
         let Some((scheme, rest)) = trimmed.split_once("://") else {
             return Err(EndpointParseError::MissingScheme);
         };
-        match scheme {
-            "unix" => parse_unix(rest),
-            "tcp" => parse_tcp(rest),
-            "ssh" => parse_ssh(rest),
-            other => Err(EndpointParseError::UnsupportedScheme(other.to_string())),
-        }
+        let ep = match scheme {
+            "unix" => parse_unix(rest)?,
+            "tcp" => parse_tcp(rest)?,
+            "ssh" => parse_ssh(rest)?,
+            other => return Err(EndpointParseError::UnsupportedScheme(other.to_string())),
+        };
+        ep.validate()?;
+        Ok(ep)
     }
 }
 
@@ -83,7 +156,16 @@ impl fmt::Display for Endpoint {
                 port,
                 remote_bin,
             } => {
-                write!(f, "ssh://{target}")?;
+                f.write_str("ssh://")?;
+                match target.split_once('@') {
+                    Some((user, host)) if host.contains(':') => {
+                        write!(f, "{user}@[{host}]")?;
+                    }
+                    None if target.contains(':') => {
+                        write!(f, "[{target}]")?;
+                    }
+                    _ => f.write_str(target)?,
+                }
                 if let Some(p) = port {
                     write!(f, ":{p}")?;
                 }
@@ -94,6 +176,34 @@ impl fmt::Display for Endpoint {
             }
         }
     }
+}
+
+/// Validates SSH destination and optional remote binary path before spawning `ssh`.
+///
+/// # Errors
+/// Returns [`EndpointParseError`] if `target` or `remote_bin` violates injection or syntax guards.
+pub fn validate_ssh_components(
+    target: &str,
+    remote_bin: Option<&str>,
+) -> Result<(), EndpointParseError> {
+    validate_ssh_target(target)?;
+    if let Some(bin) = remote_bin {
+        validate_remote_bin(bin)?;
+    }
+    Ok(())
+}
+
+fn validate_tcp_host(host: &str) -> Result<(), EndpointParseError> {
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | ';' | '&' | '|' | '$')
+        })
+    {
+        return Err(EndpointParseError::InvalidTarget(String::from(
+            "invalid tcp host",
+        )));
+    }
+    Ok(())
 }
 
 fn parse_unix(rest: &str) -> Result<Endpoint, EndpointParseError> {
@@ -111,11 +221,7 @@ fn parse_tcp(rest: &str) -> Result<Endpoint, EndpointParseError> {
             "tcp endpoint requires host:port",
         )));
     };
-    if host_raw.is_empty() || host_raw.contains(['/', '@']) {
-        return Err(EndpointParseError::InvalidTarget(String::from(
-            "invalid tcp host",
-        )));
-    }
+    validate_tcp_host(host_raw)?;
     let port = parse_nonzero_port(port_raw)?;
     Ok(Endpoint::Tcp {
         host: host_raw.to_string(),
@@ -135,34 +241,80 @@ fn parse_ssh(rest: &str) -> Result<Endpoint, EndpointParseError> {
                     "only `?bin=<path>` query is supported on ssh:// endpoints",
                 )));
             };
-            if bin.is_empty()
-                || !bin
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
-            {
-                return Err(EndpointParseError::InvalidTarget(String::from(
-                    "invalid remote barod binary path",
-                )));
-            }
+            validate_remote_bin(bin)?;
             Some(bin.to_string())
         }
         None => None,
     };
 
-    let (target, port) = if let Some((head, port_raw)) = addr_part.rsplit_once(':')
-        && (!head.contains(':') || head.ends_with(']'))
-    {
-        (head, Some(parse_nonzero_port(port_raw)?))
+    let (user_opt, host_and_port) = if let Some((u, rest_host)) = addr_part.split_once('@') {
+        if rest_host.contains('@') || u.is_empty() {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "malformed user@host ssh target",
+            )));
+        }
+        (Some(u), rest_host)
     } else {
-        (addr_part, None)
+        (None, addr_part)
     };
 
-    validate_ssh_target(target)?;
+    let (host, port) = parse_ssh_host_port(host_and_port)?;
+    let target = match user_opt {
+        Some(u) => format!("{u}@{host}"),
+        None => host.to_string(),
+    };
+    validate_ssh_target(&target)?;
     Ok(Endpoint::Ssh {
-        target: target.to_string(),
+        target,
         port,
         remote_bin,
     })
+}
+
+fn parse_ssh_host_port(host_and_port: &str) -> Result<(&str, Option<u16>), EndpointParseError> {
+    if let Some(after_open) = host_and_port.strip_prefix('[') {
+        let Some((inside, after_close)) = after_open.split_once(']') else {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "unclosed IPv6 bracket in ssh target",
+            )));
+        };
+        if inside.parse::<Ipv6Addr>().is_err() {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "invalid IPv6 address inside brackets",
+            )));
+        }
+        if after_close.is_empty() {
+            return Ok((inside, None));
+        }
+        let Some(port_raw) = after_close.strip_prefix(':') else {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "unexpected characters after bracketed IPv6 ssh host",
+            )));
+        };
+        return Ok((inside, Some(parse_nonzero_port(port_raw)?)));
+    }
+
+    if host_and_port.parse::<Ipv6Addr>().is_ok() {
+        return Ok((host_and_port, None));
+    }
+    if let Some((head, port_raw)) = host_and_port.rsplit_once(':') {
+        return Ok((head, Some(parse_nonzero_port(port_raw)?)));
+    }
+    Ok((host_and_port, None))
+}
+
+fn validate_remote_bin(bin: &str) -> Result<(), EndpointParseError> {
+    if bin.is_empty()
+        || bin.starts_with('-')
+        || !bin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        return Err(EndpointParseError::InvalidTarget(String::from(
+            "invalid remote barod binary path",
+        )));
+    }
+    Ok(())
 }
 
 fn parse_nonzero_port(raw: &str) -> Result<u16, EndpointParseError> {
@@ -176,29 +328,56 @@ fn parse_nonzero_port(raw: &str) -> Result<u16, EndpointParseError> {
 }
 
 fn validate_ssh_target(target: &str) -> Result<(), EndpointParseError> {
-    const FORBIDDEN: [char; 16] = [
-        ';', '&', '|', '$', '`', '(', ')', '{', '}', '<', '>', '\\', '\'', '"', '*', '!',
-    ];
-    if target.is_empty() {
+    if target.is_empty() || target.starts_with('-') {
         return Err(EndpointParseError::InvalidTarget(String::from(
-            "ssh target cannot be empty",
+            "ssh target cannot be empty or start with '-'",
         )));
     }
-    if target.starts_with('-') {
-        return Err(EndpointParseError::InvalidTarget(String::from(
-            "ssh target cannot start with '-'",
-        )));
-    }
-    if target.chars().any(|c| FORBIDDEN.contains(&c)) {
+    if target
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '[' | ']'))
+    {
         return Err(EndpointParseError::InvalidTarget(String::from(
             "ssh target contains forbidden characters",
         )));
     }
-    if let Some((user, host)) = target.split_once('@')
-        && (user.is_empty() || host.is_empty() || host.starts_with('-') || host.contains('@'))
+
+    let (user_opt, host) = match target.split_once('@') {
+        Some((u, h)) => {
+            if h.contains('@')
+                || u.is_empty()
+                || u.starts_with('-')
+                || !u
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(EndpointParseError::InvalidTarget(String::from(
+                    "malformed user@host ssh target",
+                )));
+            }
+            (Some(u), h)
+        }
+        None => (None, target),
+    };
+    let _ = user_opt;
+
+    if host.is_empty() || host.starts_with('-') {
+        return Err(EndpointParseError::InvalidTarget(String::from(
+            "malformed ssh host",
+        )));
+    }
+    if host.contains(':') {
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "invalid IPv6 ssh host",
+            )));
+        }
+    } else if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return Err(EndpointParseError::InvalidTarget(String::from(
-            "malformed user@host ssh target",
+            "ssh host contains forbidden characters",
         )));
     }
     Ok(())

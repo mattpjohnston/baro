@@ -308,6 +308,11 @@ fn render_header(
         .total_power_w
         .map_or_else(String::new, |w| format!("{:.0}W", w.value()));
 
+    let display_host = if state.host_count() > 1 {
+        state.active_host_label().unwrap_or(snap.host.id.as_str())
+    } else {
+        snap.host.id.as_str()
+    };
     let mut spans = vec![
         Span::styled(
             " baro  ",
@@ -315,7 +320,7 @@ fn render_header(
                 .fg(palette.text_primary)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(snap.host.id.as_str(), Style::default().fg(palette.accent)),
+        Span::styled(display_host, Style::default().fg(palette.accent)),
     ];
     if state.host_count() > 1 {
         spans.push(Span::styled(
@@ -1545,23 +1550,30 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
             ("○", String::from("connecting"), palette.text_secondary),
             |s| peer_status_meta(&s.status, palette),
         );
-        let lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    " baro  ",
-                    Style::default()
-                        .fg(palette.text_primary)
-                        .add_modifier(Modifier::BOLD),
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                " baro  ",
+                Style::default()
+                    .fg(palette.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(label, Style::default().fg(palette.accent)),
+            Span::raw("  "),
+            Span::styled(format!("● {status_str}"), Style::default().fg(status_color)),
+        ])];
+        if let Some(err) = &state.last_poll_error {
+            lines.push(Line::from(Span::styled(
+                truncate(
+                    &format!(" {err}"),
+                    usize::from(area.width).saturating_sub(1),
                 ),
-                Span::styled(label, Style::default().fg(palette.accent)),
-                Span::raw("  "),
-                Span::styled(format!("● {status_str}"), Style::default().fg(status_color)),
-            ]),
-            Line::from(Span::styled(
-                " [h] Hosts  [Tab] Next  [q] Quit",
-                Style::default().fg(palette.text_secondary),
-            )),
-        ];
+                Style::default().fg(palette.pressure),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            " [h] Hosts  [Tab] Next  [q] Quit",
+            Style::default().fg(palette.text_secondary),
+        )));
         frame.render_widget(Paragraph::new(lines), area);
         return;
     }
@@ -1582,7 +1594,7 @@ fn render_host_switcher(
     }
     let summaries = state.peer_summaries();
     let active_idx = state.active_host_index();
-    let wide = area.width >= 68;
+    let wide = area.width >= 75;
     let hdr_text = if wide {
         format!(
             "    {:<20}  {:<18}  {:<9}  {:>4}  {:>5}  {:>5}",

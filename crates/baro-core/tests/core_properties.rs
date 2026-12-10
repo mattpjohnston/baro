@@ -1,6 +1,9 @@
-use std::io::Cursor;
+use std::collections::VecDeque;
+use std::io::{self, Cursor, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use baro_core::collector::{HostSource, LocalHostSource};
 use baro_core::history::HistoryStore;
@@ -8,7 +11,8 @@ use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::lens::{evaluate, evaluate_gpu_health};
 use baro_core::protocol::{
     DeltaDecoder, DeltaEncoder, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    StreamFrame, encode_message, read_frame, write_frame,
+    StreamFrame, check_protocol_version, chunk_backfill_frames, encode_message, read_frame,
+    read_frame_bounded, write_frame,
 };
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
@@ -813,4 +817,221 @@ fn endpoint_parser_validates_schemes_blocks_ssh_injection_and_persists_registry(
     assert_eq!(decoded, reg);
     assert!(reg.remove("linux-ml"));
     assert_eq!(reg.list(), []);
+}
+
+struct ScriptedReader {
+    steps: VecDeque<io::Result<Vec<u8>>>,
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(step) = self.steps.pop_front() else {
+            return Ok(0);
+        };
+        let bytes = step?;
+        let n = bytes.len().min(buf.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        if bytes.len() > n
+            && let Some(rest) = bytes.get(n..)
+        {
+            self.steps.push_front(Ok(rest.to_vec()));
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn host_id_and_endpoint_deserialization_reject_injection_and_malformed_ipv6() {
+    // L1: Reject control chars and ANSI escape sequences in HostId API and serde boundary.
+    assert!(HostId::new("good-host-01").is_ok());
+    for bad_id in ["bad\nhost", "evil\x1b[31mred", "null\0byte", "   "] {
+        assert!(
+            HostId::new(bad_id).is_err(),
+            "expected error for {bad_id:?}"
+        );
+        let bad_json = serde_json::to_string(bad_id).expect("json str");
+        assert!(serde_json::from_str::<HostId>(&bad_json).is_err());
+    }
+
+    // C2: Malicious hosts.json payloads must fail Endpoint::Deserialize validation.
+    for malicious_json in [
+        r#"{"Unix":""}"#,
+        r#"{"Tcp":{"host":"127.0.0.1","port":0}}"#,
+        r#"{"Ssh":{"target":"-oProxyCommand=id","port":null,"remote_bin":null}}"#,
+        r#"{"Ssh":{"target":"matt@linux-ml","port":22,"remote_bin":"barod; touch /tmp/pwn #"}}"#,
+        r#"{"Ssh":{"target":"matt@linux-ml","port":22,"remote_bin":"--help"}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Endpoint>(malicious_json).is_err(),
+            "expected deserialize rejection for {malicious_json}"
+        );
+    }
+
+    // L4: SSH IPv6 bracket handling unbrackets target while keeping bracketed Display round-trip.
+    let v6 = Endpoint::parse("ssh://[::1]:2222").expect("ipv6 ssh");
+    assert_eq!(
+        v6,
+        Endpoint::Ssh {
+            target: String::from("::1"),
+            port: Some(2222),
+            remote_bin: None
+        }
+    );
+    assert_eq!(v6.to_string(), "ssh://[::1]:2222");
+    assert_eq!(Endpoint::parse(&v6.to_string()).expect("roundtrip"), v6);
+
+    let v6_user = Endpoint::parse("ssh://ops@[2001:db8::1]").expect("user ipv6");
+    assert_eq!(
+        v6_user,
+        Endpoint::Ssh {
+            target: String::from("ops@2001:db8::1"),
+            port: None,
+            remote_bin: None
+        }
+    );
+    assert_eq!(v6_user.to_string(), "ssh://ops@[2001:db8::1]");
+    assert_eq!(
+        Endpoint::parse(&v6_user.to_string()).expect("roundtrip user v6"),
+        v6_user
+    );
+    for bad_ssh in ["ssh://a:b:c", "ssh://[::1]extra", "ssh://user:pass@host"] {
+        assert!(
+            Endpoint::parse(bad_ssh).is_err(),
+            "expected error for {bad_ssh}"
+        );
+    }
+}
+
+#[test]
+fn protocol_bounded_frame_reads_handle_timeouts_and_stalls() {
+    // H1: Boundary timeout returns TimedOut immediately, while mid-header / mid-body recover or abort cleanly.
+    let mut boundary_reader = ScriptedReader {
+        steps: VecDeque::from([Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))]),
+    };
+    assert_eq!(
+        read_frame_bounded::<_, ServerMessage>(
+            &mut boundary_reader,
+            Duration::from_millis(50),
+            None
+        ),
+        Err(ProtocolError::TimedOut)
+    );
+
+    let mut partial_eof = ScriptedReader {
+        steps: VecDeque::from([Ok(vec![0, 0])]),
+    };
+    assert_eq!(
+        read_frame_bounded::<_, ServerMessage>(&mut partial_eof, Duration::from_millis(50), None),
+        Err(ProtocolError::UnexpectedEof)
+    );
+
+    // Partial header stall hits deadline instead of looping forever.
+    let mut header_stall = ScriptedReader {
+        steps: VecDeque::from(vec![
+            Ok(vec![0, 0]),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stalled")),
+        ]),
+    };
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut header_stall, Duration::from_millis(12), None),
+        Err(ProtocolError::Io(_))
+    ));
+
+    // Partial header + shutdown signal exits promptly with TimedOut.
+    let stop = AtomicBool::new(true);
+    let mut header_shutdown = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(vec![0, 0]),
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "wait")),
+        ]),
+    };
+    assert_eq!(
+        read_frame_bounded::<_, ServerMessage>(
+            &mut header_shutdown,
+            Duration::from_secs(5),
+            Some(&stop)
+        ),
+        Err(ProtocolError::TimedOut)
+    );
+
+    // Fragmented frame with transient TimedOut across header and body reassembles cleanly.
+    let ping = ServerMessage::Pong {
+        nonce: 42,
+        server_ts_ms: 99,
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &ping).expect("write ping");
+    let first_two = wire.get(..2).expect("len").to_vec();
+    let mid_three = wire.get(2..5).expect("mid").to_vec();
+    let tail = wire.get(5..).expect("tail").to_vec();
+    let mut slow_ok = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(first_two),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "pause1")),
+            Ok(mid_three),
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "pause2")),
+            Ok(tail),
+        ]),
+    };
+    assert_eq!(
+        read_frame_bounded::<_, ServerMessage>(&mut slow_ok, Duration::from_millis(500), None),
+        Ok(Some(ping))
+    );
+}
+
+#[test]
+fn protocol_edge_errors_and_chunked_backfill() {
+    let sim_frames = SimCollector::new(3).preseed_history(8);
+    let mut enc = DeltaEncoder::new();
+    let mut dec = DeltaDecoder::new();
+    let f0 = enc.encode(sim_frames.first().expect("f0"));
+    let _ = dec.decode(f0).expect("decode f0");
+    let f1 = enc.encode(sim_frames.get(1).expect("f1"));
+    assert!(matches!(f1, StreamFrame::Delta(_)));
+    if let StreamFrame::Delta(mut bad_pid_delta) = f1 {
+        bad_pid_delta
+            .metric_updates
+            .push(baro_core::protocol::ProcessMetricsDelta {
+                pid: Pid::new(999_999).expect("pid"),
+                cpu_pct: NonNegF32::ZERO,
+                rss: Bytes(10),
+                vram: Bytes(0),
+                io_bytes_per_sec: 0,
+            });
+        assert_eq!(
+            dec.decode(StreamFrame::Delta(bad_pid_delta)),
+            Err(ProtocolError::UnknownDeltaPid(999_999))
+        );
+    }
+    assert!(matches!(
+        check_protocol_version(PROTOCOL_VERSION + 1),
+        Err(ProtocolError::VersionMismatch { .. })
+    ));
+
+    let mut changed_host = sim_frames.get(2).expect("f2").clone();
+    changed_host.host.id = HostId::new("renamed-host").expect("renamed");
+    assert!(matches!(enc.encode(&changed_host), StreamFrame::Full(_)));
+
+    // H2: chunk_backfill_frames splits large batches into multiple frames while preserving order.
+    let mut batch_enc = DeltaEncoder::new();
+    let encoded_batch = batch_enc.encode_batch(&sim_frames);
+    let empty_chunks = chunk_backfill_frames(Vec::new(), 1024).expect("empty chunk");
+    assert_eq!(empty_chunks.len(), 1);
+    let multi_chunks = chunk_backfill_frames(encoded_batch, 1024).expect("split chunks");
+    assert!(multi_chunks.len() >= 2, "expected multiple chunks");
+    let mut bf_dec = DeltaDecoder::new();
+    let mut decoded_count = 0_usize;
+    for chunk in multi_chunks {
+        for sf in chunk {
+            let _ = bf_dec.decode(sf).expect("decode chunked");
+            decoded_count += 1;
+        }
+    }
+    assert_eq!(decoded_count, sim_frames.len());
 }
