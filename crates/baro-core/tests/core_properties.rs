@@ -472,6 +472,29 @@ fn grouping_inherits_session_keeps_shallow_label_and_freeze_avoids_duplicate_hea
     assert_eq!(out.first().expect("first").bucket, AttentionBucket::Idle);
     assert_eq!(out.get(1).expect("second").bucket, AttentionBucket::Idle);
 
+    // When all frozen rows are Pressured, a newly spawned 0% workload stays Idle instead of Pressured.
+    let mut pressured_stab = WorkloadStabilizer::new();
+    let p_ctx = PressureContext {
+        domain: PressureDomain::Cpu,
+        total_ram: Bytes(64 * 1024 * 1024 * 1024),
+    };
+    let _ = pressured_stab.update(vec![mk("hot", 250.0)], p_ctx);
+    let frozen_base = pressured_stab.update(vec![mk("hot", 250.0)], p_ctx);
+    assert_eq!(
+        frozen_base.first().expect("hot pressured").bucket,
+        AttentionBucket::Pressured
+    );
+    pressured_stab.set_hover_frozen(true);
+    let spawned = pressured_stab.update(vec![mk("hot", 250.0), mk("idle_new", 0.0)], p_ctx);
+    assert_eq!(
+        spawned
+            .iter()
+            .find(|w| w.group.id == "idle_new")
+            .expect("idle_new")
+            .bucket,
+        AttentionBucket::Idle
+    );
+
     // LocalHostSource updates its host_id dynamically from polled snapshots.
     let sim = SimCollector::new(1);
     let mut src = LocalHostSource::new(HostId::localhost(), sim);
@@ -481,7 +504,7 @@ fn grouping_inherits_session_keeps_shallow_label_and_freeze_avoids_duplicate_hea
 }
 
 #[test]
-fn single_session_stays_auto_irq_contention_titles_clean_and_per_gpu_health_isolates_faults() {
+fn single_session_stays_auto_and_irq_contention_titles_clean() {
     let mut base = SimCollector::new(1).preseed_history(1).remove(0);
     base.gpus.clear();
     base.processes = vec![
@@ -592,6 +615,21 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(3).expect("gpu3")),
+        HealthState::Healthy
+    );
+
+    // Single-GPU hosts still catch dataloader starvation via compute process VRAM when busy hits 0%.
+    let mut single = multi;
+    if let Some(g) = single.gpus.get(3).cloned() {
+        single.gpus = vec![g];
+    }
+    assert_eq!(
+        evaluate_gpu_health(&single, single.gpus.first().expect("single gpu")),
+        HealthState::Pressured
+    );
+    single.processes.clear();
+    assert_eq!(
+        evaluate_gpu_health(&single, single.gpus.first().expect("single gpu")),
         HealthState::Healthy
     );
 }

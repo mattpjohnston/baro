@@ -116,11 +116,12 @@ impl WorkloadStabilizer {
             let mut out = Vec::with_capacity(groups.len());
             for group in groups {
                 let target = classify_raw(&group, ctx);
-                let _ = step_tracker_map(&mut self.trackers, &group.id, target);
-                // Keep newly spawned rows grouped under the trailing bucket so no duplicate headers appear.
+                let tracked = step_tracker_map(&mut self.trackers, &group.id, target);
+                // Keep newly spawned rows at or below the trailing bucket so no duplicate headers appear
+                // without promoting an idle workload into Pressured.
                 let bucket = frozen_map
                     .get(group.id.as_str())
-                    .map_or(tail_bucket, |&(_, frozen_b)| frozen_b);
+                    .map_or_else(|| tracked.max(tail_bucket), |&(_, frozen_b)| frozen_b);
                 out.push(StabilizedWorkload { group, bucket });
             }
             self.trackers.retain(|id, _| live_ids.contains(id));

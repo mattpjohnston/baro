@@ -125,7 +125,24 @@ fn tui_renders_gaming_lens_and_all_themes() {
         assert!(rendered.contains("Frametime"));
         assert!(rendered.contains("GPU busy"));
         assert!(rendered.contains("CPU-bound frame pacing spike"));
+        let frm_ribbon = rendered
+            .lines()
+            .find(|line| line.starts_with(" Frm "))
+            .expect("Gaming Frm ribbon row");
+        assert!(frm_ribbon.contains("ms"), "ribbon line was: {frm_ribbon}");
     }
+
+    // Overriding Gaming lens manually switches the ribbon row consistently to GPU % instead of mixing "GPU " with "ms".
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_scrub_index(Some(80));
+    state.lens = Lens::MlCompute;
+    let ml_override = render_to_string(&state, 110, 32);
+    let gpu_ribbon = ml_override
+        .lines()
+        .find(|line| line.starts_with(" GPU "))
+        .expect("Overridden GPU ribbon row");
+    assert!(gpu_ribbon.contains('%'), "ribbon line was: {gpu_ribbon}");
+    assert!(!gpu_ribbon.contains("ms"), "ribbon line was: {gpu_ribbon}");
 }
 
 #[test]

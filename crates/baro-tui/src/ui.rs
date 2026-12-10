@@ -362,6 +362,7 @@ fn bucket_history_tracks(
     history: &HistoryStore,
     width: usize,
     active_idx: usize,
+    show_frametime: bool,
 ) -> ([Vec<RibbonPoint>; 4], usize) {
     let len = history.len();
     if len == 0 || width == 0 {
@@ -396,7 +397,7 @@ fn bucket_history_tracks(
             if st.memory > mem_max.1 || (st.memory == mem_max.1 && mv >= mem_max.0) {
                 mem_max = (mv, st.memory);
             }
-            let gv = frame.frame.as_ref().map_or_else(
+            let gv = frame.frame.as_ref().filter(|_| show_frametime).map_or_else(
                 || {
                     frame
                         .gpus
@@ -459,12 +460,9 @@ fn ribbon_notes_and_gpu(
             )
         },
     );
-    let gpu_label = if eval.effective_lens == Lens::Gaming && snap.frame.is_some() {
-        "Frm "
-    } else {
-        "GPU "
-    };
-    let (gpu_val, gpu_note) = if let Some(f) = &snap.frame {
+    let show_frametime = eval.effective_lens == Lens::Gaming && snap.frame.is_some();
+    let gpu_label = if show_frametime { "Frm " } else { "GPU " };
+    let (gpu_val, gpu_note) = if let Some(f) = snap.frame.as_ref().filter(|_| show_frametime) {
         (
             format!("{:>4.1}ms", f.frametime_ms.value()),
             format!("busy {:.1}ms", f.gpu_busy_ms.value()),
@@ -498,8 +496,12 @@ fn render_pressure_ribbon(
 ) {
     let active_idx = state.active_index().unwrap_or(0);
     let track_width = usize::from(area.width.saturating_sub(38)).clamp(12, 64);
-    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) =
-        bucket_history_tracks(&state.history, track_width, active_idx);
+    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) = bucket_history_tracks(
+        &state.history,
+        track_width,
+        active_idx,
+        eval.effective_lens == Lens::Gaming,
+    );
     let show_cursor = state.is_scrubbed();
     let (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note) =
         ribbon_notes_and_gpu(snap, eval);
