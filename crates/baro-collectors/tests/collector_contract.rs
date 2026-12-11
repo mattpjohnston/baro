@@ -79,7 +79,11 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
     assert_snapshot_contract(&third);
     assert!(second.timestamp_ms >= first.timestamp_ms);
     assert!(third.host.os_name.starts_with("macOS"));
-    assert!(!third.cpu.per_core_pct.is_empty());
+    assert_ne!(
+        third.cpu.per_core_pct.len(),
+        0,
+        "expected per-core CPU readings"
+    );
     assert!(third.memory.compressed.is_some());
     assert!(third.memory.pageouts_per_sec.is_some());
     assert!(!third.processes.is_empty(), "expected live macOS processes");
