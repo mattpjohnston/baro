@@ -771,13 +771,14 @@ fn read_fresh_meta(
     } else {
         macos_sys::read_proc_cwd(pid_i32).map(|p| Arc::from(p.as_str()))
     };
+    let cwd_denied = task_denied && cwd.is_none();
 
     CachedMacosProcMeta {
         name,
         cmdline,
         cwd,
         session_tag,
-        cwd_denied: task_denied && cwd.is_none(),
+        cwd_denied,
         last_refresh_tick: tick_counter,
     }
 }
