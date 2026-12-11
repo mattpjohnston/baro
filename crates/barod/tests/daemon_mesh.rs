@@ -576,12 +576,11 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     let stop_thread = Arc::clone(&stop);
     let stall_thread = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
-            let mut waited = Duration::ZERO;
+            let delay_start = Instant::now();
             while !stop_thread.load(AtomicOrdering::Acquire)
-                && waited < Duration::from_millis(1_200)
+                && delay_start.elapsed() < Duration::from_millis(1_200)
             {
                 std::thread::sleep(Duration::from_millis(25));
-                waited += Duration::from_millis(25);
             }
             if !stop_thread.load(AtomicOrdering::Acquire) {
                 // Partial 2 bytes of the 4-byte length prefix, stalling mid-header forever.

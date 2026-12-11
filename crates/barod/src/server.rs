@@ -683,12 +683,13 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
     let mut write_sock = read_sock.try_clone()?;
     let stdout_lock = Arc::new(Mutex::new(()));
     let in_stdout_lock = Arc::clone(&stdout_lock);
+    let stdout_broken = Arc::new(AtomicBool::new(false));
+    let in_stdout_broken = Arc::clone(&stdout_broken);
     let _in_thread = thread::Builder::new()
         .name(String::from("barod-stdio-in"))
         .spawn(move || {
             use baro_core::protocol::read_frame;
             let mut stdin = io::stdin().lock();
-            let mut stdout_broken = false;
             while let Ok(Some(req)) = read_frame::<_, ClientRequest>(&mut stdin) {
                 if matches!(req, ClientRequest::Shutdown) {
                     let _guard = in_stdout_lock.lock();
@@ -700,7 +701,7 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                         },
                     );
                     if write_res.is_err() {
-                        stdout_broken = true;
+                        in_stdout_broken.store(true, Ordering::Release);
                         break;
                     }
                     continue;
@@ -709,7 +710,7 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     break;
                 }
             }
-            let shutdown_mode = if stdout_broken {
+            let shutdown_mode = if in_stdout_broken.load(Ordering::Acquire) {
                 std::net::Shutdown::Both
             } else {
                 std::net::Shutdown::Write
@@ -717,7 +718,13 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
             let _ = write_sock.shutdown(shutdown_mode);
         })?;
 
-    while let Some((header, payload)) = read_raw_frame(&mut read_sock)? {
+    loop {
+        let (header, payload) = match read_raw_frame(&mut read_sock) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) if stdout_broken.load(Ordering::Acquire) => break,
+            Err(err) => return Err(err),
+        };
         let _guard = stdout_lock.lock();
         let mut stdout = io::stdout().lock();
         match stdout
