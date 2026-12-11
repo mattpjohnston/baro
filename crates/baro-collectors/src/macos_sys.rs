@@ -1794,6 +1794,8 @@ fn discover_hid_sensors(
     copy_services: FnHidSvcs,
     copy_property: FnHidProp,
 ) -> Vec<(CfRef, MacosTempKind)> {
+    const MAX_SENSORS_PER_KIND: usize = 4;
+
     let mut sensors = Vec::new();
     // SAFETY: Returns +1 retained `CFArrayRef` of matching HID thermal services.
     let raw_svcs = unsafe { copy_services(client.as_ptr()) };
@@ -1810,7 +1812,6 @@ fn discover_hid_sensors(
 
     // SAFETY: Verified `services` is a valid `CFArrayRef`.
     let count = unsafe { CFArrayGetCount(services.as_ptr()) };
-    const MAX_SENSORS_PER_KIND: usize = 4;
     let mut cpu_count = 0_usize;
     let mut gpu_count = 0_usize;
 
