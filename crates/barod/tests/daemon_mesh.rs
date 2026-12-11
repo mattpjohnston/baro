@@ -500,7 +500,18 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
     )
     .expect("spawn single-slot server");
     let (min_addr, min_accept_h) = min_server.serve_tcp("127.0.0.1:0").expect("serve min tcp");
-    let first = std::net::TcpStream::connect(min_addr).expect("first tcp connect");
+    let mut first = std::net::TcpStream::connect(min_addr).expect("first tcp connect");
+    let _ = first.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = first.set_write_timeout(Some(Duration::from_secs(2)));
+    write_frame(&mut first, &ClientRequest::Ping { nonce: 1 }).expect("write first ping");
+    let first_pong =
+        read_frame_bounded::<_, ServerMessage>(&mut first, Duration::from_secs(2), None)
+            .expect("read first pong");
+    assert!(matches!(
+        first_pong,
+        Some(ServerMessage::Pong { nonce: 1, .. })
+    ));
+
     let mut second = std::net::TcpStream::connect(min_addr).expect("second tcp connect");
     let _ = second.set_read_timeout(Some(Duration::from_secs(2)));
     let second_msg =

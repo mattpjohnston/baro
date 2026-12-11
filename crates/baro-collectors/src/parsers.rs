@@ -781,12 +781,12 @@ impl MacosCpuEnergyState {
         if cpu_w.is_some_and(|w| w.is_finite() && w > 0.0) {
             self.seen_nonzero = true;
             self.consecutive_zeros = 0;
-        } else if cpu_w.is_some_and(|w| w.is_finite() && w >= 0.0) {
+        } else {
             self.consecutive_zeros = self.consecutive_zeros.saturating_add(1);
         }
     }
 
-    /// Returns `true` when `CPU Energy` has produced positive watts and has not frozen for 3+ consecutive ticks.
+    /// Returns `true` when `CPU Energy` has produced positive watts and has not stalled for 3+ consecutive non-positive or missing ticks.
     #[must_use]
     pub const fn is_alive(self) -> bool {
         self.seen_nonzero && self.consecutive_zeros < 3

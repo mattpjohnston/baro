@@ -1037,7 +1037,22 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
         let Some(svc) = IoObject::new(next) else {
             break;
         };
+        let parent_pci = {
+            let mut parent_raw: IoObjectT = 0;
+            // SAFETY: Queries direct `IOService` parent entry; non-zero return means no parent.
+            let kr = unsafe {
+                IORegistryEntryGetParentEntry(svc.0, c"IOService".as_ptr(), &raw mut parent_raw)
+            };
+            (kr == 0)
+                .then(|| IoObject::new(parent_raw))
+                .flatten()
+                .filter(|parent| {
+                    // SAFETY: `parent.0` is an open `IOKit` object checked for `IOPCIDevice` conformance.
+                    unsafe { IOObjectConformsTo(parent.0, c"IOPCIDevice".as_ptr()) != 0 }
+                })
+        };
         let name = io_entry_str(&svc, "model")
+            .or_else(|| parent_pci.as_ref().and_then(|p| io_entry_str(p, "model")))
             .or_else(|| io_entry_str(&svc, "IOName"))
             .or_else(|| io_entry_str(&svc, "IOClass"))
             .unwrap_or_else(|| String::from("Apple GPU"));
@@ -1064,7 +1079,9 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
             (0.0, 0, None)
         };
 
-        let vram_total = stats_total.or_else(|| io_entry_vram_bytes(&svc));
+        let vram_total = stats_total
+            .or_else(|| io_entry_vram_bytes(&svc))
+            .or_else(|| parent_pci.as_ref().and_then(io_entry_vram_bytes));
 
         gpus.push(MacosGpuRaw {
             name,
@@ -1835,6 +1852,7 @@ fn discover_hid_sensors(
     let count = unsafe { CFArrayGetCount(services.as_ptr()) };
     let mut cpu_count = 0_usize;
     let mut gpu_count = 0_usize;
+    let mut fallback_gpu: Vec<(CfRef, MacosTempKind)> = Vec::new();
 
     for idx in 0..count {
         if cpu_count >= MAX_SENSORS_PER_KIND && gpu_count >= MAX_SENSORS_PER_KIND {
@@ -1864,12 +1882,21 @@ fn discover_hid_sensors(
             continue;
         }
         if read_hid_service_temp(svc, copy_event, event_float).is_none() {
+            if matches!(kind, MacosTempKind::Gpu)
+                && fallback_gpu.len() < MAX_SENSORS_PER_KIND
+                && let Some(retained) = CfRef::retain_from(svc)
+            {
+                fallback_gpu.push((retained, kind));
+            }
             continue;
         }
         if let Some(retained) = CfRef::retain_from(svc) {
             sensors.push((retained, kind));
             *slot_count += 1;
         }
+    }
+    if gpu_count == 0 {
+        sensors.extend(fallback_gpu);
     }
     sensors
 }

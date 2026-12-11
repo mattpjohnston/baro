@@ -665,6 +665,18 @@ fn macos_cpu_energy_state_recovers_after_three_consecutive_zeros() {
     state.record_sample(Some(2.1));
     assert!(state.is_alive());
 
+    // Alternating missing/invalid/zero samples also trigger freeze recovery on the 3rd non-positive tick.
+    state.record_sample(None);
+    assert!(state.is_alive());
+    state.record_sample(Some(0.0));
+    assert!(state.is_alive());
+    state.record_sample(Some(-1.0));
+    assert!(!state.is_alive());
+
+    // Any subsequent positive reading re-enables IOReport CPU energy immediately.
+    state.record_sample(Some(3.4));
+    assert!(state.is_alive());
+
     assert!(is_supported_smc_data_type(*b"flt "));
     assert!(is_supported_smc_data_type(*b"sp78"));
     assert!(!is_supported_smc_data_type(*b"hex_"));
