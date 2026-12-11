@@ -1,6 +1,7 @@
 // REASON(2026-12-11): Isolated macOS Mach/libproc/sysctl/IOKit/CoreFoundation FFI boundary (no safe std API exists).
 #![allow(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::{self, MaybeUninit, offset_of};
@@ -9,8 +10,7 @@ use std::time::Instant;
 
 use crate::parsers::{
     MacosProcArgs, MacosTempKind, NetIfaceRaw, classify_macos_temp_sensor, decode_smc_value,
-    ioreport_energy_to_watts, is_virtual_iface_name, parse_iokit_user_client_creator,
-    parse_kern_procargs2,
+    ioreport_energy_to_watts, macos_iflist2_abi, parse_kern_procargs2, parse_macos_iflist2,
 };
 
 type CfAllocatorRef = *const c_void;
@@ -45,16 +45,23 @@ struct MachTimebaseInfo {
 unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> KernReturn;
     fn mach_host_self() -> MachPort;
+    fn host_page_size(host: MachPort, out_page_size: *mut libc::vm_size_t) -> KernReturn;
     fn mach_port_deallocate(task: MachPort, name: MachPort) -> KernReturn;
-    static mach_task_self_: MachPort;
+    static mut mach_task_self_: MachPort;
 }
 
-// SAFETY: Official public Apple CoreFoundation framework API; all owned pointers are wrapped in `CfRef`.
+fn current_mach_task() -> MachPort {
+    // SAFETY: `mach_task_self_` is maintained by `libSystem`; volatile read avoids mutable static references.
+    unsafe { ptr::read_volatile(&raw const mach_task_self_) }
+}
+
+// SAFETY: Official public Apple `CoreFoundation` framework API; owned pointers are wrapped in `CfRef`.
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
+    fn CFRetain(cf: CfTypeRef) -> CfTypeRef;
     fn CFRelease(cf: CfTypeRef);
     fn CFGetTypeID(cf: CfTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
@@ -101,7 +108,7 @@ unsafe extern "C" {
     fn CFDataGetBytePtr(the_data: CfDataRef) -> *const u8;
 }
 
-// SAFETY: Official public Apple IOKit framework API; all ports and iterators are wrapped in RAII guards.
+// SAFETY: Official public Apple `IOKit` framework API; ports and iterators are wrapped in RAII guards.
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> CfMutableDictionaryRef;
@@ -112,16 +119,17 @@ unsafe extern "C" {
     ) -> KernReturn;
     fn IOIteratorNext(iterator: IoIteratorT) -> IoObjectT;
     fn IOObjectRelease(object: IoObjectT) -> KernReturn;
+    fn IOObjectConformsTo(object: IoObjectT, class_name: *const c_char) -> u32;
     fn IORegistryEntryCreateCFProperties(
         entry: IoObjectT,
         properties: *mut CfMutableDictionaryRef,
         allocator: CfAllocatorRef,
         options: u32,
     ) -> KernReturn;
-    fn IORegistryEntryGetChildIterator(
+    fn IORegistryEntryGetParentEntry(
         entry: IoObjectT,
         plane: *const c_char,
-        iterator: *mut IoIteratorT,
+        parent: *mut IoObjectT,
     ) -> KernReturn;
     fn IORegistryEntryGetRegistryEntryID(entry: IoObjectT, entry_id: *mut u64) -> KernReturn;
     fn IOServiceOpen(
@@ -149,6 +157,15 @@ impl CfRef {
         NonNull::new(ptr.cast_mut()).map(Self)
     }
 
+    fn retain_from(ptr: CfTypeRef) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a non-null CoreFoundation object whose extra retain is owned by `Self`.
+        let retained = unsafe { CFRetain(ptr) };
+        Self::from_owned(retained)
+    }
+
     fn as_ptr(&self) -> CfTypeRef {
         self.0.as_ptr().cast_const()
     }
@@ -158,12 +175,9 @@ impl CfRef {
     }
 }
 
-// SAFETY: Owned CoreFoundation objects are moved exclusively into `MacosCollector` and mutated under `&mut self`.
-unsafe impl Send for CfRef {}
-
 impl Drop for CfRef {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is an exclusively owned CoreFoundation object created with +1 retain count.
+        // SAFETY: `self.0` is an exclusively owned `CoreFoundation` object with a +1 retain count.
         unsafe {
             CFRelease(self.0.as_ptr().cast_const());
         }
@@ -181,7 +195,7 @@ impl IoObject {
 
 impl Drop for IoObject {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a valid non-zero IOKit object handle obtained from IOKit Create/Next APIs.
+        // SAFETY: `self.0` is a valid non-zero `IOKit` object handle obtained from `IOKit` Create/Next APIs.
         unsafe {
             let _ = IOObjectRelease(self.0);
         }
@@ -216,9 +230,10 @@ impl MachHostPort {
 impl Drop for MachHostPort {
     fn drop(&mut self) {
         if self.0 != 0 {
-            // SAFETY: `mach_task_self_` is our task port and `self.0` was obtained from `mach_host_self`.
+            let task = current_mach_task();
+            // SAFETY: `task` is our task port and `self.0` was obtained from `mach_host_self`.
             unsafe {
-                let _ = mach_port_deallocate(mach_task_self_, self.0);
+                let _ = mach_port_deallocate(task, self.0);
             }
         }
     }
@@ -234,13 +249,18 @@ impl DylibHandle {
         NonNull::new(handle).map(Self)
     }
 
-    fn symbol<T: Copy>(&self, name: &CStr) -> Option<T> {
+    // SAFETY: Caller must provide the exact C `extern "C" fn` signature `T` and ensure no returned pointer outlives `self`.
+    unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Option<T> {
+        const {
+            assert!(mem::size_of::<T>() == mem::size_of::<*mut c_void>());
+            assert!(mem::align_of::<T>() <= mem::align_of::<*mut c_void>());
+        }
         // SAFETY: `self.0` is a live `dlopen` handle and `name` is a NUL-terminated symbol name.
         let sym = unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) };
         if sym.is_null() {
             return None;
         }
-        // SAFETY: Caller supplies the exact `extern "C" fn` signature matching the symbol size.
+        // SAFETY: `T` matches pointer size/alignment and caller guarantees its C ABI signature.
         let fun = unsafe { ptr::read((&raw const sym).cast::<T>()) };
         Some(fun)
     }
@@ -298,22 +318,23 @@ fn cf_to_string(ptr: CfTypeRef) -> Option<String> {
         if char_len <= 0 {
             return None;
         }
+        let enc = K_CF_STRING_ENCODING_UTF8;
         // SAFETY: Verified `ptr` is a `CFStringRef`.
-        let max_bytes =
-            unsafe { CFStringGetMaximumSizeForEncoding(char_len, K_CF_STRING_ENCODING_UTF8) };
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(char_len, enc) };
         let cap = usize::try_from(max_bytes.saturating_add(1)).ok()?.min(8192);
         let buf_len = isize::try_from(cap).ok()?;
         let mut buf: Vec<c_char> = vec![0; cap];
         // SAFETY: `buf` has `buf_len` writable bytes for `CFStringGetCString`.
-        let ok = unsafe {
-            CFStringGetCString(ptr, buf.as_mut_ptr(), buf_len, K_CF_STRING_ENCODING_UTF8)
-        };
+        let ok = unsafe { CFStringGetCString(ptr, buf.as_mut_ptr(), buf_len, enc) };
         if ok == 0 {
             return None;
         }
-        // SAFETY: `CFStringGetCString` writes a NUL-terminated UTF-8 buffer on success.
-        let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        let text = cstr.to_string_lossy().trim().to_string();
+        let byte_slice: Vec<u8> = buf
+            .iter()
+            .take_while(|&&ch| ch != 0)
+            .map(|&ch| ch.cast_unsigned())
+            .collect();
+        let text = String::from_utf8_lossy(&byte_slice).trim().to_string();
         return (!text.is_empty()).then_some(text);
     }
     // SAFETY: `CFDataGetTypeID` returns a process-constant type tag.
@@ -345,7 +366,7 @@ fn cf_dict_get(dict: CfDictionaryRef, key: &str) -> Option<CfTypeRef> {
         return None;
     }
     let cf_key = cf_str(key)?;
-    // SAFETY: Both `dict` and `cf_key` are valid CoreFoundation references.
+    // SAFETY: Both `dict` and `cf_key` are valid `CoreFoundation` references.
     let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
     (!val.is_null()).then_some(val)
 }
@@ -394,7 +415,7 @@ fn cf_dict_f32(dict: CfDictionaryRef, key: &str) -> Option<f32> {
 
 fn io_entry_properties(entry: IoObjectT) -> Option<CfRef> {
     let mut props: CfMutableDictionaryRef = ptr::null_mut();
-    // SAFETY: `entry` is an active IOKit registry entry; `props` receives a +1 CF dictionary.
+    // SAFETY: `entry` is an active `IOKit` registry entry; `props` receives a +1 CF dictionary.
     let kr = unsafe {
         IORegistryEntryCreateCFProperties(entry, &raw mut props, K_CF_ALLOCATOR_DEFAULT, 0)
     };
@@ -404,16 +425,27 @@ fn io_entry_properties(entry: IoObjectT) -> Option<CfRef> {
     CfRef::from_owned(props.cast_const())
 }
 
-fn c_char_slice_to_string(buf: &[c_char]) -> String {
-    let bytes: Vec<u8> = buf
-        .iter()
-        .take_while(|&&ch| ch != 0)
-        .map(|&ch| ch.cast_unsigned())
-        .collect();
-    String::from_utf8_lossy(&bytes).trim().to_string()
+fn copy_c_char_into_stack(buf: &[c_char], out: &mut [u8; 32]) -> u8 {
+    let mut len = 0_usize;
+    for &ch in buf {
+        if ch == 0 || len >= out.len() {
+            break;
+        }
+        if let Some(slot) = out.get_mut(len) {
+            *slot = ch.cast_unsigned();
+        }
+        len += 1;
+    }
+    len as u8
 }
 
-/// Returns host name reported by POSIX `gethostname`.
+/// Returns current effective user ID cleanly without heap allocation.
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is an infallible POSIX getter.
+    unsafe { libc::geteuid() }
+}
+
+/// Returns host name reported by POSIX `gethostname` without requiring NUL termination guarantees.
 pub(crate) fn hostname() -> Option<String> {
     let mut buf: [c_char; 256] = [0; 256];
     // SAFETY: `buf` provides 256 writable bytes for `gethostname`.
@@ -421,11 +453,12 @@ pub(crate) fn hostname() -> Option<String> {
     if ret != 0 {
         return None;
     }
-    // SAFETY: `gethostname` writes a NUL-terminated string within `buf` on success.
-    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
-        .to_string_lossy()
-        .trim()
-        .to_string();
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch.cast_unsigned())
+        .collect();
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
@@ -433,7 +466,7 @@ pub(crate) fn hostname() -> Option<String> {
 pub(crate) fn sysctl_string(name: &CStr) -> Option<String> {
     let mut size = 0_usize;
     // SAFETY: Querying size of `name` sysctl string safely passes null output buffer.
-    if unsafe {
+    let probe = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
             ptr::null_mut(),
@@ -441,15 +474,13 @@ pub(crate) fn sysctl_string(name: &CStr) -> Option<String> {
             ptr::null_mut(),
             0,
         )
-    } != 0
-        || size == 0
-        || size > 4096
-    {
+    };
+    if probe != 0 || size == 0 || size > 4096 {
         return None;
     }
     let mut buf = vec![0_u8; size];
     // SAFETY: `buf` holds `size` writable bytes matching the preceding `sysctlbyname` probe.
-    if unsafe {
+    let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
             buf.as_mut_ptr().cast(),
@@ -457,9 +488,8 @@ pub(crate) fn sysctl_string(name: &CStr) -> Option<String> {
             ptr::null_mut(),
             0,
         )
-    } != 0
-        || size == 0
-    {
+    };
+    if rc != 0 || size == 0 {
         return None;
     }
     let slice = buf.get(..size)?;
@@ -475,7 +505,7 @@ pub(crate) fn sysctl_u64(name: &CStr) -> Option<u64> {
     let mut val = 0_u64;
     let mut size = mem::size_of::<u64>();
     // SAFETY: `val` receives up to 8 bytes from `sysctlbyname`.
-    if unsafe {
+    let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
             (&raw mut val).cast(),
@@ -483,8 +513,8 @@ pub(crate) fn sysctl_u64(name: &CStr) -> Option<u64> {
             ptr::null_mut(),
             0,
         )
-    } != 0
-    {
+    };
+    if rc != 0 {
         return None;
     }
     match size {
@@ -571,6 +601,17 @@ pub(crate) fn mach_timebase() -> (u32, u32) {
     }
 }
 
+/// Queries the kernel VM page size matching `host_statistics64` (even under Rosetta 2 translation).
+pub(crate) fn host_page_size_bytes(host: &MachHostPort) -> Option<u64> {
+    let mut page_sz: libc::vm_size_t = 0;
+    // SAFETY: `host.0` is an active host port and `page_sz` is writable stack storage.
+    let kr = unsafe { host_page_size(host.0, &raw mut page_sz) };
+    if kr != 0 {
+        return None;
+    }
+    u64::try_from(page_sz).ok().filter(|&p| p > 0)
+}
+
 /// Raw per-core cumulative CPU ticks from `host_processor_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MacosCpuTicksRaw {
@@ -636,9 +677,10 @@ pub(crate) fn read_cpu_ticks(host: &MachHostPort) -> Result<Vec<MacosCpuTicksRaw
     };
 
     let vm_size = count_usize.saturating_mul(mem::size_of::<libc::integer_t>());
+    let task = current_mach_task();
     // SAFETY: Matches the Mach VM region allocated by `host_processor_info`.
     unsafe {
-        let _ = libc::vm_deallocate(mach_task_self_, info_ptr.addr(), vm_size);
+        let _ = libc::vm_deallocate(task, info_ptr.addr(), vm_size);
     }
     out
 }
@@ -670,7 +712,17 @@ pub(crate) fn read_vm_statistics(host: &MachHostPort) -> Result<MacosVmStats, St
     if kr != 0 {
         return Err(format!("host_statistics64 failed ({kr})"));
     }
-    // SAFETY: Kernel populates `vm_statistics64` on `KERN_SUCCESS`; copy packed fields by value.
+    let min_bytes = offset_of!(libc::vm_statistics64, internal_page_count)
+        .saturating_add(mem::size_of::<libc::natural_t>());
+    let returned_bytes = usize::try_from(count)
+        .unwrap_or(0)
+        .saturating_mul(mem::size_of::<libc::integer_t>());
+    if returned_bytes < min_bytes {
+        return Err(String::from(
+            "host_statistics64 returned truncated vm_statistics64",
+        ));
+    }
+    // SAFETY: Kernel populated at least `min_bytes` of `vm_statistics64`; copy packed fields by value.
     let stats = unsafe { vm.assume_init() };
     Ok(MacosVmStats {
         wire_count: u64::from(stats.wire_count),
@@ -682,12 +734,46 @@ pub(crate) fn read_vm_statistics(host: &MachHostPort) -> Result<MacosVmStats, St
     })
 }
 
+const _: () = {
+    assert!(mem::size_of::<libc::if_msghdr2>() == macos_iflist2_abi::IF_MSGHDR2_SIZE);
+    assert!(libc::RTM_IFINFO2 == macos_iflist2_abi::RTM_IFINFO2 as c_int);
+    assert!(libc::IFF_LOOPBACK == macos_iflist2_abi::IFF_LOOPBACK);
+    assert!(libc::AF_LINK == macos_iflist2_abi::AF_LINK as c_int);
+    assert!(offset_of!(libc::if_msghdr2, ifm_type) == macos_iflist2_abi::IFM_TYPE_OFF);
+    assert!(offset_of!(libc::if_msghdr2, ifm_flags) == macos_iflist2_abi::IFM_FLAGS_OFF);
+    assert!(offset_of!(libc::if_msghdr2, ifm_snd_drops) == macos_iflist2_abi::IFM_SND_DROPS_OFF);
+    assert!(offset_of!(libc::if_msghdr2, ifm_data) == macos_iflist2_abi::IFM_DATA_OFF);
+    assert!(
+        macos_iflist2_abi::IFM_DATA_OFF + offset_of!(libc::if_data64, ifi_ierrors)
+            == macos_iflist2_abi::IFI_IERRORS_OFF
+    );
+    assert!(
+        macos_iflist2_abi::IFM_DATA_OFF + offset_of!(libc::if_data64, ifi_oerrors)
+            == macos_iflist2_abi::IFI_OERRORS_OFF
+    );
+    assert!(
+        macos_iflist2_abi::IFM_DATA_OFF + offset_of!(libc::if_data64, ifi_ibytes)
+            == macos_iflist2_abi::IFI_IBYTES_OFF
+    );
+    assert!(
+        macos_iflist2_abi::IFM_DATA_OFF + offset_of!(libc::if_data64, ifi_obytes)
+            == macos_iflist2_abi::IFI_OBYTES_OFF
+    );
+    assert!(
+        macos_iflist2_abi::IFM_DATA_OFF + offset_of!(libc::if_data64, ifi_iqdrops)
+            == macos_iflist2_abi::IFI_IQDROPS_OFF
+    );
+    assert!(offset_of!(libc::sockaddr_dl, sdl_family) == macos_iflist2_abi::SDL_FAMILY_OFF);
+    assert!(offset_of!(libc::sockaddr_dl, sdl_nlen) == macos_iflist2_abi::SDL_NLEN_OFF);
+    assert!(offset_of!(libc::sockaddr_dl, sdl_data) == macos_iflist2_abi::SDL_DATA_OFF);
+};
+
 /// Reads 64-bit interface traffic counters from `NET_RT_IFLIST2` skipping loopback and virtual interfaces.
 pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
     let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
     let mut len = 0_usize;
     // SAFETY: Null output buffer probes routing table size for `NET_RT_IFLIST2`.
-    if unsafe {
+    let probe = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             6,
@@ -696,9 +782,8 @@ pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
             ptr::null_mut(),
             0,
         )
-    } != 0
-        || len == 0
-    {
+    };
+    if probe != 0 || len == 0 {
         return Vec::new();
     }
 
@@ -706,7 +791,7 @@ pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
     let mut buf = vec![0_u8; cap];
     let mut actual_len = buf.len();
     // SAFETY: `buf` provides `actual_len` writable bytes for `NET_RT_IFLIST2`.
-    if unsafe {
+    let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             6,
@@ -715,66 +800,15 @@ pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
             ptr::null_mut(),
             0,
         )
-    } != 0
-    {
+    };
+    if rc != 0 {
         return Vec::new();
     }
 
-    parse_iflist2_bytes(buf.get(..actual_len.min(buf.len())).unwrap_or(&[]))
+    parse_macos_iflist2(buf.get(..actual_len.min(buf.len())).unwrap_or(&[]))
 }
 
-fn parse_iflist2_bytes(buf: &[u8]) -> Vec<NetIfaceRaw> {
-    let mut out = Vec::new();
-    let hdr_size = mem::size_of::<libc::if_msghdr2>();
-    let sdl_name_offset = offset_of!(libc::sockaddr_dl, sdl_data);
-    let mut pos = 0_usize;
-
-    while let Some(hdr_slice) = buf.get(pos..pos.saturating_add(hdr_size)) {
-        // SAFETY: `hdr_slice` has exact `if_msghdr2` byte length; `read_unaligned` respects packed alignment.
-        let hdr = unsafe { ptr::read_unaligned(hdr_slice.as_ptr().cast::<libc::if_msghdr2>()) };
-        let msglen = usize::from(hdr.ifm_msglen);
-        if msglen < hdr_size || pos.saturating_add(msglen) > buf.len() {
-            break;
-        }
-
-        if i32::from(hdr.ifm_type) == libc::RTM_IFINFO2
-            && (hdr.ifm_flags & libc::IFF_LOOPBACK) == 0
-            && let Some(msg_tail) =
-                buf.get(pos.saturating_add(hdr_size)..pos.saturating_add(msglen))
-            && msg_tail.len() >= sdl_name_offset
-        {
-            let sdl_family_off = offset_of!(libc::sockaddr_dl, sdl_family);
-            let sdl_nlen_off = offset_of!(libc::sockaddr_dl, sdl_nlen);
-            let sdl_family = i32::from(msg_tail.get(sdl_family_off).copied().unwrap_or(0));
-            let sdl_nlen = usize::from(msg_tail.get(sdl_nlen_off).copied().unwrap_or(0));
-            if sdl_family == libc::AF_LINK
-                && sdl_nlen > 0
-                && let Some(name_bytes) =
-                    msg_tail.get(sdl_name_offset..sdl_name_offset.saturating_add(sdl_nlen))
-            {
-                let name = String::from_utf8_lossy(name_bytes).into_owned();
-                if !name.is_empty() && !is_virtual_iface_name(&name) {
-                    let data = hdr.ifm_data;
-                    out.push(NetIfaceRaw {
-                        name,
-                        recv_bytes: data.ifi_ibytes,
-                        recv_errs: data.ifi_ierrors,
-                        recv_drops: data.ifi_iqdrops,
-                        send_bytes: data.ifi_obytes,
-                        send_errs: data.ifi_oerrors,
-                        send_drops: 0,
-                    });
-                }
-            }
-        }
-
-        pos = pos.saturating_add(msglen);
-    }
-
-    out
-}
-
-/// Cumulative I/O counters for one `IOBlockStorageDriver` service.
+/// Cumulative I/O counters for one physical `IOBlockStorageDriver` service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MacosBlockDevRaw {
     pub(crate) entry_id: u64,
@@ -785,7 +819,39 @@ pub(crate) struct MacosBlockDevRaw {
     pub(crate) total_time_ns: u64,
 }
 
-/// Enumerates `IOBlockStorageDriver` entries via `IOKit` without spawning subprocesses.
+fn is_virtual_block_driver(driver_entry: IoObjectT) -> bool {
+    let mut parent_raw: IoObjectT = 0;
+    // SAFETY: Queries parent entry on the `IOService` plane; non-zero return means no parent.
+    let kr = unsafe {
+        IORegistryEntryGetParentEntry(driver_entry, c"IOService".as_ptr(), &raw mut parent_raw)
+    };
+    let Some(parent) = (kr == 0).then(|| IoObject::new(parent_raw)).flatten() else {
+        return false;
+    };
+    // SAFETY: `parent.0` is an open `IOKit` object checked for disk-image superclass conformance.
+    let is_dmg_out = unsafe {
+        IOObjectConformsTo(parent.0, c"IODiskImageBlockStorageDeviceOutKernel".as_ptr()) != 0
+    };
+    // SAFETY: `parent.0` is an open `IOKit` object checked for HDIX disk-image driver conformance.
+    let is_hdix = unsafe { IOObjectConformsTo(parent.0, c"IOHDIXHDDrive".as_ptr()) != 0 };
+    if is_dmg_out || is_hdix {
+        return true;
+    }
+    let Some(props) = io_entry_properties(parent.0) else {
+        return false;
+    };
+    let Some(proto) = cf_dict_get(props.as_ptr(), "Protocol Characteristics") else {
+        return false;
+    };
+    // SAFETY: Validates `proto` is a `CFDictionaryRef` before reading keys.
+    if unsafe { CFGetTypeID(proto) != CFDictionaryGetTypeID() } {
+        return false;
+    }
+    cf_dict_str(proto, "Physical Interconnect Location")
+        .is_some_and(|loc| matches!(loc.as_str(), "File" | "Virtual"))
+}
+
+/// Enumerates physical `IOBlockStorageDriver` entries via `IOKit` (excluding `.dmg` and virtual backing images).
 pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
     let mut devs = Vec::new();
     // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
@@ -795,9 +861,9 @@ pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
     }
 
     let mut iter: IoIteratorT = 0;
-    // SAFETY: Consumes `matching` reference and writes matching service iterator.
-    let kr =
-        unsafe { IOServiceGetMatchingServices(K_IO_MAIN_PORT_DEFAULT, matching, &raw mut iter) };
+    let port = K_IO_MAIN_PORT_DEFAULT;
+    // SAFETY: Consumes `matching` reference and populates `iter`.
+    let kr = unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) };
     if kr != 0 {
         return devs;
     }
@@ -806,13 +872,16 @@ pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
     };
 
     loop {
-        // SAFETY: `iter` is an active IOKit iterator kept alive by `_iter_guard`.
+        // SAFETY: `iter` is an active `IOKit` iterator kept alive by `_iter_guard`.
         let next = unsafe { IOIteratorNext(iter) };
         let Some(svc) = IoObject::new(next) else {
             break;
         };
+        if is_virtual_block_driver(svc.0) {
+            continue;
+        }
         let mut entry_id = 0_u64;
-        // SAFETY: `svc.0` is a valid IOKit registry entry.
+        // SAFETY: `svc.0` is a valid `IOKit` registry entry.
         if unsafe { IORegistryEntryGetRegistryEntryID(svc.0, &raw mut entry_id) } != 0 {
             continue;
         }
@@ -856,26 +925,24 @@ pub(crate) struct MacosGpuRaw {
     pub(crate) vram_total: Option<u64>,
 }
 
-/// Queries `IOAccelerator` utilization/VRAM and per-PID Metal client allocations.
-pub(crate) fn read_gpu_accelerators() -> (Vec<MacosGpuRaw>, HashMap<u32, u64>) {
+/// Queries `IOAccelerator` utilization and memory without scanning per-client user nodes.
+pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
     let mut gpus = Vec::new();
-    let mut proc_vram = HashMap::new();
-
     // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
     let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
     if matching.is_null() {
-        return (gpus, proc_vram);
+        return gpus;
     }
 
     let mut iter: IoIteratorT = 0;
+    let port = K_IO_MAIN_PORT_DEFAULT;
     // SAFETY: Consumes `matching` reference and populates `iter`.
-    let kr =
-        unsafe { IOServiceGetMatchingServices(K_IO_MAIN_PORT_DEFAULT, matching, &raw mut iter) };
+    let kr = unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) };
     if kr != 0 {
-        return (gpus, proc_vram);
+        return gpus;
     }
     let Some(_iter_guard) = IoObject::new(iter) else {
-        return (gpus, proc_vram);
+        return gpus;
     };
 
     loop {
@@ -898,7 +965,7 @@ pub(crate) fn read_gpu_accelerators() -> (Vec<MacosGpuRaw>, HashMap<u32, u64>) {
             unsafe { CFGetTypeID(ptr) == CFDictionaryGetTypeID() }
         });
 
-        let (busy_pct, vram_used, vram_total) = if let Some(sdict) = stats_dict {
+        let (busy_pct, vram_used, stats_total) = if let Some(sdict) = stats_dict {
             let busy = cf_dict_f32(sdict, "Device Utilization %")
                 .or_else(|| cf_dict_f32(sdict, "Renderer Utilization %"))
                 .or_else(|| cf_dict_f32(sdict, "Tiler Utilization %"))
@@ -908,12 +975,17 @@ pub(crate) fn read_gpu_accelerators() -> (Vec<MacosGpuRaw>, HashMap<u32, u64>) {
                 .or_else(|| cf_dict_u64(sdict, "vramUsedBytes"))
                 .or_else(|| cf_dict_u64(sdict, "Alloc system memory"))
                 .unwrap_or(0);
-            let total_mb = cf_dict_u64(sdict, "VRAM,totalMB");
-            let total = total_mb.map(|mb| mb.saturating_mul(1024 * 1024));
+            let total = cf_dict_u64(sdict, "VRAM,totalMB")
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .or_else(|| cf_dict_u64(sdict, "VRAM,totalsize"));
             (busy, used, total)
         } else {
             (0.0, 0, None)
         };
+
+        let vram_total = stats_total
+            .or_else(|| cf_dict_u64(pdict, "VRAM,totalMB").map(|mb| mb.saturating_mul(1024 * 1024)))
+            .or_else(|| cf_dict_u64(pdict, "VRAM,totalsize"));
 
         gpus.push(MacosGpuRaw {
             name,
@@ -921,62 +993,58 @@ pub(crate) fn read_gpu_accelerators() -> (Vec<MacosGpuRaw>, HashMap<u32, u64>) {
             vram_used,
             vram_total,
         });
-        collect_gpu_client_vram(svc.0, &mut proc_vram);
     }
 
-    (gpus, proc_vram)
+    gpus
 }
 
-fn collect_gpu_client_vram(accel_service: IoObjectT, out: &mut HashMap<u32, u64>) {
-    let mut child_iter: IoIteratorT = 0;
-    // SAFETY: Queries immediate children of `IOAccelerator` on the `IOService` plane.
-    if unsafe {
-        IORegistryEntryGetChildIterator(accel_service, c"IOService".as_ptr(), &raw mut child_iter)
-    } != 0
-    {
-        return;
-    }
-    let Some(_child_guard) = IoObject::new(child_iter) else {
-        return;
-    };
-
-    loop {
-        // SAFETY: `child_iter` is kept alive by `_child_guard`.
-        let next = unsafe { IOIteratorNext(child_iter) };
-        let Some(child) = IoObject::new(next) else {
-            break;
-        };
-        let Some(props) = io_entry_properties(child.0) else {
-            continue;
-        };
-        let cdict = props.as_ptr();
-        let Some(creator) = cf_dict_str(cdict, "IOUserClientCreator") else {
-            continue;
-        };
-        let Some(pid) = parse_iokit_user_client_creator(&creator) else {
-            continue;
-        };
-        let vram = cf_dict_u64(cdict, "In use system memory")
-            .or_else(|| cf_dict_u64(cdict, "vramUsedBytes"))
-            .or_else(|| cf_dict_u64(cdict, "Alloc system memory"))
-            .unwrap_or(0);
-        let entry = out.entry(pid).or_insert(0);
-        *entry = entry.saturating_add(vram);
-    }
-}
-
-/// Raw process counters gathered from `libproc` without reading `KERN_PROCARGS2` on every tick.
+/// Raw process counters gathered from `libproc` with stack-buffered name and explicit privilege status.
 #[derive(Debug, Clone)]
 pub(crate) struct MacosProcRaw {
     pub(crate) pid: u32,
     pub(crate) ppid: u32,
     pub(crate) start_tvsec: u64,
     pub(crate) start_tvusec: u64,
-    pub(crate) name: String,
-    pub(crate) cpu_time_raw: u64,
+    name_buf: [u8; 32],
+    name_len: u8,
+    pub(crate) cpu_time_raw: Option<u64>,
     pub(crate) rss_bytes: u64,
     pub(crate) io_bytes_total: Option<u64>,
     pub(crate) runnable_threads: u32,
+    pub(crate) task_denied: bool,
+}
+
+impl MacosProcRaw {
+    pub(crate) fn name_cow(&self) -> Cow<'_, str> {
+        let len = usize::from(self.name_len).min(self.name_buf.len());
+        match self.name_buf.get(..len) {
+            Some(bytes) if !bytes.is_empty() => String::from_utf8_lossy(bytes),
+            _ => Cow::Owned(format!("pid-{}", self.pid)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_data(pid: u32, name: &str, cpu_time_raw: Option<u64>) -> Self {
+        let mut name_buf = [0_u8; 32];
+        let raw = name.as_bytes();
+        let len = raw.len().min(name_buf.len());
+        if let (Some(dst), Some(src)) = (name_buf.get_mut(..len), raw.get(..len)) {
+            dst.copy_from_slice(src);
+        }
+        Self {
+            pid,
+            ppid: 1,
+            start_tvsec: 1000,
+            start_tvusec: 0,
+            name_buf,
+            name_len: len as u8,
+            cpu_time_raw,
+            rss_bytes: 1024 * 1024,
+            io_bytes_total: None,
+            runnable_threads: 0,
+            task_denied: false,
+        }
+    }
 }
 
 /// Lists all active PIDs on the macOS host via `proc_listallpids`.
@@ -1003,29 +1071,11 @@ pub(crate) fn list_all_pids() -> Vec<i32> {
     pids
 }
 
-fn read_proc_bsd_and_task(pid: i32) -> Option<(libc::proc_bsdinfo, Option<libc::proc_taskinfo>)> {
-    let mut all_info = MaybeUninit::<libc::proc_taskallinfo>::zeroed();
-    let all_size = i32::try_from(mem::size_of::<libc::proc_taskallinfo>()).ok()?;
-    // SAFETY: `all_info` receives `PROC_PIDTASKALLINFO` for `pid`.
-    let all_ret = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTASKALLINFO,
-            0,
-            all_info.as_mut_ptr().cast(),
-            all_size,
-        )
-    };
-    if all_ret == all_size {
-        // SAFETY: Kernel initialized full `proc_taskallinfo` structure.
-        let info = unsafe { all_info.assume_init() };
-        return Some((info.pbsd, Some(info.ptinfo)));
-    }
-
+fn read_proc_bsd(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut bsd_info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let bsd_size = i32::try_from(mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: Fallback to `PROC_PIDTBSDINFO` when task info requires elevated privileges.
-    let bsd_ret = unsafe {
+    // SAFETY: `bsd_info` receives `PROC_PIDTBSDINFO` for `pid`.
+    let ret = unsafe {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
@@ -1034,122 +1084,200 @@ fn read_proc_bsd_and_task(pid: i32) -> Option<(libc::proc_bsdinfo, Option<libc::
             bsd_size,
         )
     };
-    if bsd_ret != bsd_size {
+    if ret != bsd_size {
         return None;
     }
-    // SAFETY: Kernel initialized full `proc_bsdinfo` structure.
-    Some((unsafe { bsd_info.assume_init() }, None))
+    // SAFETY: Kernel initialized full `proc_bsdinfo` structure on success.
+    Some(unsafe { bsd_info.assume_init() })
 }
 
-/// Samples basic BSD metadata, Mach CPU ticks, footprint RSS, and cumulative disk IO for one PID.
-pub(crate) fn read_proc_sample(pid: i32) -> Option<MacosProcRaw> {
-    let (bsd, task_opt) = read_proc_bsd_and_task(pid)?;
+fn read_proc_taskall(pid: i32) -> Option<(libc::proc_bsdinfo, libc::proc_taskinfo)> {
+    let mut all_info = MaybeUninit::<libc::proc_taskallinfo>::zeroed();
+    let all_size = i32::try_from(mem::size_of::<libc::proc_taskallinfo>()).ok()?;
+    // SAFETY: `all_info` receives `PROC_PIDTASKALLINFO` for `pid`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            all_info.as_mut_ptr().cast(),
+            all_size,
+        )
+    };
+    if ret != all_size {
+        return None;
+    }
+    // SAFETY: Kernel initialized full `proc_taskallinfo` structure on success.
+    let info = unsafe { all_info.assume_init() };
+    Some((info.pbsd, info.ptinfo))
+}
+
+/// Samples BSD metadata, Mach CPU ticks, footprint RSS, and cumulative disk IO for one PID.
+pub(crate) fn read_proc_sample(pid: i32, skip_privileged: bool, euid: u32) -> Option<MacosProcRaw> {
+    let (bsd, task_opt) = if skip_privileged && euid != 0 {
+        let bsd = read_proc_bsd(pid)?;
+        if bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0 {
+            return None;
+        }
+        if bsd.pbi_uid != euid {
+            return Some(build_denied_proc_raw(&bsd));
+        }
+        (bsd, read_proc_taskall(pid).map(|(_, task)| task))
+    } else if let Some((bsd, task)) = read_proc_taskall(pid) {
+        (bsd, Some(task))
+    } else {
+        (read_proc_bsd(pid)?, None)
+    };
+
     if bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0 {
         return None;
     }
 
-    let long_name = c_char_slice_to_string(&bsd.pbi_name);
-    let name = if long_name.is_empty() {
-        c_char_slice_to_string(&bsd.pbi_comm)
-    } else {
-        long_name
-    };
-    let name = if name.is_empty() {
-        format!("pid-{}", bsd.pbi_pid)
-    } else {
-        name
-    };
+    let task_denied = task_opt.is_none() && euid != 0 && bsd.pbi_uid != euid;
+    let can_rusage = task_opt.is_some() || euid == 0 || bsd.pbi_uid == euid;
+    let (cpu_time_raw, rss_bytes, io_bytes_total) =
+        read_proc_resource_usage(pid, task_opt, can_rusage);
+
+    let mut name_buf = [0_u8; 32];
+    let mut name_len = copy_c_char_into_stack(&bsd.pbi_name, &mut name_buf);
+    if name_len == 0 {
+        name_len = copy_c_char_into_stack(&bsd.pbi_comm, &mut name_buf);
+    }
 
     let runnable_threads = task_opt
         .and_then(|t| u32::try_from(t.pti_numrunning.max(0)).ok())
         .unwrap_or(0);
-
-    let mut rusage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
-    // SAFETY: `rusage` receives `RUSAGE_INFO_V4` for `pid`.
-    let rusage_ret = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V4,
-            rusage.as_mut_ptr().cast::<libc::rusage_info_t>(),
-        )
-    };
-
-    let (cpu_time_raw, rss_bytes, io_bytes_total) = if rusage_ret == 0 {
-        // SAFETY: Kernel initialized full `rusage_info_v4` structure on success.
-        let ru = unsafe { rusage.assume_init() };
-        (
-            ru.ri_user_time.saturating_add(ru.ri_system_time),
-            if ru.ri_phys_footprint > 0 {
-                ru.ri_phys_footprint
-            } else {
-                ru.ri_resident_size
-            },
-            Some(
-                ru.ri_diskio_bytesread
-                    .saturating_add(ru.ri_diskio_byteswritten),
-            ),
-        )
-    } else if let Some(task) = task_opt {
-        (
-            task.pti_total_user.saturating_add(task.pti_total_system),
-            task.pti_resident_size,
-            None,
-        )
-    } else {
-        (0, 0, None)
-    };
 
     Some(MacosProcRaw {
         pid: bsd.pbi_pid,
         ppid: bsd.pbi_ppid,
         start_tvsec: bsd.pbi_start_tvsec,
         start_tvusec: bsd.pbi_start_tvusec,
-        name,
+        name_buf,
+        name_len,
         cpu_time_raw,
         rss_bytes,
         io_bytes_total,
         runnable_threads,
+        task_denied,
     })
 }
 
-/// Reads full executable path, argument list, and environment session tag via `KERN_PROCARGS2`.
-pub(crate) fn read_proc_args(pid: i32) -> Option<MacosProcArgs> {
+fn build_denied_proc_raw(bsd: &libc::proc_bsdinfo) -> MacosProcRaw {
+    let mut name_buf = [0_u8; 32];
+    let mut name_len = copy_c_char_into_stack(&bsd.pbi_name, &mut name_buf);
+    if name_len == 0 {
+        name_len = copy_c_char_into_stack(&bsd.pbi_comm, &mut name_buf);
+    }
+    MacosProcRaw {
+        pid: bsd.pbi_pid,
+        ppid: bsd.pbi_ppid,
+        start_tvsec: bsd.pbi_start_tvsec,
+        start_tvusec: bsd.pbi_start_tvusec,
+        name_buf,
+        name_len,
+        cpu_time_raw: None,
+        rss_bytes: 0,
+        io_bytes_total: None,
+        runnable_threads: 0,
+        task_denied: true,
+    }
+}
+
+fn read_proc_resource_usage(
+    pid: i32,
+    task_opt: Option<libc::proc_taskinfo>,
+    can_rusage: bool,
+) -> (Option<u64>, u64, Option<u64>) {
+    if can_rusage {
+        let mut rusage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: `rusage` receives `RUSAGE_INFO_V4` for `pid`.
+        let rusage_ret = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V4,
+                rusage.as_mut_ptr().cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rusage_ret == 0 {
+            // SAFETY: Kernel initialized full `rusage_info_v4` structure on success.
+            let ru = unsafe { rusage.assume_init() };
+            let rss = if ru.ri_phys_footprint > 0 {
+                ru.ri_phys_footprint
+            } else {
+                ru.ri_resident_size
+            };
+            return (
+                Some(ru.ri_user_time.saturating_add(ru.ri_system_time)),
+                rss,
+                Some(
+                    ru.ri_diskio_bytesread
+                        .saturating_add(ru.ri_diskio_byteswritten),
+                ),
+            );
+        }
+    }
+
+    if let Some(task) = task_opt {
+        (
+            Some(task.pti_total_user.saturating_add(task.pti_total_system)),
+            task.pti_resident_size,
+            None,
+        )
+    } else {
+        (None, 0, None)
+    }
+}
+
+/// Reads executable path, full argument list, and environment session tag via `KERN_PROCARGS2`, retrying full capacity on truncation.
+pub(crate) fn read_proc_args(pid: i32, scratch: &mut Vec<u8>) -> Option<MacosProcArgs> {
+    const INITIAL_CAP: usize = 16_384;
+    const MAX_CAP: usize = 262_144;
+
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut buf = vec![0_u8; 16_384];
-    let mut len = buf.len();
-    // SAFETY: `mib` has length 3 and `buf` provides `len` writable bytes for `KERN_PROCARGS2`.
+    if scratch.len() < INITIAL_CAP {
+        scratch.resize(INITIAL_CAP, 0);
+    } else {
+        scratch.truncate(INITIAL_CAP);
+    }
+
+    let mut len = scratch.len();
+    // SAFETY: `mib` has length 3 and `scratch` provides `len` writable bytes for `KERN_PROCARGS2`.
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             3,
-            buf.as_mut_ptr().cast(),
+            scratch.as_mut_ptr().cast(),
             &raw mut len,
             ptr::null_mut(),
             0,
         )
     };
-    if rc == 0 && len > 0 {
-        return parse_kern_procargs2(buf.get(..len.min(buf.len()))?);
-    }
-    let err = std::io::Error::last_os_error().raw_os_error();
-    if err == Some(libc::ENOMEM) {
-        buf.resize(262_144, 0);
-        len = buf.len();
-        // SAFETY: Retries `KERN_PROCARGS2` once with capped 256 KiB buffer after `ENOMEM`.
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buf.as_mut_ptr().cast(),
-                &raw mut len,
-                ptr::null_mut(),
-                0,
-            )
-        } == 0
-            && len > 0
-        {
-            return parse_kern_procargs2(buf.get(..len.min(buf.len()))?);
+    let truncated = (rc == 0 && len >= scratch.len())
+        || (rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM));
+
+    if !truncated {
+        if rc == 0 && len > 0 {
+            return parse_kern_procargs2(scratch.get(..len.min(scratch.len()))?);
         }
+        return None;
+    }
+
+    scratch.resize(MAX_CAP, 0);
+    len = scratch.len();
+    // SAFETY: Retries `KERN_PROCARGS2` with 256 KiB scratch buffer after `ENOMEM` or full-buffer truncation.
+    let rc_big = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            scratch.as_mut_ptr().cast(),
+            &raw mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_big == 0 && len > 0 {
+        return parse_kern_procargs2(scratch.get(..len.min(scratch.len()))?);
     }
     None
 }
@@ -1202,35 +1330,39 @@ pub(crate) fn read_proc_cwd(pid: i32) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-type FnIoReportCopyChannelsInGroup =
-    unsafe extern "C" fn(CfStringRef, CfStringRef, u64, u64, u64) -> CfDictionaryRef;
-type FnIoReportCreateSubscription = unsafe extern "C" fn(
+type FnChans = unsafe extern "C" fn(CfStringRef, CfStringRef, u64, u64, u64) -> CfDictionaryRef;
+type FnSub = unsafe extern "C" fn(
     *const c_void,
     CfMutableDictionaryRef,
     *mut CfMutableDictionaryRef,
     u64,
     *const c_void,
 ) -> *const c_void;
-type FnIoReportCreateSamples =
+type FnSamp =
     unsafe extern "C" fn(*const c_void, CfMutableDictionaryRef, *const c_void) -> CfDictionaryRef;
-type FnIoReportCreateSamplesDelta =
+type FnDelta =
     unsafe extern "C" fn(CfDictionaryRef, CfDictionaryRef, *const c_void) -> CfDictionaryRef;
-type FnIoReportChannelGetChannelName = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
-type FnIoReportChannelGetUnitLabel = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
-type FnIoReportSimpleGetIntegerValue = unsafe extern "C" fn(CfDictionaryRef, c_int) -> i64;
+type FnChName = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
+type FnChUnit = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
+type FnChFmt = unsafe extern "C" fn(CfDictionaryRef) -> c_int;
+type FnChInt = unsafe extern "C" fn(CfDictionaryRef, c_int) -> i64;
 
 /// Dynamic `libIOReport.dylib` sampler providing sudoless Apple Silicon CPU and GPU package watts.
 pub(crate) struct IoReportSampler {
     prev_sample: Option<(CfRef, Instant)>,
     subbed: CfRef,
     sub: CfRef,
-    create_samples: FnIoReportCreateSamples,
-    create_delta: FnIoReportCreateSamplesDelta,
-    channel_name: FnIoReportChannelGetChannelName,
-    channel_unit: FnIoReportChannelGetUnitLabel,
-    simple_int: FnIoReportSimpleGetIntegerValue,
+    create_samples: FnSamp,
+    create_delta: FnDelta,
+    channel_name: FnChName,
+    channel_unit: FnChUnit,
+    channel_format: FnChFmt,
+    simple_int: FnChInt,
     _dylib: DylibHandle,
 }
+
+// SAFETY: `IoReportSampler` exclusively owns its `CF` objects and only runs under `&mut self` on the collector thread.
+unsafe impl Send for IoReportSampler {}
 
 impl std::fmt::Debug for IoReportSampler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1243,26 +1375,30 @@ impl std::fmt::Debug for IoReportSampler {
 impl IoReportSampler {
     pub(crate) fn try_new() -> Option<Self> {
         let dylib = DylibHandle::open(c"/usr/lib/libIOReport.dylib")?;
-        let copy_channels: FnIoReportCopyChannelsInGroup =
-            dylib.symbol(c"IOReportCopyChannelsInGroup")?;
-        let create_sub: FnIoReportCreateSubscription =
-            dylib.symbol(c"IOReportCreateSubscription")?;
-        let create_samples: FnIoReportCreateSamples = dylib.symbol(c"IOReportCreateSamples")?;
-        let create_delta: FnIoReportCreateSamplesDelta =
-            dylib.symbol(c"IOReportCreateSamplesDelta")?;
-        let channel_name: FnIoReportChannelGetChannelName =
-            dylib.symbol(c"IOReportChannelGetChannelName")?;
-        let channel_unit: FnIoReportChannelGetUnitLabel =
-            dylib.symbol(c"IOReportChannelGetUnitLabel")?;
-        let simple_int: FnIoReportSimpleGetIntegerValue =
-            dylib.symbol(c"IOReportSimpleGetIntegerValue")?;
+        // SAFETY: Signatures match Apple's `IOReport` SPI and `dylib` is stored inside `Self` past drop of handles.
+        let copy_ch: FnChans = unsafe { dylib.symbol(c"IOReportCopyChannelsInGroup") }?;
+        // SAFETY: Exact C SPI signature for `IOReportCreateSubscription`.
+        let create_sub: FnSub = unsafe { dylib.symbol(c"IOReportCreateSubscription") }?;
+        // SAFETY: Exact C SPI signature for `IOReportCreateSamples`.
+        let create_samples: FnSamp = unsafe { dylib.symbol(c"IOReportCreateSamples") }?;
+        // SAFETY: Exact C SPI signature for `IOReportCreateSamplesDelta`.
+        let create_delta: FnDelta = unsafe { dylib.symbol(c"IOReportCreateSamplesDelta") }?;
+        // SAFETY: Exact C SPI signature for `IOReportChannelGetChannelName`.
+        let channel_name: FnChName = unsafe { dylib.symbol(c"IOReportChannelGetChannelName") }?;
+        // SAFETY: Exact C SPI signature for `IOReportChannelGetUnitLabel`.
+        let channel_unit: FnChUnit = unsafe { dylib.symbol(c"IOReportChannelGetUnitLabel") }?;
+        // SAFETY: Exact C SPI signature for `IOReportChannelGetFormat`.
+        let channel_format: FnChFmt = unsafe { dylib.symbol(c"IOReportChannelGetFormat") }?;
+        // SAFETY: Exact C SPI signature for `IOReportSimpleGetIntegerValue`.
+        let simple_int: FnChInt = unsafe { dylib.symbol(c"IOReportSimpleGetIntegerValue") }?;
 
         let group = cf_str("Energy Model")?;
         // SAFETY: Valid `CFStringRef` energy group name returns owned `IOReport` channels dictionary.
-        let channels =
-            CfRef::from_owned(unsafe { copy_channels(group.as_ptr(), ptr::null(), 0, 0, 0) })?;
+        let chan_raw = unsafe { copy_ch(group.as_ptr(), ptr::null(), 0, 0, 0) };
+        let channels = CfRef::from_owned(chan_raw)?;
+
         let mut subbed_raw: CfMutableDictionaryRef = ptr::null_mut();
-        // SAFETY: Creates `IOReport` subscription against `channels` and receives `subbed_raw`.
+        // SAFETY: Creates `IOReport` subscription against `channels` and populates `subbed_raw`.
         let sub_raw = unsafe {
             create_sub(
                 ptr::null(),
@@ -1272,14 +1408,13 @@ impl IoReportSampler {
                 ptr::null(),
             )
         };
+        let subbed_guard = CfRef::from_owned(subbed_raw.cast_const());
         let sub = CfRef::from_owned(sub_raw)?;
-        let subbed = CfRef::from_owned(subbed_raw.cast_const())?;
+        let subbed = subbed_guard?;
 
         // SAFETY: Captures baseline sample `t0` so the next tick immediately produces valid deltas.
-        let initial = CfRef::from_owned(unsafe {
-            create_samples(sub.as_ptr(), subbed.as_mut_ptr(), ptr::null())
-        });
-        let prev_sample = initial.map(|s| (s, Instant::now()));
+        let init_raw = unsafe { create_samples(sub.as_ptr(), subbed.as_mut_ptr(), ptr::null()) };
+        let prev_sample = CfRef::from_owned(init_raw).map(|s| (s, Instant::now()));
 
         Some(Self {
             prev_sample,
@@ -1289,6 +1424,7 @@ impl IoReportSampler {
             create_delta,
             channel_name,
             channel_unit,
+            channel_format,
             simple_int,
             _dylib: dylib,
         })
@@ -1332,6 +1468,8 @@ impl IoReportSampler {
         delta_dict: CfDictionaryRef,
         dt_secs: f64,
     ) -> (Option<f32>, Option<f32>) {
+        const K_IOREPORT_FORMAT_SIMPLE: c_int = 1;
+
         let Some(arr_ptr) = cf_dict_get(delta_dict, "IOReportChannels") else {
             return (None, None);
         };
@@ -1341,9 +1479,9 @@ impl IoReportSampler {
         }
         // SAFETY: Verified `arr_ptr` is a `CFArrayRef`.
         let count = unsafe { CFArrayGetCount(arr_ptr) };
-        let mut pkg_cpu_watts = None;
-        let mut gfx_watts = None;
-        let mut gfx_fallback_watts = None;
+        let mut pkg_cpu_watts: Option<f32> = None;
+        let mut gfx_watts: Option<f32> = None;
+        let mut gfx_fallback_watts: Option<f32> = None;
 
         for idx in 0..count {
             // SAFETY: `idx` is within `0..count` for `CFArrayGetValueAtIndex`.
@@ -1351,27 +1489,44 @@ impl IoReportSampler {
             if chan.is_null() {
                 continue;
             }
-            // SAFETY: `chan` is an `IOReport` channel dictionary in the delta array.
+            // SAFETY: Validates `chan` is a `CFDictionaryRef` before reading channel metadata.
+            if unsafe { CFGetTypeID(chan) != CFDictionaryGetTypeID() } {
+                continue;
+            }
+            // SAFETY: `chan` is a verified `IOReport` channel dictionary.
             let name_ptr = unsafe { (self.channel_name)(chan) };
             let Some(name) = cf_to_string(name_ptr) else {
                 continue;
             };
-            // SAFETY: `chan` is an `IOReport` channel dictionary in the delta array.
+            let target = match classify_energy_channel(&name) {
+                Some(kind) => kind,
+                None => continue,
+            };
+            // SAFETY: `chan` is a verified `IOReport` channel dictionary.
+            if unsafe { (self.channel_format)(chan) } != K_IOREPORT_FORMAT_SIMPLE {
+                continue;
+            }
+            // SAFETY: `chan` is a verified simple `IOReport` channel dictionary.
             let unit_ptr = unsafe { (self.channel_unit)(chan) };
             let Some(unit) = cf_to_string(unit_ptr) else {
                 continue;
             };
-            // SAFETY: `chan` is an `IOReport` channel dictionary in the delta array.
+            // SAFETY: `chan` has verified format `kIOReportFormatSimple`.
             let val = unsafe { (self.simple_int)(chan, 0) };
             let Some(watts) = ioreport_energy_to_watts(val, &unit, dt_secs) else {
                 continue;
             };
 
-            match name.as_str() {
-                "CPU Energy" => pkg_cpu_watts = Some(watts),
-                "GPU Energy" => gfx_watts = Some(watts),
-                "GPU" | "GPU0" if gfx_fallback_watts.is_none() => gfx_fallback_watts = Some(watts),
-                _ => {}
+            match target {
+                EnergyChannelTarget::Cpu => {
+                    pkg_cpu_watts = Some(pkg_cpu_watts.unwrap_or(0.0) + watts);
+                }
+                EnergyChannelTarget::GpuPrimary => {
+                    gfx_watts = Some(gfx_watts.unwrap_or(0.0) + watts);
+                }
+                EnergyChannelTarget::GpuFallback => {
+                    gfx_fallback_watts = Some(gfx_fallback_watts.unwrap_or(0.0) + watts);
+                }
             }
         }
 
@@ -1379,12 +1534,31 @@ impl IoReportSampler {
     }
 }
 
-type FnHidClientCreate = unsafe extern "C" fn(CfAllocatorRef) -> *const c_void;
-type FnHidClientSetMatching = unsafe extern "C" fn(*const c_void, CfDictionaryRef);
-type FnHidClientCopyServices = unsafe extern "C" fn(*const c_void) -> CfArrayRef;
-type FnHidServiceCopyProperty = unsafe extern "C" fn(*const c_void, CfStringRef) -> CfTypeRef;
-type FnHidServiceCopyEvent = unsafe extern "C" fn(*const c_void, i64, i32, i64) -> *const c_void;
-type FnHidEventGetFloatValue = unsafe extern "C" fn(*const c_void, u32) -> f64;
+#[derive(Clone, Copy)]
+enum EnergyChannelTarget {
+    Cpu,
+    GpuPrimary,
+    GpuFallback,
+}
+
+fn classify_energy_channel(name: &str) -> Option<EnergyChannelTarget> {
+    if name == "CPU Energy" || name.ends_with(" CPU Energy") {
+        Some(EnergyChannelTarget::Cpu)
+    } else if name == "GPU Energy" || name.ends_with(" GPU Energy") {
+        Some(EnergyChannelTarget::GpuPrimary)
+    } else if name == "GPU" || name == "GPU0" {
+        Some(EnergyChannelTarget::GpuFallback)
+    } else {
+        None
+    }
+}
+
+type FnHidCreate = unsafe extern "C" fn(CfAllocatorRef) -> *const c_void;
+type FnHidMatch = unsafe extern "C" fn(*const c_void, CfDictionaryRef);
+type FnHidSvcs = unsafe extern "C" fn(*const c_void) -> CfArrayRef;
+type FnHidProp = unsafe extern "C" fn(*const c_void, CfStringRef) -> CfTypeRef;
+type FnHidEvent = unsafe extern "C" fn(*const c_void, u32, *const c_void, u32) -> *const c_void;
+type FnHidFloat = unsafe extern "C" fn(*const c_void, u32) -> f64;
 
 /// CPU and GPU die temperatures in degrees Celsius.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -1394,39 +1568,47 @@ pub(crate) struct MacosTempsRaw {
     pub(crate) gpu_junction: Option<f32>,
 }
 
-/// Dynamic `IOHIDEventSystemClient` die-temperature sampler resolved from `IOKit`.
+/// Dynamic `IOHIDEventSystemClient` die-temperature sampler caching classified service handles.
 pub(crate) struct HidTempSampler {
-    client: CfRef,
-    copy_services: FnHidClientCopyServices,
-    copy_property: FnHidServiceCopyProperty,
-    copy_event: FnHidServiceCopyEvent,
-    event_float: FnHidEventGetFloatValue,
+    sensors: Vec<(CfRef, MacosTempKind)>,
+    _client: CfRef,
+    copy_event: FnHidEvent,
+    event_float: FnHidFloat,
     _dylib: DylibHandle,
 }
 
+// SAFETY: `HidTempSampler` exclusively owns its client/service CF handles and only runs under `&mut self`.
+unsafe impl Send for HidTempSampler {}
+
 impl std::fmt::Debug for HidTempSampler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HidTempSampler").finish_non_exhaustive()
+        f.debug_struct("HidTempSampler")
+            .field("sensor_count", &self.sensors.len())
+            .finish_non_exhaustive()
     }
 }
 
 impl HidTempSampler {
     pub(crate) fn try_new() -> Option<Self> {
         let dylib = DylibHandle::open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
-        let create_client: FnHidClientCreate = dylib.symbol(c"IOHIDEventSystemClientCreate")?;
-        let set_matching: FnHidClientSetMatching =
-            dylib.symbol(c"IOHIDEventSystemClientSetMatching")?;
-        let copy_services: FnHidClientCopyServices =
-            dylib.symbol(c"IOHIDEventSystemClientCopyServices")?;
-        let copy_property: FnHidServiceCopyProperty =
-            dylib.symbol(c"IOHIDServiceClientCopyProperty")?;
-        let copy_event: FnHidServiceCopyEvent = dylib.symbol(c"IOHIDServiceClientCopyEvent")?;
-        let event_float: FnHidEventGetFloatValue = dylib.symbol(c"IOHIDEventGetFloatValue")?;
+        // SAFETY: `IOHIDEventSystemClientCreate` matches `CFAllocatorRef -> IOHIDEventSystemClientRef`.
+        let create_client: FnHidCreate = unsafe { dylib.symbol(c"IOHIDEventSystemClientCreate") }?;
+        // SAFETY: `IOHIDEventSystemClientSetMatching` matches `(client, CFDictionaryRef) -> void`.
+        let set_match: FnHidMatch = unsafe { dylib.symbol(c"IOHIDEventSystemClientSetMatching") }?;
+        // SAFETY: `IOHIDEventSystemClientCopyServices` matches `client -> CFArrayRef`.
+        let copy_svcs: FnHidSvcs = unsafe { dylib.symbol(c"IOHIDEventSystemClientCopyServices") }?;
+        // SAFETY: `IOHIDServiceClientCopyProperty` matches `(service, CFStringRef) -> CFTypeRef`.
+        let copy_prop: FnHidProp = unsafe { dylib.symbol(c"IOHIDServiceClientCopyProperty") }?;
+        // SAFETY: `IOHIDServiceClientCopyEvent` matches `(service, u32, IOHIDEventRef, u32) -> IOHIDEventRef`.
+        let copy_event: FnHidEvent = unsafe { dylib.symbol(c"IOHIDServiceClientCopyEvent") }?;
+        // SAFETY: `IOHIDEventGetFloatValue` matches `(IOHIDEventRef, u32) -> f64`.
+        let event_float: FnHidFloat = unsafe { dylib.symbol(c"IOHIDEventGetFloatValue") }?;
 
         // SAFETY: Creates owned `IOHIDEventSystemClientRef` handle.
-        let client = CfRef::from_owned(unsafe { create_client(K_CF_ALLOCATOR_DEFAULT) })?;
-        // SAFETY: Creates mutable CF dictionary using standard CoreFoundation callback tables.
-        let match_dict = CfRef::from_owned(unsafe {
+        let client_raw = unsafe { create_client(K_CF_ALLOCATOR_DEFAULT) };
+        let client = CfRef::from_owned(client_raw)?;
+        // SAFETY: Creates mutable CF dictionary using standard `CoreFoundation` callback tables.
+        let match_raw = unsafe {
             CFDictionaryCreateMutable(
                 K_CF_ALLOCATOR_DEFAULT,
                 2,
@@ -1434,7 +1616,8 @@ impl HidTempSampler {
                 (&raw const kCFTypeDictionaryValueCallBacks).cast(),
             )
             .cast_const()
-        })?;
+        };
+        let match_dict = CfRef::from_owned(match_raw)?;
         let page_key = cf_str("PrimaryUsagePage")?;
         let page_val = cf_i32(0xff00)?;
         let usage_key = cf_str("PrimaryUsage")?;
@@ -1451,13 +1634,14 @@ impl HidTempSampler {
                 usage_key.as_ptr(),
                 usage_val.as_ptr(),
             );
-            set_matching(client.as_ptr(), match_dict.as_ptr());
+            set_match(client.as_ptr(), match_dict.as_ptr());
         }
 
+        let sensors = discover_hid_sensors(&client, copy_svcs, copy_prop);
+
         Some(Self {
-            client,
-            copy_services,
-            copy_property,
+            sensors,
+            _client: client,
             copy_event,
             event_float,
             _dylib: dylib,
@@ -1465,58 +1649,25 @@ impl HidTempSampler {
     }
 
     pub(crate) fn sample_temps(&mut self) -> MacosTempsRaw {
-        const EVENT_TYPE_TEMPERATURE: i64 = 15;
-        const EVENT_FIELD_TEMPERATURE_LEVEL: u32 = 15 << 16;
+        const TEMP_TYPE: u32 = 15;
+        const TEMP_FIELD: u32 = 15 << 16;
 
         let mut out = MacosTempsRaw::default();
-        // SAFETY: Returns +1 retained `CFArrayRef` of matching HID thermal services.
-        let Some(services) =
-            CfRef::from_owned(unsafe { (self.copy_services)(self.client.as_ptr()) })
-        else {
-            return out;
-        };
-        // SAFETY: Verifies `services` is a `CFArrayRef`.
-        if unsafe { CFGetTypeID(services.as_ptr()) != CFArrayGetTypeID() } {
-            return out;
-        }
-        let Some(prod_key) = cf_str("Product") else {
-            return out;
-        };
-
         let mut core_temp_sum = 0.0_f64;
         let mut core_temp_cnt = 0_u32;
         let mut gfx_temp_sum = 0.0_f64;
         let mut gfx_temp_cnt = 0_u32;
         let mut gfx_temp_max = 0.0_f32;
 
-        // SAFETY: Verified `services` is a valid `CFArrayRef`.
-        let count = unsafe { CFArrayGetCount(services.as_ptr()) };
-        for idx in 0..count {
-            // SAFETY: `idx` is within `0..count`.
-            let svc = unsafe { CFArrayGetValueAtIndex(services.as_ptr(), idx) };
-            if svc.is_null() {
-                continue;
-            }
-            // SAFETY: `copy_property` returns +1 retained `CFTypeRef` for `Product`.
-            let Some(name_ref) =
-                CfRef::from_owned(unsafe { (self.copy_property)(svc, prod_key.as_ptr()) })
-            else {
-                continue;
-            };
-            let Some(name) = cf_to_string(name_ref.as_ptr()) else {
-                continue;
-            };
-            let Some(kind) = classify_macos_temp_sensor(&name) else {
-                continue;
-            };
-            // SAFETY: `copy_event` returns +1 retained temperature HID event when available.
-            let Some(event) =
-                CfRef::from_owned(unsafe { (self.copy_event)(svc, EVENT_TYPE_TEMPERATURE, 0, 0) })
-            else {
+        for (svc, kind) in &self.sensors {
+            let svc_ptr = svc.as_ptr();
+            // SAFETY: `copy_event` matches Apple's `(service, u32, null, 0)` SPI returning +1 `IOHIDEventRef`.
+            let ev_raw = unsafe { (self.copy_event)(svc_ptr, TEMP_TYPE, ptr::null(), 0) };
+            let Some(event) = CfRef::from_owned(ev_raw) else {
                 continue;
             };
             // SAFETY: `event` is a verified temperature event returned by `copy_event`.
-            let temp = unsafe { (self.event_float)(event.as_ptr(), EVENT_FIELD_TEMPERATURE_LEVEL) };
+            let temp = unsafe { (self.event_float)(event.as_ptr(), TEMP_FIELD) };
             if !temp.is_finite() || !(1.0..=130.0).contains(&temp) {
                 continue;
             }
@@ -1545,6 +1696,51 @@ impl HidTempSampler {
         }
         out
     }
+}
+
+fn discover_hid_sensors(
+    client: &CfRef,
+    copy_services: FnHidSvcs,
+    copy_property: FnHidProp,
+) -> Vec<(CfRef, MacosTempKind)> {
+    let mut sensors = Vec::new();
+    // SAFETY: Returns +1 retained `CFArrayRef` of matching HID thermal services.
+    let raw_svcs = unsafe { copy_services(client.as_ptr()) };
+    let Some(services) = CfRef::from_owned(raw_svcs) else {
+        return sensors;
+    };
+    // SAFETY: Verifies `services` is a `CFArrayRef`.
+    if unsafe { CFGetTypeID(services.as_ptr()) != CFArrayGetTypeID() } {
+        return sensors;
+    }
+    let Some(prod_key) = cf_str("Product") else {
+        return sensors;
+    };
+
+    // SAFETY: Verified `services` is a valid `CFArrayRef`.
+    let count = unsafe { CFArrayGetCount(services.as_ptr()) };
+    for idx in 0..count {
+        // SAFETY: `idx` is within `0..count`.
+        let svc = unsafe { CFArrayGetValueAtIndex(services.as_ptr(), idx) };
+        if svc.is_null() {
+            continue;
+        }
+        // SAFETY: `copy_property` returns +1 retained `CFTypeRef` for `Product`.
+        let prop_raw = unsafe { copy_property(svc, prod_key.as_ptr()) };
+        let Some(name_ref) = CfRef::from_owned(prop_raw) else {
+            continue;
+        };
+        let Some(name) = cf_to_string(name_ref.as_ptr()) else {
+            continue;
+        };
+        let Some(kind) = classify_macos_temp_sensor(&name) else {
+            continue;
+        };
+        if let Some(retained) = CfRef::retain_from(svc) {
+            sensors.push((retained, kind));
+        }
+    }
+    sensors
 }
 
 #[repr(C)]
@@ -1592,10 +1788,11 @@ struct SmcKeyData {
 const _: () = assert!(mem::size_of::<SmcKeyData>() == 80);
 const _: () = assert!(offset_of!(SmcKeyData, bytes) == 48);
 
-/// Optional `AppleSMC` sampler for fan RPM (`F0Ac`) and Intel fallback temperature keys.
+/// Optional `AppleSMC` sampler with cached key schemas (`F0Ac`/`F1Ac` fans plus Apple Silicon `Tg0*` and Intel thermal fallback).
 #[derive(Debug)]
 pub(crate) struct SmcSampler {
     conn: IoConnect,
+    key_info_cache: HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
 }
 
 impl SmcSampler {
@@ -1606,29 +1803,38 @@ impl SmcSampler {
             return None;
         }
         let mut iter: IoIteratorT = 0;
+        let port = K_IO_MAIN_PORT_DEFAULT;
         // SAFETY: Consumes `matching` and enumerates `AppleSMC` services.
-        if unsafe { IOServiceGetMatchingServices(K_IO_MAIN_PORT_DEFAULT, matching, &raw mut iter) }
-            != 0
-        {
+        if unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) } != 0 {
             return None;
         }
         let _iter_guard = IoObject::new(iter)?;
-        // SAFETY: `iter` is a live IOKit iterator.
+        // SAFETY: `iter` is a live `IOKit` iterator.
         let svc = IoObject::new(unsafe { IOIteratorNext(iter) })?;
         let mut conn_id: IoConnectT = 0;
-        // SAFETY: Opens user-space IOKit connection to `AppleSMC`.
-        let kr = unsafe { IOServiceOpen(svc.0, mach_task_self_, 0, &raw mut conn_id) };
+        let task = current_mach_task();
+        // SAFETY: Opens user-space `IOKit` connection to `AppleSMC`.
+        let kr = unsafe { IOServiceOpen(svc.0, task, 0, &raw mut conn_id) };
         if kr != 0 || conn_id == 0 {
             return None;
         }
         Some(Self {
             conn: IoConnect(conn_id),
+            key_info_cache: HashMap::with_capacity(16),
         })
     }
 
     pub(crate) fn read_fan_rpm(&mut self) -> Option<u32> {
-        let rpm = self.read_key(*b"F0Ac")?;
-        (rpm.is_finite() && rpm > 0.0).then_some(rpm.round() as u32)
+        let mut max_rpm: Option<f32> = None;
+        for key in [*b"F0Ac", *b"F1Ac"] {
+            if let Some(rpm) = self.read_key(key)
+                && rpm.is_finite()
+                && rpm > 0.0
+            {
+                max_rpm = Some(max_rpm.map_or(rpm, |prev| prev.max(rpm)));
+            }
+        }
+        max_rpm.map(|r| r.round() as u32)
     }
 
     pub(crate) fn read_temp_c(&mut self, key: [u8; 4]) -> Option<f32> {
@@ -1636,10 +1842,32 @@ impl SmcSampler {
         (temp.is_finite() && (1.0..=130.0).contains(&temp)).then_some(temp)
     }
 
-    fn read_key(&mut self, key: [u8; 4]) -> Option<f32> {
+    pub(crate) fn read_gpu_temp_fallback(&mut self) -> Option<(f32, f32)> {
+        const GPU_TEMP_KEYS: [[u8; 4]; 8] = [
+            *b"Tg04", *b"Tg05", *b"Tg0D", *b"Tg0f", *b"Tg0j", *b"Tg0L", *b"Tg0T", *b"TG0P",
+        ];
+        let mut sum = 0.0_f64;
+        let mut count = 0_u32;
+        let mut max_temp = 0.0_f32;
+        for key in GPU_TEMP_KEYS {
+            if let Some(t) = self.read_temp_c(key) {
+                sum += f64::from(t);
+                count = count.saturating_add(1);
+                if t > max_temp {
+                    max_temp = t;
+                }
+            }
+        }
+        (count > 0).then_some(((sum / f64::from(count)) as f32, max_temp))
+    }
+
+    fn key_info(&mut self, key: [u8; 4]) -> Option<(u32, [u8; 4])> {
         const KERNEL_INDEX_SMC: u32 = 2;
-        const SMC_CMD_READ_BYTES: u8 = 5;
         const SMC_CMD_READ_KEYINFO: u8 = 9;
+
+        if let Some(&cached) = self.key_info_cache.get(&key) {
+            return cached;
+        }
 
         // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
         let mut input: SmcKeyData = unsafe { mem::zeroed() };
@@ -1661,26 +1889,39 @@ impl SmcSampler {
                 &raw mut out_size,
             )
         };
-        if kr != 0 || output.result != 0 {
-            return None;
-        }
 
-        let data_size = output.key_info.data_size;
-        let data_type = output.key_info.data_type.to_be_bytes();
-        let len = usize::try_from(data_size).ok()?.min(output.bytes.len());
+        let resolved = if kr == 0 && output.result == 0 && output.key_info.data_size > 0 {
+            Some((
+                output.key_info.data_size,
+                output.key_info.data_type.to_be_bytes(),
+            ))
+        } else {
+            None
+        };
+        self.key_info_cache.insert(key, resolved);
+        resolved
+    }
+
+    fn read_key(&mut self, key: [u8; 4]) -> Option<f32> {
+        const KERNEL_INDEX_SMC: u32 = 2;
+        const SMC_CMD_READ_BYTES: u8 = 5;
+
+        let (data_size, data_type) = self.key_info(key)?;
+        let len = usize::try_from(data_size).ok()?.min(32);
         if len == 0 {
             return None;
         }
 
-        // SAFETY: Re-zeroes `#[repr(C)]` POD `SmcKeyData` structs before `SMC_CMD_READ_BYTES`.
-        input = unsafe { mem::zeroed() };
-        // SAFETY: Re-zeroes `#[repr(C)]` POD `SmcKeyData` structs before `SMC_CMD_READ_BYTES`.
-        output = unsafe { mem::zeroed() };
+        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+        let mut input: SmcKeyData = unsafe { mem::zeroed() };
+        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+        let mut output: SmcKeyData = unsafe { mem::zeroed() };
         input.key = u32::from_be_bytes(key);
         input.key_info.data_size = data_size;
         input.data8 = SMC_CMD_READ_BYTES;
 
-        out_size = struct_size;
+        let struct_size = mem::size_of::<SmcKeyData>();
+        let mut out_size = struct_size;
         // SAFETY: Passes 80-byte input and output `SmcKeyData` structs to `AppleSMC` selector 2.
         let kr = unsafe {
             IOConnectCallStructMethod(

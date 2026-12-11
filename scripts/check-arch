@@ -269,7 +269,8 @@ def iter_rust_attributes(src: str):
                 j = skip_ws_and_comments(src, j + 1)
             if j < n and src[j] == '[':
                 k, body = scan_attribute(src, j)
-                yield start_line, body
+                end_line = start_line + advance_lines(i, k)
+                yield start_line, end_line, body
                 line += advance_lines(i, k)
                 i = k
                 continue
@@ -285,26 +286,58 @@ def is_lint_suppression(body: str) -> bool:
         return True
     return False
 
+def is_any_suppression_or_warn(body: str) -> bool:
+    stripped = re.sub(r'\s+', ' ', body).strip()
+    if re.match(r'^(?:allow|expect|warn)\s*\(', stripped):
+        return True
+    if re.match(r'^cfg_attr\s*\(', stripped) and re.search(r'\b(?:allow|expect|warn)\s*\(', stripped):
+        return True
+    return False
+
+def is_unsafe_attribute(body: str) -> bool:
+    stripped = re.sub(r'\s+', ' ', body).strip()
+    return bool(re.match(r'^unsafe\s*\(', stripped))
+
 ALLOWED_UNSAFE_FILES = {
     'crates/baro-collectors/src/macos_sys.rs',
 }
-safety_re = re.compile(r'//\s*SAFETY:\s+\S')
-unsafe_kw_re = re.compile(r'\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\s*(?:"[^"]*"\s*)?\{)')
+FORBID_UNSAFE_CRATE_ROOTS = [
+    'crates/baro-core/src/lib.rs',
+    'crates/baro-tui/src/lib.rs',
+    'crates/baro-tui/src/main.rs',
+    'crates/barod/src/lib.rs',
+    'crates/barod/src/main.rs',
+]
+safety_re = re.compile(r'//\s*SAFETY:\s+\S|/\*\s*SAFETY:\s+\S')
+unsafe_kw_re = re.compile(
+    r'\bunsafe(?:\s*\{|\s+(?:fn\b|impl\b|trait\b|extern(?:\s*\{|\s+fn\s+[A-Za-z_])))'
+)
 
-def strip_comments_and_strings(src: str) -> str:
+def strip_comments_and_strings(src: str):
     out = []
+    comment_lines: dict[int, list[str]] = {}
     n = len(src)
     i = 0
+    line = 1
     in_line = False
     block_depth = 0
+    comment_start = 0
+    comment_start_line = 1
     in_str = False
     raw_hashes = None
+
+    def record_comment(start_ln: int, raw_text: str) -> None:
+        for offset, part in enumerate(raw_text.splitlines()):
+            comment_lines.setdefault(start_ln + offset, []).append(part)
+
     while i < n:
         ch = src[i]
         if in_line:
             if ch == '\n':
+                record_comment(comment_start_line, src[comment_start:i])
                 in_line = False
                 out.append('\n')
+                line += 1
             i += 1
             continue
         if block_depth > 0:
@@ -314,9 +347,13 @@ def strip_comments_and_strings(src: str) -> str:
             elif src.startswith('*/', i):
                 block_depth -= 1
                 i += 2
+                if block_depth == 0:
+                    record_comment(comment_start_line, src[comment_start:i])
+                    out.append(' ')
             else:
                 if ch == '\n':
                     out.append('\n')
+                    line += 1
                 i += 1
             continue
         if raw_hashes is not None:
@@ -324,29 +361,38 @@ def strip_comments_and_strings(src: str) -> str:
             if src.startswith(close_pat, i):
                 i += len(close_pat)
                 raw_hashes = None
+                out.append(' ')
             else:
                 if ch == '\n':
                     out.append('\n')
+                    line += 1
                 i += 1
             continue
         if in_str:
             if ch == '\\' and i + 1 < n:
                 if src[i + 1] == '\n':
                     out.append('\n')
+                    line += 1
                 i += 2
                 continue
             if ch == '"':
                 in_str = False
+                out.append(' ')
             elif ch == '\n':
                 out.append('\n')
+                line += 1
             i += 1
             continue
         if src.startswith('//', i):
             in_line = True
+            comment_start = i
+            comment_start_line = line
             i += 2
             continue
         if src.startswith('/*', i):
             block_depth = 1
+            comment_start = i
+            comment_start_line = line
             i += 2
             continue
         if is_ident_boundary(src, i):
@@ -364,9 +410,34 @@ def strip_comments_and_strings(src: str) -> str:
             in_str = True
             i += 1
             continue
+        if ch == '\n':
+            line += 1
         out.append(ch)
         i += 1
-    return ''.join(out)
+
+    if in_line:
+        record_comment(comment_start_line, src[comment_start:])
+    return ''.join(out), comment_lines
+
+def has_attached_safety(lineno: int, stripped_lines: list[str], comment_lines: dict[int, list[str]], attr_lines: set[int]) -> bool:
+    if any(safety_re.search(c) for c in comment_lines.get(lineno, ())):
+        return True
+    cur = lineno - 1
+    while cur >= 1:
+        if any(safety_re.search(c) for c in comment_lines.get(cur, ())):
+            return True
+        code = stripped_lines[cur - 1].strip() if 0 <= cur - 1 < len(stripped_lines) else ''
+        if code and cur not in attr_lines:
+            return False
+        cur -= 1
+    return False
+
+for root_path in FORBID_UNSAFE_CRATE_ROOTS:
+    if os.path.exists(root_path):
+        stripped_root, _ = strip_comments_and_strings(open(root_path, 'r', encoding='utf-8').read())
+        if not re.search(r'#!\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]', stripped_root):
+            print(f"check-arch: {root_path} must declare '#![forbid(unsafe_code)]'", file=sys.stderr)
+            sys.exit(1)
 
 violations = []
 unsafe_violations = []
@@ -376,24 +447,39 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     lines = src.splitlines()
-    for start_line, body in iter_rust_attributes(src):
+    stripped_src, comment_lines = strip_comments_and_strings(src)
+    stripped_lines = stripped_src.splitlines()
+    attr_lines: set[int] = set()
+    unsafe_attr_lines: list[int] = []
+
+    for start_line, end_line, body in iter_rust_attributes(src):
+        for ln in range(start_line, end_line + 1):
+            attr_lines.add(ln)
+        cur = lines[start_line - 1] if 0 <= start_line - 1 < len(lines) else ''
+        prev = lines[start_line - 2] if 0 <= start_line - 2 < len(lines) else ''
         if is_lint_suppression(body):
-            cur = lines[start_line - 1] if 0 <= start_line - 1 < len(lines) else ''
-            prev = lines[start_line - 2] if 0 <= start_line - 2 < len(lines) else ''
             if not (reason_re.search(cur) or reason_re.search(prev)):
                 violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
-            if re.search(r'\bunsafe_code\b', body) and rel_path not in ALLOWED_UNSAFE_FILES:
-                unsafe_violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
-    stripped_lines = strip_comments_and_strings(src).splitlines()
-    for idx, code_line in enumerate(stripped_lines):
-        if unsafe_kw_re.search(code_line):
-            lineno = idx + 1
+        if is_any_suppression_or_warn(body) and re.search(r'\b(?:unsafe_code|warnings)\b', body):
             if rel_path not in ALLOWED_UNSAFE_FILES:
-                unsafe_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
+                unsafe_violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
+        if is_unsafe_attribute(body):
+            if rel_path not in ALLOWED_UNSAFE_FILES:
+                unsafe_violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
             else:
-                window = lines[max(0, idx - 3):idx + 1]
-                if not any(safety_re.search(w) for w in window):
-                    safety_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
+                unsafe_attr_lines.append(start_line)
+
+    for lineno in unsafe_attr_lines:
+        if not has_attached_safety(lineno, stripped_lines, comment_lines, attr_lines):
+            safety_violations.append(f"{rel_path}:{lineno}: {lines[lineno - 1].strip()}")
+
+    for m in unsafe_kw_re.finditer(stripped_src):
+        lineno = 1 + stripped_src.count('\n', 0, m.start())
+        idx = lineno - 1
+        if rel_path not in ALLOWED_UNSAFE_FILES:
+            unsafe_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
+        elif not has_attached_safety(lineno, stripped_lines, comment_lines, attr_lines):
+            safety_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
 
 if violations:
     print("check-arch: lint suppression requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
@@ -402,13 +488,13 @@ if violations:
     sys.exit(1)
 
 if unsafe_violations:
-    print("check-arch: 'unsafe' and unsafe_code suppressions are restricted to designated FFI boundary modules:", file=sys.stderr)
+    print("check-arch: 'unsafe', unsafe attributes, and unsafe_code/warnings suppressions are restricted to designated FFI boundary modules:", file=sys.stderr)
     for v in unsafe_violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)
 
 if safety_violations:
-    print("check-arch: every unsafe item/block requires '// SAFETY: <invariant>' on the same or preceding 3 lines:", file=sys.stderr)
+    print("check-arch: every unsafe item/block requires an attached '// SAFETY: <invariant>' comment:", file=sys.stderr)
     for v in safety_violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)

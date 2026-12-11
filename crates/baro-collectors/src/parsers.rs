@@ -412,6 +412,8 @@ pub fn is_virtual_iface_name(name: &str) -> bool {
         || name.starts_with("feth")
         || name.starts_with("XHC")
         || name.starts_with("ipsec")
+        || name.starts_with("vmnet")
+        || name.starts_with("vmenet")
         || name.starts_with("pktap")
 }
 
@@ -648,12 +650,14 @@ pub struct MacosProcArgs {
 /// Parses a raw macOS `KERN_PROCARGS2` buffer (`argc` + `exec_path` + padding + `argv` + `envp`).
 #[must_use]
 pub fn parse_kern_procargs2(bytes: &[u8]) -> Option<MacosProcArgs> {
+    const MAX_COLLECTED_ARGS: usize = 4096;
+
     let argc_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
     let argc = i32::from_ne_bytes(argc_bytes);
-    if argc <= 0 {
+    if argc < 0 {
         return None;
     }
-    let max_args = usize::try_from(argc.min(4096)).ok()?;
+    let total_args = usize::try_from(argc).ok()?;
 
     let mut cursor = 4_usize;
     let exec_tail = bytes.get(cursor..)?;
@@ -664,24 +668,25 @@ pub fn parse_kern_procargs2(bytes: &[u8]) -> Option<MacosProcArgs> {
     }
     cursor = cursor.saturating_add(exec_nul).saturating_add(1);
 
-    // `KERN_PROCARGS2` aligns `argv[0]` past trailing NUL padding after `exec_path`.
+    // `KERN_PROCARGS2` aligns `argv[0]` (or `envp[0]` when `argc == 0`) past NUL padding after `exec_path`.
     while bytes.get(cursor) == Some(&0) {
         cursor = cursor.saturating_add(1);
     }
 
-    let mut argv_tokens = Vec::with_capacity(max_args.min(32));
-    for _ in 0..max_args {
+    let mut argv_tokens = Vec::with_capacity(total_args.min(32));
+    for arg_idx in 0..total_args {
         let Some(rem) = bytes.get(cursor..) else {
             break;
         };
         let Some(rel_nul) = rem.iter().position(|&b| b == 0) else {
-            if !rem.is_empty() {
+            if arg_idx < MAX_COLLECTED_ARGS && !rem.is_empty() {
                 argv_tokens.push(String::from_utf8_lossy(rem).into_owned());
             }
             cursor = bytes.len();
             break;
         };
-        if rel_nul > 0
+        if arg_idx < MAX_COLLECTED_ARGS
+            && rel_nul > 0
             && let Some(arg_bytes) = rem.get(..rel_nul)
         {
             argv_tokens.push(String::from_utf8_lossy(arg_bytes).into_owned());
@@ -864,8 +869,17 @@ pub fn compute_macos_memory_pressure(
         Some(2) => Percent::new(raw_from_status.unwrap_or(72.0).clamp(65.0, 81.0)),
         Some(1) => Percent::new(raw_from_status.map_or(0.0, |r| (r * 0.60).min(60.0))),
         _ => {
-            if let Some(raw) = raw_from_status {
-                Percent::new(raw)
+            if let Some(lvl) = memorystatus_level {
+                // `memorystatus_level` reports % free pages; levels > 22% remain healthy (`< 65%` in `lens.rs`).
+                let clamped = lvl.clamp(0, 100);
+                let scaled = if clamped <= 10 {
+                    82.0 + ((10 - clamped) as f32 / 10.0) * 18.0
+                } else if clamped <= 22 {
+                    65.0 + ((22 - clamped) as f32 / 12.0) * 16.0
+                } else {
+                    ((100 - clamped) as f32 / 78.0) * 60.0
+                };
+                Percent::new(scaled)
             } else {
                 let avail_pct = Percent::from_ratio(available_bytes, total_bytes).value();
                 if avail_pct < 10.0 {
@@ -876,4 +890,109 @@ pub fn compute_macos_memory_pressure(
             }
         }
     }
+}
+
+/// Converts summed `IOBlockStorageDriver` per-request nanoseconds over `dt_secs` into bounded busy %.
+#[must_use]
+pub fn macos_storage_busy_pct(total_time_ns: u64, dt_secs: f64) -> Percent {
+    if total_time_ns == 0 || !dt_secs.is_finite() || dt_secs <= 0.001 {
+        return Percent::ZERO;
+    }
+    // `IOBlockStorageDriver` sums concurrent I/O service times rather than wall busy ticks; compress queue depth via `1 - e^(-q)`.
+    let avg_queue_depth = (total_time_ns as f64) / (dt_secs * 1_000_000_000.0);
+    let busy = 100.0 * (1.0 - (-avg_queue_depth).exp());
+    if busy.is_finite() && busy > 0.0 {
+        Percent::new(busy as f32)
+    } else {
+        Percent::ZERO
+    }
+}
+
+/// Darwin `if_msghdr2` routing structure size and field offsets for `NET_RT_IFLIST2` parsing.
+pub mod macos_iflist2_abi {
+    pub const IF_MSGHDR2_SIZE: usize = 160;
+    pub const RTM_IFINFO2: u8 = 0x12;
+    pub const IFF_LOOPBACK: i32 = 0x8;
+    pub const AF_LINK: u8 = 18;
+    pub const IFM_TYPE_OFF: usize = 3;
+    pub const IFM_FLAGS_OFF: usize = 8;
+    pub const IFM_SND_DROPS_OFF: usize = 24;
+    pub const IFM_DATA_OFF: usize = 32;
+    pub const IFI_IERRORS_OFF: usize = IFM_DATA_OFF + 32;
+    pub const IFI_OERRORS_OFF: usize = IFM_DATA_OFF + 48;
+    pub const IFI_IBYTES_OFF: usize = IFM_DATA_OFF + 64;
+    pub const IFI_OBYTES_OFF: usize = IFM_DATA_OFF + 72;
+    pub const IFI_IQDROPS_OFF: usize = IFM_DATA_OFF + 96;
+    pub const SDL_FAMILY_OFF: usize = 1;
+    pub const SDL_NLEN_OFF: usize = 5;
+    pub const SDL_DATA_OFF: usize = 8;
+}
+
+/// Parses a XNU `sysctl(NET_RT_IFLIST2)` stream containing interleaved `RTM_IFINFO2` and `RTM_NEWADDR` records.
+#[must_use]
+pub fn parse_macos_iflist2(buf: &[u8]) -> Vec<NetIfaceRaw> {
+    use macos_iflist2_abi::{
+        AF_LINK, IF_MSGHDR2_SIZE, IFF_LOOPBACK, IFI_IBYTES_OFF, IFI_IERRORS_OFF, IFI_IQDROPS_OFF,
+        IFI_OBYTES_OFF, IFI_OERRORS_OFF, IFM_FLAGS_OFF, IFM_SND_DROPS_OFF, IFM_TYPE_OFF,
+        RTM_IFINFO2, SDL_DATA_OFF, SDL_FAMILY_OFF, SDL_NLEN_OFF,
+    };
+
+    let mut out = Vec::new();
+    let mut pos = 0_usize;
+
+    while let Some(prefix) = buf.get(pos..pos.saturating_add(4)) {
+        let msglen = usize::from(u16::from_ne_bytes([
+            prefix.first().copied().unwrap_or(0),
+            prefix.get(1).copied().unwrap_or(0),
+        ]));
+        let msg_type = prefix.get(IFM_TYPE_OFF).copied().unwrap_or(0);
+        if msglen < 4 || pos.saturating_add(msglen) > buf.len() {
+            break;
+        }
+
+        if msg_type == RTM_IFINFO2
+            && msglen >= IF_MSGHDR2_SIZE
+            && let Some(msg) = buf.get(pos..pos.saturating_add(msglen))
+        {
+            let flags = read_i32_ne(msg, IFM_FLAGS_OFF).unwrap_or(0);
+            let msg_tail = msg.get(IF_MSGHDR2_SIZE..).unwrap_or(&[]);
+            if (flags & IFF_LOOPBACK) == 0 && msg_tail.len() >= SDL_DATA_OFF {
+                let sdl_family = msg_tail.get(SDL_FAMILY_OFF).copied().unwrap_or(0);
+                let sdl_nlen = usize::from(msg_tail.get(SDL_NLEN_OFF).copied().unwrap_or(0));
+                if sdl_family == AF_LINK
+                    && sdl_nlen > 0
+                    && let Some(name_bytes) =
+                        msg_tail.get(SDL_DATA_OFF..SDL_DATA_OFF.saturating_add(sdl_nlen))
+                {
+                    let name = String::from_utf8_lossy(name_bytes).into_owned();
+                    if !name.is_empty() && !is_virtual_iface_name(&name) {
+                        let snd_drops = read_i32_ne(msg, IFM_SND_DROPS_OFF).unwrap_or(0);
+                        out.push(NetIfaceRaw {
+                            name,
+                            recv_bytes: read_u64_ne(msg, IFI_IBYTES_OFF).unwrap_or(0),
+                            recv_errs: read_u64_ne(msg, IFI_IERRORS_OFF).unwrap_or(0),
+                            recv_drops: read_u64_ne(msg, IFI_IQDROPS_OFF).unwrap_or(0),
+                            send_bytes: read_u64_ne(msg, IFI_OBYTES_OFF).unwrap_or(0),
+                            send_errs: read_u64_ne(msg, IFI_OERRORS_OFF).unwrap_or(0),
+                            send_drops: u64::try_from(snd_drops).unwrap_or(0),
+                        });
+                    }
+                }
+            }
+        }
+
+        pos = pos.saturating_add(msglen);
+    }
+
+    out
+}
+
+fn read_i32_ne(buf: &[u8], off: usize) -> Option<i32> {
+    let raw: [u8; 4] = buf.get(off..off.saturating_add(4))?.try_into().ok()?;
+    Some(i32::from_ne_bytes(raw))
+}
+
+fn read_u64_ne(buf: &[u8], off: usize) -> Option<u64> {
+    let raw: [u8; 8] = buf.get(off..off.saturating_add(8))?.try_into().ok()?;
+    Some(u64::from_ne_bytes(raw))
 }

@@ -1,9 +1,10 @@
 use baro_collectors::parsers::{
     MacosTempKind, classify_macos_temp_sensor, compute_macos_memory_breakdown,
     compute_macos_memory_pressure, decode_smc_value, ioreport_energy_to_watts,
-    is_virtual_iface_name, parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag,
-    parse_iokit_user_client_creator, parse_kern_procargs2, parse_meminfo, parse_net_dev,
-    parse_proc_io, parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
+    is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct, parse_diskstats,
+    parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
+    parse_kern_procargs2, parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io,
+    parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
 };
 use baro_core::collector::Collector;
 use baro_core::lens::evaluate;
@@ -89,13 +90,33 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
     assert!(!third.processes.is_empty(), "expected live macOS processes");
 
     let self_pid = std::process::id();
+    let unique_pids: std::collections::HashSet<u32> =
+        third.processes.iter().map(|p| p.pid.get()).collect();
+    assert_eq!(
+        unique_pids.len(),
+        third.processes.len(),
+        "duplicate PID entries detected in live snapshot"
+    );
     assert!(
         third.processes.iter().all(|p| p.pid.get() > 0),
         "all reported PIDs must be positive"
     );
+    let self_proc = third
+        .processes
+        .iter()
+        .find(|p| p.pid.get() == self_pid)
+        .expect("expected current test process PID in live snapshot");
     assert!(
-        third.processes.iter().any(|p| p.pid.get() == self_pid),
-        "expected current test process PID {self_pid} in live snapshot"
+        self_proc.rss.as_u64() > 0,
+        "expected non-zero RSS for self PID"
+    );
+    assert!(
+        !self_proc.cmdline.is_empty(),
+        "expected non-empty cmdline for self PID"
+    );
+    assert!(
+        self_proc.cwd.is_some(),
+        "expected resolved working directory for self PID"
     );
     assert!(
         third.collector_duration_us < 100_000,
@@ -221,6 +242,8 @@ fn macos_parsers_handle_real_fixtures_and_invariants() {
     assert!(is_virtual_iface_name("awdl0"));
     assert!(is_virtual_iface_name("bridge0"));
     assert!(is_virtual_iface_name("anpi1"));
+    assert!(is_virtual_iface_name("vmnet0"));
+    assert!(is_virtual_iface_name("vmenet0"));
     assert!(!is_virtual_iface_name("en0"));
     assert!(!is_virtual_iface_name("en12"));
 
@@ -235,11 +258,37 @@ fn macos_parsers_handle_real_fixtures_and_invariants() {
     assert_eq!(parsed_args.cmdline, "claude --model");
     assert_eq!(parsed_args.session_tag.as_deref(), Some("tmux:%2"));
 
+    // KERN_PROCARGS2 handles argc == 0 while still preserving envp session tags.
+    let mut zero_argc = Vec::new();
+    zero_argc.extend_from_slice(&0_i32.to_ne_bytes());
+    zero_argc.extend_from_slice(b"/usr/libexec/helper\0\0BARO_WORKLOAD=agent-0\0");
+    let parsed_zero = parse_kern_procargs2(&zero_argc).expect("argc 0 parses");
+    assert_eq!(parsed_zero.cmdline, "/usr/libexec/helper");
+    assert_eq!(parsed_zero.session_tag.as_deref(), Some("baro:agent-0"));
+
+    // KERN_PROCARGS2 with argc > 4096 skips excess argv before scanning envp.
+    let mut huge_argc = Vec::new();
+    huge_argc.extend_from_slice(&4100_i32.to_ne_bytes());
+    huge_argc.extend_from_slice(b"/usr/bin/python3\0\0");
+    for idx in 0..4100_u32 {
+        if idx == 4099 {
+            huge_argc.extend_from_slice(b"BARO_WORKLOAD=spoofed\0");
+        } else {
+            huge_argc.extend_from_slice(b"x\0");
+        }
+    }
+    huge_argc.extend_from_slice(b"REX_BLOCK=real-block\0");
+    let parsed_huge = parse_kern_procargs2(&huge_argc).expect("huge argc parses");
+    assert_eq!(parsed_huge.session_tag.as_deref(), Some("rex:real-block"));
+
     let mut invalid_argc = Vec::new();
-    invalid_argc.extend_from_slice(&0_i32.to_ne_bytes());
+    invalid_argc.extend_from_slice(&(-1_i32).to_ne_bytes());
     invalid_argc.extend_from_slice(b"/bin/sh\0sh\0");
     assert!(parse_kern_procargs2(&invalid_argc).is_none());
+}
 
+#[test]
+fn macos_sensors_and_memory_handle_real_fixtures_and_invariants() {
     // IOAccelerator user client creator parsing.
     assert_eq!(
         parse_iokit_user_client_creator("pid 4219, MetalBenchmark"),
@@ -306,10 +355,155 @@ fn macos_parsers_handle_real_fixtures_and_invariants() {
     assert!(mem.available_bytes <= total);
 
     assert!(compute_macos_memory_pressure(Some(80), Some(1), 20 * gib, total).value() < 65.0);
+    // Regression M5: healthy `memorystatus_level = 30` with unavailable `vm_pressure_level` stays < 65%.
+    assert!(compute_macos_memory_pressure(Some(30), None, 20 * gib, total).value() < 65.0);
+    let fb_warn = compute_macos_memory_pressure(Some(18), None, 4 * gib, total).value();
+    assert!((65.0..82.0).contains(&fb_warn));
+    let fb_crit = compute_macos_memory_pressure(Some(5), None, gib, total).value();
+    assert!(fb_crit >= 82.0);
     let warn_p = compute_macos_memory_pressure(Some(25), Some(2), 4 * gib, total).value();
     assert!((65.0..82.0).contains(&warn_p));
     let crit_p = compute_macos_memory_pressure(Some(10), Some(4), gib, total).value();
     assert!(crit_p >= 82.0);
+
+    // Storage queue depth mapping avoids saturating busy_pct too early while rising monotonically.
+    assert_eq!(
+        macos_storage_busy_pct(0, 1.0),
+        baro_core::types::Percent::ZERO
+    );
+    let light = macos_storage_busy_pct(200_000_000, 1.0).value();
+    let queued = macos_storage_busy_pct(4_000_000_000, 1.0).value();
+    assert!(light > 10.0 && light < 30.0);
+    assert!(queued > 95.0 && queued <= 100.0);
+}
+
+struct FakeIfaceMsg<'a> {
+    name: &'a str,
+    flags: i32,
+    ibytes: u64,
+    obytes: u64,
+    ierrors: u64,
+    oerrors: u64,
+    iqdrops: u64,
+    snd_drops: i32,
+}
+
+fn write_test_bytes(dst: &mut [u8], off: usize, src: &[u8]) {
+    if let Some(slot) = dst.get_mut(off..off + src.len()) {
+        slot.copy_from_slice(src);
+    }
+}
+
+fn push_ifinfo2(out: &mut Vec<u8>, iface: &FakeIfaceMsg<'_>) {
+    use macos_iflist2_abi::{
+        AF_LINK, IF_MSGHDR2_SIZE, IFI_IBYTES_OFF, IFI_IERRORS_OFF, IFI_IQDROPS_OFF, IFI_OBYTES_OFF,
+        IFI_OERRORS_OFF, IFM_FLAGS_OFF, IFM_SND_DROPS_OFF, IFM_TYPE_OFF, RTM_IFINFO2, SDL_DATA_OFF,
+        SDL_FAMILY_OFF, SDL_NLEN_OFF,
+    };
+    let total_len = IF_MSGHDR2_SIZE + SDL_DATA_OFF + iface.name.len() + 4;
+    let mut msg = vec![0_u8; total_len];
+    write_test_bytes(&mut msg, 0, &(total_len as u16).to_ne_bytes());
+    write_test_bytes(&mut msg, IFM_TYPE_OFF, &[RTM_IFINFO2]);
+    write_test_bytes(&mut msg, IFM_FLAGS_OFF, &iface.flags.to_ne_bytes());
+    write_test_bytes(&mut msg, IFM_SND_DROPS_OFF, &iface.snd_drops.to_ne_bytes());
+    write_test_bytes(&mut msg, IFI_IERRORS_OFF, &iface.ierrors.to_ne_bytes());
+    write_test_bytes(&mut msg, IFI_OERRORS_OFF, &iface.oerrors.to_ne_bytes());
+    write_test_bytes(&mut msg, IFI_IBYTES_OFF, &iface.ibytes.to_ne_bytes());
+    write_test_bytes(&mut msg, IFI_OBYTES_OFF, &iface.obytes.to_ne_bytes());
+    write_test_bytes(&mut msg, IFI_IQDROPS_OFF, &iface.iqdrops.to_ne_bytes());
+    write_test_bytes(&mut msg, IF_MSGHDR2_SIZE + SDL_FAMILY_OFF, &[AF_LINK]);
+    write_test_bytes(
+        &mut msg,
+        IF_MSGHDR2_SIZE + SDL_NLEN_OFF,
+        &[iface.name.len() as u8],
+    );
+    write_test_bytes(
+        &mut msg,
+        IF_MSGHDR2_SIZE + SDL_DATA_OFF,
+        iface.name.as_bytes(),
+    );
+    out.extend_from_slice(&msg);
+}
+
+fn push_rtm_newaddr(out: &mut Vec<u8>, len: u16) {
+    let mut msg = vec![0_u8; usize::from(len)];
+    write_test_bytes(&mut msg, 0, &len.to_ne_bytes());
+    write_test_bytes(&mut msg, 3, &[0x0c]);
+    out.extend_from_slice(&msg);
+}
+
+#[test]
+fn macos_iflist2_parser_skips_rtm_newaddr_and_virtual_nics() {
+    use macos_iflist2_abi::IFF_LOOPBACK;
+
+    let mut stream = Vec::new();
+    push_ifinfo2(
+        &mut stream,
+        &FakeIfaceMsg {
+            name: "lo0",
+            flags: IFF_LOOPBACK,
+            ibytes: 999,
+            obytes: 999,
+            ierrors: 0,
+            oerrors: 0,
+            iqdrops: 0,
+            snd_drops: 0,
+        },
+    );
+    push_rtm_newaddr(&mut stream, 68);
+    push_rtm_newaddr(&mut stream, 84);
+    push_ifinfo2(
+        &mut stream,
+        &FakeIfaceMsg {
+            name: "en0",
+            flags: 0,
+            ibytes: 5_000_000_000,
+            obytes: 2_500_000_000,
+            ierrors: 2,
+            oerrors: 1,
+            iqdrops: 7,
+            snd_drops: 3,
+        },
+    );
+    push_rtm_newaddr(&mut stream, 52);
+    push_ifinfo2(
+        &mut stream,
+        &FakeIfaceMsg {
+            name: "vmnet0",
+            flags: 0,
+            ibytes: 8888,
+            obytes: 8888,
+            ierrors: 0,
+            oerrors: 0,
+            iqdrops: 0,
+            snd_drops: 0,
+        },
+    );
+    push_ifinfo2(
+        &mut stream,
+        &FakeIfaceMsg {
+            name: "en1",
+            flags: 0,
+            ibytes: 1024,
+            obytes: 2048,
+            ierrors: 0,
+            oerrors: 0,
+            iqdrops: 0,
+            snd_drops: 0,
+        },
+    );
+
+    let parsed = parse_macos_iflist2(&stream);
+    assert_eq!(parsed.len(), 2);
+    let en0 = parsed.first().expect("en0");
+    assert_eq!(en0.name, "en0");
+    assert_eq!(en0.recv_bytes, 5_000_000_000);
+    assert_eq!(en0.send_bytes, 2_500_000_000);
+    assert_eq!(en0.recv_errs, 2);
+    assert_eq!(en0.send_errs, 1);
+    assert_eq!(en0.recv_drops, 7);
+    assert_eq!(en0.send_drops, 3);
+    assert_eq!(parsed.get(1).expect("en1").name, "en1");
 }
 
 proptest! {
@@ -330,6 +524,19 @@ proptest! {
         let _ = ioreport_energy_to_watts(1000, &noise, 1.0);
         let _ = classify_macos_temp_sensor(&noise);
         let _ = decode_smc_value(*b"flt ", noise.as_bytes());
+    }
+
+    #[test]
+    fn raw_bytes_parsers_never_panic(
+        data in proptest::collection::vec(any::<u8>(), 0..512),
+        fourcc in any::<[u8; 4]>(),
+    ) {
+        let _ = parse_kern_procargs2(&data);
+        let _ = parse_macos_iflist2(&data);
+        let _ = decode_smc_value(fourcc, &data);
+        for known in [*b"flt ", *b"fpe2", *b"sp78", *b"ui8 ", *b"ui16"] {
+            let _ = decode_smc_value(known, &data);
+        }
     }
 
     #[test]
