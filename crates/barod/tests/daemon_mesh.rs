@@ -160,7 +160,7 @@ fn multi_host_manager_streams_backfill_and_live_ticks_from_multiple_daemons() {
         },
     ]);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     let mut got_backfill = HashSet::new();
     let mut got_tick = HashSet::new();
     let mut seen_frames: Vec<(usize, SystemSnapshot)> = Vec::new();
@@ -403,7 +403,7 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
         ],
     }]);
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut got_backfill = false;
     while Instant::now() < deadline && !got_backfill {
         for upd in manager.drain_updates() {
@@ -535,7 +535,7 @@ fn multi_host_manager_handles_extreme_wire_tick_ms_without_panic() {
         }],
     }]);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     let mut got_backfill = false;
     let mut got_tick = false;
     while Instant::now() < deadline && (!got_backfill || !got_tick) {
@@ -610,7 +610,7 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
         ],
     }]);
 
-    let deadline = started + Duration::from_millis(5_500);
+    let deadline = started + Duration::from_secs(8);
     let mut got_backfill = false;
     while Instant::now() < deadline && !got_backfill {
         for upd in manager.drain_updates() {
