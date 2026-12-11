@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use baro_core::collector::Collector;
 use baro_core::hosts::Endpoint;
 use baro_core::protocol::{
-    ClientRequest, MAX_BACKFILL_BATCH_BYTES, ServerMessage, read_frame_bounded, write_frame,
+    ClientRequest, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ServerMessage, StreamFrame,
+    read_frame_bounded, write_frame,
 };
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
@@ -436,7 +438,7 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             history_capacity: cap,
             preseed,
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
-            client_idle_timeout: Duration::from_millis(250),
+            client_idle_timeout: Duration::from_millis(800),
         },
     )
     .expect("spawn idle cap server");
@@ -446,7 +448,6 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
     for _ in 0..64 {
         idle_conns.push(std::net::TcpStream::connect(addr).expect("idle connect"));
     }
-    std::thread::sleep(Duration::from_millis(60));
 
     // 65th TCP client is immediately rejected while all 64 slots are busy.
     let mut rejected = std::net::TcpStream::connect(addr).expect("65th connect");
@@ -457,18 +458,181 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
     assert!(matches!(err_msg, Some(ServerMessage::Error { .. })));
     drop(rejected);
 
-    // Wait past client_idle_timeout (250ms) + socket read timeout (500ms); idle slots clear out.
-    std::thread::sleep(Duration::from_millis(950));
+    // Poll up to 3s for idle slots (800ms idle timeout + 500ms read timeout poll) to clear out.
+    let deadline = Instant::now() + Duration::from_secs(3);
     let ep = Endpoint::Tcp {
         host: String::from("127.0.0.1"),
         port: addr.port(),
     };
-    let probe = probe_endpoints(&[ep]).expect("probe succeeds once idle clients expire");
+    let probe = loop {
+        if let Ok(p) = probe_endpoints(std::slice::from_ref(&ep))
+            && p.history_len >= 3
+        {
+            break p;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle TCP clients did not expire and release pool cap within 3s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(probe.history_len >= 3);
 
     drop(idle_conns);
     server.shutdown();
     let _ = accept_h.join();
+}
+
+#[test]
+fn multi_host_manager_handles_extreme_wire_tick_ms_without_panic() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let mut tick_sim = SimCollector::with_scenario(9, SimScenario::MlDataloader);
+    let tick_snap = tick_sim.collect().expect("collect tick snap");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind extreme tick peer");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let server_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None);
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: HostId::new("extreme-tick").expect("id"),
+                    history_len: 0,
+                    history_capacity: 10,
+                    tick_ms: u64::MAX,
+                },
+            );
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Backfill {
+                    frames: Vec::new(),
+                    done: true,
+                },
+            );
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Tick(StreamFrame::Full(Box::new(tick_snap))),
+            );
+            while !stop_thread.load(AtomicOrdering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+
+    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+        label: HostId::new("extreme").expect("id"),
+        endpoints: vec![Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: addr.port(),
+        }],
+    }]);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_backfill = false;
+    let mut got_tick = false;
+    while Instant::now() < deadline && (!got_backfill || !got_tick) {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Backfill { host_idx: 0, .. } => got_backfill = true,
+                PeerUpdate::Tick { host_idx: 0, .. } => got_tick = true,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_backfill, "expected backfill after extreme wire tick_ms");
+    assert!(
+        got_tick,
+        "expected stream_live_ticks to survive tick_ms = u64::MAX without panic"
+    );
+
+    let drop_start = Instant::now();
+    drop(manager);
+    stop.store(true, AtomicOrdering::Release);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(1),
+        "drop stalled after extreme tick_ms"
+    );
+    let _ = server_thread.join();
+}
+
+#[test]
+fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind partial hello peer");
+    let stall_addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let stall_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut waited = Duration::ZERO;
+            while !stop_thread.load(AtomicOrdering::Acquire)
+                && waited < Duration::from_millis(1_200)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                waited += Duration::from_millis(25);
+            }
+            if !stop_thread.load(AtomicOrdering::Acquire) {
+                // Partial 2 bytes of the 4-byte length prefix, stalling mid-header forever.
+                let _ = sock.write_all(&[0_u8, 1_u8]);
+                let _ = sock.flush();
+            }
+            while !stop_thread.load(AtomicOrdering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+
+    let (server, live_addr, accept_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 19, "failover-mid", 5).expect("spawn");
+    let started = Instant::now();
+    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+        label: HostId::new("failover-mid").expect("id"),
+        endpoints: vec![
+            Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: stall_addr.port(),
+            },
+            Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: live_addr.port(),
+            },
+        ],
+    }]);
+
+    let deadline = started + Duration::from_millis(5_500);
+    let mut got_backfill = false;
+    while Instant::now() < deadline && !got_backfill {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Backfill { frames, .. } = upd {
+                assert!(frames.len() >= 5);
+                got_backfill = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        got_backfill,
+        "mid-frame handshake stall failed to respect 3s handshake budget (elapsed {elapsed:?})"
+    );
+
+    drop(manager);
+    stop.store(true, AtomicOrdering::Release);
+    server.shutdown();
+    let _ = accept_h.join();
+    let _ = stall_thread.join();
 }
 
 #[cfg(unix)]
@@ -537,11 +701,20 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
         .serve_unix(&sym_sock)
         .expect("serve via symlink parent");
 
-    // H2: Saturate all 64 TCP slots, then confirm Unix admin stop_local_daemon still succeeds.
+    // H2: Saturate all 64 TCP slots and prove the 65th is rejected before confirming Unix stop works.
     let mut tcp_conns = Vec::with_capacity(64);
     for _ in 0..64 {
         tcp_conns.push(std::net::TcpStream::connect(tcp_addr).expect("saturate tcp"));
     }
+    let mut tcp_65 = std::net::TcpStream::connect(tcp_addr).expect("65th tcp probe");
+    let _ = tcp_65.set_read_timeout(Some(Duration::from_secs(2)));
+    let sat_err = read_frame_bounded::<_, ServerMessage>(&mut tcp_65, Duration::from_secs(2), None)
+        .expect("read tcp saturation error");
+    assert!(
+        matches!(sat_err, Some(ServerMessage::Error { .. })),
+        "expected TCP pool saturation error before Unix stop, got {sat_err:?}"
+    );
+    drop(tcp_65);
     let stopped_pid =
         stop_local_daemon(&sym_sock).expect("unix stop succeeds despite TCP saturation");
     assert_eq!(stopped_pid, std::process::id());
@@ -624,8 +797,20 @@ fn stdio_proxy_flushes_small_frames_and_exits_cleanly_without_spawning() {
     let _ = read_frame_bounded::<_, ServerMessage>(&mut c2_out, Duration::from_secs(3), None)
         .expect("read pong 2");
     drop(c2_out);
-    write_frame(&mut c2_in, &ClientRequest::Ping { nonce: 889 }).expect("trigger broken pipe");
-    let broken_status = broken_child.wait().expect("wait broken child");
+    let broken_deadline = Instant::now() + Duration::from_secs(2);
+    let broken_status = loop {
+        let _ = write_frame(&mut c2_in, &ClientRequest::Ping { nonce: 889 });
+        if let Some(status) = broken_child.try_wait().expect("try_wait broken child") {
+            break Some(status);
+        }
+        if Instant::now() >= broken_deadline {
+            let _ = broken_child.kill();
+            let _ = broken_child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let broken_status = broken_status.expect("barod --stdio did not exit promptly on BrokenPipe");
     assert!(
         broken_status.success(),
         "broken pipe should exit 0, got {broken_status}"
@@ -685,6 +870,156 @@ fn stdio_proxy_blocks_remote_shutdown_request() {
     let probe = probe_endpoints(&[Endpoint::Unix(sock_path.clone())]).expect("daemon still live");
     assert!(probe.history_len >= 3);
 
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-10): Integration test invokes compiled barod --stdio binary to verify concurrent frame atomicity.
+#[allow(clippy::disallowed_types)]
+fn stdio_proxy_keeps_frames_atomic_during_concurrent_shutdown() {
+    use std::process::{Command, Stdio};
+
+    let sock_path = unique_sock_path("sa");
+    let mut sim = SimCollector::with_scenario(14, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(12);
+    let cap = NonZeroUsize::MIN.saturating_add(63);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 25,
+            history_capacity: cap,
+            preseed,
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            client_idle_timeout: Duration::from_secs(10),
+        },
+    )
+    .expect("spawn fast server");
+    let (_tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn barod stdio");
+    let mut child_in = child.stdin.take().expect("stdin");
+    let mut child_out = child.stdout.take().expect("stdout");
+
+    write_frame(
+        &mut child_in,
+        &ClientRequest::Subscribe {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+        },
+    )
+    .expect("write subscribe");
+
+    let writer_h = std::thread::spawn(move || {
+        for _ in 0..5 {
+            write_frame(&mut child_in, &ClientRequest::Shutdown)
+                .expect("write concurrent shutdown");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child_in
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_hello = false;
+    let mut saw_backfill = false;
+    let mut tick_count = 0_usize;
+    let mut error_count = 0_usize;
+    while Instant::now() < deadline
+        && (!saw_hello || !saw_backfill || tick_count < 3 || error_count < 5)
+    {
+        let msg =
+            read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(2), None)
+                .expect("concurrent stdio frame should decode cleanly");
+        match msg {
+            Some(ServerMessage::Hello { .. }) => saw_hello = true,
+            Some(ServerMessage::Backfill { done: true, .. }) => saw_backfill = true,
+            Some(ServerMessage::Tick(_)) => tick_count += 1,
+            Some(ServerMessage::Error { .. }) => error_count += 1,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let child_in = writer_h.join().expect("join shutdown writer");
+    assert!(saw_hello, "missing Hello");
+    assert!(saw_backfill, "missing Backfill");
+    assert!(tick_count >= 3, "expected >=3 ticks, got {tick_count}");
+    assert_eq!(error_count, 5, "expected 5 Shutdown rejections");
+
+    drop(child_out);
+    drop(child_in);
+    let _ = child.wait();
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-10): Integration test invokes compiled barod --stdio binary to verify prompt BrokenPipe exit on Shutdown.
+#[allow(clippy::disallowed_types)]
+fn stdio_proxy_exits_promptly_when_shutdown_hits_broken_pipe() {
+    use std::process::{Command, Stdio};
+
+    let sock_path = unique_sock_path("bp");
+    let (server, _tcp_addr, tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 16, "stdio-bp", 3).expect("spawn");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    let mut idle_child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn idle barod stdio");
+    let mut idle_in = idle_child.stdin.take().expect("idle stdin");
+    let mut idle_out = idle_child.stdout.take().expect("idle stdout");
+    write_frame(&mut idle_in, &ClientRequest::Ping { nonce: 99 }).expect("ping idle proxy");
+    let pong = read_frame_bounded::<_, ServerMessage>(&mut idle_out, Duration::from_secs(2), None)
+        .expect("read pong");
+    assert!(matches!(pong, Some(ServerMessage::Pong { nonce: 99, .. })));
+
+    drop(idle_out);
+    let exit_deadline = Instant::now() + Duration::from_secs(2);
+    let exited = loop {
+        let _ = write_frame(&mut idle_in, &ClientRequest::Shutdown);
+        if let Some(status) = idle_child.try_wait().expect("try_wait idle child") {
+            break Some(status);
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = idle_child.kill();
+            let _ = idle_child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let status =
+        exited.expect("barod --stdio did not exit promptly after Shutdown write hit BrokenPipe");
+    assert!(
+        status.success(),
+        "Shutdown BrokenPipe should exit 0, got {status}"
+    );
+
+    drop(idle_in);
     server.shutdown();
     let _ = unix_h.join();
     let _ = tcp_h.join();

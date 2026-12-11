@@ -27,6 +27,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const MID_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_LIVE_IDLE_TIMEOUT_MS: u64 = 15_000;
+const MAX_LIVE_IDLE_TIMEOUT_MS: u64 = 300_000;
 
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -47,16 +49,114 @@ pub enum BarodStream {
 pub struct SshStream {
     child: ChildSlot,
     stdin: ChildStdin,
-    stdout: ChildStdout,
+    rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    read_timeout: Mutex<Option<Duration>>,
+    reader_handle: Option<JoinHandle<()>>,
+}
+
+impl SshStream {
+    fn new(child: ChildSlot, stdin: ChildStdin, mut stdout: ChildStdout) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(32);
+        let reader_handle = thread::Builder::new()
+            .name(String::from("barod-ssh-stdout"))
+            .spawn(move || {
+                let mut buf = [0_u8; 16_384];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let Some(slice) = buf.get(..n) else {
+                                break;
+                            };
+                            if tx.send(Ok(slice.to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            child,
+            stdin,
+            rx: Some(rx),
+            pending: Vec::new(),
+            pending_pos: 0,
+            read_timeout: Mutex::new(None),
+            reader_handle: Some(reader_handle),
+        })
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        if let Some(remaining) = self.pending.get(self.pending_pos..)
+            && !remaining.is_empty()
+        {
+            let count = buf.len().min(remaining.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..count), remaining.get(..count)) {
+                dst.copy_from_slice(src);
+                self.pending_pos += count;
+                if self.pending_pos >= self.pending.len() {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                }
+                return Ok(count);
+            }
+        }
+
+        let Some(rx) = self.rx.as_ref() else {
+            return Ok(0);
+        };
+        let timeout = *match self.read_timeout.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let recv_res = match timeout {
+            Some(dur) => rx.recv_timeout(dur),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match recv_res {
+            Ok(Ok(chunk)) => {
+                if chunk.is_empty() {
+                    return Ok(0);
+                }
+                let count = buf.len().min(chunk.len());
+                let (Some(dst), Some(src)) = (buf.get_mut(..count), chunk.get(..count)) else {
+                    return Ok(0);
+                };
+                dst.copy_from_slice(src);
+                if count < chunk.len() {
+                    self.pending = chunk;
+                    self.pending_pos = count;
+                }
+                Ok(count)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "ssh stream read timed out",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+        }
+    }
 }
 
 impl Drop for SshStream {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        drop(self.rx.take());
+        kill_child_slot(&self.child);
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -67,7 +167,7 @@ impl Read for BarodStream {
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
-            Self::Ssh(s) => s.stdout.read(buf),
+            Self::Ssh(s) => s.read_chunk(buf),
         }
     }
 }
@@ -98,7 +198,14 @@ impl BarodStream {
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(timeout),
             Self::Tcp(s) => s.set_read_timeout(timeout),
-            Self::Ssh(_) => Ok(()),
+            Self::Ssh(s) => {
+                let mut guard = match s.read_timeout.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *guard = timeout;
+                Ok(())
+            }
         }
     }
 
@@ -210,14 +317,14 @@ fn connect_ssh(
         }
     }
 
-    Ok((
-        BarodStream::Ssh(SshStream {
-            child: slot,
-            stdin,
-            stdout,
-        }),
-        String::from("ssh"),
-    ))
+    let ssh_stream = match SshStream::new(Arc::clone(&slot), stdin, stdout) {
+        Ok(stream) => stream,
+        Err(err) => {
+            kill_child_slot(&slot);
+            return Err(err);
+        }
+    };
+    Ok((BarodStream::Ssh(ssh_stream), String::from("ssh")))
 }
 
 fn kill_child_slot(slot: &ChildSlot) {
@@ -1142,8 +1249,8 @@ fn stream_endpoint(
     let mut decoder = DeltaDecoder::new();
     let mut batch = Vec::new();
     loop {
-        let bf_deadline = Instant::now() + MID_FRAME_TIMEOUT;
-        match read_msg_with_deadline(stream, ctx.shutdown, Some(bf_deadline)) {
+        let bf_deadline = Instant::now().checked_add(MID_FRAME_TIMEOUT);
+        match read_msg_with_deadline(stream, ctx.shutdown, bf_deadline) {
             Err(err) => return StreamOutcome::Disconnected(err),
             Ok(None) => {
                 return StreamOutcome::Disconnected(CollectError::Io(String::from(
@@ -1194,6 +1301,14 @@ fn stream_endpoint(
     stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts, tick_ms)
 }
 
+fn live_idle_timeout_for(tick_ms: u64) -> Duration {
+    Duration::from_millis(
+        tick_ms
+            .saturating_mul(5)
+            .clamp(MIN_LIVE_IDLE_TIMEOUT_MS, MAX_LIVE_IDLE_TIMEOUT_MS),
+    )
+}
+
 fn stream_live_ticks(
     ctx: &StreamCtx<'_>,
     stream: &mut BarodStream,
@@ -1202,10 +1317,10 @@ fn stream_live_ticks(
     last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
 ) -> StreamOutcome {
-    let live_idle_timeout = Duration::from_millis(tick_ms.saturating_mul(5).max(15_000));
+    let live_idle_timeout = live_idle_timeout_for(tick_ms);
     while !ctx.shutdown.load(Ordering::Acquire) {
-        let dl = Instant::now() + live_idle_timeout;
-        let msg = match read_msg_with_deadline(stream, ctx.shutdown, Some(dl)) {
+        let dl = Instant::now().checked_add(live_idle_timeout);
+        let msg = match read_msg_with_deadline(stream, ctx.shutdown, dl) {
             Ok(Some(msg)) => msg,
             Ok(None) => {
                 return StreamOutcome::Disconnected(CollectError::Io(String::from(
@@ -1251,8 +1366,8 @@ fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
 ) -> Result<u64, CollectError> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let Some(msg) = read_msg_with_deadline(stream, shutdown, Some(deadline))? else {
+    let deadline = Instant::now().checked_add(HANDSHAKE_TIMEOUT);
+    let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };
     match msg {
@@ -1279,7 +1394,19 @@ fn read_msg_with_deadline(
     deadline: Option<Instant>,
 ) -> Result<Option<ServerMessage>, CollectError> {
     while !shutdown.load(Ordering::Acquire) {
-        match read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, Some(shutdown)) {
+        let mid_timeout = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+                MID_FRAME_TIMEOUT.min(remaining)
+            }
+            None => MID_FRAME_TIMEOUT,
+        };
+        match read_frame_bounded::<_, ServerMessage>(stream, mid_timeout, Some(shutdown)) {
             Ok(msg) => return Ok(msg),
             Err(ProtocolError::TimedOut) => {
                 if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -1304,10 +1431,21 @@ fn sleep_with_stop(duration: Duration, shutdown: &AtomicBool) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_idle_timeout_clamps_extreme_wire_values() {
+        assert_eq!(live_idle_timeout_for(0), Duration::from_secs(15));
+        assert_eq!(live_idle_timeout_for(1_000), Duration::from_secs(15));
+        assert_eq!(live_idle_timeout_for(10_000), Duration::from_secs(50));
+        let max_timeout = live_idle_timeout_for(u64::MAX);
+        assert_eq!(max_timeout, Duration::from_secs(300));
+        assert!(Instant::now().checked_add(max_timeout).is_some());
+    }
+
+    #[cfg(unix)]
     #[test]
     // REASON(2026-12-10): Unit test verifies ChildRegistry kill-before-join teardown against a hanging child process.
     #[allow(clippy::disallowed_types)]
@@ -1327,11 +1465,9 @@ mod tests {
             list.push(Arc::clone(&slot));
         }
 
-        let mut ssh_stream = BarodStream::Ssh(SshStream {
-            child: slot,
-            stdin,
-            stdout,
-        });
+        let mut ssh_stream = BarodStream::Ssh(
+            SshStream::new(slot, stdin, stdout).expect("create ssh stream wrapper"),
+        );
         let handle = thread::spawn(move || {
             let mut buf = [0_u8; 8];
             let _ = ssh_stream.read(&mut buf);
@@ -1352,5 +1488,46 @@ mod tests {
             "MultiHostManager::drop stalled for {:?} with hanging child",
             t0.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-10): Unit test verifies SshStream read_timeout and deadline enforcement against a hanging child process.
+    #[allow(clippy::disallowed_types)]
+    fn ssh_stream_honors_read_timeout_and_deadline_when_child_hangs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let slot = Arc::new(Mutex::new(Some(child)));
+
+        let mut ssh_stream = BarodStream::Ssh(
+            SshStream::new(slot, stdin, stdout).expect("create ssh stream wrapper"),
+        );
+        ssh_stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set read timeout");
+
+        let t0 = Instant::now();
+        let res = read_msg_with_deadline(
+            &mut ssh_stream,
+            &AtomicBool::new(false),
+            Instant::now().checked_add(Duration::from_millis(350)),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(res, Err(CollectError::Io(_))),
+            "expected Io timeout error, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "timed out SSH deadline took too long: {elapsed:?}"
+        );
+        drop(ssh_stream);
     }
 }

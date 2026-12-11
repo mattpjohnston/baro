@@ -316,6 +316,13 @@ fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                ) => {}
             Err(_) => break,
         }
     }
@@ -361,6 +368,14 @@ fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
 
 #[cfg(unix)]
 fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
+    prepare_unix_socket_path_with_default(path, default_socket_path().parent())
+}
+
+#[cfg(unix)]
+fn prepare_unix_socket_path_with_default(
+    path: &Path,
+    default_parent: Option<&Path>,
+) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -372,13 +387,13 @@ fn prepare_unix_socket_path(path: &Path) -> io::Result<()> {
                         format!("socket parent is not a directory: {}", parent.display()),
                     ));
                 }
-                if default_socket_path().parent() == Some(parent) {
+                if default_parent == Some(parent) {
                     let sym = fs::symlink_metadata(parent)?;
                     if !sym.file_type().is_dir() || (sym.permissions().mode() & 0o077) != 0 {
                         return Err(io::Error::new(
                             ErrorKind::PermissionDenied,
                             format!(
-                                "unsafe ownership or permissions on socket directory: {}",
+                                "unsafe file type or permissions on socket directory: {}",
                                 parent.display()
                             ),
                         ));
@@ -426,6 +441,13 @@ fn accept_unix_loop(listener: &UnixListener, shared: &Arc<DaemonShared>) {
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                ) => {}
             Err(_) => break,
         }
     }
@@ -666,24 +688,33 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
         .spawn(move || {
             use baro_core::protocol::read_frame;
             let mut stdin = io::stdin().lock();
+            let mut stdout_broken = false;
             while let Ok(Some(req)) = read_frame::<_, ClientRequest>(&mut stdin) {
                 if matches!(req, ClientRequest::Shutdown) {
                     let _guard = in_stdout_lock.lock();
                     let mut stdout = io::stdout().lock();
-                    let _ = write_frame(
+                    let write_res = write_frame(
                         &mut stdout,
                         &ServerMessage::Error {
                             message: String::from("shutdown is disabled over stdio proxy"),
                         },
                     );
-                    let _ = stdout.flush();
+                    if write_res.is_err() {
+                        stdout_broken = true;
+                        break;
+                    }
                     continue;
                 }
                 if write_frame(&mut write_sock, &req).is_err() {
                     break;
                 }
             }
-            let _ = write_sock.shutdown(std::net::Shutdown::Write);
+            let shutdown_mode = if stdout_broken {
+                std::net::Shutdown::Both
+            } else {
+                std::net::Shutdown::Write
+            };
+            let _ = write_sock.shutdown(shutdown_mode);
         })?;
 
     while let Some((header, payload)) = read_raw_frame(&mut read_sock)? {
@@ -767,5 +798,41 @@ fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {
         let chunk = step.min(duration.saturating_sub(elapsed));
         thread::sleep(chunk);
         elapsed += chunk;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_socket_parent_rejects_broad_mode_and_symlink_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("b_def_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let broad_dir = base.join("broad");
+        fs::create_dir_all(&broad_dir).expect("create broad dir");
+        fs::set_permissions(&broad_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let broad_err =
+            prepare_unix_socket_path_with_default(&broad_dir.join("b.sock"), Some(&broad_dir))
+                .expect_err("broad default socket parent must fail");
+        assert_eq!(broad_err.kind(), ErrorKind::PermissionDenied);
+
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        let sym_dir = base.join("sym");
+        symlink(&real_dir, &sym_dir).expect("create symlink parent");
+        let sym_err =
+            prepare_unix_socket_path_with_default(&sym_dir.join("b.sock"), Some(&sym_dir))
+                .expect_err("symlinked default socket parent must fail");
+        assert_eq!(sym_err.kind(), ErrorKind::PermissionDenied);
+
+        prepare_unix_socket_path_with_default(&real_dir.join("b.sock"), Some(&real_dir))
+            .expect("private directory default socket parent should succeed");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
