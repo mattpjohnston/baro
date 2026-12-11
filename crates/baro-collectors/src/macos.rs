@@ -569,7 +569,7 @@ fn build_proc_sample(
     raw: &MacosProcRaw,
     live_keys: &mut HashSet<ProcKey>,
 ) -> Option<ProcessSample> {
-    let pid = Pid::new(raw.pid).ok()?;
+    let pid = Pid::new(raw.pid)?;
     let key: ProcKey = (raw.pid, raw.start_tvsec, raw.start_tvusec);
     let _ = live_keys.insert(key);
 

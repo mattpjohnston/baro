@@ -141,7 +141,7 @@ unsafe extern "C" {
     ) -> KernReturn;
 }
 
-/// Owned CoreFoundation reference released automatically on drop.
+/// Owned `CoreFoundation` reference released automatically on drop.
 struct CfRef(NonNull<c_void>);
 
 impl CfRef {
@@ -170,7 +170,7 @@ impl Drop for CfRef {
     }
 }
 
-/// Owned IOKit registry/iterator handle released via `IOObjectRelease`.
+/// Owned `IOKit` registry/iterator handle released via `IOObjectRelease`.
 struct IoObject(IoObjectT);
 
 impl IoObject {
@@ -188,7 +188,7 @@ impl Drop for IoObject {
     }
 }
 
-/// Owned IOKit service connection closed via `IOServiceClose`.
+/// Owned `IOKit` service connection closed via `IOServiceClose`.
 #[derive(Debug)]
 struct IoConnect(IoConnectT);
 
@@ -303,7 +303,7 @@ fn cf_to_string(ptr: CfTypeRef) -> Option<String> {
             unsafe { CFStringGetMaximumSizeForEncoding(char_len, K_CF_STRING_ENCODING_UTF8) };
         let cap = usize::try_from(max_bytes.saturating_add(1)).ok()?.min(8192);
         let buf_len = isize::try_from(cap).ok()?;
-        let mut buf = vec![0_i8; cap];
+        let mut buf: Vec<c_char> = vec![0; cap];
         // SAFETY: `buf` has `buf_len` writable bytes for `CFStringGetCString`.
         let ok = unsafe {
             CFStringGetCString(ptr, buf.as_mut_ptr(), buf_len, K_CF_STRING_ENCODING_UTF8)
@@ -415,7 +415,7 @@ fn c_char_slice_to_string(buf: &[c_char]) -> String {
 
 /// Returns host name reported by POSIX `gethostname`.
 pub(crate) fn hostname() -> Option<String> {
-    let mut buf = [0_c_char; 256];
+    let mut buf: [c_char; 256] = [0; 256];
     // SAFETY: `buf` provides 256 writable bytes for `gethostname`.
     let ret = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
     if ret != 0 {
@@ -638,7 +638,7 @@ pub(crate) fn read_cpu_ticks(host: &MachHostPort) -> Result<Vec<MacosCpuTicksRaw
     let vm_size = count_usize.saturating_mul(mem::size_of::<libc::integer_t>());
     // SAFETY: Matches the Mach VM region allocated by `host_processor_info`.
     unsafe {
-        let _ = libc::vm_deallocate(mach_task_self_, info_ptr as libc::vm_address_t, vm_size);
+        let _ = libc::vm_deallocate(mach_task_self_, info_ptr.addr(), vm_size);
     }
     out
 }
@@ -785,7 +785,7 @@ pub(crate) struct MacosBlockDevRaw {
     pub(crate) total_time_ns: u64,
 }
 
-/// Enumerates `IOBlockStorageDriver` entries via IOKit without spawning subprocesses.
+/// Enumerates `IOBlockStorageDriver` entries via `IOKit` without spawning subprocesses.
 pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
     let mut devs = Vec::new();
     // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
@@ -1079,7 +1079,11 @@ pub(crate) fn read_proc_sample(pid: i32) -> Option<MacosProcRaw> {
         let ru = unsafe { rusage.assume_init() };
         (
             ru.ri_user_time.saturating_add(ru.ri_system_time),
-            ru.ri_phys_footprint.max(ru.ri_resident_size),
+            if ru.ri_phys_footprint > 0 {
+                ru.ri_phys_footprint
+            } else {
+                ru.ri_resident_size
+            },
             Some(
                 ru.ri_diskio_bytesread
                     .saturating_add(ru.ri_diskio_byteswritten),
@@ -1291,6 +1295,14 @@ impl IoReportSampler {
     }
 
     pub(crate) fn sample_watts(&mut self, now: Instant) -> (Option<f32>, Option<f32>) {
+        if self
+            .prev_sample
+            .as_ref()
+            .is_some_and(|(_, prev_at)| now.duration_since(*prev_at).as_secs_f64() <= 0.005)
+        {
+            return (None, None);
+        }
+
         // SAFETY: `self.sub` and `self.subbed` remain valid owned CF objects for `self`'s lifetime.
         let cur_raw = unsafe {
             (self.create_samples)(self.sub.as_ptr(), self.subbed.as_mut_ptr(), ptr::null())
@@ -1538,21 +1550,21 @@ impl HidTempSampler {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SmcKeyDataVers {
-    major: u8,
-    minor: u8,
-    build: u8,
-    reserved: u8,
-    release: u16,
+    _major: u8,
+    _minor: u8,
+    _build: u8,
+    _reserved: u8,
+    _release: u16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SmcKeyDataPLimitData {
-    version: u16,
-    length: u16,
-    cpu_p_limit: u32,
-    gpu_p_limit: u32,
-    mem_p_limit: u32,
+    _version: u16,
+    _length: u16,
+    _cpu_p_limit: u32,
+    _gpu_p_limit: u32,
+    _mem_p_limit: u32,
 }
 
 #[repr(C)]
@@ -1560,20 +1572,20 @@ struct SmcKeyDataPLimitData {
 struct SmcKeyDataKeyInfo {
     data_size: u32,
     data_type: u32,
-    data_attributes: u8,
+    _data_attributes: u8,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SmcKeyData {
     key: u32,
-    vers: SmcKeyDataVers,
-    p_limit_data: SmcKeyDataPLimitData,
+    _vers: SmcKeyDataVers,
+    _p_limit_data: SmcKeyDataPLimitData,
     key_info: SmcKeyDataKeyInfo,
     result: u8,
-    status: u8,
+    _status: u8,
     data8: u8,
-    data32: u32,
+    _data32: u32,
     bytes: [u8; 32],
 }
 
