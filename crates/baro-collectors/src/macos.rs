@@ -224,17 +224,17 @@ impl MacosCollector {
             None
         };
 
-        let want_cpu = temps.cpu_celsius.is_none();
-        let want_gpu = temps.gpu_celsius.is_none();
-        if want_cpu || want_gpu {
+        let missing_cpu = temps.cpu_celsius.is_none();
+        let need_gpu = temps.gpu_celsius.is_none();
+        if missing_cpu || need_gpu {
             let hid = self
                 .hid_temps
                 .get_mut_or_init(HidTempSampler::try_new)
-                .map_or_default(|sampler| sampler.sample_temps(want_cpu, want_gpu));
-            if want_cpu {
+                .map_or_default(|sampler| sampler.sample_temps(missing_cpu, need_gpu));
+            if missing_cpu {
                 temps.cpu_celsius = hid.cpu_celsius;
             }
-            if want_gpu {
+            if need_gpu {
                 temps.gpu_celsius = hid.gpu_celsius;
                 temps.gpu_junction = hid.gpu_junction;
             }
