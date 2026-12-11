@@ -1498,9 +1498,8 @@ impl IoReportSampler {
             let Some(name) = cf_to_string(name_ptr) else {
                 continue;
             };
-            let target = match classify_energy_channel(&name) {
-                Some(kind) => kind,
-                None => continue,
+            let Some(target) = classify_energy_channel(&name) else {
+                continue;
             };
             // SAFETY: `chan` is a verified `IOReport` channel dictionary.
             if unsafe { (self.channel_format)(chan) } != K_IOREPORT_FORMAT_SIMPLE {
