@@ -1059,8 +1059,13 @@ mod tests {
 
         let mut calls = 0_u32;
         let (samples, run_queue_len) =
-            collect_macos_processes_with(&mut ctx, &[4242, 4242, 0, -1], |pid, _, _| {
+            collect_macos_processes_with(&mut ctx, &[4242, 4242, 4243, 0, -1], |pid, _, _| {
                 calls = calls.saturating_add(1);
+                if pid == 4243 {
+                    let mut rejected = MacosProcRaw::with_test_data(0, "invalid", Some(100));
+                    rejected.runnable_threads = 5;
+                    return Some(rejected);
+                }
                 let mut raw =
                     MacosProcRaw::with_test_data(u32::try_from(pid).ok()?, "worker", Some(100));
                 raw.start_tvsec = u64::from(calls) * 1000;
@@ -1068,7 +1073,7 @@ mod tests {
                 Some(raw)
             });
 
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 2);
         assert_eq!(samples.len(), 1);
         assert_eq!(run_queue_len, 3);
     }

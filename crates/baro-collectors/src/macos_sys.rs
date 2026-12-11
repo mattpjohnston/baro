@@ -376,9 +376,11 @@ fn cf_dict_str(dict: CfDictionaryRef, key: &str) -> Option<String> {
     cf_dict_get(dict, key).and_then(cf_to_string)
 }
 
-fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
-    let val = cf_dict_get(dict, key)?;
-    // SAFETY: `val` is a non-null `CFTypeRef` from `dict`.
+fn cf_number_to_u64(val: CfTypeRef) -> Option<u64> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null `CFTypeRef`.
     if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
     }
@@ -398,13 +400,20 @@ fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
     None
 }
 
+fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
+    cf_dict_get(dict, key).and_then(cf_number_to_u64)
+}
+
 fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
-    if let Some(num) = cf_dict_u64(dict, key) {
-        return Some(num);
-    }
     let val = cf_dict_get(dict, key)?;
     // SAFETY: `val` is a non-null `CFTypeRef` from `dict`.
-    if unsafe { CFGetTypeID(val) != CFDataGetTypeID() } {
+    let type_id = unsafe { CFGetTypeID(val) };
+    // SAFETY: `CFNumberGetTypeID` returns a process-constant type tag.
+    if type_id == unsafe { CFNumberGetTypeID() } {
+        return cf_number_to_u64(val);
+    }
+    // SAFETY: `CFDataGetTypeID` returns a process-constant type tag.
+    if type_id != unsafe { CFDataGetTypeID() } {
         return None;
     }
     // SAFETY: Verified `val` is a `CFDataRef`.
