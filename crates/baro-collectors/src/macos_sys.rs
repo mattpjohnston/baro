@@ -1555,6 +1555,7 @@ impl IoReportSampler {
             (self.create_samples)(self.sub.as_ptr(), self.subbed.as_mut_ptr(), ptr::null())
         };
         let Some(cur) = CfRef::from_owned(cur_raw) else {
+            self.cpu_energy_state.record_sample(None);
             return MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
@@ -1577,6 +1578,7 @@ impl IoReportSampler {
         self.prev_sample = Some((cur, now));
 
         let Some(delta_dict) = CfRef::from_owned(delta_raw) else {
+            self.cpu_energy_state.record_sample(None);
             return MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
