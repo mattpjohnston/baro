@@ -61,6 +61,7 @@ Like Rex, `baro` treats localhost and remote machines identically through a unif
   - *Tailscale / QUIC + mTLS mesh:* Built-in node lifecycle (`baro server tailscale on|pair|login` with QR pairing or `--auth-key-file`), roaming smoothly across laptop sleep/wake.
 - **Delta framing & zero-gap backfill:** Streams compact binary deltas (`postcard` / `rkyv`) at **~1–3 KB/s steady-state per peer at 1 Hz** (~600 KB–2 MB RAM per peer locally). Reconnecting clients send `RequestBackfill { since_ts }` so the Pressure Ribbon stays continuous across sleep/wake.
 - **Self-documenting RPC, NDJSON events & safety policy:** `barod` exposes dynamic schemas (`baro api`), line-flushed anomaly events (`pressure_entered`, `dataloader_starved`, `cpu_bound_stutter`, `oom_risk`, `throttle_started`), and an explicit **`baro server policy`** safety boundary where remote peer streams are **read-only telemetry by default** (`allow_remote_signals = false` unless explicitly opted in).
+- **Rex-style automatic updates, channels & rolling compatibility:** Supports three release channels (`stable`, `preview`, `snapshot`) and configurable client automation (`notify`, `download`, `install`) switchable via GUI Settings, Command Palette, `config.toml`, or CLI (`baro update`). Clients display a calm, non-modal update indicator when a verified build is ready for one-click restart and relaunch (Sparkle on macOS; Ed25519-signed atomic self-update on Linux and Windows). Idempotent `install.sh --channel ...` (Linux/macOS), `install.ps1` / WinGet (Windows), native packages, and `baro server update [ssh://HOST]` upgrade and auto-restart `barod` (`systemd` / `launchd`) while checkpointing and reloading the recent `HistoryStore` ring (`0o600`) for gapless Pressure Ribbons. Clients and peers negotiate protocol revision ranges (`min_protocol_version..=max_protocol_version`) on `Hello` so rolling updates never drop active streams.
 
 ### CLI & Control Surface (Rex-Inspired Grammar)
 
@@ -69,7 +70,8 @@ baro                              # Open TUI on localhost (--autostart barod if 
 baro gui                          # Open native 120 fps GPUI desktop app
 baro -S linux-ml                  # Open TUI focused directly on peer host linux-ml
 baro hosts [list|add|edit|remove|check]
-baro server [start|stop|status|install|uninstall|tailscale|policy|logs]
+baro server [start|stop|status|update|install|uninstall|tailscale|policy|logs]
+baro update [check|apply|channel|automation] # Manage release channels and signed self-updates
 baro api [list|describe|call]     # Self-documenting server RPC introspection
 baro events [--json] [-S HOST]    # Line-buffered NDJSON anomaly & state stream
 baro actions [--json]             # Unified server + client action catalog
@@ -120,6 +122,12 @@ A system monitor must never measurably perturb the workloads it observes:
 - Implement `barod` delta streaming + `RequestBackfill` over SSH stdio (`barod --stdio`) and Tailscale/QUIC, wiring live peer background streams into the GUI left rail and TUI host switcher.
 - **Verification:** Test on Windows gaming PC during live DirectX/Vulkan workloads and Linux during live Vulkan/Steam play; stream `linux-ml` + `win-gaming` + `mbp-m4` simultaneously into any host UI and confirm `< 8 ms` instant host switching and zero-gap reconnect backfill.
 
+### M5 — Rex-Style Automatic Updates, Channels & Packaging
+- Publish signed multi-channel builds (`stable`, `preview`, `snapshot`) with Ed25519 manifest verification and SHA-256 checksums across Linux, macOS, and Windows.
+- Implement client update automation (`notify` | `download` | `install`), channel switching (`client.update.set_channel` / `client.update.set_automation` / `baro update`), calm non-modal in-app update badge + one-click relaunch (Sparkle on macOS, atomic binary swap on Linux/Windows).
+- Add protocol revision range negotiation (`min..=max`) on `Hello`, `HistoryStore` checkpoint/reload across `barod` upgrade restarts (`0o600`), idempotent `install.sh` / `install.ps1` installers, native package recipes, and `baro server update [ssh://HOST]`.
+- **Verification:** Run an end-to-end signed staging update across channels (`snapshot` -> `preview` -> `stable`), verify a newer client streaming cleanly from an older `barod` peer during a rolling upgrade, and confirm daemon upgrade restart preserves continuous Pressure Ribbon history.
+
 ---
 
 ## 4. Key Technical Risks & Mitigations
@@ -131,3 +139,4 @@ A system monitor must never measurably perturb the workloads it observes:
 | **Linux & Windows external frame-pacing provider availability** | Games launched without `baro-frame-layer` on Linux or `PresentMonService` on Windows lack external present events | Dynamically probe `PresentMonAPI2Loader.dll` (falling back to DXGI/`D3DKMT` + `nvml-wrapper` on Windows) and the opt-in Linux present-timing shm/pipe (falling back to DRM `fdinfo` + calm `"Waiting for active frame stream"` status row when absent). |
 | **Click-through overlay differences across compositors** | Wayland compositors without `zwlr_layer_shell_v1` restrict positioning and click-through input masks | Detect compositor capability at runtime: use layer-shell empty input region on Wayland (`zwlr_layer_shell_v1`), XShape + `_NET_WM_STATE_ABOVE` on X11, `NSPanel` (`ignoresMouseEvents`) on macOS, and `WS_EX_TRANSPARENT \| WS_EX_TOPMOST` on Windows, falling back to non-activating floating mode when compositors disallow click-through. |
 | **Multi-platform build dependencies** | Compiling OS-specific FFI (`IOReport`, `PresentMon`, `drm`, `wayland-client`) breaking cross-platform builds | Strictly gate each backend module with `#[cfg(target_os = "...")]` and zero compile-time C SDK links for optional vendor libraries (always dynamic `libloading`). |
+| **Self-update security, locked Windows binaries & version skew** | Compromised artifacts, Windows refusing in-place overwrite of running `.exe`, or mismatched client/daemon versions dropping peer streams | Enforce Ed25519 signature + SHA-256 verification before staging; use Sparkle on macOS and rename-swap with `.old` cleanup on Windows; negotiate compatible protocol revision ranges (`min..=max`) on `Hello` during rolling upgrades. |
