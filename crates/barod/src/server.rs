@@ -25,7 +25,7 @@ use baro_core::types::{HostId, SystemSnapshot};
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
 
-const MAX_TCP_CLIENTS: usize = 64;
+const DEFAULT_MAX_TCP_CLIENTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 const MAX_UNIX_CLIENTS: usize = 32;
 const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,7 +39,7 @@ pub struct DaemonConfig {
     pub preseed: Vec<SystemSnapshot>,
     pub max_backfill_batch_bytes: usize,
     pub client_idle_timeout: Duration,
-    pub max_tcp_clients: usize,
+    pub max_tcp_clients: NonZeroUsize,
 }
 
 impl Default for DaemonConfig {
@@ -50,7 +50,7 @@ impl Default for DaemonConfig {
             preseed: Vec::new(),
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
-            max_tcp_clients: MAX_TCP_CLIENTS,
+            max_tcp_clients: DEFAULT_MAX_TCP_CLIENTS,
         }
     }
 }
@@ -154,7 +154,7 @@ impl DaemonServer {
             tick_ms,
             max_backfill_batch_bytes: config.max_backfill_batch_bytes,
             client_idle_timeout: config.client_idle_timeout,
-            max_tcp_clients: config.max_tcp_clients.max(1),
+            max_tcp_clients: config.max_tcp_clients.get(),
         });
 
         let thread_shared = Arc::clone(&shared);

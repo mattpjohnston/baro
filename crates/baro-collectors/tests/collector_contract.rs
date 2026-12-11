@@ -1,7 +1,8 @@
 use baro_collectors::parsers::{
-    MacosEnergyChannel, MacosTempKind, classify_macos_energy_channel, classify_macos_temp_sensor,
-    compute_macos_memory_breakdown, compute_macos_memory_pressure, decode_smc_value,
-    ioreport_energy_to_watts, is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct,
+    MacosCpuEnergyState, MacosEnergyChannel, MacosSmcPowerDomain, MacosTempKind,
+    classify_macos_energy_channel, classify_macos_temp_sensor, compute_macos_memory_breakdown,
+    compute_macos_memory_pressure, decode_smc_value, ioreport_energy_to_watts,
+    is_supported_smc_data_type, is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct,
     parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
     parse_kern_procargs2, parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io,
     parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs, resolve_macos_cpu_power_w,
@@ -555,18 +556,118 @@ fn macos_energy_channel_classification_handles_single_and_multidie_names() {
 
 #[test]
 fn macos_cpu_power_resolution_falls_back_when_ioreport_is_frozen_zero() {
-    let live = resolve_macos_cpu_power_w(Some(8.5), true, Some(12.0));
+    let live = resolve_macos_cpu_power_w(
+        Some(8.5),
+        true,
+        Some(2.0),
+        Some((12.0, MacosSmcPowerDomain::PackageSoc)),
+    );
     assert!(live.is_some_and(|w| (w - 8.5).abs() < 1e-5));
 
-    let brief_zero_when_alive = resolve_macos_cpu_power_w(Some(0.0), true, Some(12.0));
+    let brief_zero_when_alive = resolve_macos_cpu_power_w(
+        Some(0.0),
+        true,
+        Some(3.0),
+        Some((12.0, MacosSmcPowerDomain::PackageSoc)),
+    );
     assert!(brief_zero_when_alive.is_some_and(|w| w.abs() < 1e-5));
 
-    let frozen_zero_with_smc = resolve_macos_cpu_power_w(Some(0.0), false, Some(4.2));
-    assert!(frozen_zero_with_smc.is_some_and(|w| (w - 4.2).abs() < 1e-5));
+    let neg_zero_normalized = resolve_macos_cpu_power_w(
+        Some(-0.0),
+        true,
+        None,
+        Some((12.0, MacosSmcPowerDomain::CpuOnly)),
+    );
+    assert!(neg_zero_normalized.is_some_and(|w| w.abs() < 1e-5 && !w.is_sign_negative()));
 
-    assert!(resolve_macos_cpu_power_w(Some(0.0), false, None).is_none());
-    assert!(resolve_macos_cpu_power_w(None, false, Some(f32::NAN)).is_none());
-    assert!(resolve_macos_cpu_power_w(None, false, Some(0.0)).is_none());
+    let neg_rejected_to_cpu_only = resolve_macos_cpu_power_w(
+        Some(-1.5),
+        true,
+        Some(4.0),
+        Some((6.5, MacosSmcPowerDomain::CpuOnly)),
+    );
+    assert!(neg_rejected_to_cpu_only.is_some_and(|w| (w - 6.5).abs() < 1e-5));
+
+    let package_soc_subtracts_gpu = resolve_macos_cpu_power_w(
+        Some(0.0),
+        false,
+        Some(25.0),
+        Some((28.0, MacosSmcPowerDomain::PackageSoc)),
+    );
+    assert!(package_soc_subtracts_gpu.is_some_and(|w| (w - 3.0).abs() < 1e-5));
+
+    let package_soc_clamps_to_pos_zero = resolve_macos_cpu_power_w(
+        Some(0.0),
+        false,
+        Some(30.0),
+        Some((28.0, MacosSmcPowerDomain::PackageSoc)),
+    );
+    assert!(
+        package_soc_clamps_to_pos_zero.is_some_and(|w| w.abs() < 1e-5 && !w.is_sign_negative())
+    );
+
+    let package_soc_ignores_bad_gpu = resolve_macos_cpu_power_w(
+        None,
+        true,
+        Some(-2.0),
+        Some((4.2, MacosSmcPowerDomain::PackageSoc)),
+    );
+    assert!(package_soc_ignores_bad_gpu.is_some_and(|w| (w - 4.2).abs() < 1e-5));
+
+    assert!(
+        resolve_macos_cpu_power_w(
+            Some(f32::NAN),
+            true,
+            None,
+            Some((4.2, MacosSmcPowerDomain::CpuOnly)),
+        )
+        .is_some_and(|w| (w - 4.2).abs() < 1e-5)
+    );
+    assert!(resolve_macos_cpu_power_w(Some(0.0), false, Some(1.0), None).is_none());
+    assert!(
+        resolve_macos_cpu_power_w(
+            None,
+            false,
+            None,
+            Some((f32::INFINITY, MacosSmcPowerDomain::CpuOnly)),
+        )
+        .is_none()
+    );
+    assert!(
+        resolve_macos_cpu_power_w(None, false, None, Some((0.0, MacosSmcPowerDomain::CpuOnly)),)
+            .is_none()
+    );
+}
+
+#[test]
+fn macos_cpu_energy_state_recovers_after_three_consecutive_zeros() {
+    let mut state = MacosCpuEnergyState::default();
+    assert!(!state.is_alive());
+
+    // Permanently frozen zeros and non-finite +inf never latch alive.
+    state.record_sample(Some(0.0));
+    state.record_sample(Some(f32::INFINITY));
+    assert!(!state.is_alive());
+
+    // Live positive reading latches alive; brief 1-2 idle zeros stay alive.
+    state.record_sample(Some(5.2));
+    assert!(state.is_alive());
+    state.record_sample(Some(0.0));
+    assert!(state.is_alive());
+    state.record_sample(Some(-0.0));
+    assert!(state.is_alive());
+
+    // 3rd consecutive zero drops alive so SMC fallback resumes cleanly.
+    state.record_sample(Some(0.0));
+    assert!(!state.is_alive());
+
+    // Subsequent positive reading recovers immediately.
+    state.record_sample(Some(2.1));
+    assert!(state.is_alive());
+
+    assert!(is_supported_smc_data_type(*b"flt "));
+    assert!(is_supported_smc_data_type(*b"sp78"));
+    assert!(!is_supported_smc_data_type(*b"hex_"));
 }
 
 proptest! {
@@ -629,5 +730,27 @@ proptest! {
         prop_assert!((0.0..=100.0).contains(&b.used_pct.value()));
         let p = compute_macos_memory_pressure(memstatus, vm_press, b.available_bytes, total);
         prop_assert!((0.0..=100.0).contains(&p.value()));
+    }
+
+    #[test]
+    fn macos_cpu_power_resolution_never_emits_negative_or_non_finite(
+        cpu_watts in proptest::option::of(any::<f32>()),
+        cpu_alive in any::<bool>(),
+        gfx_watts in proptest::option::of(any::<f32>()),
+        smc in proptest::option::of((any::<f32>(), any::<bool>())),
+    ) {
+        let smc_mapped = smc.map(|(w, is_pkg)| {
+            let domain = if is_pkg {
+                MacosSmcPowerDomain::PackageSoc
+            } else {
+                MacosSmcPowerDomain::CpuOnly
+            };
+            (w, domain)
+        });
+        if let Some(out) = resolve_macos_cpu_power_w(cpu_watts, cpu_alive, gfx_watts, smc_mapped) {
+            prop_assert!(out.is_finite());
+            prop_assert!(out >= 0.0);
+            prop_assert!(!out.is_sign_negative());
+        }
     }
 }

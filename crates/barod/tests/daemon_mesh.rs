@@ -429,12 +429,12 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
 
 #[test]
 fn idle_tcp_clients_expire_and_release_pool_cap() {
-    assert_eq!(DaemonConfig::default().max_tcp_clients, 64);
+    assert_eq!(DaemonConfig::default().max_tcp_clients.get(), 64);
 
     let mut sim = SimCollector::with_scenario(21, SimScenario::MlDataloader);
     let preseed = sim.preseed_history(3);
     let cap = NonZeroUsize::MIN.saturating_add(31);
-    let test_cap = 8_usize;
+    let test_cap = NonZeroUsize::MIN.saturating_add(7);
     let server = DaemonServer::spawn(
         sim,
         DaemonConfig {
@@ -449,8 +449,8 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
     .expect("spawn idle cap server");
     let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
 
-    let mut idle_conns = Vec::with_capacity(test_cap);
-    for _ in 0..test_cap {
+    let mut idle_conns = Vec::with_capacity(test_cap.get());
+    for _ in 0..test_cap.get() {
         idle_conns.push(std::net::TcpStream::connect(addr).expect("idle connect"));
     }
 
@@ -486,6 +486,31 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
     drop(idle_conns);
     server.shutdown();
     let _ = accept_h.join();
+
+    // Verify minimum single-slot cap (`NonZeroUsize::MIN == 1`) accepts 1 client and rejects the 2nd.
+    let mut min_sim = SimCollector::with_scenario(22, SimScenario::MlDataloader);
+    let min_preseed = min_sim.preseed_history(1);
+    let min_server = DaemonServer::spawn(
+        min_sim,
+        DaemonConfig {
+            max_tcp_clients: NonZeroUsize::MIN,
+            preseed: min_preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn single-slot server");
+    let (min_addr, min_accept_h) = min_server.serve_tcp("127.0.0.1:0").expect("serve min tcp");
+    let first = std::net::TcpStream::connect(min_addr).expect("first tcp connect");
+    let mut second = std::net::TcpStream::connect(min_addr).expect("second tcp connect");
+    let _ = second.set_read_timeout(Some(Duration::from_secs(2)));
+    let second_msg =
+        read_frame_bounded::<_, ServerMessage>(&mut second, Duration::from_secs(2), None)
+            .expect("read second slot rejection");
+    assert!(matches!(second_msg, Some(ServerMessage::Error { .. })));
+    drop(second);
+    drop(first);
+    min_server.shutdown();
+    let _ = min_accept_h.join();
 }
 
 #[test]
@@ -660,7 +685,7 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     std::fs::write(&sock_path, b"keep-me").expect("regular file");
     let mut sim = SimCollector::with_scenario(3, SimScenario::MlDataloader);
     let preseed = sim.preseed_history(3);
-    let test_cap = 8_usize;
+    let test_cap = NonZeroUsize::MIN.saturating_add(7);
     let server = DaemonServer::spawn(
         sim,
         DaemonConfig {
@@ -719,8 +744,8 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
         .expect("serve via symlink parent");
 
     // H2: Saturate configured TCP slots and prove the overflow connection is rejected before confirming Unix stop works.
-    let mut tcp_conns = Vec::with_capacity(test_cap);
-    for _ in 0..test_cap {
+    let mut tcp_conns = Vec::with_capacity(test_cap.get());
+    for _ in 0..test_cap.get() {
         tcp_conns.push(std::net::TcpStream::connect(tcp_addr).expect("saturate tcp"));
     }
     let mut tcp_overflow = std::net::TcpStream::connect(tcp_addr).expect("overflow tcp probe");

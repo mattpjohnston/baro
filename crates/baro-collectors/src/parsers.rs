@@ -761,20 +761,77 @@ pub fn classify_macos_energy_channel(name: &str) -> Option<MacosEnergyChannel> {
     }
 }
 
-/// Selects live macOS CPU power watts, falling back to `AppleSMC` when `IOReport` `CPU Energy` is absent or frozen at zero.
+/// Thermal and power source domain for an `AppleSMC` wattage rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosSmcPowerDomain {
+    CpuOnly,
+    PackageSoc,
+}
+
+/// Tracks whether macOS `IOReport` `CPU Energy` is actively ticking or frozen at zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MacosCpuEnergyState {
+    seen_nonzero: bool,
+    consecutive_zeros: u8,
+}
+
+impl MacosCpuEnergyState {
+    /// Updates liveness state with one `IOReport` `CPU Energy` sample in watts.
+    pub fn record_sample(&mut self, cpu_w: Option<f32>) {
+        if cpu_w.is_some_and(|w| w.is_finite() && w > 0.0) {
+            self.seen_nonzero = true;
+            self.consecutive_zeros = 0;
+        } else if cpu_w.is_some_and(|w| w.is_finite() && w >= 0.0) {
+            self.consecutive_zeros = self.consecutive_zeros.saturating_add(1);
+        }
+    }
+
+    /// Returns `true` when `CPU Energy` has produced positive watts and has not frozen for 3+ consecutive ticks.
+    #[must_use]
+    pub const fn is_alive(self) -> bool {
+        self.seen_nonzero && self.consecutive_zeros < 3
+    }
+}
+
+/// Validates a single `IOReport` CPU wattage reading, rejecting negative and non-finite values and normalizing `-0.0`.
+#[must_use]
+pub fn usable_ioreport_cpu_power_w(
+    ioreport_cpu_w: Option<f32>,
+    ioreport_cpu_alive: bool,
+) -> Option<f32> {
+    let w = ioreport_cpu_w?;
+    if w.is_finite() && w >= 0.0 && (w > 0.0 || ioreport_cpu_alive) {
+        Some(if w <= 0.0 { 0.0 } else { w })
+    } else {
+        None
+    }
+}
+
+/// Selects live macOS CPU power watts, subtracting live GPU watts when falling back to SoC-wide `AppleSMC` rails.
 #[must_use]
 pub fn resolve_macos_cpu_power_w(
     ioreport_cpu_w: Option<f32>,
     ioreport_cpu_alive: bool,
-    smc_cpu_w: Option<f32>,
+    gpu_power_w: Option<f32>,
+    smc_power: Option<(f32, MacosSmcPowerDomain)>,
 ) -> Option<f32> {
-    if let Some(w) = ioreport_cpu_w
-        && w.is_finite()
-        && (w > 0.0 || ioreport_cpu_alive)
-    {
+    if let Some(w) = usable_ioreport_cpu_power_w(ioreport_cpu_w, ioreport_cpu_alive) {
         return Some(w);
     }
-    smc_cpu_w.filter(|&w| w.is_finite() && w > 0.0)
+    let (smc_w, domain) = smc_power?;
+    if !smc_w.is_finite() || smc_w <= 0.0 {
+        return None;
+    }
+    match domain {
+        MacosSmcPowerDomain::CpuOnly => Some(smc_w),
+        MacosSmcPowerDomain::PackageSoc => {
+            let gpu_sub = gpu_power_w
+                .filter(|&g| g.is_finite() && g >= 0.0)
+                .unwrap_or(0.0);
+            let adjusted = (smc_w - gpu_sub).max(0.0);
+            Some(if adjusted <= 0.0 { 0.0 } else { adjusted })
+        }
+    }
 }
 
 /// Thermal domain for a macOS `IOHID` temperature sensor name.
@@ -814,6 +871,12 @@ pub fn classify_macos_temp_sensor(name: &str) -> Option<MacosTempKind> {
         return Some(MacosTempKind::Cpu);
     }
     None
+}
+
+/// Returns `true` when `decode_smc_value` supports the 4CC `AppleSMC` data type.
+#[must_use]
+pub const fn is_supported_smc_data_type(data_type: [u8; 4]) -> bool {
+    matches!(&data_type, b"flt " | b"fpe2" | b"sp78" | b"ui8 " | b"ui16")
 }
 
 /// Decodes an `AppleSMC` typed payload (`flt `, `fpe2`, `sp78`, `ui8 `, `ui16`) into `f32`.

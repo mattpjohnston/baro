@@ -9,9 +9,10 @@ use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 use crate::parsers::{
-    MacosEnergyChannel, MacosProcArgs, MacosTempKind, NetIfaceRaw, classify_macos_energy_channel,
-    classify_macos_temp_sensor, decode_smc_value, ioreport_energy_to_watts, macos_iflist2_abi,
-    parse_kern_procargs2, parse_macos_iflist2,
+    MacosCpuEnergyState, MacosEnergyChannel, MacosProcArgs, MacosSmcPowerDomain, MacosTempKind,
+    NetIfaceRaw, classify_macos_energy_channel, classify_macos_temp_sensor, decode_smc_value,
+    ioreport_energy_to_watts, is_supported_smc_data_type, macos_iflist2_abi, parse_kern_procargs2,
+    parse_macos_iflist2,
 };
 
 type CfAllocatorRef = *const c_void;
@@ -451,7 +452,7 @@ fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
 }
 
 fn cf_dict_vram_bytes(dict: CfDictionaryRef) -> Option<u64> {
-    cf_dict_u64(dict, "VRAM,totalMB")
+    cf_dict_u64_or_le_data(dict, "VRAM,totalMB")
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .filter(|&bytes| bytes > 0)
         .or_else(|| cf_dict_u64_or_le_data(dict, "VRAM,totalsize").filter(|&bytes| bytes > 0))
@@ -473,11 +474,11 @@ fn cf_dict_f32(dict: CfDictionaryRef, key: &str) -> Option<f32> {
     None
 }
 
-fn io_entry_properties(entry: IoObjectT) -> Option<CfRef> {
+fn io_entry_properties(entry: &IoObject) -> Option<CfRef> {
     let mut props: CfMutableDictionaryRef = ptr::null_mut();
-    // SAFETY: `entry` is an active `IOKit` registry entry; `props` receives a +1 CF dictionary.
+    // SAFETY: `entry.0` is an active owned `IOKit` registry entry; `props` receives a +1 CF dictionary.
     let kr = unsafe {
-        IORegistryEntryCreateCFProperties(entry, &raw mut props, K_CF_ALLOCATOR_DEFAULT, 0)
+        IORegistryEntryCreateCFProperties(entry.0, &raw mut props, K_CF_ALLOCATOR_DEFAULT, 0)
     };
     if kr != 0 {
         return None;
@@ -485,22 +486,22 @@ fn io_entry_properties(entry: IoObjectT) -> Option<CfRef> {
     CfRef::from_owned(props.cast_const())
 }
 
-fn io_entry_property(entry: IoObjectT, key: &str) -> Option<CfRef> {
+fn io_entry_property(entry: &IoObject, key: &str) -> Option<CfRef> {
     let cf_key = cf_str(key)?;
-    // SAFETY: `entry` is an active `IOKit` registry entry and `cf_key` is a valid `CFStringRef`.
+    // SAFETY: `entry.0` is an active owned `IOKit` registry entry and `cf_key` is a valid `CFStringRef`.
     let raw = unsafe {
-        IORegistryEntryCreateCFProperty(entry, cf_key.as_ptr(), K_CF_ALLOCATOR_DEFAULT, 0)
+        IORegistryEntryCreateCFProperty(entry.0, cf_key.as_ptr(), K_CF_ALLOCATOR_DEFAULT, 0)
     };
     CfRef::from_owned(raw)
 }
 
-fn io_entry_str(entry: IoObjectT, key: &str) -> Option<String> {
+fn io_entry_str(entry: &IoObject, key: &str) -> Option<String> {
     io_entry_property(entry, key).and_then(|prop| cf_to_string(prop.as_ptr()))
 }
 
-fn io_entry_vram_bytes(entry: IoObjectT) -> Option<u64> {
+fn io_entry_vram_bytes(entry: &IoObject) -> Option<u64> {
     io_entry_property(entry, "VRAM,totalMB")
-        .and_then(|prop| cf_number_to_u64(prop.as_ptr()))
+        .and_then(|prop| cf_val_u64_or_le_data(prop.as_ptr()))
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .filter(|&bytes| bytes > 0)
         .or_else(|| {
@@ -904,11 +905,11 @@ pub(crate) struct MacosBlockDevRaw {
     pub(crate) total_time_ns: u64,
 }
 
-fn is_virtual_block_driver(driver_entry: IoObjectT) -> bool {
+fn is_virtual_block_driver(driver_entry: &IoObject) -> bool {
     let mut parent_raw: IoObjectT = 0;
     // SAFETY: Queries parent entry on the `IOService` plane; non-zero return means no parent.
     let kr = unsafe {
-        IORegistryEntryGetParentEntry(driver_entry, c"IOService".as_ptr(), &raw mut parent_raw)
+        IORegistryEntryGetParentEntry(driver_entry.0, c"IOService".as_ptr(), &raw mut parent_raw)
     };
     let Some(parent) = (kr == 0).then(|| IoObject::new(parent_raw)).flatten() else {
         return false;
@@ -922,7 +923,7 @@ fn is_virtual_block_driver(driver_entry: IoObjectT) -> bool {
     if is_dmg_out || is_hdix {
         return true;
     }
-    let Some(props) = io_entry_properties(parent.0) else {
+    let Some(props) = io_entry_properties(&parent) else {
         return false;
     };
     let Some(proto) = cf_dict_get(props.as_ptr(), "Protocol Characteristics") else {
@@ -962,7 +963,7 @@ pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
         let Some(svc) = IoObject::new(next) else {
             break;
         };
-        if is_virtual_block_driver(svc.0) {
+        if is_virtual_block_driver(&svc) {
             continue;
         }
         let mut entry_id = 0_u64;
@@ -970,7 +971,7 @@ pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
         if unsafe { IORegistryEntryGetRegistryEntryID(svc.0, &raw mut entry_id) } != 0 {
             continue;
         }
-        let Some(props) = io_entry_properties(svc.0) else {
+        let Some(props) = io_entry_properties(&svc) else {
             continue;
         };
         let Some(stats_ptr) = cf_dict_get(props.as_ptr(), "Statistics") else {
@@ -1036,12 +1037,12 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
         let Some(svc) = IoObject::new(next) else {
             break;
         };
-        let name = io_entry_str(svc.0, "model")
-            .or_else(|| io_entry_str(svc.0, "IOName"))
-            .or_else(|| io_entry_str(svc.0, "IOClass"))
+        let name = io_entry_str(&svc, "model")
+            .or_else(|| io_entry_str(&svc, "IOName"))
+            .or_else(|| io_entry_str(&svc, "IOClass"))
             .unwrap_or_else(|| String::from("Apple GPU"));
 
-        let stats_ref = io_entry_property(svc.0, "PerformanceStatistics").filter(|prop| {
+        let stats_ref = io_entry_property(&svc, "PerformanceStatistics").filter(|prop| {
             // SAFETY: Non-null `CFTypeRef` check against `CFDictionaryGetTypeID`.
             unsafe { CFGetTypeID(prop.as_ptr()) == CFDictionaryGetTypeID() }
         });
@@ -1063,7 +1064,7 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
             (0.0, 0, None)
         };
 
-        let vram_total = stats_total.or_else(|| io_entry_vram_bytes(svc.0));
+        let vram_total = stats_total.or_else(|| io_entry_vram_bytes(&svc));
 
         gpus.push(MacosGpuRaw {
             name,
@@ -1431,12 +1432,13 @@ pub(crate) struct MacosPowerRaw {
     pub(crate) cpu_w: Option<f32>,
     pub(crate) cpu_alive: bool,
     pub(crate) gpu_w: Option<f32>,
+    pub(crate) priming: bool,
 }
 
 /// Dynamic `libIOReport.dylib` sampler providing sudoless Apple Silicon CPU and GPU package watts.
 pub(crate) struct IoReportSampler {
     prev_sample: Option<(CfRef, Instant)>,
-    cpu_energy_alive: bool,
+    cpu_energy_state: MacosCpuEnergyState,
     subbed: CfRef,
     sub: CfRef,
     create_samples: FnSamp,
@@ -1505,7 +1507,7 @@ impl IoReportSampler {
 
         Some(Self {
             prev_sample,
-            cpu_energy_alive: false,
+            cpu_energy_state: MacosCpuEnergyState::default(),
             subbed,
             sub,
             create_samples,
@@ -1525,7 +1527,8 @@ impl IoReportSampler {
             .is_some_and(|(_, prev_at)| now.duration_since(*prev_at).as_secs_f64() <= 0.005)
         {
             return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_alive,
+                cpu_alive: self.cpu_energy_state.is_alive(),
+                priming: true,
                 ..MacosPowerRaw::default()
             };
         }
@@ -1536,7 +1539,8 @@ impl IoReportSampler {
         };
         let Some(cur) = CfRef::from_owned(cur_raw) else {
             return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_alive,
+                cpu_alive: self.cpu_energy_state.is_alive(),
+                priming: false,
                 ..MacosPowerRaw::default()
             };
         };
@@ -1544,7 +1548,8 @@ impl IoReportSampler {
         let Some((prev, prev_at)) = self.prev_sample.take() else {
             self.prev_sample = Some((cur, now));
             return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_alive,
+                cpu_alive: self.cpu_energy_state.is_alive(),
+                priming: true,
                 ..MacosPowerRaw::default()
             };
         };
@@ -1556,18 +1561,18 @@ impl IoReportSampler {
 
         let Some(delta_dict) = CfRef::from_owned(delta_raw) else {
             return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_alive,
+                cpu_alive: self.cpu_energy_state.is_alive(),
+                priming: false,
                 ..MacosPowerRaw::default()
             };
         };
-        let (cpu_w, gpu_w) = self.extract_watts_from_delta(delta_dict.as_ptr(), dt);
-        if cpu_w.is_some_and(|w| w > 0.0) {
-            self.cpu_energy_alive = true;
-        }
+        let (pkg_cpu_w, gfx_w) = self.extract_watts_from_delta(delta_dict.as_ptr(), dt);
+        self.cpu_energy_state.record_sample(pkg_cpu_w);
         MacosPowerRaw {
-            cpu_w,
-            cpu_alive: self.cpu_energy_alive,
-            gpu_w,
+            cpu_w: pkg_cpu_w,
+            cpu_alive: self.cpu_energy_state.is_alive(),
+            gpu_w: gfx_w,
+            priming: false,
         }
     }
 
@@ -1725,7 +1730,7 @@ impl HidTempSampler {
             set_match(client.as_ptr(), match_dict.as_ptr());
         }
 
-        let sensors = discover_hid_sensors(&client, copy_svcs, copy_prop);
+        let sensors = discover_hid_sensors(&client, copy_svcs, copy_prop, copy_event, event_float);
         if sensors.is_empty() {
             return None;
         }
@@ -1739,11 +1744,11 @@ impl HidTempSampler {
         })
     }
 
-    pub(crate) fn sample_temps(&mut self) -> MacosTempsRaw {
-        const TEMP_TYPE: u32 = 15;
-        const TEMP_FIELD: u32 = 15 << 16;
-
+    pub(crate) fn sample_temps(&mut self, read_cpu: bool, poll_gpu: bool) -> MacosTempsRaw {
         let mut out = MacosTempsRaw::default();
+        if !read_cpu && !poll_gpu {
+            return out;
+        }
         let mut core_temp_sum = 0.0_f64;
         let mut core_temp_cnt = 0_u32;
         let mut gfx_temp_sum = 0.0_f64;
@@ -1751,17 +1756,15 @@ impl HidTempSampler {
         let mut gfx_temp_max = 0.0_f32;
 
         for (svc, kind) in &self.sensors {
-            let svc_ptr = svc.as_ptr();
-            // SAFETY: `copy_event` matches Apple's `(service, u32, null, 0)` SPI returning +1 `IOHIDEventRef`.
-            let ev_raw = unsafe { (self.copy_event)(svc_ptr, TEMP_TYPE, ptr::null(), 0) };
-            let Some(event) = CfRef::from_owned(ev_raw) else {
+            match kind {
+                MacosTempKind::Cpu if !read_cpu => continue,
+                MacosTempKind::Gpu if !poll_gpu => continue,
+                MacosTempKind::Cpu | MacosTempKind::Gpu => {}
+            }
+            let Some(temp) = read_hid_service_temp(svc.as_ptr(), self.copy_event, self.event_float)
+            else {
                 continue;
             };
-            // SAFETY: `event` is a verified temperature event returned by `copy_event`.
-            let temp = unsafe { (self.event_float)(event.as_ptr(), TEMP_FIELD) };
-            if !temp.is_finite() || !(1.0..=130.0).contains(&temp) {
-                continue;
-            }
             match kind {
                 MacosTempKind::Cpu => {
                     core_temp_sum += temp;
@@ -1789,10 +1792,28 @@ impl HidTempSampler {
     }
 }
 
+fn read_hid_service_temp(
+    svc_ptr: CfTypeRef,
+    copy_event: FnHidEvent,
+    event_float: FnHidFloat,
+) -> Option<f64> {
+    const TEMP_TYPE: u32 = 15;
+    const TEMP_FIELD: u32 = 15 << 16;
+
+    // SAFETY: `copy_event` matches Apple's `(service, u32, null, 0)` SPI returning +1 `IOHIDEventRef`.
+    let ev_raw = unsafe { copy_event(svc_ptr, TEMP_TYPE, ptr::null(), 0) };
+    let event = CfRef::from_owned(ev_raw)?;
+    // SAFETY: `event` is a verified temperature event returned by `copy_event`.
+    let temp = unsafe { event_float(event.as_ptr(), TEMP_FIELD) };
+    (temp.is_finite() && (1.0..=130.0).contains(&temp)).then_some(temp)
+}
+
 fn discover_hid_sensors(
     client: &CfRef,
     copy_services: FnHidSvcs,
     copy_property: FnHidProp,
+    copy_event: FnHidEvent,
+    event_float: FnHidFloat,
 ) -> Vec<(CfRef, MacosTempKind)> {
     const MAX_SENSORS_PER_KIND: usize = 4;
 
@@ -1840,6 +1861,9 @@ fn discover_hid_sensors(
             MacosTempKind::Gpu => &mut gpu_count,
         };
         if *slot_count >= MAX_SENSORS_PER_KIND {
+            continue;
+        }
+        if read_hid_service_temp(svc, copy_event, event_float).is_none() {
             continue;
         }
         if let Some(retained) = CfRef::retain_from(svc) {
@@ -1903,7 +1927,7 @@ pub(crate) struct SmcSampler {
     cpu_temp_keys: Vec<[u8; 4]>,
     gpu_temp_keys: Vec<[u8; 4]>,
     fan_keys: Vec<[u8; 4]>,
-    cpu_power_key: Option<[u8; 4]>,
+    cpu_power_key: Option<([u8; 4], MacosSmcPowerDomain)>,
 }
 
 impl SmcSampler {
@@ -1951,7 +1975,12 @@ impl SmcSampler {
             *b"TG0P",
         ];
         const FAN_CANDIDATES: [[u8; 4]; 2] = [*b"F0Ac", *b"F1Ac"];
-        const CPU_POWER_CANDIDATES: [[u8; 4]; 4] = [*b"PCPC", *b"PC0R", *b"PHPC", *b"PPMR"];
+        const CPU_POWER_CANDIDATES: [([u8; 4], MacosSmcPowerDomain); 4] = [
+            (*b"PCPC", MacosSmcPowerDomain::CpuOnly),
+            (*b"PC0R", MacosSmcPowerDomain::CpuOnly),
+            (*b"PHPC", MacosSmcPowerDomain::PackageSoc),
+            (*b"PPMR", MacosSmcPowerDomain::PackageSoc),
+        ];
         const MAX_CACHED_TEMPS: usize = 4;
 
         for key in CPU_TEMP_CANDIDATES {
@@ -1963,13 +1992,22 @@ impl SmcSampler {
             }
         }
 
+        let mut fallback_gpu_keys = Vec::with_capacity(MAX_CACHED_TEMPS);
         for key in GPU_TEMP_CANDIDATES {
             if self.gpu_temp_keys.len() >= MAX_CACHED_TEMPS {
                 break;
             }
             if read_smc_temp_key(&self.conn, &mut self.key_info_cache, key).is_some() {
                 self.gpu_temp_keys.push(key);
+            } else if fallback_gpu_keys.len() < MAX_CACHED_TEMPS
+                && smc_key_info(&self.conn, &mut self.key_info_cache, key)
+                    .is_some_and(|(_, dt)| is_supported_smc_data_type(dt))
+            {
+                fallback_gpu_keys.push(key);
             }
+        }
+        if self.gpu_temp_keys.is_empty() {
+            self.gpu_temp_keys = fallback_gpu_keys;
         }
 
         for key in FAN_CANDIDATES {
@@ -1978,14 +2016,24 @@ impl SmcSampler {
             }
         }
 
-        for key in CPU_POWER_CANDIDATES {
+        let mut fallback_power: Option<([u8; 4], MacosSmcPowerDomain)> = None;
+        for (key, domain) in CPU_POWER_CANDIDATES {
             if let Some(watts) = read_smc_key(&self.conn, &mut self.key_info_cache, key)
                 && watts.is_finite()
                 && (0.01..=500.0).contains(&watts)
             {
-                self.cpu_power_key = Some(key);
+                self.cpu_power_key = Some((key, domain));
                 break;
             }
+            if fallback_power.is_none()
+                && smc_key_info(&self.conn, &mut self.key_info_cache, key)
+                    .is_some_and(|(_, dt)| is_supported_smc_data_type(dt))
+            {
+                fallback_power = Some((key, domain));
+            }
+        }
+        if self.cpu_power_key.is_none() {
+            self.cpu_power_key = fallback_power;
         }
     }
 
@@ -2011,10 +2059,10 @@ impl SmcSampler {
         read_smc_temp_avg_and_max(&self.conn, &mut self.key_info_cache, &self.gpu_temp_keys)
     }
 
-    pub(crate) fn read_cpu_power_w(&mut self) -> Option<f32> {
-        let key = self.cpu_power_key?;
+    pub(crate) fn read_cpu_power_w(&mut self) -> Option<(f32, MacosSmcPowerDomain)> {
+        let (key, domain) = self.cpu_power_key?;
         let watts = read_smc_key(&self.conn, &mut self.key_info_cache, key)?;
-        (watts.is_finite() && (0.01..=500.0).contains(&watts)).then_some(watts)
+        (watts.is_finite() && (0.01..=500.0).contains(&watts)).then_some((watts, domain))
     }
 }
 
@@ -2054,6 +2102,7 @@ fn smc_key_info(
 ) -> Option<(u32, [u8; 4])> {
     const KERNEL_INDEX_SMC: u32 = 2;
     const SMC_CMD_READ_KEYINFO: u8 = 9;
+    const K_SMC_KEY_NOT_FOUND: u8 = 0x84;
 
     if let Some(&cached) = cache.get(&key) {
         return cached;
@@ -2080,16 +2129,19 @@ fn smc_key_info(
         )
     };
 
-    let resolved = if kr == 0 && output.result == 0 && output.key_info.data_size > 0 {
-        Some((
+    if kr == 0 && out_size == struct_size && output.result == 0 && output.key_info.data_size > 0 {
+        let resolved = Some((
             output.key_info.data_size,
             output.key_info.data_type.to_be_bytes(),
-        ))
+        ));
+        cache.insert(key, resolved);
+        resolved
+    } else if kr == 0 && out_size == struct_size && output.result == K_SMC_KEY_NOT_FOUND {
+        cache.insert(key, None);
+        None
     } else {
         None
-    };
-    cache.insert(key, resolved);
-    resolved
+    }
 }
 
 fn read_smc_key(
@@ -2127,7 +2179,7 @@ fn read_smc_key(
             &raw mut out_size,
         )
     };
-    if kr != 0 || output.result != 0 {
+    if kr != 0 || out_size != struct_size || output.result != 0 {
         return None;
     }
     decode_smc_value(data_type, output.bytes.get(..len)?)

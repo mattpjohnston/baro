@@ -16,6 +16,7 @@ use crate::macos_sys::{
 use crate::parsers::{
     CpuStatRaw, CpuTicks, NetIfaceRaw, compute_macos_memory_breakdown,
     compute_macos_memory_pressure, macos_storage_busy_pct, resolve_macos_cpu_power_w,
+    usable_ioreport_cpu_power_w,
 };
 
 #[derive(Debug, Clone)]
@@ -213,9 +214,8 @@ impl MacosCollector {
                 temps.gpu_celsius = Some(avg_gpu);
                 temps.gpu_junction = Some(max_gpu);
             }
-            if !power_raw
-                .cpu_w
-                .is_some_and(|w| w.is_finite() && (w > 0.0 || power_raw.cpu_alive))
+            if !power_raw.priming
+                && usable_ioreport_cpu_power_w(power_raw.cpu_w, power_raw.cpu_alive).is_none()
             {
                 smc_cpu_power = smc.read_cpu_power_w();
             }
@@ -224,22 +224,32 @@ impl MacosCollector {
             None
         };
 
-        if temps.cpu_celsius.is_none() || temps.gpu_celsius.is_none() {
+        let want_cpu = temps.cpu_celsius.is_none();
+        let want_gpu = temps.gpu_celsius.is_none();
+        if want_cpu || want_gpu {
             let hid = self
                 .hid_temps
                 .get_mut_or_init(HidTempSampler::try_new)
-                .map_or_default(HidTempSampler::sample_temps);
-            if temps.cpu_celsius.is_none() {
+                .map_or_default(|sampler| sampler.sample_temps(want_cpu, want_gpu));
+            if want_cpu {
                 temps.cpu_celsius = hid.cpu_celsius;
             }
-            if temps.gpu_celsius.is_none() {
+            if want_gpu {
                 temps.gpu_celsius = hid.gpu_celsius;
                 temps.gpu_junction = hid.gpu_junction;
             }
         }
 
-        let cpu_power_w =
-            resolve_macos_cpu_power_w(power_raw.cpu_w, power_raw.cpu_alive, smc_cpu_power);
+        let cpu_power_w = if power_raw.priming {
+            None
+        } else {
+            resolve_macos_cpu_power_w(
+                power_raw.cpu_w,
+                power_raw.cpu_alive,
+                power_raw.gpu_w,
+                smc_cpu_power,
+            )
+        };
         (cpu_power_w, power_raw.gpu_w, temps, fan_rpm)
     }
 }
