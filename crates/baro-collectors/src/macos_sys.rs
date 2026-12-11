@@ -1389,9 +1389,9 @@ type FnHidEventGetFloatValue = unsafe extern "C" fn(*const c_void, u32) -> f64;
 /// CPU and GPU die temperatures in degrees Celsius.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct MacosTempsRaw {
-    pub(crate) cpu_c: Option<f32>,
-    pub(crate) gpu_c: Option<f32>,
-    pub(crate) gpu_max_c: Option<f32>,
+    pub(crate) cpu_celsius: Option<f32>,
+    pub(crate) gpu_celsius: Option<f32>,
+    pub(crate) gpu_junction: Option<f32>,
 }
 
 /// Dynamic `IOHIDEventSystemClient` die-temperature sampler resolved from `IOKit`.
@@ -1537,11 +1537,11 @@ impl HidTempSampler {
         }
 
         if core_temp_cnt > 0 {
-            out.cpu_c = Some((core_temp_sum / f64::from(core_temp_cnt)) as f32);
+            out.cpu_celsius = Some((core_temp_sum / f64::from(core_temp_cnt)) as f32);
         }
         if gfx_temp_cnt > 0 {
-            out.gpu_c = Some((gfx_temp_sum / f64::from(gfx_temp_cnt)) as f32);
-            out.gpu_max_c = Some(gfx_temp_max);
+            out.gpu_celsius = Some((gfx_temp_sum / f64::from(gfx_temp_cnt)) as f32);
+            out.gpu_junction = Some(gfx_temp_max);
         }
         out
     }

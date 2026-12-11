@@ -29,13 +29,35 @@ struct CachedMacosProcMeta {
 
 type ProcKey = (u32, u64, u64);
 
+#[derive(Debug)]
+enum LazyProbe<T> {
+    Unprobed,
+    Available(T),
+    Unavailable,
+}
+
+impl<T> LazyProbe<T> {
+    fn get_mut_or_init(&mut self, init: impl FnOnce() -> Option<T>) -> Option<&mut T> {
+        if matches!(self, Self::Unprobed) {
+            *self = match init() {
+                Some(v) => Self::Available(v),
+                None => Self::Unavailable,
+            };
+        }
+        match self {
+            Self::Available(v) => Some(v),
+            Self::Unprobed | Self::Unavailable => None,
+        }
+    }
+}
+
 /// Native macOS [`Collector`] backed by Mach, `libproc`, `sysctl`, `IOKit`, `IOReport`, and `IOHID`.
 #[derive(Debug)]
 pub struct MacosCollector {
     host_port: Option<MachHostPort>,
-    ioreport: Option<Option<IoReportSampler>>,
-    hid_temps: Option<Option<HidTempSampler>>,
-    smc: Option<Option<SmcSampler>>,
+    ioreport: LazyProbe<IoReportSampler>,
+    hid_temps: LazyProbe<HidTempSampler>,
+    smc: LazyProbe<SmcSampler>,
     timebase: (u32, u32),
     page_size_bytes: u64,
     total_mem_bytes: u64,
@@ -74,9 +96,9 @@ impl MacosCollector {
 
         Self {
             host_port: None,
-            ioreport: None,
-            hid_temps: None,
-            smc: None,
+            ioreport: LazyProbe::Unprobed,
+            hid_temps: LazyProbe::Unprobed,
+            smc: LazyProbe::Unprobed,
             timebase,
             page_size_bytes,
             total_mem_bytes,
@@ -175,22 +197,20 @@ impl MacosCollector {
     ) {
         let (cpu_power_w, gpu_power_w) = self
             .ioreport
-            .get_or_insert_with(IoReportSampler::try_new)
-            .as_mut()
+            .get_mut_or_init(IoReportSampler::try_new)
             .map_or((None, None), |sampler| sampler.sample_watts(now));
 
         let mut temps = self
             .hid_temps
-            .get_or_insert_with(HidTempSampler::try_new)
-            .as_mut()
+            .get_mut_or_init(HidTempSampler::try_new)
             .map_or_default(HidTempSampler::sample_temps);
 
-        let fan_rpm = if let Some(smc) = self.smc.get_or_insert_with(SmcSampler::try_new).as_mut() {
-            if temps.cpu_c.is_none() {
-                temps.cpu_c = smc.read_temp_c(*b"TC0P");
+        let fan_rpm = if let Some(smc) = self.smc.get_mut_or_init(SmcSampler::try_new) {
+            if temps.cpu_celsius.is_none() {
+                temps.cpu_celsius = smc.read_temp_c(*b"TC0P");
             }
-            if temps.gpu_c.is_none() {
-                temps.gpu_c = smc.read_temp_c(*b"TG0P");
+            if temps.gpu_celsius.is_none() {
+                temps.gpu_celsius = smc.read_temp_c(*b"TG0P");
             }
             smc.read_fan_rpm()
         } else {
@@ -232,8 +252,8 @@ impl Collector for MacosCollector {
             raw_gpus,
             self.total_mem_bytes,
             gpu_power_w,
-            temps.gpu_c,
-            temps.gpu_max_c,
+            temps.gpu_celsius,
+            temps.gpu_junction,
             fan_rpm,
         );
 
@@ -274,7 +294,7 @@ impl Collector for MacosCollector {
             cpu: CpuMetrics {
                 total_pct,
                 per_core_pct,
-                temp_c: temps.cpu_c.and_then(Celsius::new),
+                temp_c: temps.cpu_celsius.and_then(Celsius::new),
                 power_w: cpu_power_w.map(Watts::new),
                 psi: None,
                 irq_psi: None,
