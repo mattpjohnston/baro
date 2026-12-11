@@ -111,6 +111,7 @@ name = "baro-collectors"
 version = "0.1.0"
 dependencies = [
  "baro-core",
+ "libc",
  "nvml-wrapper",
  "proptest",
 ]

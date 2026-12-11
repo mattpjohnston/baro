@@ -1,7 +1,9 @@
 use baro_collectors::parsers::{
+    MacosTempKind, classify_macos_temp_sensor, compute_macos_memory_breakdown,
+    compute_macos_memory_pressure, decode_smc_value, ioreport_energy_to_watts,
     is_virtual_iface_name, parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag,
-    parse_meminfo, parse_net_dev, parse_proc_io, parse_proc_pid_stat, parse_proc_stat, parse_psi,
-    parse_uptime_secs,
+    parse_iokit_user_client_creator, parse_kern_procargs2, parse_meminfo, parse_net_dev,
+    parse_proc_io, parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
 };
 use baro_core::collector::Collector;
 use baro_core::lens::evaluate;
@@ -54,6 +56,42 @@ fn linux_collector_satisfies_contract_and_latency_budget_on_real_host() {
             .iter()
             .all(|p| p.pid.get() != 2 && p.ppid != 2),
         "kernel threads must be excluded"
+    );
+    assert!(
+        third.collector_duration_us < 100_000,
+        "warm collector took {} us (expected < 100 ms in debug)",
+        third.collector_duration_us
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
+    let mut collector = baro_collectors::NativeCollector::new();
+    let first = collector.collect().expect("first macos snapshot");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let second = collector.collect().expect("second macos snapshot");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let third = collector.collect().expect("third macos snapshot");
+
+    assert_snapshot_contract(&first);
+    assert_snapshot_contract(&second);
+    assert_snapshot_contract(&third);
+    assert!(second.timestamp_ms >= first.timestamp_ms);
+    assert!(third.host.os_name.starts_with("macOS"));
+    assert!(!third.cpu.per_core_pct.is_empty());
+    assert!(third.memory.compressed.is_some());
+    assert!(third.memory.pageouts_per_sec.is_some());
+    assert!(!third.processes.is_empty(), "expected live macOS processes");
+
+    let self_pid = std::process::id();
+    assert!(
+        third.processes.iter().all(|p| p.pid.get() > 0),
+        "all reported PIDs must be positive"
+    );
+    assert!(
+        third.processes.iter().any(|p| p.pid.get() == self_pid),
+        "expected current test process PID {self_pid} in live snapshot"
     );
     assert!(
         third.collector_duration_us < 100_000,
@@ -171,6 +209,105 @@ fn parsers_handle_real_linux_fixtures_and_edge_cases() {
     assert_eq!(parse_uptime_secs("12345.67 99999.00\n"), Some(12345));
 }
 
+#[test]
+fn macos_parsers_handle_real_fixtures_and_invariants() {
+    // Virtual vs physical interface filtering on macOS.
+    assert!(is_virtual_iface_name("lo0"));
+    assert!(is_virtual_iface_name("utun3"));
+    assert!(is_virtual_iface_name("awdl0"));
+    assert!(is_virtual_iface_name("bridge0"));
+    assert!(is_virtual_iface_name("anpi1"));
+    assert!(!is_virtual_iface_name("en0"));
+    assert!(!is_virtual_iface_name("en12"));
+
+    // KERN_PROCARGS2 with NUL padding, empty middle argument, and session env vars.
+    let mut procargs = Vec::new();
+    procargs.extend_from_slice(&3_i32.to_ne_bytes());
+    procargs.extend_from_slice(b"/opt/homebrew/bin/claude\0\0\0\0");
+    procargs.extend_from_slice(b"claude\0\0--model\0");
+    procargs.extend_from_slice(b"TERM=xterm-256color\0REX_BLOCK=blk-9\0TMUX_PANE=%2\0");
+    let parsed_args = parse_kern_procargs2(&procargs).expect("kern.procargs2 parses");
+    assert_eq!(parsed_args.exec_path, "/opt/homebrew/bin/claude");
+    assert_eq!(parsed_args.cmdline, "claude --model");
+    assert_eq!(parsed_args.session_tag.as_deref(), Some("tmux:%2"));
+
+    let mut invalid_argc = Vec::new();
+    invalid_argc.extend_from_slice(&0_i32.to_ne_bytes());
+    invalid_argc.extend_from_slice(b"/bin/sh\0sh\0");
+    assert!(parse_kern_procargs2(&invalid_argc).is_none());
+
+    // IOAccelerator user client creator parsing.
+    assert_eq!(
+        parse_iokit_user_client_creator("pid 4219, MetalBenchmark"),
+        Some(4219)
+    );
+    assert_eq!(parse_iokit_user_client_creator("pid 0, kernel"), None);
+    assert_eq!(parse_iokit_user_client_creator("invalid"), None);
+
+    // IOReport energy delta conversion across units.
+    let mj_watts = ioreport_energy_to_watts(12_500, "mJ", 0.5).expect("mJ watts");
+    assert!((mj_watts - 25.0).abs() < 0.01);
+    let uj_watts = ioreport_energy_to_watts(4_000_000, "uJ", 1.0).expect("uJ watts");
+    assert!((uj_watts - 4.0).abs() < 0.01);
+    let nj_watts = ioreport_energy_to_watts(5_000_000_000, "nJ", 2.0).expect("nJ watts");
+    assert!((nj_watts - 2.5).abs() < 0.01);
+    assert!(ioreport_energy_to_watts(-5, "mJ", 1.0).is_none());
+    assert!(ioreport_energy_to_watts(100, "mJ", 0.0).is_none());
+    assert!(ioreport_energy_to_watts(100, "ticks", 1.0).is_none());
+
+    // IOHID temperature sensor classification.
+    assert_eq!(
+        classify_macos_temp_sensor("PMU tdie1"),
+        Some(MacosTempKind::Cpu)
+    );
+    assert_eq!(
+        classify_macos_temp_sensor("pACC MTR Temp Sensor4"),
+        Some(MacosTempKind::Cpu)
+    );
+    assert_eq!(
+        classify_macos_temp_sensor("GPU MTR Temp Sensor1"),
+        Some(MacosTempKind::Gpu)
+    );
+    assert_eq!(classify_macos_temp_sensor("NAND CH0 temp"), None);
+    assert_eq!(classify_macos_temp_sensor("gas gauge battery"), None);
+
+    // AppleSMC payload decoding.
+    let flt_val = decode_smc_value(*b"flt ", &1842.5_f32.to_le_bytes()).expect("flt decode");
+    assert!((flt_val - 1842.5).abs() < 0.01);
+    let fpe2_val = decode_smc_value(*b"fpe2", &0x1400_u16.to_be_bytes()).expect("fpe2 decode");
+    assert!((fpe2_val - 1280.0).abs() < 0.01);
+    let sp78_val = decode_smc_value(*b"sp78", &0x3A80_i16.to_be_bytes()).expect("sp78 decode");
+    assert!((sp78_val - 58.5).abs() < 0.01);
+    assert!(decode_smc_value(*b"flt ", &[1, 2]).is_none());
+
+    // macOS memory breakdown & pressure calibration.
+    let gib = 1_073_741_824_u64;
+    let total = 32 * gib;
+    let page = 16_384_u64;
+    let mem = compute_macos_memory_breakdown(
+        total,
+        page,
+        (10 * gib) / page,
+        gib / page,
+        (4 * gib) / page,
+        (2 * gib) / page,
+        (6 * gib) / page,
+    );
+    assert_eq!(mem.active_anon_bytes, 9 * gib);
+    assert_eq!(mem.wired_bytes, 4 * gib);
+    assert_eq!(mem.compressed_bytes, 2 * gib);
+    assert_eq!(mem.cache_bytes, 7 * gib);
+    assert_eq!(mem.used_bytes, 15 * gib);
+    assert_eq!(mem.available_bytes, 17 * gib);
+    assert!(mem.available_bytes <= total);
+
+    assert!(compute_macos_memory_pressure(Some(80), Some(1), 20 * gib, total).value() < 65.0);
+    let warn_p = compute_macos_memory_pressure(Some(25), Some(2), 4 * gib, total).value();
+    assert!((65.0..82.0).contains(&warn_p));
+    let crit_p = compute_macos_memory_pressure(Some(10), Some(4), gib, total).value();
+    assert!(crit_p >= 82.0);
+}
+
 proptest! {
     #[test]
     fn parsers_never_panic_on_arbitrary_text(noise in "\\PC{0,256}") {
@@ -184,5 +321,38 @@ proptest! {
         let _ = parse_proc_io(&noise);
         let _ = parse_uptime_secs(&noise);
         let _ = parse_environ_session_tag(noise.as_bytes());
+        let _ = parse_kern_procargs2(noise.as_bytes());
+        let _ = parse_iokit_user_client_creator(&noise);
+        let _ = ioreport_energy_to_watts(1000, &noise, 1.0);
+        let _ = classify_macos_temp_sensor(&noise);
+        let _ = decode_smc_value(*b"flt ", noise.as_bytes());
+    }
+
+    #[test]
+    fn macos_memory_helpers_preserve_invariants(
+        total_mb in 1_u64..1_048_576,
+        internal_pages in 0_u64..1_000_000,
+        purgeable_pages in 0_u64..1_000_000,
+        wire_pages in 0_u64..1_000_000,
+        compressor_pages in 0_u64..1_000_000,
+        external_pages in 0_u64..1_000_000,
+        memstatus in proptest::option::of(-50_i32..150),
+        vm_press in proptest::option::of(0_i32..8),
+    ) {
+        let total = total_mb * 1024 * 1024;
+        let b = compute_macos_memory_breakdown(
+            total,
+            16_384,
+            internal_pages,
+            purgeable_pages,
+            wire_pages,
+            compressor_pages,
+            external_pages,
+        );
+        prop_assert!(b.available_bytes <= total);
+        prop_assert!(b.used_bytes <= total);
+        prop_assert!((0.0..=100.0).contains(&b.used_pct.value()));
+        let p = compute_macos_memory_pressure(memstatus, vm_press, b.available_bytes, total);
+        prop_assert!((0.0..=100.0).contains(&p.value()));
     }
 }

@@ -1,4 +1,4 @@
-//! Pure, platform-independent parsers for Linux kernel procfs/sysfs/drm telemetry.
+//! Pure, platform-independent parsers for Linux and macOS host telemetry.
 
 use baro_core::types::{Percent, PsiMetric};
 
@@ -386,10 +386,11 @@ fn is_whole_block_device(name: &str) -> bool {
         || !name.bytes().last().is_some_and(|b| b.is_ascii_digit())
 }
 
-/// Identifies common virtual, container-bridge, and tunnel network interfaces.
+/// Identifies common virtual, container-bridge, and tunnel network interfaces across Linux and macOS.
 #[must_use]
 pub fn is_virtual_iface_name(name: &str) -> bool {
     name == "lo"
+        || name == "lo0"
         || name.starts_with("docker")
         || name.starts_with("br-")
         || name.starts_with("veth")
@@ -399,6 +400,19 @@ pub fn is_virtual_iface_name(name: &str) -> bool {
         || name.starts_with("tun")
         || name.starts_with("tap")
         || name.starts_with("wg")
+        || name.starts_with("utun")
+        || name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("bridge")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("anpi")
+        || name.starts_with("ap")
+        || name.starts_with("vhci")
+        || name.starts_with("feth")
+        || name.starts_with("XHC")
+        || name.starts_with("ipsec")
+        || name.starts_with("pktap")
 }
 
 /// Parses per-interface network counters from `net/dev`.
@@ -621,4 +635,245 @@ pub fn parse_environ_session_tag(bytes: &[u8]) -> Option<String> {
 fn non_empty_lossy(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw).trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+/// Parsed executable path, full argument list, and workload session tag from macOS `KERN_PROCARGS2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosProcArgs {
+    pub exec_path: String,
+    pub cmdline: String,
+    pub session_tag: Option<String>,
+}
+
+/// Parses a raw macOS `KERN_PROCARGS2` buffer (`argc` + `exec_path` + padding + `argv` + `envp`).
+#[must_use]
+pub fn parse_kern_procargs2(bytes: &[u8]) -> Option<MacosProcArgs> {
+    let argc_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    let argc = i32::from_ne_bytes(argc_bytes);
+    if argc <= 0 {
+        return None;
+    }
+    let max_args = usize::try_from(argc.min(4096)).ok()?;
+
+    let mut cursor = 4_usize;
+    let exec_tail = bytes.get(cursor..)?;
+    let exec_nul = exec_tail.iter().position(|&b| b == 0)?;
+    let exec_path = String::from_utf8_lossy(exec_tail.get(..exec_nul)?).into_owned();
+    if exec_path.is_empty() {
+        return None;
+    }
+    cursor = cursor.saturating_add(exec_nul).saturating_add(1);
+
+    // `KERN_PROCARGS2` aligns `argv[0]` past trailing NUL padding after `exec_path`.
+    while bytes.get(cursor) == Some(&0) {
+        cursor = cursor.saturating_add(1);
+    }
+
+    let mut argv_tokens = Vec::with_capacity(max_args.min(32));
+    for _ in 0..max_args {
+        let Some(rem) = bytes.get(cursor..) else {
+            break;
+        };
+        let Some(rel_nul) = rem.iter().position(|&b| b == 0) else {
+            if !rem.is_empty() {
+                argv_tokens.push(String::from_utf8_lossy(rem).into_owned());
+            }
+            cursor = bytes.len();
+            break;
+        };
+        if rel_nul > 0
+            && let Some(arg_bytes) = rem.get(..rel_nul)
+        {
+            argv_tokens.push(String::from_utf8_lossy(arg_bytes).into_owned());
+        }
+        cursor = cursor.saturating_add(rel_nul).saturating_add(1);
+    }
+
+    let cmdline = if argv_tokens.is_empty() {
+        exec_path.clone()
+    } else {
+        argv_tokens.join(" ")
+    };
+    let session_tag = bytes.get(cursor..).and_then(parse_environ_session_tag);
+
+    Some(MacosProcArgs {
+        exec_path,
+        cmdline,
+        session_tag,
+    })
+}
+
+/// Extracts owning PID from an `IOAccelerator` `IOUserClientCreator` string (`"pid 1234, AppName"`).
+#[must_use]
+pub fn parse_iokit_user_client_creator(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("pid ")?;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let pid = rest.get(..digits_len)?.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Converts an `IOReport` energy counter delta + unit string (`nJ`, `uJ`, `mJ`, `J`) into watts.
+#[must_use]
+pub fn ioreport_energy_to_watts(delta_raw: i64, unit: &str, dt_secs: f64) -> Option<f32> {
+    if delta_raw < 0 || !dt_secs.is_finite() || dt_secs <= 0.001 {
+        return None;
+    }
+    let scale = match unit.trim() {
+        "nJ" => 1e-9,
+        "uJ" | "\u{00B5}J" | "\u{03BC}J" => 1e-6,
+        "mJ" => 1e-3,
+        "J" => 1.0,
+        _ => return None,
+    };
+    let watts = (delta_raw as f64) * scale / dt_secs;
+    (watts.is_finite() && watts >= 0.0).then_some(watts as f32)
+}
+
+/// Thermal domain for a macOS `IOHID` temperature sensor name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosTempKind {
+    Cpu,
+    Gpu,
+}
+
+/// Classifies an `IOHID` `Product` sensor name into CPU or GPU die telemetry while ignoring peripherals.
+#[must_use]
+pub fn classify_macos_temp_sensor(name: &str) -> Option<MacosTempKind> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("nand")
+        || lower.contains("battery")
+        || lower.contains("charger")
+        || lower.contains("gas gauge")
+        || lower.contains("airflow")
+        || lower.contains("palm")
+        || lower.contains("trackpad")
+        || lower.contains("display")
+        || lower.contains("wifi")
+    {
+        return None;
+    }
+    if lower.contains("gpu") {
+        return Some(MacosTempKind::Gpu);
+    }
+    if lower.starts_with("pmu tdie")
+        || lower.starts_with("pacc mtr temp sensor")
+        || lower.starts_with("eacc mtr temp sensor")
+        || lower.starts_with("soc mtr temp sensor")
+        || lower.contains("cpu")
+        || lower.contains("die")
+    {
+        return Some(MacosTempKind::Cpu);
+    }
+    None
+}
+
+/// Decodes an `AppleSMC` typed payload (`flt `, `fpe2`, `sp78`, `ui8 `, `ui16`) into `f32`.
+#[must_use]
+pub fn decode_smc_value(data_type: [u8; 4], bytes: &[u8]) -> Option<f32> {
+    match &data_type {
+        b"flt " => {
+            let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+            let val = f32::from_le_bytes(raw);
+            (val.is_finite() && val >= 0.0).then_some(val)
+        }
+        b"fpe2" => {
+            let raw: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
+            Some(f32::from(u16::from_be_bytes(raw)) / 4.0)
+        }
+        b"sp78" => {
+            let raw: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
+            Some(f32::from(i16::from_be_bytes(raw)) / 256.0)
+        }
+        b"ui8 " => {
+            let b0 = bytes.first().copied()?;
+            Some(f32::from(b0))
+        }
+        b"ui16" => {
+            let raw: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
+            Some(f32::from(u16::from_be_bytes(raw)))
+        }
+        _ => None,
+    }
+}
+
+/// Activity Monitor-aligned macOS memory breakdown in bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacosMemBreakdown {
+    pub active_anon_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub cache_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub used_pct: Percent,
+}
+
+/// Computes normalized macOS memory quantities from `vm_statistics64` counters and page size.
+#[must_use]
+pub fn compute_macos_memory_breakdown(
+    total_bytes: u64,
+    page_size: u64,
+    internal_pages: u64,
+    purgeable_pages: u64,
+    wire_pages: u64,
+    compressor_pages: u64,
+    external_pages: u64,
+) -> MacosMemBreakdown {
+    let active_anon_bytes = internal_pages
+        .saturating_sub(purgeable_pages)
+        .saturating_mul(page_size);
+    let wired_bytes = wire_pages.saturating_mul(page_size);
+    let compressed_bytes = compressor_pages.saturating_mul(page_size);
+    let cache_bytes = external_pages
+        .saturating_add(purgeable_pages)
+        .saturating_mul(page_size);
+    let used_bytes = active_anon_bytes
+        .saturating_add(wired_bytes)
+        .saturating_add(compressed_bytes)
+        .min(total_bytes);
+    let available_bytes = total_bytes.saturating_sub(used_bytes);
+    let used_pct = Percent::from_ratio(used_bytes, total_bytes);
+
+    MacosMemBreakdown {
+        active_anon_bytes,
+        wired_bytes,
+        compressed_bytes,
+        cache_bytes,
+        used_bytes,
+        available_bytes,
+        used_pct,
+    }
+}
+
+/// Maps macOS kernel `memorystatus_level` and `vm_pressure_level` onto `lens.rs` pressure thresholds (`65%`/`82%`).
+#[must_use]
+pub fn compute_macos_memory_pressure(
+    memorystatus_level: Option<i32>,
+    vm_pressure_level: Option<i32>,
+    available_bytes: u64,
+    total_bytes: u64,
+) -> Percent {
+    let raw_from_status = memorystatus_level.map(|lvl| (100 - lvl.clamp(0, 100)) as f32);
+    match vm_pressure_level {
+        Some(4) => Percent::new(raw_from_status.unwrap_or(90.0).max(85.0)),
+        Some(2) => Percent::new(raw_from_status.unwrap_or(72.0).clamp(65.0, 81.0)),
+        Some(1) => Percent::new(raw_from_status.map_or(0.0, |r| (r * 0.60).min(60.0))),
+        _ => {
+            if let Some(raw) = raw_from_status {
+                Percent::new(raw)
+            } else {
+                let avail_pct = Percent::from_ratio(available_bytes, total_bytes).value();
+                if avail_pct < 10.0 {
+                    Percent::new(((10.0 - avail_pct) / 10.0) * 100.0)
+                } else {
+                    Percent::ZERO
+                }
+            }
+        }
+    }
 }

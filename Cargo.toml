@@ -19,6 +19,7 @@ baro-collectors = { path = "crates/baro-collectors" }
 barod = { path = "crates/barod" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
+libc = "0.2"
 nvml-wrapper = "0.13"
 postcard = { version = "1", features = ["use-std"] }
 proptest = "1"
@@ -28,7 +29,7 @@ serde_json = "1"
 unicode-width = "0.2"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 dead_code = "deny"
 unreachable_pub = "deny"
 unused_imports = "deny"

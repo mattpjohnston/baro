@@ -285,8 +285,94 @@ def is_lint_suppression(body: str) -> bool:
         return True
     return False
 
+ALLOWED_UNSAFE_FILES = {
+    'crates/baro-collectors/src/macos_sys.rs',
+}
+safety_re = re.compile(r'//\s*SAFETY:\s+\S')
+unsafe_kw_re = re.compile(r'\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\s*(?:"[^"]*"\s*)?\{)')
+
+def strip_comments_and_strings(src: str) -> str:
+    out = []
+    n = len(src)
+    i = 0
+    in_line = False
+    block_depth = 0
+    in_str = False
+    raw_hashes = None
+    while i < n:
+        ch = src[i]
+        if in_line:
+            if ch == '\n':
+                in_line = False
+                out.append('\n')
+            i += 1
+            continue
+        if block_depth > 0:
+            if src.startswith('/*', i):
+                block_depth += 1
+                i += 2
+            elif src.startswith('*/', i):
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == '\n':
+                    out.append('\n')
+                i += 1
+            continue
+        if raw_hashes is not None:
+            close_pat = '"' + ('#' * raw_hashes)
+            if src.startswith(close_pat, i):
+                i += len(close_pat)
+                raw_hashes = None
+            else:
+                if ch == '\n':
+                    out.append('\n')
+                i += 1
+            continue
+        if in_str:
+            if ch == '\\' and i + 1 < n:
+                if src[i + 1] == '\n':
+                    out.append('\n')
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            elif ch == '\n':
+                out.append('\n')
+            i += 1
+            continue
+        if src.startswith('//', i):
+            in_line = True
+            i += 2
+            continue
+        if src.startswith('/*', i):
+            block_depth = 1
+            i += 2
+            continue
+        if is_ident_boundary(src, i):
+            cm = char_lit_re.match(src, i)
+            if cm:
+                out.append(' ')
+                i = cm.end()
+                continue
+            rm = raw_str_re.match(src, i)
+            if rm:
+                raw_hashes = len(rm.group(1))
+                i = rm.end()
+                continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
 violations = []
+unsafe_violations = []
+safety_violations = []
 for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
+    rel_path = path.replace('\\', '/')
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     lines = src.splitlines()
@@ -295,11 +381,35 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
             cur = lines[start_line - 1] if 0 <= start_line - 1 < len(lines) else ''
             prev = lines[start_line - 2] if 0 <= start_line - 2 < len(lines) else ''
             if not (reason_re.search(cur) or reason_re.search(prev)):
-                violations.append(f"{path}:{start_line}: {cur.strip()}")
+                violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
+            if re.search(r'\bunsafe_code\b', body) and rel_path not in ALLOWED_UNSAFE_FILES:
+                unsafe_violations.append(f"{rel_path}:{start_line}: {cur.strip()}")
+    stripped_lines = strip_comments_and_strings(src).splitlines()
+    for idx, code_line in enumerate(stripped_lines):
+        if unsafe_kw_re.search(code_line):
+            lineno = idx + 1
+            if rel_path not in ALLOWED_UNSAFE_FILES:
+                unsafe_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
+            else:
+                window = lines[max(0, idx - 3):idx + 1]
+                if not any(safety_re.search(w) for w in window):
+                    safety_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
 
 if violations:
     print("check-arch: lint suppression requires '// REASON(YYYY-MM-DD): <reason>' on same or preceding line:", file=sys.stderr)
     for v in violations:
+        print(f"  {v}", file=sys.stderr)
+    sys.exit(1)
+
+if unsafe_violations:
+    print("check-arch: 'unsafe' and unsafe_code suppressions are restricted to designated FFI boundary modules:", file=sys.stderr)
+    for v in unsafe_violations:
+        print(f"  {v}", file=sys.stderr)
+    sys.exit(1)
+
+if safety_violations:
+    print("check-arch: every unsafe item/block requires '// SAFETY: <invariant>' on the same or preceding 3 lines:", file=sys.stderr)
+    for v in safety_violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)
 
