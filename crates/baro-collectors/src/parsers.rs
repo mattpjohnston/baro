@@ -738,6 +738,29 @@ pub fn ioreport_energy_to_watts(delta_raw: i64, unit: &str, dt_secs: f64) -> Opt
     (watts.is_finite() && watts >= 0.0).then_some(watts as f32)
 }
 
+/// Energy channel classification for macOS `IOReport` `Energy Model` telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosEnergyChannel {
+    Cpu,
+    GpuPrimary,
+    GpuFallback,
+}
+
+/// Classifies an `IOReport` `Energy Model` channel name, supporting single-die and multi-die Ultra layouts.
+#[must_use]
+pub fn classify_macos_energy_channel(name: &str) -> Option<MacosEnergyChannel> {
+    if name == "CPU Energy" || name.ends_with(" CPU Energy") || name.ends_with("_CPU Energy") {
+        Some(MacosEnergyChannel::Cpu)
+    } else if name == "GPU Energy" || name.ends_with(" GPU Energy") || name.ends_with("_GPU Energy")
+    {
+        Some(MacosEnergyChannel::GpuPrimary)
+    } else if name == "GPU" || name == "GPU0" {
+        Some(MacosEnergyChannel::GpuFallback)
+    } else {
+        None
+    }
+}
+
 /// Thermal domain for a macOS `IOHID` temperature sensor name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacosTempKind {

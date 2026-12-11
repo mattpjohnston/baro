@@ -1,8 +1,8 @@
 use baro_collectors::parsers::{
-    MacosTempKind, classify_macos_temp_sensor, compute_macos_memory_breakdown,
-    compute_macos_memory_pressure, decode_smc_value, ioreport_energy_to_watts,
-    is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct, parse_diskstats,
-    parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
+    MacosEnergyChannel, MacosTempKind, classify_macos_energy_channel, classify_macos_temp_sensor,
+    compute_macos_memory_breakdown, compute_macos_memory_pressure, decode_smc_value,
+    ioreport_energy_to_watts, is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct,
+    parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
     parse_kern_procargs2, parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io,
     parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
 };
@@ -506,6 +506,53 @@ fn macos_iflist2_parser_skips_rtm_newaddr_and_virtual_nics() {
     assert_eq!(parsed.get(1).expect("en1").name, "en1");
 }
 
+#[test]
+fn macos_energy_channel_classification_handles_single_and_multidie_names() {
+    for cpu_name in [
+        "CPU Energy",
+        "Die 0 CPU Energy",
+        "DIE_0_CPU Energy",
+        "DIE_1_CPU Energy",
+    ] {
+        assert_eq!(
+            classify_macos_energy_channel(cpu_name),
+            Some(MacosEnergyChannel::Cpu),
+            "expected CPU classification for {cpu_name}"
+        );
+    }
+
+    for gpu_name in ["GPU Energy", "Die 1 GPU Energy", "DIE_1_GPU Energy"] {
+        assert_eq!(
+            classify_macos_energy_channel(gpu_name),
+            Some(MacosEnergyChannel::GpuPrimary),
+            "expected primary GPU classification for {gpu_name}"
+        );
+    }
+
+    for fallback_name in ["GPU", "GPU0"] {
+        assert_eq!(
+            classify_macos_energy_channel(fallback_name),
+            Some(MacosEnergyChannel::GpuFallback),
+            "expected fallback GPU classification for {fallback_name}"
+        );
+    }
+
+    for non_energy in [
+        "ANE Energy",
+        "DRAM Energy",
+        "ECPU0",
+        "GPU SRAM",
+        "FakeCPU Energy",
+        "",
+    ] {
+        assert_eq!(
+            classify_macos_energy_channel(non_energy),
+            None,
+            "unexpected classification for {non_energy}"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn parsers_never_panic_on_arbitrary_text(noise in "\\PC{0,256}") {
@@ -522,6 +569,7 @@ proptest! {
         let _ = parse_kern_procargs2(noise.as_bytes());
         let _ = parse_iokit_user_client_creator(&noise);
         let _ = ioreport_energy_to_watts(1000, &noise, 1.0);
+        let _ = classify_macos_energy_channel(&noise);
         let _ = classify_macos_temp_sensor(&noise);
         let _ = decode_smc_value(*b"flt ", noise.as_bytes());
     }

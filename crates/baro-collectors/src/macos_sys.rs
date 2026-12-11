@@ -9,8 +9,9 @@ use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 use crate::parsers::{
-    MacosProcArgs, MacosTempKind, NetIfaceRaw, classify_macos_temp_sensor, decode_smc_value,
-    ioreport_energy_to_watts, macos_iflist2_abi, parse_kern_procargs2, parse_macos_iflist2,
+    MacosEnergyChannel, MacosProcArgs, MacosTempKind, NetIfaceRaw, classify_macos_energy_channel,
+    classify_macos_temp_sensor, decode_smc_value, ioreport_energy_to_watts, macos_iflist2_abi,
+    parse_kern_procargs2, parse_macos_iflist2,
 };
 
 type CfAllocatorRef = *const c_void;
@@ -395,6 +396,44 @@ fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
         return Some(float_val as u64);
     }
     None
+}
+
+fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
+    if let Some(num) = cf_dict_u64(dict, key) {
+        return Some(num);
+    }
+    let val = cf_dict_get(dict, key)?;
+    // SAFETY: `val` is a non-null `CFTypeRef` from `dict`.
+    if unsafe { CFGetTypeID(val) != CFDataGetTypeID() } {
+        return None;
+    }
+    // SAFETY: Verified `val` is a `CFDataRef`.
+    let raw_len = unsafe { CFDataGetLength(val) };
+    let len = usize::try_from(raw_len).ok()?;
+    if len != 4 && len != 8 {
+        return None;
+    }
+    // SAFETY: Verified `val` is a `CFDataRef` with length `4` or `8`.
+    let data_ptr = unsafe { CFDataGetBytePtr(val) };
+    if data_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `data_ptr` points to `len` readable bytes owned by `CFDataRef`.
+    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len) };
+    if let Ok(raw32) = <[u8; 4]>::try_from(bytes) {
+        Some(u64::from(u32::from_le_bytes(raw32)))
+    } else if let Ok(raw64) = <[u8; 8]>::try_from(bytes) {
+        Some(u64::from_le_bytes(raw64))
+    } else {
+        None
+    }
+}
+
+fn cf_dict_vram_bytes(dict: CfDictionaryRef) -> Option<u64> {
+    cf_dict_u64(dict, "VRAM,totalMB")
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .filter(|&bytes| bytes > 0)
+        .or_else(|| cf_dict_u64_or_le_data(dict, "VRAM,totalsize").filter(|&bytes| bytes > 0))
 }
 
 fn cf_dict_f32(dict: CfDictionaryRef, key: &str) -> Option<f32> {
@@ -975,17 +1014,13 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
                 .or_else(|| cf_dict_u64(sdict, "vramUsedBytes"))
                 .or_else(|| cf_dict_u64(sdict, "Alloc system memory"))
                 .unwrap_or(0);
-            let total = cf_dict_u64(sdict, "VRAM,totalMB")
-                .map(|mb| mb.saturating_mul(1024 * 1024))
-                .or_else(|| cf_dict_u64(sdict, "VRAM,totalsize"));
+            let total = cf_dict_vram_bytes(sdict);
             (busy, used, total)
         } else {
             (0.0, 0, None)
         };
 
-        let vram_total = stats_total
-            .or_else(|| cf_dict_u64(pdict, "VRAM,totalMB").map(|mb| mb.saturating_mul(1024 * 1024)))
-            .or_else(|| cf_dict_u64(pdict, "VRAM,totalsize"));
+        let vram_total = stats_total.or_else(|| cf_dict_vram_bytes(pdict));
 
         gpus.push(MacosGpuRaw {
             name,
@@ -1344,7 +1379,7 @@ type FnDelta =
     unsafe extern "C" fn(CfDictionaryRef, CfDictionaryRef, *const c_void) -> CfDictionaryRef;
 type FnChName = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
 type FnChUnit = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
-type FnChFmt = unsafe extern "C" fn(CfDictionaryRef) -> c_int;
+type FnChFmt = unsafe extern "C" fn(CfDictionaryRef) -> u8;
 type FnChInt = unsafe extern "C" fn(CfDictionaryRef, c_int) -> i64;
 
 /// Dynamic `libIOReport.dylib` sampler providing sudoless Apple Silicon CPU and GPU package watts.
@@ -1387,7 +1422,7 @@ impl IoReportSampler {
         let channel_name: FnChName = unsafe { dylib.symbol(c"IOReportChannelGetChannelName") }?;
         // SAFETY: Exact C SPI signature for `IOReportChannelGetUnitLabel`.
         let channel_unit: FnChUnit = unsafe { dylib.symbol(c"IOReportChannelGetUnitLabel") }?;
-        // SAFETY: Exact C SPI signature for `IOReportChannelGetFormat`.
+        // SAFETY: `IOReportChannelGetFormat` returns `IOReportFormat` (`uint8_t`).
         let channel_format: FnChFmt = unsafe { dylib.symbol(c"IOReportChannelGetFormat") }?;
         // SAFETY: Exact C SPI signature for `IOReportSimpleGetIntegerValue`.
         let simple_int: FnChInt = unsafe { dylib.symbol(c"IOReportSimpleGetIntegerValue") }?;
@@ -1468,7 +1503,7 @@ impl IoReportSampler {
         delta_dict: CfDictionaryRef,
         dt_secs: f64,
     ) -> (Option<f32>, Option<f32>) {
-        const K_IOREPORT_FORMAT_SIMPLE: c_int = 1;
+        const K_IOREPORT_FORMAT_SIMPLE: u8 = 1;
 
         let Some(arr_ptr) = cf_dict_get(delta_dict, "IOReportChannels") else {
             return (None, None);
@@ -1498,7 +1533,7 @@ impl IoReportSampler {
             let Some(name) = cf_to_string(name_ptr) else {
                 continue;
             };
-            let Some(target) = classify_energy_channel(&name) else {
+            let Some(target) = classify_macos_energy_channel(&name) else {
                 continue;
             };
             // SAFETY: `chan` is a verified `IOReport` channel dictionary.
@@ -1517,38 +1552,19 @@ impl IoReportSampler {
             };
 
             match target {
-                EnergyChannelTarget::Cpu => {
+                MacosEnergyChannel::Cpu => {
                     pkg_cpu_watts = Some(pkg_cpu_watts.unwrap_or(0.0) + watts);
                 }
-                EnergyChannelTarget::GpuPrimary => {
+                MacosEnergyChannel::GpuPrimary => {
                     gfx_watts = Some(gfx_watts.unwrap_or(0.0) + watts);
                 }
-                EnergyChannelTarget::GpuFallback => {
+                MacosEnergyChannel::GpuFallback => {
                     gfx_fallback_watts = Some(gfx_fallback_watts.unwrap_or(0.0) + watts);
                 }
             }
         }
 
         (pkg_cpu_watts, gfx_watts.or(gfx_fallback_watts))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum EnergyChannelTarget {
-    Cpu,
-    GpuPrimary,
-    GpuFallback,
-}
-
-fn classify_energy_channel(name: &str) -> Option<EnergyChannelTarget> {
-    if name == "CPU Energy" || name.ends_with(" CPU Energy") {
-        Some(EnergyChannelTarget::Cpu)
-    } else if name == "GPU Energy" || name.ends_with(" GPU Energy") {
-        Some(EnergyChannelTarget::GpuPrimary)
-    } else if name == "GPU" || name == "GPU0" {
-        Some(EnergyChannelTarget::GpuFallback)
-    } else {
-        None
     }
 }
 
@@ -1637,6 +1653,9 @@ impl HidTempSampler {
         }
 
         let sensors = discover_hid_sensors(&client, copy_svcs, copy_prop);
+        if sensors.is_empty() {
+            return None;
+        }
 
         Some(Self {
             sensors,

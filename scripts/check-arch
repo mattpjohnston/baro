@@ -264,13 +264,14 @@ def iter_rust_attributes(src: str):
             continue
         if ch == '#':
             start_line = line
+            start_idx = i
             j = skip_ws_and_comments(src, i + 1)
             if j < n and src[j] == '!':
                 j = skip_ws_and_comments(src, j + 1)
             if j < n and src[j] == '[':
                 k, body = scan_attribute(src, j)
                 end_line = start_line + advance_lines(i, k)
-                yield start_line, end_line, body
+                yield start_line, end_line, body, start_idx, k
                 line += advance_lines(i, k)
                 i = k
                 continue
@@ -296,7 +297,19 @@ def is_any_suppression_or_warn(body: str) -> bool:
 
 def is_unsafe_attribute(body: str) -> bool:
     stripped = re.sub(r'\s+', ' ', body).strip()
-    return bool(re.match(r'^unsafe\s*\(', stripped))
+    if re.match(r'^unsafe\s*\(', stripped):
+        return True
+    if re.match(r'^cfg_attr\s*\(', stripped) and re.search(r'\bunsafe\s*\(', stripped):
+        return True
+    return False
+
+def strip_attributes_preserving_lines(stripped_src: str) -> list[str]:
+    chars = list(stripped_src)
+    for _, _, _, start_idx, end_idx in iter_rust_attributes(stripped_src):
+        for pos in range(start_idx, end_idx):
+            if chars[pos] != '\n':
+                chars[pos] = ' '
+    return ''.join(chars).splitlines()
 
 ALLOWED_UNSAFE_FILES = {
     'crates/baro-collectors/src/macos_sys.rs',
@@ -419,25 +432,28 @@ def strip_comments_and_strings(src: str):
         record_comment(comment_start_line, src[comment_start:])
     return ''.join(out), comment_lines
 
-def has_attached_safety(lineno: int, stripped_lines: list[str], comment_lines: dict[int, list[str]], attr_lines: set[int]) -> bool:
+def has_attached_safety(lineno: int, non_attr_lines: list[str], comment_lines: dict[int, list[str]]) -> bool:
     if any(safety_re.search(c) for c in comment_lines.get(lineno, ())):
         return True
     cur = lineno - 1
     while cur >= 1:
+        code = non_attr_lines[cur - 1].strip() if 0 <= cur - 1 < len(non_attr_lines) else ''
+        if code:
+            return False
         if any(safety_re.search(c) for c in comment_lines.get(cur, ())):
             return True
-        code = stripped_lines[cur - 1].strip() if 0 <= cur - 1 < len(stripped_lines) else ''
-        if code and cur not in attr_lines:
-            return False
         cur -= 1
     return False
 
 for root_path in FORBID_UNSAFE_CRATE_ROOTS:
-    if os.path.exists(root_path):
-        stripped_root, _ = strip_comments_and_strings(open(root_path, 'r', encoding='utf-8').read())
-        if not re.search(r'#!\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]', stripped_root):
-            print(f"check-arch: {root_path} must declare '#![forbid(unsafe_code)]'", file=sys.stderr)
-            sys.exit(1)
+    if not os.path.exists(root_path):
+        print(f"check-arch: expected crate root missing: {root_path}", file=sys.stderr)
+        sys.exit(1)
+    with open(root_path, 'r', encoding='utf-8') as f:
+        stripped_root, _ = strip_comments_and_strings(f.read())
+    if not re.search(r'#!\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]', stripped_root):
+        print(f"check-arch: {root_path} must declare '#![forbid(unsafe_code)]'", file=sys.stderr)
+        sys.exit(1)
 
 violations = []
 unsafe_violations = []
@@ -448,13 +464,10 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
         src = f.read()
     lines = src.splitlines()
     stripped_src, comment_lines = strip_comments_and_strings(src)
-    stripped_lines = stripped_src.splitlines()
-    attr_lines: set[int] = set()
+    non_attr_lines = strip_attributes_preserving_lines(stripped_src)
     unsafe_attr_lines: list[int] = []
 
-    for start_line, end_line, body in iter_rust_attributes(src):
-        for ln in range(start_line, end_line + 1):
-            attr_lines.add(ln)
+    for start_line, _end_line, body, _start_idx, _end_idx in iter_rust_attributes(src):
         cur = lines[start_line - 1] if 0 <= start_line - 1 < len(lines) else ''
         prev = lines[start_line - 2] if 0 <= start_line - 2 < len(lines) else ''
         if is_lint_suppression(body):
@@ -470,7 +483,7 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
                 unsafe_attr_lines.append(start_line)
 
     for lineno in unsafe_attr_lines:
-        if not has_attached_safety(lineno, stripped_lines, comment_lines, attr_lines):
+        if not has_attached_safety(lineno, non_attr_lines, comment_lines):
             safety_violations.append(f"{rel_path}:{lineno}: {lines[lineno - 1].strip()}")
 
     for m in unsafe_kw_re.finditer(stripped_src):
@@ -478,7 +491,7 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
         idx = lineno - 1
         if rel_path not in ALLOWED_UNSAFE_FILES:
             unsafe_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
-        elif not has_attached_safety(lineno, stripped_lines, comment_lines, attr_lines):
+        elif not has_attached_safety(lineno, non_attr_lines, comment_lines):
             safety_violations.append(f"{rel_path}:{lineno}: {lines[idx].strip()}")
 
 if violations:

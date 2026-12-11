@@ -393,7 +393,11 @@ fn build_gpu_metrics(
     let mut out = Vec::with_capacity(raw_gpus.len());
     for (idx, raw) in raw_gpus.into_iter().enumerate() {
         let primary = idx == 0;
-        let vram_total = raw.vram_total.unwrap_or(total_mem_bytes).max(raw.vram_used);
+        let vram_total = raw
+            .vram_total
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(total_mem_bytes)
+            .max(raw.vram_used);
         let junc_c = if primary {
             gpu_max_c.and_then(Celsius::new)
         } else {
@@ -597,21 +601,36 @@ struct MacosProcCtx<'a> {
 
 fn collect_macos_processes(ctx: &mut MacosProcCtx<'_>) -> (Vec<ProcessSample>, u32) {
     let raw_pids = macos_sys::list_all_pids();
+    collect_macos_processes_with(ctx, &raw_pids, macos_sys::read_proc_sample)
+}
+
+fn collect_macos_processes_with<F>(
+    ctx: &mut MacosProcCtx<'_>,
+    raw_pids: &[i32],
+    mut read_proc: F,
+) -> (Vec<ProcessSample>, u32)
+where
+    F: FnMut(i32, bool, u32) -> Option<MacosProcRaw>,
+{
+    let mut seen_pids = HashSet::with_capacity(raw_pids.len());
     let mut live_keys = HashSet::with_capacity(raw_pids.len());
     let mut next_denied = HashSet::with_capacity(ctx.denied_pids.len().max(64));
     let mut samples = Vec::with_capacity(raw_pids.len());
     let mut run_queue_len = 0_u32;
 
-    for pid_raw in raw_pids {
+    for &pid_raw in raw_pids {
+        if pid_raw <= 0 || !seen_pids.insert(pid_raw) {
+            continue;
+        }
         let skip_privileged = ctx.denied_pids.contains(&pid_raw);
-        let Some(raw) = macos_sys::read_proc_sample(pid_raw, skip_privileged, ctx.euid) else {
+        let Some(raw) = read_proc(pid_raw, skip_privileged, ctx.euid) else {
             continue;
         };
         if raw.task_denied {
             let _ = next_denied.insert(pid_raw);
         }
-        run_queue_len = run_queue_len.saturating_add(raw.runnable_threads);
         if let Some(sample) = build_proc_sample(ctx, pid_raw, &raw, &mut live_keys) {
+            run_queue_len = run_queue_len.saturating_add(raw.runnable_threads);
             samples.push(sample);
         }
     }
@@ -756,7 +775,7 @@ fn read_fresh_meta(
 ) -> CachedMacosProcMeta {
     let name: Arc<str> = Arc::from(proc_name);
     let (cmdline, session_tag) =
-        if let Some(args) = macos_sys::read_proc_args(pid_i32, procargs_scratch) {
+        if !task_denied && let Some(args) = macos_sys::read_proc_args(pid_i32, procargs_scratch) {
             (
                 Arc::from(args.cmdline.as_str()),
                 args.session_tag.map(|s| Arc::from(s.as_str())),
@@ -771,7 +790,7 @@ fn read_fresh_meta(
     } else {
         macos_sys::read_proc_cwd(pid_i32).map(|p| Arc::from(p.as_str()))
     };
-    let cwd_denied = task_denied && cwd.is_none();
+    let cwd_denied = task_denied;
 
     CachedMacosProcMeta {
         name,
@@ -917,6 +936,12 @@ mod tests {
                     vram_used: 0,
                     vram_total: Some(4_000_000_000),
                 },
+                MacosGpuRaw {
+                    name: String::from("ReportedZero"),
+                    busy_pct: 0.0,
+                    vram_used: 0,
+                    vram_total: Some(0),
+                },
             ],
             64_000_000_000,
             Some(28.5),
@@ -924,7 +949,7 @@ mod tests {
             Some(106.0),
             Some(2100),
         );
-        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus.len(), 3);
         let primary = gpus.first().expect("primary gpu");
         assert_eq!(primary.vram_total.as_u64(), 64_000_000_000);
         assert!(primary.throttled);
@@ -932,6 +957,10 @@ mod tests {
         let secondary = gpus.get(1).expect("secondary gpu");
         assert!(!secondary.throttled);
         assert!(secondary.fan_rpm.is_none());
+        assert_eq!(
+            gpus.get(2).map(|g| g.vram_total.as_u64()),
+            Some(64_000_000_000)
+        );
     }
 
     #[test]
@@ -991,5 +1020,56 @@ mod tests {
         assert_eq!(s_err.cpu_pct, NonNegF32::ZERO);
         // Transient `cpu_time_raw == None` leaves `prev_cpu` untouched at 500_000_000 ns.
         assert_eq!(prev_cpu.get(&key).map(|&(v, _)| v), Some(500_000_000));
+    }
+
+    #[test]
+    fn duplicate_pids_do_not_double_count_run_queue_or_emit_duplicate_pid() {
+        let mut prev_cpu = HashMap::new();
+        let mut prev_io = HashMap::new();
+        let mut meta_cache = HashMap::new();
+        let mut denied_pids = HashSet::new();
+        let mut scratch = Vec::new();
+        let now = Instant::now();
+
+        for tvsec in [1000_u64, 2000_u64] {
+            meta_cache.insert(
+                (4242_u32, tvsec, 0_u64),
+                CachedMacosProcMeta {
+                    name: Arc::from("worker"),
+                    cmdline: Arc::from("worker --run"),
+                    cwd: None,
+                    session_tag: None,
+                    cwd_denied: true,
+                    last_refresh_tick: 1,
+                },
+            );
+        }
+
+        let mut ctx = MacosProcCtx {
+            prev_cpu: &mut prev_cpu,
+            prev_io: &mut prev_io,
+            meta_cache: &mut meta_cache,
+            denied_pids: &mut denied_pids,
+            procargs_scratch: &mut scratch,
+            euid: 501,
+            timebase: (1, 1),
+            tick_counter: 1,
+            now,
+        };
+
+        let mut calls = 0_u32;
+        let (samples, run_queue_len) =
+            collect_macos_processes_with(&mut ctx, &[4242, 4242, 0, -1], |pid, _, _| {
+                calls = calls.saturating_add(1);
+                let mut raw =
+                    MacosProcRaw::with_test_data(u32::try_from(pid).ok()?, "worker", Some(100));
+                raw.start_tvsec = u64::from(calls) * 1000;
+                raw.runnable_threads = 3;
+                Some(raw)
+            });
+
+        assert_eq!(calls, 1);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(run_queue_len, 3);
     }
 }
