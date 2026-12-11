@@ -761,6 +761,22 @@ pub fn classify_macos_energy_channel(name: &str) -> Option<MacosEnergyChannel> {
     }
 }
 
+/// Selects live macOS CPU power watts, falling back to `AppleSMC` when `IOReport` `CPU Energy` is absent or frozen at zero.
+#[must_use]
+pub fn resolve_macos_cpu_power_w(
+    ioreport_cpu_w: Option<f32>,
+    ioreport_cpu_alive: bool,
+    smc_cpu_w: Option<f32>,
+) -> Option<f32> {
+    if let Some(w) = ioreport_cpu_w
+        && w.is_finite()
+        && (w > 0.0 || ioreport_cpu_alive)
+    {
+        return Some(w);
+    }
+    smc_cpu_w.filter(|&w| w.is_finite() && w > 0.0)
+}
+
 /// Thermal domain for a macOS `IOHID` temperature sensor name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacosTempKind {

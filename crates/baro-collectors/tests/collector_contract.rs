@@ -4,7 +4,7 @@ use baro_collectors::parsers::{
     ioreport_energy_to_watts, is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct,
     parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
     parse_kern_procargs2, parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io,
-    parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs,
+    parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs, resolve_macos_cpu_power_w,
 };
 use baro_core::collector::Collector;
 use baro_core::lens::evaluate;
@@ -551,6 +551,22 @@ fn macos_energy_channel_classification_handles_single_and_multidie_names() {
             "unexpected classification for {non_energy}"
         );
     }
+}
+
+#[test]
+fn macos_cpu_power_resolution_falls_back_when_ioreport_is_frozen_zero() {
+    let live = resolve_macos_cpu_power_w(Some(8.5), true, Some(12.0));
+    assert!(live.is_some_and(|w| (w - 8.5).abs() < 1e-5));
+
+    let brief_zero_when_alive = resolve_macos_cpu_power_w(Some(0.0), true, Some(12.0));
+    assert!(brief_zero_when_alive.is_some_and(|w| w.abs() < 1e-5));
+
+    let frozen_zero_with_smc = resolve_macos_cpu_power_w(Some(0.0), false, Some(4.2));
+    assert!(frozen_zero_with_smc.is_some_and(|w| (w - 4.2).abs() < 1e-5));
+
+    assert!(resolve_macos_cpu_power_w(Some(0.0), false, None).is_none());
+    assert!(resolve_macos_cpu_power_w(None, false, Some(f32::NAN)).is_none());
+    assert!(resolve_macos_cpu_power_w(None, false, Some(0.0)).is_none());
 }
 
 proptest! {

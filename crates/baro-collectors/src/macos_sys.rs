@@ -127,6 +127,12 @@ unsafe extern "C" {
         allocator: CfAllocatorRef,
         options: u32,
     ) -> KernReturn;
+    fn IORegistryEntryCreateCFProperty(
+        entry: IoObjectT,
+        key: CfStringRef,
+        allocator: CfAllocatorRef,
+        options: u32,
+    ) -> CfTypeRef;
     fn IORegistryEntryGetParentEntry(
         entry: IoObjectT,
         plane: *const c_char,
@@ -404,9 +410,11 @@ fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
     cf_dict_get(dict, key).and_then(cf_number_to_u64)
 }
 
-fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
-    let val = cf_dict_get(dict, key)?;
-    // SAFETY: `val` is a non-null `CFTypeRef` from `dict`.
+fn cf_val_u64_or_le_data(val: CfTypeRef) -> Option<u64> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null `CFTypeRef`.
     let type_id = unsafe { CFGetTypeID(val) };
     // SAFETY: `CFNumberGetTypeID` returns a process-constant type tag.
     if type_id == unsafe { CFNumberGetTypeID() } {
@@ -436,6 +444,10 @@ fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
+    cf_dict_get(dict, key).and_then(cf_val_u64_or_le_data)
 }
 
 fn cf_dict_vram_bytes(dict: CfDictionaryRef) -> Option<u64> {
@@ -471,6 +483,31 @@ fn io_entry_properties(entry: IoObjectT) -> Option<CfRef> {
         return None;
     }
     CfRef::from_owned(props.cast_const())
+}
+
+fn io_entry_property(entry: IoObjectT, key: &str) -> Option<CfRef> {
+    let cf_key = cf_str(key)?;
+    // SAFETY: `entry` is an active `IOKit` registry entry and `cf_key` is a valid `CFStringRef`.
+    let raw = unsafe {
+        IORegistryEntryCreateCFProperty(entry, cf_key.as_ptr(), K_CF_ALLOCATOR_DEFAULT, 0)
+    };
+    CfRef::from_owned(raw)
+}
+
+fn io_entry_str(entry: IoObjectT, key: &str) -> Option<String> {
+    io_entry_property(entry, key).and_then(|prop| cf_to_string(prop.as_ptr()))
+}
+
+fn io_entry_vram_bytes(entry: IoObjectT) -> Option<u64> {
+    io_entry_property(entry, "VRAM,totalMB")
+        .and_then(|prop| cf_number_to_u64(prop.as_ptr()))
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .filter(|&bytes| bytes > 0)
+        .or_else(|| {
+            io_entry_property(entry, "VRAM,totalsize")
+                .and_then(|prop| cf_val_u64_or_le_data(prop.as_ptr()))
+                .filter(|&bytes| bytes > 0)
+        })
 }
 
 fn copy_c_char_into_stack(buf: &[c_char], out: &mut [u8; 32]) -> u8 {
@@ -999,21 +1036,18 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
         let Some(svc) = IoObject::new(next) else {
             break;
         };
-        let Some(props) = io_entry_properties(svc.0) else {
-            continue;
-        };
-        let pdict = props.as_ptr();
-        let name = cf_dict_str(pdict, "model")
-            .or_else(|| cf_dict_str(pdict, "IOName"))
-            .or_else(|| cf_dict_str(pdict, "IOClass"))
+        let name = io_entry_str(svc.0, "model")
+            .or_else(|| io_entry_str(svc.0, "IOName"))
+            .or_else(|| io_entry_str(svc.0, "IOClass"))
             .unwrap_or_else(|| String::from("Apple GPU"));
 
-        let stats_dict = cf_dict_get(pdict, "PerformanceStatistics").filter(|&ptr| {
+        let stats_ref = io_entry_property(svc.0, "PerformanceStatistics").filter(|prop| {
             // SAFETY: Non-null `CFTypeRef` check against `CFDictionaryGetTypeID`.
-            unsafe { CFGetTypeID(ptr) == CFDictionaryGetTypeID() }
+            unsafe { CFGetTypeID(prop.as_ptr()) == CFDictionaryGetTypeID() }
         });
 
-        let (busy_pct, vram_used, stats_total) = if let Some(sdict) = stats_dict {
+        let (busy_pct, vram_used, stats_total) = if let Some(sref) = &stats_ref {
+            let sdict = sref.as_ptr();
             let busy = cf_dict_f32(sdict, "Device Utilization %")
                 .or_else(|| cf_dict_f32(sdict, "Renderer Utilization %"))
                 .or_else(|| cf_dict_f32(sdict, "Tiler Utilization %"))
@@ -1029,7 +1063,7 @@ pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
             (0.0, 0, None)
         };
 
-        let vram_total = stats_total.or_else(|| cf_dict_vram_bytes(pdict));
+        let vram_total = stats_total.or_else(|| io_entry_vram_bytes(svc.0));
 
         gpus.push(MacosGpuRaw {
             name,
@@ -1391,9 +1425,18 @@ type FnChUnit = unsafe extern "C" fn(CfDictionaryRef) -> CfStringRef;
 type FnChFmt = unsafe extern "C" fn(CfDictionaryRef) -> u8;
 type FnChInt = unsafe extern "C" fn(CfDictionaryRef, c_int) -> i64;
 
+/// CPU and GPU package power telemetry returned by [`IoReportSampler`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MacosPowerRaw {
+    pub(crate) cpu_w: Option<f32>,
+    pub(crate) cpu_alive: bool,
+    pub(crate) gpu_w: Option<f32>,
+}
+
 /// Dynamic `libIOReport.dylib` sampler providing sudoless Apple Silicon CPU and GPU package watts.
 pub(crate) struct IoReportSampler {
     prev_sample: Option<(CfRef, Instant)>,
+    cpu_energy_alive: bool,
     subbed: CfRef,
     sub: CfRef,
     create_samples: FnSamp,
@@ -1462,6 +1505,7 @@ impl IoReportSampler {
 
         Some(Self {
             prev_sample,
+            cpu_energy_alive: false,
             subbed,
             sub,
             create_samples,
@@ -1474,13 +1518,16 @@ impl IoReportSampler {
         })
     }
 
-    pub(crate) fn sample_watts(&mut self, now: Instant) -> (Option<f32>, Option<f32>) {
+    pub(crate) fn sample_watts(&mut self, now: Instant) -> MacosPowerRaw {
         if self
             .prev_sample
             .as_ref()
             .is_some_and(|(_, prev_at)| now.duration_since(*prev_at).as_secs_f64() <= 0.005)
         {
-            return (None, None);
+            return MacosPowerRaw {
+                cpu_alive: self.cpu_energy_alive,
+                ..MacosPowerRaw::default()
+            };
         }
 
         // SAFETY: `self.sub` and `self.subbed` remain valid owned CF objects for `self`'s lifetime.
@@ -1488,12 +1535,18 @@ impl IoReportSampler {
             (self.create_samples)(self.sub.as_ptr(), self.subbed.as_mut_ptr(), ptr::null())
         };
         let Some(cur) = CfRef::from_owned(cur_raw) else {
-            return (None, None);
+            return MacosPowerRaw {
+                cpu_alive: self.cpu_energy_alive,
+                ..MacosPowerRaw::default()
+            };
         };
 
         let Some((prev, prev_at)) = self.prev_sample.take() else {
             self.prev_sample = Some((cur, now));
-            return (None, None);
+            return MacosPowerRaw {
+                cpu_alive: self.cpu_energy_alive,
+                ..MacosPowerRaw::default()
+            };
         };
 
         let dt = now.duration_since(prev_at).as_secs_f64();
@@ -1502,9 +1555,20 @@ impl IoReportSampler {
         self.prev_sample = Some((cur, now));
 
         let Some(delta_dict) = CfRef::from_owned(delta_raw) else {
-            return (None, None);
+            return MacosPowerRaw {
+                cpu_alive: self.cpu_energy_alive,
+                ..MacosPowerRaw::default()
+            };
         };
-        self.extract_watts_from_delta(delta_dict.as_ptr(), dt)
+        let (cpu_w, gpu_w) = self.extract_watts_from_delta(delta_dict.as_ptr(), dt);
+        if cpu_w.is_some_and(|w| w > 0.0) {
+            self.cpu_energy_alive = true;
+        }
+        MacosPowerRaw {
+            cpu_w,
+            cpu_alive: self.cpu_energy_alive,
+            gpu_w,
+        }
     }
 
     fn extract_watts_from_delta(
@@ -1746,7 +1810,14 @@ fn discover_hid_sensors(
 
     // SAFETY: Verified `services` is a valid `CFArrayRef`.
     let count = unsafe { CFArrayGetCount(services.as_ptr()) };
+    const MAX_SENSORS_PER_KIND: usize = 4;
+    let mut cpu_count = 0_usize;
+    let mut gpu_count = 0_usize;
+
     for idx in 0..count {
+        if cpu_count >= MAX_SENSORS_PER_KIND && gpu_count >= MAX_SENSORS_PER_KIND {
+            break;
+        }
         // SAFETY: `idx` is within `0..count`.
         let svc = unsafe { CFArrayGetValueAtIndex(services.as_ptr(), idx) };
         if svc.is_null() {
@@ -1763,8 +1834,16 @@ fn discover_hid_sensors(
         let Some(kind) = classify_macos_temp_sensor(&name) else {
             continue;
         };
+        let slot_count = match kind {
+            MacosTempKind::Cpu => &mut cpu_count,
+            MacosTempKind::Gpu => &mut gpu_count,
+        };
+        if *slot_count >= MAX_SENSORS_PER_KIND {
+            continue;
+        }
         if let Some(retained) = CfRef::retain_from(svc) {
             sensors.push((retained, kind));
+            *slot_count += 1;
         }
     }
     sensors
@@ -1815,11 +1894,15 @@ struct SmcKeyData {
 const _: () = assert!(mem::size_of::<SmcKeyData>() == 80);
 const _: () = assert!(offset_of!(SmcKeyData, bytes) == 48);
 
-/// Optional `AppleSMC` sampler with cached key schemas (`F0Ac`/`F1Ac` fans plus Apple Silicon `Tg0*` and Intel thermal fallback).
+/// Optional `AppleSMC` sampler caching present thermal, fan, and power keys upfront so warm ticks issue zero failed IPCs.
 #[derive(Debug)]
 pub(crate) struct SmcSampler {
     conn: IoConnect,
     key_info_cache: HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
+    cpu_temp_keys: Vec<[u8; 4]>,
+    gpu_temp_keys: Vec<[u8; 4]>,
+    fan_keys: Vec<[u8; 4]>,
+    cpu_power_key: Option<[u8; 4]>,
 }
 
 impl SmcSampler {
@@ -1845,16 +1928,70 @@ impl SmcSampler {
         if kr != 0 || conn_id == 0 {
             return None;
         }
-        Some(Self {
+        let mut sampler = Self {
             conn: IoConnect(conn_id),
-            key_info_cache: HashMap::with_capacity(16),
-        })
+            key_info_cache: HashMap::with_capacity(32),
+            cpu_temp_keys: Vec::with_capacity(4),
+            gpu_temp_keys: Vec::with_capacity(4),
+            fan_keys: Vec::with_capacity(2),
+            cpu_power_key: None,
+        };
+        sampler.discover_keys();
+        Some(sampler)
+    }
+
+    fn discover_keys(&mut self) {
+        const CPU_TEMP_CANDIDATES: [[u8; 4]; 11] = [
+            *b"Tp00", *b"Tp04", *b"Te04", *b"Te08", *b"Tp01", *b"Tp05", *b"Tp09", *b"Tp0C",
+            *b"Tp0f", *b"Te05", *b"TC0P",
+        ];
+        const GPU_TEMP_CANDIDATES: [[u8; 4]; 9] = [
+            *b"Tg04", *b"Tg05", *b"Tg0C", *b"Tg0D", *b"Tg0f", *b"Tg0j", *b"Tg0L", *b"Tg0T",
+            *b"TG0P",
+        ];
+        const FAN_CANDIDATES: [[u8; 4]; 2] = [*b"F0Ac", *b"F1Ac"];
+        const CPU_POWER_CANDIDATES: [[u8; 4]; 4] = [*b"PCPC", *b"PC0R", *b"PHPC", *b"PPMR"];
+        const MAX_CACHED_TEMPS: usize = 4;
+
+        for key in CPU_TEMP_CANDIDATES {
+            if self.cpu_temp_keys.len() >= MAX_CACHED_TEMPS {
+                break;
+            }
+            if read_smc_temp_key(&self.conn, &mut self.key_info_cache, key).is_some() {
+                self.cpu_temp_keys.push(key);
+            }
+        }
+
+        for key in GPU_TEMP_CANDIDATES {
+            if self.gpu_temp_keys.len() >= MAX_CACHED_TEMPS {
+                break;
+            }
+            if read_smc_temp_key(&self.conn, &mut self.key_info_cache, key).is_some() {
+                self.gpu_temp_keys.push(key);
+            }
+        }
+
+        for key in FAN_CANDIDATES {
+            if smc_key_info(&self.conn, &mut self.key_info_cache, key).is_some() {
+                self.fan_keys.push(key);
+            }
+        }
+
+        for key in CPU_POWER_CANDIDATES {
+            if let Some(watts) = read_smc_key(&self.conn, &mut self.key_info_cache, key)
+                && watts.is_finite()
+                && (0.01..=500.0).contains(&watts)
+            {
+                self.cpu_power_key = Some(key);
+                break;
+            }
+        }
     }
 
     pub(crate) fn read_fan_rpm(&mut self) -> Option<u32> {
         let mut max_rpm: Option<f32> = None;
-        for key in [*b"F0Ac", *b"F1Ac"] {
-            if let Some(rpm) = self.read_key(key)
+        for &key in &self.fan_keys {
+            if let Some(rpm) = read_smc_key(&self.conn, &mut self.key_info_cache, key)
                 && rpm.is_finite()
                 && rpm > 0.0
             {
@@ -1864,107 +2001,135 @@ impl SmcSampler {
         max_rpm.map(|r| r.round() as u32)
     }
 
-    pub(crate) fn read_temp_c(&mut self, key: [u8; 4]) -> Option<f32> {
-        let temp = self.read_key(key)?;
-        (temp.is_finite() && (1.0..=130.0).contains(&temp)).then_some(temp)
+    pub(crate) fn read_cpu_temp_c(&mut self) -> Option<f32> {
+        read_smc_temp_avg_and_max(&self.conn, &mut self.key_info_cache, &self.cpu_temp_keys)
+            .map(|(avg, _max)| avg)
     }
 
-    pub(crate) fn read_gpu_temp_fallback(&mut self) -> Option<(f32, f32)> {
-        const GPU_TEMP_KEYS: [[u8; 4]; 8] = [
-            *b"Tg04", *b"Tg05", *b"Tg0D", *b"Tg0f", *b"Tg0j", *b"Tg0L", *b"Tg0T", *b"TG0P",
-        ];
-        let mut sum = 0.0_f64;
-        let mut count = 0_u32;
-        let mut max_temp = 0.0_f32;
-        for key in GPU_TEMP_KEYS {
-            if let Some(t) = self.read_temp_c(key) {
-                sum += f64::from(t);
-                count = count.saturating_add(1);
-                if t > max_temp {
-                    max_temp = t;
-                }
+    pub(crate) fn read_gpu_temp_c(&mut self) -> Option<(f32, f32)> {
+        read_smc_temp_avg_and_max(&self.conn, &mut self.key_info_cache, &self.gpu_temp_keys)
+    }
+
+    pub(crate) fn read_cpu_power_w(&mut self) -> Option<f32> {
+        let key = self.cpu_power_key?;
+        let watts = read_smc_key(&self.conn, &mut self.key_info_cache, key)?;
+        (watts.is_finite() && (0.01..=500.0).contains(&watts)).then_some(watts)
+    }
+}
+
+fn read_smc_temp_key(
+    conn: &IoConnect,
+    cache: &mut HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
+    key: [u8; 4],
+) -> Option<f32> {
+    let temp = read_smc_key(conn, cache, key)?;
+    (temp.is_finite() && (1.0..=130.0).contains(&temp)).then_some(temp)
+}
+
+fn read_smc_temp_avg_and_max(
+    conn: &IoConnect,
+    cache: &mut HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
+    keys: &[[u8; 4]],
+) -> Option<(f32, f32)> {
+    let mut sum = 0.0_f64;
+    let mut count = 0_u32;
+    let mut max_temp = 0.0_f32;
+    for &key in keys {
+        if let Some(temp) = read_smc_temp_key(conn, cache, key) {
+            sum += f64::from(temp);
+            count = count.saturating_add(1);
+            if temp > max_temp {
+                max_temp = temp;
             }
         }
-        (count > 0).then_some(((sum / f64::from(count)) as f32, max_temp))
+    }
+    (count > 0).then_some(((sum / f64::from(count)) as f32, max_temp))
+}
+
+fn smc_key_info(
+    conn: &IoConnect,
+    cache: &mut HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
+    key: [u8; 4],
+) -> Option<(u32, [u8; 4])> {
+    const KERNEL_INDEX_SMC: u32 = 2;
+    const SMC_CMD_READ_KEYINFO: u8 = 9;
+
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
     }
 
-    fn key_info(&mut self, key: [u8; 4]) -> Option<(u32, [u8; 4])> {
-        const KERNEL_INDEX_SMC: u32 = 2;
-        const SMC_CMD_READ_KEYINFO: u8 = 9;
+    // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+    let mut input: SmcKeyData = unsafe { mem::zeroed() };
+    // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+    let mut output: SmcKeyData = unsafe { mem::zeroed() };
+    input.key = u32::from_be_bytes(key);
+    input.data8 = SMC_CMD_READ_KEYINFO;
 
-        if let Some(&cached) = self.key_info_cache.get(&key) {
-            return cached;
-        }
+    let struct_size = mem::size_of::<SmcKeyData>();
+    let mut out_size = struct_size;
+    // SAFETY: Passes 80-byte input and output `SmcKeyData` structs to `AppleSMC` selector 2.
+    let kr = unsafe {
+        IOConnectCallStructMethod(
+            conn.0,
+            KERNEL_INDEX_SMC,
+            (&raw const input).cast(),
+            struct_size,
+            (&raw mut output).cast(),
+            &raw mut out_size,
+        )
+    };
 
-        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
-        let mut input: SmcKeyData = unsafe { mem::zeroed() };
-        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
-        let mut output: SmcKeyData = unsafe { mem::zeroed() };
-        input.key = u32::from_be_bytes(key);
-        input.data8 = SMC_CMD_READ_KEYINFO;
+    let resolved = if kr == 0 && output.result == 0 && output.key_info.data_size > 0 {
+        Some((
+            output.key_info.data_size,
+            output.key_info.data_type.to_be_bytes(),
+        ))
+    } else {
+        None
+    };
+    cache.insert(key, resolved);
+    resolved
+}
 
-        let struct_size = mem::size_of::<SmcKeyData>();
-        let mut out_size = struct_size;
-        // SAFETY: Passes 80-byte input and output `SmcKeyData` structs to `AppleSMC` selector 2.
-        let kr = unsafe {
-            IOConnectCallStructMethod(
-                self.conn.0,
-                KERNEL_INDEX_SMC,
-                (&raw const input).cast(),
-                struct_size,
-                (&raw mut output).cast(),
-                &raw mut out_size,
-            )
-        };
+fn read_smc_key(
+    conn: &IoConnect,
+    cache: &mut HashMap<[u8; 4], Option<(u32, [u8; 4])>>,
+    key: [u8; 4],
+) -> Option<f32> {
+    const KERNEL_INDEX_SMC: u32 = 2;
+    const SMC_CMD_READ_BYTES: u8 = 5;
 
-        let resolved = if kr == 0 && output.result == 0 && output.key_info.data_size > 0 {
-            Some((
-                output.key_info.data_size,
-                output.key_info.data_type.to_be_bytes(),
-            ))
-        } else {
-            None
-        };
-        self.key_info_cache.insert(key, resolved);
-        resolved
+    let (data_size, data_type) = smc_key_info(conn, cache, key)?;
+    let len = usize::try_from(data_size).ok()?.min(32);
+    if len == 0 {
+        return None;
     }
 
-    fn read_key(&mut self, key: [u8; 4]) -> Option<f32> {
-        const KERNEL_INDEX_SMC: u32 = 2;
-        const SMC_CMD_READ_BYTES: u8 = 5;
+    // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+    let mut input: SmcKeyData = unsafe { mem::zeroed() };
+    // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
+    let mut output: SmcKeyData = unsafe { mem::zeroed() };
+    input.key = u32::from_be_bytes(key);
+    input.key_info.data_size = data_size;
+    input.data8 = SMC_CMD_READ_BYTES;
 
-        let (data_size, data_type) = self.key_info(key)?;
-        let len = usize::try_from(data_size).ok()?.min(32);
-        if len == 0 {
-            return None;
-        }
-
-        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
-        let mut input: SmcKeyData = unsafe { mem::zeroed() };
-        // SAFETY: Zero-initialized `#[repr(C)]` POD `SmcKeyData` buffer matches driver expectation.
-        let mut output: SmcKeyData = unsafe { mem::zeroed() };
-        input.key = u32::from_be_bytes(key);
-        input.key_info.data_size = data_size;
-        input.data8 = SMC_CMD_READ_BYTES;
-
-        let struct_size = mem::size_of::<SmcKeyData>();
-        let mut out_size = struct_size;
-        // SAFETY: Passes 80-byte input and output `SmcKeyData` structs to `AppleSMC` selector 2.
-        let kr = unsafe {
-            IOConnectCallStructMethod(
-                self.conn.0,
-                KERNEL_INDEX_SMC,
-                (&raw const input).cast(),
-                struct_size,
-                (&raw mut output).cast(),
-                &raw mut out_size,
-            )
-        };
-        if kr != 0 || output.result != 0 {
-            return None;
-        }
-        decode_smc_value(data_type, output.bytes.get(..len)?)
+    let struct_size = mem::size_of::<SmcKeyData>();
+    let mut out_size = struct_size;
+    // SAFETY: Passes 80-byte input and output `SmcKeyData` structs to `AppleSMC` selector 2.
+    let kr = unsafe {
+        IOConnectCallStructMethod(
+            conn.0,
+            KERNEL_INDEX_SMC,
+            (&raw const input).cast(),
+            struct_size,
+            (&raw mut output).cast(),
+            &raw mut out_size,
+        )
+    };
+    if kr != 0 || output.result != 0 {
+        return None;
     }
+    decode_smc_value(data_type, output.bytes.get(..len)?)
 }
 
 /// Generates a hardware summary string using cached model identifier, core count, and RAM size.

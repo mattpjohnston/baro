@@ -60,6 +60,7 @@ fn spawn_sim_tcp_server_with_batch(
             preseed,
             max_backfill_batch_bytes,
             client_idle_timeout: Duration::from_secs(10),
+            ..DaemonConfig::default()
         },
     )?;
     let (addr, handle) = server.serve_tcp("127.0.0.1:0")?;
@@ -428,9 +429,12 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
 
 #[test]
 fn idle_tcp_clients_expire_and_release_pool_cap() {
+    assert_eq!(DaemonConfig::default().max_tcp_clients, 64);
+
     let mut sim = SimCollector::with_scenario(21, SimScenario::MlDataloader);
     let preseed = sim.preseed_history(3);
     let cap = NonZeroUsize::MIN.saturating_add(31);
+    let test_cap = 8_usize;
     let server = DaemonServer::spawn(
         sim,
         DaemonConfig {
@@ -439,18 +443,19 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             preseed,
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_millis(800),
+            max_tcp_clients: test_cap,
         },
     )
     .expect("spawn idle cap server");
     let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
 
-    let mut idle_conns = Vec::with_capacity(64);
-    for _ in 0..64 {
+    let mut idle_conns = Vec::with_capacity(test_cap);
+    for _ in 0..test_cap {
         idle_conns.push(std::net::TcpStream::connect(addr).expect("idle connect"));
     }
 
-    // 65th TCP client is immediately rejected while all 64 slots are busy.
-    let mut rejected = std::net::TcpStream::connect(addr).expect("65th connect");
+    // 9th TCP client is immediately rejected while all 8 configured slots are busy.
+    let mut rejected = std::net::TcpStream::connect(addr).expect("9th connect");
     let _ = rejected.set_read_timeout(Some(Duration::from_secs(2)));
     let err_msg =
         read_frame_bounded::<_, ServerMessage>(&mut rejected, Duration::from_secs(2), None)
@@ -653,8 +658,21 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
 
     // H3: Refuse non-socket path without deleting it, and leave pre-existing parent mode untouched.
     std::fs::write(&sock_path, b"keep-me").expect("regular file");
-    let (server, tcp_addr, tcp_h) =
-        spawn_sim_tcp_server(SimScenario::MlDataloader, 3, "guard-box", 3).expect("spawn");
+    let mut sim = SimCollector::with_scenario(3, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(3);
+    let test_cap = 8_usize;
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 1_000,
+            history_capacity: NonZeroUsize::MIN.saturating_add(31),
+            preseed,
+            max_tcp_clients: test_cap,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn guard server");
+    let (tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
     let err = server
         .serve_unix(&sock_path)
         .expect_err("must reject regular file");
@@ -700,20 +718,21 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
         .serve_unix(&sym_sock)
         .expect("serve via symlink parent");
 
-    // H2: Saturate all 64 TCP slots and prove the 65th is rejected before confirming Unix stop works.
-    let mut tcp_conns = Vec::with_capacity(64);
-    for _ in 0..64 {
+    // H2: Saturate configured TCP slots and prove the overflow connection is rejected before confirming Unix stop works.
+    let mut tcp_conns = Vec::with_capacity(test_cap);
+    for _ in 0..test_cap {
         tcp_conns.push(std::net::TcpStream::connect(tcp_addr).expect("saturate tcp"));
     }
-    let mut tcp_65 = std::net::TcpStream::connect(tcp_addr).expect("65th tcp probe");
-    let _ = tcp_65.set_read_timeout(Some(Duration::from_secs(2)));
-    let sat_err = read_frame_bounded::<_, ServerMessage>(&mut tcp_65, Duration::from_secs(2), None)
-        .expect("read tcp saturation error");
+    let mut tcp_overflow = std::net::TcpStream::connect(tcp_addr).expect("overflow tcp probe");
+    let _ = tcp_overflow.set_read_timeout(Some(Duration::from_secs(2)));
+    let sat_err =
+        read_frame_bounded::<_, ServerMessage>(&mut tcp_overflow, Duration::from_secs(2), None)
+            .expect("read tcp saturation error");
     assert!(
         matches!(sat_err, Some(ServerMessage::Error { .. })),
         "expected TCP pool saturation error before Unix stop, got {sat_err:?}"
     );
-    drop(tcp_65);
+    drop(tcp_overflow);
     let stopped_pid =
         stop_local_daemon(&sym_sock).expect("unix stop succeeds despite TCP saturation");
     assert_eq!(stopped_pid, std::process::id());
@@ -896,6 +915,7 @@ fn stdio_proxy_keeps_frames_atomic_during_concurrent_shutdown() {
             preseed,
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
+            ..DaemonConfig::default()
         },
     )
     .expect("spawn fast server");

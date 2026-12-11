@@ -15,7 +15,7 @@ use crate::macos_sys::{
 };
 use crate::parsers::{
     CpuStatRaw, CpuTicks, NetIfaceRaw, compute_macos_memory_breakdown,
-    compute_macos_memory_pressure, macos_storage_busy_pct,
+    compute_macos_memory_pressure, macos_storage_busy_pct, resolve_macos_cpu_power_w,
 };
 
 #[derive(Debug, Clone)]
@@ -200,33 +200,47 @@ impl MacosCollector {
         macos_sys::MacosTempsRaw,
         Option<u32>,
     ) {
-        let (cpu_power_w, gpu_power_w) = self
+        let power_raw = self
             .ioreport
             .get_mut_or_init(IoReportSampler::try_new)
-            .map_or((None, None), |sampler| sampler.sample_watts(now));
+            .map_or_default(|sampler| sampler.sample_watts(now));
 
-        let mut temps = self
-            .hid_temps
-            .get_mut_or_init(HidTempSampler::try_new)
-            .map_or_default(HidTempSampler::sample_temps);
-
+        let mut temps = macos_sys::MacosTempsRaw::default();
+        let mut smc_cpu_power = None;
         let fan_rpm = if let Some(smc) = self.smc.get_mut_or_init(SmcSampler::try_new) {
-            if temps.cpu_celsius.is_none() {
-                temps.cpu_celsius = smc.read_temp_c(*b"TC0P");
-            }
-            if temps.gpu_celsius.is_none()
-                && let Some((avg_gpu, max_gpu)) = smc.read_gpu_temp_fallback()
-            {
+            temps.cpu_celsius = smc.read_cpu_temp_c();
+            if let Some((avg_gpu, max_gpu)) = smc.read_gpu_temp_c() {
                 temps.gpu_celsius = Some(avg_gpu);
-                temps.gpu_junction =
-                    Some(temps.gpu_junction.map_or(max_gpu, |prev| prev.max(max_gpu)));
+                temps.gpu_junction = Some(max_gpu);
+            }
+            if !power_raw
+                .cpu_w
+                .is_some_and(|w| w.is_finite() && (w > 0.0 || power_raw.cpu_alive))
+            {
+                smc_cpu_power = smc.read_cpu_power_w();
             }
             smc.read_fan_rpm()
         } else {
             None
         };
 
-        (cpu_power_w, gpu_power_w, temps, fan_rpm)
+        if temps.cpu_celsius.is_none() || temps.gpu_celsius.is_none() {
+            let hid = self
+                .hid_temps
+                .get_mut_or_init(HidTempSampler::try_new)
+                .map_or_default(HidTempSampler::sample_temps);
+            if temps.cpu_celsius.is_none() {
+                temps.cpu_celsius = hid.cpu_celsius;
+            }
+            if temps.gpu_celsius.is_none() {
+                temps.gpu_celsius = hid.gpu_celsius;
+                temps.gpu_junction = hid.gpu_junction;
+            }
+        }
+
+        let cpu_power_w =
+            resolve_macos_cpu_power_w(power_raw.cpu_w, power_raw.cpu_alive, smc_cpu_power);
+        (cpu_power_w, power_raw.gpu_w, temps, fan_rpm)
     }
 }
 

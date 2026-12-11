@@ -39,6 +39,7 @@ pub struct DaemonConfig {
     pub preseed: Vec<SystemSnapshot>,
     pub max_backfill_batch_bytes: usize,
     pub client_idle_timeout: Duration,
+    pub max_tcp_clients: usize,
 }
 
 impl Default for DaemonConfig {
@@ -49,6 +50,7 @@ impl Default for DaemonConfig {
             preseed: Vec::new(),
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
+            max_tcp_clients: MAX_TCP_CLIENTS,
         }
     }
 }
@@ -70,6 +72,7 @@ struct DaemonShared {
     tick_ms: u64,
     max_backfill_batch_bytes: usize,
     client_idle_timeout: Duration,
+    max_tcp_clients: usize,
 }
 
 struct ClientSlotGuard {
@@ -82,7 +85,7 @@ impl ClientSlotGuard {
         let (counter, limit) = if is_unix {
             (&shared.active_unix_clients, MAX_UNIX_CLIENTS)
         } else {
-            (&shared.active_tcp_clients, MAX_TCP_CLIENTS)
+            (&shared.active_tcp_clients, shared.max_tcp_clients)
         };
         let mut cur = counter.load(Ordering::Acquire);
         while cur < limit {
@@ -151,6 +154,7 @@ impl DaemonServer {
             tick_ms,
             max_backfill_batch_bytes: config.max_backfill_batch_bytes,
             client_idle_timeout: config.client_idle_timeout,
+            max_tcp_clients: config.max_tcp_clients.max(1),
         });
 
         let thread_shared = Arc::clone(&shared);
