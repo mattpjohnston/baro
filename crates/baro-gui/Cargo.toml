@@ -9,6 +9,10 @@ repository.workspace = true
 name = "baro-gui"
 path = "src/main.rs"
 
+[features]
+default = ["runtime-shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 baro-collectors.workspace = true
 baro-core.workspace = true
