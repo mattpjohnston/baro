@@ -44,6 +44,7 @@ struct CachedProcMeta {
     dri_fds: Vec<OsString>,
     io_denied: bool,
     last_io_bps: u64,
+    first_seen_tick: u64,
     last_refresh_tick: u64,
     last_fd_scan_tick: u64,
 }
@@ -124,6 +125,7 @@ pub struct LinuxCollector {
     known_kthreads: HashSet<u32>,
     physical_ifaces: HashMap<String, bool>,
     tick_counter: u64,
+    prev_drm_vram_used: Option<u64>,
     page_size_bytes: u64,
     cpu_temp_path: Option<PathBuf>,
     rapl_energy_path: Option<PathBuf>,
@@ -140,6 +142,22 @@ impl std::fmt::Debug for LinuxCollector {
             .field("drm_cards", &self.drm_cards.len())
             .field("nvml_available", &self.nvml.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+struct SystemPsi {
+    cpu: Option<PsiMetric>,
+    irq: Option<PsiMetric>,
+    memory: Option<PsiMetric>,
+    io: Option<PsiMetric>,
+}
+
+fn read_system_psi(scratch: &mut ScratchBuffers) -> SystemPsi {
+    SystemPsi {
+        cpu: read_psi_file(scratch, Path::new("/proc/pressure/cpu")),
+        irq: read_psi_file(scratch, Path::new("/proc/pressure/irq")),
+        memory: read_psi_file(scratch, Path::new("/proc/pressure/memory")),
+        io: read_psi_file(scratch, Path::new("/proc/pressure/io")),
     }
 }
 
@@ -165,6 +183,7 @@ impl LinuxCollector {
             known_kthreads: HashSet::with_capacity(384),
             physical_ifaces: HashMap::new(),
             tick_counter: 0,
+            prev_drm_vram_used: None,
             page_size_bytes,
             cpu_temp_path,
             rapl_energy_path,
@@ -259,17 +278,14 @@ impl Collector for LinuxCollector {
             .map(|prev| cpu_raw.aggregate.total.saturating_sub(prev));
         let cpu_cores = cpu_raw.per_core.len().max(1);
 
-        let cpu_psi = read_psi_file(&mut self.scratch, Path::new("/proc/pressure/cpu"));
-        let irq_psi = read_psi_file(&mut self.scratch, Path::new("/proc/pressure/irq"));
-        let mem_psi = read_psi_file(&mut self.scratch, Path::new("/proc/pressure/memory"));
-        let io_psi = read_psi_file(&mut self.scratch, Path::new("/proc/pressure/io"));
+        let psi = read_system_psi(&mut self.scratch);
 
         let disk_devices = self
             .scratch
             .read_to_string(Path::new("/proc/diskstats"))
             .map_or_default(parse_diskstats);
         let (storage, next_disks) =
-            compute_disk_deltas(self.prev_disks.as_ref(), &disk_devices, io_psi, start);
+            compute_disk_deltas(self.prev_disks.as_ref(), &disk_devices, psi.io, start);
 
         let net_ifaces = self
             .scratch
@@ -282,8 +298,8 @@ impl Collector for LinuxCollector {
             start,
         );
 
-        let memory = build_memory_metrics(mem_raw, mem_psi);
-        let (gpus, nvml_proc_vram) = self.collect_gpus();
+        let memory = build_memory_metrics(mem_raw, psi.memory);
+        let (gpus, nvml_proc_vram, drm_vram_grew) = self.collect_gpus();
 
         let cpu_temp_c = self
             .cpu_temp_path
@@ -302,6 +318,7 @@ impl Collector for LinuxCollector {
             cpu_cores,
             page_size_bytes: self.page_size_bytes,
             tick_counter: self.tick_counter,
+            drm_vram_grew,
             now: start,
         });
 
@@ -327,8 +344,8 @@ impl Collector for LinuxCollector {
                 per_core_pct,
                 temp_c: cpu_temp_c,
                 power_w: cpu_power_w,
-                psi: cpu_psi,
-                irq_psi,
+                psi: psi.cpu,
+                irq_psi: psi.irq,
                 run_queue_len: cpu_raw.run_queue_len,
             },
             memory,
@@ -343,13 +360,23 @@ impl Collector for LinuxCollector {
 }
 
 impl LinuxCollector {
-    fn collect_gpus(&mut self) -> (Vec<GpuMetrics>, HashMap<u32, u64>) {
+    fn collect_gpus(&mut self) -> (Vec<GpuMetrics>, HashMap<u32, u64>, bool) {
+        const DRM_VRAM_GROWTH_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
         let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
+        let drm_vram_used = gpus
+            .iter()
+            .fold(0_u64, |acc, g| acc.saturating_add(g.vram_used.as_u64()));
+        let drm_vram_grew = self.prev_drm_vram_used.is_some_and(|prev| {
+            drm_vram_used.saturating_sub(prev) >= DRM_VRAM_GROWTH_THRESHOLD_BYTES
+        });
+        self.prev_drm_vram_used = (!self.drm_cards.is_empty()).then_some(drm_vram_used);
+
         let nvml_proc_vram = self
             .nvml
             .as_ref()
             .map_or_else(HashMap::new, |nvml| append_nvml_gpus(nvml, &mut gpus));
-        (gpus, nvml_proc_vram)
+        (gpus, nvml_proc_vram, drm_vram_grew)
     }
 }
 
@@ -929,6 +956,7 @@ struct ProcessCollectCtx<'a> {
     cpu_cores: usize,
     page_size_bytes: u64,
     tick_counter: u64,
+    drm_vram_grew: bool,
     now: Instant,
 }
 
@@ -1038,8 +1066,11 @@ fn collect_single_process(
         key,
         proc_dir,
         fresh_name,
-        is_active_or_new,
-        ctx.tick_counter,
+        MetaRefreshCtx {
+            tick_counter: ctx.tick_counter,
+            is_active_or_new,
+            drm_vram_grew: ctx.drm_vram_grew,
+        },
         ctx.scratch,
     );
     let mut io_sample = ProcIoSample {
@@ -1148,13 +1179,37 @@ fn collect_proc_io_rate(
     Ok(0)
 }
 
+#[derive(Clone, Copy)]
+struct MetaRefreshCtx {
+    tick_counter: u64,
+    is_active_or_new: bool,
+    drm_vram_grew: bool,
+}
+
+fn should_rescan_dri_fds(entry: &CachedProcMeta, pid_raw: u32, refresh: MetaRefreshCtx) -> bool {
+    let fd_age = refresh.tick_counter.saturating_sub(entry.last_fd_scan_tick);
+    let proc_age = refresh.tick_counter.saturating_sub(entry.first_seen_tick);
+    let early_startup_scan =
+        entry.dri_fds.is_empty() && refresh.is_active_or_new && proc_age <= 3 && fd_age >= 1;
+    let vram_growth_scan = refresh.drm_vram_grew
+        && refresh.is_active_or_new
+        && entry.dri_fds.is_empty()
+        && fd_age >= 1;
+    let fast_gpu_scan = entry.dri_fds.is_empty()
+        && refresh.is_active_or_new
+        && fd_age >= 5
+        && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 10 == 0;
+    let slow_fd_scan =
+        fd_age >= 10 && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 30 == 0;
+    early_startup_scan || vram_growth_scan || fast_gpu_scan || slow_fd_scan
+}
+
 fn get_or_refresh_meta<'a>(
     cache: &'a mut HashMap<(u32, u64), CachedProcMeta>,
     key: (u32, u64),
     proc_dir: &mut PathBuf,
     fresh_name: Option<Arc<str>>,
-    is_active_or_new: bool,
-    tick_counter: u64,
+    refresh: MetaRefreshCtx,
     scratch: &mut ScratchBuffers,
 ) -> &'a mut CachedProcMeta {
     match cache.entry(key) {
@@ -1162,35 +1217,33 @@ fn get_or_refresh_meta<'a>(
             let entry = occupied.into_mut();
             if let Some(name) = fresh_name {
                 // Process `execve()` or `PR_SET_NAME` mutated image/env in place under the same `(pid, starttime)`.
-                *entry = read_fresh_proc_meta(proc_dir, name, tick_counter, scratch);
+                *entry = read_fresh_proc_meta(proc_dir, name, refresh.tick_counter, scratch);
                 return entry;
             }
-            let fd_age = tick_counter.saturating_sub(entry.last_fd_scan_tick);
-            let fast_gpu_scan = entry.dri_fds.is_empty()
-                && is_active_or_new
-                && fd_age >= 5
-                && (tick_counter.saturating_add(u64::from(key.0))) % 10 == 0;
-            let slow_fd_scan =
-                fd_age >= 10 && (tick_counter.saturating_add(u64::from(key.0))) % 30 == 0;
-            if fast_gpu_scan || slow_fd_scan {
+            if should_rescan_dri_fds(entry, key.0, refresh) {
                 entry.dri_fds = scan_dri_fds(proc_dir, scratch);
-                entry.last_fd_scan_tick = tick_counter;
+                entry.last_fd_scan_tick = refresh.tick_counter;
             }
-            if tick_counter.saturating_sub(entry.last_refresh_tick) >= 2
-                && (tick_counter.saturating_add(u64::from(key.0))) % 5 == 0
+            if refresh.tick_counter.saturating_sub(entry.last_refresh_tick) >= 2
+                && (refresh.tick_counter.saturating_add(u64::from(key.0))) % 5 == 0
             {
                 proc_dir.push("cwd");
                 entry.cwd = fs::read_link(&*proc_dir)
                     .ok()
                     .map(|p| Arc::from(p.to_string_lossy().as_ref()));
                 let _ = proc_dir.pop();
-                entry.last_refresh_tick = tick_counter;
+                entry.last_refresh_tick = refresh.tick_counter;
             }
             entry
         }
         Entry::Vacant(vacant) => {
             let name = fresh_name.unwrap_or_else(|| Arc::from(""));
-            vacant.insert(read_fresh_proc_meta(proc_dir, name, tick_counter, scratch))
+            vacant.insert(read_fresh_proc_meta(
+                proc_dir,
+                name,
+                refresh.tick_counter,
+                scratch,
+            ))
         }
     }
 }
@@ -1244,6 +1297,7 @@ fn read_fresh_proc_meta(
         dri_fds,
         io_denied: false,
         last_io_bps: 0,
+        first_seen_tick: tick_counter,
         last_refresh_tick: tick_counter,
         last_fd_scan_tick: tick_counter,
     }
@@ -1538,6 +1592,7 @@ mod tests {
             dri_fds: Vec::new(),
             io_denied: false,
             last_io_bps: 0,
+            first_seen_tick: 1,
             last_refresh_tick: 1,
             last_fd_scan_tick: 1,
         };
@@ -1664,6 +1719,7 @@ mod tests {
             cpu_cores: 4,
             page_size_bytes: 4096,
             tick_counter: 1,
+            drm_vram_grew: false,
             now: Instant::now(),
         };
         let zombie = collect_single_process(
@@ -1692,5 +1748,108 @@ mod tests {
         assert!(kthread.is_none());
         assert!(ctx.known_kthreads.contains(&501));
         assert!(out.seen_kthreads.contains(&501));
+    }
+
+    #[test]
+    fn late_opened_dri_fd_is_discovered_on_next_tick_and_on_vram_growth() {
+        let guard = make_unique_temp_dir("baro_late_dri_test");
+        let base = &guard.0;
+        fs::create_dir_all(base.join("fd")).expect("mkdir fd");
+        fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
+
+        let mut proc_dir = base.clone();
+        let mut scratch = ScratchBuffers::new();
+        let mut meta_cache = HashMap::new();
+        let key1 = (42_u32, 100_u64);
+
+        // Tick 1: process spawns without any DRM descriptors yet.
+        let m1 = get_or_refresh_meta(
+            &mut meta_cache,
+            key1,
+            &mut proc_dir,
+            Some(Arc::from("ffmpeg")),
+            MetaRefreshCtx {
+                tick_counter: 1,
+                is_active_or_new: true,
+                drm_vram_grew: false,
+            },
+            &mut scratch,
+        );
+        assert_eq!(m1.dri_fds, [] as [OsString; 0]);
+        assert_eq!(m1.first_seen_tick, 1);
+
+        // Process opens `/dev/dri/renderD128` after initial process creation.
+        symlink("/dev/dri/renderD128", base.join("fd/4")).expect("symlink renderD128");
+        fs::write(
+            base.join("fdinfo/4"),
+            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:28:00.0\ndrm-client-id:\t42\ndrm-resident-vram:\t139888 KiB\n",
+        )
+        .expect("write fdinfo 4");
+
+        // Tick 2: early startup scan discovers the late-opened DRM fd immediately.
+        let m2 = get_or_refresh_meta(
+            &mut meta_cache,
+            key1,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 2,
+                is_active_or_new: true,
+                drm_vram_grew: false,
+            },
+            &mut scratch,
+        );
+        assert_eq!(m2.dri_fds, vec![OsString::from("4")]);
+        let (vram1, stale1) = read_proc_drm_vram(&mut proc_dir, &mut m2.dri_fds, &mut scratch);
+        assert_eq!(vram1, 139_888 * 1024);
+        assert!(!stale1);
+
+        // Long-running active process ignores normal non-matching ticks, then rescans on VRAM growth.
+        let key2 = (500_u32, 777_u64);
+        let _ = meta_cache.insert(
+            key2,
+            CachedProcMeta {
+                name: Arc::from("long_proc"),
+                cmdline: Arc::from("long_proc"),
+                session_tag: None,
+                cwd: None,
+                dri_fds: Vec::new(),
+                io_denied: false,
+                last_io_bps: 0,
+                first_seen_tick: 1,
+                last_refresh_tick: 90,
+                last_fd_scan_tick: 90,
+            },
+        );
+        let m3 = get_or_refresh_meta(
+            &mut meta_cache,
+            key2,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 101,
+                is_active_or_new: true,
+                drm_vram_grew: false,
+            },
+            &mut scratch,
+        );
+        assert_eq!(m3.dri_fds, [] as [OsString; 0]);
+
+        let m4 = get_or_refresh_meta(
+            &mut meta_cache,
+            key2,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 102,
+                is_active_or_new: true,
+                drm_vram_grew: true,
+            },
+            &mut scratch,
+        );
+        assert_eq!(m4.dri_fds, vec![OsString::from("4")]);
+        let (vram2, stale2) = read_proc_drm_vram(&mut proc_dir, &mut m4.dri_fds, &mut scratch);
+        assert_eq!(vram2, 139_888 * 1024);
+        assert!(!stale2);
     }
 }
