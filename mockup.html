@@ -1355,8 +1355,530 @@
       color: var(--text-muted);
     }
 
-    .view-panel[hidden] {
+    .view-panel[hidden],
+    .qg-popover[hidden],
+    .tray-context-menu[hidden],
+    .qg-alert[hidden] {
       display: none;
+    }
+
+    /* Menu Bar / System Tray & Quick-Glance Preview */
+    .tray-controls-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .tray-controls-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .tray-stage {
+      position: relative;
+      min-height: 640px;
+      border-radius: var(--radius-window);
+      border: 1px solid var(--border-hairline);
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 78% 18%, light-dark(rgba(59, 111, 212, 0.14), rgba(110, 158, 242, 0.16)), transparent 46%),
+        linear-gradient(155deg, light-dark(#DCE3EE, #0D1117) 0%, light-dark(#E7ECF4, #151B24) 52%, light-dark(#D4DCE8, #0E1218) 100%);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .tray-stage[data-os="windows"] .os-bar {
+      order: 2;
+      height: 40px;
+      border-bottom: none;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .tray-stage[data-os="windows"] .tray-desktop-body {
+      order: 1;
+      flex-direction: column-reverse;
+    }
+
+    .os-bar {
+      height: 28px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: light-dark(rgba(245, 246, 248, 0.84), rgba(20, 23, 29, 0.84));
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-hairline);
+      color: var(--text-primary);
+      font-size: 12px;
+      user-select: none;
+    }
+
+    .os-bar-left,
+    .os-bar-center,
+    .os-bar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .os-menu-strong {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+
+    .os-menu-muted {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .os-clock {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .win-task-pill {
+      padding: 3px 9px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+    }
+
+    .win-task-pill[data-active="true"] {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+    }
+
+    .tray-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      color: var(--text-primary);
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .tray-trigger:hover,
+    .tray-trigger[aria-expanded="true"] {
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+    }
+
+    .tray-glyph-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+    }
+
+    .tray-status-dot {
+      position: absolute;
+      top: 0;
+      right: 0;
+      width: 5px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--text-secondary);
+      opacity: 0;
+    }
+
+    .tray-status-dot[data-state="pressure"] {
+      opacity: 1;
+      background: var(--status-pressure);
+    }
+
+    .tray-status-dot[data-state="stall"] {
+      opacity: 1;
+      background: var(--status-stall);
+    }
+
+    .tray-metric-pill {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .tray-desktop-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 600px;
+    }
+
+    .tray-anchor-layer {
+      display: flex;
+      justify-content: flex-end;
+      padding: 10px 14px;
+    }
+
+    .qg-popover {
+      width: 396px;
+      max-width: calc(100% - 8px);
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.34);
+      overflow: hidden;
+    }
+
+    .qg-header {
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .qg-host-title {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+
+    .qg-host-meta {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-left: 6px;
+    }
+
+    .qg-verdict {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .qg-verdict[data-state="pressure"] {
+      color: var(--status-pressure);
+    }
+
+    .qg-verdict[data-state="stall"] {
+      color: var(--status-stall);
+    }
+
+    .qg-peers {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+    }
+
+    .qg-peer-btn {
+      padding: 7px 8px;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      border-right: 1px solid var(--border-hairline);
+      transition: background-color 120ms ease;
+    }
+
+    .qg-peer-btn:last-child {
+      border-right: none;
+    }
+
+    .qg-peer-btn:hover {
+      background: var(--bg-hover);
+    }
+
+    .qg-peer-btn[aria-current="true"] {
+      background: var(--bg-rail);
+      box-shadow: inset 0 -2px 0 var(--accent);
+    }
+
+    .qg-peer-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .qg-peer-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .qg-peer-name {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .qg-peer-watts {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .qg-peer-meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .qg-alert {
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 11.5px;
+    }
+
+    .qg-alert[data-state="pressure"] {
+      background: var(--status-pressure-bg);
+    }
+
+    .qg-alert[data-state="stall"] {
+      background: var(--status-stall-bg);
+    }
+
+    .qg-alert-text {
+      color: var(--text-primary);
+      line-height: 1.35;
+    }
+
+    .qg-alert-action {
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-primary);
+      flex-shrink: 0;
+    }
+
+    .qg-alert-action:hover {
+      background: var(--bg-hover);
+    }
+
+    .qg-ribbon {
+      padding: 9px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .qg-track {
+      display: grid;
+      grid-template-columns: 44px 1fr 48px;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .qg-track-label {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .qg-track-svg {
+      width: 100%;
+      height: 16px;
+      display: block;
+    }
+
+    .qg-track-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      font-weight: 500;
+      text-align: right;
+      color: var(--text-primary);
+    }
+
+    .qg-track-val[data-state="pressure"] {
+      color: var(--status-pressure);
+    }
+
+    .qg-track-val[data-state="stall"] {
+      color: var(--status-stall);
+    }
+
+    .qg-workloads {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .qg-section-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .qg-wl-row {
+      width: 100%;
+      display: grid;
+      grid-template-columns: 10px 1fr 34px 46px 46px;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 5px;
+      margin: 0 -5px;
+      border-radius: 5px;
+      text-align: left;
+      transition: background-color 120ms ease;
+    }
+
+    .qg-wl-row:hover {
+      background: var(--bg-hover);
+    }
+
+    .qg-wl-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .qg-wl-num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      text-align: right;
+    }
+
+    .qg-footer {
+      padding: 8px 12px;
+      background: var(--bg-rail);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .qg-footer-hint {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .qg-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .qg-primary-btn {
+      padding: 4px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .qg-primary-btn:hover {
+      background: var(--accent);
+      color: #FFFFFF;
+    }
+
+    .tray-context-menu {
+      width: 244px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.34);
+      padding: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .tray-menu-item {
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      text-align: left;
+      color: var(--text-primary);
+    }
+
+    .tray-menu-item:hover {
+      background: var(--bg-hover);
+    }
+
+    .tray-menu-item-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .tray-menu-kbd {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .tray-menu-sep {
+      height: 1px;
+      background: var(--border-hairline);
+      margin: 4px 4px;
+    }
+
+    .tray-menu-heading {
+      padding: 3px 9px 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .tray-menu-danger {
+      color: var(--status-stall);
+    }
+
+    .tray-stage-foot {
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
     }
 
     @media (max-width: 960px) {
@@ -1387,6 +1909,9 @@
         bottom: 0;
         z-index: 10;
       }
+      .tray-anchor-layer {
+        padding: 8px 10px;
+      }
     }
   </style>
 </head>
@@ -1397,7 +1922,8 @@
         <div class="segmented" role="group" aria-label="Surface preview">
           <button type="button" data-view-btn="gui" aria-pressed="true">Desktop GUI (GPUI)</button>
           <button type="button" data-view-btn="tui" aria-pressed="false">Terminal UI (Ratatui)</button>
-          <button type="button" data-view-btn="hud" aria-pressed="false">Gaming HUD (Windows)</button>
+          <button type="button" data-view-btn="hud" aria-pressed="false">Gaming HUD</button>
+          <button type="button" data-view-btn="tray" aria-pressed="false">Menu Bar &amp; Quick-Glance</button>
         </div>
 
         <button type="button" class="pill-btn" id="themeToggleBtn">
@@ -1657,6 +2183,98 @@
         <div style="font-family: var(--font-mono); font-size: 11px; color: #7C8594; display: flex; justify-content: space-between;">
           <span>Ctrl/Cmd+Shift+O toggles click-through overlay</span>
           <span>PresentMonAPI2 / Vulkan layer / Metal stream at 10 Hz</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 4: MENU BAR / SYSTEM TRAY & QUICK-GLANCE -->
+    <section class="view-panel" id="view-tray" hidden>
+      <div class="tray-controls-bar">
+        <div class="tray-controls-group">
+          <div class="segmented" role="group" aria-label="Tray OS surface">
+            <button type="button" data-tray-os="macos" aria-pressed="true">macOS</button>
+            <button type="button" data-tray-os="linux" aria-pressed="false">Linux</button>
+            <button type="button" data-tray-os="windows" aria-pressed="false">Windows</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Tray metric readout">
+            <button type="button" data-tray-pill="icon" aria-pressed="false">Icon only</button>
+            <button type="button" data-tray-pill="pill" aria-pressed="true">Icon + metric pill</button>
+          </div>
+        </div>
+
+        <div class="tray-controls-group">
+          <div class="segmented" role="group" aria-label="Tray alert state">
+            <button type="button" data-tray-alert="healthy" aria-pressed="true">All healthy</button>
+            <button type="button" data-tray-alert="peer-pressure" aria-pressed="false">Peer pressure</button>
+            <button type="button" data-tray-alert="local-stall" aria-pressed="false">Local stall</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Tray popup surface">
+            <button type="button" data-tray-surface="popover" aria-pressed="true">Quick-Glance</button>
+            <button type="button" data-tray-surface="menu" aria-pressed="false">Context menu</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tray-stage" id="trayStage" data-os="macos">
+        <div class="os-bar" id="trayOsBar">
+          <div class="os-bar-left" id="trayBarLeft"></div>
+          <div class="os-bar-center" id="trayBarCenter"></div>
+          <div class="os-bar-right">
+            <button type="button" class="tray-trigger" id="trayTriggerBtn" aria-expanded="true" title="Left-click for Quick-Glance, right-click for menu">
+              <span class="tray-glyph-wrap">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M 3 11.8 A 6 6 0 1 1 13 11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                  <path d="M 8 10 L 11.2 5.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                  <circle cx="8" cy="10" r="1.15" fill="currentColor"/>
+                </svg>
+                <span class="tray-status-dot" id="trayStatusDot" data-state="healthy"></span>
+              </span>
+              <span class="tray-metric-pill" id="trayMetricPill">42W</span>
+            </button>
+            <span class="os-menu-muted" id="trayNetLabel">Wi-Fi</span>
+            <span class="os-clock" id="trayClock">14:22</span>
+          </div>
+        </div>
+
+        <div class="tray-desktop-body">
+          <div class="tray-anchor-layer">
+            <div class="qg-popover" id="qgPopover" aria-label="Baro Quick-Glance">
+              <div class="qg-header">
+                <div>
+                  <span class="qg-host-title" id="qgHostTitle">mbp-m4</span>
+                  <span class="qg-host-meta" id="qgHostMeta">local</span>
+                </div>
+                <span class="qg-verdict" id="qgVerdict" data-state="healthy">
+                  <span class="status-dot" id="qgVerdictDot" data-state="healthy"></span>
+                  <span id="qgVerdictText">Healthy</span>
+                </span>
+              </div>
+
+              <div class="qg-peers" id="qgPeers"></div>
+              <div class="qg-alert" id="qgAlert" hidden></div>
+              <div class="qg-ribbon" id="qgRibbon"></div>
+
+              <div class="qg-workloads">
+                <div class="qg-section-label">Top workloads</div>
+                <div id="qgWorkloadRows"></div>
+              </div>
+
+              <div class="qg-footer">
+                <span class="qg-footer-hint" id="qgHotkeyHint">Opt+Space</span>
+                <div class="qg-footer-actions">
+                  <button type="button" class="inline-btn" id="qgHudBtn">Gaming HUD</button>
+                  <button type="button" class="qg-primary-btn" id="qgOpenBaroBtn">Open Baro</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tray-context-menu" id="trayContextMenu" hidden aria-label="Baro tray menu"></div>
+          </div>
+
+          <div class="tray-stage-foot">
+            <span id="trayBackendDesc">macOS NSStatusItem + NSPopover (monochrome until pressure, 120 fps GPUI surface)</span>
+            <span>Left-click tray icon toggles Quick-Glance, right-click opens context menu</span>
+          </div>
         </div>
       </div>
     </section>
@@ -2008,6 +2626,12 @@
         tuiWidth: "full",
         hudCorner: "left",
         hudStutter: false,
+        trayOs: "macos",
+        trayPill: "pill",
+        trayAlert: "healthy",
+        traySurface: "popover",
+        trayOpen: true,
+        trayUpdateReady: false,
         paletteSel: 0
       };
 
@@ -2617,6 +3241,288 @@
         }
       }
 
+      function renderTray(host, frame) {
+        const isMac = state.trayOs === "macos";
+        const isWin = state.trayOs === "windows";
+        $("trayStage").dataset.os = state.trayOs;
+
+        // OS bar content matched to target platform conventions.
+        if (isMac) {
+          $("trayBarLeft").innerHTML = `
+            <span class="os-menu-strong">Finder</span>
+            <span class="os-menu-muted">File</span>
+            <span class="os-menu-muted">Edit</span>
+            <span class="os-menu-muted">Window</span>
+          `;
+          $("trayBarCenter").innerHTML = "";
+        } else if (state.trayOs === "linux") {
+          $("trayBarLeft").innerHTML = `
+            <span class="os-menu-strong">Workspaces 1 2</span>
+            <span class="os-menu-muted">Terminal</span>
+          `;
+          $("trayBarCenter").innerHTML = `<span class="os-clock">Dec 13  14:22</span>`;
+        } else {
+          $("trayBarLeft").innerHTML = `<span class="os-menu-muted">14°C Clear</span>`;
+          $("trayBarCenter").innerHTML = `
+            <span class="win-task-pill">Terminal</span>
+            <span class="win-task-pill" data-active="true">Baro</span>
+            <span class="win-task-pill">Steam</span>
+          `;
+        }
+        $("trayNetLabel").textContent = isWin ? "ETH" : "Wi-Fi";
+        $("trayClock").hidden = state.trayOs === "linux";
+
+        const backendNotes = {
+          macos: "macOS NSStatusItem + NSPopover (monochrome until pressure, 120 fps GPUI surface)",
+          linux: "Linux StatusNotifierItem over D-Bus (ksni, clean no-op fallback if tray host is absent)",
+          windows: "Windows Shell_NotifyIcon taskbar flyout (Win32 context menu + GPUI Quick-Glance)"
+        };
+        $("trayBackendDesc").textContent = backendNotes[state.trayOs];
+
+        // Derive ambient peer states alongside simulated alert overrides.
+        const peerEntries = Object.values(HOSTS).map(h => {
+          const idx = h.id === state.hostId ? state.cursor : 119;
+          const pf = computeFrameData(h, idx, state.lensId);
+          let vState = pf.verdictState;
+          let watts = getHostWatts(h, idx);
+          if (state.trayAlert === "peer-pressure" && h.id === "linux-ml") {
+            vState = "pressure";
+          } else if (state.trayAlert === "local-stall" && h.id === host.id) {
+            vState = "stall";
+            watts = h.id === "mbp-m4" ? 64 : watts;
+          }
+          return { host: h, frame: pf, vState, watts };
+        });
+
+        const activePeer = peerEntries.find(p => p.host.id === host.id);
+        let badgeState = "healthy";
+        if (peerEntries.some(p => p.vState === "stall")) badgeState = "stall";
+        else if (peerEntries.some(p => p.vState === "pressure")) badgeState = "pressure";
+
+        $("trayStatusDot").dataset.state = badgeState;
+        const metricPill = $("trayMetricPill");
+        metricPill.hidden = state.trayPill !== "pill";
+        metricPill.textContent = `${activePeer.watts}W`;
+        $("trayTriggerBtn").setAttribute("aria-expanded", String(state.trayOpen));
+
+        $("qgPopover").hidden = !state.trayOpen || state.traySurface !== "popover";
+        $("trayContextMenu").hidden = !state.trayOpen || state.traySurface !== "menu";
+
+        // Quick-Glance Header
+        $("qgHostTitle").textContent = host.name;
+        $("qgHostMeta").textContent = `${host.transportLabel}  ${activePeer.watts}W`;
+        const verdictText = activePeer.vState === "stall"
+          ? "Stalled"
+          : activePeer.vState === "pressure"
+            ? "Pressured"
+            : "Healthy";
+        $("qgVerdict").dataset.state = activePeer.vState;
+        $("qgVerdictDot").dataset.state = activePeer.vState;
+        $("qgVerdictText").textContent = verdictText;
+
+        // Peer Switcher Strip
+        $("qgPeers").innerHTML = peerEntries.map(({ host: ph, vState, watts }) => `
+          <button type="button" class="qg-peer-btn" data-qg-host="${ph.id}" aria-current="${ph.id === host.id}">
+            <span class="qg-peer-top">
+              <span class="qg-peer-name-wrap">
+                <span class="status-dot" data-state="${vState}"></span>
+                <span class="qg-peer-name">${ph.name}</span>
+              </span>
+              <span class="qg-peer-watts">${watts}W</span>
+            </span>
+            <span class="qg-peer-meta">${ph.transportLabel}</span>
+          </button>
+        `).join("");
+
+        $("qgPeers").querySelectorAll("[data-qg-host]").forEach(btn => {
+          btn.addEventListener("click", () => selectHost(btn.dataset.qgHost));
+        });
+
+        // Conditional Alert Banner
+        const alertBox = $("qgAlert");
+        if (state.trayAlert === "peer-pressure" && host.id !== "linux-ml") {
+          alertBox.hidden = false;
+          alertBox.dataset.state = "pressure";
+          alertBox.innerHTML = `
+            <span class="qg-alert-text">linux-ml has rising I/O pressure (GPU 0 at 54%)</span>
+            <button type="button" class="qg-alert-action" id="qgAlertJumpBtn">Switch</button>
+          `;
+          $("qgAlertJumpBtn").addEventListener("click", () => selectHost("linux-ml"));
+        } else if (state.trayAlert === "local-stall" || activePeer.vState !== "healthy") {
+          const isStall = state.trayAlert === "local-stall" || activePeer.vState === "stall";
+          alertBox.hidden = false;
+          alertBox.dataset.state = isStall ? "stall" : "pressure";
+          const msg = host.id === "mbp-m4"
+            ? "codex triggered unified memory swap burst (48 MB/s pageouts)"
+            : host.id === "linux-ml"
+              ? "train_eval.py dataloader I/O stall starved GPU 0"
+              : "Cyberpunk2077.exe hit CPU-bound frame spike (21.4 ms)";
+          alertBox.innerHTML = `
+            <span class="qg-alert-text">${msg}</span>
+            <button type="button" class="qg-alert-action" id="qgAlertJumpBtn">Inspect</button>
+          `;
+          $("qgAlertJumpBtn").addEventListener("click", () => {
+            state.view = "gui";
+            state.selectedWorkloadId = host.workloads[0].id;
+            state.inspectorOpen = true;
+            document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "gui")));
+            $("view-gui").hidden = false;
+            $("view-tui").hidden = true;
+            $("view-hud").hidden = true;
+            $("view-tray").hidden = true;
+            renderAll();
+          });
+        } else {
+          alertBox.hidden = true;
+        }
+
+        // Mini Pressure Ribbon (last 60 ticks)
+        const labels = ["CPU", "Mem", host.id === "win-gaming" ? "Frame" : "GPU", "I/O"];
+        $("qgRibbon").innerHTML = host.tracks.map((tr, i) => {
+          const vals = tr.values.slice(-60);
+          const w = 200, h = 16;
+          const pathD = buildSparkPath(vals, vals.length - 1, w, h);
+          const meta = frame.ribbonMeta[i];
+          let trackState = meta.state;
+          let readoutVal = meta.val;
+          if (state.trayAlert === "local-stall" && ((host.id === "mbp-m4" && i === 1) || (host.id === "linux-ml" && i === 3) || (host.id === "win-gaming" && i === 2))) {
+            trackState = "stall";
+            if (host.id === "mbp-m4" && i === 1) readoutVal = "89%";
+          }
+          const stroke = trackState === "stall"
+            ? "var(--status-stall)"
+            : trackState === "pressure"
+              ? "var(--status-pressure)"
+              : "var(--accent)";
+          return `
+            <div class="qg-track">
+              <span class="qg-track-label">${labels[i]}</span>
+              <svg class="qg-track-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+                <line x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}" stroke="var(--track-empty)" stroke-width="1"/>
+                <path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.5"/>
+              </svg>
+              <span class="qg-track-val" data-state="${trackState}">${readoutVal}</span>
+            </div>
+          `;
+        }).join("");
+
+        // Top 3 Workloads
+        const rows = getWorkloadRows(host, state.cursor, frame).slice(0, 3);
+        $("qgWorkloadRows").innerHTML = rows.map((row, idx) => {
+          const wState = (state.trayAlert === "local-stall" && idx === 0)
+            ? "stall"
+            : row.bucket === "Pressured"
+              ? frame.verdictState
+              : "healthy";
+          return `
+            <button type="button" class="qg-wl-row" data-qg-wl="${row.id}">
+              <span class="status-dot" data-state="${wState}"></span>
+              <span class="qg-wl-name">${row.name}</span>
+              <span class="qg-wl-num">${row.procs}p</span>
+              <span class="qg-wl-num">${row.cpu}%</span>
+              <span class="qg-wl-num">${row.mem.toFixed(1)}G</span>
+            </button>
+          `;
+        }).join("");
+
+        $("qgWorkloadRows").querySelectorAll("[data-qg-wl]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            state.view = "gui";
+            state.selectedWorkloadId = btn.dataset.qgWl;
+            state.inspectorOpen = true;
+            document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "gui")));
+            $("view-gui").hidden = false;
+            $("view-tui").hidden = true;
+            $("view-hud").hidden = true;
+            $("view-tray").hidden = true;
+            renderAll();
+          });
+        });
+
+        $("qgHotkeyHint").textContent = isMac ? "Opt+Space" : "Alt+Space";
+
+        // Context Menu
+        const hudKey = isMac ? "Shift+Cmd+O" : "Ctrl+Shift+O";
+        const qgKey = isMac ? "Opt+Space" : "Alt+Space";
+        const updateLabel = state.trayUpdateReady
+          ? "Update ready: v0.2.0 (Restart)"
+          : "Updates: v0.1.0 (Stable)";
+        $("trayContextMenu").innerHTML = `
+          <button type="button" class="tray-menu-item" id="ctxOpenBaro">
+            <span class="tray-menu-item-left">Open Baro</span>
+            <span class="tray-menu-kbd">${isMac ? "Cmd+O" : "Ctrl+O"}</span>
+          </button>
+          <button type="button" class="tray-menu-item" id="ctxQuickGlance">
+            <span class="tray-menu-item-left">Quick-Glance</span>
+            <span class="tray-menu-kbd">${qgKey}</span>
+          </button>
+          <button type="button" class="tray-menu-item" id="ctxToggleHud">
+            <span class="tray-menu-item-left">Toggle Gaming HUD</span>
+            <span class="tray-menu-kbd">${hudKey}</span>
+          </button>
+          <div class="tray-menu-sep"></div>
+          <div class="tray-menu-heading">Switch host</div>
+          ${peerEntries.map(({ host: ph, vState, watts }) => `
+            <button type="button" class="tray-menu-item" data-ctx-host="${ph.id}">
+              <span class="tray-menu-item-left">
+                <span class="status-dot" data-state="${vState}"></span>
+                <span>${ph.name}</span>
+              </span>
+              <span class="tray-menu-kbd">${ph.id === host.id ? "Active" : `${watts}W`}</span>
+            </button>
+          `).join("")}
+          <div class="tray-menu-sep"></div>
+          <button type="button" class="tray-menu-item" id="ctxUpdateStatus">
+            <span class="tray-menu-item-left">${updateLabel}</span>
+          </button>
+          <button type="button" class="tray-menu-item" id="ctxQuit">
+            <span class="tray-menu-item-left tray-menu-danger">Quit Baro</span>
+            <span class="tray-menu-kbd">${isMac ? "Cmd+Q" : "Ctrl+Q"}</span>
+          </button>
+        `;
+
+        $("ctxOpenBaro").addEventListener("click", () => {
+          state.view = "gui";
+          document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "gui")));
+          $("view-gui").hidden = false;
+          $("view-tui").hidden = true;
+          $("view-hud").hidden = true;
+          $("view-tray").hidden = true;
+        });
+        $("ctxQuickGlance").addEventListener("click", () => {
+          state.trayOpen = true;
+          state.traySurface = "popover";
+          syncTrayControlButtons();
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+        $("ctxToggleHud").addEventListener("click", () => {
+          state.view = "hud";
+          document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "hud")));
+          $("view-gui").hidden = true;
+          $("view-tui").hidden = true;
+          $("view-hud").hidden = false;
+          $("view-tray").hidden = true;
+        });
+        $("trayContextMenu").querySelectorAll("[data-ctx-host]").forEach(btn => {
+          btn.addEventListener("click", () => selectHost(btn.dataset.ctxHost));
+        });
+        $("ctxUpdateStatus").addEventListener("click", () => {
+          state.trayUpdateReady = !state.trayUpdateReady;
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+        $("ctxQuit").addEventListener("click", () => {
+          state.trayOpen = false;
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      }
+
+      function syncTrayControlButtons() {
+        document.querySelectorAll("[data-tray-os]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.trayOs === state.trayOs)));
+        document.querySelectorAll("[data-tray-pill]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.trayPill === state.trayPill)));
+        document.querySelectorAll("[data-tray-alert]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.trayAlert === state.trayAlert)));
+        document.querySelectorAll("[data-tray-surface]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.traySurface === state.traySurface && state.trayOpen)));
+      }
+
       function renderAll() {
         const host = getHost();
         const frame = computeFrameData(host, state.cursor, state.lensId);
@@ -2672,6 +3578,7 @@
         renderInspector(host, frame);
         renderTui(host, frame);
         renderHud();
+        renderTray(host, frame);
       }
 
       function selectHost(hostId) {
@@ -2693,6 +3600,7 @@
           $("view-gui").hidden = state.view !== "gui";
           $("view-tui").hidden = state.view !== "tui";
           $("view-hud").hidden = state.view !== "hud";
+          $("view-tray").hidden = state.view !== "tray";
         });
       });
 
@@ -2811,6 +3719,77 @@
         renderHud();
       });
 
+      // Menu Bar / System Tray Controls
+      document.querySelectorAll("[data-tray-os]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.trayOs = btn.dataset.trayOs;
+          syncTrayControlButtons();
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      });
+
+      document.querySelectorAll("[data-tray-pill]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.trayPill = btn.dataset.trayPill;
+          syncTrayControlButtons();
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      });
+
+      document.querySelectorAll("[data-tray-alert]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.trayAlert = btn.dataset.trayAlert;
+          syncTrayControlButtons();
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      });
+
+      document.querySelectorAll("[data-tray-surface]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.traySurface = btn.dataset.traySurface;
+          state.trayOpen = true;
+          syncTrayControlButtons();
+          renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+        });
+      });
+
+      $("trayTriggerBtn").addEventListener("click", () => {
+        if (state.trayOpen && state.traySurface === "popover") {
+          state.trayOpen = false;
+        } else {
+          state.traySurface = "popover";
+          state.trayOpen = true;
+        }
+        syncTrayControlButtons();
+        renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+      });
+
+      $("trayTriggerBtn").addEventListener("contextmenu", e => {
+        e.preventDefault();
+        state.traySurface = "menu";
+        state.trayOpen = true;
+        syncTrayControlButtons();
+        renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
+      });
+
+      $("qgOpenBaroBtn").addEventListener("click", () => {
+        state.view = "gui";
+        document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "gui")));
+        $("view-gui").hidden = false;
+        $("view-tui").hidden = true;
+        $("view-hud").hidden = true;
+        $("view-tray").hidden = true;
+      });
+
+      $("qgHudBtn").addEventListener("click", () => {
+        state.view = "hud";
+        document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "hud")));
+        $("view-gui").hidden = true;
+        $("view-tui").hidden = true;
+        $("view-hud").hidden = false;
+        $("view-tray").hidden = true;
+      });
+
       // Command Palette (<dialog>)
       const palette = $("palette");
       const paletteInput = $("paletteInput");
@@ -2840,7 +3819,19 @@
           { group: "Timeline", label: `Inspect spike: ${getHost().spikeLabel}`, run: () => { state.cursor = getHost().spikeIndex; state.paused = true; renderAll(); } },
           { group: "Timeline", label: "Return to live stream", run: () => { state.cursor = 119; state.paused = false; renderAll(); } },
           { group: "Appearance", label: "Toggle Dark / Daylight theme", run: () => toggleColorScheme() },
-          { group: "Appearance", label: "Toggle host sidebar", run: () => { state.railCollapsed = !state.railCollapsed; renderAll(); } }
+          { group: "Appearance", label: "Toggle host sidebar", run: () => { state.railCollapsed = !state.railCollapsed; renderAll(); } },
+          { group: "Surface", label: "Open Menu Bar & Quick-Glance", run: () => {
+            state.view = "tray";
+            state.trayOpen = true;
+            state.traySurface = "popover";
+            document.querySelectorAll("[data-view-btn]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.viewBtn === "tray")));
+            $("view-gui").hidden = true;
+            $("view-tui").hidden = true;
+            $("view-hud").hidden = true;
+            $("view-tray").hidden = false;
+            syncTrayControlButtons();
+            renderAll();
+          } }
         ];
       }
 
@@ -2951,6 +3942,7 @@
       }, 1000);
 
       syncThemeButton();
+      syncTrayControlButtons();
       renderAll();
     })();
   </script>
