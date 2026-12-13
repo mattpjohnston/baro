@@ -15,6 +15,7 @@ use baro_core::protocol::{
     read_frame_bounded, write_frame,
 };
 use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
     AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, NonNegF32, Percent, Pid,
     ProcessSample, PsiMetric,
@@ -1102,4 +1103,32 @@ fn protocol_mid_body_timeouts_and_oversized_chunk_rejection() {
         chunk_backfill_frames(vec![StreamFrame::Full(Box::new(huge_snap))], 512 * 1024),
         Err(ProtocolError::FrameTooLarge(_))
     ));
+}
+
+#[test]
+fn theme_tokens_and_ghostty_parser_share_exact_constants_and_reject_invalid_input() {
+    assert_eq!(BaroThemeTokens::DARK.bg_canvas.to_u32(), 0x0012_1417);
+    assert_eq!(BaroThemeTokens::DAYLIGHT.bg_canvas.to_u32(), 0x00F5_F6F8);
+    assert_eq!(BaroThemeTokens::DARK.accent, Rgb::new(0x6E, 0x9E, 0xF2));
+
+    let ghostty = "\
+        background = #1a1b26\n\
+        foreground = #c0caf5\n\
+        selection-background = #283457\n\
+        palette = 1 = #f7768e\n\
+        palette = 2 = #9ece6a\n\
+        palette = 3 = #e0af68\n\
+        palette = 4 = #7aa2f7\n\
+    ";
+    let parsed = parse_ghostty_theme_tokens(ghostty).expect("valid ghostty tokens");
+    assert_eq!(parsed.bg_canvas, Rgb::new(0x1A, 0x1B, 0x26));
+    assert_eq!(parsed.text_primary, Rgb::new(0xC0, 0xCA, 0xF5));
+    assert_eq!(parsed.bg_hover, Rgb::new(0x28, 0x34, 0x57));
+    assert_eq!(parsed.stall, Rgb::new(0xF7, 0x76, 0x8E));
+    assert_eq!(parsed.healthy, Rgb::new(0x9E, 0xCE, 0x6A));
+    assert_eq!(parsed.pressure, Rgb::new(0xE0, 0xAF, 0x68));
+    assert_eq!(parsed.accent, Rgb::new(0x7A, 0xA2, 0xF7));
+
+    assert!(parse_ghostty_theme_tokens("background = #123\n").is_err());
+    assert!(parse_ghostty_theme_tokens("# only comments\n").is_err());
 }

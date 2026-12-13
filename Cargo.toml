@@ -3,6 +3,7 @@ members = [
   "crates/baro-core",
   "crates/baro-collectors",
   "crates/baro-tui",
+  "crates/baro-gui",
   "crates/barod",
 ]
 resolver = "2"
@@ -19,6 +20,8 @@ baro-collectors = { path = "crates/baro-collectors" }
 barod = { path = "crates/barod" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
 libc = "0.2"
 nvml-wrapper = "0.13"
 postcard = { version = "1", features = ["use-std"] }

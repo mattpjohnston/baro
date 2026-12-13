@@ -1,0 +1,21 @@
+[package]
+name = "baro-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "baro-gui"
+path = "src/main.rs"
+
+[dependencies]
+baro-collectors.workspace = true
+baro-core.workspace = true
+barod.workspace = true
+clap.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+
+[lints]
+workspace = true

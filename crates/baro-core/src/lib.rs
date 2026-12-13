@@ -7,5 +7,6 @@ pub mod hosts;
 pub mod lens;
 pub mod protocol;
 pub mod sim;
+pub mod theme;
 pub mod types;
 pub mod workloads;

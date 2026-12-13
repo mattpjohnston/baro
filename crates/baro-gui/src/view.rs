@@ -1,0 +1,2095 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use baro_core::collector::Collector;
+use baro_core::lens::EvaluatedView;
+use baro_core::sim::SimCollector;
+use baro_core::types::{
+    AttentionBucket, GpuMetrics, HealthState, HostId, Lens, SystemSnapshot, format_rate,
+    format_uptime,
+};
+use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
+use barod::client::MultiHostManager;
+use gpui::{
+    AnyElement, BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable,
+    FontFeatures, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Pixels, Render, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, quad,
+    transparent_black,
+};
+
+use crate::actions::GuiAction;
+use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
+use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
+use crate::theme::{DensityMetrics, GuiPalette};
+
+const POLL_INTERVAL_MS: u64 = 100;
+const MONO_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(target_os = "windows") {
+    "Consolas"
+} else {
+    "monospace"
+};
+
+/// Backing telemetry stream powering [`BaroGuiView`].
+pub enum TelemetrySource {
+    /// Live background daemon + peer streams managed by `barod::client`.
+    LiveMulti(MultiHostManager),
+    /// Simulated multi-host fleet (`mbp-m4`, `linux-ml`, `win-gaming`).
+    DemoMulti {
+        hosts: Vec<SimCollector>,
+        tick_ms: u64,
+        last_tick: Instant,
+    },
+    /// In-process single collector fallback when auto-starting `barod` is disabled.
+    LocalSingle {
+        collector: Box<dyn Collector + Send>,
+        tick_ms: u64,
+        last_tick: Instant,
+    },
+}
+
+impl std::fmt::Debug for TelemetrySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LiveMulti(_) => f.debug_tuple("LiveMulti").finish(),
+            Self::DemoMulti { hosts, tick_ms, .. } => f
+                .debug_struct("DemoMulti")
+                .field("hosts", &hosts.len())
+                .field("tick_ms", tick_ms)
+                .finish(),
+            Self::LocalSingle { tick_ms, .. } => f
+                .debug_struct("LocalSingle")
+                .field("tick_ms", tick_ms)
+                .finish(),
+        }
+    }
+}
+
+/// Root GPUI view rendering the Baro instrument window.
+pub struct BaroGuiView {
+    pub state: GuiState,
+    source: TelemetrySource,
+    focus_handle: FocusHandle,
+    ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl std::fmt::Debug for BaroGuiView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaroGuiView")
+            .field("active_host", &self.state.active_host_index())
+            .field("lens", &self.state.lens)
+            .field("palette_open", &self.state.palette_open)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BaroGuiView {
+    /// Initializes the GPUI desktop view, window activation watcher, and background stream loop.
+    pub fn new(
+        state: GuiState,
+        source: TelemetrySource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.state.set_window_active(window.is_window_active());
+            cx.notify();
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
+                    .await;
+                let keep_running = this.update(cx, |view, cx| {
+                    if view.poll_sources() {
+                        cx.notify();
+                    }
+                });
+                if keep_running.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            state,
+            source,
+            focus_handle,
+            ribbon_bounds: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn poll_sources(&mut self) -> bool {
+        let mut changed = false;
+        match &mut self.source {
+            TelemetrySource::LiveMulti(manager) => {
+                for update in manager.drain_updates() {
+                    self.state.apply_peer_update(update);
+                    changed = true;
+                }
+            }
+            TelemetrySource::DemoMulti {
+                hosts,
+                tick_ms,
+                last_tick,
+            } => {
+                if last_tick.elapsed() >= Duration::from_millis(*tick_ms) {
+                    *last_tick = Instant::now();
+                    for (idx, sim) in hosts.iter_mut().enumerate() {
+                        if let Ok(snap) = sim.collect() {
+                            self.state.push_peer_snapshot(idx, snap);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            TelemetrySource::LocalSingle {
+                collector,
+                tick_ms,
+                last_tick,
+            } => {
+                if last_tick.elapsed() >= Duration::from_millis(*tick_ms) {
+                    *last_tick = Instant::now();
+                    match collector.collect() {
+                        Ok(snap) => {
+                            self.state.push_local_snapshot(snap);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            self.state.last_poll_error = Some(err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn scrub_from_position(&mut self, pos_x: Pixels) {
+        let Some(bounds) = self.ribbon_bounds.get() else {
+            return;
+        };
+        let width_px = bounds.size.width / px(1.0);
+        if width_px <= 1.0 {
+            return;
+        }
+        let ratio = (pos_x - bounds.origin.x) / bounds.size.width;
+        self.state.scrub_to_ratio(ratio);
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("k") {
+            self.state.apply_action(GuiAction::TogglePalette);
+            cx.notify();
+            return;
+        }
+
+        if self.state.palette_open {
+            self.handle_palette_key(ks, cx);
+            return;
+        }
+
+        match ks.key.as_str() {
+            "1" => self.state.set_lens(Lens::Auto),
+            "2" => self.state.set_lens(Lens::Agents),
+            "3" => self.state.set_lens(Lens::MlCompute),
+            "4" => self.state.set_lens(Lens::Gaming),
+            "space" => self.state.toggle_pause(),
+            "[" => {
+                if self.state.is_scrubbed() {
+                    self.state.step_scrub(-1);
+                } else {
+                    self.state.apply_action(GuiAction::ToggleRail);
+                }
+            }
+            "]" => {
+                if self.state.is_scrubbed() {
+                    self.state.step_scrub(1);
+                }
+            }
+            "j" | "down" => self.state.move_workload_selection(1),
+            "k" | "up" => self.state.move_workload_selection(-1),
+            "enter" => self.state.toggle_inspector(),
+            "d" => self.state.apply_action(GuiAction::ToggleDensity),
+            "t" => self.state.apply_action(GuiAction::ToggleTheme),
+            "h" => self.state.cycle_host(),
+            "escape" => {
+                if self.state.inspector_open {
+                    self.state.inspector_open = false;
+                } else if self.state.is_scrubbed() {
+                    self.state.return_to_live();
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn handle_palette_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
+        match ks.key.as_str() {
+            "escape" => self.state.close_palette(),
+            "down" => self.state.move_palette_selection(1),
+            "up" => self.state.move_palette_selection(-1),
+            "enter" => self.state.execute_selected_palette_command(),
+            "backspace" => {
+                let mut next = self.state.palette_query.clone();
+                let _ = next.pop();
+                self.state.set_palette_query(next);
+            }
+            _ => {
+                if !ks.modifiers.control
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.alt
+                    && let Some(ch) = &ks.key_char
+                    && !ch.chars().any(char::is_control)
+                {
+                    let mut next = self.state.palette_query.clone();
+                    next.push_str(ch);
+                    self.state.set_palette_query(next);
+                } else {
+                    return;
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for BaroGuiView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for BaroGuiView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.state.resolved_palette();
+        let metrics = self.state.density.metrics();
+        let opacity = self.state.effective_opacity();
+        let peers = self.state.peer_summaries();
+        let active_idx = self.state.active_host_index();
+        let active_lens = self.state.lens;
+        let rail_collapsed = self.state.rail_collapsed;
+        let inspector_open = self.state.inspector_open;
+        let palette_open = self.state.palette_open;
+        let palette_query = self.state.palette_query.clone();
+        let palette_selected = self.state.palette_selected;
+        let density_label = self.state.density.label();
+        let theme_label = self.state.theme_mode.label();
+        let filtered_commands = if palette_open {
+            self.state.filtered_palette_commands()
+        } else {
+            Vec::new()
+        };
+
+        let toolbar = self.render_toolbar(&pal, density_label, theme_label, cx);
+        let rail = if rail_collapsed {
+            None
+        } else {
+            Some(self.render_left_rail(&pal, metrics, &peers, active_idx, active_lens, cx))
+        };
+        let workspace = self.render_workspace(&pal, metrics, cx);
+        let inspector = if inspector_open {
+            Some(self.render_inspector(&pal, metrics, cx))
+        } else {
+            None
+        };
+
+        let mut root = div()
+            .id("baro-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_canvas)
+            .text_color(pal.text_primary)
+            .font_features(tabular_features())
+            .opacity(opacity)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.handle_key_down(ev, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.state.is_scrubbing() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.scrub_from_position(ev.position.x);
+                    } else {
+                        this.state.end_scrubbing();
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.state.is_scrubbing() {
+                        this.state.end_scrubbing();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .children(rail)
+                    .child(workspace)
+                    .children(inspector),
+            );
+
+        if palette_open {
+            root = root.child(Self::render_palette_modal(
+                &pal,
+                &palette_query,
+                palette_selected,
+                &filtered_commands,
+                cx,
+            ));
+        }
+
+        root
+    }
+}
+
+impl BaroGuiView {
+    fn render_toolbar(
+        &self,
+        pal: &GuiPalette,
+        density_label: &'static str,
+        theme_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view = self.state.active_view();
+        let health = view
+            .evaluated
+            .as_ref()
+            .map_or(HealthState::Healthy, |ev| ev.health);
+
+        div()
+            .h(px(36.0))
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .bg(pal.bg_rail)
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(toolbar_btn(
+                        "toggle-rail-btn",
+                        "Rail [",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.apply_action(GuiAction::ToggleRail);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("baro"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(format!(
+                                "{}  ({})",
+                                view.host_label,
+                                format_peer_status(view.peer_status)
+                            )),
+                    ),
+            )
+            .child(Self::render_toolbar_actions(
+                health,
+                pal,
+                density_label,
+                theme_label,
+                cx,
+            ))
+    }
+
+    fn render_toolbar_actions(
+        health: HealthState,
+        pal: &GuiPalette,
+        density_label: &'static str,
+        theme_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let status_col = pal.status_color(health);
+        let palette_shortcut = if cfg!(target_os = "macos") {
+            "Cmd+K"
+        } else {
+            "Ctrl+K"
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(pal.border_hairline)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(dot_badge(status_col))
+                    .child(health.label()),
+            )
+            .child(toolbar_btn(
+                "toggle-density-btn",
+                density_label,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.state.apply_action(GuiAction::ToggleDensity);
+                    cx.notify();
+                }),
+            ))
+            .child(toolbar_btn(
+                "toggle-theme-btn",
+                theme_label,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.state.apply_action(GuiAction::ToggleTheme);
+                    cx.notify();
+                }),
+            ))
+            .child(toolbar_btn(
+                "open-palette-btn",
+                &format!("Commands  {palette_shortcut}"),
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.state.apply_action(GuiAction::TogglePalette);
+                    cx.notify();
+                }),
+            ))
+    }
+
+    fn render_left_rail(
+        &self,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        peers: &[GuiPeerSummary],
+        active_idx: usize,
+        active_lens: Lens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active_view = self.state.active_view();
+        let resolved_lens = active_view
+            .evaluated
+            .as_ref()
+            .map_or(active_lens, |ev| ev.effective_lens);
+        let retained_frames = self.state.history.len();
+
+        let mut host_col = div().flex().flex_col().gap_0p5();
+        for peer in peers {
+            host_col = host_col.child(Self::render_rail_host_row(
+                peer,
+                peer.host_idx == active_idx,
+                pal,
+                cx,
+            ));
+        }
+
+        let mut lens_col = div().flex().flex_col().gap_0p5();
+        for (idx, (lens, key_label)) in [
+            (Lens::Auto, "1"),
+            (Lens::Agents, "2"),
+            (Lens::MlCompute, "3"),
+            (Lens::Gaming, "4"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lens_col = lens_col.child(Self::render_rail_lens_row(
+                (idx, lens, key_label),
+                active_lens,
+                resolved_lens,
+                pal,
+                cx,
+            ));
+        }
+
+        div()
+            .w(px(metrics.rail_width_px))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .bg(pal.bg_rail)
+            .border_r_1()
+            .border_color(pal.border_hairline)
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(section_heading("Hosts", pal))
+                            .child(host_col),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(section_heading("Lenses", pal))
+                            .child(lens_col),
+                    ),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(pal.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(mono_text(
+                        &format!("Ring {retained_frames}/900 frames"),
+                        pal.text_muted,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Space pause  Enter inspect"),
+                    ),
+            )
+    }
+
+    fn render_rail_host_row(
+        peer: &GuiPeerSummary,
+        is_active: bool,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let host_idx = peer.host_idx;
+        let watts_label = peer
+            .total_power_w
+            .map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value()));
+        let row_bg = if is_active {
+            pal.bg_hover
+        } else {
+            gpui::transparent_black()
+        };
+
+        div()
+            .id(SharedString::from(format!("rail-host-{host_idx}")))
+            .px_2()
+            .py(px(6.0))
+            .rounded(px(5.0))
+            .bg(row_bg)
+            .hover(|s| s.bg(pal.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.select_host(host_idx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(dot_badge(pal.status_color(peer.health)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(peer.label.as_str().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(format_peer_status(&peer.status)),
+                            ),
+                    ),
+            )
+            .child(mono_text(&watts_label, pal.text_secondary))
+    }
+
+    fn render_rail_lens_row(
+        spec: (usize, Lens, &'static str),
+        active_lens: Lens,
+        resolved_lens: Lens,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (idx, lens, key_label) = spec;
+        let selected = active_lens == lens;
+        let auto_target = active_lens == Lens::Auto && resolved_lens == lens && lens != Lens::Auto;
+        let row_bg = if selected {
+            pal.bg_hover
+        } else {
+            gpui::transparent_black()
+        };
+
+        div()
+            .id(SharedString::from(format!("rail-lens-{idx}")))
+            .px_2()
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .bg(row_bg)
+            .hover(|s| s.bg(pal.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.set_lens(lens);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(pal.border_hairline)
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(key_label),
+                    )
+                    .child(div().text_xs().child(lens.label())),
+            )
+            .when(auto_target, |el| {
+                el.child(div().text_xs().text_color(pal.accent).child("Active"))
+            })
+    }
+
+    fn render_workspace(
+        &self,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let view = self.state.active_view();
+        let pad_x = px(metrics.section_pad_x);
+        let pad_y = px(metrics.section_pad_y);
+
+        let mut col = div()
+            .id("workspace-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .overflow_y_scroll()
+            .child(self.render_host_header(&view, pal, pad_x, pad_y));
+
+        if let Some(err) = view.last_poll_error {
+            col = col.child(
+                div()
+                    .px(pad_x)
+                    .py_1p5()
+                    .bg(pal.pressure_bg)
+                    .border_b_1()
+                    .border_color(pal.border_hairline)
+                    .text_xs()
+                    .text_color(pal.pressure)
+                    .child(format!("Peer status: {err}")),
+            );
+        }
+
+        if let Some(ev) = &view.evaluated
+            && let Some(anomaly) = &ev.anomaly
+        {
+            col = col.child(Self::render_anomaly_banner(
+                anomaly.state,
+                &anomaly.title,
+                &anomaly.detail,
+                &view.ribbon.offset_label,
+                pal,
+                pad_x,
+            ));
+        }
+
+        col = col.child(self.render_ribbon_section(&view, pal, metrics, cx));
+
+        if let (Some(snap), Some(ev)) = (view.snapshot, view.evaluated.as_ref()) {
+            col = col
+                .child(render_subsystems_section(snap, ev, pal, metrics))
+                .child(self.render_workloads_section(&view, ev, pal, metrics, cx));
+        } else {
+            col = col.child(
+                div()
+                    .px(pad_x)
+                    .py_6()
+                    .text_sm()
+                    .text_color(pal.text_secondary)
+                    .child(format!(
+                        "Waiting for telemetry from {} ({})...",
+                        view.host_label,
+                        format_peer_status(view.peer_status)
+                    )),
+            );
+        }
+
+        col
+    }
+
+    fn render_host_header(
+        &self,
+        view: &ActiveGuiView<'_>,
+        pal: &GuiPalette,
+        pad_x: Pixels,
+        pad_y: Pixels,
+    ) -> Div {
+        let (hw, uptime) = view.snapshot.map_or_else(
+            || (String::from("Collecting metadata"), String::from("--")),
+            |s| {
+                (
+                    format!("{}  {}", s.host.os_name, s.host.hardware_summary),
+                    format_uptime(s.host.uptime_secs),
+                )
+            },
+        );
+        let watts = view
+            .evaluated
+            .as_ref()
+            .and_then(|ev| ev.total_power_w)
+            .map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value()));
+        let lens_desc = view.evaluated.as_ref().map_or_else(
+            || String::from(self.state.lens.label()),
+            |ev| {
+                if self.state.lens == Lens::Auto {
+                    format!("Auto ({})", ev.effective_lens.label())
+                } else {
+                    String::from(ev.effective_lens.label())
+                }
+            },
+        );
+
+        div()
+            .px(pad_x)
+            .py(pad_y)
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(view.host_label.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .truncate()
+                                    .child(hw),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(pal.text_muted).child(lens_desc)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(mono_text(&uptime, pal.text_secondary))
+                    .child(mono_text(&watts, pal.text_primary)),
+            )
+    }
+
+    fn render_anomaly_banner(
+        state: HealthState,
+        title: &str,
+        detail: &str,
+        offset_label: &str,
+        pal: &GuiPalette,
+        pad_x: Pixels,
+    ) -> Div {
+        let accent = pal.status_color(state);
+        let bg = if state == HealthState::Stalled {
+            pal.stall_bg
+        } else {
+            pal.pressure_bg
+        };
+
+        div()
+            .bg(bg)
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .child(div().w(px(3.0)).bg(accent))
+            .child(
+                div()
+                    .flex_1()
+                    .px(pad_x)
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(title.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_primary)
+                                    .child(detail.to_string()),
+                            ),
+                    )
+                    .child(mono_text(offset_label, pal.text_secondary)),
+            )
+    }
+
+    fn render_ribbon_section(
+        &self,
+        view: &ActiveGuiView<'_>,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pad_x = px(metrics.section_pad_x);
+        let pad_y = px(metrics.section_pad_y);
+        let ribbon = &view.ribbon;
+        let has_spike = self.state.history.find_peak_pressure_index().is_some();
+
+        let mut tracks_box = div()
+            .id("ribbon-tracks-hit")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.state.begin_scrubbing();
+                    this.scrub_from_position(ev.position.x);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.end_scrubbing();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.end_scrubbing();
+                    cx.notify();
+                }),
+            );
+
+        for (idx, track) in ribbon.tracks.iter().enumerate() {
+            tracks_box = tracks_box.child(self.render_ribbon_track(
+                idx,
+                track,
+                ribbon.cursor_ratio,
+                pal,
+                metrics.ribbon_track_height_px,
+            ));
+        }
+
+        div()
+            .px(pad_x)
+            .py(pad_y)
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::render_ribbon_header(ribbon, has_spike, pal, cx))
+            .child(tracks_box)
+    }
+
+    fn render_ribbon_header(
+        ribbon: &RibbonSnapshot,
+        has_spike: bool,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    .child(section_heading("Pressure ribbon", pal))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Drag timeline to scrub history"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(if ribbon.is_live {
+                                pal.bg_hover
+                            } else {
+                                pal.accent_soft
+                            })
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(if ribbon.is_live {
+                                pal.text_secondary
+                            } else {
+                                pal.accent
+                            })
+                            .child(ribbon.offset_label.clone()),
+                    )
+                    .when(has_spike, |el| {
+                        el.child(toolbar_btn(
+                            "jump-spike-btn",
+                            "Peak spike",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.jump_to_peak_spike();
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(toolbar_btn(
+                        "pause-ribbon-btn",
+                        if ribbon.is_live { "Pause" } else { "Live" },
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.toggle_pause();
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn render_ribbon_track(
+        &self,
+        track_idx: usize,
+        track: &RibbonTrackData,
+        cursor_ratio: f32,
+        pal: &GuiPalette,
+        height_px: f32,
+    ) -> Div {
+        let samples = Arc::new(track.samples.clone());
+        let pal_copy = *pal;
+        let shared_bounds = if track_idx == 0 {
+            Some(Rc::clone(&self.ribbon_bounds))
+        } else {
+            None
+        };
+        let state_color = if track.state == HealthState::Healthy {
+            pal.text_primary
+        } else {
+            pal.status_color(track.state)
+        };
+        let note_color = if track.state == HealthState::Healthy {
+            pal.text_muted
+        } else {
+            pal.status_color(track.state)
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .h(px(height_px))
+            .child(
+                div()
+                    .w(px(54.0))
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(track.label),
+            )
+            .child(
+                div().flex_1().h(px(height_px)).child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            if let Some(cell) = &shared_bounds {
+                                cell.set(Some(bounds));
+                            }
+                            bounds
+                        },
+                        move |bounds, _prepaint, window, _cx| {
+                            paint_ribbon_canvas(bounds, &samples, cursor_ratio, &pal_copy, window);
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(124.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(mono_text(&track.readout, state_color))
+                    .child(mono_text(&track.note, note_color)),
+            )
+    }
+
+    fn render_workloads_section(
+        &self,
+        view: &ActiveGuiView<'_>,
+        ev: &EvaluatedView,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pad_x = px(metrics.section_pad_x);
+        let pad_y = px(metrics.section_pad_y);
+        let frozen = self.state.stabilizer.is_hover_frozen();
+        let selected_id = self.state.selected_workload_id.as_deref();
+        let extra_header = ev.extra_col.header();
+
+        let mut list = div()
+            .id("workloads-hover-region")
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|this, &hovered, _, cx| {
+                this.state.set_hover_frozen(hovered);
+                cx.notify();
+            }));
+
+        for bucket in [
+            AttentionBucket::Pressured,
+            AttentionBucket::Active,
+            AttentionBucket::Idle,
+        ] {
+            let group_items: Vec<&StabilizedWorkload> = view
+                .workloads
+                .iter()
+                .filter(|w| w.bucket == bucket)
+                .collect();
+            if group_items.is_empty() {
+                continue;
+            }
+            let bucket_color = match bucket {
+                AttentionBucket::Pressured => pal.status_color(ev.health),
+                AttentionBucket::Active => pal.accent,
+                AttentionBucket::Idle => pal.text_muted,
+            };
+            list = list.child(
+                div()
+                    .px(pad_x)
+                    .pt_2()
+                    .pb_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(dot_badge(bucket_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_secondary)
+                            .child(bucket.label()),
+                    ),
+            );
+
+            for item in group_items {
+                let is_sel = selected_id == Some(item.group.id.as_str());
+                list = list.child(Self::render_workload_row(
+                    item, is_sel, ev, pal, metrics, cx,
+                ));
+            }
+        }
+
+        div()
+            .py(pad_y)
+            .flex()
+            .flex_col()
+            .child(Self::render_workloads_header(
+                frozen,
+                extra_header,
+                pal,
+                pad_x,
+            ))
+            .child(list)
+    }
+
+    fn render_workloads_header(
+        frozen: bool,
+        extra_header: &'static str,
+        pal: &GuiPalette,
+        pad_x: Pixels,
+    ) -> Div {
+        div()
+            .px(pad_x)
+            .pb_2()
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    .child(section_heading("Workloads", pal))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if frozen { pal.accent } else { pal.text_muted })
+                            .child(if frozen {
+                                "Order frozen"
+                            } else {
+                                "Hover to freeze order"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(fixed_mono_cell("Procs", 44.0, pal.text_muted))
+                    .child(fixed_mono_cell("CPU", 56.0, pal.text_muted))
+                    .child(fixed_mono_cell("Memory", 64.0, pal.text_muted))
+                    .child(fixed_mono_cell(extra_header, 68.0, pal.text_muted)),
+            )
+    }
+
+    fn render_workload_row(
+        item: &StabilizedWorkload,
+        is_sel: bool,
+        ev: &EvaluatedView,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pad_x = px(metrics.section_pad_x);
+        let row_id = item.group.id.clone();
+        let extra_val = match ev.extra_col {
+            baro_core::lens::ExtraWorkloadColumn::Vram => item.group.vram.format_compact(),
+            baro_core::lens::ExtraWorkloadColumn::Io
+            | baro_core::lens::ExtraWorkloadColumn::Footprint => {
+                format_rate(item.group.io_bytes_per_sec)
+            }
+        };
+        let row_bg = if is_sel {
+            pal.bg_hover
+        } else {
+            gpui::transparent_black()
+        };
+        let cpu_col = if item.bucket == AttentionBucket::Pressured {
+            pal.status_color(ev.health)
+        } else {
+            pal.text_primary
+        };
+
+        div()
+            .id(SharedString::from(format!("wl-row-{row_id}")))
+            .h(px(metrics.row_height_px))
+            .px(pad_x)
+            .bg(row_bg)
+            .hover(|s| s.bg(pal.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.select_workload(row_id.clone(), true);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .truncate()
+                            .child(item.group.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(item.group.directory.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(fixed_mono_cell(
+                        &item.group.proc_count.to_string(),
+                        44.0,
+                        pal.text_secondary,
+                    ))
+                    .child(fixed_mono_cell(
+                        &format!("{:.0}%", item.group.cpu_pct.value()),
+                        56.0,
+                        cpu_col,
+                    ))
+                    .child(fixed_mono_cell(
+                        &item.group.rss.format_compact(),
+                        64.0,
+                        pal.text_primary,
+                    ))
+                    .child(fixed_mono_cell(&extra_val, 68.0, pal.text_secondary)),
+            )
+    }
+
+    fn render_inspector(
+        &self,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view = self.state.active_view();
+        let Some(selected) = view.selected_workload else {
+            return div();
+        };
+
+        div()
+            .w(px(metrics.inspector_width_px))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_rail)
+            .border_l_1()
+            .border_color(pal.border_hairline)
+            .p_3()
+            .gap_3()
+            .child(Self::render_inspector_header(selected, pal, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(pal.border_hairline)
+                    .child(mono_text(
+                        &format!("{} procs", selected.group.proc_count),
+                        pal.text_secondary,
+                    ))
+                    .child(mono_text(
+                        &format!("{:.0}% CPU", selected.group.cpu_pct.value()),
+                        pal.text_primary,
+                    ))
+                    .child(mono_text(
+                        &selected.group.rss.format_compact(),
+                        pal.text_primary,
+                    )),
+            )
+            .child(section_heading("Process tree", pal))
+            .child(Self::render_inspector_process_tree(
+                &selected.group.members,
+                pal,
+            ))
+    }
+
+    fn render_inspector_header(
+        selected: &StabilizedWorkload,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .pb_2()
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(selected.group.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .truncate()
+                            .child(selected.group.directory.clone()),
+                    ),
+            )
+            .child(toolbar_btn(
+                "close-inspector-btn",
+                "Close",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.state.apply_action(GuiAction::CloseInspector);
+                    cx.notify();
+                }),
+            ))
+    }
+
+    fn render_inspector_process_tree(members: &[ProcessEntry], pal: &GuiPalette) -> Stateful<Div> {
+        let mut tree_list = div()
+            .id("inspector-tree-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .gap_1();
+
+        for proc_item in members {
+            tree_list = tree_list.child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(pal.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(format!("{}  {}", proc_item.pid.get(), proc_item.name)),
+                            )
+                            .child(mono_text(
+                                &format!(
+                                    "{:.0}%  {}",
+                                    proc_item.cpu_pct.value(),
+                                    proc_item.rss.format_compact()
+                                ),
+                                pal.text_secondary,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(proc_item.cmdline.as_ref().to_string()),
+                    ),
+            );
+        }
+
+        tree_list
+    }
+
+    fn render_palette_modal(
+        pal: &GuiPalette,
+        query: &str,
+        selected_idx: usize,
+        commands: &[crate::actions::CommandEntry],
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut items_col = div()
+            .id("palette-items-scroll")
+            .max_h(px(320.0))
+            .overflow_y_scroll()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if commands.is_empty() {
+            items_col = items_col.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .child("No matching commands"),
+            );
+        } else {
+            for (idx, cmd) in commands.iter().enumerate() {
+                items_col = items_col.child(Self::render_palette_row(
+                    idx,
+                    cmd,
+                    idx == selected_idx,
+                    pal,
+                    cx,
+                ));
+            }
+        }
+
+        let (input_text, input_color) = if query.is_empty() {
+            (
+                String::from("Type to filter hosts, lenses, timeline, or appearance..."),
+                pal.text_muted,
+            )
+        } else {
+            (query.to_string(), pal.text_primary)
+        };
+
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x080A_0C90))
+            .flex()
+            .justify_center()
+            .pt(px(88.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_palette();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("palette-dialog")
+                    .w(px(520.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_rail)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(pal.border_hairline)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_sm().text_color(input_color).child(input_text))
+                            .child(toolbar_btn(
+                                "palette-close-btn",
+                                "Esc",
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.close_palette();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(items_col),
+            )
+    }
+
+    fn render_palette_row(
+        idx: usize,
+        cmd: &crate::actions::CommandEntry,
+        is_sel: bool,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let action = cmd.action;
+        let bg = if is_sel {
+            pal.bg_hover
+        } else {
+            gpui::transparent_black()
+        };
+
+        div()
+            .id(SharedString::from(format!("pal-item-{idx}")))
+            .px_3()
+            .py_1p5()
+            .rounded(px(5.0))
+            .bg(bg)
+            .hover(|s| s.bg(pal.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.close_palette();
+                this.state.apply_action(action);
+                cx.notify();
+            }))
+            .child(div().text_xs().child(cmd.label.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(mono_text(cmd.group, pal.text_muted))
+                    .when(!cmd.shortcut.is_empty(), |el| {
+                        el.child(mono_text(cmd.shortcut, pal.text_secondary))
+                    }),
+            )
+    }
+}
+
+struct SubsystemRowView {
+    label: String,
+    primary: String,
+    pct: f32,
+    state: HealthState,
+    context: String,
+}
+
+fn render_subsystems_section(
+    snap: &SystemSnapshot,
+    ev: &EvaluatedView,
+    pal: &GuiPalette,
+    metrics: DensityMetrics,
+) -> Div {
+    let pad_x = px(metrics.section_pad_x);
+    let pad_y = px(metrics.section_pad_y);
+    let rows = build_subsystem_rows(snap, ev);
+
+    let mut container = div()
+        .px(pad_x)
+        .py(pad_y)
+        .border_b_1()
+        .border_color(pal.border_hairline)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_heading("Subsystems", pal));
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        let fill_color = if row.state == HealthState::Healthy {
+            pal.accent
+        } else {
+            pal.status_color(row.state)
+        };
+        let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
+        let track_empty = pal.track_empty;
+
+        container = container.child(
+            div()
+                .id(SharedString::from(format!("subsys-row-{idx}")))
+                .h(px(metrics.row_height_px))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(76.0))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(pal.text_secondary)
+                        .child(row.label),
+                )
+                .child(
+                    div().w(px(136.0)).h(px(8.0)).child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                paint_bullet_bar(bounds, ratio, track_empty, fill_color, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(fixed_mono_cell(&row.primary, 58.0, pal.text_primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(if row.state == HealthState::Healthy {
+                            pal.text_secondary
+                        } else {
+                            fill_color
+                        })
+                        .truncate()
+                        .child(row.context),
+                ),
+        );
+    }
+
+    container
+}
+
+fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<SubsystemRowView> {
+    let mut rows = Vec::with_capacity(6);
+    if ev.effective_lens == Lens::Gaming
+        && let Some(fm) = &snap.frame
+    {
+        let ft = fm.frametime_ms.value();
+        let gpu_b = fm.gpu_busy_ms.value();
+        let low = fm.one_pct_low_fps.value();
+        rows.push(SubsystemRowView {
+            label: String::from("Frametime"),
+            primary: format!("{ft:.1}ms"),
+            pct: ((ft / 24.0) * 100.0).clamp(0.0, 100.0),
+            state: ev.subsystems.gpu,
+            context: format!(
+                "1% low {low:.0} fps  GPU busy {gpu_b:.1}ms  {}",
+                fm.target_name
+            ),
+        });
+    }
+
+    let cpu_temp = snap
+        .cpu
+        .temp_c
+        .map_or_else(String::new, |t| format!("{:.0}C", t.value()));
+    let cpu_power = snap
+        .cpu
+        .power_w
+        .map_or_else(String::new, |w| format!("{:.0}W", w.value()));
+    rows.push(SubsystemRowView {
+        label: String::from("CPU"),
+        primary: format!("{:.0}%", snap.cpu.total_pct.value()),
+        pct: snap.cpu.total_pct.value(),
+        state: ev.subsystems.cpu,
+        context: format!(
+            "{}C  q{}  {} {}",
+            snap.cpu.per_core_pct.len(),
+            snap.cpu.run_queue_len,
+            cpu_temp,
+            cpu_power
+        )
+        .trim()
+        .to_string(),
+    });
+
+    rows.push(SubsystemRowView {
+        label: String::from("Memory"),
+        primary: format!("{:.0}%", snap.memory.used_pct.value()),
+        pct: snap.memory.used_pct.value(),
+        state: ev.subsystems.memory,
+        context: format!(
+            "Avail {} / {}  press {:.0}%",
+            snap.memory.available.format_compact(),
+            snap.memory.total.format_compact(),
+            snap.memory.pressure_pct.value()
+        ),
+    });
+
+    for (idx, gpu) in snap.gpus.iter().enumerate() {
+        rows.push(build_gpu_subsystem_row(
+            idx,
+            snap.gpus.len(),
+            gpu,
+            ev.subsystems.gpu,
+        ));
+    }
+
+    rows.push(SubsystemRowView {
+        label: String::from("Storage"),
+        primary: format!("{:.0}%", snap.storage.busy_pct.value()),
+        pct: snap.storage.busy_pct.value(),
+        state: ev.subsystems.storage,
+        context: format!(
+            "R {}  W {}  {:.1}ms wait",
+            format_rate(snap.storage.read_bytes_per_sec),
+            format_rate(snap.storage.write_bytes_per_sec),
+            snap.storage.await_ms.value()
+        ),
+    });
+
+    rows.push(SubsystemRowView {
+        label: String::from("Network"),
+        primary: format_rate(snap.network.recv_bytes_per_sec),
+        pct: 18.0,
+        state: ev.subsystems.network,
+        context: format!(
+            "Rx {}  Tx {}  {} drops",
+            format_rate(snap.network.recv_bytes_per_sec),
+            format_rate(snap.network.send_bytes_per_sec),
+            snap.network.drops_per_sec
+        ),
+    });
+
+    rows
+}
+
+fn build_gpu_subsystem_row(
+    idx: usize,
+    gpu_count: usize,
+    gpu: &GpuMetrics,
+    gpu_state: HealthState,
+) -> SubsystemRowView {
+    let label = if gpu_count > 1 {
+        format!("GPU {idx}")
+    } else {
+        String::from("GPU")
+    };
+    let watts = gpu
+        .power_w
+        .map_or_else(String::new, |w| format!("{:.0}W  ", w.value()));
+    let temp = gpu
+        .junction_temp_c
+        .or(gpu.temp_c)
+        .map_or_else(String::new, |t| format!("{:.0}C", t.value()));
+    SubsystemRowView {
+        label,
+        primary: format!("{:.0}%", gpu.busy_pct.value()),
+        pct: gpu.busy_pct.value(),
+        state: if gpu.throttled {
+            HealthState::Stalled
+        } else {
+            gpu_state
+        },
+        context: format!(
+            "{}  VRAM {}/{}  {watts}{temp}",
+            gpu.name,
+            gpu.vram_used.format_compact(),
+            gpu.vram_total.format_compact(),
+        ),
+    }
+}
+
+fn paint_ribbon_canvas(
+    bounds: Bounds<Pixels>,
+    samples: &[RibbonSample],
+    cursor_ratio: f32,
+    pal: &GuiPalette,
+    window: &mut Window,
+) {
+    let w = bounds.size.width / px(1.0);
+    let h = bounds.size.height / px(1.0);
+    if w <= 1.0 || h <= 2.0 {
+        return;
+    }
+
+    let base_y = bounds.origin.y + px(h - 1.0);
+    paint_rect(
+        window,
+        Bounds {
+            origin: point(bounds.origin.x, base_y),
+            size: gpui::size(bounds.size.width, px(1.0)),
+        },
+        pal.track_empty,
+    );
+
+    if samples.len() >= 2 {
+        let last_idx = samples.len().saturating_sub(1) as f32;
+        for (idx, pair) in samples.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            let x1 = bounds.origin.x + px((idx as f32 / last_idx) * w);
+            let x2 = bounds.origin.x + px(((idx + 1) as f32 / last_idx) * w);
+            let y1 = bounds.origin.y + px((h - 2.0) - a.norm * (h - 4.0));
+            let y2 = bounds.origin.y + px((h - 2.0) - b.norm * (h - 4.0));
+
+            let seg_state = a.state.max(b.state);
+            let stroke_col = if seg_state == HealthState::Healthy {
+                pal.accent
+            } else {
+                pal.status_color(seg_state)
+            };
+            let mut builder = PathBuilder::stroke(px(1.5));
+            builder.move_to(point(x1, y1));
+            builder.line_to(point(x2, y2));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, stroke_col);
+            }
+        }
+    }
+
+    let cursor_x = bounds.origin.x + px(cursor_ratio.clamp(0.0, 1.0) * (w - 1.5).max(0.0));
+    paint_rect(
+        window,
+        Bounds {
+            origin: point(cursor_x, bounds.origin.y),
+            size: gpui::size(px(1.5), bounds.size.height),
+        },
+        pal.accent,
+    );
+}
+
+fn paint_bullet_bar(
+    bounds: Bounds<Pixels>,
+    ratio: f32,
+    track_empty: Hsla,
+    fill_color: Hsla,
+    window: &mut Window,
+) {
+    let w = bounds.size.width / px(1.0);
+    if w <= 1.0 {
+        return;
+    }
+    paint_rect(window, bounds, track_empty);
+    let fill_w = (w * ratio.clamp(0.0, 1.0)).max(if ratio > 0.0 { 2.0 } else { 0.0 });
+    paint_rect(
+        window,
+        Bounds {
+            origin: bounds.origin,
+            size: gpui::size(px(fill_w), bounds.size.height),
+        },
+        fill_color,
+    );
+}
+
+fn paint_rect(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
+    window.paint_quad(quad(
+        bounds,
+        Corners::default(),
+        color,
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+}
+
+fn toolbar_btn(
+    id: &'static str,
+    label: &str,
+    pal: &GuiPalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(pal.border_hairline)
+        .hover(|s| s.bg(pal.bg_hover).border_color(pal.border_strong))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(pal.text_secondary)
+        .on_click(on_click)
+        .child(label.to_string())
+}
+
+fn section_heading(title: &'static str, pal: &GuiPalette) -> Div {
+    div()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(pal.text_secondary)
+        .child(title)
+}
+
+fn dot_badge(color: Hsla) -> Div {
+    div()
+        .size(px(6.0))
+        .rounded(px(3.0))
+        .bg(color)
+        .flex_shrink_0()
+}
+
+fn mono_text(text: &str, color: Hsla) -> Div {
+    div()
+        .font_family(MONO_FONT)
+        .font_features(tabular_features())
+        .text_xs()
+        .text_color(color)
+        .child(text.to_string())
+}
+
+fn fixed_mono_cell(text: &str, width_px: f32, color: Hsla) -> Div {
+    div()
+        .w(px(width_px))
+        .flex()
+        .justify_end()
+        .font_family(MONO_FONT)
+        .font_features(tabular_features())
+        .text_xs()
+        .text_color(color)
+        .child(text.to_string())
+}
+
+fn tabular_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![(String::from("tnum"), 1)]))
+}
+
+fn format_peer_status(status: &baro_core::hosts::PeerStatus) -> String {
+    match status {
+        baro_core::hosts::PeerStatus::Local => String::from("local"),
+        baro_core::hosts::PeerStatus::Connected { transport, rtt_ms } => match rtt_ms {
+            Some(ms) => format!("{transport} {ms}ms"),
+            None => transport.clone(),
+        },
+        baro_core::hosts::PeerStatus::Connecting => String::from("connecting"),
+        baro_core::hosts::PeerStatus::Reconnecting { .. } => String::from("reconnecting"),
+    }
+}
+
+/// Helper building pre-seeded simulated peer list for `--demo-multi-host`.
+#[must_use]
+pub fn demo_multi_host_collectors() -> (
+    Vec<(HostId, baro_core::hosts::PeerStatus)>,
+    Vec<SimCollector>,
+) {
+    use baro_core::hosts::PeerStatus;
+    use baro_core::sim::SimScenario;
+
+    let specs = [
+        (
+            "mbp-m4",
+            PeerStatus::Local,
+            SimScenario::AgentsMemory,
+            11_u64,
+        ),
+        (
+            "linux-ml",
+            PeerStatus::Connected {
+                transport: String::from("ts"),
+                rtt_ms: Some(4),
+            },
+            SimScenario::MlDataloader,
+            22_u64,
+        ),
+        (
+            "win-gaming",
+            PeerStatus::Connected {
+                transport: String::from("ssh"),
+                rtt_ms: Some(12),
+            },
+            SimScenario::GamingStutter,
+            33_u64,
+        ),
+    ];
+
+    let mut slots = Vec::with_capacity(specs.len());
+    let mut sims = Vec::with_capacity(specs.len());
+    for (name, status, scenario, seed) in specs {
+        let label = HostId::new(name).unwrap_or_else(|_| HostId::localhost());
+        let sim = SimCollector::with_scenario(seed, scenario);
+        slots.push((label, status));
+        sims.push(sim);
+    }
+    (slots, sims)
+}
+
+/// Pre-seeds a multi-host [`GuiState`] from [`SimCollector`]s cleanly for immediate first paint.
+pub fn preseed_demo_multi(state: &mut GuiState, hosts: &mut [SimCollector], frames: usize) {
+    for (idx, sim) in hosts.iter_mut().enumerate() {
+        for snap in sim.preseed_history(frames) {
+            state.push_peer_snapshot(idx, snap);
+        }
+    }
+}
+
+/// Convenience helper for wrapping any [`AnyElement`] cleanly.
+#[must_use]
+pub fn empty_placeholder(pal: &GuiPalette) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(pal.text_muted)
+        .child("None")
+        .into_any_element()
+}
