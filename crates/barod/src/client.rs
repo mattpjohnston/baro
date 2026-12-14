@@ -894,14 +894,14 @@ pub fn build_live_peer_plan(
         autostart,
         tick_ms: clamped_tick,
     }];
+    let mut parsed_peers = Vec::with_capacity(peers.len());
+    for raw in peers {
+        parsed_peers.push(parse_peer_input(raw, registry)?);
+    }
+
     let mut statuses = vec![PeerStatus::Local];
     let mut registry_slots: HashMap<String, usize> = HashMap::new();
-    let mut reserved_labels = labels.clone();
-    for entry in registry.list() {
-        if entry.label.as_str() != "local" {
-            reserved_labels.push(entry.label.clone());
-        }
-    }
+    let mut reserved_labels = collect_reserved_labels(&labels, registry, &parsed_peers)?;
 
     for entry in registry.list() {
         if let Some(&slot_idx) = registry_slots.get(entry.label.as_str()) {
@@ -926,17 +926,9 @@ pub fn build_live_peer_plan(
         registry_slots.insert(entry.label.as_str().to_string(), slot_idx);
     }
 
-    for raw in peers {
-        let parsed = parse_peer_input(raw, registry)?;
+    for parsed in parsed_peers {
         let label = match parsed.kind {
-            PeerInputKind::ExplicitAlias => {
-                if parsed.label.as_str() == "local" {
-                    return Err(String::from(
-                        "peer label `local` is reserved for localhost monitoring",
-                    ));
-                }
-                parsed.label
-            }
+            PeerInputKind::ExplicitAlias => parsed.label,
             PeerInputKind::RegistryEntry => {
                 if let Some(&slot_idx) = registry_slots.get(parsed.label.as_str()) {
                     update_remote_at(&mut specs, &mut statuses, slot_idx, parsed.endpoints);
@@ -969,6 +961,30 @@ pub fn build_live_peer_plan(
         initial_slots,
         active_idx,
     })
+}
+
+fn collect_reserved_labels(
+    base: &[HostId],
+    registry: &HostRegistry,
+    parsed_peers: &[ParsedPeerInput],
+) -> Result<Vec<HostId>, String> {
+    let mut reserved = base.to_vec();
+    for entry in registry.list() {
+        if entry.label.as_str() != "local" {
+            reserved.push(entry.label.clone());
+        }
+    }
+    for parsed in parsed_peers {
+        if matches!(parsed.kind, PeerInputKind::ExplicitAlias) {
+            if parsed.label.as_str() == "local" {
+                return Err(String::from(
+                    "peer label `local` is reserved for localhost monitoring",
+                ));
+            }
+            reserved.push(parsed.label.clone());
+        }
+    }
+    Ok(reserved)
 }
 
 /// Parses one `--peer` string (`label=uri1,uri2`, configured label, or plain endpoint URI).
@@ -1972,5 +1988,53 @@ mod tests {
             .map(|(h, _)| h.as_str())
             .collect();
         assert_eq!(reversed_labels, vec!["local", "local-2", "local-3"]);
+    }
+
+    #[test]
+    fn live_peer_plan_reserves_explicit_cli_aliases_before_local_disambiguation() {
+        let mut local_only_reg = HostRegistry::default();
+        local_only_reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("local").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("10.0.0.8"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        let alias_plan = build_live_peer_plan(
+            None,
+            &[
+                String::from("local-2=tcp://10.0.0.9:47621"),
+                String::from("local"),
+            ],
+            true,
+            1_000,
+            &local_only_reg,
+        )
+        .expect("alias plan");
+        let alias_labels: Vec<&str> = alias_plan
+            .initial_slots
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .collect();
+        assert_eq!(alias_labels, vec!["local", "local-3", "local-2"]);
+        assert!(matches!(
+            alias_plan.specs.get(1),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "local-3"
+                    && endpoints == &vec![Endpoint::Tcp {
+                        host: String::from("10.0.0.8"),
+                        port: 47621,
+                    }]
+        ));
+        assert!(matches!(
+            alias_plan.specs.get(2),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "local-2"
+                    && endpoints == &vec![Endpoint::Tcp {
+                        host: String::from("10.0.0.9"),
+                        port: 47621,
+                    }]
+        ));
     }
 }

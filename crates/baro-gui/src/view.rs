@@ -327,8 +327,9 @@ impl Render for BaroGuiView {
         let opacity = self.state.effective_opacity_for(&peers);
         let viewport_w = window.viewport_size().width / px(1.0);
         let rail_auto_collapsed = viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
-        self.state
-            .set_rail_auto_collapsed_for(rail_auto_collapsed, &peers);
+        let filtered_palette = self
+            .state
+            .sync_rail_viewport_and_palette(rail_auto_collapsed, &peers);
         let hide_rail = self.state.rail_collapsed || rail_auto_collapsed;
         let inspector_w = metrics
             .inspector_width_px
@@ -377,13 +378,11 @@ impl Render for BaroGuiView {
             );
 
         if self.state.palette_open {
-            let filtered = self.state.filtered_palette_commands_for(&peers);
-            self.state.clamp_palette_selection_len(filtered.len());
             content = content.child(Self::render_palette_modal(
                 &pal,
                 &self.state.palette_query,
                 self.state.palette_selected,
-                &filtered,
+                &filtered_palette,
                 &self.palette_scroll,
                 cx,
             ));

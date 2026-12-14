@@ -264,17 +264,25 @@ impl GuiState {
         matches!(self.rail_viewport, RailViewportFit::TooNarrow)
     }
 
-    /// Updates narrow-viewport auto-collapse tracking using precomputed peer summaries.
-    pub fn set_rail_auto_collapsed_for(&mut self, collapsed: bool, peers: &[GuiPeerSummary]) {
+    /// Updates narrow-viewport rail collapse state and returns filtered palette commands
+    /// (clamping `palette_selected`) when the Command Palette is open.
+    #[must_use]
+    pub fn sync_rail_viewport_and_palette(
+        &mut self,
+        collapsed: bool,
+        peers: &[GuiPeerSummary],
+    ) -> Vec<CommandEntry> {
         self.rail_viewport = if collapsed {
             RailViewportFit::TooNarrow
         } else {
             RailViewportFit::Fits
         };
-        if self.palette_open {
-            let len = self.filtered_palette_commands_for(peers).len();
-            self.clamp_palette_selection_len(len);
+        if !self.palette_open {
+            return Vec::new();
         }
+        let filtered = self.filtered_palette_commands_for(peers);
+        self.clamp_palette_selection_len(filtered.len());
+        filtered
     }
 
     /// Updates narrow-viewport auto-collapse tracking so hidden manual rail toggles become no-ops.
@@ -347,7 +355,9 @@ impl GuiState {
         if let Some(scrubbed) = active_dirty_scrubbed {
             self.recompute_workloads(scrubbed);
         }
-        self.clamp_palette_selection_if_open();
+        if changed {
+            self.clamp_palette_selection_if_open();
+        }
         changed
     }
 
