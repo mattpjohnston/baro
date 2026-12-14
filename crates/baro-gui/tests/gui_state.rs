@@ -50,7 +50,7 @@ fn multi_host_peer_updates_and_fast_host_switching_isolate_scrub_state() {
             rtt_ms: Some(4),
         },
     }]));
-    assert_eq!(state.history.len(), 121);
+    assert_eq!(state.history().len(), 121);
 
     // Switching back to host 0 restores its exact scrubbed frame index, open inspector, and unfrozen state.
     state.select_host(0);
@@ -65,7 +65,7 @@ fn ribbon_builder_handles_empty_spike_coloring_and_ratio_clamping() {
     let (slots, mut sims) = demo_multi_host_collectors();
     let mut state = GuiState::with_peers(slots, 1, GuiThemeMode::Dark, Density::Compact, None);
     let empty_ribbon = build_ribbon(
-        &state.history,
+        state.history(),
         state.ribbon_frames(),
         state.active_index(),
         None,
@@ -283,7 +283,7 @@ fn full_900_frame_ribbon_tracks_old_spikes_and_single_frame_scrub_pauses() {
         }
         state.push_local_snapshot(frame);
     }
-    assert_eq!(state.history.len(), 900);
+    assert_eq!(state.history().len(), 900);
     assert!(state.has_pressure_spike());
     state.jump_to_peak_spike();
     assert_eq!(state.active_index(), Some(200));
@@ -303,7 +303,7 @@ fn full_900_frame_ribbon_tracks_old_spikes_and_single_frame_scrub_pauses() {
         frame.timestamp_ms = healthy.timestamp_ms + idx * 1_000;
         state.push_local_snapshot(frame);
     }
-    assert_eq!(state.history.len(), 900);
+    assert_eq!(state.history().len(), 900);
     assert_eq!(state.ribbon_frames().len(), 900);
     assert!(!state.has_pressure_spike());
 
@@ -313,8 +313,9 @@ fn full_900_frame_ribbon_tracks_old_spikes_and_single_frame_scrub_pauses() {
         gpu.throttled = true;
     }
     state.push_local_snapshot(latest_spike);
-    assert_eq!(state.history.len(), 900);
+    assert_eq!(state.history().len(), 900);
     assert_eq!(state.ribbon_frames().len(), 900);
+    assert!(state.has_pressure_spike());
     assert_eq!(
         state.ribbon_frames().front().map(|f| f.subsystems.gpu),
         Some(HealthState::Healthy)
@@ -388,4 +389,52 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
 
     let cpu_row = rows.iter().find(|r| r.label == "CPU").expect("CPU row");
     assert!(cpu_row.context.contains("cores"));
+}
+
+#[test]
+fn empty_host_switch_resets_hover_freeze_and_auto_collapsed_rail_blocks_toggle() {
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("local").expect("id"), PeerStatus::Local),
+            (HostId::new("linux-ml").expect("id"), PeerStatus::Connecting),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let snap = SimCollector::with_scenario(1, SimScenario::AgentsMemory)
+        .preseed_history(1)
+        .remove(0);
+    state.push_local_snapshot(snap);
+
+    state.set_hover_frozen(true);
+    assert!(state.stabilizer.is_hover_frozen());
+    // Switching to an empty host resets hover freeze instead of sticking after unmount.
+    state.select_host(1);
+    assert!(!state.stabilizer.is_hover_frozen());
+    state.select_host(0);
+    assert!(!state.stabilizer.is_hover_frozen());
+
+    assert!(!state.rail_collapsed);
+    state.set_rail_auto_collapsed(true);
+    state.apply_action(GuiAction::ToggleRail);
+    assert!(!state.rail_collapsed);
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .all(|cmd| cmd.action != GuiAction::ToggleRail)
+    );
+
+    state.set_rail_auto_collapsed(false);
+    assert!(!state.rail_collapsed);
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .any(|cmd| cmd.action == GuiAction::ToggleRail)
+    );
+    state.apply_action(GuiAction::ToggleRail);
+    assert!(state.rail_collapsed);
 }

@@ -52,6 +52,13 @@ pub enum WorkloadsHoverState {
     Hovered,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RailViewportFit {
+    #[default]
+    Fits,
+    TooNarrow,
+}
+
 /// Compact peer row summary used in the left host rail and Command Palette.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuiPeerSummary {
@@ -70,6 +77,7 @@ struct PeerSlot {
     status: PeerStatus,
     history: HistoryStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    spike_count: usize,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
     last_poll_error: Option<String>,
@@ -87,6 +95,7 @@ impl PeerSlot {
             status,
             history: HistoryStore::new(cap),
             ribbon_frames: VecDeque::with_capacity(cap.get()),
+            spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
             last_poll_error: None,
@@ -116,14 +125,16 @@ pub struct ActiveGuiView<'a> {
 /// Pure, testable desktop GUI application state supporting O(1) multi-host switching.
 #[derive(Debug)]
 pub struct GuiState {
-    pub history: HistoryStore,
+    history: HistoryStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    spike_count: usize,
     pub stabilizer: WorkloadStabilizer,
     pub lens: Lens,
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
     pub rail_collapsed: bool,
+    rail_viewport: RailViewportFit,
     pub density: Density,
     pub theme_mode: GuiThemeMode,
     pub custom_tokens: Option<BaroThemeTokens>,
@@ -182,12 +193,14 @@ impl GuiState {
         Self {
             history: HistoryStore::default_fifteen_minutes(),
             ribbon_frames: VecDeque::with_capacity(cap.get()),
+            spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
             rail_collapsed: false,
+            rail_viewport: RailViewportFit::Fits,
             density,
             theme_mode,
             custom_tokens,
@@ -227,6 +240,12 @@ impl GuiState {
         GuiPalette::from_tokens(&tokens)
     }
 
+    /// Read-only view of the active host's ring buffer (kept locked to `ribbon_frames`).
+    #[must_use]
+    pub const fn history(&self) -> &HistoryStore {
+        &self.history
+    }
+
     /// Cached normalized ribbon frame summaries aligned 1:1 with `self.history`.
     #[must_use]
     pub const fn ribbon_frames(&self) -> &VecDeque<RibbonFrameSummary> {
@@ -235,8 +254,23 @@ impl GuiState {
 
     /// Whether any retained frame in the active host buffer leaves `HealthState::Healthy`.
     #[must_use]
-    pub fn has_pressure_spike(&self) -> bool {
-        self.history.find_peak_spike_index().is_some()
+    pub const fn has_pressure_spike(&self) -> bool {
+        self.spike_count > 0
+    }
+
+    /// Whether narrow viewport width currently auto-hides the Hosts & Lenses rail.
+    #[must_use]
+    pub const fn is_rail_auto_collapsed(&self) -> bool {
+        matches!(self.rail_viewport, RailViewportFit::TooNarrow)
+    }
+
+    /// Updates narrow-viewport auto-collapse tracking so hidden manual rail toggles become no-ops.
+    pub const fn set_rail_auto_collapsed(&mut self, collapsed: bool) {
+        self.rail_viewport = if collapsed {
+            RailViewportFit::TooNarrow
+        } else {
+            RailViewportFit::Fits
+        };
     }
 
     /// Applies one incremental update emitted by `MultiHostManager`.
@@ -304,7 +338,12 @@ impl GuiState {
         }
         let slot = self.peers.get_mut(host_idx)?;
         slot.last_poll_error = None;
-        push_history_with_summary(&mut slot.history, &mut slot.ribbon_frames, snapshot);
+        push_history_with_summary(
+            &mut slot.history,
+            &mut slot.ribbon_frames,
+            &mut slot.spike_count,
+            snapshot,
+        );
         None
     }
 
@@ -316,7 +355,12 @@ impl GuiState {
             slot.label = snapshot.host.id.clone();
         }
         let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
-        push_history_with_summary(&mut self.history, &mut self.ribbon_frames, snapshot);
+        push_history_with_summary(
+            &mut self.history,
+            &mut self.ribbon_frames,
+            &mut self.spike_count,
+            snapshot,
+        );
         match self.playback {
             PlaybackMode::Live => Some(false),
             PlaybackMode::Scrubbed { .. } => {
@@ -343,7 +387,12 @@ impl GuiState {
                 slot.label = last.host.id.clone();
             }
             for snap in frames {
-                push_history_with_summary(&mut self.history, &mut self.ribbon_frames, snap);
+                push_history_with_summary(
+                    &mut self.history,
+                    &mut self.ribbon_frames,
+                    &mut self.spike_count,
+                    snap,
+                );
             }
             return match self.playback {
                 PlaybackMode::Live => Some(false),
@@ -355,7 +404,12 @@ impl GuiState {
         let slot = self.peers.get_mut(host_idx)?;
         slot.last_poll_error = None;
         for snap in frames {
-            push_history_with_summary(&mut slot.history, &mut slot.ribbon_frames, snap);
+            push_history_with_summary(
+                &mut slot.history,
+                &mut slot.ribbon_frames,
+                &mut slot.spike_count,
+                snap,
+            );
         }
         None
     }
@@ -389,6 +443,7 @@ impl GuiState {
                 &mut ActiveMut {
                     history: &mut self.history,
                     ribbon_frames: &mut self.ribbon_frames,
+                    spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
                     last_poll_error: &mut self.last_poll_error,
@@ -406,6 +461,7 @@ impl GuiState {
                 &mut ActiveMut {
                     history: &mut self.history,
                     ribbon_frames: &mut self.ribbon_frames,
+                    spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
                     last_poll_error: &mut self.last_poll_error,
@@ -419,8 +475,14 @@ impl GuiState {
         }
         self.active_host = next_idx;
         self.scrub_state = ScrubState::Idle;
-        self.stabilizer
-            .set_hover_frozen(matches!(self.workloads_hover, WorkloadsHoverState::Hovered));
+        if self.history.is_empty() {
+            // Connecting/empty hosts unmount the workloads hover region, so reset hover cleanly.
+            self.workloads_hover = WorkloadsHoverState::Away;
+            self.stabilizer.set_hover_frozen(false);
+        } else {
+            self.stabilizer
+                .set_hover_frozen(matches!(self.workloads_hover, WorkloadsHoverState::Hovered));
+        }
         self.recompute_workloads(self.is_scrubbed());
     }
 
@@ -633,7 +695,11 @@ impl GuiState {
     #[must_use]
     pub fn palette_commands_for(&self, peers: &[GuiPeerSummary]) -> Vec<CommandEntry> {
         let spike_available = self.has_pressure_spike();
-        build_palette_commands(peers, spike_available, !self.is_scrubbed())
+        let mut commands = build_palette_commands(peers, spike_available, !self.is_scrubbed());
+        if self.is_rail_auto_collapsed() {
+            commands.retain(|entry| entry.action != GuiAction::ToggleRail);
+        }
+        commands
     }
 
     /// All Command Palette items matching the current workspace state.
@@ -676,7 +742,11 @@ impl GuiState {
         match action {
             GuiAction::SelectHost(idx) => self.select_host(idx),
             GuiAction::SetLens(lens) => self.set_lens(lens),
-            GuiAction::ToggleRail => self.rail_collapsed = !self.rail_collapsed,
+            GuiAction::ToggleRail => {
+                if !self.is_rail_auto_collapsed() {
+                    self.rail_collapsed = !self.rail_collapsed;
+                }
+            }
             GuiAction::TogglePause => self.toggle_pause(),
             GuiAction::JumpToPeakSpike => self.jump_to_peak_spike(),
             GuiAction::ReturnToLive => self.return_to_live(),
@@ -887,6 +957,7 @@ impl GuiState {
 fn push_history_with_summary(
     history: &mut HistoryStore,
     summaries: &mut VecDeque<RibbonFrameSummary>,
+    spike_count: &mut usize,
     snapshot: SystemSnapshot,
 ) {
     let summary = RibbonFrameSummary::from_snapshot(&snapshot);
@@ -896,20 +967,37 @@ fn push_history_with_summary(
     history.push(snapshot);
     if overwrites_back {
         if let Some(last) = summaries.back_mut() {
+            if last.is_spike() {
+                *spike_count = spike_count.saturating_sub(1);
+            }
+            if summary.is_spike() {
+                *spike_count = spike_count.saturating_add(1);
+            }
             *last = summary;
         }
     } else {
-        if summaries.len() == history.capacity() {
-            let _ = summaries.pop_front();
+        if summaries.len() == history.capacity()
+            && let Some(evicted) = summaries.pop_front()
+            && evicted.is_spike()
+        {
+            *spike_count = spike_count.saturating_sub(1);
+        }
+        if summary.is_spike() {
+            *spike_count = spike_count.saturating_add(1);
         }
         summaries.push_back(summary);
     }
     debug_assert_eq!(summaries.len(), history.len());
+    debug_assert_eq!(
+        *spike_count,
+        summaries.iter().filter(|s| s.is_spike()).count()
+    );
 }
 
 struct ActiveMut<'a> {
     history: &'a mut HistoryStore,
     ribbon_frames: &'a mut VecDeque<RibbonFrameSummary>,
+    spike_count: &'a mut usize,
     stabilizer: &'a mut WorkloadStabilizer,
     playback: &'a mut PlaybackMode,
     last_poll_error: &'a mut Option<String>,
@@ -923,6 +1011,7 @@ struct ActiveMut<'a> {
 fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.history, &mut slot.history);
     mem::swap(active.ribbon_frames, &mut slot.ribbon_frames);
+    mem::swap(active.spike_count, &mut slot.spike_count);
     mem::swap(active.stabilizer, &mut slot.stabilizer);
     mem::swap(active.playback, &mut slot.playback);
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);

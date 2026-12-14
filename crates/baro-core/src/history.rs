@@ -155,17 +155,7 @@ impl HistoryStore {
 }
 
 fn has_non_healthy_subsystem(s: &SystemSnapshot) -> bool {
-    let sub = crate::lens::evaluate_subsystems(s);
-    !matches!(
-        (sub.cpu, sub.memory, sub.gpu, sub.storage, sub.network),
-        (
-            crate::types::HealthState::Healthy,
-            crate::types::HealthState::Healthy,
-            crate::types::HealthState::Healthy,
-            crate::types::HealthState::Healthy,
-            crate::types::HealthState::Healthy,
-        )
-    )
+    crate::lens::evaluate_subsystems(s).has_non_healthy()
 }
 
 fn pressure_score(s: &SystemSnapshot) -> f32 {

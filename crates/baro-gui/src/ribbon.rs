@@ -36,6 +36,12 @@ impl RibbonFrameSummary {
         }
     }
 
+    /// Whether this cached frame had any non-healthy subsystem.
+    #[must_use]
+    pub const fn is_spike(self) -> bool {
+        self.subsystems.has_non_healthy()
+    }
+
     fn cpu_sample(self) -> RibbonSample {
         RibbonSample {
             norm: normalize_pct(self.cpu_pct),

@@ -20,7 +20,7 @@ use gpui::{
     transparent_black,
 };
 
-use crate::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
+use crate::actions::{CloseWindow, GuiAction, WorkspaceKeyOutcome, map_workspace_key};
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{DensityMetrics, GuiPalette};
@@ -191,11 +191,33 @@ impl BaroGuiView {
         self.state.scrub_to_ratio(ratio)
     }
 
+    fn toggle_palette_view(&mut self) {
+        self.state.apply_action(GuiAction::TogglePalette);
+        self.reset_palette_scroll();
+    }
+
+    fn close_palette_view(&mut self) {
+        self.state.close_palette();
+        self.reset_palette_scroll();
+    }
+
+    fn reset_palette_scroll(&self) {
+        self.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    fn sync_palette_scroll_after_query(&self) {
+        self.reset_palette_scroll();
+        if self.state.palette_selected > 0 {
+            self.palette_scroll
+                .scroll_to_item(self.state.palette_selected);
+        }
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
         if !event.is_held && cmd_or_ctrl && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("k") {
-            self.state.apply_action(GuiAction::TogglePalette);
+            self.toggle_palette_view();
             cx.notify();
             return;
         }
@@ -230,7 +252,7 @@ impl BaroGuiView {
     fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         match ks.key.as_str() {
-            "escape" if !event.is_held => self.state.close_palette(),
+            "escape" if !event.is_held => self.close_palette_view(),
             "down" => {
                 self.state.move_palette_selection(1);
                 self.palette_scroll
@@ -241,11 +263,15 @@ impl BaroGuiView {
                 self.palette_scroll
                     .scroll_to_item(self.state.palette_selected);
             }
-            "enter" if !event.is_held => self.state.execute_selected_palette_command(),
+            "enter" if !event.is_held => {
+                self.state.execute_selected_palette_command();
+                self.reset_palette_scroll();
+            }
             "backspace" => {
                 let mut next = self.state.palette_query.clone();
                 let _ = next.pop();
                 self.state.set_palette_query(next);
+                self.sync_palette_scroll_after_query();
             }
             _ => {
                 let allow_char = event.prefer_character_input
@@ -257,6 +283,7 @@ impl BaroGuiView {
                     let mut next = self.state.palette_query.clone();
                     next.push_str(ch);
                     self.state.set_palette_query(next);
+                    self.sync_palette_scroll_after_query();
                 } else {
                     return;
                 }
@@ -279,7 +306,9 @@ impl Render for BaroGuiView {
         let peers = self.state.peer_summaries();
         let opacity = self.state.effective_opacity_for(&peers);
         let viewport_w = window.viewport_size().width / px(1.0);
-        let hide_rail = self.state.rail_collapsed || viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
+        let rail_auto_collapsed = viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
+        self.state.set_rail_auto_collapsed(rail_auto_collapsed);
+        let hide_rail = self.state.rail_collapsed || rail_auto_collapsed;
         let inspector_w = metrics
             .inspector_width_px
             .min((viewport_w - 24.0).max(220.0));
@@ -347,6 +376,7 @@ impl Render for BaroGuiView {
             .text_color(pal.text_primary)
             .font_features(tabular_features())
             .track_focus(&self.focus_handle)
+            .on_action::<CloseWindow>(|_, window, _| window.remove_window())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.handle_key_down(ev, cx);
             }))
@@ -389,9 +419,32 @@ impl BaroGuiView {
             .as_ref()
             .map_or(HealthState::Healthy, |ev| ev.health);
 
+        let rail_auto_collapsed = self.state.is_rail_auto_collapsed();
+        let mut left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2();
+        if !rail_auto_collapsed {
+            left = left.child(toolbar_btn(
+                "toggle-rail-btn",
+                "Rail b",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.state.apply_action(GuiAction::ToggleRail);
+                    cx.notify();
+                }),
+            ));
+        }
+
         div()
             .h(px(36.0))
             .px_3()
+            .gap_2()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -400,36 +453,26 @@ impl BaroGuiView {
             .border_b_1()
             .border_color(pal.border_hairline)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(toolbar_btn(
-                        "toggle-rail-btn",
-                        "Rail b",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.state.apply_action(GuiAction::ToggleRail);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("baro"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.text_secondary)
-                            .child(format!(
-                                "{}  ({})",
-                                view.host_label,
-                                format_peer_status(view.peer_status)
-                            )),
-                    ),
+                left.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("baro"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child(format!(
+                            "{}  ({})",
+                            view.host_label,
+                            format_peer_status(view.peer_status)
+                        )),
+                ),
             )
             .child(Self::render_toolbar_actions(
                 health,
@@ -455,12 +498,15 @@ impl BaroGuiView {
         };
 
         div()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2()
                     .py(px(3.0))
                     .rounded(px(5.0))
@@ -497,7 +543,7 @@ impl BaroGuiView {
                 &format!("Commands  {palette_shortcut}"),
                 pal,
                 cx.listener(|this, _, _, cx| {
-                    this.state.apply_action(GuiAction::TogglePalette);
+                    this.toggle_palette_view();
                     cx.notify();
                 }),
             ))
@@ -517,8 +563,8 @@ impl BaroGuiView {
             .evaluated
             .as_ref()
             .map_or(active_lens, |ev| ev.effective_lens);
-        let retained_frames = self.state.history.len();
-        let capacity = self.state.history.capacity();
+        let retained_frames = self.state.history().len();
+        let capacity = self.state.history().capacity();
 
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
@@ -1112,12 +1158,14 @@ impl BaroGuiView {
             .child(
                 div()
                     .w(px(54.0))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_xs()
                     .text_color(pal.text_secondary)
                     .child(track.label),
             )
             .child(
-                div().flex_1().h(px(height_px)).child(
+                div().flex_1().min_w(px(64.0)).h(px(height_px)).child(
                     canvas(
                         move |bounds, _window, _cx| {
                             if let Some(cell) = &shared_bounds {
@@ -1134,7 +1182,9 @@ impl BaroGuiView {
             )
             .child(
                 div()
-                    .w(px(124.0))
+                    .w(px(152.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1394,6 +1444,7 @@ impl BaroGuiView {
                 .bottom_0()
                 .w(px(width_px))
                 .shadow_lg()
+                .occlude()
         } else {
             div().w(px(width_px)).flex_shrink_0()
         };
@@ -1587,15 +1638,17 @@ impl BaroGuiView {
             .id("palette-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x080A_0C90))
             .flex()
+            .items_start()
             .justify_center()
             .px_4()
             .pt(px(88.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state.close_palette();
+                    this.close_palette_view();
                     cx.notify();
                 }),
             )
@@ -1614,38 +1667,50 @@ impl BaroGuiView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2p5()
-                            .border_b_1()
-                            .border_color(pal.border_hairline)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(input_color)
-                                    .child(input_text),
-                            )
-                            .child(toolbar_btn(
-                                "palette-close-btn",
-                                "Esc",
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.close_palette();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
+                    .child(Self::render_palette_header(
+                        &input_text,
+                        input_color,
+                        pal,
+                        cx,
+                    ))
                     .child(items_col),
             )
+    }
+
+    fn render_palette_header(
+        input_text: &str,
+        input_color: Hsla,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(pal.border_hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .text_color(input_color)
+                    .child(input_text.to_string()),
+            )
+            .child(toolbar_btn(
+                "palette-close-btn",
+                "Esc",
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.close_palette_view();
+                    cx.notify();
+                }),
+            ))
     }
 
     fn render_palette_row(
@@ -1676,7 +1741,7 @@ impl BaroGuiView {
             .justify_between()
             .gap_3()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.close_palette();
+                this.close_palette_view();
                 this.state.apply_action(action);
                 cx.notify();
             }))
@@ -2076,6 +2141,8 @@ fn toolbar_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
         .py(px(3.0))
         .rounded(px(5.0))
@@ -2107,6 +2174,7 @@ fn dot_badge(color: Hsla) -> Div {
 
 fn mono_text(text: &str, color: Hsla) -> Div {
     div()
+        .whitespace_nowrap()
         .font_family(MONO_FONT)
         .font_features(tabular_features())
         .text_xs()
@@ -2117,6 +2185,9 @@ fn mono_text(text: &str, color: Hsla) -> Div {
 fn fixed_mono_cell(text: &str, width_px: f32, color: Hsla) -> Div {
     div()
         .w(px(width_px))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .overflow_hidden()
         .flex()
         .justify_end()
         .font_family(MONO_FONT)

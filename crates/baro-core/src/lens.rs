@@ -23,6 +23,23 @@ pub struct SubsystemStates {
     pub network: HealthState,
 }
 
+impl SubsystemStates {
+    /// Whether any subsystem has left [`HealthState::Healthy`].
+    #[must_use]
+    pub const fn has_non_healthy(self) -> bool {
+        !matches!(
+            (self.cpu, self.memory, self.gpu, self.storage, self.network),
+            (
+                HealthState::Healthy,
+                HealthState::Healthy,
+                HealthState::Healthy,
+                HealthState::Healthy,
+                HealthState::Healthy,
+            )
+        )
+    }
+}
+
 /// Lens-adapted trailing column in the Workloads table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtraWorkloadColumn {

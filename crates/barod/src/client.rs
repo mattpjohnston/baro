@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -894,6 +895,7 @@ pub fn build_live_peer_plan(
         tick_ms: clamped_tick,
     }];
     let mut statuses = vec![PeerStatus::Local];
+    let mut registry_slots: HashMap<String, usize> = HashMap::new();
 
     for entry in registry.list() {
         let label = if entry.label.as_str() == "local" {
@@ -901,14 +903,15 @@ pub fn build_live_peer_plan(
         } else {
             entry.label.clone()
         };
-        push_or_update_remote(
+        let slot_idx = push_or_update_remote(
             &mut labels,
             &mut specs,
             &mut statuses,
-            label,
+            &label,
             entry.endpoints.clone(),
             true,
         )?;
+        registry_slots.insert(entry.label.as_str().to_string(), slot_idx);
     }
 
     for raw in peers {
@@ -922,15 +925,26 @@ pub fn build_live_peer_plan(
                 }
                 parsed.label
             }
-            PeerInputKind::RegistryEntry => parsed.label,
-            PeerInputKind::DerivedUri => disambiguate_label(&labels, &parsed.label)?,
+            PeerInputKind::RegistryEntry => {
+                if let Some(&slot_idx) = registry_slots.get(parsed.label.as_str()) {
+                    update_remote_at(&mut specs, &mut statuses, slot_idx, parsed.endpoints);
+                    continue;
+                }
+                parsed.label
+            }
+            PeerInputKind::DerivedUri => {
+                if find_remote_by_endpoints(&specs, &parsed.endpoints).is_some() {
+                    continue;
+                }
+                disambiguate_label(&labels, &parsed.label)?
+            }
         };
         let allow_overwrite = !matches!(parsed.kind, PeerInputKind::DerivedUri);
-        push_or_update_remote(
+        let _ = push_or_update_remote(
             &mut labels,
             &mut specs,
             &mut statuses,
-            label,
+            &label,
             parsed.endpoints,
             allow_overwrite,
         )?;
@@ -1045,18 +1059,20 @@ fn apply_host_target(
     };
     if target.contains("://") {
         let ep = Endpoint::parse(target).map_err(|err| err.to_string())?;
+        if let Some(existing_idx) = find_remote_by_endpoints(specs, std::slice::from_ref(&ep)) {
+            return Ok(existing_idx);
+        }
         let derived = derive_label_from_endpoint(&ep)?;
         if derived.as_str() != "local"
             && registry.get(derived.as_str()).is_some()
             && let Some(pos) = labels.iter().skip(1).position(|id| id == &derived)
         {
             let remote_idx = pos + 1;
-            push_or_update_remote(labels, specs, statuses, derived, vec![ep], true)?;
+            let _ = push_or_update_remote(labels, specs, statuses, &derived, vec![ep], true)?;
             return Ok(remote_idx);
         }
         let label = disambiguate_label(labels, &derived)?;
-        push_or_update_remote(labels, specs, statuses, label, vec![ep], false)?;
-        return Ok(labels.len().saturating_sub(1));
+        return push_or_update_remote(labels, specs, statuses, &label, vec![ep], false);
     }
     if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
         return Ok(pos);
@@ -1066,32 +1082,51 @@ fn apply_host_target(
     ))
 }
 
+fn find_remote_by_endpoints(specs: &[PeerSpec], target: &[Endpoint]) -> Option<usize> {
+    specs.iter().enumerate().skip(1).find_map(|(idx, spec)| {
+        matches!(spec, PeerSpec::Remote { endpoints, .. } if endpoints == target).then_some(idx)
+    })
+}
+
+fn update_remote_at(
+    specs: &mut [PeerSpec],
+    statuses: &mut [PeerStatus],
+    idx: usize,
+    endpoints: Vec<Endpoint>,
+) {
+    if let Some(PeerSpec::Remote {
+        endpoints: slot_eps,
+        ..
+    }) = specs.get_mut(idx)
+    {
+        *slot_eps = endpoints;
+    }
+    if let Some(st) = statuses.get_mut(idx) {
+        *st = PeerStatus::Connecting;
+    }
+}
+
 fn push_or_update_remote(
     labels: &mut Vec<HostId>,
     specs: &mut Vec<PeerSpec>,
     statuses: &mut Vec<PeerStatus>,
-    label: HostId,
+    label: &HostId,
     endpoints: Vec<Endpoint>,
     allow_overwrite_remote: bool,
-) -> Result<(), String> {
-    if allow_overwrite_remote && let Some(rel) = labels.iter().skip(1).position(|id| id == &label) {
+) -> Result<usize, String> {
+    if allow_overwrite_remote && let Some(rel) = labels.iter().skip(1).position(|id| id == label) {
         let idx = rel + 1;
-        if let Some(slot) = specs.get_mut(idx) {
-            *slot = PeerSpec::Remote { label, endpoints };
-        }
-        if let Some(st) = statuses.get_mut(idx) {
-            *st = PeerStatus::Connecting;
-        }
-        return Ok(());
+        update_remote_at(specs, statuses, idx, endpoints);
+        return Ok(idx);
     }
-    let final_label = disambiguate_label(labels, &label)?;
+    let final_label = disambiguate_label(labels, label)?;
     labels.push(final_label.clone());
     specs.push(PeerSpec::Remote {
         label: final_label,
         endpoints,
     });
     statuses.push(PeerStatus::Connecting);
-    Ok(())
+    Ok(labels.len().saturating_sub(1))
 }
 
 fn disambiguate_label(labels: &[HostId], base: &HostId) -> Result<HostId, String> {
@@ -1820,15 +1855,24 @@ mod tests {
 
         let peers = vec![
             String::from("tcp://10.0.0.5:47621"),
+            String::from("tcp://10.0.0.5:47621"),
             String::from("tcp://10.0.0.5:47622"),
             String::from("unix:///tmp/local.sock"),
         ];
-        let plan = build_live_peer_plan(None, &peers, false, 1_000, &registry).expect("plan");
+        let plan = build_live_peer_plan(
+            Some("tcp://10.0.0.5:47622"),
+            &peers,
+            false,
+            1_000,
+            &registry,
+        )
+        .expect("plan");
         let labels: Vec<&str> = plan.initial_slots.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(
             labels,
             vec!["local", "linux-ml", "10.0.0.5", "10.0.0.5-2", "local-2"]
         );
+        assert_eq!(plan.active_idx, 3);
         assert!(matches!(
             plan.specs.first(),
             Some(PeerSpec::LocalDaemonOrFallback {
@@ -1836,5 +1880,29 @@ mod tests {
                 ..
             })
         ));
+
+        let mut local_collision_reg = HostRegistry::default();
+        local_collision_reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("local").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("10.0.0.8"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        let local_plan = build_live_peer_plan(
+            None,
+            &[String::from("local")],
+            true,
+            1_000,
+            &local_collision_reg,
+        )
+        .expect("local collision plan");
+        let local_labels: Vec<&str> = local_plan
+            .initial_slots
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .collect();
+        assert_eq!(local_labels, vec!["local", "local-2"]);
     }
 }

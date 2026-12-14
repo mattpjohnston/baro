@@ -242,10 +242,20 @@ fn create_application() -> gpui::Application {
     gpui_platform::application()
 }
 
+fn load_registry_for_cli(
+    cli: &Cli,
+    registry_path: &std::path::Path,
+) -> Result<HostRegistry, Box<dyn std::error::Error>> {
+    if cli.demo || cli.demo_multi_host {
+        return Ok(HostRegistry::default());
+    }
+    Ok(load_host_registry(registry_path)?)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let custom_tokens = load_custom_tokens(&cli)?;
-    let registry = load_host_registry(&default_hosts_registry_path())?;
+    let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
     let launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
     #[cfg(all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -259,14 +269,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     create_application().run(move |cx| {
         cx.on_action::<QuitApp>(|_, cx| cx.quit());
         cx.on_action::<CloseWindow>(|_, cx| {
-            if let Some(active) = cx.active_window() {
-                let _ = active.update(cx, |_, window, _| window.remove_window());
-            }
+            cx.defer(|cx| {
+                if let Some(active) = cx.active_window() {
+                    let _ = active.update(cx, |_, window, _| window.remove_window());
+                }
+            });
         });
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("ctrl-w", CloseWindow, None),
         ]);
         cx.set_menus(vec![Menu {
             name: gpui::SharedString::from("Baro"),
@@ -389,6 +402,27 @@ mod tests {
         let summaries = plan.state.peer_summaries();
         let names: Vec<&str> = summaries.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(names, vec!["local", "10.0.0.5", "10.0.0.5-2"]);
+    }
+
+    #[test]
+    fn demo_modes_ignore_malformed_hosts_registry_while_live_mode_rejects_it() {
+        let nonce = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |d| d.as_nanos());
+        let bad_path = std::env::temp_dir().join(format!("baro-gui-malformed-hosts-{nonce}.json"));
+        std::fs::write(&bad_path, "{ not valid json").expect("write malformed hosts");
+
+        let demo_cli = Cli::try_parse_from(["baro-gui", "--demo"]).expect("demo cli");
+        assert!(load_registry_for_cli(&demo_cli, &bad_path).is_ok());
+
+        let demo_multi_cli =
+            Cli::try_parse_from(["baro-gui", "--demo-multi-host"]).expect("demo-multi cli");
+        assert!(load_registry_for_cli(&demo_multi_cli, &bad_path).is_ok());
+
+        let live_cli = Cli::try_parse_from(["baro-gui"]).expect("live cli");
+        assert!(load_registry_for_cli(&live_cli, &bad_path).is_err());
+
+        let _ = std::fs::remove_file(&bad_path);
     }
 
     #[cfg(all(
