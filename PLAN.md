@@ -11,7 +11,7 @@ baro/
 │   ├── baro-core/         # Snapshot schema, HistoryStore, workload grouper, action registry, lens engine
 │   ├── baro-collectors/   # OS-gated telemetry backends (Linux, macOS, Windows) behind Collector trait
 │   ├── baro-tui/          # Ratatui + crossterm terminal UI (primary local & SSH binary)
-│   ├── baro-gui/          # Standalone GPUI (Metal/Vulkan/DX12) + GPUI Kit 120 fps desktop app
+│   ├── baro-gui/          # Standalone pure-GPUI (Metal/Vulkan/DX12) 120 fps desktop app
 │   └── barod/             # Always-on collector & mesh stream daemon (Unix socket / SSH stdio / Tailscale)
 ```
 
@@ -47,9 +47,9 @@ OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a
 - Optional Kitty graphics / Sixel enhancement for high-DPI Pressure Ribbon rendering in supported terminals (such as Ghostty or Kitty), falling back automatically to crisp Unicode block characters.
 
 #### `crates/baro-gui`
-- Built on standalone **`GPUI`** (`gpui.rs`, Apache-2.0) and **`GPUI Kit`** (`gpui-component` for virtualized `DataTable`, GPU-rendered line/area charts, and command palette).
-- Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps.
-- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter virtualized workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming, Ghostty theme import, a global-hotkey **Quick-Glance floating layer**, native cross-platform **Menu Bar / System Tray integration** (`NSStatusItem` on macOS, `StatusNotifierItem` / D-Bus on Linux, `Shell_NotifyIcon` on Windows) driving the Quick-Glance popover, ambient peer alert dot, and quick actions, and the **cross-platform translucent click-through Gaming HUD overlay** (Wayland `zwlr_layer_shell_v1` / X11 shape on Linux, `NSPanel` with `ignoresMouseEvents` on macOS, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` on Windows).
+- Built on standalone pure **`GPUI`** (`gpui` / `gpui_platform` `0.3.0`, Apache-2.0) primitives with zero browser/WebView runtime or third-party widget-kit dependency.
+- Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps. Defaults to `runtime-shaders` (`gpui_platform/runtime_shaders`) so Command Line Tools Macs compile Metal shaders cleanly without requiring full Xcode (`--no-default-features` remains available for AOT `.metallib` release packaging).
+- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming (with immediate background-peer alert wakeup), Ghostty theme import, and `Cmd/Ctrl+K` command palette in **M2a**, plus a global-hotkey **Quick-Glance floating layer**, native cross-platform **Menu Bar / System Tray integration** (`NSStatusItem` on macOS, `StatusNotifierItem` / D-Bus on Linux, `Shell_NotifyIcon` on Windows), and the **cross-platform translucent click-through Gaming HUD overlay** (Wayland `zwlr_layer_shell_v1` / X11 shape on Linux, `NSPanel` with `ignoresMouseEvents` on macOS, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` on Windows) in **M2b**.
 
 #### `crates/barod` & Cross-Host Transport
 Like Rex, `baro` treats localhost and remote machines identically through a unified **`HostSource`** trait in `baro-core`, backed by `barod` (the always-on collector and history daemon):
@@ -89,7 +89,7 @@ A system monitor must never measurably perturb the workloads it observes:
 | :--- | :--- | :--- |
 | **Collector CPU Overhead** | `< 0.5%` of 1 core at `1 Hz` | Default `1 Hz` tick; optional `5 Hz` / `10 Hz` burst rate in Gaming Lens |
 | **TUI Memory Footprint** | `< 15 MB` RSS | Includes 5-minute (`300`-frame) `HistoryStore` |
-| **GUI Memory Footprint** | `< 40 MB` RSS | Native GPUI + Vulkan/Metal/DX12 buffers, no browser engine |
+| **GUI Memory Footprint** | `< 40 MB` RSS | Native GPUI + Vulkan/Metal/DX12 buffers, no browser engine (M2a baseline: `~100 MB` macOS Metal, `~200 MB` Linux Sway/Vulkan incl. GPU driver/wgpu buffers; profile & trim in M2b) |
 | **Peer Mesh Bandwidth** | `~1–3 KB/s` per peer | Delta-compressed binary snapshots at `1 Hz` |
 | **Peer Ring Memory** | `~600 KB` RAM per peer | Pre-warmed 5-minute history for `< 8 ms` instant host switch |
 | **TUI Startup to First Paint** | `< 30 ms` | Immediate first frame before optional sensor enrichment completes |
@@ -109,18 +109,23 @@ A system monitor must never measurably perturb the workloads it observes:
 - Build `baro-tui` with the calm borderless theme, Ghostty-compatible theme file importer (`--theme-file`), responsive breakpoints, `Auto`, `Agents`, `ML & Compute`, and `Gaming` lenses, `Space` / `[` / `]` time-travel scrubbing, and generic multiplexer/terminal `session_tag` grouping.
 - **Verification (Live on Local Linux Box):** Run on the local **AMD Ryzen 7 5800X3D + Radeon RX 6800 / 6800 XT / 6900 XT** workstation under synthetic CPU, disk I/O, and GPU compute loads; confirm real PSI readings, AMD GPU VRAM/power/junction temps, per-process DRM attribution, and `< 0.5%` CPU / `< 15 MB` RSS overhead.
 
-### M2 — `GPUI` Native Desktop App, Menu Bar / System Tray & Cross-Platform HUD Overlay
-- Build `baro-gui` with the Dark Instrument (`#121417`) and Daylight (`#F5F6F8`) token systems, Ghostty theme import, `comfortable`/`compact` density, inactive dimming, Quick-Glance floating layer, native **Menu Bar / System Tray indicator** (`NSStatusItem` / `StatusNotifierItem` / `Shell_NotifyIcon`) with ambient peer status dot, left-click Quick-Glance popover, and context-menu actions (`Open Baro`, `Toggle HUD Overlay`, `Switch Host`, `Update Status`, `Quit`), collapsible left rail, interactive high-DPI Pressure Ribbon, virtualized anti-jitter workload table, detail inspector drawer, `Cmd/Ctrl+K` command palette, and the **cross-platform click-through Gaming HUD overlay** (`Ctrl/Cmd+Shift+O`) supporting Wayland/X11, macOS `NSPanel`, and Windows topmost layered windows.
-- **Verification:** Launch natively via Vulkan on Linux (`StatusNotifierItem`), Metal on macOS (`NSStatusItem` + `NSPopover`), and DX12 on Windows (`Shell_NotifyIcon`), verifying smooth 120 fps scrubbing, tray icon status shifts on host pressure, Quick-Glance popover switching, hover-freeze behavior, resize responsiveness, click-through overlay toggle, and `< 40 MB` RSS.
+### M2a — Pure-`GPUI` Core Desktop App (Implemented)
+- Build `baro-gui` on pure `gpui` / `gpui_platform` (`0.3.0`) primitives with shared `baro-core` visual tokens (`Dark Instrument #121417`, `Daylight #F5F6F8`, Ghostty theme import), `comfortable`/`compact` density, inactive window dimming with immediate background-peer alert wakeup, collapsible left Hosts/Lenses rail, O(1) multi-host switching (`ActiveMut` disjoint slot swap), interactive drag-to-scrub 4-track Pressure Ribbon, subsystem utilization bars, hover-frozen Attention Workloads table, Detail Inspector drawer, and `Cmd/Ctrl+K` Command Palette.
+- **Verification Baseline:** Passes 3-OS CI (`cargo clippy` + `cargo test` on Linux, macOS, Windows), `./scripts/check` on Linux and Command Line Tools macOS (`runtime-shaders`), and live Wayland (Linux Sway/Vulkan) and Aqua/Metal (macOS) `--demo-multi-host` launches. Automated GPUI interactive/visual regression tests and live interactive Windows DX12 launch verification are explicitly tracked in **M2b** and **M4** below.
+
+### M2b — Menu Bar / System Tray, Quick-Glance, Cross-Platform HUD Overlay & Automated GUI Verification
+- Add native **Menu Bar / System Tray indicator** (`NSStatusItem` on macOS, `StatusNotifierItem` / D-Bus on Linux with headless fallback, `Shell_NotifyIcon` on Windows) with ambient peer status dot, left-click **Quick-Glance floating popover**, and context-menu actions (`Open Baro`, `Toggle HUD Overlay`, `Switch Host`, `Update Status`, `Quit`), plus the **cross-platform click-through Gaming HUD overlay** (`Ctrl/Cmd+Shift+O`) across Wayland/X11, macOS `NSPanel`, and Windows topmost layered windows.
+- Add **automated GPUI interactive click-through & visual regression tests** (using GPUI headless test context) covering `BaroGuiView` pointer drag-scrub and off-ribbon release, hover-freeze lock, workload row click opening the Detail Inspector, Command Palette keyboard/click execution, Quick-Glance/HUD state toggles, and Dark/Daylight visual snapshots, alongside RSS/GPU-buffer profiling toward the `< 40 MB` GUI memory budget.
+- **Verification:** Launch natively on Wayland/X11 and macOS Metal, verifying tray icon status shifts on host pressure, Quick-Glance popover switching, click-through overlay toggle, full GPUI interactive/visual test suite green, and profiled RSS/shader footprint.
 
 ### M3 — macOS Collector (Full Lens Parity)
 - Implement sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` + `vm_statistics64` + `libproc` + `IOAccelerator` `AppUsage` collectors on macOS powering **Agents**, **ML & Compute** (Metal GPU + ANE + Unified Memory), and **Gaming** (opt-in Metal frame pacing without triggering Screen Recording permissions).
 - **Verification:** Test on Apple Silicon MacBook running 10–15 concurrent coding agent trees, MLX/Metal compute workloads, and Metal gaming; verify zero `sudo` or Screen Recording prompts, accurate `phys_footprint` sums, all 4 lenses working identically, and Metal GPUI + `NSPanel` HUD rendering.
 
-### M4 — Windows Collector, Linux Frame-Pacing Provider & Cross-Host Mesh (`barod`)
+### M4 — Windows Collector, Linux Frame-Pacing Provider, Live Windows DX12 GUI & Cross-Host Mesh (`barod`)
 - Implement Windows Win32/Job Object/PDH + DXGI/`nvml-wrapper` + `PresentMonAPI2` FFI collector covering all 4 lenses (`Auto`, `Agents`, `ML & Compute`, `Gaming`), plus the opt-in Linux Vulkan/OpenGL present-timing provider (`baro-frame-layer` / MangoHud-compatible shm stream) for live Gaming `FrameMetrics` parity on Linux.
 - Implement `barod` delta streaming + `RequestBackfill` over SSH stdio (`barod --stdio`) and Tailscale/QUIC, wiring live peer background streams into the GUI left rail and TUI host switcher.
-- **Verification:** Test on Windows gaming PC during live DirectX/Vulkan workloads and Linux during live Vulkan/Steam play; stream `linux-ml` + `win-gaming` + `mbp-m4` simultaneously into any host UI and confirm `< 8 ms` instant host switching and zero-gap reconnect backfill.
+- **Verification:** Run **live interactive Windows DirectX 12 verification** of `baro-gui` on Windows during active DirectX/Vulkan gaming workloads (first-paint window creation, drag-to-scrub Pressure Ribbon, `Shell_NotifyIcon` tray + Quick-Glance popover, `WS_EX_TRANSPARENT | WS_EX_TOPMOST` click-through HUD overlay, real DX12 RSS), test live Vulkan/Steam frame pacing on Linux, and stream `linux-ml` + `win-gaming` + `mbp-m4` simultaneously into any host UI confirming `< 8 ms` instant host switching and zero-gap reconnect backfill.
 
 ### M5 — Rex-Style Automatic Updates, Channels & Packaging
 - Publish signed multi-channel builds (`stable`, `preview`, `snapshot`) with Ed25519 manifest verification and SHA-256 checksums across Linux, macOS, and Windows.
@@ -134,7 +139,7 @@ A system monitor must never measurably perturb the workloads it observes:
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| **`GPUI` pre-1.0 API churn** | Upstream `gpui.rs` / `gpui-component` breaking changes during active development | Pin exact crate revisions in `Cargo.lock` / workspace deps, and isolate all GPUI types inside `crates/baro-gui` behind pure view-model structs exported by `baro-core`. |
+| **`GPUI` pre-1.0 API churn & shader builds** | Upstream `gpui` / `gpui_platform` breaking changes during active development, and CLT-only Macs lacking Xcode's `xcrun metal` compiler | Pin exact crate revisions (`0.3.0`) in `Cargo.lock` / workspace deps, keep UI helpers on pure `gpui` primitives behind view-model structs in `baro-core` and `baro-gui/src/state.rs`, and default to `runtime-shaders` (`--no-default-features` disables it for Xcode AOT `.metallib` builds). |
 | **macOS private `IOReport` / `IOAccelerator` shifts & TCC prompts** | OS updates can rename channels, while capture APIs trigger Screen Recording prompts | Resolve `IOReport` and `IOAccelerator` symbols dynamically with defensive bounds checks; avoid `CGDisplayStream` by default in favor of zero-TCC `IOAccelerator` `AppUsage` + `IOReport` / Metal diagnostics, falling back cleanly to public `mach` and `IOKit`. |
 | **Linux & Windows external frame-pacing provider availability** | Games launched without `baro-frame-layer` on Linux or `PresentMonService` on Windows lack external present events | Dynamically probe `PresentMonAPI2Loader.dll` (falling back to DXGI/`D3DKMT` + `nvml-wrapper` on Windows) and the opt-in Linux present-timing shm/pipe (falling back to DRM `fdinfo` + calm `"Waiting for active frame stream"` status row when absent). |
 | **Click-through overlay differences across compositors** | Wayland compositors without `zwlr_layer_shell_v1` restrict positioning and click-through input masks | Detect compositor capability at runtime: use layer-shell empty input region on Wayland (`zwlr_layer_shell_v1`), XShape + `_NET_WM_STATE_ABOVE` on X11, `NSPanel` (`ignoresMouseEvents`) on macOS, and `WS_EX_TRANSPARENT \| WS_EX_TOPMOST` on Windows, falling back to non-activating floating mode when compositors disallow click-through. |
