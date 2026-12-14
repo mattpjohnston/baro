@@ -896,10 +896,22 @@ pub fn build_live_peer_plan(
     }];
     let mut statuses = vec![PeerStatus::Local];
     let mut registry_slots: HashMap<String, usize> = HashMap::new();
+    let mut reserved_labels = labels.clone();
+    for entry in registry.list() {
+        if entry.label.as_str() != "local" {
+            reserved_labels.push(entry.label.clone());
+        }
+    }
 
     for entry in registry.list() {
+        if let Some(&slot_idx) = registry_slots.get(entry.label.as_str()) {
+            update_remote_at(&mut specs, &mut statuses, slot_idx, entry.endpoints.clone());
+            continue;
+        }
         let label = if entry.label.as_str() == "local" {
-            disambiguate_label(&labels, &entry.label)?
+            let disambiguated = disambiguate_label(&reserved_labels, &entry.label)?;
+            reserved_labels.push(disambiguated.clone());
+            disambiguated
         } else {
             entry.label.clone()
         };
@@ -909,7 +921,7 @@ pub fn build_live_peer_plan(
             &mut statuses,
             &label,
             entry.endpoints.clone(),
-            true,
+            false,
         )?;
         registry_slots.insert(entry.label.as_str().to_string(), slot_idx);
     }
@@ -1880,12 +1892,23 @@ mod tests {
                 ..
             })
         ));
+    }
 
+    #[test]
+    fn live_peer_plan_preserves_distinct_local_and_local_2_registry_entries() {
         let mut local_collision_reg = HostRegistry::default();
         local_collision_reg.upsert(baro_core::hosts::HostEntry {
             label: HostId::new("local").expect("id"),
             endpoints: vec![Endpoint::Tcp {
                 host: String::from("10.0.0.8"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        local_collision_reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("local-2").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("10.0.0.9"),
                 port: 47621,
             }],
             icon: None,
@@ -1903,6 +1926,51 @@ mod tests {
             .iter()
             .map(|(h, _)| h.as_str())
             .collect();
-        assert_eq!(local_labels, vec!["local", "local-2"]);
+        assert_eq!(local_labels, vec!["local", "local-3", "local-2"]);
+        assert!(matches!(
+            local_plan.specs.get(1),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "local-3"
+                    && endpoints == &vec![Endpoint::Tcp {
+                        host: String::from("10.0.0.8"),
+                        port: 47621,
+                    }]
+        ));
+        assert!(matches!(
+            local_plan.specs.get(2),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "local-2"
+                    && endpoints == &vec![Endpoint::Tcp {
+                        host: String::from("10.0.0.9"),
+                        port: 47621,
+                    }]
+        ));
+
+        let mut reversed_reg = HostRegistry::default();
+        reversed_reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("local-2").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("10.0.0.9"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        reversed_reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("local").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("10.0.0.8"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        let reversed_plan =
+            build_live_peer_plan(None, &[String::from("local")], true, 1_000, &reversed_reg)
+                .expect("reversed local collision plan");
+        let reversed_labels: Vec<&str> = reversed_plan
+            .initial_slots
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .collect();
+        assert_eq!(reversed_labels, vec!["local", "local-2", "local-3"]);
     }
 }

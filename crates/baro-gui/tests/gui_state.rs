@@ -437,4 +437,76 @@ fn empty_host_switch_resets_hover_freeze_and_auto_collapsed_rail_blocks_toggle()
     );
     state.apply_action(GuiAction::ToggleRail);
     assert!(state.rail_collapsed);
+
+    // Medium 2: shrinking available palette commands clamps palette_selected on auto-collapse.
+    state.open_palette();
+    let initial_len = state.filtered_palette_commands().len();
+    state.move_palette_selection(isize::MAX);
+    assert_eq!(state.palette_selected, initial_len.saturating_sub(1));
+    state.set_rail_auto_collapsed(true);
+    let collapsed_cmds = state.filtered_palette_commands();
+    assert_eq!(collapsed_cmds.len(), initial_len.saturating_sub(1));
+    assert_eq!(
+        state.palette_selected,
+        collapsed_cmds.len().saturating_sub(1)
+    );
+    state.execute_selected_palette_command();
+    assert_eq!(state.density, Density::Compact);
+}
+
+#[test]
+fn palette_selection_clamps_when_final_spike_evicts_while_open() {
+    let mut state = GuiState::with_peers(
+        vec![(HostId::new("linux-ml").expect("id"), PeerStatus::Local)],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut healthy = SimCollector::with_scenario(1, SimScenario::AgentsMemory)
+        .preseed_history(1)
+        .remove(0);
+    healthy.cpu.psi = None;
+    healthy.cpu.irq_psi = None;
+    healthy.memory.psi = None;
+    healthy.memory.pressure_pct = Percent::new(10.0);
+    healthy.storage.psi = None;
+    healthy.storage.await_ms = Millis::new(1.0);
+    for g in &mut healthy.gpus {
+        g.throttled = false;
+    }
+    healthy.frame = None;
+    healthy.network.drops_per_sec = 0;
+    healthy.network.errs_per_sec = 0;
+
+    let mut spike = healthy.clone();
+    if let Some(gpu) = spike.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    state.push_local_snapshot(spike);
+    for idx in 1..900_u64 {
+        let mut frame = healthy.clone();
+        frame.timestamp_ms = healthy.timestamp_ms + idx * 1_000;
+        state.push_local_snapshot(frame);
+    }
+    assert!(state.has_pressure_spike());
+
+    state.open_palette();
+    let with_spike_len = state.filtered_palette_commands().len();
+    state.move_palette_selection(isize::MAX);
+    assert_eq!(state.palette_selected, with_spike_len.saturating_sub(1));
+
+    // Evicting the sole spike shrinks available commands by 1 and clamps palette_selected cleanly.
+    let mut evicting = healthy.clone();
+    evicting.timestamp_ms = healthy.timestamp_ms + 900 * 1_000;
+    state.push_local_snapshot(evicting);
+    assert!(!state.has_pressure_spike());
+    let without_spike = state.filtered_palette_commands();
+    assert_eq!(without_spike.len(), with_spike_len.saturating_sub(1));
+    assert_eq!(
+        state.palette_selected,
+        without_spike.len().saturating_sub(1)
+    );
+    state.execute_selected_palette_command();
+    assert!(state.rail_collapsed);
 }

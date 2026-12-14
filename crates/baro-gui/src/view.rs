@@ -191,6 +191,26 @@ impl BaroGuiView {
         self.state.scrub_to_ratio(ratio)
     }
 
+    fn handle_scrub_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.state.is_scrubbing() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                if self.scrub_from_position(ev.position.x) {
+                    cx.notify();
+                }
+            } else {
+                self.state.end_scrubbing();
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_scrub_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_scrubbing() {
+            self.state.end_scrubbing();
+            cx.notify();
+        }
+    }
+
     fn toggle_palette_view(&mut self) {
         self.state.apply_action(GuiAction::TogglePalette);
         self.reset_palette_scroll();
@@ -201,11 +221,11 @@ impl BaroGuiView {
         self.reset_palette_scroll();
     }
 
-    fn reset_palette_scroll(&self) {
-        self.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+    fn reset_palette_scroll(&mut self) {
+        self.palette_scroll = ScrollHandle::new();
     }
 
-    fn sync_palette_scroll_after_query(&self) {
+    fn sync_palette_scroll_after_query(&mut self) {
         self.reset_palette_scroll();
         if self.state.palette_selected > 0 {
             self.palette_scroll
@@ -307,7 +327,8 @@ impl Render for BaroGuiView {
         let opacity = self.state.effective_opacity_for(&peers);
         let viewport_w = window.viewport_size().width / px(1.0);
         let rail_auto_collapsed = viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
-        self.state.set_rail_auto_collapsed(rail_auto_collapsed);
+        self.state
+            .set_rail_auto_collapsed_for(rail_auto_collapsed, &peers);
         let hide_rail = self.state.rail_collapsed || rail_auto_collapsed;
         let inspector_w = metrics
             .inspector_width_px
@@ -357,6 +378,7 @@ impl Render for BaroGuiView {
 
         if self.state.palette_open {
             let filtered = self.state.filtered_palette_commands_for(&peers);
+            self.state.clamp_palette_selection_len(filtered.len());
             content = content.child(Self::render_palette_modal(
                 &pal,
                 &self.state.palette_query,
@@ -381,24 +403,12 @@ impl Render for BaroGuiView {
                 this.handle_key_down(ev, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.state.is_scrubbing() {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        if this.scrub_from_position(ev.position.x) {
-                            cx.notify();
-                        }
-                    } else {
-                        this.state.end_scrubbing();
-                        cx.notify();
-                    }
-                }
+                this.handle_scrub_mouse_move(ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.state.is_scrubbing() {
-                        this.state.end_scrubbing();
-                        cx.notify();
-                    }
+                    this.handle_scrub_mouse_up(cx);
                 }),
             )
             .child(content)
@@ -1445,6 +1455,15 @@ impl BaroGuiView {
                 .w(px(width_px))
                 .shadow_lg()
                 .occlude()
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    this.handle_scrub_mouse_move(ev, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.handle_scrub_mouse_up(cx);
+                    }),
+                )
         } else {
             div().w(px(width_px)).flex_shrink_0()
         };

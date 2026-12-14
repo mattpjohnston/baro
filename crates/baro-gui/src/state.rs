@@ -264,13 +264,45 @@ impl GuiState {
         matches!(self.rail_viewport, RailViewportFit::TooNarrow)
     }
 
-    /// Updates narrow-viewport auto-collapse tracking so hidden manual rail toggles become no-ops.
-    pub const fn set_rail_auto_collapsed(&mut self, collapsed: bool) {
+    /// Updates narrow-viewport auto-collapse tracking using precomputed peer summaries.
+    pub fn set_rail_auto_collapsed_for(&mut self, collapsed: bool, peers: &[GuiPeerSummary]) {
         self.rail_viewport = if collapsed {
             RailViewportFit::TooNarrow
         } else {
             RailViewportFit::Fits
         };
+        if self.palette_open {
+            let len = self.filtered_palette_commands_for(peers).len();
+            self.clamp_palette_selection_len(len);
+        }
+    }
+
+    /// Updates narrow-viewport auto-collapse tracking so hidden manual rail toggles become no-ops.
+    pub fn set_rail_auto_collapsed(&mut self, collapsed: bool) {
+        self.rail_viewport = if collapsed {
+            RailViewportFit::TooNarrow
+        } else {
+            RailViewportFit::Fits
+        };
+        self.clamp_palette_selection_if_open();
+    }
+
+    /// Clamps `palette_selected` to `0..len` (or `0` when empty).
+    pub const fn clamp_palette_selection_len(&mut self, len: usize) {
+        self.palette_selected = if len == 0 {
+            0
+        } else if self.palette_selected >= len {
+            len.saturating_sub(1)
+        } else {
+            self.palette_selected
+        };
+    }
+
+    fn clamp_palette_selection_if_open(&mut self) {
+        if self.palette_open {
+            let len = self.filtered_palette_commands().len();
+            self.clamp_palette_selection_len(len);
+        }
     }
 
     /// Applies one incremental update emitted by `MultiHostManager`.
@@ -315,6 +347,7 @@ impl GuiState {
         if let Some(scrubbed) = active_dirty_scrubbed {
             self.recompute_workloads(scrubbed);
         }
+        self.clamp_palette_selection_if_open();
         changed
     }
 
@@ -323,6 +356,7 @@ impl GuiState {
         if let Some(scrubbed) = self.ingest_peer_snapshot(host_idx, snapshot) {
             self.recompute_workloads(scrubbed);
         }
+        self.clamp_palette_selection_if_open();
     }
 
     /// Appends a snapshot directly to the active host buffer.
@@ -330,6 +364,7 @@ impl GuiState {
         if let Some(scrubbed) = self.ingest_local_snapshot(snapshot) {
             self.recompute_workloads(scrubbed);
         }
+        self.clamp_palette_selection_if_open();
     }
 
     fn ingest_peer_snapshot(&mut self, host_idx: usize, snapshot: SystemSnapshot) -> Option<bool> {
@@ -651,6 +686,7 @@ impl GuiState {
 
     /// Opens the Command Palette modal and resets the search filter.
     pub fn open_palette(&mut self) {
+        self.end_scrubbing();
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -671,11 +707,7 @@ impl GuiState {
             query
         };
         let filtered_len = self.filtered_palette_commands().len();
-        self.palette_selected = if filtered_len == 0 {
-            0
-        } else {
-            self.palette_selected.min(filtered_len.saturating_sub(1))
-        };
+        self.clamp_palette_selection_len(filtered_len);
     }
 
     /// Moves the Command Palette highlight up or down within filtered items.
@@ -729,7 +761,12 @@ impl GuiState {
     /// Executes the highlighted Command Palette entry and closes the palette.
     pub fn execute_selected_palette_command(&mut self) {
         let filtered = self.filtered_palette_commands();
-        let Some(entry) = filtered.get(self.palette_selected).cloned() else {
+        if filtered.is_empty() {
+            self.close_palette();
+            return;
+        }
+        let idx = self.palette_selected.min(filtered.len().saturating_sub(1));
+        let Some(entry) = filtered.get(idx).cloned() else {
             self.close_palette();
             return;
         };
