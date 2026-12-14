@@ -2,6 +2,8 @@ use baro_core::types::Lens;
 
 use crate::state::GuiPeerSummary;
 
+gpui::actions!(baro_gui, [QuitApp, CloseWindow]);
+
 /// Typed GUI actions dispatched from keyboard shortcuts, buttons, and the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiAction {
@@ -15,6 +17,49 @@ pub enum GuiAction {
     ToggleDensity,
     CloseInspector,
     TogglePalette,
+}
+
+/// Pure key-dispatch outcome separating modifier/repeat guards from live view mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceKeyOutcome {
+    Ignore,
+    Action(GuiAction),
+    StepScrub(isize),
+    MoveWorkload(isize),
+    ToggleInspector,
+    CycleHost,
+    Escape,
+}
+
+/// Maps a workspace keydown event while ignoring OS shortcut chords and key-repeat toggle strobing.
+#[must_use]
+pub fn map_workspace_key(
+    key: &str,
+    has_shortcut_modifier: bool,
+    is_held: bool,
+) -> WorkspaceKeyOutcome {
+    if has_shortcut_modifier {
+        return WorkspaceKeyOutcome::Ignore;
+    }
+
+    match key {
+        "[" | "left" => WorkspaceKeyOutcome::StepScrub(-1),
+        "]" | "right" => WorkspaceKeyOutcome::StepScrub(1),
+        "j" | "down" => WorkspaceKeyOutcome::MoveWorkload(1),
+        "k" | "up" => WorkspaceKeyOutcome::MoveWorkload(-1),
+        "1" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Auto)),
+        "2" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Agents)),
+        "3" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::MlCompute)),
+        "4" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Gaming)),
+        "space" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::TogglePause),
+        "b" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleRail),
+        "enter" if !is_held => WorkspaceKeyOutcome::ToggleInspector,
+        "d" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleDensity),
+        "t" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleTheme),
+        "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
+        "escape" if !is_held => WorkspaceKeyOutcome::Escape,
+        _ => WorkspaceKeyOutcome::Ignore,
+    }
 }
 
 /// Single searchable item rendered inside the Command Palette modal.
@@ -96,7 +141,7 @@ pub fn build_palette_commands(
     entries.push(CommandEntry {
         group: "Appearance",
         label: String::from("Toggle Hosts & Lenses rail"),
-        shortcut: "[",
+        shortcut: "b",
         action: GuiAction::ToggleRail,
     });
 

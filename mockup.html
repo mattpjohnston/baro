@@ -3512,6 +3512,7 @@
         });
         $("ctxQuit").addEventListener("click", () => {
           state.trayOpen = false;
+          syncTrayControlButtons();
           renderTray(getHost(), computeFrameData(getHost(), state.cursor, state.lensId));
         });
       }

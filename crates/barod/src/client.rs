@@ -22,6 +22,8 @@ use baro_core::protocol::{
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
+use crate::server::{default_socket_path, default_tcp_addr};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -857,6 +859,270 @@ pub enum PeerSpec {
     },
 }
 
+/// Resolved host slots, active focus index, and worker specs for live multi-host UIs.
+#[derive(Debug, Clone)]
+pub struct LivePeerPlan {
+    pub specs: Vec<PeerSpec>,
+    pub initial_slots: Vec<(HostId, PeerStatus)>,
+    pub active_idx: usize,
+}
+
+/// Builds deduplicated peer slots and worker specs shared by `baro` TUI and `baro-gui`.
+///
+/// Slot `0` (`local`) is always preserved; unlabeled derived-label collisions are disambiguated
+/// rather than silently overwriting localhost or earlier peers.
+///
+/// # Errors
+/// Returns an error when a `--peer`, `-S`/`--host`, or registry endpoint fails validation or
+/// explicitly reserves the `local` alias.
+pub fn build_live_peer_plan(
+    host: Option<&str>,
+    peers: &[String],
+    autostart: bool,
+    tick_ms: u64,
+    registry: &HostRegistry,
+) -> Result<LivePeerPlan, String> {
+    let clamped_tick = tick_ms.max(100);
+    let local_label = HostId::new("local").map_err(|err| err.to_string())?;
+
+    let mut labels = vec![local_label.clone()];
+    let mut specs = vec![PeerSpec::LocalDaemonOrFallback {
+        label: local_label,
+        socket_path: default_socket_path(),
+        tcp_fallback: Some(format!("tcp://{}", default_tcp_addr())),
+        autostart,
+        tick_ms: clamped_tick,
+    }];
+    let mut statuses = vec![PeerStatus::Local];
+
+    for entry in registry.list() {
+        let label = if entry.label.as_str() == "local" {
+            disambiguate_label(&labels, &entry.label)?
+        } else {
+            entry.label.clone()
+        };
+        push_or_update_remote(
+            &mut labels,
+            &mut specs,
+            &mut statuses,
+            label,
+            entry.endpoints.clone(),
+            true,
+        )?;
+    }
+
+    for raw in peers {
+        let parsed = parse_peer_input(raw, registry)?;
+        let label = match parsed.kind {
+            PeerInputKind::ExplicitAlias => {
+                if parsed.label.as_str() == "local" {
+                    return Err(String::from(
+                        "peer label `local` is reserved for localhost monitoring",
+                    ));
+                }
+                parsed.label
+            }
+            PeerInputKind::RegistryEntry => parsed.label,
+            PeerInputKind::DerivedUri => disambiguate_label(&labels, &parsed.label)?,
+        };
+        let allow_overwrite = !matches!(parsed.kind, PeerInputKind::DerivedUri);
+        push_or_update_remote(
+            &mut labels,
+            &mut specs,
+            &mut statuses,
+            label,
+            parsed.endpoints,
+            allow_overwrite,
+        )?;
+    }
+
+    let active_idx = apply_host_target(host, &mut labels, &mut specs, &mut statuses, registry)?;
+    let initial_slots = labels.into_iter().zip(statuses).collect();
+    Ok(LivePeerPlan {
+        specs,
+        initial_slots,
+        active_idx,
+    })
+}
+
+/// Parses one `--peer` string (`label=uri1,uri2`, configured label, or plain endpoint URI).
+///
+/// # Errors
+/// Returns an error when the label, URI, or registry host reference is invalid or unknown.
+pub fn parse_peer_spec(
+    raw: &str,
+    registry: &HostRegistry,
+) -> Result<(HostId, Vec<Endpoint>), String> {
+    let parsed = parse_peer_input(raw, registry)?;
+    Ok((parsed.label, parsed.endpoints))
+}
+
+/// Resolves a configured registry label or URI (`unix://`, `tcp://`, `ssh://`) into endpoints.
+///
+/// # Errors
+/// Returns an error when the label is unknown or endpoint syntax fails validation.
+pub fn resolve_target_endpoints(
+    raw: &str,
+    registry: &HostRegistry,
+) -> Result<(HostId, Vec<Endpoint>), String> {
+    if let Some(entry) = registry.get(raw) {
+        return Ok((entry.label.clone(), entry.endpoints.clone()));
+    }
+    if raw.contains("://") {
+        let ep = Endpoint::parse(raw).map_err(|err| err.to_string())?;
+        let label = derive_label_from_endpoint(&ep)?;
+        return Ok((label, vec![ep]));
+    }
+    Err(format!(
+        "unknown host `{raw}` (add via `baro hosts add` or pass a URI)"
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum PeerInputKind {
+    ExplicitAlias,
+    RegistryEntry,
+    DerivedUri,
+}
+
+struct ParsedPeerInput {
+    label: HostId,
+    endpoints: Vec<Endpoint>,
+    kind: PeerInputKind,
+}
+
+fn parse_peer_input(raw: &str, registry: &HostRegistry) -> Result<ParsedPeerInput, String> {
+    if let Some((raw_label, rest)) = raw.split_once('=')
+        && !raw_label.contains("://")
+    {
+        let label = HostId::new(raw_label).map_err(|err| err.to_string())?;
+        let mut endpoints = Vec::new();
+        for part in rest.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                endpoints.push(Endpoint::parse(trimmed).map_err(|err| err.to_string())?);
+            }
+        }
+        if endpoints.is_empty() {
+            return Err(format!("peer `{raw}` specifies no endpoints"));
+        }
+        return Ok(ParsedPeerInput {
+            label,
+            endpoints,
+            kind: PeerInputKind::ExplicitAlias,
+        });
+    }
+    if let Some(entry) = registry.get(raw) {
+        return Ok(ParsedPeerInput {
+            label: entry.label.clone(),
+            endpoints: entry.endpoints.clone(),
+            kind: PeerInputKind::RegistryEntry,
+        });
+    }
+    if raw.contains("://") {
+        let ep = Endpoint::parse(raw).map_err(|err| err.to_string())?;
+        let label = derive_label_from_endpoint(&ep)?;
+        return Ok(ParsedPeerInput {
+            label,
+            endpoints: vec![ep],
+            kind: PeerInputKind::DerivedUri,
+        });
+    }
+    Err(format!(
+        "unknown host `{raw}` (add via `baro hosts add` or pass a URI)"
+    ))
+}
+
+fn apply_host_target(
+    host: Option<&str>,
+    labels: &mut Vec<HostId>,
+    specs: &mut Vec<PeerSpec>,
+    statuses: &mut Vec<PeerStatus>,
+    registry: &HostRegistry,
+) -> Result<usize, String> {
+    let Some(target) = host else {
+        return Ok(0);
+    };
+    if target.contains("://") {
+        let ep = Endpoint::parse(target).map_err(|err| err.to_string())?;
+        let derived = derive_label_from_endpoint(&ep)?;
+        if derived.as_str() != "local"
+            && registry.get(derived.as_str()).is_some()
+            && let Some(pos) = labels.iter().skip(1).position(|id| id == &derived)
+        {
+            let remote_idx = pos + 1;
+            push_or_update_remote(labels, specs, statuses, derived, vec![ep], true)?;
+            return Ok(remote_idx);
+        }
+        let label = disambiguate_label(labels, &derived)?;
+        push_or_update_remote(labels, specs, statuses, label, vec![ep], false)?;
+        return Ok(labels.len().saturating_sub(1));
+    }
+    if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
+        return Ok(pos);
+    }
+    Err(format!(
+        "unknown host `{target}` (add via `baro hosts add` or pass a URI)"
+    ))
+}
+
+fn push_or_update_remote(
+    labels: &mut Vec<HostId>,
+    specs: &mut Vec<PeerSpec>,
+    statuses: &mut Vec<PeerStatus>,
+    label: HostId,
+    endpoints: Vec<Endpoint>,
+    allow_overwrite_remote: bool,
+) -> Result<(), String> {
+    if allow_overwrite_remote && let Some(rel) = labels.iter().skip(1).position(|id| id == &label) {
+        let idx = rel + 1;
+        if let Some(slot) = specs.get_mut(idx) {
+            *slot = PeerSpec::Remote { label, endpoints };
+        }
+        if let Some(st) = statuses.get_mut(idx) {
+            *st = PeerStatus::Connecting;
+        }
+        return Ok(());
+    }
+    let final_label = disambiguate_label(labels, &label)?;
+    labels.push(final_label.clone());
+    specs.push(PeerSpec::Remote {
+        label: final_label,
+        endpoints,
+    });
+    statuses.push(PeerStatus::Connecting);
+    Ok(())
+}
+
+fn disambiguate_label(labels: &[HostId], base: &HostId) -> Result<HostId, String> {
+    if !labels.iter().any(|id| id == base) {
+        return Ok(base.clone());
+    }
+    for suffix in 2_u32..10_000 {
+        let candidate =
+            HostId::new(format!("{}-{suffix}", base.as_str())).map_err(|err| err.to_string())?;
+        if !labels.iter().any(|id| id == &candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "too many duplicate peers derived from label `{}`",
+        base.as_str()
+    ))
+}
+
+fn derive_label_from_endpoint(endpoint: &Endpoint) -> Result<HostId, String> {
+    let raw = match endpoint {
+        Endpoint::Tcp { host, .. } => host.as_str(),
+        Endpoint::Ssh { target, .. } => target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h),
+        Endpoint::Unix(path) => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unix-peer"),
+    };
+    HostId::new(raw).map_err(|err| err.to_string())
+}
+
 /// Incremental update delivered by background peer workers to the UI thread.
 #[derive(Debug)]
 pub enum PeerUpdate {
@@ -1529,5 +1795,46 @@ mod tests {
             "timed out SSH deadline took too long: {elapsed:?}"
         );
         drop(ssh_stream);
+    }
+
+    #[test]
+    fn live_peer_plan_protects_local_slot_and_disambiguates_colliding_peers() {
+        let mut registry = HostRegistry::default();
+        registry.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("linux-ml").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("linux-ml"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+
+        let err_local = build_live_peer_plan(
+            None,
+            &[String::from("local=tcp://10.0.0.9:47621")],
+            true,
+            1_000,
+            &registry,
+        );
+        assert!(err_local.is_err());
+
+        let peers = vec![
+            String::from("tcp://10.0.0.5:47621"),
+            String::from("tcp://10.0.0.5:47622"),
+            String::from("unix:///tmp/local.sock"),
+        ];
+        let plan = build_live_peer_plan(None, &peers, false, 1_000, &registry).expect("plan");
+        let labels: Vec<&str> = plan.initial_slots.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["local", "linux-ml", "10.0.0.5", "10.0.0.5-2", "local-2"]
+        );
+        assert!(matches!(
+            plan.specs.first(),
+            Some(PeerSpec::LocalDaemonOrFallback {
+                autostart: false,
+                ..
+            })
+        ));
     }
 }

@@ -78,3 +78,11 @@ const fn rgb_to_ratatui(c: Rgb) -> Color {
 pub fn parse_ghostty_theme(content: &str) -> Result<ThemePalette, String> {
     parse_ghostty_theme_tokens(content).map(|tokens| ThemePalette::from_tokens(&tokens))
 }
+
+/// Reads and parses a bounded Ghostty theme file into a [`ThemePalette`].
+///
+/// # Errors
+/// Returns an error description if reading fails, the file exceeds `64 KiB`, or colors are invalid.
+pub fn load_ghostty_theme_file(path: &std::path::Path) -> Result<ThemePalette, String> {
+    baro_core::theme::load_ghostty_theme_file(path).map(|tokens| ThemePalette::from_tokens(&tokens))
+}

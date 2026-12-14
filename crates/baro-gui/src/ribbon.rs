@@ -1,8 +1,74 @@
+use std::collections::VecDeque;
+
 use baro_core::history::HistoryStore;
-use baro_core::lens::evaluate;
+use baro_core::lens::{EvaluatedView, SubsystemStates, evaluate_subsystems};
 use baro_core::types::{HealthState, Lens, SystemSnapshot};
 
 const MAX_RIBBON_POINTS: usize = 300;
+
+/// Cached per-frame normalized ribbon scalars and USE states computed once on snapshot ingest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonFrameSummary {
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+    pub gpu_busy_pct: f32,
+    pub frametime_ms: Option<f32>,
+    pub io_busy_pct: f32,
+    pub subsystems: SubsystemStates,
+}
+
+impl RibbonFrameSummary {
+    /// Extracts ribbon track values and subsystem USE states once per telemetry tick.
+    #[must_use]
+    pub fn from_snapshot(snap: &SystemSnapshot) -> Self {
+        let gpu_busy_pct = snap
+            .gpus
+            .iter()
+            .map(|g| g.busy_pct.value())
+            .fold(0.0_f32, f32::max);
+        Self {
+            cpu_pct: snap.cpu.total_pct.value(),
+            mem_pct: snap.memory.used_pct.value(),
+            gpu_busy_pct,
+            frametime_ms: snap.frame.as_ref().map(|f| f.frametime_ms.value()),
+            io_busy_pct: snap.storage.busy_pct.value(),
+            subsystems: evaluate_subsystems(snap),
+        }
+    }
+
+    fn cpu_sample(self) -> RibbonSample {
+        RibbonSample {
+            norm: normalize_pct(self.cpu_pct),
+            state: self.subsystems.cpu,
+        }
+    }
+
+    fn mem_sample(self) -> RibbonSample {
+        RibbonSample {
+            norm: normalize_pct(self.mem_pct),
+            state: self.subsystems.memory,
+        }
+    }
+
+    fn gpu_sample(self, frametime_mode: bool) -> RibbonSample {
+        let norm = if frametime_mode && let Some(ft) = self.frametime_ms {
+            (ft / 24.0).clamp(0.0, 1.0)
+        } else {
+            normalize_pct(self.gpu_busy_pct)
+        };
+        RibbonSample {
+            norm,
+            state: self.subsystems.gpu,
+        }
+    }
+
+    fn io_sample(self) -> RibbonSample {
+        RibbonSample {
+            norm: normalize_pct(self.io_busy_pct),
+            state: self.subsystems.storage,
+        }
+    }
+}
 
 /// Single normalized track sample colored by semantic exception state.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,12 +96,13 @@ pub struct RibbonSnapshot {
     pub is_live: bool,
 }
 
-/// Builds the 4-track GPU Pressure Ribbon view-model from retained ring-buffer frames.
+/// Builds the 4-track GPU Pressure Ribbon spanning the full retained [`HistoryStore`] window.
 #[must_use]
 pub fn build_ribbon(
     history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
     active_index: Option<usize>,
-    lens: Lens,
+    active_eval: Option<&EvaluatedView>,
     is_live: bool,
 ) -> RibbonSnapshot {
     let total_len = history.len();
@@ -43,42 +110,13 @@ pub fn build_ribbon(
         return empty_ribbon(is_live);
     };
 
-    let start = total_len.saturating_sub(MAX_RIBBON_POINTS);
-    let visible_len = total_len.saturating_sub(start);
-
-    let mut cpu_samples = Vec::with_capacity(visible_len);
-    let mut mem_samples = Vec::with_capacity(visible_len);
-    let mut gpu_samples = Vec::with_capacity(visible_len);
-    let mut io_samples = Vec::with_capacity(visible_len);
-
     let active_snap = history.get(active_idx);
-    let active_eval = active_snap.map(|s| evaluate(s, lens));
-    let frametime_mode = active_eval.as_ref().is_some_and(|ev| {
+    let frametime_mode = active_eval.is_some_and(|ev| {
         ev.effective_lens == Lens::Gaming && active_snap.is_some_and(|s| s.frame.is_some())
     });
 
-    for idx in start..total_len {
-        let Some(frame) = history.get(idx) else {
-            continue;
-        };
-        let ev = evaluate(frame, lens);
-        cpu_samples.push(RibbonSample {
-            norm: normalize_pct(frame.cpu.total_pct.value()),
-            state: ev.subsystems.cpu,
-        });
-        mem_samples.push(RibbonSample {
-            norm: normalize_pct(frame.memory.used_pct.value()),
-            state: ev.subsystems.memory,
-        });
-        gpu_samples.push(RibbonSample {
-            norm: gpu_or_frametime_norm(frame, frametime_mode),
-            state: ev.subsystems.gpu,
-        });
-        io_samples.push(RibbonSample {
-            norm: normalize_pct(frame.storage.busy_pct.value()),
-            state: ev.subsystems.storage,
-        });
-    }
+    let (cpu_samples, mem_samples, gpu_samples, io_samples) =
+        collect_ribbon_series(history, summaries, total_len, frametime_mode);
 
     let (cpu_readout, cpu_note, mem_readout, mem_note, gpu_readout, gpu_note, io_readout, io_note) =
         active_snap.map_or_else(default_readouts, |snap| {
@@ -94,11 +132,10 @@ pub fn build_ribbon(
         ]
     });
 
-    let local_cursor = active_idx.saturating_sub(start);
-    let cursor_ratio = if visible_len <= 1 {
+    let cursor_ratio = if total_len <= 1 {
         1.0
     } else {
-        (local_cursor as f32 / (visible_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
+        (active_idx as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
     };
     let offset_label = if is_live {
         String::from("Live")
@@ -141,6 +178,86 @@ pub fn build_ribbon(
         cursor_ratio,
         offset_label,
         is_live,
+    }
+}
+
+fn collect_ribbon_series(
+    history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
+    total_len: usize,
+    frametime_mode: bool,
+) -> (
+    Vec<RibbonSample>,
+    Vec<RibbonSample>,
+    Vec<RibbonSample>,
+    Vec<RibbonSample>,
+) {
+    let point_count = total_len.min(MAX_RIBBON_POINTS);
+    let mut cpu_samples = Vec::with_capacity(point_count);
+    let mut mem_samples = Vec::with_capacity(point_count);
+    let mut gpu_samples = Vec::with_capacity(point_count);
+    let mut io_samples = Vec::with_capacity(point_count);
+
+    if total_len <= MAX_RIBBON_POINTS {
+        for idx in 0..total_len {
+            let Some(summary) = resolve_summary(history, summaries, idx) else {
+                continue;
+            };
+            cpu_samples.push(summary.cpu_sample());
+            mem_samples.push(summary.mem_sample());
+            gpu_samples.push(summary.gpu_sample(frametime_mode));
+            io_samples.push(summary.io_sample());
+        }
+        return (cpu_samples, mem_samples, gpu_samples, io_samples);
+    }
+
+    for bucket in 0..MAX_RIBBON_POINTS {
+        let lo = (bucket * total_len) / MAX_RIBBON_POINTS;
+        let hi = (((bucket + 1) * total_len) / MAX_RIBBON_POINTS)
+            .max(lo + 1)
+            .min(total_len);
+        let mut cpu = RibbonSample {
+            norm: 0.0,
+            state: HealthState::Healthy,
+        };
+        let mut mem = cpu;
+        let mut gpu = cpu;
+        let mut io = cpu;
+
+        for idx in lo..hi {
+            let Some(summary) = resolve_summary(history, summaries, idx) else {
+                continue;
+            };
+            cpu = max_sample(cpu, summary.cpu_sample());
+            mem = max_sample(mem, summary.mem_sample());
+            gpu = max_sample(gpu, summary.gpu_sample(frametime_mode));
+            io = max_sample(io, summary.io_sample());
+        }
+
+        cpu_samples.push(cpu);
+        mem_samples.push(mem);
+        gpu_samples.push(gpu);
+        io_samples.push(io);
+    }
+
+    (cpu_samples, mem_samples, gpu_samples, io_samples)
+}
+
+fn resolve_summary(
+    history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
+    idx: usize,
+) -> Option<RibbonFrameSummary> {
+    if let Some(summary) = summaries.get(idx).copied() {
+        return Some(summary);
+    }
+    history.get(idx).map(RibbonFrameSummary::from_snapshot)
+}
+
+fn max_sample(a: RibbonSample, b: RibbonSample) -> RibbonSample {
+    RibbonSample {
+        norm: a.norm.max(b.norm),
+        state: a.state.max(b.state),
     }
 }
 
@@ -229,18 +346,6 @@ fn normalize_pct(raw: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-fn gpu_or_frametime_norm(frame: &SystemSnapshot, frametime_mode: bool) -> f32 {
-    if frametime_mode && let Some(fm) = &frame.frame {
-        return (fm.frametime_ms.value() / 24.0).clamp(0.0, 1.0);
-    }
-    let max_busy = frame
-        .gpus
-        .iter()
-        .map(|g| g.busy_pct.value())
-        .fold(0.0_f32, f32::max);
-    normalize_pct(max_busy)
 }
 
 fn readouts_for_frame(

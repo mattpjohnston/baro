@@ -15,9 +15,9 @@ use baro_core::protocol::{
     read_frame_bounded, write_frame,
 };
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
+use baro_core::theme::{BaroThemeTokens, Rgb, load_ghostty_theme_file, parse_ghostty_theme_tokens};
 use baro_core::types::{
-    AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, NonNegF32, Percent, Pid,
+    AttentionBucket, Bytes, Celsius, HealthState, HostId, Lens, Millis, NonNegF32, Percent, Pid,
     ProcessSample, PsiMetric,
 };
 use baro_core::workloads::{
@@ -1130,5 +1130,66 @@ fn theme_tokens_and_ghostty_parser_share_exact_constants_and_reject_invalid_inpu
     assert_eq!(parsed.accent, Rgb::new(0x7A, 0xA2, 0xF7));
 
     assert!(parse_ghostty_theme_tokens("background = #123\n").is_err());
+    assert!(parse_ghostty_theme_tokens("background = #+1+2+3\n").is_err());
     assert!(parse_ghostty_theme_tokens("# only comments\n").is_err());
+
+    // Dark theme with bright palette = 7: text_muted moves closer to bg_canvas than text_secondary.
+    let dark_bright_p7 = parse_ghostty_theme_tokens(
+        "background = #1a1b26\nforeground = #c0caf5\npalette = 7 = #c0caf5\n",
+    )
+    .expect("dark bright p7");
+    assert!(dark_bright_p7.text_muted.r < dark_bright_p7.text_secondary.r);
+    assert!(dark_bright_p7.text_muted.r > dark_bright_p7.bg_canvas.r);
+
+    // Light theme omitting selection-background and foreground inherits Daylight defaults.
+    let light_minimal = parse_ghostty_theme_tokens("background = #ffffff\npalette = 7 = #4a5568\n")
+        .expect("light minimal");
+    assert_eq!(
+        light_minimal.text_primary,
+        BaroThemeTokens::DAYLIGHT.text_primary
+    );
+    assert!(light_minimal.bg_hover.is_light());
+    assert!(light_minimal.text_muted.r > light_minimal.text_secondary.r);
+    assert!(light_minimal.text_muted.r < light_minimal.bg_canvas.r);
+
+    // Bounded theme file loader rejects files > 64 KiB cleanly.
+    let tmp_path =
+        std::env::temp_dir().join(format!("baro-oversized-theme-{}.conf", std::process::id()));
+    let mut big = String::from("background = #1a1b26\n# ");
+    big.extend(std::iter::repeat_n('a', 66 * 1024));
+    std::fs::write(&tmp_path, big).expect("write oversized theme");
+    let oversized_err = load_ghostty_theme_file(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(oversized_err.is_err());
+}
+
+#[test]
+fn history_find_peak_spike_index_returns_none_on_healthy_history() {
+    let mut healthy_sim = SimCollector::with_scenario(4, SimScenario::AgentsMemory);
+    let frames = healthy_sim.preseed_history(5);
+    let mut store = HistoryStore::new(NonZeroUsize::new(16).expect("cap"));
+    for mut f in frames {
+        f.cpu.psi = None;
+        f.cpu.irq_psi = None;
+        f.memory.psi = None;
+        f.memory.pressure_pct = Percent::new(10.0);
+        f.memory.available = Bytes(8 * 1024 * 1024 * 1024);
+        f.memory.total = Bytes(16 * 1024 * 1024 * 1024);
+        f.storage.psi = None;
+        f.storage.await_ms = Millis::new(1.0);
+        for g in &mut f.gpus {
+            g.throttled = false;
+        }
+        f.frame = None;
+        f.network.drops_per_sec = 0;
+        f.network.errs_per_sec = 0;
+        store.push(f);
+    }
+    assert!(store.find_peak_pressure_index().is_some());
+    assert_eq!(store.find_peak_spike_index(), None);
+
+    let mut ml_sim = SimCollector::with_scenario(4, SimScenario::MlDataloader);
+    let spike_frame = ml_sim.preseed_history(85).remove(80);
+    store.push(spike_frame);
+    assert_eq!(store.find_peak_spike_index(), Some(5));
 }

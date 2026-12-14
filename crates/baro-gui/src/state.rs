@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
 
@@ -12,8 +13,10 @@ use baro_core::workloads::{
 use barod::client::PeerUpdate;
 
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
-use crate::ribbon::{RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
+use crate::ribbon::{RibbonFrameSummary, RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
 use crate::theme::{Density, GuiPalette, GuiThemeMode};
+
+const MAX_PALETTE_QUERY_CHARS: usize = 64;
 
 /// Timeline playback state for one host slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +44,14 @@ pub enum ScrubState {
     Dragging,
 }
 
+/// Shared pointer hover state over the Workloads list across host switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkloadsHoverState {
+    #[default]
+    Away,
+    Hovered,
+}
+
 /// Compact peer row summary used in the left host rail and Command Palette.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuiPeerSummary {
@@ -58,10 +69,12 @@ struct PeerSlot {
     label: HostId,
     status: PeerStatus,
     history: HistoryStore,
+    ribbon_frames: VecDeque<RibbonFrameSummary>,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
+    inspector_open: bool,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
@@ -73,10 +86,12 @@ impl PeerSlot {
             label,
             status,
             history: HistoryStore::new(cap),
+            ribbon_frames: VecDeque::with_capacity(cap.get()),
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
             last_poll_error: None,
             selected_workload_id: None,
+            inspector_open: false,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -102,6 +117,7 @@ pub struct ActiveGuiView<'a> {
 #[derive(Debug)]
 pub struct GuiState {
     pub history: HistoryStore,
+    ribbon_frames: VecDeque<RibbonFrameSummary>,
     pub stabilizer: WorkloadStabilizer,
     pub lens: Lens,
     pub playback: PlaybackMode,
@@ -116,6 +132,7 @@ pub struct GuiState {
     pub palette_selected: usize,
     window_focus: WindowFocus,
     scrub_state: ScrubState,
+    workloads_hover: WorkloadsHoverState,
     pub last_poll_error: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
@@ -146,9 +163,11 @@ impl GuiState {
         density: Density,
         custom_tokens: Option<BaroThemeTokens>,
     ) -> Self {
-        if specs.is_empty() {
-            return Self::new(theme_mode, density);
-        }
+        let specs = if specs.is_empty() {
+            vec![(HostId::localhost(), PeerStatus::Local)]
+        } else {
+            specs
+        };
         let cap = NonZeroUsize::MIN.saturating_add(899);
         let clamped = active_host.min(specs.len().saturating_sub(1));
         let mut peers: Vec<PeerSlot> = specs
@@ -157,10 +176,12 @@ impl GuiState {
             .collect();
         if let Some(slot) = peers.get_mut(clamped) {
             slot.history = HistoryStore::new(NonZeroUsize::MIN);
+            slot.ribbon_frames = VecDeque::new();
         }
 
         Self {
             history: HistoryStore::default_fifteen_minutes(),
+            ribbon_frames: VecDeque::with_capacity(cap.get()),
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
@@ -175,6 +196,7 @@ impl GuiState {
             palette_selected: 0,
             window_focus: WindowFocus::Active,
             scrub_state: ScrubState::Idle,
+            workloads_hover: WorkloadsHoverState::Away,
             last_poll_error: None,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
@@ -205,46 +227,88 @@ impl GuiState {
         GuiPalette::from_tokens(&tokens)
     }
 
+    /// Cached normalized ribbon frame summaries aligned 1:1 with `self.history`.
+    #[must_use]
+    pub const fn ribbon_frames(&self) -> &VecDeque<RibbonFrameSummary> {
+        &self.ribbon_frames
+    }
+
+    /// Whether any retained frame in the active host buffer leaves `HealthState::Healthy`.
+    #[must_use]
+    pub fn has_pressure_spike(&self) -> bool {
+        self.history.find_peak_spike_index().is_some()
+    }
+
     /// Applies one incremental update emitted by `MultiHostManager`.
     pub fn apply_peer_update(&mut self, update: PeerUpdate) {
-        match update {
-            PeerUpdate::Backfill {
-                host_idx,
-                frames,
-                status,
-            } => {
-                self.set_peer_status(host_idx, status);
-                self.push_peer_backfill(host_idx, frames);
-            }
-            PeerUpdate::Tick {
-                host_idx,
-                snapshot,
-                status,
-            } => {
-                self.set_peer_status(host_idx, status);
-                self.push_peer_snapshot(host_idx, *snapshot);
-            }
-            PeerUpdate::Status { host_idx, status } => {
-                self.set_peer_status(host_idx, status);
+        let _ = self.apply_peer_updates([update]);
+    }
+
+    /// Batches multiple `PeerUpdate` items and recomputes active-host workloads at most once.
+    pub fn apply_peer_updates(&mut self, updates: impl IntoIterator<Item = PeerUpdate>) -> bool {
+        let mut changed = false;
+        let mut active_dirty_scrubbed: Option<bool> = None;
+
+        for update in updates {
+            changed = true;
+            match update {
+                PeerUpdate::Backfill {
+                    host_idx,
+                    frames,
+                    status,
+                } => {
+                    self.set_peer_status(host_idx, status);
+                    if let Some(scrubbed) = self.ingest_peer_backfill(host_idx, frames) {
+                        active_dirty_scrubbed = Some(scrubbed);
+                    }
+                }
+                PeerUpdate::Tick {
+                    host_idx,
+                    snapshot,
+                    status,
+                } => {
+                    self.set_peer_status(host_idx, status);
+                    if let Some(scrubbed) = self.ingest_peer_snapshot(host_idx, *snapshot) {
+                        active_dirty_scrubbed = Some(scrubbed);
+                    }
+                }
+                PeerUpdate::Status { host_idx, status } => {
+                    self.set_peer_status(host_idx, status);
+                }
             }
         }
+
+        if let Some(scrubbed) = active_dirty_scrubbed {
+            self.recompute_workloads(scrubbed);
+        }
+        changed
     }
 
     /// Appends a snapshot to peer `host_idx`.
     pub fn push_peer_snapshot(&mut self, host_idx: usize, snapshot: SystemSnapshot) {
-        if host_idx == self.active_host {
-            self.push_local_snapshot(snapshot);
-            return;
+        if let Some(scrubbed) = self.ingest_peer_snapshot(host_idx, snapshot) {
+            self.recompute_workloads(scrubbed);
         }
-        let Some(slot) = self.peers.get_mut(host_idx) else {
-            return;
-        };
-        slot.last_poll_error = None;
-        slot.history.push(snapshot);
     }
 
     /// Appends a snapshot directly to the active host buffer.
     pub fn push_local_snapshot(&mut self, snapshot: SystemSnapshot) {
+        if let Some(scrubbed) = self.ingest_local_snapshot(snapshot) {
+            self.recompute_workloads(scrubbed);
+        }
+    }
+
+    fn ingest_peer_snapshot(&mut self, host_idx: usize, snapshot: SystemSnapshot) -> Option<bool> {
+        if host_idx == self.active_host {
+            return self.ingest_local_snapshot(snapshot);
+        }
+        let slot = self.peers.get_mut(host_idx)?;
+        slot.last_poll_error = None;
+        push_history_with_summary(&mut slot.history, &mut slot.ribbon_frames, snapshot);
+        None
+    }
+
+    fn ingest_local_snapshot(&mut self, snapshot: SystemSnapshot) -> Option<bool> {
         self.last_poll_error = None;
         if self.peers.len() == 1
             && let Some(slot) = self.peers.get_mut(0)
@@ -252,20 +316,22 @@ impl GuiState {
             slot.label = snapshot.host.id.clone();
         }
         let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
-        self.history.push(snapshot);
+        push_history_with_summary(&mut self.history, &mut self.ribbon_frames, snapshot);
         match self.playback {
-            PlaybackMode::Live => self.recompute_workloads(false),
+            PlaybackMode::Live => Some(false),
             PlaybackMode::Scrubbed { .. } => {
-                if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
-                    self.recompute_workloads(true);
-                }
+                (self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts).then_some(true)
             }
         }
     }
 
-    fn push_peer_backfill(&mut self, host_idx: usize, frames: Vec<SystemSnapshot>) {
+    fn ingest_peer_backfill(
+        &mut self,
+        host_idx: usize,
+        frames: Vec<SystemSnapshot>,
+    ) -> Option<bool> {
         if frames.is_empty() {
-            return;
+            return None;
         }
         if host_idx == self.active_host {
             self.last_poll_error = None;
@@ -277,25 +343,21 @@ impl GuiState {
                 slot.label = last.host.id.clone();
             }
             for snap in frames {
-                self.history.push(snap);
+                push_history_with_summary(&mut self.history, &mut self.ribbon_frames, snap);
             }
-            match self.playback {
-                PlaybackMode::Live => self.recompute_workloads(false),
-                PlaybackMode::Scrubbed { .. } => {
-                    if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
-                        self.recompute_workloads(true);
-                    }
-                }
-            }
-            return;
+            return match self.playback {
+                PlaybackMode::Live => Some(false),
+                PlaybackMode::Scrubbed { .. } => (self.active_snapshot().map(|s| s.timestamp_ms)
+                    != prev_pinned_ts)
+                    .then_some(true),
+            };
         }
-        let Some(slot) = self.peers.get_mut(host_idx) else {
-            return;
-        };
+        let slot = self.peers.get_mut(host_idx)?;
         slot.last_poll_error = None;
         for snap in frames {
-            slot.history.push(snap);
+            push_history_with_summary(&mut slot.history, &mut slot.ribbon_frames, snap);
         }
+        None
     }
 
     fn set_peer_status(&mut self, host_idx: usize, status: PeerStatus) {
@@ -318,16 +380,20 @@ impl GuiState {
         if next_idx >= self.peers.len() || next_idx == self.active_host {
             return;
         }
+        // Release outgoing slot's hover-freeze flag so it never lingers off-screen.
+        self.stabilizer.set_hover_frozen(false);
         let prev_idx = self.active_host;
         if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
             swap_slot(
                 prev_slot,
                 &mut ActiveMut {
                     history: &mut self.history,
+                    ribbon_frames: &mut self.ribbon_frames,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
+                    inspector_open: &mut self.inspector_open,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
                     last_stabilized_ts: &mut self.last_stabilized_ts,
@@ -339,10 +405,12 @@ impl GuiState {
                 next_slot,
                 &mut ActiveMut {
                     history: &mut self.history,
+                    ribbon_frames: &mut self.ribbon_frames,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
+                    inspector_open: &mut self.inspector_open,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
                     last_stabilized_ts: &mut self.last_stabilized_ts,
@@ -351,6 +419,8 @@ impl GuiState {
         }
         self.active_host = next_idx;
         self.scrub_state = ScrubState::Idle;
+        self.stabilizer
+            .set_hover_frozen(matches!(self.workloads_hover, WorkloadsHoverState::Hovered));
         self.recompute_workloads(self.is_scrubbed());
     }
 
@@ -381,50 +451,73 @@ impl GuiState {
         }
     }
 
-    /// Scrubs the timeline cursor proportionally across the visible Pressure Ribbon window.
-    pub fn scrub_to_ratio(&mut self, ratio: f32) {
+    /// Scrubs across the full retained history window without ending an active pointer drag.
+    pub fn scrub_to_ratio(&mut self, ratio: f32) -> bool {
         let total = self.history.len();
-        let start = total.saturating_sub(300);
-        let visible_len = total.saturating_sub(start);
-        let Some(local_idx) = scrub_index_from_ratio(visible_len, ratio) else {
-            return;
+        let Some(target_idx) = scrub_index_from_ratio(total, ratio) else {
+            return false;
         };
-        let target_idx = start.saturating_add(local_idx);
         let last_idx = total.saturating_sub(1);
         if target_idx >= last_idx {
-            self.return_to_live();
-            return;
+            if !self.is_scrubbed() {
+                return false;
+            }
+            self.playback = PlaybackMode::Live;
+            self.recompute_workloads(false);
+            return true;
         }
-        if let Some(snap) = self.history.get(target_idx) {
-            self.playback = PlaybackMode::Scrubbed {
-                timestamp_ms: snap.timestamp_ms,
-            };
-            self.recompute_workloads(true);
+        let Some(snap) = self.history.get(target_idx) else {
+            return false;
+        };
+        let target_ts = snap.timestamp_ms;
+        if self.playback
+            == (PlaybackMode::Scrubbed {
+                timestamp_ms: target_ts,
+            })
+        {
+            return false;
         }
+        self.playback = PlaybackMode::Scrubbed {
+            timestamp_ms: target_ts,
+        };
+        self.recompute_workloads(true);
+        true
     }
 
     /// Steps the scrubbed timeline cursor by `delta` frames (`-1` back, `+1` forward).
     pub fn step_scrub(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
         let Some(cur) = self.active_index() else {
             return;
         };
         let last = self.history.len().saturating_sub(1);
         let next = cur.saturating_add_signed(delta).min(last);
-        if next >= last {
+        if delta > 0 && next >= last {
             self.return_to_live();
             return;
         }
-        if let Some(snap) = self.history.get(next) {
-            self.playback = PlaybackMode::Scrubbed {
-                timestamp_ms: snap.timestamp_ms,
-            };
-            self.recompute_workloads(true);
+        let Some(snap) = self.history.get(next) else {
+            return;
+        };
+        let target_ts = snap.timestamp_ms;
+        if self.playback
+            == (PlaybackMode::Scrubbed {
+                timestamp_ms: target_ts,
+            })
+        {
+            return;
         }
+        self.playback = PlaybackMode::Scrubbed {
+            timestamp_ms: target_ts,
+        };
+        self.recompute_workloads(true);
     }
 
-    /// Jumps directly to the highest-pressure snapshot in the active host's ring buffer.
+    /// Jumps directly to the highest-pressure anomalous snapshot in the active host's ring buffer.
     pub fn jump_to_peak_spike(&mut self) {
-        let Some(peak_idx) = self.history.find_peak_pressure_index() else {
+        let Some(peak_idx) = self.history.find_peak_spike_index() else {
             return;
         };
         if let Some(snap) = self.history.get(peak_idx) {
@@ -442,8 +535,13 @@ impl GuiState {
         self.recompute_workloads(false);
     }
 
-    /// Enables or releases hover-freeze on the Workloads table.
+    /// Enables or releases hover-freeze on the Workloads table and remembers global hover state.
     pub fn set_hover_frozen(&mut self, frozen: bool) {
+        self.workloads_hover = if frozen {
+            WorkloadsHoverState::Hovered
+        } else {
+            WorkloadsHoverState::Away
+        };
         self.stabilizer.set_hover_frozen(frozen);
     }
 
@@ -503,9 +601,13 @@ impl GuiState {
         self.palette_selected = 0;
     }
 
-    /// Replaces the Command Palette query string and clamps selection.
+    /// Replaces the Command Palette query string (capped at 64 chars) and clamps selection.
     pub fn set_palette_query(&mut self, query: String) {
-        self.palette_query = query;
+        self.palette_query = if query.chars().count() > MAX_PALETTE_QUERY_CHARS {
+            query.chars().take(MAX_PALETTE_QUERY_CHARS).collect()
+        } else {
+            query
+        };
         let filtered_len = self.filtered_palette_commands().len();
         self.palette_selected = if filtered_len == 0 {
             0
@@ -527,22 +629,35 @@ impl GuiState {
             .min(len.saturating_sub(1));
     }
 
+    /// Command Palette items for a precomputed `peers` slice without re-scanning peer histories.
+    #[must_use]
+    pub fn palette_commands_for(&self, peers: &[GuiPeerSummary]) -> Vec<CommandEntry> {
+        let spike_available = self.has_pressure_spike();
+        build_palette_commands(peers, spike_available, !self.is_scrubbed())
+    }
+
     /// All Command Palette items matching the current workspace state.
     #[must_use]
     pub fn palette_commands(&self) -> Vec<CommandEntry> {
         let peers = self.peer_summaries();
-        let spike_available = self.history.find_peak_pressure_index().is_some();
-        build_palette_commands(&peers, spike_available, !self.is_scrubbed())
+        self.palette_commands_for(&peers)
+    }
+
+    /// Subset of palette commands matching `self.palette_query` using precomputed `peers`.
+    #[must_use]
+    pub fn filtered_palette_commands_for(&self, peers: &[GuiPeerSummary]) -> Vec<CommandEntry> {
+        let all = self.palette_commands_for(peers);
+        filter_palette_commands(&all, &self.palette_query)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// Subset of palette commands matching `self.palette_query`.
     #[must_use]
     pub fn filtered_palette_commands(&self) -> Vec<CommandEntry> {
-        let all = self.palette_commands();
-        filter_palette_commands(&all, &self.palette_query)
-            .into_iter()
-            .cloned()
-            .collect()
+        let peers = self.peer_summaries();
+        self.filtered_palette_commands_for(&peers)
     }
 
     /// Executes the highlighted Command Palette entry and closes the palette.
@@ -612,20 +727,34 @@ impl GuiState {
         matches!(self.scrub_state, ScrubState::Dragging)
     }
 
-    /// Worst [`HealthState`] observed across all connected or local hosts.
+    /// Worst [`HealthState`] observed across precomputed peer summaries.
     #[must_use]
-    pub fn worst_peer_health(&self) -> HealthState {
-        self.peer_summaries()
-            .into_iter()
+    pub fn worst_peer_health_for(peers: &[GuiPeerSummary]) -> HealthState {
+        peers
+            .iter()
             .map(|p| p.health)
             .max()
             .unwrap_or(HealthState::Healthy)
     }
 
+    /// Worst [`HealthState`] observed across all connected or local hosts.
+    #[must_use]
+    pub fn worst_peer_health(&self) -> HealthState {
+        let peers = self.peer_summaries();
+        Self::worst_peer_health_for(&peers)
+    }
+
+    /// Effective workspace opacity computed from precomputed peer summaries.
+    #[must_use]
+    pub fn effective_opacity_for(&self, peers: &[GuiPeerSummary]) -> f32 {
+        GuiPalette::inactive_opacity(self.is_window_active(), Self::worst_peer_health_for(peers))
+    }
+
     /// Effective workspace opacity (`0.80` while unfocused and healthy, `1.0` when active or alerted).
     #[must_use]
     pub fn effective_opacity(&self) -> f32 {
-        GuiPalette::inactive_opacity(self.is_window_active(), self.worst_peer_health())
+        let peers = self.peer_summaries();
+        self.effective_opacity_for(&peers)
     }
 
     /// Whether the active host timeline is paused on a historical timestamp.
@@ -674,7 +803,13 @@ impl GuiState {
         let snapshot = active_idx.and_then(|idx| self.history.get(idx));
         let evaluated = snapshot.map(|s| evaluate(s, self.lens));
         let is_live = !self.is_scrubbed();
-        let ribbon = build_ribbon(&self.history, active_idx, self.lens, is_live);
+        let ribbon = build_ribbon(
+            &self.history,
+            &self.ribbon_frames,
+            active_idx,
+            evaluated.as_ref(),
+            is_live,
+        );
         let selected_workload = self
             .selected_workload_id
             .as_deref()
@@ -712,47 +847,74 @@ impl GuiState {
     }
 
     fn recompute_workloads(&mut self, scrubbed: bool) {
-        let (snap_ts, ev, groups) = {
-            let Some(snap) = self.active_snapshot() else {
-                self.cached_workloads.clear();
-                return;
-            };
-            (
-                snap.timestamp_ms,
-                evaluate(snap, self.lens),
-                group_workloads(&snap.processes),
-            )
+        let Some(snap) = self.active_snapshot() else {
+            self.cached_workloads.clear();
+            self.selected_workload_id = None;
+            self.inspector_open = false;
+            return;
         };
+        let snap_ts = snap.timestamp_ms;
 
-        if scrubbed {
-            self.cached_workloads = classify_historical(groups, ev.pressure_context);
+        if !scrubbed && self.last_stabilized_ts == Some(snap_ts) {
+            self.cached_workloads.clone_from(&self.live_workloads);
         } else {
-            let should_stabilize = self.last_stabilized_ts != Some(snap_ts);
-            if should_stabilize {
+            let ev = evaluate(snap, self.lens);
+            let groups = group_workloads(&snap.processes);
+            if scrubbed {
+                self.cached_workloads = classify_historical(groups, ev.pressure_context);
+            } else {
                 self.live_workloads = self.stabilizer.update(groups, ev.pressure_context);
                 self.last_stabilized_ts = Some(snap_ts);
+                self.cached_workloads.clone_from(&self.live_workloads);
             }
-            self.cached_workloads.clone_from(&self.live_workloads);
         }
 
-        if let Some(selected_id) = &self.selected_workload_id
-            && !self
+        if let Some(selected_id) = &self.selected_workload_id {
+            if !self
                 .cached_workloads
                 .iter()
                 .any(|w| &w.group.id == selected_id)
-        {
-            self.selected_workload_id = None;
+            {
+                self.selected_workload_id = None;
+                self.inspector_open = false;
+            }
+        } else {
             self.inspector_open = false;
         }
     }
 }
 
+fn push_history_with_summary(
+    history: &mut HistoryStore,
+    summaries: &mut VecDeque<RibbonFrameSummary>,
+    snapshot: SystemSnapshot,
+) {
+    let summary = RibbonFrameSummary::from_snapshot(&snapshot);
+    let overwrites_back = history
+        .latest()
+        .is_some_and(|prev| prev.timestamp_ms == u64::MAX);
+    history.push(snapshot);
+    if overwrites_back {
+        if let Some(last) = summaries.back_mut() {
+            *last = summary;
+        }
+    } else {
+        if summaries.len() == history.capacity() {
+            let _ = summaries.pop_front();
+        }
+        summaries.push_back(summary);
+    }
+    debug_assert_eq!(summaries.len(), history.len());
+}
+
 struct ActiveMut<'a> {
     history: &'a mut HistoryStore,
+    ribbon_frames: &'a mut VecDeque<RibbonFrameSummary>,
     stabilizer: &'a mut WorkloadStabilizer,
     playback: &'a mut PlaybackMode,
     last_poll_error: &'a mut Option<String>,
     selected_workload_id: &'a mut Option<String>,
+    inspector_open: &'a mut bool,
     cached_workloads: &'a mut Vec<StabilizedWorkload>,
     live_workloads: &'a mut Vec<StabilizedWorkload>,
     last_stabilized_ts: &'a mut Option<u64>,
@@ -760,10 +922,12 @@ struct ActiveMut<'a> {
 
 fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.history, &mut slot.history);
+    mem::swap(active.ribbon_frames, &mut slot.ribbon_frames);
     mem::swap(active.stabilizer, &mut slot.stabilizer);
     mem::swap(active.playback, &mut slot.playback);
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);
     mem::swap(active.selected_workload_id, &mut slot.selected_workload_id);
+    mem::swap(active.inspector_open, &mut slot.inspector_open);
     mem::swap(active.cached_workloads, &mut slot.cached_workloads);
     mem::swap(active.live_workloads, &mut slot.live_workloads);
     mem::swap(active.last_stabilized_ts, &mut slot.last_stabilized_ts);

@@ -1,3 +1,9 @@
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
+
+const MAX_THEME_FILE_BYTES: usize = 64 * 1024;
+
 /// Compact 24-bit RGB color token used across TUI and native GUI palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
@@ -19,21 +25,27 @@ impl Rgb {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
 
-    const fn is_light(self) -> bool {
+    /// Whether perceived luminance falls on the light side (`>= 128_000` luma scale).
+    #[must_use]
+    pub const fn is_light(self) -> bool {
         let luma = (self.r as u32) * 299 + (self.g as u32) * 587 + (self.b as u32) * 114;
         luma >= 128_000
     }
 
-    const fn nudge(self, light_delta: i16, dark_delta: i16) -> Self {
-        let delta = if self.is_light() {
-            light_delta
-        } else {
-            dark_delta
-        };
+    const fn nudge_for_surface(self, bg_is_light: bool, light_delta: i16, dark_delta: i16) -> Self {
+        let delta = if bg_is_light { light_delta } else { dark_delta };
         Self::new(
             nudge_channel(self.r, delta),
             nudge_channel(self.g, delta),
             nudge_channel(self.b, delta),
+        )
+    }
+
+    const fn blend(self, target: Self, num: u16, den: u16) -> Self {
+        Self::new(
+            blend_channel(self.r, target.r, num, den),
+            blend_channel(self.g, target.g, num, den),
+            blend_channel(self.b, target.b, num, den),
         )
     }
 }
@@ -47,6 +59,15 @@ const fn nudge_channel(channel: u8, delta: i16) -> u8 {
     } else {
         shifted as u8
     }
+}
+
+const fn blend_channel(from: u8, to: u8, num: u16, den: u16) -> u8 {
+    if den == 0 {
+        return from;
+    }
+    let keep = den.saturating_sub(num);
+    let mixed = ((from as u16) * keep + (to as u16) * num) / den;
+    if mixed > 255 { 255 } else { mixed as u8 }
 }
 
 /// Complete visual token set backing Dark Instrument, Daylight, and Ghostty palettes.
@@ -106,16 +127,55 @@ impl BaroThemeTokens {
     };
 }
 
+#[derive(Clone, Copy, Default)]
+struct ParsedGhosttyFields {
+    bg: Option<Rgb>,
+    fg: Option<Rgb>,
+    selection_bg: Option<Rgb>,
+    stall: Option<Rgb>,
+    healthy: Option<Rgb>,
+    pressure: Option<Rgb>,
+    accent: Option<Rgb>,
+    secondary: Option<Rgb>,
+    hairline: Option<Rgb>,
+    saw_any: bool,
+}
+
+/// Reads and parses a bounded (`<= 64 KiB`) Ghostty theme file into [`BaroThemeTokens`].
+///
+/// # Errors
+/// Returns an error if reading fails, the file exceeds `64 KiB`, is not UTF-8, or contains invalid/empty colors.
+pub fn load_ghostty_theme_file(path: &Path) -> Result<BaroThemeTokens, String> {
+    let file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_THEME_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if buf.len() > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "theme file {} exceeds {MAX_THEME_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|err| format!("{}: invalid UTF-8 ({err})", path.display()))?;
+    parse_ghostty_theme_tokens(&text)
+}
+
 /// Parses a Ghostty `key = value` theme configuration into [`BaroThemeTokens`].
 ///
 /// # Errors
 /// Returns an error description when a hex color or palette index is malformed, or no known keys exist.
 pub fn parse_ghostty_theme_tokens(content: &str) -> Result<BaroThemeTokens, String> {
-    let mut tokens = BaroThemeTokens::DARK;
-    let mut saw_field = false;
-    let mut custom_bg: Option<Rgb> = None;
-    let mut custom_hairline = false;
-    let mut custom_secondary = false;
+    let fields = parse_ghostty_fields(content)?;
+    if !fields.saw_any {
+        return Err(String::from("theme file contains no recognized color keys"));
+    }
+    Ok(resolve_ghostty_tokens(fields))
+}
+
+fn parse_ghostty_fields(content: &str) -> Result<ParsedGhosttyFields, String> {
+    let mut fields = ParsedGhosttyFields::default();
 
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
@@ -130,18 +190,16 @@ pub fn parse_ghostty_theme_tokens(content: &str) -> Result<BaroThemeTokens, Stri
 
         match key {
             "background" => {
-                let color = parse_hex_rgb(extract_value_token(val))?;
-                tokens.bg_canvas = color;
-                custom_bg = Some(color);
-                saw_field = true;
+                fields.bg = Some(parse_hex_rgb(extract_value_token(val))?);
+                fields.saw_any = true;
             }
             "foreground" => {
-                tokens.text_primary = parse_hex_rgb(extract_value_token(val))?;
-                saw_field = true;
+                fields.fg = Some(parse_hex_rgb(extract_value_token(val))?);
+                fields.saw_any = true;
             }
             "selection-background" => {
-                tokens.bg_hover = parse_hex_rgb(extract_value_token(val))?;
-                saw_field = true;
+                fields.selection_bg = Some(parse_hex_rgb(extract_value_token(val))?);
+                fields.saw_any = true;
             }
             "palette" => {
                 let Some((slot_raw, hex_raw)) = val.split_once('=') else {
@@ -152,22 +210,14 @@ pub fn parse_ghostty_theme_tokens(content: &str) -> Result<BaroThemeTokens, Stri
                     .parse()
                     .map_err(|_| format!("invalid palette index: {slot_raw}"))?;
                 let color = parse_hex_rgb(extract_value_token(hex_raw))?;
-                saw_field = true;
+                fields.saw_any = true;
                 match slot {
-                    1 => tokens.stall = color,
-                    2 => tokens.healthy = color,
-                    3 => tokens.pressure = color,
-                    4 => tokens.accent = color,
-                    7 => {
-                        tokens.text_secondary = color;
-                        custom_secondary = true;
-                    }
-                    8 => {
-                        tokens.border_hairline = color;
-                        tokens.track_empty = color;
-                        tokens.border_strong = color.nudge(-18, 12);
-                        custom_hairline = true;
-                    }
+                    1 => fields.stall = Some(color),
+                    2 => fields.healthy = Some(color),
+                    3 => fields.pressure = Some(color),
+                    4 => fields.accent = Some(color),
+                    7 => fields.secondary = Some(color),
+                    8 => fields.hairline = Some(color),
                     _ => {}
                 }
             }
@@ -175,27 +225,59 @@ pub fn parse_ghostty_theme_tokens(content: &str) -> Result<BaroThemeTokens, Stri
         }
     }
 
-    if !saw_field {
-        return Err(String::from("theme file contains no recognized color keys"));
+    Ok(fields)
+}
+
+fn resolve_ghostty_tokens(fields: ParsedGhosttyFields) -> BaroThemeTokens {
+    let bg_is_light = fields.bg.is_some_and(Rgb::is_light);
+    let mut tokens = if bg_is_light {
+        BaroThemeTokens::DAYLIGHT
+    } else {
+        BaroThemeTokens::DARK
+    };
+
+    if let Some(bg) = fields.bg {
+        tokens.bg_canvas = bg;
+        tokens.bg_rail = bg.nudge_for_surface(bg_is_light, -8, 5);
+        tokens.bg_elevated = bg.nudge_for_surface(bg_is_light, 8, 3);
     }
-    if let Some(bg) = custom_bg {
-        tokens.bg_rail = bg.nudge(-8, 5);
-        tokens.bg_elevated = bg.nudge(8, 3);
-        if !custom_hairline {
-            tokens.border_hairline = bg.nudge(-24, 18);
-            tokens.border_strong = tokens.border_hairline.nudge(-18, 12);
-            tokens.track_empty = bg.nudge(-20, 26);
-        }
-        if !custom_secondary && bg.is_light() {
-            tokens.text_secondary = BaroThemeTokens::DAYLIGHT.text_secondary;
-            tokens.text_muted = BaroThemeTokens::DAYLIGHT.text_muted;
-        }
+    if let Some(fg) = fields.fg {
+        tokens.text_primary = fg;
     }
-    if custom_secondary {
-        tokens.text_muted = tokens.text_secondary.nudge(26, -34);
+    if let Some(selection_bg) = fields.selection_bg {
+        tokens.bg_hover = selection_bg;
+    } else if let Some(bg) = fields.bg {
+        tokens.bg_hover = bg.nudge_for_surface(bg_is_light, -16, 12);
+    }
+    if let Some(color) = fields.stall {
+        tokens.stall = color;
+    }
+    if let Some(color) = fields.healthy {
+        tokens.healthy = color;
+    }
+    if let Some(color) = fields.pressure {
+        tokens.pressure = color;
+    }
+    if let Some(color) = fields.accent {
+        tokens.accent = color;
+    }
+    if let Some(hairline) = fields.hairline {
+        tokens.border_hairline = hairline;
+        tokens.track_empty = hairline;
+        tokens.border_strong = hairline.nudge_for_surface(bg_is_light, -18, 12);
+    } else if let Some(bg) = fields.bg {
+        tokens.border_hairline = bg.nudge_for_surface(bg_is_light, -24, 18);
+        tokens.border_strong = tokens
+            .border_hairline
+            .nudge_for_surface(bg_is_light, -18, 12);
+        tokens.track_empty = bg.nudge_for_surface(bg_is_light, -20, 26);
+    }
+    if let Some(secondary) = fields.secondary {
+        tokens.text_secondary = secondary;
+        tokens.text_muted = secondary.blend(tokens.bg_canvas, 3, 10);
     }
 
-    Ok(tokens)
+    tokens
 }
 
 fn extract_value_token(raw: &str) -> &str {
@@ -209,7 +291,7 @@ fn extract_value_token(raw: &str) -> &str {
 
 fn parse_hex_rgb(raw: &str) -> Result<Rgb, String> {
     let hex = raw.strip_prefix('#').unwrap_or(raw);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("expected 6-digit hex color, got '{raw}'"));
     }
     let r_str = hex.get(0..2).ok_or_else(|| String::from("slice bounds"))?;

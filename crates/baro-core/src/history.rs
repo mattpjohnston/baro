@@ -141,6 +141,31 @@ impl HistoryStore {
             .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
             .map(|(idx, _)| idx)
     }
+
+    /// Index of the highest-pressure snapshot that actually left [`HealthState::Healthy`].
+    #[must_use]
+    pub fn find_peak_spike_index(&self) -> Option<usize> {
+        self.frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| has_non_healthy_subsystem(frame))
+            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
+            .map(|(idx, _)| idx)
+    }
+}
+
+fn has_non_healthy_subsystem(s: &SystemSnapshot) -> bool {
+    let sub = crate::lens::evaluate_subsystems(s);
+    !matches!(
+        (sub.cpu, sub.memory, sub.gpu, sub.storage, sub.network),
+        (
+            crate::types::HealthState::Healthy,
+            crate::types::HealthState::Healthy,
+            crate::types::HealthState::Healthy,
+            crate::types::HealthState::Healthy,
+            crate::types::HealthState::Healthy,
+        )
+    )
 }
 
 fn pressure_score(s: &SystemSnapshot) -> f32 {

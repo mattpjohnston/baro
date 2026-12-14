@@ -1,10 +1,11 @@
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use baro_core::collector::Collector;
-use baro_core::lens::EvaluatedView;
+use baro_core::collector::Collector as _;
+use baro_core::lens::{EvaluatedView, evaluate_gpu_health};
 use baro_core::sim::SimCollector;
 use baro_core::types::{
     AttentionBucket, GpuMetrics, HealthState, HostId, Lens, SystemSnapshot, format_rate,
@@ -13,18 +14,20 @@ use baro_core::types::{
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
 use barod::client::MultiHostManager;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable,
-    FontFeatures, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
-    Pixels, Render, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, quad,
+    BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable, FontFeatures, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Render,
+    ScrollHandle, SharedString, Stateful, Task, Window, canvas, div, point, prelude::*, px, quad,
     transparent_black,
 };
 
-use crate::actions::GuiAction;
+use crate::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{DensityMetrics, GuiPalette};
 
 const POLL_INTERVAL_MS: u64 = 100;
+const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
+const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
 const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(target_os = "windows") {
@@ -43,9 +46,9 @@ pub enum TelemetrySource {
         tick_ms: u64,
         last_tick: Instant,
     },
-    /// In-process single collector fallback when auto-starting `barod` is disabled.
-    LocalSingle {
-        collector: Box<dyn Collector + Send>,
+    /// Simulated single host stream (`--demo`).
+    DemoSingle {
+        sim: SimCollector,
         tick_ms: u64,
         last_tick: Instant,
     },
@@ -60,8 +63,8 @@ impl std::fmt::Debug for TelemetrySource {
                 .field("hosts", &hosts.len())
                 .field("tick_ms", tick_ms)
                 .finish(),
-            Self::LocalSingle { tick_ms, .. } => f
-                .debug_struct("LocalSingle")
+            Self::DemoSingle { tick_ms, .. } => f
+                .debug_struct("DemoSingle")
                 .field("tick_ms", tick_ms)
                 .finish(),
         }
@@ -74,6 +77,8 @@ pub struct BaroGuiView {
     source: TelemetrySource,
     focus_handle: FocusHandle,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    palette_scroll: ScrollHandle,
+    _poll_task: Task<()>,
 }
 
 impl std::fmt::Debug for BaroGuiView {
@@ -89,13 +94,14 @@ impl std::fmt::Debug for BaroGuiView {
 impl BaroGuiView {
     /// Initializes the GPUI desktop view, window activation watcher, and background stream loop.
     pub fn new(
-        state: GuiState,
+        mut state: GuiState,
         source: TelemetrySource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        state.set_window_active(window.is_window_active());
 
         cx.observe_window_activation(window, |this, window, cx| {
             this.state.set_window_active(window.is_window_active());
@@ -103,7 +109,7 @@ impl BaroGuiView {
         })
         .detach();
 
-        cx.spawn(async move |this, cx| {
+        let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(POLL_INTERVAL_MS))
@@ -117,14 +123,15 @@ impl BaroGuiView {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         Self {
             state,
             source,
             focus_handle,
             ribbon_bounds: Rc::new(Cell::new(None)),
+            palette_scroll: ScrollHandle::new(),
+            _poll_task: poll_task,
         }
     }
 
@@ -132,10 +139,7 @@ impl BaroGuiView {
         let mut changed = false;
         match &mut self.source {
             TelemetrySource::LiveMulti(manager) => {
-                for update in manager.drain_updates() {
-                    self.state.apply_peer_update(update);
-                    changed = true;
-                }
+                changed = self.state.apply_peer_updates(manager.drain_updates());
             }
             TelemetrySource::DemoMulti {
                 hosts,
@@ -152,14 +156,14 @@ impl BaroGuiView {
                     }
                 }
             }
-            TelemetrySource::LocalSingle {
-                collector,
+            TelemetrySource::DemoSingle {
+                sim,
                 tick_ms,
                 last_tick,
             } => {
                 if last_tick.elapsed() >= Duration::from_millis(*tick_ms) {
                     *last_tick = Instant::now();
-                    match collector.collect() {
+                    match sim.collect() {
                         Ok(snap) => {
                             self.state.push_local_snapshot(snap);
                             changed = true;
@@ -175,85 +179,78 @@ impl BaroGuiView {
         changed
     }
 
-    fn scrub_from_position(&mut self, pos_x: Pixels) {
+    fn scrub_from_position(&mut self, pos_x: Pixels) -> bool {
         let Some(bounds) = self.ribbon_bounds.get() else {
-            return;
+            return false;
         };
         let width_px = bounds.size.width / px(1.0);
         if width_px <= 1.0 {
-            return;
+            return false;
         }
         let ratio = (pos_x - bounds.origin.x) / bounds.size.width;
-        self.state.scrub_to_ratio(ratio);
+        self.state.scrub_to_ratio(ratio)
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
-        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("k") {
+        if !event.is_held && cmd_or_ctrl && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("k") {
             self.state.apply_action(GuiAction::TogglePalette);
             cx.notify();
             return;
         }
 
         if self.state.palette_open {
-            self.handle_palette_key(ks, cx);
+            self.handle_palette_key(event, cx);
             return;
         }
 
-        match ks.key.as_str() {
-            "1" => self.state.set_lens(Lens::Auto),
-            "2" => self.state.set_lens(Lens::Agents),
-            "3" => self.state.set_lens(Lens::MlCompute),
-            "4" => self.state.set_lens(Lens::Gaming),
-            "space" => self.state.toggle_pause(),
-            "[" => {
-                if self.state.is_scrubbed() {
-                    self.state.step_scrub(-1);
-                } else {
-                    self.state.apply_action(GuiAction::ToggleRail);
-                }
-            }
-            "]" => {
-                if self.state.is_scrubbed() {
-                    self.state.step_scrub(1);
-                }
-            }
-            "j" | "down" => self.state.move_workload_selection(1),
-            "k" | "up" => self.state.move_workload_selection(-1),
-            "enter" => self.state.toggle_inspector(),
-            "d" => self.state.apply_action(GuiAction::ToggleDensity),
-            "t" => self.state.apply_action(GuiAction::ToggleTheme),
-            "h" => self.state.cycle_host(),
-            "escape" => {
+        let has_shortcut_modifier =
+            ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+        match map_workspace_key(ks.key.as_str(), has_shortcut_modifier, event.is_held) {
+            WorkspaceKeyOutcome::Ignore => return,
+            WorkspaceKeyOutcome::Action(action) => self.state.apply_action(action),
+            WorkspaceKeyOutcome::StepScrub(delta) => self.state.step_scrub(delta),
+            WorkspaceKeyOutcome::MoveWorkload(delta) => self.state.move_workload_selection(delta),
+            WorkspaceKeyOutcome::ToggleInspector => self.state.toggle_inspector(),
+            WorkspaceKeyOutcome::CycleHost => self.state.cycle_host(),
+            WorkspaceKeyOutcome::Escape => {
                 if self.state.inspector_open {
-                    self.state.inspector_open = false;
+                    self.state.apply_action(GuiAction::CloseInspector);
                 } else if self.state.is_scrubbed() {
                     self.state.return_to_live();
                 } else {
                     return;
                 }
             }
-            _ => return,
         }
         cx.notify();
     }
 
-    fn handle_palette_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
+    fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
         match ks.key.as_str() {
-            "escape" => self.state.close_palette(),
-            "down" => self.state.move_palette_selection(1),
-            "up" => self.state.move_palette_selection(-1),
-            "enter" => self.state.execute_selected_palette_command(),
+            "escape" if !event.is_held => self.state.close_palette(),
+            "down" => {
+                self.state.move_palette_selection(1);
+                self.palette_scroll
+                    .scroll_to_item(self.state.palette_selected);
+            }
+            "up" => {
+                self.state.move_palette_selection(-1);
+                self.palette_scroll
+                    .scroll_to_item(self.state.palette_selected);
+            }
+            "enter" if !event.is_held => self.state.execute_selected_palette_command(),
             "backspace" => {
                 let mut next = self.state.palette_query.clone();
                 let _ = next.pop();
                 self.state.set_palette_query(next);
             }
             _ => {
-                if !ks.modifiers.control
-                    && !ks.modifiers.platform
-                    && !ks.modifiers.alt
+                let allow_char = event.prefer_character_input
+                    || (!ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt);
+                if allow_char
                     && let Some(ch) = &ks.key_char
                     && !ch.chars().any(char::is_control)
                 {
@@ -276,49 +273,79 @@ impl Focusable for BaroGuiView {
 }
 
 impl Render for BaroGuiView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.state.resolved_palette();
         let metrics = self.state.density.metrics();
-        let opacity = self.state.effective_opacity();
         let peers = self.state.peer_summaries();
-        let active_idx = self.state.active_host_index();
-        let active_lens = self.state.lens;
-        let rail_collapsed = self.state.rail_collapsed;
-        let inspector_open = self.state.inspector_open;
-        let palette_open = self.state.palette_open;
-        let palette_query = self.state.palette_query.clone();
-        let palette_selected = self.state.palette_selected;
-        let density_label = self.state.density.label();
-        let theme_label = self.state.theme_mode.label();
-        let filtered_commands = if palette_open {
-            self.state.filtered_palette_commands()
-        } else {
-            Vec::new()
-        };
+        let opacity = self.state.effective_opacity_for(&peers);
+        let viewport_w = window.viewport_size().width / px(1.0);
+        let hide_rail = self.state.rail_collapsed || viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
+        let inspector_w = metrics
+            .inspector_width_px
+            .min((viewport_w - 24.0).max(220.0));
 
-        let toolbar = self.render_toolbar(&pal, density_label, theme_label, cx);
-        let rail = if rail_collapsed {
+        let view = self.state.active_view();
+        let toolbar = self.render_toolbar(&view, &pal, cx);
+        let rail = if hide_rail {
             None
         } else {
-            Some(self.render_left_rail(&pal, metrics, &peers, active_idx, active_lens, cx))
+            Some(self.render_left_rail(&view, &peers, &pal, metrics, cx))
         };
-        let workspace = self.render_workspace(&pal, metrics, cx);
-        let inspector = if inspector_open {
-            Some(self.render_inspector(&pal, metrics, cx))
+        let workspace = self.render_workspace(&view, &pal, metrics, cx);
+        let (inline_inspector, overlay_inspector) = if self.state.inspector_open {
+            let overlay = viewport_w < INSPECTOR_OVERLAY_WIDTH_PX;
+            let panel = Self::render_inspector(&view, &pal, inspector_w, overlay, cx);
+            if overlay {
+                (None, Some(panel))
+            } else {
+                (Some(panel), None)
+            }
         } else {
-            None
+            (None, None)
         };
 
-        let mut root = div()
-            .id("baro-root")
+        let mut content = div()
             .relative()
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .opacity(opacity)
+            .child(toolbar)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .children(rail)
+                    .child(workspace)
+                    .children(inline_inspector)
+                    .children(overlay_inspector),
+            );
+
+        if self.state.palette_open {
+            let filtered = self.state.filtered_palette_commands_for(&peers);
+            content = content.child(Self::render_palette_modal(
+                &pal,
+                &self.state.palette_query,
+                self.state.palette_selected,
+                &filtered,
+                &self.palette_scroll,
+                cx,
+            ));
+        }
+
+        div()
+            .id("baro-root")
             .size_full()
             .flex()
             .flex_col()
             .bg(pal.bg_canvas)
             .text_color(pal.text_primary)
             .font_features(tabular_features())
-            .opacity(opacity)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.handle_key_down(ev, cx);
@@ -326,11 +353,13 @@ impl Render for BaroGuiView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.state.is_scrubbing() {
                     if ev.pressed_button == Some(MouseButton::Left) {
-                        this.scrub_from_position(ev.position.x);
+                        if this.scrub_from_position(ev.position.x) {
+                            cx.notify();
+                        }
                     } else {
                         this.state.end_scrubbing();
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }))
             .on_mouse_up(
@@ -342,42 +371,19 @@ impl Render for BaroGuiView {
                     }
                 }),
             )
-            .child(toolbar)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .children(rail)
-                    .child(workspace)
-                    .children(inspector),
-            );
-
-        if palette_open {
-            root = root.child(Self::render_palette_modal(
-                &pal,
-                &palette_query,
-                palette_selected,
-                &filtered_commands,
-                cx,
-            ));
-        }
-
-        root
+            .child(content)
     }
 }
 
 impl BaroGuiView {
     fn render_toolbar(
         &self,
+        view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        density_label: &'static str,
-        theme_label: &'static str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let view = self.state.active_view();
+        let density_label = self.state.density.label();
+        let theme_label = self.state.theme_mode.label();
         let health = view
             .evaluated
             .as_ref()
@@ -401,7 +407,7 @@ impl BaroGuiView {
                     .gap_2()
                     .child(toolbar_btn(
                         "toggle-rail-btn",
-                        "Rail [",
+                        "Rail b",
                         pal,
                         cx.listener(|this, _, _, cx| {
                             this.state.apply_action(GuiAction::ToggleRail);
@@ -499,19 +505,20 @@ impl BaroGuiView {
 
     fn render_left_rail(
         &self,
+        view: &ActiveGuiView<'_>,
+        peers: &[GuiPeerSummary],
         pal: &GuiPalette,
         metrics: DensityMetrics,
-        peers: &[GuiPeerSummary],
-        active_idx: usize,
-        active_lens: Lens,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active_view = self.state.active_view();
-        let resolved_lens = active_view
+        let active_idx = self.state.active_host_index();
+        let active_lens = self.state.lens;
+        let resolved_lens = view
             .evaluated
             .as_ref()
             .map_or(active_lens, |ev| ev.effective_lens);
         let retained_frames = self.state.history.len();
+        let capacity = self.state.history.capacity();
 
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
@@ -583,7 +590,7 @@ impl BaroGuiView {
                     .flex_col()
                     .gap_1()
                     .child(mono_text(
-                        &format!("Ring {retained_frames}/900 frames"),
+                        &format!("Ring {retained_frames}/{capacity} frames"),
                         pal.text_muted,
                     ))
                     .child(
@@ -717,11 +724,11 @@ impl BaroGuiView {
 
     fn render_workspace(
         &self,
+        view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         metrics: DensityMetrics,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let view = self.state.active_view();
         let pad_x = px(metrics.section_pad_x);
         let pad_y = px(metrics.section_pad_y);
 
@@ -732,7 +739,7 @@ impl BaroGuiView {
             .flex_col()
             .min_w(px(0.0))
             .overflow_y_scroll()
-            .child(self.render_host_header(&view, pal, pad_x, pad_y));
+            .child(self.render_host_header(view, pal, pad_x, pad_y));
 
         if let Some(err) = view.last_poll_error {
             col = col.child(
@@ -761,12 +768,12 @@ impl BaroGuiView {
             ));
         }
 
-        col = col.child(self.render_ribbon_section(&view, pal, metrics, cx));
+        col = col.child(self.render_ribbon_section(view, pal, metrics, cx));
 
         if let (Some(snap), Some(ev)) = (view.snapshot, view.evaluated.as_ref()) {
             col = col
                 .child(render_subsystems_section(snap, ev, pal, metrics))
-                .child(self.render_workloads_section(&view, ev, pal, metrics, cx));
+                .child(self.render_workloads_section(view, ev, pal, metrics, cx));
         } else {
             col = col.child(
                 div()
@@ -932,7 +939,8 @@ impl BaroGuiView {
         let pad_x = px(metrics.section_pad_x);
         let pad_y = px(metrics.section_pad_y);
         let ribbon = &view.ribbon;
-        let has_spike = self.state.history.find_peak_pressure_index().is_some();
+        let has_spike = self.state.has_pressure_spike();
+        let hit_bounds = Rc::clone(&self.ribbon_bounds);
 
         let mut tracks_box = div()
             .id("ribbon-tracks-hit")
@@ -942,24 +950,34 @@ impl BaroGuiView {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let Some(bounds) = hit_bounds.get() else {
+                        return;
+                    };
+                    if ev.position.x < bounds.origin.x || ev.position.x > bounds.right() {
+                        return;
+                    }
                     this.state.begin_scrubbing();
-                    this.scrub_from_position(ev.position.x);
+                    let _ = this.scrub_from_position(ev.position.x);
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state.end_scrubbing();
-                    cx.notify();
+                    if this.state.is_scrubbing() {
+                        this.state.end_scrubbing();
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state.end_scrubbing();
-                    cx.notify();
+                    if this.state.is_scrubbing() {
+                        this.state.end_scrubbing();
+                        cx.notify();
+                    }
                 }),
             );
 
@@ -1164,7 +1182,13 @@ impl BaroGuiView {
                 continue;
             }
             let bucket_color = match bucket {
-                AttentionBucket::Pressured => pal.status_color(ev.health),
+                AttentionBucket::Pressured => {
+                    if ev.health == HealthState::Stalled {
+                        pal.stall
+                    } else {
+                        pal.pressure
+                    }
+                }
                 AttentionBucket::Active => pal.accent,
                 AttentionBucket::Idle => pal.text_muted,
             };
@@ -1278,7 +1302,11 @@ impl BaroGuiView {
             gpui::transparent_black()
         };
         let cpu_col = if item.bucket == AttentionBucket::Pressured {
-            pal.status_color(ev.health)
+            if ev.health == HealthState::Stalled {
+                pal.stall
+            } else {
+                pal.pressure
+            }
         } else {
             pal.text_primary
         };
@@ -1348,19 +1376,29 @@ impl BaroGuiView {
     }
 
     fn render_inspector(
-        &self,
+        view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        metrics: DensityMetrics,
+        width_px: f32,
+        overlay: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let view = self.state.active_view();
         let Some(selected) = view.selected_workload else {
             return div();
         };
 
-        div()
-            .w(px(metrics.inspector_width_px))
-            .flex_shrink_0()
+        let container = if overlay {
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(width_px))
+                .shadow_lg()
+        } else {
+            div().w(px(width_px)).flex_shrink_0()
+        };
+
+        container
             .flex()
             .flex_col()
             .bg(pal.bg_rail)
@@ -1502,10 +1540,12 @@ impl BaroGuiView {
         query: &str,
         selected_idx: usize,
         commands: &[crate::actions::CommandEntry],
+        scroll_handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mut items_col = div()
             .id("palette-items-scroll")
+            .track_scroll(scroll_handle)
             .max_h(px(320.0))
             .overflow_y_scroll()
             .p_1p5()
@@ -1550,6 +1590,7 @@ impl BaroGuiView {
             .bg(gpui::rgba(0x080A_0C90))
             .flex()
             .justify_center()
+            .px_4()
             .pt(px(88.0))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1561,7 +1602,8 @@ impl BaroGuiView {
             .child(
                 div()
                     .id("palette-dialog")
-                    .w(px(520.0))
+                    .w_full()
+                    .max_w(px(520.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(pal.border_strong)
@@ -1583,7 +1625,15 @@ impl BaroGuiView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(div().text_sm().text_color(input_color).child(input_text))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(input_color)
+                                    .child(input_text),
+                            )
                             .child(toolbar_btn(
                                 "palette-close-btn",
                                 "Esc",
@@ -1645,12 +1695,14 @@ impl BaroGuiView {
     }
 }
 
-struct SubsystemRowView {
-    label: String,
-    primary: String,
-    pct: f32,
-    state: HealthState,
-    context: String,
+/// Precomputed subsystem utilization bar row exposed for testing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubsystemRowView {
+    pub label: String,
+    pub primary: String,
+    pub pct: f32,
+    pub state: HealthState,
+    pub context: String,
 }
 
 fn render_subsystems_section(
@@ -1729,7 +1781,9 @@ fn render_subsystems_section(
     container
 }
 
-fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<SubsystemRowView> {
+/// Builds subsystem utilization bar view models for one snapshot.
+#[must_use]
+pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<SubsystemRowView> {
     let mut rows = Vec::with_capacity(6);
     if ev.effective_lens == Lens::Gaming
         && let Some(fm) = &snap.frame
@@ -1749,30 +1803,7 @@ fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Subsys
         });
     }
 
-    let cpu_temp = snap
-        .cpu
-        .temp_c
-        .map_or_else(String::new, |t| format!("{:.0}C", t.value()));
-    let cpu_power = snap
-        .cpu
-        .power_w
-        .map_or_else(String::new, |w| format!("{:.0}W", w.value()));
-    rows.push(SubsystemRowView {
-        label: String::from("CPU"),
-        primary: format!("{:.0}%", snap.cpu.total_pct.value()),
-        pct: snap.cpu.total_pct.value(),
-        state: ev.subsystems.cpu,
-        context: format!(
-            "{}C  q{}  {} {}",
-            snap.cpu.per_core_pct.len(),
-            snap.cpu.run_queue_len,
-            cpu_temp,
-            cpu_power
-        )
-        .trim()
-        .to_string(),
-    });
-
+    rows.push(build_cpu_subsystem_row(snap, ev.subsystems.cpu));
     rows.push(SubsystemRowView {
         label: String::from("Memory"),
         primary: format!("{:.0}%", snap.memory.used_pct.value()),
@@ -1791,7 +1822,7 @@ fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Subsys
             idx,
             snap.gpus.len(),
             gpu,
-            ev.subsystems.gpu,
+            evaluate_gpu_health(snap, gpu),
         ));
     }
 
@@ -1808,20 +1839,57 @@ fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Subsys
         ),
     });
 
-    rows.push(SubsystemRowView {
+    rows.push(build_network_subsystem_row(snap, ev.subsystems.network));
+    rows
+}
+
+fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
+    let mut parts = vec![
+        format!("{} cores", snap.cpu.per_core_pct.len()),
+        format!("q{}", snap.cpu.run_queue_len),
+    ];
+    if let Some(temp) = snap.cpu.temp_c {
+        parts.push(format!("{:.0}C", temp.value()));
+    }
+    if let Some(power) = snap.cpu.power_w {
+        parts.push(format!("{:.0}W", power.value()));
+    }
+    SubsystemRowView {
+        label: String::from("CPU"),
+        primary: format!("{:.0}%", snap.cpu.total_pct.value()),
+        pct: snap.cpu.total_pct.value(),
+        state,
+        context: parts.join("  "),
+    }
+}
+
+fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
+    const ONE_GBPS_BYTES: f32 = 125_000_000.0;
+    let total_bps = snap
+        .network
+        .recv_bytes_per_sec
+        .saturating_add(snap.network.send_bytes_per_sec);
+    let pct = if total_bps == 0 {
+        0.0
+    } else {
+        ((total_bps as f32 / ONE_GBPS_BYTES) * 100.0).clamp(2.0, 100.0)
+    };
+    let mut context = format!(
+        "Rx {}  Tx {}  {} drops",
+        format_rate(snap.network.recv_bytes_per_sec),
+        format_rate(snap.network.send_bytes_per_sec),
+        snap.network.drops_per_sec
+    );
+    if snap.network.errs_per_sec > 0 {
+        let _ = write!(context, "  {} errs", snap.network.errs_per_sec);
+    }
+    SubsystemRowView {
         label: String::from("Network"),
         primary: format_rate(snap.network.recv_bytes_per_sec),
-        pct: 18.0,
-        state: ev.subsystems.network,
-        context: format!(
-            "Rx {}  Tx {}  {} drops",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drops_per_sec
-        ),
-    });
-
-    rows
+        pct,
+        state,
+        context,
+    }
 }
 
 fn build_gpu_subsystem_row(
@@ -1846,11 +1914,7 @@ fn build_gpu_subsystem_row(
         label,
         primary: format!("{:.0}%", gpu.busy_pct.value()),
         pct: gpu.busy_pct.value(),
-        state: if gpu.throttled {
-            HealthState::Stalled
-        } else {
-            gpu_state
-        },
+        state: gpu_state,
         context: format!(
             "{}  VRAM {}/{}  {watts}{temp}",
             gpu.name,
@@ -1883,30 +1947,24 @@ fn paint_ribbon_canvas(
         pal.track_empty,
     );
 
-    if samples.len() >= 2 {
-        let last_idx = samples.len().saturating_sub(1) as f32;
-        for (idx, pair) in samples.windows(2).enumerate() {
-            let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
-                continue;
-            };
-            let x1 = bounds.origin.x + px((idx as f32 / last_idx) * w);
-            let x2 = bounds.origin.x + px(((idx + 1) as f32 / last_idx) * w);
-            let y1 = bounds.origin.y + px((h - 2.0) - a.norm * (h - 4.0));
-            let y2 = bounds.origin.y + px((h - 2.0) - b.norm * (h - 4.0));
-
-            let seg_state = a.state.max(b.state);
-            let stroke_col = if seg_state == HealthState::Healthy {
-                pal.accent
-            } else {
-                pal.status_color(seg_state)
-            };
-            let mut builder = PathBuilder::stroke(px(1.5));
-            builder.move_to(point(x1, y1));
-            builder.line_to(point(x2, y2));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, stroke_col);
-            }
-        }
+    if let Some(only) = samples.first().filter(|_| samples.len() == 1) {
+        let dot_col = if only.state == HealthState::Healthy {
+            pal.accent
+        } else {
+            pal.status_color(only.state)
+        };
+        let dot_x = bounds.origin.x + px((w - 3.0).max(0.0));
+        let dot_y = bounds.origin.y + px(((h - 2.0) - only.norm * (h - 4.0) - 1.5).max(0.0));
+        paint_rect(
+            window,
+            Bounds {
+                origin: point(dot_x, dot_y),
+                size: gpui::size(px(3.0), px(3.0)),
+            },
+            dot_col,
+        );
+    } else if samples.len() >= 2 {
+        paint_ribbon_series(bounds, w, h, samples, pal, window);
     }
 
     let cursor_x = bounds.origin.x + px(cursor_ratio.clamp(0.0, 1.0) * (w - 1.5).max(0.0));
@@ -1918,6 +1976,59 @@ fn paint_ribbon_canvas(
         },
         pal.accent,
     );
+}
+
+fn paint_ribbon_series(
+    bounds: Bounds<Pixels>,
+    w: f32,
+    h: f32,
+    samples: &[RibbonSample],
+    pal: &GuiPalette,
+    window: &mut Window,
+) {
+    let last_idx = samples.len().saturating_sub(1) as f32;
+    let mut active_color: Option<Hsla> = None;
+    let mut builder: Option<PathBuilder> = None;
+
+    for (idx, pair) in samples.windows(2).enumerate() {
+        let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let x1 = bounds.origin.x + px((idx as f32 / last_idx) * w);
+        let x2 = bounds.origin.x + px(((idx + 1) as f32 / last_idx) * w);
+        let y1 = bounds.origin.y + px((h - 2.0) - a.norm * (h - 4.0));
+        let y2 = bounds.origin.y + px((h - 2.0) - b.norm * (h - 4.0));
+
+        let seg_state = a.state.max(b.state);
+        let stroke_col = if seg_state == HealthState::Healthy {
+            pal.accent
+        } else {
+            pal.status_color(seg_state)
+        };
+
+        if active_color == Some(stroke_col)
+            && let Some(path_builder) = builder.as_mut()
+        {
+            path_builder.line_to(point(x2, y2));
+        } else {
+            flush_ribbon_path(window, builder.take(), active_color);
+            let mut next_builder = PathBuilder::stroke(px(1.5));
+            next_builder.move_to(point(x1, y1));
+            next_builder.line_to(point(x2, y2));
+            active_color = Some(stroke_col);
+            builder = Some(next_builder);
+        }
+    }
+
+    flush_ribbon_path(window, builder, active_color);
+}
+
+fn flush_ribbon_path(window: &mut Window, builder: Option<PathBuilder>, color: Option<Hsla>) {
+    if let (Some(path_builder), Some(col)) = (builder, color)
+        && let Ok(path) = path_builder.build()
+    {
+        window.paint_path(path, col);
+    }
 }
 
 fn paint_bullet_bar(
@@ -1932,7 +2043,10 @@ fn paint_bullet_bar(
         return;
     }
     paint_rect(window, bounds, track_empty);
-    let fill_w = (w * ratio.clamp(0.0, 1.0)).max(if ratio > 0.0 { 2.0 } else { 0.0 });
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return;
+    }
+    let fill_w = (w * ratio.clamp(0.0, 1.0)).max(2.0).min(w);
     paint_rect(
         window,
         Bounds {
@@ -2082,14 +2196,4 @@ pub fn preseed_demo_multi(state: &mut GuiState, hosts: &mut [SimCollector], fram
             state.push_peer_snapshot(idx, snap);
         }
     }
-}
-
-/// Convenience helper for wrapping any [`AnyElement`] cleanly.
-#[must_use]
-pub fn empty_placeholder(pal: &GuiPalette) -> AnyElement {
-    div()
-        .text_xs()
-        .text_color(pal.text_muted)
-        .child("None")
-        .into_any_element()
 }

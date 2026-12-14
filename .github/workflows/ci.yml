@@ -42,7 +42,13 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check architecture boundaries on macOS
+        if: matrix.os == 'macos-latest'
+        run: ./scripts/check-arch
       - name: Check workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check precompiled Metal shaders (AOT Xcode build)
+        if: matrix.os == 'macos-latest'
+        run: cargo check -p baro-gui --no-default-features --locked
       - name: Run workspace tests
         run: cargo test --workspace --locked

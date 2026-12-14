@@ -1,12 +1,13 @@
 use baro_core::hosts::PeerStatus;
+use baro_core::lens::evaluate;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::parse_ghostty_theme_tokens;
-use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Percent};
-use baro_gui::actions::GuiAction;
+use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Millis, Percent};
+use baro_gui::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiPalette, GuiThemeMode};
-use baro_gui::view::{demo_multi_host_collectors, preseed_demo_multi};
+use baro_gui::view::{build_subsystem_rows, demo_multi_host_collectors, preseed_demo_multi};
 use barod::client::PeerUpdate;
 
 #[test]
@@ -15,35 +16,47 @@ fn multi_host_peer_updates_and_fast_host_switching_isolate_scrub_state() {
     let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
     preseed_demo_multi(&mut state, &mut sims, 120);
 
-    // Scrub host 0 back cleanly.
+    // Scrub host 0 back cleanly and open inspector + freeze hover.
     state.begin_scrubbing();
     assert!(state.is_scrubbing());
-    state.scrub_to_ratio(0.5);
+    assert!(state.scrub_to_ratio(0.5));
+    assert!(!state.scrub_to_ratio(0.5));
     assert!(state.is_scrubbed());
     let host0_idx = state.active_index().expect("host0 scrubbed idx");
+    state.toggle_inspector();
+    assert!(state.inspector_open);
+    state.set_hover_frozen(true);
+    assert!(state.stabilizer.is_hover_frozen());
 
-    // Switch to host 1 and ingest PeerUpdate::Tick cleanly.
+    // Switch to host 1: inspector_open stays false on unselected host, while shared pointer hover freezes host 1 cleanly.
     let started = std::time::Instant::now();
     state.select_host(1);
     assert!(!state.is_scrubbing());
+    assert!(!state.inspector_open);
+    assert!(state.stabilizer.is_hover_frozen());
     assert!(started.elapsed().as_millis() < 8);
     assert_eq!(state.active_host_index(), 1);
     assert!(state.active_view().is_live);
 
+    // Moving pointer away releases host 1 AND keeps host 0 unfrozen when switched back; host 0 inspector reappears.
+    state.set_hover_frozen(false);
+
     let extra = sims.get_mut(1).expect("sim 1").preseed_history(1).remove(0);
-    state.apply_peer_update(PeerUpdate::Tick {
+    assert!(state.apply_peer_updates([PeerUpdate::Tick {
         host_idx: 1,
         snapshot: Box::new(extra),
         status: PeerStatus::Connected {
             transport: String::from("ts"),
             rtt_ms: Some(4),
         },
-    });
+    }]));
     assert_eq!(state.history.len(), 121);
 
-    // Switching back to host 0 restores its exact scrubbed frame index.
+    // Switching back to host 0 restores its exact scrubbed frame index, open inspector, and unfrozen state.
     state.select_host(0);
     assert!(state.is_scrubbed());
+    assert!(state.inspector_open);
+    assert!(!state.stabilizer.is_hover_frozen());
     assert_eq!(state.active_index(), Some(host0_idx));
 }
 
@@ -51,7 +64,13 @@ fn multi_host_peer_updates_and_fast_host_switching_isolate_scrub_state() {
 fn ribbon_builder_handles_empty_spike_coloring_and_ratio_clamping() {
     let (slots, mut sims) = demo_multi_host_collectors();
     let mut state = GuiState::with_peers(slots, 1, GuiThemeMode::Dark, Density::Compact, None);
-    let empty_ribbon = build_ribbon(&state.history, state.active_index(), Lens::Auto, true);
+    let empty_ribbon = build_ribbon(
+        &state.history,
+        state.ribbon_frames(),
+        state.active_index(),
+        None,
+        true,
+    );
     assert_eq!(empty_ribbon.offset_label, "Live");
     assert_eq!(empty_ribbon.tracks[0].samples.len(), 0);
 
@@ -62,7 +81,14 @@ fn ribbon_builder_handles_empty_spike_coloring_and_ratio_clamping() {
     assert_eq!(scrub_index_from_ratio(10, f32::NAN), Some(9));
 
     preseed_demo_multi(&mut state, &mut sims, 120);
+    // Live-edge drag (`ratio = 1.0`) keeps Dragging state alive so leftward motion still scrubs.
     state.begin_scrubbing();
+    assert!(!state.scrub_to_ratio(1.0));
+    assert!(state.is_scrubbing());
+    assert!(state.scrub_to_ratio(0.4));
+    assert!(state.is_scrubbed());
+    assert!(state.is_scrubbing());
+
     state.jump_to_peak_spike();
     assert!(state.is_scrubbed());
     let peak_view = state.active_view();
@@ -202,4 +228,164 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
     state.apply_action(GuiAction::ToggleTheme);
     assert!(state.custom_tokens.is_none());
     assert_eq!(state.theme_mode, GuiThemeMode::Daylight);
+
+    // Palette query is capped at 64 characters without panicking on multi-byte UTF-8.
+    state.set_palette_query("é".repeat(80));
+    assert_eq!(state.palette_query.chars().count(), 64);
+}
+
+#[test]
+fn full_900_frame_ribbon_tracks_old_spikes_and_single_frame_scrub_pauses() {
+    let mut state = GuiState::with_peers(
+        vec![(HostId::new("linux-ml").expect("id"), PeerStatus::Local)],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut healthy = SimCollector::with_scenario(1, SimScenario::AgentsMemory)
+        .preseed_history(1)
+        .remove(0);
+    healthy.cpu.psi = None;
+    healthy.cpu.irq_psi = None;
+    healthy.memory.psi = None;
+    healthy.memory.pressure_pct = Percent::new(10.0);
+    healthy.storage.psi = None;
+    healthy.storage.await_ms = Millis::new(1.0);
+    for g in &mut healthy.gpus {
+        g.throttled = false;
+    }
+    healthy.frame = None;
+    healthy.network.drops_per_sec = 0;
+    healthy.network.errs_per_sec = 0;
+
+    // 1-frame buffer stepping backward pauses cleanly instead of returning to Live.
+    state.push_local_snapshot(healthy.clone());
+    assert!(!state.has_pressure_spike());
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .all(|c| c.action != GuiAction::JumpToPeakSpike)
+    );
+    state.step_scrub(-1);
+    assert!(state.is_scrubbed());
+    state.return_to_live();
+
+    // Populate 900 frames with a stall spike at index 200 (~11 minutes old).
+    for idx in 1..900_u64 {
+        let mut frame = healthy.clone();
+        frame.timestamp_ms = healthy.timestamp_ms + idx * 1_000;
+        if idx == 200
+            && let Some(gpu) = frame.gpus.first_mut()
+        {
+            gpu.throttled = true;
+        }
+        state.push_local_snapshot(frame);
+    }
+    assert_eq!(state.history.len(), 900);
+    assert!(state.has_pressure_spike());
+    state.jump_to_peak_spike();
+    assert_eq!(state.active_index(), Some(200));
+
+    let view = state.active_view();
+    assert_eq!(view.ribbon.tracks[0].samples.len(), 300);
+    assert!(
+        view.ribbon.cursor_ratio > 0.20 && view.ribbon.cursor_ratio < 0.25,
+        "unexpected cursor ratio {} for frame 200/899",
+        view.ribbon.cursor_ratio
+    );
+
+    // Push past 900-frame capacity so the old frame-200 spike evicts cleanly while a new tail spike tracks live.
+    state.return_to_live();
+    for idx in 900..1150_u64 {
+        let mut frame = healthy.clone();
+        frame.timestamp_ms = healthy.timestamp_ms + idx * 1_000;
+        state.push_local_snapshot(frame);
+    }
+    assert_eq!(state.history.len(), 900);
+    assert_eq!(state.ribbon_frames().len(), 900);
+    assert!(!state.has_pressure_spike());
+
+    let mut latest_spike = healthy.clone();
+    latest_spike.timestamp_ms = healthy.timestamp_ms + 1150 * 1_000;
+    if let Some(gpu) = latest_spike.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    state.push_local_snapshot(latest_spike);
+    assert_eq!(state.history.len(), 900);
+    assert_eq!(state.ribbon_frames().len(), 900);
+    assert_eq!(
+        state.ribbon_frames().front().map(|f| f.subsystems.gpu),
+        Some(HealthState::Healthy)
+    );
+    assert_eq!(
+        state.ribbon_frames().back().map(|f| f.subsystems.gpu),
+        Some(HealthState::Stalled)
+    );
+}
+
+#[test]
+fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_faults() {
+    let tokens = parse_ghostty_theme_tokens("background = #1a1b26\npalette = 4 = #7aa2f7\n")
+        .expect("tokens");
+    let state = GuiState::with_peers(
+        vec![],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        Some(tokens),
+    );
+    assert_eq!(state.custom_tokens, Some(tokens));
+
+    assert_eq!(
+        map_workspace_key("h", true, false),
+        WorkspaceKeyOutcome::Ignore
+    );
+    assert_eq!(
+        map_workspace_key("space", false, true),
+        WorkspaceKeyOutcome::Ignore
+    );
+    assert_eq!(
+        map_workspace_key("[", false, true),
+        WorkspaceKeyOutcome::StepScrub(-1)
+    );
+    assert_eq!(
+        map_workspace_key("b", false, false),
+        WorkspaceKeyOutcome::Action(GuiAction::ToggleRail)
+    );
+
+    let mut snap = SimCollector::with_scenario(4, SimScenario::MlDataloader)
+        .preseed_history(5)
+        .remove(0);
+    snap.storage.psi = None;
+    snap.storage.await_ms = Millis::new(1.0);
+    let mut gpu0 = snap.gpus.first().cloned().expect("gpu0");
+    gpu0.index = 0;
+    gpu0.throttled = true;
+    let mut gpu1 = gpu0.clone();
+    gpu1.index = 1;
+    gpu1.throttled = false;
+    snap.gpus = vec![gpu0, gpu1];
+    snap.network.recv_bytes_per_sec = 0;
+    snap.network.send_bytes_per_sec = 0;
+    snap.network.drops_per_sec = 0;
+    snap.network.errs_per_sec = 3;
+
+    let ev = evaluate(&snap, Lens::Auto);
+    let rows = build_subsystem_rows(&snap, &ev);
+    let gpu0_row = rows.iter().find(|r| r.label == "GPU 0").expect("GPU 0 row");
+    let gpu1_row = rows.iter().find(|r| r.label == "GPU 1").expect("GPU 1 row");
+    assert_eq!(gpu0_row.state, HealthState::Stalled);
+    assert_eq!(gpu1_row.state, HealthState::Healthy);
+
+    let net_row = rows
+        .iter()
+        .find(|r| r.label == "Network")
+        .expect("Network row");
+    assert!(net_row.pct.abs() < 0.001);
+    assert!(net_row.context.contains("3 errs"));
+
+    let cpu_row = rows.iter().find(|r| r.label == "CPU").expect("CPU row");
+    assert!(cpu_row.context.contains("cores"));
 }

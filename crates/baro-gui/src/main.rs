@@ -1,25 +1,28 @@
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use baro_collectors::NativeCollector;
-use baro_core::collector::Collector;
-use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
+use baro_core::hosts::{HostRegistry, PeerStatus};
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::theme::{BaroThemeTokens, parse_ghostty_theme_tokens};
+use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
+use baro_gui::actions::{CloseWindow, QuitApp};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
-use barod::client::{MultiHostManager, PeerSpec, default_hosts_registry_path, load_host_registry};
-use barod::server::{default_socket_path, default_tcp_addr};
+use barod::client::{
+    MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
+    load_host_registry,
+};
 use clap::{Parser, ValueEnum};
-use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
-use gpui_platform::application;
+use gpui::{
+    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum CliScenario {
@@ -89,28 +92,70 @@ fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std:
     let Some(path) = &cli.theme_file else {
         return Ok(None);
     };
-    let text = fs::read_to_string(path)?;
-    let parsed = parse_ghostty_theme_tokens(&text)?;
-    Ok(Some(parsed))
+    Ok(Some(load_ghostty_theme_file(path)?))
 }
 
-fn build_state_and_source(
-    cli: &Cli,
-    custom_tokens: Option<BaroThemeTokens>,
-) -> Result<(GuiState, TelemetrySource), Box<dyn std::error::Error>> {
-    let tick_ms = cli.tick_ms.max(100);
-    if cli.demo_multi_host {
-        let (slots, mut sims) = demo_multi_host_collectors();
-        let mut state = GuiState::with_peers(slots, 0, cli.theme, cli.density, custom_tokens);
-        preseed_demo_multi(&mut state, &mut sims, 120);
-        return Ok((
-            state,
-            TelemetrySource::DemoMulti {
-                hosts: sims,
+enum LaunchSourcePlan {
+    Live(Vec<PeerSpec>),
+    DemoMulti {
+        hosts: Vec<SimCollector>,
+        tick_ms: u64,
+    },
+    DemoSingle {
+        sim: SimCollector,
+        tick_ms: u64,
+    },
+}
+
+struct LaunchPlan {
+    state: GuiState,
+    source: LaunchSourcePlan,
+}
+
+impl LaunchPlan {
+    fn into_state_and_source(self) -> (GuiState, TelemetrySource) {
+        let source = match self.source {
+            LaunchSourcePlan::Live(specs) => {
+                TelemetrySource::LiveMulti(MultiHostManager::start(specs))
+            }
+            LaunchSourcePlan::DemoMulti { hosts, tick_ms } => TelemetrySource::DemoMulti {
+                hosts,
                 tick_ms,
                 last_tick: Instant::now(),
             },
-        ));
+            LaunchSourcePlan::DemoSingle { sim, tick_ms } => TelemetrySource::DemoSingle {
+                sim,
+                tick_ms,
+                last_tick: Instant::now(),
+            },
+        };
+        (self.state, source)
+    }
+}
+
+fn build_launch_plan(
+    cli: &Cli,
+    registry: &HostRegistry,
+    custom_tokens: Option<BaroThemeTokens>,
+) -> Result<LaunchPlan, Box<dyn std::error::Error>> {
+    let tick_ms = cli.tick_ms.max(100);
+    if cli.demo_multi_host {
+        let (slots, mut sims) = demo_multi_host_collectors();
+        let active_idx = cli
+            .host
+            .as_deref()
+            .and_then(|target| slots.iter().position(|(id, _)| id.as_str() == target))
+            .unwrap_or(0);
+        let mut state =
+            GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
+        preseed_demo_multi(&mut state, &mut sims, 120);
+        return Ok(LaunchPlan {
+            state,
+            source: LaunchSourcePlan::DemoMulti {
+                hosts: sims,
+                tick_ms,
+            },
+        });
     }
 
     if cli.demo {
@@ -127,40 +172,19 @@ fn build_state_and_source(
         for snap in preseed {
             state.push_local_snapshot(snap);
         }
-        return Ok((
+        return Ok(LaunchPlan {
             state,
-            TelemetrySource::LocalSingle {
-                collector: Box::new(sim),
-                tick_ms,
-                last_tick: Instant::now(),
-            },
-        ));
+            source: LaunchSourcePlan::DemoSingle { sim, tick_ms },
+        });
     }
 
-    if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
-        let mut native = NativeCollector::new();
-        let first = native.collect()?;
-        let label = first.host.id.clone();
-        let mut state = GuiState::with_peers(
-            vec![(label, PeerStatus::Local)],
-            0,
-            cli.theme,
-            cli.density,
-            custom_tokens,
-        );
-        state.push_local_snapshot(first);
-        return Ok((
-            state,
-            TelemetrySource::LocalSingle {
-                collector: Box::new(native),
-                tick_ms,
-                last_tick: Instant::now(),
-            },
-        ));
-    }
-
-    let registry = load_host_registry(&default_hosts_registry_path())?;
-    let plan = build_live_peer_specs(cli, &registry)?;
+    let plan = build_live_peer_plan(
+        cli.host.as_deref(),
+        &cli.peers,
+        !cli.no_autostart,
+        tick_ms,
+        registry,
+    )?;
     let state = GuiState::with_peers(
         plan.initial_slots,
         plan.active_idx,
@@ -168,169 +192,104 @@ fn build_state_and_source(
         cli.density,
         custom_tokens,
     );
-    let manager = MultiHostManager::start(plan.specs);
-    Ok((state, TelemetrySource::LiveMulti(manager)))
-}
-
-struct LivePeerPlan {
-    specs: Vec<PeerSpec>,
-    initial_slots: Vec<(HostId, PeerStatus)>,
-    active_idx: usize,
-}
-
-fn build_live_peer_specs(
-    cli: &Cli,
-    registry: &HostRegistry,
-) -> Result<LivePeerPlan, Box<dyn std::error::Error>> {
-    let tick_ms = cli.tick_ms.max(100);
-    let local_label = HostId::new("local")?;
-
-    let mut labels = vec![local_label.clone()];
-    let mut specs = vec![PeerSpec::LocalDaemonOrFallback {
-        label: local_label,
-        socket_path: default_socket_path(),
-        tcp_fallback: Some(format!("tcp://{}", default_tcp_addr())),
-        autostart: !cli.no_autostart,
-        tick_ms,
-    }];
-    let mut statuses = vec![PeerStatus::Local];
-
-    for entry in registry.list() {
-        upsert_peer_spec(
-            &mut labels,
-            &mut specs,
-            &mut statuses,
-            entry.label.clone(),
-            entry.endpoints.clone(),
-        );
-    }
-
-    for raw in &cli.peers {
-        let (label, endpoints) = parse_peer_spec(raw, registry)?;
-        upsert_peer_spec(&mut labels, &mut specs, &mut statuses, label, endpoints);
-    }
-
-    let active_idx = if let Some(target) = &cli.host {
-        if target.contains("://") {
-            let (label, endpoints) = resolve_target_endpoints(target, registry)?;
-            upsert_peer_spec(
-                &mut labels,
-                &mut specs,
-                &mut statuses,
-                label.clone(),
-                endpoints,
-            );
-            labels
-                .iter()
-                .position(|id| id == &label)
-                .unwrap_or_else(|| specs.len().saturating_sub(1))
-        } else if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
-            pos
-        } else {
-            let (label, endpoints) = resolve_target_endpoints(target, registry)?;
-            upsert_peer_spec(&mut labels, &mut specs, &mut statuses, label, endpoints);
-            specs.len().saturating_sub(1)
-        }
-    } else {
-        0
-    };
-
-    let initial_slots = labels.into_iter().zip(statuses).collect();
-    Ok(LivePeerPlan {
-        specs,
-        initial_slots,
-        active_idx,
+    Ok(LaunchPlan {
+        state,
+        source: LaunchSourcePlan::Live(plan.specs),
     })
 }
 
-fn upsert_peer_spec(
-    labels: &mut Vec<HostId>,
-    specs: &mut Vec<PeerSpec>,
-    statuses: &mut Vec<PeerStatus>,
-    label: HostId,
-    endpoints: Vec<Endpoint>,
-) {
-    if let Some(pos) = labels.iter().position(|id| id == &label) {
-        if let Some(slot) = specs.get_mut(pos) {
-            *slot = PeerSpec::Remote { label, endpoints };
-        }
-        if let Some(st) = statuses.get_mut(pos) {
-            *st = PeerStatus::Connecting;
-        }
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+fn has_graphical_display(
+    wayland_display: Option<&std::ffi::OsStr>,
+    x11_display: Option<&std::ffi::OsStr>,
+) -> bool {
+    wayland_display.is_some_and(|val| !val.is_empty())
+        || x11_display.is_some_and(|val| !val.is_empty())
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+fn ensure_graphical_display() -> Result<(), Box<dyn std::error::Error>> {
+    let env = gpui::GraphicalEnvironment::detect();
+    if has_graphical_display(env.wayland_display.as_deref(), env.x11_display.as_deref()) {
+        Ok(())
     } else {
-        labels.push(label.clone());
-        specs.push(PeerSpec::Remote { label, endpoints });
-        statuses.push(PeerStatus::Connecting);
+        Err(
+            "no graphical display found (set WAYLAND_DISPLAY or DISPLAY, or run `baro` for the TUI)"
+                .into(),
+        )
     }
 }
 
-fn parse_peer_spec(
-    raw: &str,
-    registry: &HostRegistry,
-) -> Result<(HostId, Vec<Endpoint>), Box<dyn std::error::Error>> {
-    if let Some((raw_label, rest)) = raw.split_once('=')
-        && !raw_label.contains("://")
-    {
-        let label = HostId::new(raw_label)?;
-        let mut endpoints = Vec::new();
-        for part in rest.split(',') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                endpoints.push(Endpoint::parse(trimmed)?);
-            }
-        }
-        if endpoints.is_empty() {
-            return Err(format!("peer `{raw}` specifies no endpoints").into());
-        }
-        return Ok((label, endpoints));
-    }
-    resolve_target_endpoints(raw, registry)
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+fn create_application() -> gpui::Application {
+    gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11)
 }
 
-fn resolve_target_endpoints(
-    raw: &str,
-    registry: &HostRegistry,
-) -> Result<(HostId, Vec<Endpoint>), Box<dyn std::error::Error>> {
-    if let Some(entry) = registry.get(raw) {
-        return Ok((entry.label.clone(), entry.endpoints.clone()));
-    }
-    if raw.contains("://") {
-        let ep = Endpoint::parse(raw)?;
-        let label = derive_label_from_endpoint(&ep)?;
-        return Ok((label, vec![ep]));
-    }
-    Err(format!("unknown host `{raw}` (add via `baro hosts add` or pass a URI)").into())
-}
-
-fn derive_label_from_endpoint(endpoint: &Endpoint) -> Result<HostId, Box<dyn std::error::Error>> {
-    let raw = match endpoint {
-        Endpoint::Tcp { host, .. } => host.as_str(),
-        Endpoint::Ssh { target, .. } => target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h),
-        Endpoint::Unix(path) => path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unix-peer"),
-    };
-    Ok(HostId::new(raw)?)
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+)))]
+fn create_application() -> gpui::Application {
+    gpui_platform::application()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let custom_tokens = load_custom_tokens(&cli)?;
-    let (state, source) = build_state_and_source(&cli, custom_tokens)?;
-    let mut state_opt = Some(state);
-    let mut source_opt = Some(source);
+    let registry = load_host_registry(&default_hosts_registry_path())?;
+    let launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    ))]
+    ensure_graphical_display()?;
+    let mut plan_opt = Some(launch_plan);
+    let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let startup_err_handle = Arc::clone(&startup_error);
 
-    application().run(move |cx| {
-        let Some(init_state) = state_opt.take() else {
+    create_application().run(move |cx| {
+        cx.on_action::<QuitApp>(|_, cx| cx.quit());
+        cx.on_action::<CloseWindow>(|_, cx| {
+            if let Some(active) = cx.active_window() {
+                let _ = active.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
+        cx.set_menus(vec![Menu {
+            name: gpui::SharedString::from("Baro"),
+            items: vec![
+                MenuItem::action("Close Window", CloseWindow),
+                MenuItem::separator(),
+                MenuItem::action("Quit Baro", QuitApp),
+            ],
+            disabled: false,
+        }]);
+
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let Some(plan) = plan_opt.take() else {
             return;
         };
-        let Some(init_source) = source_opt.take() else {
-            return;
-        };
-
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        cx.open_window(
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -341,16 +300,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 focus: true,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx)),
-        )
-        .detach_and_log_err(cx);
+            move |window, cx| {
+                let (init_state, init_source) = plan.into_state_and_source();
+                cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx))
+            },
+        );
 
-        cx.on_window_closed(|cx, _window_id| {
-            cx.quit();
+        let err_slot = Arc::clone(&startup_err_handle);
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if let Err(err) = open_task.await {
+                if let Ok(mut guard) = err_slot.lock() {
+                    *guard = Some(err.to_string());
+                }
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
+
         cx.activate(true);
     });
 
+    if let Ok(mut guard) = startup_error.lock()
+        && let Some(err) = guard.take()
+    {
+        return Err(err.into());
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+
+    use super::*;
+
+    #[test]
+    fn launch_plan_honors_host_flag_in_demo_and_no_autostart_keeps_registry_peers() {
+        let mut registry = HostRegistry::default();
+        registry.upsert(HostEntry {
+            label: HostId::new("linux-ml").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("linux-ml"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+
+        let demo_cli = Cli::try_parse_from(["baro-gui", "--demo-multi-host", "--host", "linux-ml"])
+            .expect("demo cli");
+        let demo_plan = build_launch_plan(&demo_cli, &registry, None).expect("demo plan");
+        assert_eq!(demo_plan.state.active_host_index(), 1);
+        assert_eq!(demo_plan.state.active_view().host_label, "linux-ml");
+
+        let no_auto_cli = Cli::try_parse_from(["baro-gui", "--no-autostart"]).expect("no-auto");
+        let live_plan = build_launch_plan(&no_auto_cli, &registry, None).expect("live plan");
+        assert_eq!(live_plan.state.host_count(), 2);
+        assert!(matches!(
+            &live_plan.source,
+            LaunchSourcePlan::Live(specs)
+                if specs.len() == 2
+                    && matches!(
+                        specs.first(),
+                        Some(PeerSpec::LocalDaemonOrFallback {
+                            autostart: false,
+                            ..
+                        })
+                    )
+        ));
+    }
+
+    #[test]
+    fn launch_plan_rejects_local_alias_and_disambiguates_colliding_peer_uris() {
+        let registry = HostRegistry::default();
+        let bad_local =
+            Cli::try_parse_from(["baro-gui", "--peer", "local=tcp://10.0.0.1:47621"]).expect("cli");
+        assert!(build_launch_plan(&bad_local, &registry, None).is_err());
+
+        let colliding = Cli::try_parse_from([
+            "baro-gui",
+            "--peer",
+            "tcp://10.0.0.5:47621",
+            "--peer",
+            "tcp://10.0.0.5:47622",
+        ])
+        .expect("cli");
+        let plan = build_launch_plan(&colliding, &registry, None).expect("colliding plan");
+        let summaries = plan.state.peer_summaries();
+        let names: Vec<&str> = summaries.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(names, vec!["local", "10.0.0.5", "10.0.0.5-2"]);
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    ))]
+    #[test]
+    fn graphical_display_check_rejects_missing_or_empty_display_vars() {
+        use std::ffi::OsStr;
+
+        assert!(!has_graphical_display(None, None));
+        assert!(!has_graphical_display(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(has_graphical_display(Some(OsStr::new("wayland-1")), None));
+        assert!(has_graphical_display(None, Some(OsStr::new(":0"))));
+    }
 }

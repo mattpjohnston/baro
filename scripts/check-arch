@@ -54,7 +54,7 @@ transitive_forbidden = {
     'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
     'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
     'baro-tui': {'baro-gui', 'gpui'},
-    'baro-gui': {'ratatui', 'crossterm'},
+    'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
     'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
 }
 for pkg_name, forbidden in transitive_forbidden.items():
@@ -65,7 +65,7 @@ for pkg_name, forbidden in transitive_forbidden.items():
 
 direct_forbidden = {
     'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
-    'baro-gui': {'libc', 'nix', 'nvml-wrapper'},
+    'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
 }
 for pkg_name, forbidden in direct_forbidden.items():
     found = sorted(normal_direct_deps(pkg_name) & forbidden)
@@ -541,8 +541,8 @@ check_forbidden_pattern(
     "kernel path read detected outside baro-collectors in {dir}",
 )
 check_forbidden_pattern(
-    "verifying no subprocess spawning in core or collectors...",
-    ["crates/baro-core/src", "crates/baro-collectors/src"],
+    "verifying no subprocess spawning in core, collectors, or gui...",
+    ["crates/baro-core/src", "crates/baro-collectors/src", "crates/baro-gui/src"],
     r'std::process::|\bCommand::new\b',
     "forbidden Command usage detected in {dir}",
 )
