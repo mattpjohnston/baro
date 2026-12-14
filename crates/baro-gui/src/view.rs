@@ -605,6 +605,7 @@ impl BaroGuiView {
         }
 
         div()
+            .debug_selector(|| String::from("baro-left-rail"))
             .w(px(metrics.rail_width_px))
             .flex_shrink_0()
             .flex()
@@ -1142,7 +1143,8 @@ impl BaroGuiView {
     ) -> Div {
         let samples = Arc::new(track.samples.clone());
         let pal_copy = *pal;
-        let shared_bounds = if track_idx == 0 {
+        let is_primary = track_idx == 0;
+        let shared_bounds = if is_primary {
             Some(Rc::clone(&self.ribbon_bounds))
         } else {
             None
@@ -1166,6 +1168,9 @@ impl BaroGuiView {
             .h(px(height_px))
             .child(
                 div()
+                    .when(is_primary, |el| {
+                        el.debug_selector(|| String::from("baro-ribbon-label"))
+                    })
                     .w(px(54.0))
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -1174,20 +1179,33 @@ impl BaroGuiView {
                     .child(track.label),
             )
             .child(
-                div().flex_1().min_w(px(64.0)).h(px(height_px)).child(
-                    canvas(
-                        move |bounds, _window, _cx| {
-                            if let Some(cell) = &shared_bounds {
-                                cell.set(Some(bounds));
-                            }
-                            bounds
-                        },
-                        move |bounds, _prepaint, window, _cx| {
-                            paint_ribbon_canvas(bounds, &samples, cursor_ratio, &pal_copy, window);
-                        },
-                    )
-                    .size_full(),
-                ),
+                div()
+                    .when(is_primary, |el| {
+                        el.debug_selector(|| String::from("baro-ribbon-canvas"))
+                    })
+                    .flex_1()
+                    .min_w(px(64.0))
+                    .h(px(height_px))
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                if let Some(cell) = &shared_bounds {
+                                    cell.set(Some(bounds));
+                                }
+                                bounds
+                            },
+                            move |bounds, _prepaint, window, _cx| {
+                                paint_ribbon_canvas(
+                                    bounds,
+                                    &samples,
+                                    cursor_ratio,
+                                    &pal_copy,
+                                    window,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
             )
             .child(
                 div()
@@ -1220,6 +1238,7 @@ impl BaroGuiView {
 
         let mut list = div()
             .id("workloads-hover-region")
+            .debug_selector(|| String::from("baro-workloads-hover"))
             .flex()
             .flex_col()
             .on_hover(cx.listener(|this, &hovered, _, cx| {
@@ -1227,6 +1246,7 @@ impl BaroGuiView {
                 cx.notify();
             }));
 
+        let mut row_idx = 0_usize;
         for bucket in [
             AttentionBucket::Pressured,
             AttentionBucket::Active,
@@ -1273,8 +1293,9 @@ impl BaroGuiView {
             for item in group_items {
                 let is_sel = selected_id == Some(item.group.id.as_str());
                 list = list.child(Self::render_workload_row(
-                    item, is_sel, ev, pal, metrics, cx,
+                    row_idx, item, is_sel, ev, pal, metrics, cx,
                 ));
+                row_idx += 1;
             }
         }
 
@@ -1339,6 +1360,7 @@ impl BaroGuiView {
     }
 
     fn render_workload_row(
+        row_idx: usize,
         item: &StabilizedWorkload,
         is_sel: bool,
         ev: &EvaluatedView,
@@ -1372,6 +1394,7 @@ impl BaroGuiView {
 
         div()
             .id(SharedString::from(format!("wl-row-{row_id}")))
+            .debug_selector(move || format!("baro-workload-row-{row_idx}"))
             .h(px(metrics.row_height_px))
             .px(pad_x)
             .bg(row_bg)
@@ -1468,6 +1491,7 @@ impl BaroGuiView {
         };
 
         container
+            .debug_selector(|| String::from("baro-inspector"))
             .flex()
             .flex_col()
             .bg(pal.bg_rail)
@@ -1654,6 +1678,7 @@ impl BaroGuiView {
 
         div()
             .id("palette-backdrop")
+            .debug_selector(|| String::from("baro-palette-backdrop"))
             .absolute()
             .inset_0()
             .occlude()
@@ -1673,6 +1698,7 @@ impl BaroGuiView {
             .child(
                 div()
                     .id("palette-dialog")
+                    .debug_selector(|| String::from("baro-palette-dialog"))
                     .w_full()
                     .max_w(px(520.0))
                     .rounded(px(8.0))
@@ -1747,6 +1773,7 @@ impl BaroGuiView {
 
         div()
             .id(SharedString::from(format!("pal-item-{idx}")))
+            .debug_selector(move || format!("baro-palette-item-{idx}"))
             .px_3()
             .py_1p5()
             .rounded(px(5.0))
@@ -2159,6 +2186,7 @@ fn toolbar_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .flex_shrink_0()
         .whitespace_nowrap()
         .px_2()
