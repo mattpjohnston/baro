@@ -709,14 +709,22 @@ impl Render for HudOverlayView {
             return div();
         };
 
-        let (pal, readout, theme_tag) = main_entity.read_with(cx, |main, _| {
+        let (pal, readout, theme_tag, hud_radius) = main_entity.read_with(cx, |main, _| {
             let pal = main.state.resolved_palette();
             let active = main.state.active_view();
-            let theme_tag = main.state.theme_mode.label();
-            (pal, build_hud_readout(&active), theme_tag)
+            let theme_tag = main.state.effective_theme_tag();
+            let hud_radius = px(main.state.platform_chrome().hud_radius_px);
+            (pal, build_hud_readout(&active), theme_tag, hud_radius)
         });
 
-        render_hud_card(&readout, &pal, window.viewport_size(), theme_tag, None)
+        render_hud_card(
+            &readout,
+            &pal,
+            window.viewport_size(),
+            theme_tag,
+            hud_radius,
+            None,
+        )
     }
 }
 
@@ -726,6 +734,7 @@ pub(crate) fn render_hud_card(
     pal: &GuiPalette,
     card_size: Size<Pixels>,
     theme_tag: &'static str,
+    corner_radius: Pixels,
     in_window_badge: Option<&'static str>,
 ) -> Div {
     let viewport_width = card_size.width;
@@ -757,7 +766,7 @@ pub(crate) fn render_hud_card(
         .debug_selector(|| String::from("baro-hud-root"))
         .size_full()
         .overflow_hidden()
-        .rounded(px(8.0))
+        .rounded(corner_radius)
         .border_1()
         .border_color(border_color)
         .bg(background)
@@ -967,7 +976,7 @@ fn render_hud_status_row(
         left = left.child(hud_pill(
             "Paused",
             pal.accent_soft,
-            pal.accent,
+            pal.accent_text,
             Some("baro-hud-paused"),
         ));
     }

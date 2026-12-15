@@ -16,8 +16,9 @@ use barod::client::MultiHostManager;
 use gpui::{
     BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable, FontFeatures, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Render,
-    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowHandle, WindowId,
-    canvas, div, point, prelude::*, px, quad, size, transparent_black,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowHandle, WindowId, canvas, div, point, prelude::*, px, quad,
+    size, transparent_black,
 };
 
 use crate::actions::{
@@ -32,12 +33,19 @@ use crate::hud::{
 };
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
-use crate::theme::{DensityMetrics, GuiPalette};
+use crate::theme::{DensityMetrics, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance};
 
 const POLL_INTERVAL_MS: u64 = 100;
-const TOOLBAR_HEIGHT_PX: f32 = 36.0;
 const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
 const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
+
+#[derive(Clone, Copy)]
+struct UiFrameStyle {
+    chrome: PlatformChrome,
+    metrics: DensityMetrics,
+    opacity: f32,
+    is_fullscreen: bool,
+}
 pub(crate) const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(target_os = "windows") {
@@ -94,6 +102,21 @@ enum HudOverlayLifecycle {
     InWindow,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppAppearanceCache {
+    FollowOs,
+    Forced(WindowAppearance),
+}
+
+impl AppAppearanceCache {
+    const fn from_option(opt: Option<WindowAppearance>) -> Self {
+        match opt {
+            Some(val) => Self::Forced(val),
+            None => Self::FollowOs,
+        }
+    }
+}
+
 /// Root GPUI view rendering the Baro instrument window.
 pub struct BaroGuiView {
     pub state: GuiState,
@@ -104,6 +127,8 @@ pub struct BaroGuiView {
     hud_lifecycle: HudOverlayLifecycle,
     hud_generation: u64,
     wayland_layer_shell_unsupported: bool,
+    last_window_background: WindowBackgroundAppearance,
+    last_app_appearance: AppAppearanceCache,
     _poll_task: Task<()>,
     _window_closed_sub: Subscription,
 }
@@ -130,10 +155,38 @@ impl BaroGuiView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         state.set_window_active(window.is_window_active());
+        let init_bg = state.platform_chrome().window_background;
+        let init_app_appearance = state.desired_app_appearance();
+        window.set_background_appearance(init_bg);
+        cx.set_window_appearance(init_app_appearance);
+        state.set_system_appearance(SystemAppearance::from_window_appearance(
+            cx.window_appearance(),
+        ));
+        crate::overlay_sys::sync_windows_caption_appearance(
+            window,
+            init_app_appearance,
+            state.system_appearance,
+            init_bg,
+        );
 
         cx.observe_window_activation(window, |this, window, cx| {
             this.state.set_window_active(window.is_window_active());
             cx.notify();
+        })
+        .detach();
+
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let next = SystemAppearance::from_window_appearance(window.appearance());
+            let changed = this.state.sync_os_appearance(next);
+            crate::overlay_sys::sync_windows_caption_appearance(
+                window,
+                this.state.desired_app_appearance(),
+                this.state.system_appearance,
+                this.state.platform_chrome().window_background,
+            );
+            if changed {
+                cx.notify();
+            }
         })
         .detach();
 
@@ -193,9 +246,41 @@ impl BaroGuiView {
             hud_lifecycle: HudOverlayLifecycle::Closed,
             hud_generation: 0,
             wayland_layer_shell_unsupported: false,
+            last_window_background: init_bg,
+            last_app_appearance: AppAppearanceCache::from_option(init_app_appearance),
             _poll_task: poll_task,
             _window_closed_sub: window_closed_sub,
         }
+    }
+
+    /// Last window background appearance applied to the GPUI platform window.
+    #[must_use]
+    pub const fn active_window_background(&self) -> WindowBackgroundAppearance {
+        self.last_window_background
+    }
+
+    fn sync_platform_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let next_bg = self.state.platform_chrome().window_background;
+        if self.last_window_background != next_bg {
+            window.set_background_appearance(next_bg);
+            self.last_window_background = next_bg;
+        }
+        let next_app = self.state.desired_app_appearance();
+        let next_cache = AppAppearanceCache::from_option(next_app);
+        if self.last_app_appearance != next_cache {
+            cx.set_window_appearance(next_app);
+            self.last_app_appearance = next_cache;
+        }
+        if self.state.theme_mode == GuiThemeMode::Native && self.state.custom_tokens.is_none() {
+            let live = SystemAppearance::from_window_appearance(cx.window_appearance());
+            let _ = self.state.sync_os_appearance(live);
+        }
+        crate::overlay_sys::sync_windows_caption_appearance(
+            window,
+            next_app,
+            self.state.system_appearance,
+            next_bg,
+        );
     }
 
     /// Whether the secondary detached Gaming HUD overlay window is currently open.
@@ -410,6 +495,11 @@ impl BaroGuiView {
                 self.reanchor_hud_after_corner_change(window, cx);
                 cx.notify();
             }
+            GuiAction::ToggleTheme | GuiAction::SetTheme(_) => {
+                self.state.apply_action(action);
+                self.sync_platform_appearance(window, cx);
+                cx.notify();
+            }
             other => {
                 self.state.apply_action(other);
                 cx.notify();
@@ -592,6 +682,9 @@ impl BaroGuiView {
                     Some(GuiAction::CycleHudCorner) => {
                         self.reanchor_hud_after_corner_change(window, cx);
                     }
+                    Some(GuiAction::ToggleTheme | GuiAction::SetTheme(_)) => {
+                        self.sync_platform_appearance(window, cx);
+                    }
                     _ => {}
                 }
             }
@@ -627,46 +720,51 @@ impl Focusable for BaroGuiView {
     }
 }
 
+impl BaroGuiView {
+    fn frame_style(&self, peers: &[GuiPeerSummary], window: &Window) -> UiFrameStyle {
+        UiFrameStyle {
+            chrome: self.state.platform_chrome(),
+            metrics: self.state.density.metrics(),
+            opacity: self.state.effective_opacity_for(peers),
+            is_fullscreen: window.is_fullscreen(),
+        }
+    }
+}
+
 impl Render for BaroGuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.state.resolved_palette();
-        let metrics = self.state.density.metrics();
         let peers = self.state.peer_summaries();
-        let opacity = self.state.effective_opacity_for(&peers);
+        let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
         let rail_auto_collapsed = viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
         let filtered_palette = self
             .state
             .sync_rail_viewport_and_palette(rail_auto_collapsed, &peers);
         let hide_rail = self.state.rail_collapsed || rail_auto_collapsed;
-        let inspector_w = metrics
+        let inspector_w = style
+            .metrics
             .inspector_width_px
             .min((viewport_w - 24.0).max(220.0));
 
         let view = self.state.active_view();
         let hud_active = self.is_hud_active();
-        let toolbar = self.render_toolbar(&view, &pal, hud_active, cx);
-        let rail = if hide_rail {
-            None
+        let toolbar = self.render_toolbar(&view, &pal, style, hud_active, cx);
+        let rail = (!hide_rail).then(|| self.render_left_rail(&view, &peers, &pal, style, cx));
+        let workspace = self.render_workspace(&view, &pal, style, cx);
+        let inspector_overlay = viewport_w < INSPECTOR_OVERLAY_WIDTH_PX;
+        let inspector = self.state.inspector_open.then(|| {
+            Self::render_inspector(&view, &pal, inspector_w, inspector_overlay, style, cx)
+        });
+        let (inline_inspector, overlay_inspector) = if inspector_overlay {
+            (None, inspector)
         } else {
-            Some(self.render_left_rail(&view, &peers, &pal, metrics, cx))
-        };
-        let workspace = self.render_workspace(&view, &pal, metrics, cx);
-        let (inline_inspector, overlay_inspector) = if self.state.inspector_open {
-            let overlay = viewport_w < INSPECTOR_OVERLAY_WIDTH_PX;
-            let panel = Self::render_inspector(&view, &pal, inspector_w, overlay, cx);
-            if overlay {
-                (None, Some(panel))
-            } else {
-                (Some(panel), None)
-            }
-        } else {
-            (None, None)
+            (inspector, None)
         };
 
         let in_window_hud = self
             .is_hud_in_window()
-            .then(|| self.render_in_window_hud(&view, &pal, window));
+            .then(|| self.render_in_window_hud(&view, &pal, style.chrome, window));
 
         let mut content = div()
             .relative()
@@ -674,7 +772,6 @@ impl Render for BaroGuiView {
             .size_full()
             .flex()
             .flex_col()
-            .opacity(opacity)
             .child(toolbar)
             .child(
                 div()
@@ -694,6 +791,7 @@ impl Render for BaroGuiView {
         if self.state.palette_open {
             content = content.child(Self::render_palette_modal(
                 &pal,
+                style.chrome,
                 &self.state.palette_query,
                 self.state.palette_selected,
                 &filtered_palette,
@@ -707,7 +805,7 @@ impl Render for BaroGuiView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(pal.bg_canvas)
+            .bg(pal.bg_window)
             .text_color(pal.text_primary)
             .font_features(tabular_features())
             .track_focus(&self.focus_handle)
@@ -742,13 +840,14 @@ impl BaroGuiView {
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
+        chrome: PlatformChrome,
         window: &Window,
     ) -> Div {
         let viewport = window.viewport_size();
         // Exclude the fixed top toolbar so the card stays inside its clipped workspace parent.
         let workspace_size = size(
             viewport.width,
-            (viewport.height - px(TOOLBAR_HEIGHT_PX)).max(px(0.0)),
+            (viewport.height - px(chrome.toolbar_height_px)).max(px(0.0)),
         );
         let (hud_w, hud_h, margin) = in_window_hud_rect(workspace_size);
         let readout = build_hud_readout(view);
@@ -756,7 +855,8 @@ impl BaroGuiView {
             &readout,
             pal,
             size(hud_w, hud_h),
-            self.state.theme_mode.label(),
+            self.state.effective_theme_tag(),
+            px(chrome.hud_radius_px),
             Some("In-window"),
         );
         let holder = div().absolute().w(hud_w).h(hud_h).child(card);
@@ -772,11 +872,13 @@ impl BaroGuiView {
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
+        style: UiFrameStyle,
         hud_active: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = style.chrome;
         let density_label = self.state.density.label();
-        let theme_label = self.state.theme_mode.label();
+        let theme_label = self.state.toolbar_theme_label();
         let health = view
             .evaluated
             .as_ref()
@@ -785,6 +887,7 @@ impl BaroGuiView {
         let rail_auto_collapsed = self.state.is_rail_auto_collapsed();
         let mut left = div()
             .flex_1()
+            .h_full()
             .min_w(px(0.0))
             .overflow_hidden()
             .flex()
@@ -797,6 +900,7 @@ impl BaroGuiView {
                 "Rail b",
                 false,
                 pal,
+                chrome.control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::ToggleRail);
                     cx.notify();
@@ -804,58 +908,76 @@ impl BaroGuiView {
             ));
         }
 
-        div()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px_3()
-            .gap_2()
+        // AppKit handles dragging natively in the transparent titlebar band when `app_owns_titlebar_drag` is false.
+        let title_drag = div()
+            .flex_1()
+            .min_w(px(0.0))
             .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .bg(pal.bg_rail)
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("baro"),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(format!(
+                        "{}  ({})",
+                        view.host_label,
+                        format_peer_status(view.peer_status)
+                    )),
+            );
+
+        div()
+            .h(px(chrome.toolbar_height_px))
+            .overflow_hidden()
+            .bg(pal.bg_rail_surface)
             .border_b_1()
             .border_color(pal.border_hairline)
             .child(
-                left.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("baro"),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_xs()
-                        .text_color(pal.text_secondary)
-                        .child(format!(
-                            "{}  ({})",
-                            view.host_label,
-                            format_peer_status(view.peer_status)
-                        )),
-                ),
+                div()
+                    .size_full()
+                    .px_3()
+                    .when(chrome.unified_titlebar && !style.is_fullscreen, |el| {
+                        el.pl(px(chrome.toolbar_leading_inset_px))
+                    })
+                    .gap_2()
+                    .opacity(style.opacity)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(left.child(title_drag))
+                    .child(Self::render_toolbar_actions(
+                        health,
+                        pal,
+                        chrome.control_radius_px,
+                        (density_label, theme_label),
+                        hud_active,
+                        cx,
+                    )),
             )
-            .child(Self::render_toolbar_actions(
-                health,
-                pal,
-                density_label,
-                theme_label,
-                hud_active,
-                cx,
-            ))
     }
 
     fn render_toolbar_actions(
         health: HealthState,
         pal: &GuiPalette,
-        density_label: &'static str,
-        theme_label: &'static str,
+        control_radius_px: f32,
+        labels: (&'static str, &'static str),
         hud_active: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let (density_label, theme_label) = labels;
         let status_col = pal.status_color(health);
         let palette_shortcut = if cfg!(target_os = "macos") {
             "Cmd+K"
@@ -875,7 +997,7 @@ impl BaroGuiView {
                     .whitespace_nowrap()
                     .px_2()
                     .py(px(3.0))
-                    .rounded(px(5.0))
+                    .rounded(px(control_radius_px))
                     .border_1()
                     .border_color(pal.border_hairline)
                     .flex()
@@ -891,6 +1013,7 @@ impl BaroGuiView {
                 density_label,
                 false,
                 pal,
+                control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::ToggleDensity);
                     cx.notify();
@@ -901,9 +1024,9 @@ impl BaroGuiView {
                 theme_label,
                 false,
                 pal,
-                cx.listener(|this, _, _, cx| {
-                    this.state.apply_action(GuiAction::ToggleTheme);
-                    cx.notify();
+                control_radius_px,
+                cx.listener(|this, _, window, cx| {
+                    this.dispatch_gui_action(GuiAction::ToggleTheme, window, cx);
                 }),
             ))
             .child(toolbar_btn(
@@ -911,6 +1034,7 @@ impl BaroGuiView {
                 "HUD",
                 hud_active,
                 pal,
+                control_radius_px,
                 cx.listener(|this, _, window, cx| {
                     this.toggle_hud_overlay(window, cx);
                 }),
@@ -920,6 +1044,7 @@ impl BaroGuiView {
                 &format!("Commands  {palette_shortcut}"),
                 false,
                 pal,
+                control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_palette_view();
                     cx.notify();
@@ -932,7 +1057,7 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         peers: &[GuiPeerSummary],
         pal: &GuiPalette,
-        metrics: DensityMetrics,
+        style: UiFrameStyle,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_idx = self.state.active_host_index();
@@ -950,6 +1075,7 @@ impl BaroGuiView {
                 peer,
                 peer.host_idx == active_idx,
                 pal,
+                style.chrome,
                 cx,
             ));
         }
@@ -969,60 +1095,68 @@ impl BaroGuiView {
                 active_lens,
                 resolved_lens,
                 pal,
+                style.chrome,
                 cx,
             ));
         }
 
         div()
             .debug_selector(|| String::from("baro-left-rail"))
-            .w(px(metrics.rail_width_px))
+            .w(px(style.metrics.rail_width_px))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .justify_between()
-            .bg(pal.bg_rail)
+            .bg(pal.bg_rail_surface)
             .border_r_1()
             .border_color(pal.border_hairline)
             .p_3()
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .justify_between()
+                    .opacity(style.opacity)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1p5()
-                            .child(section_heading("Hosts", pal))
-                            .child(host_col),
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(section_heading("Hosts", pal))
+                                    .child(host_col),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(section_heading("Lenses", pal))
+                                    .child(lens_col),
+                            ),
                     )
                     .child(
                         div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(pal.border_hairline)
                             .flex()
                             .flex_col()
-                            .gap_1p5()
-                            .child(section_heading("Lenses", pal))
-                            .child(lens_col),
-                    ),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(pal.border_hairline)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(mono_text(
-                        &format!("Ring {retained_frames}/{capacity} frames"),
-                        pal.text_muted,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.text_muted)
-                            .child("Space pause  Enter inspect"),
+                            .gap_1()
+                            .child(mono_text(
+                                &format!("Ring {retained_frames}/{capacity} frames"),
+                                pal.text_muted,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("Space pause  Enter inspect"),
+                            ),
                     ),
             )
     }
@@ -1031,6 +1165,7 @@ impl BaroGuiView {
         peer: &GuiPeerSummary,
         is_active: bool,
         pal: &GuiPalette,
+        chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let host_idx = peer.host_idx;
@@ -1045,9 +1180,10 @@ impl BaroGuiView {
 
         div()
             .id(SharedString::from(format!("rail-host-{host_idx}")))
+            .relative()
             .px_2()
             .py(px(6.0))
-            .rounded(px(5.0))
+            .rounded(px(chrome.row_radius_px))
             .bg(row_bg)
             .hover(|s| s.bg(pal.bg_hover))
             .cursor_pointer()
@@ -1059,8 +1195,12 @@ impl BaroGuiView {
                 this.state.select_host(host_idx);
                 cx.notify();
             }))
+            .when(chrome.fluent_active_indicator && is_active, |el| {
+                el.child(fluent_active_pill(pal.accent, "baro-fluent-active-host"))
+            })
             .child(
                 div()
+                    .debug_selector(move || format!("baro-rail-host-content-{host_idx}"))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1096,6 +1236,7 @@ impl BaroGuiView {
         active_lens: Lens,
         resolved_lens: Lens,
         pal: &GuiPalette,
+        chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (idx, lens, key_label) = spec;
@@ -1109,9 +1250,10 @@ impl BaroGuiView {
 
         div()
             .id(SharedString::from(format!("rail-lens-{idx}")))
+            .relative()
             .px_2()
             .py(px(5.0))
-            .rounded(px(5.0))
+            .rounded(px(chrome.row_radius_px))
             .bg(row_bg)
             .hover(|s| s.bg(pal.bg_hover))
             .cursor_pointer()
@@ -1123,8 +1265,12 @@ impl BaroGuiView {
                 this.state.set_lens(lens);
                 cx.notify();
             }))
+            .when(chrome.fluent_active_indicator && selected, |el| {
+                el.child(fluent_active_pill(pal.accent, "baro-fluent-active-lens"))
+            })
             .child(
                 div()
+                    .debug_selector(move || format!("baro-rail-lens-content-{idx}"))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1143,7 +1289,7 @@ impl BaroGuiView {
                     .child(div().text_xs().child(lens.label())),
             )
             .when(auto_target, |el| {
-                el.child(div().text_xs().text_color(pal.accent).child("Active"))
+                el.child(div().text_xs().text_color(pal.accent_text).child("Active"))
             })
     }
 
@@ -1151,11 +1297,11 @@ impl BaroGuiView {
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        metrics: DensityMetrics,
+        style: UiFrameStyle,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let pad_x = px(metrics.section_pad_x);
-        let pad_y = px(metrics.section_pad_y);
+    ) -> Div {
+        let pad_x = px(style.metrics.section_pad_x);
+        let pad_y = px(style.metrics.section_pad_y);
 
         let mut col = div()
             .id("workspace-scroll")
@@ -1164,6 +1310,7 @@ impl BaroGuiView {
             .flex_col()
             .min_w(px(0.0))
             .overflow_y_scroll()
+            .opacity(style.opacity)
             .child(self.render_host_header(view, pal, pad_x, pad_y));
 
         if let Some(err) = view.last_poll_error {
@@ -1193,12 +1340,12 @@ impl BaroGuiView {
             ));
         }
 
-        col = col.child(self.render_ribbon_section(view, pal, metrics, cx));
+        col = col.child(self.render_ribbon_section(view, pal, style, cx));
 
         if let (Some(snap), Some(ev)) = (view.snapshot, view.evaluated.as_ref()) {
             col = col
-                .child(render_subsystems_section(snap, ev, pal, metrics))
-                .child(self.render_workloads_section(view, ev, pal, metrics, cx));
+                .child(render_subsystems_section(snap, ev, pal, style.metrics))
+                .child(self.render_workloads_section(view, ev, pal, style.metrics, cx));
         } else {
             col = col.child(
                 div()
@@ -1214,7 +1361,14 @@ impl BaroGuiView {
             );
         }
 
-        col
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(pal.bg_canvas)
+            .child(col)
     }
 
     fn render_host_header(
@@ -1358,11 +1512,11 @@ impl BaroGuiView {
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        metrics: DensityMetrics,
+        style: UiFrameStyle,
         cx: &mut Context<Self>,
     ) -> Div {
-        let pad_x = px(metrics.section_pad_x);
-        let pad_y = px(metrics.section_pad_y);
+        let pad_x = px(style.metrics.section_pad_x);
+        let pad_y = px(style.metrics.section_pad_y);
         let ribbon = &view.ribbon;
         let has_spike = self.state.has_pressure_spike();
         let hit_bounds = Rc::clone(&self.ribbon_bounds);
@@ -1412,7 +1566,7 @@ impl BaroGuiView {
                 track,
                 ribbon.cursor_ratio,
                 pal,
-                metrics.ribbon_track_height_px,
+                style.metrics.ribbon_track_height_px,
             ));
         }
 
@@ -1424,7 +1578,13 @@ impl BaroGuiView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Self::render_ribbon_header(ribbon, has_spike, pal, cx))
+            .child(Self::render_ribbon_header(
+                ribbon,
+                has_spike,
+                pal,
+                style.chrome.control_radius_px,
+                cx,
+            ))
             .child(tracks_box)
     }
 
@@ -1432,6 +1592,7 @@ impl BaroGuiView {
         ribbon: &RibbonSnapshot,
         has_spike: bool,
         pal: &GuiPalette,
+        control_radius_px: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -1475,7 +1636,7 @@ impl BaroGuiView {
                             .text_color(if ribbon.is_live {
                                 pal.text_secondary
                             } else {
-                                pal.accent
+                                pal.accent_text
                             })
                             .child(ribbon.offset_label.clone()),
                     )
@@ -1485,6 +1646,7 @@ impl BaroGuiView {
                             "Peak spike",
                             false,
                             pal,
+                            control_radius_px,
                             cx.listener(|this, _, _, cx| {
                                 this.state.jump_to_peak_spike();
                                 cx.notify();
@@ -1496,6 +1658,7 @@ impl BaroGuiView {
                         if ribbon.is_live { "Pause" } else { "Live" },
                         false,
                         pal,
+                        control_radius_px,
                         cx.listener(|this, _, _, cx| {
                             this.state.toggle_pause();
                             cx.notify();
@@ -1709,7 +1872,11 @@ impl BaroGuiView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if frozen { pal.accent } else { pal.text_muted })
+                            .text_color(if frozen {
+                                pal.accent_text
+                            } else {
+                                pal.text_muted
+                            })
                             .child(if frozen {
                                 "Order frozen"
                             } else {
@@ -1833,6 +2000,7 @@ impl BaroGuiView {
         pal: &GuiPalette,
         width_px: f32,
         overlay: bool,
+        style: UiFrameStyle,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(selected) = view.selected_workload else {
@@ -1869,39 +2037,53 @@ impl BaroGuiView {
             .border_l_1()
             .border_color(pal.border_hairline)
             .p_3()
-            .gap_3()
-            .child(Self::render_inspector_header(selected, pal, cx))
             .child(
                 div()
+                    .flex_1()
+                    .min_h(px(0.0))
                     .flex()
-                    .flex_row()
-                    .justify_between()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(pal.border_hairline)
-                    .child(mono_text(
-                        &format!("{} procs", selected.group.proc_count),
-                        pal.text_secondary,
+                    .flex_col()
+                    .gap_3()
+                    .opacity(style.opacity)
+                    .child(Self::render_inspector_header(
+                        selected,
+                        pal,
+                        style.chrome.control_radius_px,
+                        cx,
                     ))
-                    .child(mono_text(
-                        &format!("{:.0}% CPU", selected.group.cpu_pct.value()),
-                        pal.text_primary,
-                    ))
-                    .child(mono_text(
-                        &selected.group.rss.format_compact(),
-                        pal.text_primary,
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(pal.border_hairline)
+                            .child(mono_text(
+                                &format!("{} procs", selected.group.proc_count),
+                                pal.text_secondary,
+                            ))
+                            .child(mono_text(
+                                &format!("{:.0}% CPU", selected.group.cpu_pct.value()),
+                                pal.text_primary,
+                            ))
+                            .child(mono_text(
+                                &selected.group.rss.format_compact(),
+                                pal.text_primary,
+                            )),
+                    )
+                    .child(section_heading("Process tree", pal))
+                    .child(Self::render_inspector_process_tree(
+                        &selected.group.members,
+                        pal,
                     )),
             )
-            .child(section_heading("Process tree", pal))
-            .child(Self::render_inspector_process_tree(
-                &selected.group.members,
-                pal,
-            ))
     }
 
     fn render_inspector_header(
         selected: &StabilizedWorkload,
         pal: &GuiPalette,
+        control_radius_px: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -1939,6 +2121,7 @@ impl BaroGuiView {
                 "Close",
                 false,
                 pal,
+                control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::CloseInspector);
                     cx.notify();
@@ -2002,6 +2185,7 @@ impl BaroGuiView {
 
     fn render_palette_modal(
         pal: &GuiPalette,
+        chrome: PlatformChrome,
         query: &str,
         selected_idx: usize,
         commands: &[crate::actions::CommandEntry],
@@ -2034,6 +2218,7 @@ impl BaroGuiView {
                     cmd,
                     idx == selected_idx,
                     pal,
+                    chrome.row_radius_px,
                     cx,
                 ));
             }
@@ -2054,7 +2239,7 @@ impl BaroGuiView {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x080A_0C90))
+            .bg(pal.backdrop_scrim)
             .flex()
             .items_start()
             .justify_center()
@@ -2073,7 +2258,7 @@ impl BaroGuiView {
                     .debug_selector(|| String::from("baro-palette-dialog"))
                     .w_full()
                     .max_w(px(520.0))
-                    .rounded(px(8.0))
+                    .rounded(px(chrome.modal_radius_px))
                     .border_1()
                     .border_color(pal.border_strong)
                     .bg(pal.bg_rail)
@@ -2087,6 +2272,7 @@ impl BaroGuiView {
                         &input_text,
                         input_color,
                         pal,
+                        chrome.control_radius_px,
                         cx,
                     ))
                     .child(items_col),
@@ -2097,6 +2283,7 @@ impl BaroGuiView {
         input_text: &str,
         input_color: Hsla,
         pal: &GuiPalette,
+        control_radius_px: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -2123,6 +2310,7 @@ impl BaroGuiView {
                 "Esc",
                 false,
                 pal,
+                control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.close_palette_view();
                     cx.notify();
@@ -2135,6 +2323,7 @@ impl BaroGuiView {
         cmd: &crate::actions::CommandEntry,
         is_sel: bool,
         pal: &GuiPalette,
+        row_radius_px: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let action = cmd.action;
@@ -2149,7 +2338,7 @@ impl BaroGuiView {
             .debug_selector(move || format!("baro-palette-item-{idx}"))
             .px_3()
             .py_1p5()
-            .rounded(px(5.0))
+            .rounded(px(row_radius_px))
             .bg(bg)
             .hover(|s| s.bg(pal.bg_hover))
             .cursor_pointer()
@@ -2556,6 +2745,7 @@ fn toolbar_btn(
     label: &str,
     active: bool,
     pal: &GuiPalette,
+    radius_px: f32,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -2565,7 +2755,7 @@ fn toolbar_btn(
         .whitespace_nowrap()
         .px_2()
         .py(px(3.0))
-        .rounded(px(5.0))
+        .rounded(px(radius_px))
         .border_1()
         .border_color(if active {
             pal.accent
@@ -2581,7 +2771,7 @@ fn toolbar_btn(
         .cursor_pointer()
         .text_xs()
         .text_color(if active {
-            pal.accent
+            pal.accent_text
         } else {
             pal.text_secondary
         })
@@ -2603,6 +2793,24 @@ pub(crate) fn dot_badge(color: Hsla) -> Div {
         .rounded(px(3.0))
         .bg(color)
         .flex_shrink_0()
+}
+
+fn fluent_active_pill(color: Hsla, selector: &'static str) -> Div {
+    div()
+        .absolute()
+        .left(px(0.0))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .debug_selector(move || selector.to_string())
+                .w(px(3.0))
+                .h(px(14.0))
+                .rounded(px(1.5))
+                .bg(color),
+        )
 }
 
 fn mono_text(text: &str, color: Hsla) -> Div {

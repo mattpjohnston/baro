@@ -1,6 +1,7 @@
 use baro_core::types::Lens;
 
 use crate::state::GuiPeerSummary;
+use crate::theme::GuiThemeMode;
 
 gpui::actions!(
     baro_gui,
@@ -17,6 +18,7 @@ pub enum GuiAction {
     JumpToPeakSpike,
     ReturnToLive,
     ToggleTheme,
+    SetTheme(GuiThemeMode),
     ToggleDensity,
     CloseInspector,
     TogglePalette,
@@ -83,7 +85,7 @@ pub fn build_palette_commands(
     active_spike_available: bool,
     is_live: bool,
 ) -> Vec<CommandEntry> {
-    let mut entries = Vec::with_capacity(peers.len() + 10);
+    let mut entries = Vec::with_capacity(peers.len() + 13);
     for peer in peers {
         entries.push(CommandEntry {
             group: "Host",
@@ -131,6 +133,11 @@ pub fn build_palette_commands(
         });
     }
 
+    push_static_palette_commands(&mut entries);
+    entries
+}
+
+fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
     let hud_shortcut = if cfg!(target_os = "macos") {
         "Cmd+Shift+O"
     } else {
@@ -151,9 +158,27 @@ pub fn build_palette_commands(
         ),
         (
             "Appearance",
-            "Toggle Dark / Daylight theme",
+            "Cycle theme (Native / Dark / Daylight)",
             "t",
             GuiAction::ToggleTheme,
+        ),
+        (
+            "Appearance",
+            "Theme: OS Native (auto light/dark)",
+            "",
+            GuiAction::SetTheme(GuiThemeMode::Native),
+        ),
+        (
+            "Appearance",
+            "Theme: Baro Dark Instrument",
+            "",
+            GuiAction::SetTheme(GuiThemeMode::Dark),
+        ),
+        (
+            "Appearance",
+            "Theme: Baro Daylight",
+            "",
+            GuiAction::SetTheme(GuiThemeMode::Daylight),
         ),
         (
             "Appearance",
@@ -175,8 +200,6 @@ pub fn build_palette_commands(
             action,
         });
     }
-
-    entries
 }
 
 /// Filters palette commands by whitespace-separated case-insensitive query tokens.

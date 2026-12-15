@@ -1,7 +1,7 @@
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::evaluate;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::theme::parse_ghostty_theme_tokens;
+use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
     AttentionBucket, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
 };
@@ -14,10 +14,15 @@ use baro_gui::hud::{
 };
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::GuiState;
-use baro_gui::theme::{Density, GuiPalette, GuiThemeMode};
+use baro_gui::theme::{
+    Density, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
+    main_window_titlebar_options, wcag_contrast_ratio,
+};
 use baro_gui::view::{build_subsystem_rows, demo_multi_host_collectors, preseed_demo_multi};
 use barod::client::PeerUpdate;
-use gpui::{Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, point, px, size};
+use gpui::{
+    Bounds, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind, point, px, size,
+};
 
 #[test]
 fn multi_host_peer_updates_and_fast_host_switching_isolate_scrub_state() {
@@ -205,8 +210,6 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
         palette = 4 = #7aa2f7\n\
     ";
     let tokens = parse_ghostty_theme_tokens(ghostty).expect("ghostty tokens");
-    let pal = GuiPalette::from_tokens(&tokens);
-    assert_ne!(pal.bg_canvas, pal.accent);
 
     let mut state = GuiState::with_peers(
         slots,
@@ -215,6 +218,8 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
         Density::Comfortable,
         Some(tokens),
     );
+    let pal = state.resolved_palette();
+    assert_ne!(pal.bg_canvas, pal.accent);
     preseed_demo_multi(&mut state, &mut sims, 10);
 
     state.open_palette();
@@ -236,7 +241,17 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
 
     state.apply_action(GuiAction::ToggleTheme);
     assert!(state.custom_tokens.is_none());
+    assert_eq!(state.theme_mode, GuiThemeMode::Native);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Dark);
+
+    state.apply_action(GuiAction::ToggleTheme);
     assert_eq!(state.theme_mode, GuiThemeMode::Daylight);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.custom_tokens, Some(tokens));
+    assert_eq!(state.effective_theme_tag(), "Custom");
 
     // Palette query is capped at 64 characters without panicking on multi-byte UTF-8.
     state.set_palette_query("é".repeat(80));
@@ -988,5 +1003,274 @@ fn hud_open_outcome_transitions_cover_desktop_and_headless() {
     assert_eq!(
         resolve_hud_open_outcome(OverlayBackendKind::HeadlessPopUp, Err(false)),
         HudOpenResolution::StayClosed
+    );
+}
+
+#[test]
+fn native_platform_contrast_holds_across_composited_surfaces() {
+    let blend_pct = |bg: Rgb, fg: Rgb, num: u16| {
+        let keep = 100_u16.saturating_sub(num);
+        let mix = |a: u8, b: u8| -> u8 {
+            let value = (u16::from(a) * keep + u16::from(b) * num + 50) / 100;
+            u8::try_from(value.min(255)).unwrap_or(255)
+        };
+        Rgb::new(mix(bg.r, fg.r), mix(bg.g, fg.g), mix(bg.b, fg.b))
+    };
+    let worst_rail_bg = |tokens: &BaroThemeTokens, chrome: PlatformChrome| {
+        if matches!(chrome.window_background, WindowBackgroundAppearance::Opaque)
+            || chrome.rail_alpha >= 1.0
+        {
+            return tokens.bg_rail;
+        }
+        let target = ((1.0 - chrome.rail_alpha.clamp(0.0, 1.0)) * 100.0).round();
+        let bleed = (0_u16..=100)
+            .find(|&pct| f32::from(pct) >= target)
+            .unwrap_or(100);
+        let worst = if tokens.bg_rail.is_light() {
+            Rgb::new(0x00, 0x00, 0x00)
+        } else {
+            Rgb::new(0xFF, 0xFF, 0xFF)
+        };
+        blend_pct(tokens.bg_rail, worst, bleed)
+    };
+    let assert_accent_contrast = |tokens: &BaroThemeTokens, chrome: PlatformChrome| {
+        let text = accent_text_rgb(tokens, chrome);
+        let comp_rail = worst_rail_bg(tokens, chrome);
+        for surface in [
+            tokens.bg_rail,
+            tokens.bg_canvas,
+            blend_pct(tokens.bg_rail, tokens.accent, 14),
+            blend_pct(tokens.bg_canvas, tokens.accent, 14),
+            comp_rail,
+            blend_pct(comp_rail, tokens.accent, 14),
+        ] {
+            assert!(wcag_contrast_ratio(text, surface) >= 4.5);
+        }
+    };
+
+    let mac_native = PlatformChrome::for_mode(TargetOs::MacOs, GuiThemeMode::Native, false, false);
+    let win_mica = PlatformChrome::for_mode(TargetOs::Windows, GuiThemeMode::Native, false, true);
+    let win_no_mica =
+        PlatformChrome::for_mode(TargetOs::Windows, GuiThemeMode::Native, false, false);
+    let linux_native = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Native, false, true);
+    let opaque_dark = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Dark, false, false);
+    let opaque_light =
+        PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Daylight, false, false);
+
+    for (os, chrome) in [
+        (TargetOs::MacOs, mac_native),
+        (TargetOs::Windows, win_mica),
+        (TargetOs::Windows, win_no_mica),
+        (TargetOs::Linux, linux_native),
+    ] {
+        let dark = GuiThemeMode::Native.tokens_for(os, SystemAppearance::Dark);
+        let light = GuiThemeMode::Native.tokens_for(os, SystemAppearance::Light);
+        assert_accent_contrast(&dark, chrome);
+        assert_accent_contrast(&light, chrome);
+        if os == TargetOs::MacOs {
+            assert!(
+                wcag_contrast_ratio(dark.text_secondary, worst_rail_bg(&dark, mac_native)) >= 4.5
+            );
+            assert!(
+                wcag_contrast_ratio(light.text_secondary, worst_rail_bg(&light, mac_native)) >= 4.5
+            );
+        }
+    }
+    assert_accent_contrast(&BaroThemeTokens::DARK, opaque_dark);
+    assert_accent_contrast(&BaroThemeTokens::DAYLIGHT, opaque_light);
+}
+
+#[test]
+fn native_platform_themes_resolve_per_os_palettes_and_chrome() {
+    assert_eq!(
+        SystemAppearance::from_window_appearance(WindowAppearance::VibrantLight),
+        SystemAppearance::Light
+    );
+    assert_eq!(
+        SystemAppearance::from_window_appearance(WindowAppearance::VibrantDark),
+        SystemAppearance::Dark
+    );
+
+    let mac_native = PlatformChrome::for_mode(TargetOs::MacOs, GuiThemeMode::Native, false, false);
+    let win_mica = PlatformChrome::for_mode(TargetOs::Windows, GuiThemeMode::Native, false, true);
+    let win_no_mica =
+        PlatformChrome::for_mode(TargetOs::Windows, GuiThemeMode::Native, false, false);
+    let linux_native = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Native, false, true);
+
+    let mut dark_accents = Vec::new();
+    let mut light_accents = Vec::new();
+    for os in [TargetOs::MacOs, TargetOs::Windows, TargetOs::Linux] {
+        let dark = GuiThemeMode::Native.tokens_for(os, SystemAppearance::Dark);
+        let light = GuiThemeMode::Native.tokens_for(os, SystemAppearance::Light);
+        assert!(!dark.bg_canvas.is_light());
+        assert!(light.bg_canvas.is_light());
+        dark_accents.push(dark.accent);
+        light_accents.push(light.accent);
+        assert_eq!(
+            GuiThemeMode::Dark.tokens_for(os, SystemAppearance::Light),
+            BaroThemeTokens::DARK
+        );
+        assert_eq!(
+            GuiThemeMode::Daylight.tokens_for(os, SystemAppearance::Dark),
+            BaroThemeTokens::DAYLIGHT
+        );
+    }
+    assert_ne!(dark_accents.first(), dark_accents.get(1));
+    assert_ne!(dark_accents.get(1), dark_accents.get(2));
+    assert_ne!(dark_accents.first(), dark_accents.get(2));
+    assert_ne!(light_accents.first(), light_accents.get(1));
+    assert_ne!(light_accents.get(1), light_accents.get(2));
+
+    assert_eq!(
+        mac_native.window_background,
+        WindowBackgroundAppearance::Blurred
+    );
+    assert!(mac_native.unified_titlebar);
+    assert!((mac_native.toolbar_leading_inset_px - 78.0).abs() < 0.01);
+    assert!((mac_native.rail_alpha - 0.92).abs() < 0.01);
+    assert!(!mac_native.fluent_active_indicator);
+
+    assert_eq!(
+        win_mica.window_background,
+        WindowBackgroundAppearance::MicaBackdrop
+    );
+    assert!(!win_mica.unified_titlebar);
+    assert!(win_mica.fluent_active_indicator);
+    assert!((win_mica.rail_alpha - 0.85).abs() < 0.01);
+
+    assert_eq!(
+        win_no_mica.window_background,
+        WindowBackgroundAppearance::Opaque
+    );
+    assert!(win_no_mica.fluent_active_indicator);
+    assert!((win_no_mica.rail_alpha - 1.0).abs() < 0.01);
+
+    assert_eq!(
+        linux_native.window_background,
+        WindowBackgroundAppearance::Opaque
+    );
+    assert!(!linux_native.fluent_active_indicator);
+
+    let mac_dark = PlatformChrome::for_mode(TargetOs::MacOs, GuiThemeMode::Dark, false, false);
+    assert_eq!(
+        mac_dark.window_background,
+        WindowBackgroundAppearance::Opaque
+    );
+    assert!(mac_dark.unified_titlebar);
+    assert!((mac_dark.toolbar_leading_inset_px - 78.0).abs() < 0.01);
+    let mac_custom = PlatformChrome::for_mode(TargetOs::MacOs, GuiThemeMode::Native, true, false);
+    assert_eq!(
+        mac_custom.window_background,
+        WindowBackgroundAppearance::Opaque
+    );
+
+    let mac_tb = main_window_titlebar_options(TargetOs::MacOs);
+    assert!(mac_tb.appears_transparent);
+    assert!(mac_tb.traffic_light_position.is_some());
+    for non_mac in [TargetOs::Windows, TargetOs::Linux] {
+        let tb = main_window_titlebar_options(non_mac);
+        assert!(!tb.appears_transparent);
+        assert!(tb.traffic_light_position.is_none());
+    }
+}
+
+#[test]
+fn native_theme_state_cycles_desires_appearance_and_syncs_guard() {
+    let mut state = GuiState::new(GuiThemeMode::Native, Density::Comfortable);
+    assert_eq!(state.toolbar_theme_label(), "Native");
+    assert_eq!(state.effective_theme_tag(), "Native-Dark");
+    assert_eq!(state.desired_app_appearance(), None);
+
+    assert!(state.sync_os_appearance(SystemAppearance::Light));
+    assert_eq!(state.effective_theme_tag(), "Native-Light");
+    assert_eq!(state.desired_app_appearance(), None);
+
+    state.set_target_os(TargetOs::MacOs);
+    let mac_pal = state.resolved_palette();
+    assert_eq!(mac_pal.bg_window, gpui::transparent_black());
+    assert!(mac_pal.bg_rail_surface.a < 0.99);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Dark);
+    assert_eq!(state.desired_app_appearance(), Some(WindowAppearance::Dark));
+    assert_eq!(state.effective_theme_tag(), "Dark");
+    // Observer guard must ignore OS appearance flips while an explicit preset is active.
+    assert!(!state.sync_os_appearance(SystemAppearance::Dark));
+    assert_eq!(state.system_appearance, SystemAppearance::Light);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Daylight);
+    assert_eq!(
+        state.desired_app_appearance(),
+        Some(WindowAppearance::Light)
+    );
+    assert!(!state.sync_os_appearance(SystemAppearance::Dark));
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Native);
+    assert_eq!(state.desired_app_appearance(), None);
+    assert!(state.sync_os_appearance(SystemAppearance::Dark));
+    assert_eq!(state.effective_theme_tag(), "Native-Dark");
+
+    state.apply_action(GuiAction::SetTheme(GuiThemeMode::Daylight));
+    assert_eq!(state.theme_mode, GuiThemeMode::Daylight);
+    state.apply_action(GuiAction::SetTheme(GuiThemeMode::Native));
+    assert_eq!(state.theme_mode, GuiThemeMode::Native);
+}
+
+#[test]
+fn custom_ghostty_theme_with_native_mode_cycles_cleanly() {
+    let light_tokens = parse_ghostty_theme_tokens(
+        "background = #f5f7fa\nforeground = #1d2026\npalette = 4 = #0969da\n",
+    )
+    .expect("light ghostty");
+    let dark_tokens = parse_ghostty_theme_tokens(
+        "background = #1a1b26\nforeground = #c0caf5\npalette = 4 = #7aa2f7\n",
+    )
+    .expect("dark ghostty");
+    let slots = vec![(HostId::new("linux-ml").expect("id"), PeerStatus::Local)];
+
+    let mut state = GuiState::with_peers(
+        slots.clone(),
+        0,
+        GuiThemeMode::Native,
+        Density::Comfortable,
+        Some(light_tokens),
+    );
+    assert_eq!(state.toolbar_theme_label(), "Custom");
+    assert_eq!(state.effective_theme_tag(), "Custom");
+    assert_eq!(
+        state.desired_app_appearance(),
+        Some(WindowAppearance::Light)
+    );
+    assert!(!state.sync_os_appearance(SystemAppearance::Dark));
+
+    // From `--theme native --theme-file`, pressing `t` steps Custom -> Native -> Dark -> Daylight -> Custom.
+    state.apply_action(GuiAction::ToggleTheme);
+    assert!(state.custom_tokens.is_none());
+    assert_eq!(state.theme_mode, GuiThemeMode::Native);
+    assert_eq!(state.desired_app_appearance(), None);
+    assert!(state.sync_os_appearance(SystemAppearance::Light));
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Dark);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.theme_mode, GuiThemeMode::Daylight);
+
+    state.apply_action(GuiAction::ToggleTheme);
+    assert_eq!(state.custom_tokens, Some(light_tokens));
+    assert_eq!(state.effective_theme_tag(), "Custom");
+
+    let dark_state = GuiState::with_peers(
+        slots,
+        0,
+        GuiThemeMode::Native,
+        Density::Comfortable,
+        Some(dark_tokens),
+    );
+    assert_eq!(
+        dark_state.desired_app_appearance(),
+        Some(WindowAppearance::Dark)
     );
 }

@@ -11,7 +11,7 @@ use baro_core::types::HostId;
 use baro_gui::actions::{CloseWindow, CycleHudCorner, QuitApp, ToggleHudOverlay};
 use baro_gui::hud::HudCorner;
 use baro_gui::state::GuiState;
-use baro_gui::theme::{Density, GuiThemeMode};
+use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
@@ -21,8 +21,7 @@ use barod::client::{
 };
 use clap::{Parser, ValueEnum};
 use gpui::{
-    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, px, size,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -72,8 +71,8 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
     demo_scenario: CliScenario,
 
-    /// Built-in color theme (`dark` or `daylight`).
-    #[arg(long, value_enum, default_value_t = GuiThemeMode::Dark)]
+    /// Color theme (`native`, `dark`, or `daylight`).
+    #[arg(long, value_enum, default_value_t = GuiThemeMode::Native)]
     theme: GuiThemeMode,
 
     /// Optional Ghostty color theme file overriding `--theme`.
@@ -321,15 +320,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(plan) = plan_opt.take() else {
             return;
         };
+        let target_os = plan.state.target_os();
+        let init_bg = plan.state.platform_chrome().window_background;
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(gpui::SharedString::from("Baro")),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
+                window_background: init_bg,
+                titlebar: Some(main_window_titlebar_options(target_os)),
                 focus: true,
                 ..Default::default()
             },
@@ -480,5 +478,19 @@ mod tests {
         assert!(cli.hud);
         let plan = build_launch_plan(&cli, &registry, None).expect("hud plan");
         assert_eq!(plan.state.hud_corner, HudCorner::BottomLeft);
+    }
+
+    #[test]
+    fn default_cli_theme_is_native_and_flags_override() {
+        let default_cli = Cli::try_parse_from(["baro-gui", "--demo"]).expect("default cli");
+        assert_eq!(default_cli.theme, GuiThemeMode::Native);
+
+        let dark_cli =
+            Cli::try_parse_from(["baro-gui", "--demo", "--theme", "dark"]).expect("dark cli");
+        assert_eq!(dark_cli.theme, GuiThemeMode::Dark);
+
+        let daylight_cli = Cli::try_parse_from(["baro-gui", "--demo", "--theme", "daylight"])
+            .expect("daylight cli");
+        assert_eq!(daylight_cli.theme, GuiThemeMode::Daylight);
     }
 }

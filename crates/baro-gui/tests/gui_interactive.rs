@@ -11,15 +11,15 @@ use baro_gui::hud::{
     HudCorner, HudOverlayConfig, HudOverlayView, OverlayBackendKind, OverlayClickThrough,
 };
 use baro_gui::state::GuiState;
-use baro_gui::theme::{Density, GuiThemeMode};
+use baro_gui::theme::{Density, GuiThemeMode, SystemAppearance, TargetOs};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
 use barod::client::PeerUpdate;
 use gpui::{
     AppContext as _, Bounds, Context, Entity, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
-    MouseButton, Pixels, Point, Render, Size, TestAppContext, VisualTestContext, Window, div,
-    point, prelude::*, px, size,
+    MouseButton, Pixels, Point, Render, Size, TestAppContext, VisualTestContext, Window,
+    WindowBackgroundAppearance, div, point, prelude::*, px, size,
 };
 
 fn open_window_with_state(
@@ -1066,4 +1066,255 @@ fn hud_compositor_loss_fallback_checks_window_id_and_removes_single_window() {
     assert!(hud_handle.read_with(&vcx.cx, |_, _| ()).is_err());
     assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
     assert!(vcx.debug_bounds("baro-hud-root").is_some());
+}
+
+#[test]
+fn native_theme_syncs_appearance_cycles_and_updates_hud() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state =
+        GuiState::with_peers(slots, 0, GuiThemeMode::Native, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 15);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: std::time::Instant::now(),
+    };
+    let (view, mut vcx) =
+        open_window_with_state(state, source, size(px(1280.0), px(820.0))).expect("native view");
+
+    // `TestWindow` starts with `WindowAppearance::Light`, syncing `Native` -> `Native-Light`.
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.theme_mode,
+            v.state.system_appearance,
+            v.state.effective_theme_tag()
+        )),
+        (
+            GuiThemeMode::Native,
+            SystemAppearance::Light,
+            "Native-Light"
+        )
+    );
+    let light_canvas = vcx.read_entity(&view, |v, _| v.state.resolved_palette().bg_canvas);
+
+    vcx.simulate_keystrokes("ctrl-shift-o");
+    let hud_handle = vcx
+        .read_entity(&view, |v, _| v.hud_window_handle())
+        .expect("hud window");
+    let mut hud_vcx = VisualTestContext::from_window(hud_handle.into(), &vcx.cx);
+    hud_vcx.refresh().expect("refresh light native hud");
+    hud_vcx.run_until_parked();
+    assert!(
+        hud_vcx
+            .debug_bounds("baro-hud-theme-Native-Light")
+            .is_some()
+    );
+
+    // Simulated system appearance flip (using `set_system_appearance`, as `TestWindow` is `pub(crate)` in GPUI 0.3) updates main palette and detached HUD tag to `Native-Dark`.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.set_system_appearance(SystemAppearance::Dark);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    hud_vcx.refresh().expect("refresh dark native hud");
+    hud_vcx.run_until_parked();
+    let dark_canvas = vcx.read_entity(&view, |v, _| v.state.resolved_palette().bg_canvas);
+    assert_ne!(light_canvas, dark_canvas);
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Native-Dark").is_some());
+
+    // `t` cycles Native -> Dark -> Daylight -> Native (re-syncing Light window appearance).
+    vcx.simulate_keystrokes("t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.theme_mode),
+        GuiThemeMode::Dark
+    );
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Dark").is_some());
+
+    vcx.simulate_keystrokes("t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.theme_mode),
+        GuiThemeMode::Daylight
+    );
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Daylight").is_some());
+
+    vcx.simulate_keystrokes("t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.effective_theme_tag()),
+        "Native-Light"
+    );
+    assert!(
+        hud_vcx
+            .debug_bounds("baro-hud-theme-Native-Light")
+            .is_some()
+    );
+
+    // Command Palette direct theme actions update main state and detached HUD cleanly.
+    vcx.simulate_keystrokes("ctrl-k t h e m e space b a r o space d a r k enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.theme_mode),
+        GuiThemeMode::Dark
+    );
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Dark").is_some());
+
+    vcx.simulate_keystrokes("ctrl-k t h e m e space o s space n a t i v e enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.effective_theme_tag()),
+        "Native-Light"
+    );
+    assert!(
+        hud_vcx
+            .debug_bounds("baro-hud-theme-Native-Light")
+            .is_some()
+    );
+
+    cleanup_window(vcx);
+}
+
+#[test]
+fn macos_unified_titlebar_and_backdrop_transition_preserve_controls() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state =
+        GuiState::with_peers(slots, 0, GuiThemeMode::Native, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 15);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: std::time::Instant::now(),
+    };
+    let (view, mut vcx) =
+        open_window_with_state(state, source, size(px(1280.0), px(820.0))).expect("mac view");
+
+    // Simulate macOS platform chrome and re-apply `Native` through Command Palette.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.set_target_os(TargetOs::MacOs);
+            cx.notify();
+        });
+    });
+    vcx.simulate_keystrokes("ctrl-k t h e m e space o s space n a t i v e enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_window_background()),
+        WindowBackgroundAppearance::Blurred
+    );
+    let rail_native = vcx
+        .debug_bounds("toggle-rail-btn")
+        .expect("rail btn native");
+    assert!(rail_native.origin.x >= px(78.0));
+
+    // AppKit handles dragging natively; toolbar controls right after the 78px inset stay clickable.
+    vcx.simulate_click(rail_native.center(), Modifiers::none());
+    assert!(vcx.read_entity(&view, |v, _| v.state.rail_collapsed));
+    vcx.simulate_click(rail_native.center(), Modifiers::none());
+    assert!(!vcx.read_entity(&view, |v, _| v.state.rail_collapsed));
+
+    // Cycling `Native -> Dark -> Daylight -> Native` updates window background and retains the 78px inset.
+    let theme_btn = vcx.debug_bounds("toggle-theme-btn").expect("theme button");
+    vcx.simulate_click(theme_btn.center(), Modifiers::none());
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.theme_mode,
+            v.active_window_background()
+        )),
+        (GuiThemeMode::Dark, WindowBackgroundAppearance::Opaque)
+    );
+    let rail_dark = vcx.debug_bounds("toggle-rail-btn").expect("rail btn dark");
+    assert!(rail_dark.origin.x >= px(78.0));
+
+    vcx.simulate_keystrokes("t t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.theme_mode,
+            v.active_window_background()
+        )),
+        (GuiThemeMode::Native, WindowBackgroundAppearance::Blurred)
+    );
+
+    cleanup_window(vcx);
+}
+
+#[test]
+fn windows_fluent_chrome_and_mica_guard_align_rows_cleanly() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state =
+        GuiState::with_peers(slots, 0, GuiThemeMode::Native, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 15);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: std::time::Instant::now(),
+    };
+    let (view, mut vcx) =
+        open_window_with_state(state, source, size(px(1280.0), px(820.0))).expect("win view");
+
+    // Pre-22621 / disabled DirectComposition falls back to `Opaque` while keeping Fluent geometry.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.set_target_os(TargetOs::Windows);
+            gui.state.set_windows_mica_supported(false);
+            cx.notify();
+        });
+    });
+    vcx.simulate_keystrokes("ctrl-k t h e m e space o s space n a t i v e enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_window_background()),
+        WindowBackgroundAppearance::Opaque
+    );
+
+    // Build 22621+ enables `MicaBackdrop` on Native and drops back to `Opaque` in `Dark`.
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| gui.state.set_windows_mica_supported(true));
+    });
+    vcx.simulate_keystrokes("t");
+    vcx.simulate_keystrokes("ctrl-k t h e m e space o s space n a t i v e enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_window_background()),
+        WindowBackgroundAppearance::MicaBackdrop
+    );
+
+    let rail = vcx.debug_bounds("baro-left-rail").expect("left rail");
+    let host_pill = vcx
+        .debug_bounds("baro-fluent-active-host")
+        .expect("fluent host pill");
+    let lens_pill = vcx
+        .debug_bounds("baro-fluent-active-lens")
+        .expect("fluent lens pill");
+    assert!((host_pill.origin.x - (rail.origin.x + px(12.0))).abs() < px(0.5));
+    assert!((lens_pill.origin.x - (rail.origin.x + px(12.0))).abs() < px(0.5));
+    assert!((host_pill.size.width - px(3.0)).abs() < px(0.5));
+    assert!((host_pill.size.height - px(14.0)).abs() < px(0.5));
+
+    let active_host_x = vcx
+        .debug_bounds("baro-rail-host-content-0")
+        .expect("active host content")
+        .origin
+        .x;
+    let inactive_host_x = vcx
+        .debug_bounds("baro-rail-host-content-1")
+        .expect("inactive host content")
+        .origin
+        .x;
+    assert!((active_host_x - inactive_host_x).abs() < px(0.5));
+
+    let active_lens_x = vcx
+        .debug_bounds("baro-rail-lens-content-0")
+        .expect("active lens content")
+        .origin
+        .x;
+    let inactive_lens_x = vcx
+        .debug_bounds("baro-rail-lens-content-1")
+        .expect("inactive lens content")
+        .origin
+        .x;
+    assert!((active_lens_x - inactive_lens_x).abs() < px(0.5));
+
+    vcx.simulate_keystrokes("t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_window_background()),
+        WindowBackgroundAppearance::Opaque
+    );
+    assert!(vcx.debug_bounds("baro-fluent-active-host").is_none());
+
+    cleanup_window(vcx);
 }

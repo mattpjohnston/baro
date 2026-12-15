@@ -739,3 +739,96 @@ fn apply_windows_click_through(
 ) -> OverlayClickThrough {
     OverlayClickThrough::Unsupported
 }
+
+/// Whether Windows build `>= 22621` with `DirectComposition` enabled can render `MicaBackdrop`.
+pub(crate) fn windows_supports_mica() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        static MICA_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MICA_SUPPORTED.get_or_init(|| {
+            use windows::Wdk::System::SystemServices::RtlGetVersion;
+            use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+            // Matches GPUI's `GPUI_DISABLE_DIRECT_COMPOSITION` check in `gpui_platform_windows`.
+            let disabled = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+                .is_ok_and(|val| val == "true" || val == "1");
+            if disabled {
+                return false;
+            }
+            let mut version = OSVERSIONINFOW {
+                dwOSVersionInfoSize: u32::try_from(std::mem::size_of::<OSVERSIONINFOW>())
+                    .unwrap_or(0),
+                ..Default::default()
+            };
+            // SAFETY: `version` is initialized with `dwOSVersionInfoSize` set to its exact struct size.
+            let status = unsafe { RtlGetVersion(&raw mut version) };
+            status.is_ok() && version.dwBuildNumber >= 22_621
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Synchronizes the native Win32 caption dark-mode bit and clears stale `DWMWA_SYSTEMBACKDROP_TYPE`
+/// when switching from Mica to an opaque background.
+///
+/// macOS updates native window chrome via `cx.set_window_appearance`; Linux decorations stay compositor-owned.
+pub(crate) fn sync_windows_caption_appearance(
+    window: &Window,
+    forced: Option<gpui::WindowAppearance>,
+    system: crate::theme::SystemAppearance,
+    background: gpui::WindowBackgroundAppearance,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use core::ffi::c_void;
+        use windows::Win32::Graphics::Dwm::{
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+        };
+        use windows::core::BOOL;
+
+        let Some(hwnd) = windows_hwnd(window) else {
+            return;
+        };
+        let dark = match forced {
+            Some(gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight) => false,
+            Some(gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark) => true,
+            None => matches!(system, crate::theme::SystemAppearance::Dark),
+        };
+        let dark_mode = BOOL::from(dark);
+        let attr_size = u32::try_from(std::mem::size_of::<BOOL>()).unwrap_or(0);
+        // SAFETY: `hwnd` is a valid top-level window handle on its UI thread and `&raw const dark_mode` points to initialized stack storage of `attr_size` bytes.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_mode).cast::<c_void>(),
+                attr_size,
+            )
+        };
+
+        // GPUI's `Opaque` handler resets composition accent without clearing `DWMWA_SYSTEMBACKDROP_TYPE`.
+        if windows_supports_mica() && matches!(background, gpui::WindowBackgroundAppearance::Opaque)
+        {
+            let backdrop = DWMSBT_NONE;
+            let backdrop_size =
+                u32::try_from(std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>()).unwrap_or(0);
+            // SAFETY: `hwnd` is a valid top-level window handle on its UI thread and `&raw const backdrop` points to initialized stack storage of `backdrop_size` bytes.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&raw const backdrop).cast::<c_void>(),
+                    backdrop_size,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, forced, system, background);
+    }
+}

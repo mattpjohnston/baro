@@ -15,7 +15,7 @@ use barod::client::PeerUpdate;
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
 use crate::hud::HudCorner;
 use crate::ribbon::{RibbonFrameSummary, RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
-use crate::theme::{Density, GuiPalette, GuiThemeMode};
+use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs};
 
 const MAX_PALETTE_QUERY_CHARS: usize = 64;
 
@@ -58,6 +58,26 @@ enum RailViewportFit {
     #[default]
     Fits,
     TooNarrow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsBackdropSupport {
+    Mica,
+    Standard,
+}
+
+impl WindowsBackdropSupport {
+    const fn from_supported(supported: bool) -> Self {
+        if supported {
+            Self::Mica
+        } else {
+            Self::Standard
+        }
+    }
+
+    const fn supports_mica(self) -> bool {
+        matches!(self, Self::Mica)
+    }
 }
 
 /// Compact peer row summary used in the left host rail and Command Palette.
@@ -138,8 +158,12 @@ pub struct GuiState {
     rail_viewport: RailViewportFit,
     pub density: Density,
     pub theme_mode: GuiThemeMode,
+    pub system_appearance: SystemAppearance,
+    target_os: TargetOs,
     pub hud_corner: HudCorner,
     pub custom_tokens: Option<BaroThemeTokens>,
+    saved_custom_tokens: Option<BaroThemeTokens>,
+    windows_backdrop: WindowsBackdropSupport,
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
@@ -205,8 +229,14 @@ impl GuiState {
             rail_viewport: RailViewportFit::Fits,
             density,
             theme_mode,
+            system_appearance: SystemAppearance::Dark,
+            target_os: TargetOs::current(),
             hud_corner: HudCorner::TopRight,
             custom_tokens,
+            saved_custom_tokens: custom_tokens,
+            windows_backdrop: WindowsBackdropSupport::from_supported(
+                crate::overlay_sys::windows_supports_mica(),
+            ),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -234,13 +264,93 @@ impl GuiState {
         self.peers.len()
     }
 
-    /// Resolved color palette for the current theme mode (or custom Ghostty tokens).
+    /// Records host desktop light/dark appearance (used when `theme_mode` is `Native`).
+    pub const fn set_system_appearance(&mut self, appearance: SystemAppearance) {
+        self.system_appearance = appearance;
+    }
+
+    /// Updates `system_appearance` only when tracking OS appearance (`Native` mode without custom tokens).
+    pub const fn sync_os_appearance(&mut self, appearance: SystemAppearance) -> bool {
+        if matches!(self.theme_mode, GuiThemeMode::Native) && self.custom_tokens.is_none() {
+            self.system_appearance = appearance;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overrides whether Windows 11 Mica backdrop is supported on the host OS.
+    pub const fn set_windows_mica_supported(&mut self, supported: bool) {
+        self.windows_backdrop = WindowsBackdropSupport::from_supported(supported);
+    }
+
+    /// Overrides target platform style used to resolve native themes and chrome.
+    pub const fn set_target_os(&mut self, os: TargetOs) {
+        self.target_os = os;
+    }
+
+    /// Target platform style driving native themes and window chrome.
+    #[must_use]
+    pub const fn target_os(&self) -> TargetOs {
+        self.target_os
+    }
+
+    /// Resolved window backdrop, titlebar geometry, and radii for the current OS and theme.
+    #[must_use]
+    pub const fn platform_chrome(&self) -> PlatformChrome {
+        PlatformChrome::for_mode(
+            self.target_os,
+            self.theme_mode,
+            self.custom_tokens.is_some(),
+            self.windows_backdrop.supports_mica(),
+        )
+    }
+
+    /// Resolved theme identifier incorporating active light/dark polarity when `Native`.
+    #[must_use]
+    pub const fn effective_theme_tag(&self) -> &'static str {
+        if self.custom_tokens.is_some() {
+            "Custom"
+        } else {
+            self.theme_mode.resolved_tag(self.system_appearance)
+        }
+    }
+
+    /// Short theme label rendered on the toolbar toggle button.
+    #[must_use]
+    pub const fn toolbar_theme_label(&self) -> &'static str {
+        if self.custom_tokens.is_some() {
+            "Custom"
+        } else {
+            self.theme_mode.label()
+        }
+    }
+
+    /// Desired application-wide window appearance override (`None` to track OS in `Native` mode).
+    #[must_use]
+    pub fn desired_app_appearance(&self) -> Option<gpui::WindowAppearance> {
+        if matches!(self.theme_mode, GuiThemeMode::Native) && self.custom_tokens.is_none() {
+            return None;
+        }
+        let tokens = self.custom_tokens.unwrap_or_else(|| {
+            self.theme_mode
+                .tokens_for(self.target_os, self.system_appearance)
+        });
+        Some(if tokens.bg_canvas.is_light() {
+            gpui::WindowAppearance::Light
+        } else {
+            gpui::WindowAppearance::Dark
+        })
+    }
+
+    /// Resolved color palette for the current OS, theme mode, or custom Ghostty tokens.
     #[must_use]
     pub fn resolved_palette(&self) -> GuiPalette {
-        let tokens = self
-            .custom_tokens
-            .unwrap_or_else(|| self.theme_mode.tokens());
-        GuiPalette::from_tokens(&tokens)
+        let tokens = self.custom_tokens.unwrap_or_else(|| {
+            self.theme_mode
+                .tokens_for(self.target_os, self.system_appearance)
+        });
+        GuiPalette::from_tokens_with_chrome(&tokens, self.platform_chrome())
     }
 
     /// Read-only view of the active host's ring buffer (kept locked to `ribbon_frames`).
@@ -802,8 +912,21 @@ impl GuiState {
             GuiAction::JumpToPeakSpike => self.jump_to_peak_spike(),
             GuiAction::ReturnToLive => self.return_to_live(),
             GuiAction::ToggleTheme => {
+                if self.custom_tokens.is_some() {
+                    self.custom_tokens = None;
+                    self.theme_mode = GuiThemeMode::Native;
+                } else if self.theme_mode == GuiThemeMode::Daylight
+                    && self.saved_custom_tokens.is_some()
+                {
+                    self.custom_tokens = self.saved_custom_tokens;
+                    self.theme_mode = GuiThemeMode::Native;
+                } else {
+                    self.theme_mode = self.theme_mode.toggle();
+                }
+            }
+            GuiAction::SetTheme(mode) => {
                 self.custom_tokens = None;
-                self.theme_mode = self.theme_mode.toggle();
+                self.theme_mode = mode;
             }
             GuiAction::ToggleDensity => self.density = self.density.toggle(),
             GuiAction::CloseInspector => self.inspector_open = false,
