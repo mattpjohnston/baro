@@ -8,7 +8,8 @@ use baro_core::hosts::{HostRegistry, PeerStatus};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
-use baro_gui::actions::{CloseWindow, QuitApp};
+use baro_gui::actions::{CloseWindow, CycleHudCorner, QuitApp, ToggleHudOverlay};
+use baro_gui::hud::HudCorner;
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
@@ -86,6 +87,14 @@ struct Cli {
     /// Polling interval in milliseconds.
     #[arg(long, default_value_t = 1_000)]
     tick_ms: u64,
+
+    /// Launch with the translucent Gaming HUD corner overlay open.
+    #[arg(long)]
+    hud: bool,
+
+    /// Corner anchor for the Gaming HUD overlay.
+    #[arg(long, value_enum, default_value_t = HudCorner::TopRight)]
+    hud_corner: HudCorner,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -148,6 +157,7 @@ fn build_launch_plan(
             .unwrap_or(0);
         let mut state =
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
+        state.hud_corner = cli.hud_corner;
         preseed_demo_multi(&mut state, &mut sims, 120);
         return Ok(LaunchPlan {
             state,
@@ -172,6 +182,7 @@ fn build_launch_plan(
         for snap in preseed {
             state.push_local_snapshot(snap);
         }
+        state.hud_corner = cli.hud_corner;
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::DemoSingle { sim, tick_ms },
@@ -185,13 +196,14 @@ fn build_launch_plan(
         tick_ms,
         registry,
     )?;
-    let state = GuiState::with_peers(
+    let mut state = GuiState::with_peers(
         plan.initial_slots,
         plan.active_idx,
         cli.theme,
         cli.density,
         custom_tokens,
     );
+    state.hud_corner = cli.hud_corner;
     Ok(LaunchPlan {
         state,
         source: LaunchSourcePlan::Live(plan.specs),
@@ -262,10 +274,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         not(target_env = "ohos")
     ))]
     ensure_graphical_display()?;
+    let open_hud = cli.hud;
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
 
+    baro_gui::init_overlay_platform_env();
     create_application().run(move |cx| {
         cx.on_action::<QuitApp>(|_, cx| cx.quit());
         cx.on_action::<CloseWindow>(|_, cx| {
@@ -280,10 +294,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             KeyBinding::new("ctrl-q", QuitApp, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("ctrl-w", CloseWindow, None),
+            // Display-only context so macOS NSMenu shows `⇧⌘O` while `BaroGuiView::handle_key_down`
+            // stays the single repeat-guarded, propagation-stopping handler across all platforms.
+            KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
         ]);
         cx.set_menus(vec![Menu {
             name: gpui::SharedString::from("Baro"),
             items: vec![
+                MenuItem::action("Toggle Gaming HUD Overlay", ToggleHudOverlay),
+                MenuItem::action("Move Gaming HUD Corner", CycleHudCorner),
+                MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::separator(),
                 MenuItem::action("Quit Baro", QuitApp),
@@ -315,7 +335,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             move |window, cx| {
                 let (init_state, init_source) = plan.into_state_and_source();
-                cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx))
+                let view = cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx));
+                if open_hud {
+                    view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
+                }
+                view
             },
         );
 
@@ -440,5 +464,21 @@ mod tests {
         ));
         assert!(has_graphical_display(Some(OsStr::new("wayland-1")), None));
         assert!(has_graphical_display(None, Some(OsStr::new(":0"))));
+    }
+
+    #[test]
+    fn hud_cli_flags_populate_launch_plan_corner() {
+        let registry = HostRegistry::default();
+        let cli = Cli::try_parse_from([
+            "baro-gui",
+            "--demo-multi-host",
+            "--hud",
+            "--hud-corner",
+            "bottom-left",
+        ])
+        .expect("hud cli");
+        assert!(cli.hud);
+        let plan = build_launch_plan(&cli, &registry, None).expect("hud plan");
+        assert_eq!(plan.state.hud_corner, HudCorner::BottomLeft);
     }
 }

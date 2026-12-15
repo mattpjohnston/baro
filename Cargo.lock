@@ -643,6 +643,11 @@ dependencies = [
  "clap",
  "gpui",
  "gpui_platform",
+ "objc2 0.6.5",
+ "raw-window-handle",
+ "wayland-client",
+ "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]

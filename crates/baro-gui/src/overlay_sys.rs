@@ -1,0 +1,741 @@
+// REASON(2026-12-14): Isolated macOS AppKit NSPanel and Windows Win32 HWND click-through boundary (no safe GPUI API exists).
+#![cfg_attr(any(target_os = "macos", target_os = "windows"), allow(unsafe_code))]
+
+use std::fmt;
+
+use gpui::{Bounds, Pixels, Window};
+
+use crate::hud::{OverlayBackendKind, OverlayClickThrough, OverlayDisplayServer};
+
+#[cfg(target_os = "linux")]
+static INHERITED_WAYLAND_SOCKET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records startup display environment variables before GPUI consumes single-use sockets.
+pub(crate) fn record_startup_display_env() {
+    #[cfg(target_os = "linux")]
+    {
+        let has_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty());
+        INHERITED_WAYLAND_SOCKET.store(has_socket, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tri-state overlay support probe distinguishing confirmed incompatibility from inconclusive checks.
+// REASON(2026-12-15): only Linux and Windows construct non-Supported probe variants.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows")),
+    expect(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlaySupportProbe {
+    Supported,
+    ConfirmedUnsupported,
+    Unverified,
+}
+
+#[cfg(target_os = "linux")]
+struct X11OverlayState {
+    conn: x11rb::rust_connection::RustConnection,
+    win_id: u32,
+    cm_atom: u32,
+}
+
+/// Opaque native platform handle state retained by an active HUD overlay window.
+#[derive(Default, Clone)]
+pub(crate) struct OverlayPlatformState {
+    #[cfg(target_os = "linux")]
+    x11: Option<std::sync::Arc<X11OverlayState>>,
+}
+
+impl fmt::Debug for OverlayPlatformState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverlayPlatformState")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl OverlayPlatformState {
+    /// Reasserts always-on-top Z-order while the X11 screen remains composited.
+    ///
+    /// Returns `false` after immediately unmapping the popup if the X11 compositor selection owner disappeared.
+    pub(crate) fn keep_above_if_composited(&self) -> bool {
+        use x11rb::connection::Connection as _;
+        use x11rb::cookie::VoidCookie;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
+
+        let Some(state) = &self.x11 else {
+            return false;
+        };
+        if !x11_compositor_owner_present(&state.conn, state.cm_atom) {
+            unmap_x11_window(&state.conn, state.win_id);
+            return false;
+        }
+
+        if let Ok(cookie) = state.conn.configure_window(
+            state.win_id,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        ) {
+            VoidCookie::ignore_error(cookie);
+        }
+        let _ = state.conn.flush();
+        while matches!(state.conn.poll_for_event(), Ok(Some(_))) {}
+        true
+    }
+}
+
+/// Checks synchronous compositor/rendering prerequisites before creating a detached overlay window.
+///
+/// Failing closed pre-flight prevents GPUI backends that map windows eagerly (such as Wayland
+/// `wl_surface` creation without `zwlr_layer_shell_v1`, X11 popups, or Windows `DirectComposition`)
+/// from allocating or exposing unsupported overlay surfaces.
+pub(crate) fn probe_overlay_support(
+    window: &Window,
+    server: OverlayDisplayServer,
+) -> OverlaySupportProbe {
+    match server {
+        OverlayDisplayServer::Wayland => probe_wayland_overlay_support(),
+        OverlayDisplayServer::X11 => probe_x11_overlay_support(window),
+        OverlayDisplayServer::Windows => probe_windows_overlay_support(window),
+        OverlayDisplayServer::MacOs | OverlayDisplayServer::Headless => {
+            OverlaySupportProbe::Supported
+        }
+    }
+}
+
+/// Applies OS-native click-through and floating/non-activating attributes to an open overlay window.
+pub(crate) fn apply_overlay_click_through(
+    window: &Window,
+    backend: OverlayBackendKind,
+    target_bounds: Bounds<Pixels>,
+    target_scale: f32,
+) -> (OverlayClickThrough, OverlayPlatformState) {
+    match backend {
+        OverlayBackendKind::WaylandLayerShell => {
+            window.set_input_region(Some(&[]));
+            (OverlayClickThrough::Native, OverlayPlatformState::default())
+        }
+        OverlayBackendKind::X11PopUp => {
+            apply_x11_click_through(window, target_bounds, target_scale)
+        }
+        OverlayBackendKind::MacOsPanel => (
+            apply_macos_click_through(window),
+            OverlayPlatformState::default(),
+        ),
+        OverlayBackendKind::WindowsPopUp => (
+            apply_windows_click_through(window, target_bounds, target_scale),
+            OverlayPlatformState::default(),
+        ),
+        OverlayBackendKind::HeadlessPopUp => (
+            OverlayClickThrough::Unsupported,
+            OverlayPlatformState::default(),
+        ),
+    }
+}
+
+/// Immediately hides/neutralizes a stale overlay window before deferred GPUI removal.
+pub(crate) fn dismiss_stale_overlay_immediately(window: &Window, backend: OverlayBackendKind) {
+    if backend == OverlayBackendKind::WaylandLayerShell {
+        window.set_input_region(Some(&[]));
+    }
+    #[cfg(target_os = "linux")]
+    if backend == OverlayBackendKind::X11PopUp
+        && let Some(win_id) = x11_window_id(window)
+        && let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None)
+    {
+        unmap_x11_window(&conn, win_id);
+    }
+    #[cfg(target_os = "windows")]
+    if backend == OverlayBackendKind::WindowsPopUp
+        && let Some(hwnd) = windows_hwnd(window)
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+        // SAFETY: `hwnd` belongs to the GPUI overlay window being torn down on its owning UI thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Resolves the physical monitor bounds containing `window` on X11 via `RandR` >= 1.5.
+///
+/// GPUI's X11 `Display::visible_bounds()` spans the entire virtual X screen across monitors,
+/// so corner placement uses the monitor containing the parent Baro window when available.
+pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixels>> {
+    #[cfg(target_os = "linux")]
+    {
+        use gpui::{point, px, size};
+        use x11rb::protocol::randr;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let win_id = x11_window_id(window)?;
+        let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+        let version = randr::query_version(&conn, 1, 5).ok()?.reply().ok()?;
+        if version.major_version < 1 || (version.major_version == 1 && version.minor_version < 5) {
+            return None;
+        }
+        let geom = conn.get_geometry(win_id).ok()?.reply().ok()?;
+        let coords = conn
+            .translate_coordinates(win_id, geom.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let window_rect = (
+            i32::from(coords.dst_x),
+            i32::from(coords.dst_y),
+            i32::from(geom.width),
+            i32::from(geom.height),
+        );
+        let monitors_reply = randr::get_monitors(&conn, geom.root, true)
+            .ok()?
+            .reply()
+            .ok()?;
+        let monitors: Vec<(i32, i32, i32, i32, bool)> = monitors_reply
+            .monitors
+            .into_iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| {
+                (
+                    i32::from(m.x),
+                    i32::from(m.y),
+                    i32::from(m.width),
+                    i32::from(m.height),
+                    m.primary,
+                )
+            })
+            .collect();
+        let (mx, my, mw, mh) = crate::hud::pick_containing_monitor(window_rect, &monitors)?;
+        let scale = window.scale_factor().max(0.1);
+        Some(Bounds::new(
+            point(px(mx as f32 / scale), px(my as f32 / scale)),
+            size(px(mw as f32 / scale), px(mh as f32 / scale)),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland_overlay_support() -> OverlaySupportProbe {
+    use std::sync::atomic::Ordering;
+    use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
+
+    struct RegistryProbe {
+        has_layer_shell: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RegistryProbe {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                interface, version, ..
+            } = event
+                && interface == "zwlr_layer_shell_v1"
+                && version >= 1
+            {
+                state.has_layer_shell = true;
+            }
+        }
+    }
+
+    // GPUI consumes single-use `WAYLAND_SOCKET` FDs during startup while `WAYLAND_DISPLAY` may differ;
+    // let GPUI run the authoritative layer-shell check on its live connection instead of misprobing.
+    if INHERITED_WAYLAND_SOCKET.load(Ordering::Relaxed)
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
+    {
+        return OverlaySupportProbe::Supported;
+    }
+
+    let Ok(conn) = Connection::connect_to_env() else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = display.get_registry(&qh, ());
+    let mut probe = RegistryProbe {
+        has_layer_shell: false,
+    };
+    if queue.roundtrip(&mut probe).is_err() {
+        return OverlaySupportProbe::Unverified;
+    }
+    if probe.has_layer_shell {
+        OverlaySupportProbe::Supported
+    } else {
+        OverlaySupportProbe::ConfirmedUnsupported
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_wayland_overlay_support() -> OverlaySupportProbe {
+    OverlaySupportProbe::Supported
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_id(window: &Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok().filter(|&id| id != 0),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_screen_index_for_root(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+) -> Option<usize> {
+    use x11rb::connection::Connection as _;
+
+    conn.setup().roots.iter().position(|s| s.root == root)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_compositor_owner_present(
+    conn: &x11rb::rust_connection::RustConnection,
+    cm_atom: u32,
+) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let Ok(owner_cookie) = conn.get_selection_owner(cm_atom) else {
+        return false;
+    };
+    let Ok(owner_reply) = owner_cookie.reply() else {
+        return false;
+    };
+    owner_reply.owner != x11rb::NONE
+}
+
+#[cfg(target_os = "linux")]
+fn x11_compositor_atom_if_ready(
+    conn: &x11rb::rust_connection::RustConnection,
+    screen_idx: usize,
+) -> Option<u32> {
+    use x11rb::protocol::shape;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let version_cookie = shape::query_version(conn).ok()?;
+    let version = version_cookie.reply().ok()?;
+    // `SK::INPUT` requires XShape protocol version >= 1.1.
+    if version.major_version < 1 || (version.major_version == 1 && version.minor_version < 1) {
+        return None;
+    }
+
+    let atom_name = format!("_NET_WM_CM_S{screen_idx}");
+    let atom_cookie = conn.intern_atom(false, atom_name.as_bytes()).ok()?;
+    let atom_reply = atom_cookie.reply().ok()?;
+    if atom_reply.atom == x11rb::NONE {
+        return None;
+    }
+    x11_compositor_owner_present(conn, atom_reply.atom).then_some(atom_reply.atom)
+}
+
+#[cfg(target_os = "linux")]
+fn unmap_x11_window(conn: &x11rb::rust_connection::RustConnection, win_id: u32) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let _ = conn.unmap_window(win_id);
+    let _ = conn.flush();
+}
+
+#[cfg(target_os = "linux")]
+fn probe_x11_overlay_support(window: &Window) -> OverlaySupportProbe {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, VisualClass};
+
+    let Some(win_id) = x11_window_id(window) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let Ok(geom_cookie) = conn.get_geometry(win_id) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let Ok(geom) = geom_cookie.reply() else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let Some(screen_idx) = x11_screen_index_for_root(&conn, geom.root) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    if x11_compositor_atom_if_ready(&conn, screen_idx).is_none() {
+        return OverlaySupportProbe::ConfirmedUnsupported;
+    }
+    let Some(screen) = conn.setup().roots.get(screen_idx) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    // Require a 32-bit TrueColor ARGB visual matching GPUI X11's `find_visuals` selection.
+    let has_argb = screen.allowed_depths.iter().any(|depth| {
+        depth.depth == 32
+            && depth.visuals.iter().any(|visual| {
+                visual.class == VisualClass::TRUE_COLOR
+                    && (visual.red_mask, visual.green_mask, visual.blue_mask)
+                        == (0x00FF_0000, 0xFF00, 0xFF)
+            })
+    });
+    if has_argb {
+        OverlaySupportProbe::Supported
+    } else {
+        OverlaySupportProbe::ConfirmedUnsupported
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_x11_overlay_support(_window: &Window) -> OverlaySupportProbe {
+    OverlaySupportProbe::Supported
+}
+
+#[cfg(target_os = "linux")]
+fn apply_x11_click_through(
+    window: &Window,
+    target_bounds: Bounds<Pixels>,
+    target_scale: f32,
+) -> (OverlayClickThrough, OverlayPlatformState) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::shape::{self, SK, SO};
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
+
+    let unsupported = || {
+        (
+            OverlayClickThrough::Unsupported,
+            OverlayPlatformState::default(),
+        )
+    };
+    let Some(win_id) = x11_window_id(window) else {
+        return unsupported();
+    };
+    let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) else {
+        return unsupported();
+    };
+    let unmap_fail = || {
+        unmap_x11_window(&conn, win_id);
+        (
+            OverlayClickThrough::Unsupported,
+            OverlayPlatformState::default(),
+        )
+    };
+
+    let Ok(geom_cookie) = conn.get_geometry(win_id) else {
+        return unmap_fail();
+    };
+    let Ok(geom) = geom_cookie.reply() else {
+        return unmap_fail();
+    };
+    if geom.depth != 32 {
+        return unmap_fail();
+    }
+    let Some(screen_idx) = x11_screen_index_for_root(&conn, geom.root) else {
+        return unmap_fail();
+    };
+    let Some(cm_atom) = x11_compositor_atom_if_ready(&conn, screen_idx) else {
+        return unmap_fail();
+    };
+
+    // Arm the empty `SK::INPUT` region while the popup is still staged off-screen.
+    let Ok(shape_cookie) = shape::rectangles(
+        &conn,
+        SO::SET,
+        SK::INPUT,
+        x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+        win_id,
+        0,
+        0,
+        &[],
+    ) else {
+        return unmap_fail();
+    };
+    if shape_cookie.check().is_err() {
+        return unmap_fail();
+    }
+
+    let scale = target_scale.max(0.1);
+    let phys_x = (f32::from(target_bounds.origin.x) * scale)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
+    let phys_y = (f32::from(target_bounds.origin.y) * scale)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
+    let Ok(move_cookie) = conn.configure_window(
+        win_id,
+        &ConfigureWindowAux::new()
+            .x(phys_x)
+            .y(phys_y)
+            .stack_mode(StackMode::ABOVE),
+    ) else {
+        return unmap_fail();
+    };
+    if move_cookie.check().is_err() || conn.flush().is_err() {
+        return unmap_fail();
+    }
+    (
+        OverlayClickThrough::Native,
+        OverlayPlatformState {
+            x11: Some(std::sync::Arc::new(X11OverlayState {
+                conn,
+                win_id,
+                cm_atom,
+            })),
+        },
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_x11_click_through(
+    _window: &Window,
+    _target_bounds: Bounds<Pixels>,
+    _target_scale: f32,
+) -> (OverlayClickThrough, OverlayPlatformState) {
+    (
+        OverlayClickThrough::Unsupported,
+        OverlayPlatformState::default(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_click_through(window: &Window) -> OverlayClickThrough {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return OverlayClickThrough::Unsupported;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return OverlayClickThrough::Unsupported;
+    };
+    let ns_view: *mut AnyObject = appkit.ns_view.as_ptr().cast();
+    // SAFETY: `ns_view` comes from GPUI's live `MacWindow` handle on the AppKit main thread while opening the overlay window.
+    let ns_window: *mut AnyObject = unsafe { msg_send![ns_view, window] };
+    if ns_window.is_null() {
+        return OverlayClickThrough::Unsupported;
+    }
+    // SAFETY: `ns_window` is a non-null `NSPanel` owned by GPUI on the main thread; disabling `hidesOnDeactivate`
+    // prevents AppKit from hiding the panel when focus shifts, and `orderFront:` reveals it only after click-through is armed.
+    unsafe {
+        let _: () = msg_send![ns_window, setIgnoresMouseEvents: Bool::YES];
+        let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+        let _: () = msg_send![ns_window, setHasShadow: Bool::NO];
+        let _: () = msg_send![ns_window, orderFront: core::ptr::null_mut::<AnyObject>()];
+    }
+    OverlayClickThrough::Native
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_macos_click_through(_window: &Window) -> OverlayClickThrough {
+    OverlayClickThrough::Unsupported
+}
+
+#[cfg(target_os = "windows")]
+fn windows_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use core::ffi::c_void;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    Some(HWND(win32.hwnd.get() as *mut c_void))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_ex_style(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW};
+
+    // SAFETY: Resetting thread-local Win32 `LastError` disambiguates a `0` style bitmask from lookup failure.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    // SAFETY: `hwnd` is a live `HWND` handle belonging to the calling UI thread.
+    let raw = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+    // SAFETY: Checking `GetLastError` immediately detects failed `GetWindowLongW` calls.
+    if raw == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+        None
+    } else {
+        Some(raw.cast_unsigned())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_overlay_support(window: &Window) -> OverlaySupportProbe {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
+
+    let Some(hwnd) = windows_hwnd(window) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    let Some(cur) = windows_ex_style(hwnd) else {
+        return OverlaySupportProbe::Unverified;
+    };
+    // GPUI's DirectComposition path sets `WS_EX_NOREDIRECTIONBITMAP`, which is incompatible with
+    // `SetLayeredWindowAttributes`; fail closed to in-window mode until live DX12 verification in M4.
+    if (cur & WS_EX_NOREDIRECTIONBITMAP.0) == 0 {
+        OverlaySupportProbe::Supported
+    } else {
+        OverlaySupportProbe::ConfirmedUnsupported
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_windows_overlay_support(_window: &Window) -> OverlaySupportProbe {
+    OverlaySupportProbe::Supported
+}
+
+#[cfg(target_os = "windows")]
+fn compute_windows_overlay_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+    target_bounds: Bounds<Pixels>,
+    target_scale: f32,
+) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    let mut wr = RECT::default();
+    let mut cr = RECT::default();
+    // SAFETY: `hwnd` is the live overlay window handle on its owning UI thread; `&raw mut wr` points to valid stack storage.
+    let got_window_rect = unsafe { GetWindowRect(hwnd, &raw mut wr) }.is_ok();
+    // SAFETY: `hwnd` is the live overlay window handle on its owning UI thread; `&raw mut cr` points to valid stack storage.
+    let got_client_rect = unsafe { GetClientRect(hwnd, &raw mut cr) }.is_ok();
+    let (bw, bh) = if got_window_rect && got_client_rect {
+        (
+            ((wr.right - wr.left) - (cr.right - cr.left)).max(0),
+            ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0),
+        )
+    } else {
+        (0, 0)
+    };
+    let scale = target_scale.max(0.1);
+    let phys_x = (f32::from(target_bounds.origin.x) * scale).round() as i32 - bw / 2;
+    let phys_y = (f32::from(target_bounds.origin.y) * scale).round() as i32 - bh / 2;
+    let phys_w = (f32::from(target_bounds.size.width) * scale)
+        .round()
+        .max(1.0) as i32
+        + bw;
+    let phys_h = (f32::from(target_bounds.size.height) * scale)
+        .round()
+        .max(1.0) as i32
+        + bh;
+    (phys_x, phys_y, phys_w, phys_h)
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_click_through(
+    window: &Window,
+    target_bounds: Bounds<Pixels>,
+    target_scale: f32,
+) -> OverlayClickThrough {
+    use windows::Win32::Foundation::{COLORREF, GetLastError, SetLastError, WIN32_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongW,
+        SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
+    };
+
+    let Some(hwnd) = windows_hwnd(window) else {
+        return OverlayClickThrough::Unsupported;
+    };
+    let Some(cur) = windows_ex_style(hwnd) else {
+        return OverlayClickThrough::Unsupported;
+    };
+    if (cur & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+        return OverlayClickThrough::Unsupported;
+    }
+    let next = cur | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
+
+    // SAFETY: Resetting thread-local Win32 `LastError` so a `0` return from `SetWindowLongW` only errors when `GetLastError() != 0`.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    // SAFETY: Applying extended styles to GPUI's still-hidden `HWND` on its owning thread preserves bit representation via `.cast_signed()`.
+    let set_ret = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, next.cast_signed()) };
+    // SAFETY: Reading `GetLastError` immediately after `SetWindowLongW` detects any Win32 failure cleanly.
+    if set_ret == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+        return OverlayClickThrough::Unsupported;
+    }
+
+    let rollback = || {
+        // SAFETY: Restores previous `GWL_EXSTYLE` on the still-hidden `hwnd` if layered/topmost setup fails.
+        let _ = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, cur.cast_signed()) };
+        // SAFETY: Refreshes the window style cache without moving, resizing, or activating `hwnd`.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
+    };
+
+    // SAFETY: Layered `hwnd` (without `WS_EX_NOREDIRECTIONBITMAP`) uses `LWA_ALPHA` (`214` ~= 0.84 opacity)
+    // paired with `WS_EX_TRANSPARENT` for OS-enforced cross-process mouse passthrough.
+    if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 214, LWA_ALPHA) }.is_err() {
+        rollback();
+        return OverlayClickThrough::Unsupported;
+    }
+
+    // Move the still-hidden `hwnd` to the target monitor first so any synchronous `WM_DPICHANGED`
+    // handler settles before querying border offsets and issuing the final reveal `SetWindowPos`.
+    let (init_x, init_y, init_w, init_h) =
+        compute_windows_overlay_rect(hwnd, target_bounds, target_scale);
+    // SAFETY: Moves hidden `hwnd` onto the target monitor without activating, restacking, or showing it.
+    let pre_move_res = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
+    if pre_move_res.is_err() {
+        rollback();
+        return OverlayClickThrough::Unsupported;
+    }
+
+    let (phys_x, phys_y, phys_w, phys_h) =
+        compute_windows_overlay_rect(hwnd, target_bounds, target_scale);
+    // SAFETY: `SetWindowPos` commits updated styles (`SWP_FRAMECHANGED`), applies exact target-monitor corner bounds,
+    // asserts `HWND_TOPMOST`, and reveals the popup (`SWP_SHOWWINDOW`) only after click-through and DPI settlement succeed.
+    let pos_res = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            phys_x,
+            phys_y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+    };
+    if pos_res.is_err() {
+        rollback();
+        return OverlayClickThrough::Unsupported;
+    }
+    OverlayClickThrough::Native
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows_click_through(
+    _window: &Window,
+    _target_bounds: Bounds<Pixels>,
+    _target_scale: f32,
+) -> OverlayClickThrough {
+    OverlayClickThrough::Unsupported
+}

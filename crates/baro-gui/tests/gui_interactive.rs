@@ -1,17 +1,25 @@
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use baro_core::hosts::PeerStatus;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{HostId, Lens};
-use baro_gui::actions::CloseWindow;
+use baro_core::types::{FrameMetrics, HostId, Lens, Millis, NonNegF32, Percent};
+use baro_gui::actions::{CloseWindow, CycleHudCorner, ToggleHudOverlay};
+use baro_gui::hud::{
+    HudCorner, HudOverlayConfig, HudOverlayView, OverlayBackendKind, OverlayClickThrough,
+};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
+use barod::client::PeerUpdate;
 use gpui::{
-    AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point, Size, TestAppContext,
-    VisualTestContext, px, size,
+    AppContext as _, Bounds, Context, Entity, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
+    MouseButton, Pixels, Point, Render, Size, TestAppContext, VisualTestContext, Window, div,
+    point, prelude::*, px, size,
 };
 
 fn open_window_with_state(
@@ -355,4 +363,707 @@ fn close_window_action_removes_active_window_cleanly() {
     vcx.dispatch_action(CloseWindow);
     vcx.run_until_parked();
     assert!(vcx.cx.update(|app| app.windows().is_empty()));
+}
+
+#[test]
+fn hud_overlay_toggle_syncs_host_theme_corner_and_cleans_up_on_close() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_open()));
+
+    // Ctrl+Shift+O opens the Gaming HUD as a second GPUI window.
+    vcx.simulate_keystrokes("ctrl-shift-o");
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+    let (is_open, backend, click_through, hud_handle) = vcx.read_entity(&view, |v, _| {
+        (
+            v.is_hud_open(),
+            v.hud_backend(),
+            v.hud_click_through(),
+            v.hud_window_handle(),
+        )
+    });
+    assert!(is_open);
+    assert_eq!(backend, Some(OverlayBackendKind::HeadlessPopUp));
+    assert_eq!(click_through, Some(OverlayClickThrough::Unsupported));
+
+    // Verify HUD renders its root, status row, and metrics row cleanly in its own window.
+    let hud_handle = hud_handle.expect("hud window handle");
+    let mut hud_vcx = VisualTestContext::from_window(hud_handle.into(), &vcx.cx);
+    hud_vcx.refresh().expect("hud refresh");
+    hud_vcx.run_until_parked();
+    let hud_root = hud_vcx
+        .debug_bounds("baro-hud-root")
+        .expect("hud root bounds");
+    let hud_status = hud_vcx
+        .debug_bounds("baro-hud-status")
+        .expect("hud status bounds");
+    let hud_metrics = hud_vcx
+        .debug_bounds("baro-hud-metrics")
+        .expect("hud metrics bounds");
+    assert!(hud_root.size.width > px(300.0) && hud_root.size.height > px(40.0));
+    assert!(hud_status.bottom() <= hud_metrics.origin.y + px(4.0));
+    assert!(hud_vcx.debug_bounds("baro-hud-host-mbp-m4").is_some());
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Dark").is_some());
+
+    // Switching host to win-gaming and toggling Daylight theme sync rendered HUD via cx.observe.
+    vcx.simulate_keystrokes("h h");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_string()),
+        "win-gaming"
+    );
+    vcx.simulate_keystrokes("t");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.theme_mode),
+        GuiThemeMode::Daylight
+    );
+    assert!(hud_vcx.debug_bounds("baro-hud-host-win-gaming").is_some());
+    assert!(hud_vcx.debug_bounds("baro-hud-theme-Daylight").is_some());
+
+    // Cycling HUD corner via Command Palette repositions HUD without leaking windows.
+    vcx.simulate_keystrokes("ctrl-k m o v e space g a m i n g space h u d enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.hud_corner),
+        HudCorner::BottomRight
+    );
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+    let reopened_hud = vcx
+        .read_entity(&view, |v, _| v.hud_window_handle())
+        .expect("reopened hud handle");
+    let corner_after_reopen = vcx
+        .cx
+        .update(|app| reopened_hud.read_with(app, |hud, _| hud.corner()).ok());
+    assert_eq!(corner_after_reopen, Some(HudCorner::BottomRight));
+
+    // Toolbar button toggles HUD off cleanly.
+    let hud_btn = vcx
+        .debug_bounds("toggle-hud-btn")
+        .expect("toolbar hud button");
+    vcx.simulate_click(hud_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Command Palette can toggle HUD back on, and CloseWindow cleans up BOTH windows (zero orphans).
+    vcx.simulate_keystrokes("ctrl-k t o g g l e space g a m i n g space h u d enter");
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+
+    vcx.dispatch_action(CloseWindow);
+    vcx.run_until_parked();
+    assert!(vcx.cx.update(|app| app.windows().is_empty()));
+}
+
+#[test]
+fn hud_external_close_direct_main_removal_and_cancellation_prevent_orphans() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 10).expect("demo view");
+
+    // Rapid double toggle cancels before open_window creates a window (stays Closed, 1 window).
+    vcx.update(|window, app| {
+        view.update(app, |gui, cx| {
+            gui.toggle_hud_overlay(window, cx);
+            assert!(gui.is_hud_active());
+            gui.toggle_hud_overlay(window, cx);
+            assert!(!gui.is_hud_active());
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Cancel synchronously while HudOverlayView is constructing (still in `Opening`): cleans up orphan.
+    let saw_opening_during_construct = Rc::new(Cell::new(false));
+    let saw_clone = Rc::clone(&saw_opening_during_construct);
+    let cancel_sub = vcx.cx.update(|app| {
+        let weak_main = view.downgrade();
+        app.observe_new::<HudOverlayView>(move |_, _, cx| {
+            if let Some(main_view) = weak_main.upgrade() {
+                main_view.update(cx, |gui, cx| {
+                    if gui.is_hud_active() && !gui.is_hud_open() {
+                        saw_clone.set(true);
+                        gui.close_hud_overlay(cx);
+                    }
+                });
+            }
+        })
+    });
+    vcx.update(|window, app| {
+        view.update(app, |gui, cx| gui.open_hud_overlay(window, cx));
+    });
+    vcx.run_until_parked();
+    drop(cancel_sub);
+    assert!(saw_opening_during_construct.get());
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // External close of secondary HUD window resets main view cleanly to Closed.
+    vcx.simulate_keystrokes("ctrl-shift-o");
+    let hud_win = vcx
+        .read_entity(&view, |v, _| v.hud_window_handle())
+        .expect("hud open");
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+    vcx.cx.update(|app| {
+        let _ = hud_win.update(app, |_, win, _| win.remove_window());
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Direct main-window removal tears down HUD cleanly AND preserves outer `on_window_closed` quit observers.
+    vcx.simulate_keystrokes("ctrl-shift-o");
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+    let quit_observed = Rc::new(Cell::new(false));
+    let quit_clone = Rc::clone(&quit_observed);
+    let _quit_sub = vcx.cx.update(|app| {
+        app.on_window_closed(move |app, _| {
+            if app.windows().is_empty() {
+                quit_clone.set(true);
+            }
+        })
+    });
+    vcx.update(|win, _| win.remove_window());
+    vcx.run_until_parked();
+    assert!(vcx.cx.update(|app| app.windows().is_empty()));
+    assert!(quit_observed.get());
+}
+
+fn assert_hud_cells_contained(
+    vcx: &mut VisualTestContext,
+    expected_cells: &[&'static str],
+    absent_cells: &[&'static str],
+) {
+    const ALL_HUD_CELLS: [&str; 5] = [
+        "baro-hud-cell-frame",
+        "baro-hud-cell-low",
+        "baro-hud-cell-gpu-busy",
+        "baro-hud-cell-cpu",
+        "baro-hud-cell-gpu",
+    ];
+
+    for &sel in expected_cells {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "expected HUD metric cell {sel}"
+        );
+    }
+    for &sel in absent_cells {
+        assert!(
+            vcx.debug_bounds(sel).is_none(),
+            "cell {sel} should stay hidden at narrow HUD width"
+        );
+    }
+
+    let root = vcx.debug_bounds("baro-hud-root");
+    assert!(root.is_some(), "hud root missing");
+    let metrics = vcx.debug_bounds("baro-hud-metrics");
+    assert!(metrics.is_some(), "hud metrics missing");
+    if let (Some(root), Some(metrics)) = (root, metrics) {
+        assert!(metrics.right() <= root.right());
+        let mut prev_right = None;
+        for sel in ALL_HUD_CELLS {
+            if let Some(cell) = vcx.debug_bounds(sel) {
+                assert!(
+                    cell.right() <= metrics.right(),
+                    "cell {sel} exceeds metrics right edge ({:?} > {:?})",
+                    cell.right(),
+                    metrics.right()
+                );
+                if let Some(prev) = prev_right {
+                    assert!(prev <= cell.origin.x, "cell {sel} overlaps previous cell");
+                }
+                prev_right = Some(cell.right());
+            }
+        }
+    }
+}
+
+#[test]
+fn hud_narrow_width_long_host_and_anomaly_preserve_limiter_without_overflow() {
+    let long_host = "prod-gpu-cluster-node-01-west.internal";
+    let host_id = HostId::new(long_host).expect("host id");
+    let mut sim = SimCollector::with_scenario(42, SimScenario::GamingStutter);
+    let mut snap = sim.preseed_history(5).remove(0);
+    snap.host.id = host_id.clone();
+    snap.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(26.0),
+        gpu_busy_ms: Millis::new(23.5),
+        one_pct_low_fps: NonNegF32::new(36.0),
+        target_name: String::from("cyberpunk-2077-very-long-binary-name.exe"),
+    });
+    snap.memory.pressure_pct = Percent::new(88.0);
+    let mut state = GuiState::with_peers(
+        vec![(host_id, PeerStatus::Local)],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    state.lens = Lens::Gaming;
+    state.push_local_snapshot(snap);
+
+    let (view, mut vcx) = open_window_with_state(
+        state,
+        TelemetrySource::DemoSingle {
+            sim,
+            tick_ms: 60_000,
+            last_tick: std::time::Instant::now(),
+        },
+        size(px(1280.0), px(820.0)),
+    )
+    .expect("demo view");
+    vcx.simulate_keystrokes("ctrl-shift-o");
+    let hud_handle = vcx
+        .read_entity(&view, |v, _| v.hud_window_handle())
+        .expect("hud open");
+    let mut hud_vcx = VisualTestContext::from_window(hud_handle.into(), &vcx.cx);
+    hud_vcx.refresh().expect("hud refresh");
+    hud_vcx.run_until_parked();
+
+    // Full 488px HUD keeps host bounded and fits anomaly + limiter + all 5 metric cells cleanly.
+    let host_bounds = hud_vcx
+        .debug_bounds("baro-hud-host-prod-gpu-cluster-node-01-west.internal")
+        .expect("host group");
+    let limiter_bounds = hud_vcx
+        .debug_bounds("baro-hud-limiter")
+        .expect("limiter pill alongside anomaly");
+    assert!(host_bounds.right() <= limiter_bounds.origin.x);
+    assert_hud_cells_contained(
+        &mut hud_vcx,
+        &[
+            "baro-hud-cell-frame",
+            "baro-hud-cell-low",
+            "baro-hud-cell-gpu-busy",
+            "baro-hud-cell-cpu",
+            "baro-hud-cell-gpu",
+        ],
+        &[],
+    );
+
+    // At 460px transition width, every rendered metric cell stays strictly inside `baro-hud-metrics`.
+    hud_vcx.simulate_resize(size(px(460.0), px(64.0)));
+    hud_vcx.run_until_parked();
+    assert_hud_cells_contained(
+        &mut hud_vcx,
+        &[
+            "baro-hud-cell-frame",
+            "baro-hud-cell-low",
+            "baro-hud-cell-gpu-busy",
+        ],
+        &[],
+    );
+
+    // At 340px width, secondary CPU/GPU cells drop so gaming trio and limiter stay inside bounds.
+    hud_vcx.simulate_resize(size(px(340.0), px(64.0)));
+    hud_vcx.run_until_parked();
+    let root_340 = hud_vcx.debug_bounds("baro-hud-root").expect("340px root");
+    let limiter_340 = hud_vcx
+        .debug_bounds("baro-hud-limiter")
+        .expect("340px limiter");
+    assert!(limiter_340.right() <= root_340.right());
+    assert_hud_cells_contained(
+        &mut hud_vcx,
+        &[
+            "baro-hud-cell-frame",
+            "baro-hud-cell-low",
+            "baro-hud-cell-gpu-busy",
+        ],
+        &["baro-hud-cell-cpu", "baro-hud-cell-gpu"],
+    );
+
+    // At 260px width, only Frame and 1% low remain, contained cleanly.
+    hud_vcx.simulate_resize(size(px(260.0), px(64.0)));
+    hud_vcx.run_until_parked();
+    assert_hud_cells_contained(
+        &mut hud_vcx,
+        &["baro-hud-cell-frame", "baro-hud-cell-low"],
+        &[
+            "baro-hud-cell-gpu-busy",
+            "baro-hud-cell-cpu",
+            "baro-hud-cell-gpu",
+        ],
+    );
+}
+
+#[test]
+fn hud_in_window_fallback_actions_and_stale_pills_work() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 15).expect("demo view");
+    vcx.simulate_keystrokes("h h");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_string()),
+        "win-gaming"
+    );
+
+    vcx.update(|_, app| {
+        view.update(app, BaroGuiView::open_hud_in_window);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_in_window() && !v.is_hud_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+    let before = vcx
+        .debug_bounds("baro-hud-in-window")
+        .expect("in-window hud top-right");
+
+    // Dispatching `CycleHudCorner` action repaints in-window corner immediately without opening a window.
+    vcx.dispatch_action(CycleHudCorner);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.hud_corner),
+        HudCorner::BottomRight
+    );
+    let after = vcx
+        .debug_bounds("baro-hud-in-window")
+        .expect("in-window hud bottom-right");
+    assert!(after.origin.y > before.origin.y);
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Combining `Reconnecting` + `Paused` keeps both badges visible strictly inside `left` without clipping or overlapping `right`.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.apply_peer_updates(vec![PeerUpdate::Status {
+                host_idx: 2,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(String::from("timeout")),
+                },
+            }]);
+            gui.state.step_scrub(-1);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    let stale_bounds = vcx
+        .debug_bounds("baro-hud-stale")
+        .expect("stale pill present");
+    let paused_bounds = vcx
+        .debug_bounds("baro-hud-paused")
+        .expect("paused pill present");
+    let host_bounds = vcx
+        .debug_bounds("baro-hud-host-win-gaming")
+        .expect("stale in-window host");
+    let right_bounds = vcx
+        .debug_bounds("baro-hud-status-right")
+        .expect("stale in-window right status");
+    assert!(stale_bounds.right() <= host_bounds.right());
+    assert!(paused_bounds.right() <= host_bounds.right());
+    assert!(host_bounds.right() <= right_bounds.origin.x);
+
+    // Narrow viewport (< 236px) clamps the in-window HUD inside main window bounds without overflow.
+    vcx.simulate_resize(size(px(200.0), px(400.0)));
+    vcx.run_until_parked();
+    let narrow_root = vcx.debug_bounds("baro-hud-root").expect("narrow root");
+    let narrow_metrics = vcx
+        .debug_bounds("baro-hud-metrics")
+        .expect("narrow metrics");
+    assert!(narrow_root.origin.x >= px(0.0));
+    assert!(narrow_root.right() <= px(200.0));
+    assert!(narrow_metrics.right() <= narrow_root.right());
+    let narrow_frame = vcx
+        .debug_bounds("baro-hud-cell-frame")
+        .expect("narrow frame cell");
+    assert!(narrow_frame.right() <= narrow_metrics.right());
+
+    // Direct `ToggleHudOverlay` action toggles in-window HUD off cleanly, then opens detached HUD when toggled on.
+    vcx.dispatch_action(ToggleHudOverlay);
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert!(vcx.debug_bounds("baro-hud-in-window").is_none());
+
+    vcx.dispatch_action(ToggleHudOverlay);
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+}
+
+#[test]
+fn hud_in_window_clamps_short_workspace_and_long_primary_metric() {
+    let (view, mut vcx) = open_demo_view(size(px(360.0), px(80.0)), 8).expect("demo view");
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            let host_id = gui.state.active_view().snapshot.map_or_else(
+                || HostId::new("local").expect("local host"),
+                |s| s.host.id.clone(),
+            );
+            let mut snap = SimCollector::with_scenario(19, SimScenario::GamingStutter)
+                .preseed_history(1)
+                .remove(0);
+            snap.host.id = host_id;
+            snap.frame = Some(FrameMetrics {
+                frametime_ms: Millis::new(1234.5),
+                gpu_busy_ms: Millis::new(900.0),
+                one_pct_low_fps: NonNegF32::new(0.8),
+                target_name: String::from("stress.exe"),
+            });
+            gui.state.push_local_snapshot(snap);
+            gui.open_hud_in_window(cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Short 80px window gives 44px workspace below toolbar; top and bottom anchors stay vertically contained.
+    for expected_corner in [HudCorner::TopRight, HudCorner::BottomRight] {
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.state.hud_corner),
+            expected_corner
+        );
+        let root = vcx.debug_bounds("baro-hud-root").expect("short hud root");
+        let metrics = vcx
+            .debug_bounds("baro-hud-metrics")
+            .expect("short hud metrics");
+        assert!(root.origin.y >= px(36.0));
+        assert!(root.bottom() <= px(80.0));
+        assert!(metrics.origin.y >= root.origin.y);
+        assert!(metrics.bottom() <= root.bottom());
+        vcx.dispatch_action(CycleHudCorner);
+        vcx.run_until_parked();
+    }
+
+    // Ultra-narrow 120px width with a long frametime keeps primary Frame cell truncated inside `baro-hud-metrics`.
+    vcx.simulate_resize(size(px(120.0), px(240.0)));
+    vcx.run_until_parked();
+    let root = vcx.debug_bounds("baro-hud-root").expect("120px hud root");
+    let metrics = vcx
+        .debug_bounds("baro-hud-metrics")
+        .expect("120px hud metrics");
+    let frame = vcx
+        .debug_bounds("baro-hud-cell-frame")
+        .expect("120px hud frame cell");
+    assert!(root.origin.x >= px(0.0));
+    assert!(root.right() <= px(120.0));
+    assert!(metrics.right() <= root.right());
+    assert!(frame.right() <= metrics.right());
+    assert!(vcx.debug_bounds("baro-hud-cell-low").is_none());
+}
+
+#[test]
+fn cmd_shortcuts_stop_propagation_and_ignore_held_repeats() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 8).expect("demo view");
+    let platform_mods = Modifiers {
+        platform: true,
+        ..Modifiers::default()
+    };
+    let platform_shift_mods = Modifiers {
+        platform: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // Initial Cmd+K and held Cmd+K both consume the keystroke (`!propagate`) without held-repeat strobing.
+    let res = vcx.update(|window, app| {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: platform_mods,
+                    key: String::from("k"),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            app,
+        )
+    });
+    assert!(!res.propagate);
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.palette_open));
+
+    let held_k = vcx.update(|window, app| {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: platform_mods,
+                    key: String::from("k"),
+                    key_char: None,
+                },
+                is_held: true,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            app,
+        )
+    });
+    assert!(!held_k.propagate);
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.palette_open));
+
+    // Initial Cmd+Shift+O and held Cmd+Shift+O both stop propagation while ignoring held repeat.
+    let res_o = vcx.update(|window, app| {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: platform_shift_mods,
+                    key: String::from("o"),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            app,
+        )
+    });
+    assert!(!res_o.propagate);
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_open()));
+
+    let held_o = vcx.update(|window, app| {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: platform_shift_mods,
+                    key: String::from("o"),
+                    key_char: None,
+                },
+                is_held: true,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            app,
+        )
+    });
+    assert!(!held_o.propagate);
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_open()));
+}
+
+struct StaleHudFrameProbe {
+    hud: Entity<HudOverlayView>,
+    observed_child_sizes: Rc<RefCell<Vec<Size<Pixels>>>>,
+}
+
+impl Render for StaleHudFrameProbe {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let observed = Rc::clone(&self.observed_child_sizes);
+        div()
+            .size_full()
+            .flex()
+            .items_start()
+            .on_children_prepainted(move |bounds, _, _| {
+                observed
+                    .borrow_mut()
+                    .extend(bounds.into_iter().map(|bound| bound.size));
+            })
+            .child(self.hud.clone())
+    }
+}
+
+#[test]
+fn stale_hud_overlay_paints_empty_before_deferred_removal() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 8).expect("demo view");
+    // Unmatched generation paints empty on Frame 1 and removes the stale window during effect flush.
+    let main_for_stale = view.clone();
+    let frame1_child_sizes = Rc::new(RefCell::new(Vec::new()));
+    let probe_sizes = Rc::clone(&frame1_child_sizes);
+    let stale_win = vcx
+        .cx
+        .open_window(size(px(320.0), px(64.0)), move |win, cx| {
+            let hud = cx.new(|hud_cx| {
+                HudOverlayView::new(
+                    &main_for_stale,
+                    HudOverlayConfig {
+                        corner: HudCorner::TopRight,
+                        backend: OverlayBackendKind::HeadlessPopUp,
+                        expected_generation: 999,
+                        target_bounds: Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(320.0), px(64.0)),
+                        ),
+                        target_scale: 1.0,
+                    },
+                    win,
+                    hud_cx,
+                )
+            });
+            StaleHudFrameProbe {
+                hud,
+                observed_child_sizes: Rc::clone(&probe_sizes),
+            }
+        });
+    assert_eq!(*frame1_child_sizes.borrow(), vec![size(px(0.0), px(0.0))]);
+    vcx.run_until_parked();
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+    assert!(stale_win.read_with(&vcx.cx, |_, _| ()).is_err());
+
+    // Desktop backends without native click-through also short-circuit `render` to empty `div()`.
+    let unsupported_backend = if cfg!(target_os = "macos") {
+        OverlayBackendKind::X11PopUp
+    } else {
+        OverlayBackendKind::MacOsPanel
+    };
+    vcx.update(|window, app| {
+        view.update(app, |gui, cx| gui.open_hud_overlay(window, cx));
+    });
+    let main_for_empty = view.clone();
+    let empty_win = vcx
+        .cx
+        .open_window(size(px(320.0), px(64.0)), move |win, cx| {
+            HudOverlayView::new(
+                &main_for_empty,
+                HudOverlayConfig {
+                    corner: HudCorner::TopRight,
+                    backend: unsupported_backend,
+                    expected_generation: 1,
+                    target_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(64.0))),
+                    target_scale: 1.0,
+                },
+                win,
+                cx,
+            )
+        });
+    let mut empty_vcx = VisualTestContext::from_window(empty_win.into(), &vcx.cx);
+    empty_vcx.refresh().expect("refresh unsupported overlay");
+    assert!(empty_vcx.debug_bounds("baro-hud-root").is_none());
+
+    vcx.update(|_, app| {
+        view.update(app, BaroGuiView::close_hud_overlay);
+        let _ = empty_win.update(app, |_, win, _| win.remove_window());
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+}
+
+#[test]
+fn hud_compositor_loss_fallback_checks_window_id_and_removes_single_window() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 8).expect("demo view");
+    vcx.update(|window, app| {
+        view.update(app, |gui, cx| gui.open_hud_overlay(window, cx));
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |gui, _| gui.is_hud_open()));
+    assert!(!vcx.read_entity(&view, |gui, _| gui.is_hud_in_window()));
+    let hud_handle = vcx
+        .read_entity(&view, |gui, _| gui.hud_window_handle())
+        .expect("open HUD window handle");
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+
+    // Mismatched WindowId must not demote an active detached HUD window.
+    vcx.update(|window, app| {
+        let main_window_id = window.window_handle().window_id();
+        view.update(app, |gui, cx| {
+            gui.fallback_hud_to_in_window_if_matching(main_window_id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |gui, _| gui.is_hud_open()));
+    assert!(!vcx.read_entity(&view, |gui, _| gui.is_hud_in_window()));
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| gui.hud_window_handle()),
+        Some(hud_handle)
+    );
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+
+    // Matching WindowId transitions cleanly to in-window fallback and tears down the detached window.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.fallback_hud_to_in_window_if_matching(hud_handle.window_id(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |gui, _| gui.is_hud_open()));
+    assert!(vcx.read_entity(&view, |gui, _| gui.is_hud_in_window()));
+    assert!(
+        vcx.read_entity(&view, |gui, _| gui.hud_window_handle())
+            .is_none()
+    );
+    assert!(hud_handle.read_with(&vcx.cx, |_, _| ()).is_err());
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+    assert!(vcx.debug_bounds("baro-hud-root").is_some());
 }

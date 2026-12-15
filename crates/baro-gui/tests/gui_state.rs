@@ -2,13 +2,22 @@ use baro_core::hosts::PeerStatus;
 use baro_core::lens::evaluate;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::parse_ghostty_theme_tokens;
-use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Millis, Percent};
+use baro_core::types::{
+    AttentionBucket, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
+};
 use baro_gui::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
+use baro_gui::hud::{
+    FrameBound, HUD_HEIGHT_PX, HUD_MARGIN_PX, HUD_WIDTH_PX, HudCorner, HudOpenResolution,
+    HudPeerState, OverlayBackendKind, OverlayClickThrough, OverlayDisplayServer,
+    X11_OFFSCREEN_STAGE_PX, build_hud_readout, build_overlay_window_plan, detect_display_server,
+    in_window_hud_rect, pick_containing_monitor, resolve_hud_open_outcome,
+};
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiPalette, GuiThemeMode};
 use baro_gui::view::{build_subsystem_rows, demo_multi_host_collectors, preseed_demo_multi};
 use barod::client::PeerUpdate;
+use gpui::{Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, point, px, size};
 
 #[test]
 fn multi_host_peer_updates_and_fast_host_switching_isolate_scrub_state() {
@@ -509,4 +518,475 @@ fn palette_selection_clamps_when_final_spike_evicts_while_open() {
     );
     state.execute_selected_palette_command();
     assert!(state.rail_collapsed);
+}
+
+#[test]
+fn hud_readout_extracts_frame_metrics_bound_anomalies_and_fallback() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state = GuiState::with_peers(slots, 2, GuiThemeMode::Dark, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 15);
+
+    // Override active snapshot with CPU-bound frame stutter & anomaly.
+    let mut cpu_bound = sims
+        .get_mut(2)
+        .expect("gaming sim")
+        .preseed_history(1)
+        .remove(0);
+    cpu_bound.timestamp_ms += 5_000;
+    cpu_bound.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(22.0),
+        gpu_busy_ms: Millis::new(9.0),
+        one_pct_low_fps: NonNegF32::new(41.0),
+        target_name: String::from("eldenring.exe"),
+    });
+    if let Some(gpu) = cpu_bound.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    state.push_local_snapshot(cpu_bound.clone());
+
+    let readout = build_hud_readout(&state.active_view());
+    assert!(readout.has_frame_stream);
+    assert_eq!(readout.host_label, "win-gaming");
+    assert_eq!(readout.frametime_text, "22.0ms");
+    assert_eq!(readout.one_pct_low_text, "41 fps");
+    assert_eq!(readout.gpu_busy_text, "9.0ms");
+    assert_eq!(readout.frame_bound, Some(FrameBound::CpuBound));
+    assert_eq!(readout.target_name.as_deref(), Some("eldenring.exe"));
+    assert_eq!(
+        readout.anomaly.as_ref().map(|a| a.state),
+        Some(HealthState::Stalled)
+    );
+
+    // GPU-bound frame scenario without thermal throttle stays GPU-bound.
+    let mut gpu_bound = cpu_bound.clone();
+    gpu_bound.timestamp_ms += 1_000;
+    gpu_bound.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(18.0),
+        gpu_busy_ms: Millis::new(16.5),
+        one_pct_low_fps: NonNegF32::new(50.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+    for g in &mut gpu_bound.gpus {
+        g.throttled = false;
+    }
+    state.push_local_snapshot(gpu_bound.clone());
+    let gpu_readout = build_hud_readout(&state.active_view());
+    assert!(gpu_readout.has_frame_stream);
+    assert_eq!(gpu_readout.frame_bound, Some(FrameBound::GpuBound));
+
+    // Active frame stream with empty target name still sets `has_frame_stream`.
+    let mut unnamed_stream = gpu_bound.clone();
+    unnamed_stream.timestamp_ms += 500;
+    unnamed_stream.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(16.7),
+        gpu_busy_ms: Millis::new(15.0),
+        one_pct_low_fps: NonNegF32::new(55.0),
+        target_name: String::new(),
+    });
+    state.push_local_snapshot(unnamed_stream);
+    let unnamed_readout = build_hud_readout(&state.active_view());
+    assert!(unnamed_readout.has_frame_stream);
+    assert_eq!(unnamed_readout.target_name, None);
+    assert_eq!(unnamed_readout.frame_bound, Some(FrameBound::GpuBound));
+
+    // Without active frame stream, HUD falls back to GPU utilization percentage and '--' frametimes.
+    let mut no_frame = gpu_bound;
+    no_frame.timestamp_ms += 1_000;
+    no_frame.frame = None;
+    if let Some(gpu) = no_frame.gpus.first_mut() {
+        gpu.busy_pct = Percent::new(55.0);
+    }
+    state.push_local_snapshot(no_frame);
+    let fallback = build_hud_readout(&state.active_view());
+    assert!(!fallback.has_frame_stream);
+    assert_eq!(fallback.frametime_text, "--");
+    assert_eq!(fallback.one_pct_low_text, "--");
+    assert_eq!(fallback.gpu_busy_text, "55%");
+    assert_eq!(fallback.frame_bound, None);
+    assert_eq!(fallback.target_name, None);
+}
+
+#[test]
+fn hud_readout_disambiguates_bounds_reconnecting_cache_and_unrelated_anomalies() {
+    let mut state = GuiState::with_peers(
+        vec![(
+            HostId::new("win-gaming").expect("host id"),
+            PeerStatus::Connected {
+                transport: String::from("ts"),
+                rtt_ms: Some(5),
+            },
+        )],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut base = SimCollector::with_scenario(9, SimScenario::GamingStutter)
+        .preseed_history(1)
+        .remove(0);
+    for g in &mut base.gpus {
+        g.throttled = false;
+    }
+    base.memory.pressure_pct = Percent::new(10.0);
+    base.network.drops_per_sec = 0;
+
+    // 30ms frametime with 27ms GPU busy has >= 85% GPU occupancy -> GPU-bound (not CPU-bound).
+    let mut heavy_gpu = base.clone();
+    heavy_gpu.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(30.0),
+        gpu_busy_ms: Millis::new(27.0),
+        one_pct_low_fps: NonNegF32::new(31.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+    state.push_local_snapshot(heavy_gpu);
+    let r1 = build_hud_readout(&state.active_view());
+    assert_eq!(r1.frame_bound, Some(FrameBound::GpuBound));
+    assert_eq!(r1.peer_state, HudPeerState::Live);
+
+    // 20ms frametime / 15.5ms GPU busy sits in (0.70, 0.85) band -> balanced/unlabeled.
+    let mut balanced = base.clone();
+    balanced.timestamp_ms += 1_000;
+    balanced.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(20.0),
+        gpu_busy_ms: Millis::new(15.5),
+        one_pct_low_fps: NonNegF32::new(45.0),
+        target_name: String::from("game.exe"),
+    });
+    state.push_local_snapshot(balanced);
+    assert_eq!(build_hud_readout(&state.active_view()).frame_bound, None);
+
+    // Unrelated memory pressure anomaly leaves healthy GPU/frame cells neutral while keeping limiter info.
+    let mut mem_anom = base.clone();
+    mem_anom.timestamp_ms += 2_000;
+    mem_anom.memory.pressure_pct = Percent::new(88.0);
+    mem_anom.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(25.0),
+        gpu_busy_ms: Millis::new(22.0),
+        one_pct_low_fps: NonNegF32::new(38.0),
+        target_name: String::from("game.exe"),
+    });
+    state.push_local_snapshot(mem_anom);
+    let r_anom = build_hud_readout(&state.active_view());
+    assert!(r_anom.anomaly.is_some());
+    assert_eq!(r_anom.frame_bound, Some(FrameBound::GpuBound));
+    assert_eq!(r_anom.frame_health, HealthState::Healthy);
+    assert_eq!(r_anom.gpu_health, HealthState::Healthy);
+
+    // Bidirectional health independence:
+    // 1) CPU-bound stutter with healthy GPU flags `frame_health` ONLY (`gpu_health` stays Healthy).
+    let mut cpu_stutter = base.clone();
+    cpu_stutter.timestamp_ms += 3_000;
+    cpu_stutter.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(24.0),
+        gpu_busy_ms: Millis::new(9.0),
+        one_pct_low_fps: NonNegF32::new(35.0),
+        target_name: String::from("game.exe"),
+    });
+    state.push_local_snapshot(cpu_stutter);
+    let r_cpu_stutter = build_hud_readout(&state.active_view());
+    assert_eq!(r_cpu_stutter.frame_health, HealthState::Stalled);
+    assert_eq!(r_cpu_stutter.gpu_health, HealthState::Healthy);
+
+    // 2) Throttled GPU with smooth frame pacing flags `gpu_health` ONLY (`frame_health` stays Healthy).
+    let mut gpu_throttle = base;
+    gpu_throttle.timestamp_ms += 4_000;
+    if let Some(gpu) = gpu_throttle.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    gpu_throttle.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(10.0),
+        gpu_busy_ms: Millis::new(9.0),
+        one_pct_low_fps: NonNegF32::new(92.0),
+        target_name: String::from("game.exe"),
+    });
+    state.push_local_snapshot(gpu_throttle);
+    let r_gpu_throttle = build_hud_readout(&state.active_view());
+    assert_eq!(r_gpu_throttle.gpu_health, HealthState::Stalled);
+    assert_eq!(r_gpu_throttle.frame_health, HealthState::Healthy);
+
+    // Disconnected peer retains cached snapshot cleanly but marks peer_state Reconnecting (distinct from scrubbed).
+    state.apply_peer_updates(vec![PeerUpdate::Status {
+        host_idx: 0,
+        status: PeerStatus::Reconnecting {
+            last_error: Some(String::from("timeout")),
+        },
+    }]);
+    let r_stale = build_hud_readout(&state.active_view());
+    assert_eq!(r_stale.peer_state, HudPeerState::Reconnecting);
+    assert!(!r_stale.is_scrubbed);
+}
+
+#[test]
+fn hud_corner_cycle_and_display_bounds_clamping() {
+    let c0 = HudCorner::TopRight;
+    let c1 = c0.cycle();
+    let c2 = c1.cycle();
+    let c3 = c2.cycle();
+    let c4 = c3.cycle();
+    assert_eq!(
+        (c0, c1, c2, c3, c4),
+        (
+            HudCorner::TopRight,
+            HudCorner::BottomRight,
+            HudCorner::BottomLeft,
+            HudCorner::TopLeft,
+            HudCorner::TopRight,
+        )
+    );
+
+    let display = Bounds::new(point(px(20.0), px(32.0)), size(px(1900.0), px(1048.0)));
+    let hud_size = size(px(HUD_WIDTH_PX), px(HUD_HEIGHT_PX));
+    let margin = px(HUD_MARGIN_PX);
+    let tr = HudCorner::TopRight.window_bounds_for_display(display, hud_size, margin);
+    let tl = HudCorner::TopLeft.window_bounds_for_display(display, hud_size, margin);
+    let br = HudCorner::BottomRight.window_bounds_for_display(display, hud_size, margin);
+    let bl = HudCorner::BottomLeft.window_bounds_for_display(display, hud_size, margin);
+    assert!(tr.origin.x > tl.origin.x && br.origin.x == tr.origin.x);
+    assert!(br.origin.y > tr.origin.y && bl.origin.y == br.origin.y);
+    assert!(tl.origin.x == px(36.0) && tl.origin.y == px(48.0));
+
+    // Tiny display clamps HUD size safely inside visible bounds.
+    let tiny = Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(40.0)));
+    let clamped = HudCorner::BottomRight.window_bounds_for_display(tiny, hud_size, margin);
+    assert_eq!(clamped.size, tiny.size);
+    assert_eq!(clamped.origin, tiny.origin);
+
+    // Staggered multi-monitor selection picks the containing/majority monitor rather than dead X-screen gaps.
+    let monitors = [(0, 0, 1920, 1080, true), (1920, 400, 2560, 1440, false)];
+    assert_eq!(
+        pick_containing_monitor((2200, 700, 800, 600), &monitors),
+        Some((1920, 400, 2560, 1440))
+    );
+    assert_eq!(
+        pick_containing_monitor((1700, 500, 800, 600), &monitors),
+        Some((1920, 400, 2560, 1440))
+    );
+    assert_eq!(
+        pick_containing_monitor((10000, 10000, 400, 300), &monitors),
+        Some((0, 0, 1920, 1080))
+    );
+}
+
+#[test]
+fn hud_overlay_window_plan_and_palette_commands() {
+    let display = Bounds::new(point(px(20.0), px(32.0)), size(px(1900.0), px(1048.0)));
+    assert_eq!(detect_display_server(None), OverlayDisplayServer::Headless);
+
+    let wayland_plan = build_overlay_window_plan(
+        OverlayDisplayServer::Wayland,
+        HudCorner::TopRight,
+        display,
+        None,
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let plan = wayland_plan.expect("linux wayland layer-shell plan");
+        assert!(!plan.options.focus);
+        assert!(plan.options.show);
+        assert!(!plan.options.is_movable);
+        assert_eq!(
+            plan.options.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(plan.options.titlebar.is_none());
+        assert!(matches!(plan.options.kind, WindowKind::LayerShell(_)));
+        if let WindowKind::LayerShell(layer) = &plan.options.kind {
+            assert_eq!(
+                layer.margin,
+                Some((px(HUD_MARGIN_PX), px(HUD_MARGIN_PX), px(0.0), px(0.0)))
+            );
+        }
+        assert_eq!(plan.backend, OverlayBackendKind::WaylandLayerShell);
+        assert!(plan.backend.requires_native_click_through());
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(wayland_plan.is_none());
+
+    let expected_corner = HudCorner::BottomLeft.window_bounds_for_display(
+        display,
+        size(px(HUD_WIDTH_PX), px(HUD_HEIGHT_PX)),
+        px(HUD_MARGIN_PX),
+    );
+    for (server, expected_backend, expected_show, expect_offscreen_stage) in [
+        (
+            OverlayDisplayServer::X11,
+            OverlayBackendKind::X11PopUp,
+            true,
+            true,
+        ),
+        (
+            OverlayDisplayServer::MacOs,
+            OverlayBackendKind::MacOsPanel,
+            false,
+            false,
+        ),
+        (
+            OverlayDisplayServer::Windows,
+            OverlayBackendKind::WindowsPopUp,
+            false,
+            false,
+        ),
+        (
+            OverlayDisplayServer::Headless,
+            OverlayBackendKind::HeadlessPopUp,
+            true,
+            false,
+        ),
+    ] {
+        let plan = build_overlay_window_plan(server, HudCorner::BottomLeft, display, None)
+            .expect("detached popup plan");
+        assert_eq!(plan.options.kind, WindowKind::PopUp);
+        assert_eq!(plan.options.show, expected_show);
+        assert_eq!(
+            plan.options.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert_eq!(plan.target_bounds, expected_corner);
+        if expect_offscreen_stage {
+            assert_eq!(
+                plan.options.window_bounds,
+                Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(X11_OFFSCREEN_STAGE_PX), px(X11_OFFSCREEN_STAGE_PX)),
+                    expected_corner.size,
+                )))
+            );
+        } else {
+            assert_eq!(
+                plan.options.window_bounds,
+                Some(WindowBounds::Windowed(expected_corner))
+            );
+        }
+        assert_eq!(plan.backend, expected_backend);
+        assert_eq!(
+            plan.backend.requires_native_click_through(),
+            expected_backend != OverlayBackendKind::HeadlessPopUp
+        );
+    }
+}
+
+#[test]
+fn palette_commands_include_hud_actions() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .any(|c| c.action == GuiAction::ToggleHudOverlay)
+    );
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .any(|c| c.action == GuiAction::CycleHudCorner)
+    );
+    state.apply_action(GuiAction::CycleHudCorner);
+    assert_eq!(state.hud_corner, HudCorner::BottomRight);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_hud_margins_clamp_on_narrow_outputs() {
+    let narrow_cases = [
+        (
+            Bounds::new(point(px(0.0), px(0.0)), size(px(480.0), px(70.0))),
+            [
+                (HudCorner::TopRight, (px(6.0), px(0.0), px(0.0), px(0.0))),
+                (HudCorner::TopLeft, (px(6.0), px(0.0), px(0.0), px(0.0))),
+                (HudCorner::BottomRight, (px(0.0), px(0.0), px(6.0), px(0.0))),
+                (HudCorner::BottomLeft, (px(0.0), px(0.0), px(6.0), px(0.0))),
+            ],
+        ),
+        (
+            Bounds::new(point(px(0.0), px(0.0)), size(px(500.0), px(80.0))),
+            [
+                (HudCorner::TopRight, (px(16.0), px(12.0), px(0.0), px(0.0))),
+                (HudCorner::TopLeft, (px(16.0), px(0.0), px(0.0), px(12.0))),
+                (
+                    HudCorner::BottomRight,
+                    (px(0.0), px(12.0), px(16.0), px(0.0)),
+                ),
+                (
+                    HudCorner::BottomLeft,
+                    (px(0.0), px(0.0), px(16.0), px(12.0)),
+                ),
+            ],
+        ),
+    ];
+    for (narrow_display, corners) in narrow_cases {
+        for (corner, expected_margin) in corners {
+            let narrow_plan = build_overlay_window_plan(
+                OverlayDisplayServer::Wayland,
+                corner,
+                narrow_display,
+                None,
+            )
+            .expect("narrow wayland layer-shell plan");
+            assert!(matches!(
+                narrow_plan.options.kind,
+                WindowKind::LayerShell(_)
+            ));
+            if let WindowKind::LayerShell(layer) = narrow_plan.options.kind {
+                let margin = layer.margin.expect("wayland layer-shell margin");
+                assert_eq!(margin, expected_margin);
+                let (top, right, bottom, left) = margin;
+                let clamped_w = px(HUD_WIDTH_PX).min(narrow_display.size.width);
+                let clamped_h = px(HUD_HEIGHT_PX).min(narrow_display.size.height);
+                assert!(left + right + clamped_w <= narrow_display.size.width);
+                assert!(top + bottom + clamped_h <= narrow_display.size.height);
+            }
+        }
+    }
+}
+
+#[test]
+fn in_window_hud_rect_clamps_narrow_viewports() {
+    for viewport in [
+        size(px(1280.0), px(820.0)),
+        size(px(200.0), px(400.0)),
+        size(px(160.0), px(80.0)),
+    ] {
+        let (hud_w, hud_h, margin) = in_window_hud_rect(viewport);
+        assert!(hud_w + margin * 2.0 <= viewport.width);
+        assert!(hud_h + margin * 2.0 <= viewport.height);
+        assert!(hud_w > px(0.0));
+        assert!(hud_h > px(0.0));
+    }
+}
+
+#[test]
+fn hud_open_outcome_transitions_cover_desktop_and_headless() {
+    assert_eq!(
+        resolve_hud_open_outcome(OverlayBackendKind::WaylandLayerShell, Err(true)),
+        HudOpenResolution::FallbackInWindow {
+            cache_layer_shell_unsupported: true
+        }
+    );
+    assert_eq!(
+        resolve_hud_open_outcome(OverlayBackendKind::X11PopUp, Err(false)),
+        HudOpenResolution::FallbackInWindow {
+            cache_layer_shell_unsupported: false
+        }
+    );
+    assert_eq!(
+        resolve_hud_open_outcome(
+            OverlayBackendKind::MacOsPanel,
+            Ok(OverlayClickThrough::Unsupported)
+        ),
+        HudOpenResolution::FallbackInWindow {
+            cache_layer_shell_unsupported: false
+        }
+    );
+    assert_eq!(
+        resolve_hud_open_outcome(
+            OverlayBackendKind::HeadlessPopUp,
+            Ok(OverlayClickThrough::Unsupported)
+        ),
+        HudOpenResolution::OpenDetached {
+            click_through: OverlayClickThrough::Unsupported
+        }
+    );
+    assert_eq!(
+        resolve_hud_open_outcome(OverlayBackendKind::HeadlessPopUp, Err(false)),
+        HudOpenResolution::StayClosed
+    );
 }

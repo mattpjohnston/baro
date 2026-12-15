@@ -2,7 +2,10 @@ use baro_core::types::Lens;
 
 use crate::state::GuiPeerSummary;
 
-gpui::actions!(baro_gui, [QuitApp, CloseWindow]);
+gpui::actions!(
+    baro_gui,
+    [QuitApp, CloseWindow, ToggleHudOverlay, CycleHudCorner]
+);
 
 /// Typed GUI actions dispatched from keyboard shortcuts, buttons, and the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +20,8 @@ pub enum GuiAction {
     ToggleDensity,
     CloseInspector,
     TogglePalette,
+    ToggleHudOverlay,
+    CycleHudCorner,
 }
 
 /// Pure key-dispatch outcome separating modifier/repeat guards from live view mutation.
@@ -126,24 +131,50 @@ pub fn build_palette_commands(
         });
     }
 
-    entries.push(CommandEntry {
-        group: "Appearance",
-        label: String::from("Toggle Dark / Daylight theme"),
-        shortcut: "t",
-        action: GuiAction::ToggleTheme,
-    });
-    entries.push(CommandEntry {
-        group: "Appearance",
-        label: String::from("Toggle Comfortable / Compact density"),
-        shortcut: "d",
-        action: GuiAction::ToggleDensity,
-    });
-    entries.push(CommandEntry {
-        group: "Appearance",
-        label: String::from("Toggle Hosts & Lenses rail"),
-        shortcut: "b",
-        action: GuiAction::ToggleRail,
-    });
+    let hud_shortcut = if cfg!(target_os = "macos") {
+        "Cmd+Shift+O"
+    } else {
+        "Ctrl+Shift+O"
+    };
+    for (group, label, shortcut, action) in [
+        (
+            "Overlay",
+            "Toggle Gaming HUD overlay",
+            hud_shortcut,
+            GuiAction::ToggleHudOverlay,
+        ),
+        (
+            "Overlay",
+            "Move Gaming HUD corner",
+            "",
+            GuiAction::CycleHudCorner,
+        ),
+        (
+            "Appearance",
+            "Toggle Dark / Daylight theme",
+            "t",
+            GuiAction::ToggleTheme,
+        ),
+        (
+            "Appearance",
+            "Toggle Comfortable / Compact density",
+            "d",
+            GuiAction::ToggleDensity,
+        ),
+        (
+            "Appearance",
+            "Toggle Hosts & Lenses rail",
+            "b",
+            GuiAction::ToggleRail,
+        ),
+    ] {
+        entries.push(CommandEntry {
+            group,
+            label: String::from(label),
+            shortcut,
+            action,
+        });
+    }
 
     entries
 }

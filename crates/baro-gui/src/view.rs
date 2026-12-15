@@ -16,19 +16,29 @@ use barod::client::MultiHostManager;
 use gpui::{
     BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable, FontFeatures, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Render,
-    ScrollHandle, SharedString, Stateful, Task, Window, canvas, div, point, prelude::*, px, quad,
-    transparent_black,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowHandle, WindowId,
+    canvas, div, point, prelude::*, px, quad, size, transparent_black,
 };
 
-use crate::actions::{CloseWindow, GuiAction, WorkspaceKeyOutcome, map_workspace_key};
+use crate::actions::{
+    CloseWindow, CycleHudCorner, GuiAction, ToggleHudOverlay, WorkspaceKeyOutcome,
+    map_workspace_key,
+};
+use crate::hud::{
+    HudCorner, HudOpenResolution, HudOverlayConfig, HudOverlayView, OverlayBackendKind,
+    OverlayClickThrough, OverlayDisplayServer, OverlayWindowPlan, build_hud_readout,
+    build_overlay_window_plan, detect_display_server, in_window_hud_rect, render_hud_card,
+    resolve_hud_open_outcome,
+};
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{DensityMetrics, GuiPalette};
 
 const POLL_INTERVAL_MS: u64 = 100;
+const TOOLBAR_HEIGHT_PX: f32 = 36.0;
 const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
 const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
-const MONO_FONT: &str = if cfg!(target_os = "macos") {
+pub(crate) const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(target_os = "windows") {
     "Consolas"
@@ -71,6 +81,19 @@ impl std::fmt::Debug for TelemetrySource {
     }
 }
 
+enum HudOverlayLifecycle {
+    Closed,
+    Opening {
+        generation: u64,
+    },
+    Open {
+        window: WindowHandle<HudOverlayView>,
+        backend: OverlayBackendKind,
+        click_through: OverlayClickThrough,
+    },
+    InWindow,
+}
+
 /// Root GPUI view rendering the Baro instrument window.
 pub struct BaroGuiView {
     pub state: GuiState,
@@ -78,7 +101,11 @@ pub struct BaroGuiView {
     focus_handle: FocusHandle,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     palette_scroll: ScrollHandle,
+    hud_lifecycle: HudOverlayLifecycle,
+    hud_generation: u64,
+    wayland_layer_shell_unsupported: bool,
     _poll_task: Task<()>,
+    _window_closed_sub: Subscription,
 }
 
 impl std::fmt::Debug for BaroGuiView {
@@ -87,6 +114,7 @@ impl std::fmt::Debug for BaroGuiView {
             .field("active_host", &self.state.active_host_index())
             .field("lens", &self.state.lens)
             .field("palette_open", &self.state.palette_open)
+            .field("hud_open", &self.is_hud_open())
             .finish_non_exhaustive()
     }
 }
@@ -106,6 +134,37 @@ impl BaroGuiView {
         cx.observe_window_activation(window, |this, window, cx| {
             this.state.set_window_active(window.is_window_active());
             cx.notify();
+        })
+        .detach();
+
+        let weak_this = cx.weak_entity();
+        let main_window_id = gpui::Window::window_handle(window).window_id();
+        let window_closed_sub = cx.on_window_closed(move |cx, closed_id| {
+            let Some(entity) = weak_this.upgrade() else {
+                return;
+            };
+            if closed_id == main_window_id {
+                let hud_win = entity.update(cx, |this, _| this.take_hud_for_shutdown());
+                if let Some(hud_win) = hud_win {
+                    // Defer so the outer `window_closed_observers` dispatch finishes and restores subscribers
+                    // before removing the HUD window, ensuring macOS `cx.windows().is_empty()` quit runs.
+                    cx.defer(move |cx| {
+                        let _ = hud_win.update(cx, |_, win, _| win.remove_window());
+                    });
+                }
+            } else {
+                entity.update(cx, |this, cx| {
+                    this.handle_hud_window_closed(closed_id, cx);
+                });
+            }
+        });
+
+        cx.on_release(|this, cx| {
+            if let Some(hud_win) = this.take_hud_for_shutdown() {
+                cx.defer(move |cx| {
+                    let _ = hud_win.update(cx, |_, win, _| win.remove_window());
+                });
+            }
         })
         .detach();
 
@@ -131,7 +190,230 @@ impl BaroGuiView {
             focus_handle,
             ribbon_bounds: Rc::new(Cell::new(None)),
             palette_scroll: ScrollHandle::new(),
+            hud_lifecycle: HudOverlayLifecycle::Closed,
+            hud_generation: 0,
+            wayland_layer_shell_unsupported: false,
             _poll_task: poll_task,
+            _window_closed_sub: window_closed_sub,
+        }
+    }
+
+    /// Whether the secondary detached Gaming HUD overlay window is currently open.
+    #[must_use]
+    pub const fn is_hud_open(&self) -> bool {
+        matches!(self.hud_lifecycle, HudOverlayLifecycle::Open { .. })
+    }
+
+    /// Whether the Gaming HUD is rendered inside the main workspace corner (compositor/click-through fallback).
+    #[must_use]
+    pub const fn is_hud_in_window(&self) -> bool {
+        matches!(self.hud_lifecycle, HudOverlayLifecycle::InWindow)
+    }
+
+    /// Whether the Gaming HUD overlay (detached or in-window) is active or opening.
+    #[must_use]
+    pub const fn is_hud_active(&self) -> bool {
+        !matches!(self.hud_lifecycle, HudOverlayLifecycle::Closed)
+    }
+
+    /// Active windowing backend driving the Gaming HUD overlay when open.
+    #[must_use]
+    pub const fn hud_backend(&self) -> Option<OverlayBackendKind> {
+        match &self.hud_lifecycle {
+            HudOverlayLifecycle::Open { backend, .. } => Some(*backend),
+            HudOverlayLifecycle::Closed
+            | HudOverlayLifecycle::Opening { .. }
+            | HudOverlayLifecycle::InWindow => None,
+        }
+    }
+
+    /// Active click-through support reported for the Gaming HUD overlay when open.
+    #[must_use]
+    pub const fn hud_click_through(&self) -> Option<OverlayClickThrough> {
+        match &self.hud_lifecycle {
+            HudOverlayLifecycle::Open { click_through, .. } => Some(*click_through),
+            HudOverlayLifecycle::Closed
+            | HudOverlayLifecycle::Opening { .. }
+            | HudOverlayLifecycle::InWindow => None,
+        }
+    }
+
+    /// Window handle for the open Gaming HUD overlay, if open.
+    #[must_use]
+    pub fn hud_window_handle(&self) -> Option<WindowHandle<HudOverlayView>> {
+        match &self.hud_lifecycle {
+            HudOverlayLifecycle::Open { window, .. } => Some(*window),
+            HudOverlayLifecycle::Closed
+            | HudOverlayLifecycle::Opening { .. }
+            | HudOverlayLifecycle::InWindow => None,
+        }
+    }
+
+    /// Toggles the translucent click-through Gaming HUD corner overlay.
+    pub fn toggle_hud_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_hud_active() {
+            self.close_hud_overlay(cx);
+        } else {
+            self.open_hud_overlay(window, cx);
+        }
+    }
+
+    pub(crate) fn is_hud_expecting_generation(&self, generation: u64) -> bool {
+        self.hud_generation == generation
+            && matches!(
+                self.hud_lifecycle,
+                HudOverlayLifecycle::Opening { generation: g } if g == generation
+            )
+    }
+
+    /// Opens (or re-anchors) the Gaming HUD overlay window at `self.state.hud_corner`.
+    pub fn open_hud_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(old_win) = self.take_hud_for_shutdown() {
+            cx.defer(move |cx| {
+                let _ = old_win.update(cx, |_, win, _| win.remove_window());
+            });
+        }
+        let generation = self.hud_generation;
+
+        let raw_handle = raw_window_handle::HasWindowHandle::window_handle(window)
+            .ok()
+            .map(|h| h.as_raw());
+        let server = detect_display_server(raw_handle);
+        if server == OverlayDisplayServer::Wayland && self.wayland_layer_shell_unsupported {
+            self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+            cx.notify();
+            return;
+        }
+        match crate::overlay_sys::probe_overlay_support(window, server) {
+            crate::overlay_sys::OverlaySupportProbe::Supported => {}
+            crate::overlay_sys::OverlaySupportProbe::ConfirmedUnsupported => {
+                if server == OverlayDisplayServer::Wayland {
+                    self.wayland_layer_shell_unsupported = true;
+                }
+                self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+                cx.notify();
+                return;
+            }
+            crate::overlay_sys::OverlaySupportProbe::Unverified => {
+                self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+                cx.notify();
+                return;
+            }
+        }
+
+        let display = window.display(cx).or_else(|| cx.primary_display());
+        let display_id = display.as_ref().map(|d| d.id());
+        let display_bounds = display.map_or_else(
+            || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+            |d| d.visible_bounds(),
+        );
+        let overlay_bounds = if server == OverlayDisplayServer::X11 {
+            crate::overlay_sys::resolve_x11_monitor_bounds(window).unwrap_or(display_bounds)
+        } else {
+            display_bounds
+        };
+        let corner = self.state.hud_corner;
+        let Some(plan) = build_overlay_window_plan(server, corner, overlay_bounds, display_id)
+        else {
+            self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+            cx.notify();
+            return;
+        };
+        let target_scale = window.scale_factor().max(0.1);
+        let main_entity = cx.entity();
+
+        self.hud_lifecycle = HudOverlayLifecycle::Opening { generation };
+        cx.notify();
+
+        // Detach instead of storing a droppable `Task` so orphan cleanup runs to completion if toggled/closed mid-open.
+        cx.spawn(async move |this, cx| {
+            run_hud_open_task(
+                this,
+                main_entity,
+                plan,
+                corner,
+                generation,
+                target_scale,
+                cx,
+            )
+            .await;
+        })
+        .detach();
+    }
+
+    /// Closes any active or pending Gaming HUD overlay window safely via deferred removal.
+    pub fn close_hud_overlay(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_win) = self.take_hud_for_shutdown() {
+            cx.defer(move |cx| {
+                let _ = old_win.update(cx, |_, win, _| win.remove_window());
+            });
+        }
+        cx.notify();
+    }
+
+    /// Opens the Gaming HUD card inside the main workspace corner fallback.
+    pub fn open_hud_in_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_win) = self.take_hud_for_shutdown() {
+            cx.defer(move |cx| {
+                let _ = old_win.update(cx, |_, win, _| win.remove_window());
+            });
+        }
+        self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+        cx.notify();
+    }
+
+    /// Falls back to the in-window HUD card only if `hud_window_id` matches the active detached HUD.
+    pub fn fallback_hud_to_in_window_if_matching(
+        &mut self,
+        hud_window_id: WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            &self.hud_lifecycle,
+            HudOverlayLifecycle::Open { window, .. } if window.window_id() == hud_window_id
+        ) {
+            self.open_hud_in_window(cx);
+        }
+    }
+
+    fn take_hud_for_shutdown(&mut self) -> Option<WindowHandle<HudOverlayView>> {
+        self.hud_generation = self.hud_generation.wrapping_add(1);
+        match std::mem::replace(&mut self.hud_lifecycle, HudOverlayLifecycle::Closed) {
+            HudOverlayLifecycle::Closed
+            | HudOverlayLifecycle::Opening { .. }
+            | HudOverlayLifecycle::InWindow => None,
+            HudOverlayLifecycle::Open { window, .. } => Some(window),
+        }
+    }
+
+    fn handle_hud_window_closed(&mut self, closed_id: WindowId, cx: &mut Context<Self>) {
+        if let HudOverlayLifecycle::Open { window, .. } = &self.hud_lifecycle
+            && window.window_id() == closed_id
+        {
+            self.hud_generation = self.hud_generation.wrapping_add(1);
+            self.hud_lifecycle = HudOverlayLifecycle::Closed;
+            cx.notify();
+        }
+    }
+
+    fn reanchor_hud_after_corner_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_hud_active() && !self.is_hud_in_window() {
+            self.open_hud_overlay(window, cx);
+        }
+    }
+
+    fn dispatch_gui_action(&mut self, action: GuiAction, window: &Window, cx: &mut Context<Self>) {
+        match action {
+            GuiAction::ToggleHudOverlay => self.toggle_hud_overlay(window, cx),
+            GuiAction::CycleHudCorner => {
+                self.state.apply_action(GuiAction::CycleHudCorner);
+                self.reanchor_hud_after_corner_change(window, cx);
+                cx.notify();
+            }
+            other => {
+                self.state.apply_action(other);
+                cx.notify();
+            }
         }
     }
 
@@ -233,17 +515,31 @@ impl BaroGuiView {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
-        if !event.is_held && cmd_or_ctrl && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("k") {
-            self.toggle_palette_view();
-            cx.notify();
+        if cmd_or_ctrl
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && ks.key.eq_ignore_ascii_case("o")
+        {
+            if !event.is_held {
+                self.toggle_hud_overlay(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if cmd_or_ctrl && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("k") {
+            if !event.is_held {
+                self.toggle_palette_view();
+                cx.notify();
+            }
+            cx.stop_propagation();
             return;
         }
 
         if self.state.palette_open {
-            self.handle_palette_key(event, cx);
+            self.handle_palette_key(event, window, cx);
             return;
         }
 
@@ -251,7 +547,7 @@ impl BaroGuiView {
             ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
         match map_workspace_key(ks.key.as_str(), has_shortcut_modifier, event.is_held) {
             WorkspaceKeyOutcome::Ignore => return,
-            WorkspaceKeyOutcome::Action(action) => self.state.apply_action(action),
+            WorkspaceKeyOutcome::Action(action) => self.dispatch_gui_action(action, window, cx),
             WorkspaceKeyOutcome::StepScrub(delta) => self.state.step_scrub(delta),
             WorkspaceKeyOutcome::MoveWorkload(delta) => self.state.move_workload_selection(delta),
             WorkspaceKeyOutcome::ToggleInspector => self.state.toggle_inspector(),
@@ -269,7 +565,12 @@ impl BaroGuiView {
         cx.notify();
     }
 
-    fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
         match ks.key.as_str() {
             "escape" if !event.is_held => self.close_palette_view(),
@@ -284,8 +585,15 @@ impl BaroGuiView {
                     .scroll_to_item(self.state.palette_selected);
             }
             "enter" if !event.is_held => {
-                self.state.execute_selected_palette_command();
+                let executed = self.state.execute_selected_palette_command();
                 self.reset_palette_scroll();
+                match executed {
+                    Some(GuiAction::ToggleHudOverlay) => self.toggle_hud_overlay(window, cx),
+                    Some(GuiAction::CycleHudCorner) => {
+                        self.reanchor_hud_after_corner_change(window, cx);
+                    }
+                    _ => {}
+                }
             }
             "backspace" => {
                 let mut next = self.state.palette_query.clone();
@@ -336,7 +644,8 @@ impl Render for BaroGuiView {
             .min((viewport_w - 24.0).max(220.0));
 
         let view = self.state.active_view();
-        let toolbar = self.render_toolbar(&view, &pal, cx);
+        let hud_active = self.is_hud_active();
+        let toolbar = self.render_toolbar(&view, &pal, hud_active, cx);
         let rail = if hide_rail {
             None
         } else {
@@ -354,6 +663,10 @@ impl Render for BaroGuiView {
         } else {
             (None, None)
         };
+
+        let in_window_hud = self
+            .is_hud_in_window()
+            .then(|| self.render_in_window_hud(&view, &pal, window));
 
         let mut content = div()
             .relative()
@@ -374,6 +687,7 @@ impl Render for BaroGuiView {
                     .children(rail)
                     .child(workspace)
                     .children(inline_inspector)
+                    .children(in_window_hud)
                     .children(overlay_inspector),
             );
 
@@ -397,9 +711,18 @@ impl Render for BaroGuiView {
             .text_color(pal.text_primary)
             .font_features(tabular_features())
             .track_focus(&self.focus_handle)
-            .on_action::<CloseWindow>(|_, window, _| window.remove_window())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.handle_key_down(ev, cx);
+            .on_action::<CloseWindow>(cx.listener(|this, _, window, cx| {
+                this.close_hud_overlay(cx);
+                window.remove_window();
+            }))
+            .on_action::<ToggleHudOverlay>(cx.listener(|this, _, window, cx| {
+                this.toggle_hud_overlay(window, cx);
+            }))
+            .on_action::<CycleHudCorner>(cx.listener(|this, _, window, cx| {
+                this.dispatch_gui_action(GuiAction::CycleHudCorner, window, cx);
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.handle_scrub_mouse_move(ev, cx);
@@ -415,10 +738,41 @@ impl Render for BaroGuiView {
 }
 
 impl BaroGuiView {
+    fn render_in_window_hud(
+        &self,
+        view: &ActiveGuiView<'_>,
+        pal: &GuiPalette,
+        window: &Window,
+    ) -> Div {
+        let viewport = window.viewport_size();
+        // Exclude the fixed top toolbar so the card stays inside its clipped workspace parent.
+        let workspace_size = size(
+            viewport.width,
+            (viewport.height - px(TOOLBAR_HEIGHT_PX)).max(px(0.0)),
+        );
+        let (hud_w, hud_h, margin) = in_window_hud_rect(workspace_size);
+        let readout = build_hud_readout(view);
+        let card = render_hud_card(
+            &readout,
+            pal,
+            size(hud_w, hud_h),
+            self.state.theme_mode.label(),
+            Some("In-window"),
+        );
+        let holder = div().absolute().w(hud_w).h(hud_h).child(card);
+        match self.state.hud_corner {
+            HudCorner::TopRight => holder.top(margin).right(margin),
+            HudCorner::TopLeft => holder.top(margin).left(margin),
+            HudCorner::BottomRight => holder.bottom(margin).right(margin),
+            HudCorner::BottomLeft => holder.bottom(margin).left(margin),
+        }
+    }
+
     fn render_toolbar(
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
+        hud_active: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let density_label = self.state.density.label();
@@ -441,6 +795,7 @@ impl BaroGuiView {
             left = left.child(toolbar_btn(
                 "toggle-rail-btn",
                 "Rail b",
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::ToggleRail);
@@ -450,7 +805,7 @@ impl BaroGuiView {
         }
 
         div()
-            .h(px(36.0))
+            .h(px(TOOLBAR_HEIGHT_PX))
             .px_3()
             .gap_2()
             .overflow_hidden()
@@ -488,6 +843,7 @@ impl BaroGuiView {
                 pal,
                 density_label,
                 theme_label,
+                hud_active,
                 cx,
             ))
     }
@@ -497,6 +853,7 @@ impl BaroGuiView {
         pal: &GuiPalette,
         density_label: &'static str,
         theme_label: &'static str,
+        hud_active: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let status_col = pal.status_color(health);
@@ -532,6 +889,7 @@ impl BaroGuiView {
             .child(toolbar_btn(
                 "toggle-density-btn",
                 density_label,
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::ToggleDensity);
@@ -541,6 +899,7 @@ impl BaroGuiView {
             .child(toolbar_btn(
                 "toggle-theme-btn",
                 theme_label,
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::ToggleTheme);
@@ -548,8 +907,18 @@ impl BaroGuiView {
                 }),
             ))
             .child(toolbar_btn(
+                "toggle-hud-btn",
+                "HUD",
+                hud_active,
+                pal,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_hud_overlay(window, cx);
+                }),
+            ))
+            .child(toolbar_btn(
                 "open-palette-btn",
                 &format!("Commands  {palette_shortcut}"),
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_palette_view();
@@ -1114,6 +1483,7 @@ impl BaroGuiView {
                         el.child(toolbar_btn(
                             "jump-spike-btn",
                             "Peak spike",
+                            false,
                             pal,
                             cx.listener(|this, _, _, cx| {
                                 this.state.jump_to_peak_spike();
@@ -1124,6 +1494,7 @@ impl BaroGuiView {
                     .child(toolbar_btn(
                         "pause-ribbon-btn",
                         if ribbon.is_live { "Pause" } else { "Live" },
+                        false,
                         pal,
                         cx.listener(|this, _, _, cx| {
                             this.state.toggle_pause();
@@ -1566,6 +1937,7 @@ impl BaroGuiView {
             .child(toolbar_btn(
                 "close-inspector-btn",
                 "Close",
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::CloseInspector);
@@ -1749,6 +2121,7 @@ impl BaroGuiView {
             .child(toolbar_btn(
                 "palette-close-btn",
                 "Esc",
+                false,
                 pal,
                 cx.listener(|this, _, _, cx| {
                     this.close_palette_view();
@@ -1785,9 +2158,9 @@ impl BaroGuiView {
             .items_center()
             .justify_between()
             .gap_3()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.close_palette_view();
-                this.state.apply_action(action);
+                this.dispatch_gui_action(action, window, cx);
                 cx.notify();
             }))
             .child(div().text_xs().child(cmd.label.clone()))
@@ -2181,6 +2554,7 @@ fn paint_rect(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
 fn toolbar_btn(
     id: &'static str,
     label: &str,
+    active: bool,
     pal: &GuiPalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -2193,11 +2567,24 @@ fn toolbar_btn(
         .py(px(3.0))
         .rounded(px(5.0))
         .border_1()
-        .border_color(pal.border_hairline)
+        .border_color(if active {
+            pal.accent
+        } else {
+            pal.border_hairline
+        })
+        .bg(if active {
+            pal.accent_soft
+        } else {
+            gpui::transparent_black()
+        })
         .hover(|s| s.bg(pal.bg_hover).border_color(pal.border_strong))
         .cursor_pointer()
         .text_xs()
-        .text_color(pal.text_secondary)
+        .text_color(if active {
+            pal.accent
+        } else {
+            pal.text_secondary
+        })
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -2210,7 +2597,7 @@ fn section_heading(title: &'static str, pal: &GuiPalette) -> Div {
         .child(title)
 }
 
-fn dot_badge(color: Hsla) -> Div {
+pub(crate) fn dot_badge(color: Hsla) -> Div {
     div()
         .size(px(6.0))
         .rounded(px(3.0))
@@ -2243,7 +2630,7 @@ fn fixed_mono_cell(text: &str, width_px: f32, color: Hsla) -> Div {
         .child(text.to_string())
 }
 
-fn tabular_features() -> FontFeatures {
+pub(crate) fn tabular_features() -> FontFeatures {
     FontFeatures(Arc::new(vec![(String::from("tnum"), 1)]))
 }
 
@@ -2257,6 +2644,131 @@ fn format_peer_status(status: &baro_core::hosts::PeerStatus) -> String {
         baro_core::hosts::PeerStatus::Connecting => String::from("connecting"),
         baro_core::hosts::PeerStatus::Reconnecting { .. } => String::from("reconnecting"),
     }
+}
+
+async fn run_hud_open_task(
+    this: gpui::WeakEntity<BaroGuiView>,
+    main_entity: gpui::Entity<BaroGuiView>,
+    plan: OverlayWindowPlan,
+    corner: HudCorner,
+    generation: u64,
+    target_scale: f32,
+    cx: &mut gpui::AsyncApp,
+) {
+    let still_expected = this
+        .read_with(cx, |view, _| view.is_hud_expecting_generation(generation))
+        .unwrap_or(false);
+    if !still_expected {
+        return;
+    }
+
+    let config = HudOverlayConfig {
+        corner,
+        backend: plan.backend,
+        expected_generation: generation,
+        target_bounds: plan.target_bounds,
+        target_scale,
+    };
+    let (open_win, failed_layer_shell) =
+        open_hud_attempt(&main_entity, plan.options, config, cx).await;
+
+    let outcome = if let Some(handle) = open_win {
+        if let Ok(ct) = handle.read_with(cx, |hud, _| hud.click_through()) {
+            (Some(handle), Ok(ct))
+        } else {
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+            (None, Err(false))
+        }
+    } else {
+        (None, Err(failed_layer_shell))
+    };
+
+    match resolve_hud_open_outcome(config.backend, outcome.1) {
+        HudOpenResolution::FallbackInWindow {
+            cache_layer_shell_unsupported,
+        } => {
+            if let Some(handle) = outcome.0 {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+            }
+            let _ = this.update(cx, |view, cx| {
+                if cache_layer_shell_unsupported {
+                    view.wayland_layer_shell_unsupported = true;
+                }
+                if view.is_hud_expecting_generation(generation) {
+                    view.hud_lifecycle = HudOverlayLifecycle::InWindow;
+                    cx.notify();
+                }
+            });
+        }
+        HudOpenResolution::StayClosed => {
+            if let Some(handle) = outcome.0 {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+            }
+            clear_opening_hud_state(&this, generation, cx);
+        }
+        HudOpenResolution::OpenDetached { click_through } => {
+            let Some(handle) = outcome.0 else {
+                clear_opening_hud_state(&this, generation, cx);
+                return;
+            };
+            let mut orphan = true;
+            let _ = this.update(cx, |view, cx| {
+                if view.is_hud_expecting_generation(generation) {
+                    orphan = false;
+                    view.hud_lifecycle = HudOverlayLifecycle::Open {
+                        window: handle,
+                        backend: config.backend,
+                        click_through,
+                    };
+                    cx.notify();
+                }
+            });
+            if orphan {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+            }
+        }
+    }
+}
+
+async fn open_hud_attempt(
+    main_entity: &gpui::Entity<BaroGuiView>,
+    options: gpui::WindowOptions,
+    config: HudOverlayConfig,
+    cx: &mut gpui::AsyncApp,
+) -> (Option<WindowHandle<HudOverlayView>>, bool) {
+    let main_clone = main_entity.clone();
+    match cx
+        .open_window(options, move |win, cx| {
+            cx.new(|cx| HudOverlayView::new(&main_clone, config, win, cx))
+        })
+        .await
+    {
+        Ok(handle) => (Some(handle), false),
+        Err(err) => {
+            let _ = &err;
+            #[cfg(target_os = "linux")]
+            let layer_shell_unsupported = config.backend == OverlayBackendKind::WaylandLayerShell
+                && err
+                    .downcast_ref::<gpui::layer_shell::LayerShellNotSupportedError>()
+                    .is_some();
+            #[cfg(not(target_os = "linux"))]
+            let layer_shell_unsupported = false;
+            (None, layer_shell_unsupported)
+        }
+    }
+}
+
+fn clear_opening_hud_state(
+    this: &gpui::WeakEntity<BaroGuiView>,
+    generation: u64,
+    cx: &mut gpui::AsyncApp,
+) {
+    let _ = this.update(cx, |view, cx| {
+        if view.is_hud_expecting_generation(generation) {
+            view.hud_lifecycle = HudOverlayLifecycle::Closed;
+            cx.notify();
+        }
+    });
 }
 
 /// Helper building pre-seeded simulated peer list for `--demo-multi-host`.

@@ -193,6 +193,20 @@ fn detect_dataloader_starved(
         .find_map(|g| gpu_dataloader_state(snapshot, g, io_some, io_full).map(|state| (g, state)))
 }
 
+/// Evaluates frame-pacing health independently of GPU thermal throttling.
+#[must_use]
+pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
+    let frame_stutter = snapshot.frame.as_ref().is_some_and(|f| {
+        let ft = f.frametime_ms.value();
+        ft > 13.0 && f.gpu_busy_ms.value() < ft * 0.65
+    });
+    if frame_stutter {
+        HealthState::Stalled
+    } else {
+        HealthState::Healthy
+    }
+}
+
 /// Evaluates per-subsystem health strictly from saturation/pressure/errors rather than raw occupancy.
 #[must_use]
 pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
@@ -240,10 +254,7 @@ pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
 
     let any_throttled = snapshot.gpus.iter().any(|g| g.throttled);
     let dl_state = detect_dataloader_starved(snapshot, io_some, io_full).map(|(_, s)| s);
-    let frame_stutter = snapshot.frame.as_ref().is_some_and(|f| {
-        let ft = f.frametime_ms.value();
-        ft > 13.0 && f.gpu_busy_ms.value() < ft * 0.65
-    });
+    let frame_stutter = evaluate_frame_health(snapshot) != HealthState::Healthy;
 
     let mut gpu = if any_throttled || frame_stutter {
         HealthState::Stalled
@@ -275,22 +286,22 @@ fn detect_anomaly(
 ) -> (Option<Anomaly>, PressureDomain) {
     let mut candidates: Vec<(Anomaly, PressureDomain)> = Vec::with_capacity(6);
 
-    if let Some(frame) = &snapshot.frame {
+    if evaluate_frame_health(snapshot) != HealthState::Healthy
+        && let Some(frame) = &snapshot.frame
+    {
         let ft = frame.frametime_ms.value();
         let gpu_busy = frame.gpu_busy_ms.value();
-        if ft > 13.0 && gpu_busy < ft * 0.65 {
-            candidates.push((
-                Anomaly {
-                    state: HealthState::Stalled,
-                    title: String::from("CPU-bound frame pacing spike"),
-                    detail: format!(
-                        "Frametime {ft:.1} ms (1% low {:.0} fps) while GPU busy stayed at {gpu_busy:.1} ms",
-                        frame.one_pct_low_fps.value()
-                    ),
-                },
-                PressureDomain::Cpu,
-            ));
-        }
+        candidates.push((
+            Anomaly {
+                state: HealthState::Stalled,
+                title: String::from("CPU-bound frame pacing spike"),
+                detail: format!(
+                    "Frametime {ft:.1} ms (1% low {:.0} fps) while GPU busy stayed at {gpu_busy:.1} ms",
+                    frame.one_pct_low_fps.value()
+                ),
+            },
+            PressureDomain::Cpu,
+        ));
     }
 
     let io_some = snapshot

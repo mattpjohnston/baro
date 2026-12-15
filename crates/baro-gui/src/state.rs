@@ -13,6 +13,7 @@ use baro_core::workloads::{
 use barod::client::PeerUpdate;
 
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
+use crate::hud::HudCorner;
 use crate::ribbon::{RibbonFrameSummary, RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
 use crate::theme::{Density, GuiPalette, GuiThemeMode};
 
@@ -137,6 +138,7 @@ pub struct GuiState {
     rail_viewport: RailViewportFit,
     pub density: Density,
     pub theme_mode: GuiThemeMode,
+    pub hud_corner: HudCorner,
     pub custom_tokens: Option<BaroThemeTokens>,
     pub palette_open: bool,
     pub palette_query: String,
@@ -203,6 +205,7 @@ impl GuiState {
             rail_viewport: RailViewportFit::Fits,
             density,
             theme_mode,
+            hud_corner: HudCorner::TopRight,
             custom_tokens,
             palette_open: false,
             palette_query: String::new(),
@@ -768,20 +771,21 @@ impl GuiState {
         self.filtered_palette_commands_for(&peers)
     }
 
-    /// Executes the highlighted Command Palette entry and closes the palette.
-    pub fn execute_selected_palette_command(&mut self) {
+    /// Executes the highlighted Command Palette entry and closes the palette, returning its [`GuiAction`].
+    pub fn execute_selected_palette_command(&mut self) -> Option<GuiAction> {
         let filtered = self.filtered_palette_commands();
         if filtered.is_empty() {
             self.close_palette();
-            return;
+            return None;
         }
         let idx = self.palette_selected.min(filtered.len().saturating_sub(1));
         let Some(entry) = filtered.get(idx).cloned() else {
             self.close_palette();
-            return;
+            return None;
         };
         self.close_palette();
         self.apply_action(entry.action);
+        Some(entry.action)
     }
 
     /// Dispatches a typed [`GuiAction`].
@@ -810,6 +814,8 @@ impl GuiState {
                     self.open_palette();
                 }
             }
+            GuiAction::ToggleHudOverlay => {}
+            GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
         }
     }
 
