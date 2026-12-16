@@ -21,11 +21,6 @@ pub(crate) fn record_startup_display_env() {
 }
 
 /// Tri-state overlay support probe distinguishing confirmed incompatibility from inconclusive checks.
-// REASON(2026-12-15): only Linux and Windows construct non-Supported probe variants.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(dead_code)
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlaySupportProbe {
     Supported,
@@ -81,6 +76,51 @@ impl OverlayPlatformState {
         let _ = state.conn.flush();
         while matches!(state.conn.poll_for_event(), Ok(Some(_))) {}
         true
+    }
+}
+
+/// Checks whether Wayland `zwlr_layer_shell_v1` is available for the current session.
+pub(crate) fn wayland_layer_shell_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            probe_wayland_overlay_support(),
+            OverlaySupportProbe::Supported
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Resolves the process display server when no parent GPUI window handle is available.
+#[must_use]
+pub(crate) fn fallback_display_server_for_process() -> OverlayDisplayServer {
+    #[cfg(target_os = "macos")]
+    {
+        OverlayDisplayServer::MacOs
+    }
+    #[cfg(target_os = "windows")]
+    {
+        OverlayDisplayServer::Windows
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = INHERITED_WAYLAND_SOCKET.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|val| !val.is_empty());
+        if has_wayland {
+            OverlayDisplayServer::Wayland
+        } else if std::env::var_os("DISPLAY").is_some_and(|val| !val.is_empty()) {
+            OverlayDisplayServer::X11
+        } else {
+            OverlayDisplayServer::Headless
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        OverlayDisplayServer::Headless
     }
 }
 

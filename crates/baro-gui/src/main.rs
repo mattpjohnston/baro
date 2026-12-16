@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,10 +10,17 @@ use baro_core::hosts::{HostRegistry, PeerStatus};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
-use baro_gui::actions::{CloseWindow, CycleHudCorner, QuitApp, ToggleHudOverlay};
+use baro_gui::actions::{
+    CloseWindow, CycleHudCorner, CycleTrayReadout, GuiAction, QuitApp, ToggleHudOverlay,
+    ToggleQuickGlance,
+};
 use baro_gui::hud::HudCorner;
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
+use baro_gui::tray::{
+    NativeTrayHandle, TrayEvent, TrayEventQueue, TrayMenuCommand, TrayReadoutMode, TraySnapshot,
+    build_tray_snapshot,
+};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
@@ -21,7 +30,8 @@ use barod::client::{
 };
 use clap::{Parser, ValueEnum};
 use gpui::{
-    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, Entity, KeyBinding, Menu, MenuItem, Subscription, WindowBounds,
+    WindowHandle, WindowOptions, px, size,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -94,6 +104,14 @@ struct Cli {
     /// Corner anchor for the Gaming HUD overlay.
     #[arg(long, value_enum, default_value_t = HudCorner::TopRight)]
     hud_corner: HudCorner,
+
+    /// Disable native OS menu bar / system tray integration.
+    #[arg(long)]
+    no_tray: bool,
+
+    /// Compact metric readout next to the menu bar icon (`off`, `cpu`, or `power`).
+    #[arg(long, value_enum, default_value_t = TrayReadoutMode::Off)]
+    tray_readout: TrayReadoutMode,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -157,6 +175,7 @@ fn build_launch_plan(
         let mut state =
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
         state.hud_corner = cli.hud_corner;
+        state.set_tray_readout(cli.tray_readout);
         preseed_demo_multi(&mut state, &mut sims, 120);
         return Ok(LaunchPlan {
             state,
@@ -182,6 +201,7 @@ fn build_launch_plan(
             state.push_local_snapshot(snap);
         }
         state.hud_corner = cli.hud_corner;
+        state.set_tray_readout(cli.tray_readout);
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::DemoSingle { sim, tick_ms },
@@ -203,6 +223,7 @@ fn build_launch_plan(
         custom_tokens,
     );
     state.hud_corner = cli.hud_corner;
+    state.set_tray_readout(cli.tray_readout);
     Ok(LaunchPlan {
         state,
         source: LaunchSourcePlan::Live(plan.specs),
@@ -263,6 +284,432 @@ fn load_registry_for_cli(
     Ok(load_host_registry(registry_path)?)
 }
 
+#[derive(Default)]
+struct AppRuntime {
+    main_window: Option<WindowHandle<BaroGuiView>>,
+    view: Option<Entity<BaroGuiView>>,
+    tray: Option<NativeTrayHandle>,
+    tray_queue: Option<TrayEventQueue>,
+    last_snapshot: Option<TraySnapshot>,
+    quitting: bool,
+    open_in_flight: bool,
+    view_obs: Option<Subscription>,
+}
+
+fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+    let rt_quit = Rc::clone(runtime);
+    cx.on_action::<QuitApp>(move |_, cx| {
+        rt_quit.borrow_mut().quitting = true;
+        cx.quit();
+    });
+    cx.on_action::<CloseWindow>(|_, cx| {
+        cx.defer(|cx| {
+            if let Some(active) = cx.active_window() {
+                let _ = active.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    });
+    let rt_qg = Rc::clone(runtime);
+    cx.on_action::<ToggleQuickGlance>(move |_, cx| {
+        dispatch_tray_event(&rt_qg, TrayEvent::ToggleQuickGlance(None), cx);
+    });
+    let rt_hud = Rc::clone(runtime);
+    cx.on_action::<ToggleHudOverlay>(move |_, cx| {
+        dispatch_tray_event(
+            &rt_hud,
+            TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay),
+            cx,
+        );
+    });
+    let rt_corner = Rc::clone(runtime);
+    cx.on_action::<CycleHudCorner>(move |_, cx| {
+        let (quitting, main_win, view_opt) = {
+            let rt = rt_corner.borrow();
+            (rt.quitting, rt.main_window, rt.view.clone())
+        };
+        if quitting {
+            return;
+        }
+        if let Some(win) = main_win {
+            let _ = win.update(cx, |gui, window, cx| {
+                gui.cycle_hud_corner_from_app(Some(window), cx);
+            });
+        } else if let Some(view) = view_opt {
+            view.update(cx, |gui, cx| gui.cycle_hud_corner_from_app(None, cx));
+        }
+    });
+    let rt_readout = Rc::clone(runtime);
+    cx.on_action::<CycleTrayReadout>(move |_, cx| {
+        let (quitting, view_opt) = {
+            let rt = rt_readout.borrow();
+            (rt.quitting, rt.view.clone())
+        };
+        if !quitting && let Some(view) = view_opt {
+            view.update(cx, |gui, cx| {
+                gui.state.apply_action(GuiAction::CycleTrayReadout);
+                cx.notify();
+            });
+        }
+    });
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        // Display-only context so macOS NSMenu shows shortcuts while `BaroGuiView::handle_key_down`
+        // stays the single repeat-guarded, propagation-stopping handler across all platforms.
+        KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
+        KeyBinding::new("cmd-shift-g", ToggleQuickGlance, Some("MenuShortcutHint")),
+    ]);
+    cx.set_menus(vec![Menu {
+        name: gpui::SharedString::from("Baro"),
+        items: vec![
+            MenuItem::action("Toggle Quick-Glance Popover", ToggleQuickGlance),
+            MenuItem::action("Toggle Gaming HUD Overlay", ToggleHudOverlay),
+            MenuItem::action("Move Gaming HUD Corner", CycleHudCorner),
+            MenuItem::action("Cycle Menu Bar Readout", CycleTrayReadout),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::separator(),
+            MenuItem::action("Quit Baro", QuitApp),
+        ],
+        disabled: false,
+    }]);
+}
+
+fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+    let (quitting, main_win, existing_view, in_flight) = {
+        let rt = runtime.borrow();
+        (
+            rt.quitting,
+            rt.main_window,
+            rt.view.clone(),
+            rt.open_in_flight,
+        )
+    };
+    if quitting {
+        return;
+    }
+    if let Some(win) = main_win {
+        if win
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        runtime.borrow_mut().main_window = None;
+    }
+    if in_flight {
+        return;
+    }
+    let Some(view) = existing_view else {
+        return;
+    };
+    runtime.borrow_mut().open_in_flight = true;
+    let (target_os, init_bg) = view.read_with(cx, |gui, _| {
+        (
+            gui.state.target_os(),
+            gui.state.platform_chrome().window_background,
+        )
+    });
+    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let view_for_open = view.clone();
+    let open_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: init_bg,
+            titlebar: Some(main_window_titlebar_options(target_os)),
+            focus: true,
+            ..Default::default()
+        },
+        move |window, cx| {
+            view_for_open.update(cx, |gui, cx| gui.attach_main_window(window, cx));
+            view_for_open
+        },
+    );
+    let rt_done = Rc::clone(runtime);
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let res = open_task.await;
+        cx.update(|cx| {
+            let mut rt = rt_done.borrow_mut();
+            rt.open_in_flight = false;
+            if !rt.quitting
+                && let Ok(win) = res
+                && win.entity(cx).is_ok()
+            {
+                rt.main_window = Some(win);
+                drop(rt);
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+fn sync_tray_from_view(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    view: &Entity<BaroGuiView>,
+    cx: &mut gpui::App,
+) {
+    let next = view.read_with(cx, |gui, _| {
+        build_tray_snapshot(&gui.state, gui.is_hud_active())
+    });
+    let mut rt = runtime.borrow_mut();
+    if rt.last_snapshot.as_ref() == Some(&next) {
+        return;
+    }
+    if let Some(tray) = &rt.tray {
+        tray.update(next.clone());
+    }
+    rt.last_snapshot = Some(next);
+}
+
+fn update_window_or_view(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    main_win: Option<gpui::WindowHandle<BaroGuiView>>,
+    view_opt: Option<&Entity<BaroGuiView>>,
+    cx: &mut gpui::App,
+    f: impl FnOnce(&mut BaroGuiView, Option<&gpui::Window>, &mut gpui::Context<BaroGuiView>),
+) {
+    let mut f_opt = Some(f);
+    if let Some(win) = main_win {
+        if win
+            .update(cx, |gui, window, cx| {
+                if let Some(cb) = f_opt.take() {
+                    cb(gui, Some(window), cx);
+                }
+            })
+            .is_ok()
+        {
+            return;
+        }
+        runtime.borrow_mut().main_window = None;
+    }
+    if let Some(cb) = f_opt.take()
+        && let Some(view) = view_opt
+    {
+        view.update(cx, |gui, cx| cb(gui, None, cx));
+    }
+}
+
+fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: &mut gpui::App) {
+    let (quitting, main_win, view_opt) = {
+        let rt = runtime.borrow();
+        (rt.quitting, rt.main_window, rt.view.clone())
+    };
+    if quitting {
+        return;
+    }
+
+    match event {
+        TrayEvent::ToggleQuickGlance(anchor) => {
+            update_window_or_view(runtime, main_win, view_opt.as_ref(), cx, |gui, win, cx| {
+                gui.toggle_quick_glance_from_tray(anchor, win, cx);
+            });
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::OpenMainWindow) => {
+            open_or_focus_main_window(runtime, cx);
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::ToggleQuickGlance) => {
+            update_window_or_view(runtime, main_win, view_opt.as_ref(), cx, |gui, win, cx| {
+                gui.toggle_quick_glance(win, cx);
+            });
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay) => {
+            update_window_or_view(runtime, main_win, view_opt.as_ref(), cx, |gui, win, cx| {
+                if let Some(window) = win {
+                    gui.toggle_hud_overlay(window, cx);
+                } else {
+                    gui.toggle_hud_overlay_from_tray(cx);
+                }
+            });
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::SelectHost(idx)) => {
+            if let Some(view) = view_opt {
+                view.update(cx, |gui, cx| {
+                    gui.state.apply_action(GuiAction::SelectHost(idx));
+                    cx.notify();
+                });
+            }
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::SetReadoutMode(mode)) => {
+            if let Some(view) = view_opt {
+                view.update(cx, |gui, cx| {
+                    gui.state.set_tray_readout(mode);
+                    cx.notify();
+                });
+            }
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::Quit) => {
+            runtime.borrow_mut().quitting = true;
+            cx.quit();
+        }
+    }
+}
+
+fn install_tray_and_callbacks(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    view: &Entity<BaroGuiView>,
+    no_tray: bool,
+    cx: &mut gpui::App,
+) {
+    let rt_open = Rc::clone(runtime);
+    let open_cb = Rc::new(move |cx: &mut gpui::App| {
+        open_or_focus_main_window(&rt_open, cx);
+    });
+    let rt_quit = Rc::clone(runtime);
+    let quit_cb = Rc::new(move |cx: &mut gpui::App| {
+        rt_quit.borrow_mut().quitting = true;
+        cx.quit();
+    });
+    view.update(cx, |gui, _| {
+        gui.set_app_callbacks(open_cb, quit_cb);
+    });
+
+    if no_tray {
+        return;
+    }
+
+    let initial = view.read_with(cx, |gui, _| {
+        build_tray_snapshot(&gui.state, gui.is_hud_active())
+    });
+    let queue = TrayEventQueue::new();
+    let Some(tray) = NativeTrayHandle::start(initial.clone(), queue.clone()) else {
+        return;
+    };
+
+    view.update(cx, |gui, _| gui.set_keep_alive_in_tray(true));
+    let rt_obs = Rc::clone(runtime);
+    let view_obs = cx.observe(view, move |view, cx| {
+        sync_tray_from_view(&rt_obs, &view, cx);
+    });
+
+    {
+        let mut rt = runtime.borrow_mut();
+        rt.tray = Some(tray);
+        rt.tray_queue = Some(queue.clone());
+        rt.last_snapshot = Some(initial);
+        rt.view_obs = Some(view_obs);
+    }
+
+    let rt_events = Rc::clone(runtime);
+    let queue_rx = queue;
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        while let Some(ev) = queue_rx.recv().await {
+            let keep = cx.update(|cx| {
+                dispatch_tray_event(&rt_events, ev, cx);
+                !rt_events.borrow().quitting
+            });
+            if !keep {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+    let rt_exit = Rc::clone(runtime);
+    cx.on_app_quit(move |cx| {
+        let (queue, view_opt, obs) = {
+            let mut rt = rt_exit.borrow_mut();
+            rt.quitting = true;
+            rt.tray = None;
+            (rt.tray_queue.take(), rt.view.clone(), rt.view_obs.take())
+        };
+        drop(obs);
+        if let Some(q) = queue {
+            q.close();
+        }
+        if let Some(view) = view_opt {
+            view.update(cx, |gui, cx| {
+                gui.set_keep_alive_in_tray(false);
+                gui.close_hud_overlay(cx);
+                gui.close_quick_glance(cx);
+            });
+        }
+        async {}
+    })
+    .detach();
+
+    let rt_closed = Rc::clone(runtime);
+    cx.on_window_closed(move |cx, closed_id| {
+        let keep_alive = {
+            let mut rt = rt_closed.borrow_mut();
+            if rt
+                .main_window
+                .is_some_and(|win| win.window_id() == closed_id)
+            {
+                rt.main_window = None;
+            }
+            rt.tray.is_some() && !rt.quitting
+        };
+        if !keep_alive && cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+fn open_initial_main_window(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    plan: LaunchPlan,
+    open_hud: bool,
+    no_tray: bool,
+    startup_err_handle: &Arc<Mutex<Option<String>>>,
+    cx: &mut gpui::App,
+) {
+    let target_os = plan.state.target_os();
+    let init_bg = plan.state.platform_chrome().window_background;
+    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let rt_open = Rc::clone(runtime);
+    let open_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: init_bg,
+            titlebar: Some(main_window_titlebar_options(target_os)),
+            focus: true,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let (init_state, init_source) = plan.into_state_and_source();
+            let view = cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx));
+            if open_hud {
+                view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
+            }
+            view
+        },
+    );
+
+    let err_slot = Arc::clone(startup_err_handle);
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| match open_task.await {
+        Ok(main_win) => {
+            cx.update(|cx| {
+                let Ok(view) = main_win.entity(cx) else {
+                    return;
+                };
+                {
+                    let mut rt = rt_open.borrow_mut();
+                    if rt.quitting {
+                        return;
+                    }
+                    rt.main_window = Some(main_win);
+                    rt.view = Some(view.clone());
+                }
+                install_tray_and_callbacks(&rt_open, &view, no_tray, cx);
+            });
+        }
+        Err(err) => {
+            if let Ok(mut guard) = err_slot.lock() {
+                *guard = Some(err.to_string());
+            }
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let custom_tokens = load_custom_tokens(&cli)?;
@@ -274,84 +721,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ))]
     ensure_graphical_display()?;
     let open_hud = cli.hud;
+    let no_tray = cli.no_tray;
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
 
     baro_gui::init_overlay_platform_env();
-    create_application().run(move |cx| {
-        cx.on_action::<QuitApp>(|_, cx| cx.quit());
-        cx.on_action::<CloseWindow>(|_, cx| {
-            cx.defer(|cx| {
-                if let Some(active) = cx.active_window() {
-                    let _ = active.update(cx, |_, window, _| window.remove_window());
-                }
-            });
-        });
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("ctrl-q", QuitApp, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("ctrl-w", CloseWindow, None),
-            // Display-only context so macOS NSMenu shows `⇧⌘O` while `BaroGuiView::handle_key_down`
-            // stays the single repeat-guarded, propagation-stopping handler across all platforms.
-            KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
-        ]);
-        cx.set_menus(vec![Menu {
-            name: gpui::SharedString::from("Baro"),
-            items: vec![
-                MenuItem::action("Toggle Gaming HUD Overlay", ToggleHudOverlay),
-                MenuItem::action("Move Gaming HUD Corner", CycleHudCorner),
-                MenuItem::separator(),
-                MenuItem::action("Close Window", CloseWindow),
-                MenuItem::separator(),
-                MenuItem::action("Quit Baro", QuitApp),
-            ],
-            disabled: false,
-        }]);
-
-        cx.on_window_closed(|cx, _window_id| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let Some(plan) = plan_opt.take() else {
-            return;
-        };
-        let target_os = plan.state.target_os();
-        let init_bg = plan.state.platform_chrome().window_background;
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_background: init_bg,
-                titlebar: Some(main_window_titlebar_options(target_os)),
-                focus: true,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let (init_state, init_source) = plan.into_state_and_source();
-                let view = cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx));
-                if open_hud {
-                    view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
-                }
-                view
-            },
-        );
-
-        let err_slot = Arc::clone(&startup_err_handle);
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            if let Err(err) = open_task.await {
-                if let Ok(mut guard) = err_slot.lock() {
-                    *guard = Some(err.to_string());
-                }
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-
+    let runtime = Rc::new(RefCell::new(AppRuntime::default()));
+    let rt_reopen = Rc::clone(&runtime);
+    let app = create_application();
+    app.on_reopen(move |cx| {
+        open_or_focus_main_window(&rt_reopen, cx);
+    });
+    app.run(move |cx| {
+        configure_global_actions_and_menus(&runtime, cx);
+        install_app_lifecycle_hooks(&runtime, cx);
+        if let Some(plan) = plan_opt.take() {
+            open_initial_main_window(&runtime, plan, open_hud, no_tray, &startup_err_handle, cx);
+        }
         cx.activate(true);
     });
 
@@ -492,5 +879,29 @@ mod tests {
         let daylight_cli = Cli::try_parse_from(["baro-gui", "--demo", "--theme", "daylight"])
             .expect("daylight cli");
         assert_eq!(daylight_cli.theme, GuiThemeMode::Daylight);
+    }
+
+    #[test]
+    fn tray_cli_flags_default_enabled_and_populate_readout_mode() {
+        let registry = HostRegistry::default();
+        let default_cli = Cli::try_parse_from(["baro-gui", "--demo"]).expect("default cli");
+        assert!(!default_cli.no_tray);
+        assert_eq!(default_cli.tray_readout, TrayReadoutMode::Off);
+        let default_plan = build_launch_plan(&default_cli, &registry, None).expect("default plan");
+        assert_eq!(default_plan.state.tray_readout, TrayReadoutMode::Off);
+
+        let cpu_cli =
+            Cli::try_parse_from(["baro-gui", "--demo", "--no-tray", "--tray-readout", "cpu"])
+                .expect("cpu tray cli");
+        assert!(cpu_cli.no_tray);
+        assert_eq!(cpu_cli.tray_readout, TrayReadoutMode::CpuPercent);
+        let cpu_plan = build_launch_plan(&cpu_cli, &registry, None).expect("cpu tray plan");
+        assert_eq!(cpu_plan.state.tray_readout, TrayReadoutMode::CpuPercent);
+
+        let power_cli = Cli::try_parse_from(["baro-gui", "--demo", "--tray-readout", "power"])
+            .expect("power tray cli");
+        assert_eq!(power_cli.tray_readout, TrayReadoutMode::PowerWatts);
+        let power_plan = build_launch_plan(&power_cli, &registry, None).expect("power tray plan");
+        assert_eq!(power_plan.state.tray_readout, TrayReadoutMode::PowerWatts);
     }
 }

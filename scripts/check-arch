@@ -316,6 +316,7 @@ def strip_attributes_preserving_lines(stripped_src: str) -> list[str]:
 ALLOWED_UNSAFE_FILES = {
     'crates/baro-collectors/src/macos_sys.rs',
     'crates/baro-gui/src/overlay_sys.rs',
+    'crates/baro-gui/src/tray_sys.rs',
 }
 FORBID_UNSAFE_CRATE_ROOTS = [
     'crates/baro-core/src/lib.rs',

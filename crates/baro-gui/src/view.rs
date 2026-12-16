@@ -22,8 +22,8 @@ use gpui::{
 };
 
 use crate::actions::{
-    CloseWindow, CycleHudCorner, GuiAction, ToggleHudOverlay, WorkspaceKeyOutcome,
-    map_workspace_key,
+    CloseWindow, CycleHudCorner, CycleTrayReadout, GuiAction, ToggleHudOverlay, ToggleQuickGlance,
+    WorkspaceKeyOutcome, map_workspace_key,
 };
 use crate::hud::{
     HudCorner, HudOpenResolution, HudOverlayConfig, HudOverlayView, OverlayBackendKind,
@@ -31,13 +31,18 @@ use crate::hud::{
     build_overlay_window_plan, detect_display_server, in_window_hud_rect, render_hud_card,
     resolve_hud_open_outcome,
 };
+use crate::quick_glance::{
+    QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan, build_quick_glance_window_plan,
+};
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{DensityMetrics, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance};
+use crate::tray::TrayAnchorPoint;
 
 const POLL_INTERVAL_MS: u64 = 100;
 const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
 const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
+const QUICK_GLANCE_BLUR_DEBOUNCE_MS: u64 = 250;
 
 #[derive(Clone, Copy)]
 struct UiFrameStyle {
@@ -102,6 +107,16 @@ enum HudOverlayLifecycle {
     InWindow,
 }
 
+enum QuickGlanceLifecycle {
+    Closed,
+    Opening {
+        generation: u64,
+    },
+    Open {
+        window: WindowHandle<QuickGlanceView>,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppAppearanceCache {
     FollowOs,
@@ -117,6 +132,8 @@ impl AppAppearanceCache {
     }
 }
 
+type AppCallback = Rc<dyn Fn(&mut gpui::App)>;
+
 /// Root GPUI view rendering the Baro instrument window.
 pub struct BaroGuiView {
     pub state: GuiState,
@@ -126,9 +143,17 @@ pub struct BaroGuiView {
     palette_scroll: ScrollHandle,
     hud_lifecycle: HudOverlayLifecycle,
     hud_generation: u64,
+    quick_glance_lifecycle: QuickGlanceLifecycle,
+    quick_glance_generation: u64,
+    last_quick_glance_blur: Option<Instant>,
+    main_window_id: Option<WindowId>,
+    keep_alive_in_tray: bool,
     wayland_layer_shell_unsupported: bool,
     last_window_background: WindowBackgroundAppearance,
     last_app_appearance: AppAppearanceCache,
+    open_main_window_cb: Option<AppCallback>,
+    quit_app_cb: Option<AppCallback>,
+    window_subs: Vec<Subscription>,
     _poll_task: Task<()>,
     _window_closed_sub: Subscription,
 }
@@ -153,71 +178,44 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        state.set_window_active(window.is_window_active());
         let init_bg = state.platform_chrome().window_background;
         let init_app_appearance = state.desired_app_appearance();
-        window.set_background_appearance(init_bg);
-        cx.set_window_appearance(init_app_appearance);
         state.set_system_appearance(SystemAppearance::from_window_appearance(
             cx.window_appearance(),
         ));
-        crate::overlay_sys::sync_windows_caption_appearance(
-            window,
-            init_app_appearance,
-            state.system_appearance,
-            init_bg,
-        );
-
-        cx.observe_window_activation(window, |this, window, cx| {
-            this.state.set_window_active(window.is_window_active());
-            cx.notify();
-        })
-        .detach();
-
-        cx.observe_window_appearance(window, |this, window, cx| {
-            let next = SystemAppearance::from_window_appearance(window.appearance());
-            let changed = this.state.sync_os_appearance(next);
-            crate::overlay_sys::sync_windows_caption_appearance(
-                window,
-                this.state.desired_app_appearance(),
-                this.state.system_appearance,
-                this.state.platform_chrome().window_background,
-            );
-            if changed {
-                cx.notify();
-            }
-        })
-        .detach();
 
         let weak_this = cx.weak_entity();
-        let main_window_id = gpui::Window::window_handle(window).window_id();
         let window_closed_sub = cx.on_window_closed(move |cx, closed_id| {
             let Some(entity) = weak_this.upgrade() else {
                 return;
             };
-            if closed_id == main_window_id {
-                let hud_win = entity.update(cx, |this, _| this.take_hud_for_shutdown());
-                if let Some(hud_win) = hud_win {
-                    // Defer so the outer `window_closed_observers` dispatch finishes and restores subscribers
-                    // before removing the HUD window, ensuring macOS `cx.windows().is_empty()` quit runs.
-                    cx.defer(move |cx| {
-                        let _ = hud_win.update(cx, |_, win, _| win.remove_window());
-                    });
-                }
+            let is_main = entity.read_with(cx, |this, _| this.main_window_id == Some(closed_id));
+            if is_main {
+                let (hud_win, qg_win) = entity.update(cx, |this, _| {
+                    this.main_window_id = None;
+                    this.window_subs.clear();
+                    if this.keep_alive_in_tray {
+                        (None, None)
+                    } else {
+                        (
+                            this.take_hud_for_shutdown(),
+                            this.take_quick_glance_for_shutdown(),
+                        )
+                    }
+                });
+                close_deferred_windows(hud_win, qg_win, cx);
             } else {
                 entity.update(cx, |this, cx| {
                     this.handle_hud_window_closed(closed_id, cx);
+                    this.handle_quick_glance_window_closed(closed_id, cx);
                 });
             }
         });
 
         cx.on_release(|this, cx| {
-            if let Some(hud_win) = this.take_hud_for_shutdown() {
-                cx.defer(move |cx| {
-                    let _ = hud_win.update(cx, |_, win, _| win.remove_window());
-                });
-            }
+            let hud_win = this.take_hud_for_shutdown();
+            let qg_win = this.take_quick_glance_for_shutdown();
+            close_deferred_windows(hud_win, qg_win, cx);
         })
         .detach();
 
@@ -237,7 +235,7 @@ impl BaroGuiView {
             }
         });
 
-        Self {
+        let mut view = Self {
             state,
             source,
             focus_handle,
@@ -245,11 +243,92 @@ impl BaroGuiView {
             palette_scroll: ScrollHandle::new(),
             hud_lifecycle: HudOverlayLifecycle::Closed,
             hud_generation: 0,
+            quick_glance_lifecycle: QuickGlanceLifecycle::Closed,
+            quick_glance_generation: 0,
+            last_quick_glance_blur: None,
+            main_window_id: None,
+            keep_alive_in_tray: false,
             wayland_layer_shell_unsupported: false,
             last_window_background: init_bg,
             last_app_appearance: AppAppearanceCache::from_option(init_app_appearance),
+            open_main_window_cb: None,
+            quit_app_cb: None,
+            window_subs: Vec::new(),
             _poll_task: poll_task,
             _window_closed_sub: window_closed_sub,
+        };
+        view.attach_main_window(window, cx);
+        view
+    }
+
+    /// Binds activation, appearance, and focus listeners to a newly opened main workspace window.
+    pub fn attach_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_subs.clear();
+        self.main_window_id = Some(gpui::Window::window_handle(window).window_id());
+        self.focus_handle.focus(window, cx);
+        self.state.set_window_active(window.is_window_active());
+        self.last_window_background = self.state.platform_chrome().window_background;
+        let next_app = self.state.desired_app_appearance();
+        self.last_app_appearance = AppAppearanceCache::from_option(next_app);
+        window.set_background_appearance(self.last_window_background);
+        cx.set_window_appearance(next_app);
+        let _ = self
+            .state
+            .sync_os_appearance(SystemAppearance::from_window_appearance(
+                cx.window_appearance(),
+            ));
+        crate::overlay_sys::sync_windows_caption_appearance(
+            window,
+            next_app,
+            self.state.system_appearance,
+            self.last_window_background,
+        );
+
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.state.set_window_active(window.is_window_active());
+            cx.notify();
+        });
+        let app_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            let next = SystemAppearance::from_window_appearance(window.appearance());
+            let changed = this.state.sync_os_appearance(next);
+            crate::overlay_sys::sync_windows_caption_appearance(
+                window,
+                this.state.desired_app_appearance(),
+                this.state.system_appearance,
+                this.state.platform_chrome().window_background,
+            );
+            if changed {
+                cx.notify();
+            }
+        });
+        self.window_subs.push(act_sub);
+        self.window_subs.push(app_sub);
+    }
+
+    /// Configures whether closing the main window leaves `BaroGuiView` active in the OS tray.
+    pub const fn set_keep_alive_in_tray(&mut self, keep_alive: bool) {
+        self.keep_alive_in_tray = keep_alive;
+    }
+
+    /// Registers app-level callbacks for reopening the main window or quitting cleanly from popovers.
+    pub fn set_app_callbacks(&mut self, open_main: AppCallback, quit_app: AppCallback) {
+        self.open_main_window_cb = Some(open_main);
+        self.quit_app_cb = Some(quit_app);
+    }
+
+    /// Requests reopening or activating the main Baro window cleanly on the UI thread.
+    pub fn request_open_main_window(&self, cx: &mut Context<Self>) {
+        if let Some(cb) = self.open_main_window_cb.clone() {
+            cx.defer(move |cx| cb(cx));
+        }
+    }
+
+    /// Requests terminating the application cleanly on the UI thread.
+    pub fn request_quit_app(&self, cx: &mut Context<Self>) {
+        if let Some(cb) = self.quit_app_cb.clone() {
+            cx.defer(move |cx| cb(cx));
+        } else {
+            cx.defer(|cx| cx.quit());
         }
     }
 
@@ -336,11 +415,153 @@ impl BaroGuiView {
 
     /// Toggles the translucent click-through Gaming HUD corner overlay.
     pub fn toggle_hud_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.toggle_hud_overlay_with_window(Some(window), cx);
+    }
+
+    /// Toggles the Gaming HUD overlay from the tray menu when no window reference is guaranteed.
+    pub fn toggle_hud_overlay_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.toggle_hud_overlay_with_window(None, cx);
+    }
+
+    fn toggle_hud_overlay_with_window(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
         if self.is_hud_active() {
             self.close_hud_overlay(cx);
         } else {
-            self.open_hud_overlay(window, cx);
+            self.open_hud_overlay_inner(window, cx);
         }
+    }
+
+    /// Whether the Quick-Glance tray popover window is open or opening.
+    #[must_use]
+    pub const fn is_quick_glance_open(&self) -> bool {
+        !matches!(self.quick_glance_lifecycle, QuickGlanceLifecycle::Closed)
+    }
+
+    /// Window handle for the open Quick-Glance popover, if open.
+    #[must_use]
+    pub fn quick_glance_window_handle(&self) -> Option<WindowHandle<QuickGlanceView>> {
+        match &self.quick_glance_lifecycle {
+            QuickGlanceLifecycle::Open { window } => Some(*window),
+            QuickGlanceLifecycle::Closed | QuickGlanceLifecycle::Opening { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_quick_glance_expecting_generation(&self, generation: u64) -> bool {
+        self.quick_glance_generation == generation
+            && matches!(
+                self.quick_glance_lifecycle,
+                QuickGlanceLifecycle::Opening { generation: g } if g == generation
+            )
+    }
+
+    /// Toggles the tray Quick-Glance popover via tray icon click (respecting recent blur debounce).
+    pub fn toggle_quick_glance_from_tray(
+        &mut self,
+        anchor: Option<TrayAnchorPoint>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_quick_glance_open() {
+            self.close_quick_glance(cx);
+            return;
+        }
+        if let Some(blurred_at) = self.last_quick_glance_blur.take()
+            && blurred_at.elapsed() < Duration::from_millis(QUICK_GLANCE_BLUR_DEBOUNCE_MS)
+        {
+            return;
+        }
+        self.open_quick_glance(anchor, window, cx);
+    }
+
+    /// Toggles the tray Quick-Glance popover unconditionally from keyboard or palette actions.
+    pub fn toggle_quick_glance(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.is_quick_glance_open() {
+            self.close_quick_glance(cx);
+        } else {
+            self.last_quick_glance_blur = None;
+            self.open_quick_glance(None, window, cx);
+        }
+    }
+
+    /// Opens (or re-anchors) the Quick-Glance tray popover window.
+    pub fn open_quick_glance(
+        &mut self,
+        anchor: Option<TrayAnchorPoint>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old_win) = self.take_quick_glance_for_shutdown() {
+            cx.defer(move |cx| {
+                let _ = old_win.update(cx, |_, win, _| win.remove_window());
+            });
+        }
+        let generation = self.quick_glance_generation;
+        let server = window.map_or_else(
+            crate::overlay_sys::fallback_display_server_for_process,
+            |win| {
+                let raw = raw_window_handle::HasWindowHandle::window_handle(win)
+                    .ok()
+                    .map(|h| h.as_raw());
+                detect_display_server(raw)
+            },
+        );
+        let display = anchor
+            .and_then(|pt| {
+                let displays = cx.displays();
+                if let Some(did) = pt.display_id
+                    && let Some(matched) = displays.iter().find(|d| u64::from(d.id()) == did)
+                {
+                    return Some(Rc::clone(matched));
+                }
+                displays
+                    .into_iter()
+                    .find(|d| d.bounds().contains(&point(px(pt.x), px(pt.y))))
+            })
+            .or_else(|| window.and_then(|win| win.display(cx)))
+            .or_else(|| cx.primary_display());
+        let display_id = display.as_ref().map(|d| d.id());
+        let display_bounds = display.map_or_else(
+            || Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0))),
+            |d| d.visible_bounds(),
+        );
+        let wayland_layer_shell = server == OverlayDisplayServer::Wayland
+            && !self.wayland_layer_shell_unsupported
+            && crate::overlay_sys::wayland_layer_shell_available();
+        let target = QuickGlanceTarget {
+            server,
+            anchor,
+            display_bounds,
+            display_id,
+            peer_count: self.state.host_count(),
+            target_os: self.state.target_os(),
+            chrome: self.state.platform_chrome(),
+            wayland_layer_shell,
+        };
+        let plan = build_quick_glance_window_plan(target);
+        let main_entity = cx.entity();
+        self.quick_glance_lifecycle = QuickGlanceLifecycle::Opening { generation };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            run_quick_glance_open_task(this, main_entity, target, plan, generation, cx).await;
+        })
+        .detach();
+    }
+
+    /// Dismisses Quick-Glance when its window loses OS focus and records blur debounce time.
+    pub fn dismiss_quick_glance_on_blur(&mut self, cx: &mut Context<Self>) {
+        self.last_quick_glance_blur = Some(Instant::now());
+        self.close_quick_glance(cx);
+    }
+
+    /// Closes any active or pending Quick-Glance popover window safely via deferred removal.
+    pub fn close_quick_glance(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_win) = self.take_quick_glance_for_shutdown() {
+            cx.defer(move |cx| {
+                let _ = old_win.update(cx, |_, win, _| win.remove_window());
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn is_hud_expecting_generation(&self, generation: u64) -> bool {
@@ -353,6 +574,10 @@ impl BaroGuiView {
 
     /// Opens (or re-anchors) the Gaming HUD overlay window at `self.state.hud_corner`.
     pub fn open_hud_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.open_hud_overlay_inner(Some(window), cx);
+    }
+
+    fn open_hud_overlay_inner(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
         if let Some(old_win) = self.take_hud_for_shutdown() {
             cx.defer(move |cx| {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
@@ -360,51 +585,74 @@ impl BaroGuiView {
         }
         let generation = self.hud_generation;
 
-        let raw_handle = raw_window_handle::HasWindowHandle::window_handle(window)
-            .ok()
-            .map(|h| h.as_raw());
-        let server = detect_display_server(raw_handle);
+        let server = window.map_or_else(
+            crate::overlay_sys::fallback_display_server_for_process,
+            |win| {
+                let raw_handle = raw_window_handle::HasWindowHandle::window_handle(win)
+                    .ok()
+                    .map(|h| h.as_raw());
+                detect_display_server(raw_handle)
+            },
+        );
         if server == OverlayDisplayServer::Wayland && self.wayland_layer_shell_unsupported {
-            self.hud_lifecycle = HudOverlayLifecycle::InWindow;
-            cx.notify();
+            self.open_hud_in_window(cx);
             return;
         }
-        match crate::overlay_sys::probe_overlay_support(window, server) {
+        let probe = match window {
+            Some(win) => crate::overlay_sys::probe_overlay_support(win, server),
+            None => match server {
+                OverlayDisplayServer::Wayland => {
+                    if crate::overlay_sys::wayland_layer_shell_available() {
+                        crate::overlay_sys::OverlaySupportProbe::Supported
+                    } else {
+                        crate::overlay_sys::OverlaySupportProbe::ConfirmedUnsupported
+                    }
+                }
+                OverlayDisplayServer::MacOs | OverlayDisplayServer::Headless => {
+                    crate::overlay_sys::OverlaySupportProbe::Supported
+                }
+                OverlayDisplayServer::X11 | OverlayDisplayServer::Windows => {
+                    crate::overlay_sys::OverlaySupportProbe::Unverified
+                }
+            },
+        };
+        match probe {
             crate::overlay_sys::OverlaySupportProbe::Supported => {}
             crate::overlay_sys::OverlaySupportProbe::ConfirmedUnsupported => {
                 if server == OverlayDisplayServer::Wayland {
                     self.wayland_layer_shell_unsupported = true;
                 }
-                self.hud_lifecycle = HudOverlayLifecycle::InWindow;
-                cx.notify();
+                self.open_hud_in_window(cx);
                 return;
             }
             crate::overlay_sys::OverlaySupportProbe::Unverified => {
-                self.hud_lifecycle = HudOverlayLifecycle::InWindow;
-                cx.notify();
+                self.open_hud_in_window(cx);
                 return;
             }
         }
 
-        let display = window.display(cx).or_else(|| cx.primary_display());
+        let display = window
+            .and_then(|win| win.display(cx))
+            .or_else(|| cx.primary_display());
         let display_id = display.as_ref().map(|d| d.id());
         let display_bounds = display.map_or_else(
             || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
             |d| d.visible_bounds(),
         );
-        let overlay_bounds = if server == OverlayDisplayServer::X11 {
-            crate::overlay_sys::resolve_x11_monitor_bounds(window).unwrap_or(display_bounds)
+        let overlay_bounds = if server == OverlayDisplayServer::X11
+            && let Some(win) = window
+        {
+            crate::overlay_sys::resolve_x11_monitor_bounds(win).unwrap_or(display_bounds)
         } else {
             display_bounds
         };
         let corner = self.state.hud_corner;
         let Some(plan) = build_overlay_window_plan(server, corner, overlay_bounds, display_id)
         else {
-            self.hud_lifecycle = HudOverlayLifecycle::InWindow;
-            cx.notify();
+            self.open_hud_in_window(cx);
             return;
         };
-        let target_scale = window.scale_factor().max(0.1);
+        let target_scale = window.map_or(1.0, |win| win.scale_factor().max(0.1));
         let main_entity = cx.entity();
 
         self.hud_lifecycle = HudOverlayLifecycle::Opening { generation };
@@ -436,7 +684,7 @@ impl BaroGuiView {
         cx.notify();
     }
 
-    /// Opens the Gaming HUD card inside the main workspace corner fallback.
+    /// Opens the Gaming HUD card inside the main workspace corner fallback (reopening the main window if closed in tray).
     pub fn open_hud_in_window(&mut self, cx: &mut Context<Self>) {
         if let Some(old_win) = self.take_hud_for_shutdown() {
             cx.defer(move |cx| {
@@ -444,6 +692,18 @@ impl BaroGuiView {
             });
         }
         self.hud_lifecycle = HudOverlayLifecycle::InWindow;
+        if self.main_window_id.is_none() {
+            self.request_open_main_window(cx);
+        }
+        cx.notify();
+    }
+
+    /// Cycles the Gaming HUD corner and re-anchors an active detached HUD from global menus or the main window.
+    pub fn cycle_hud_corner_from_app(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        self.state.apply_action(GuiAction::CycleHudCorner);
+        if self.is_hud_active() && !self.is_hud_in_window() {
+            self.open_hud_overlay_inner(window, cx);
+        }
         cx.notify();
     }
 
@@ -458,6 +718,27 @@ impl BaroGuiView {
             HudOverlayLifecycle::Open { window, .. } if window.window_id() == hud_window_id
         ) {
             self.open_hud_in_window(cx);
+        }
+    }
+
+    fn take_quick_glance_for_shutdown(&mut self) -> Option<WindowHandle<QuickGlanceView>> {
+        self.quick_glance_generation = self.quick_glance_generation.wrapping_add(1);
+        match std::mem::replace(
+            &mut self.quick_glance_lifecycle,
+            QuickGlanceLifecycle::Closed,
+        ) {
+            QuickGlanceLifecycle::Closed | QuickGlanceLifecycle::Opening { .. } => None,
+            QuickGlanceLifecycle::Open { window } => Some(window),
+        }
+    }
+
+    fn handle_quick_glance_window_closed(&mut self, closed_id: WindowId, cx: &mut Context<Self>) {
+        if let QuickGlanceLifecycle::Open { window } = &self.quick_glance_lifecycle
+            && window.window_id() == closed_id
+        {
+            self.quick_glance_generation = self.quick_glance_generation.wrapping_add(1);
+            self.quick_glance_lifecycle = QuickGlanceLifecycle::Closed;
+            cx.notify();
         }
     }
 
@@ -490,6 +771,7 @@ impl BaroGuiView {
     fn dispatch_gui_action(&mut self, action: GuiAction, window: &Window, cx: &mut Context<Self>) {
         match action {
             GuiAction::ToggleHudOverlay => self.toggle_hud_overlay(window, cx),
+            GuiAction::ToggleQuickGlance => self.toggle_quick_glance(Some(window), cx),
             GuiAction::CycleHudCorner => {
                 self.state.apply_action(GuiAction::CycleHudCorner);
                 self.reanchor_hud_after_corner_change(window, cx);
@@ -619,6 +901,17 @@ impl BaroGuiView {
             cx.stop_propagation();
             return;
         }
+        if cmd_or_ctrl
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && ks.key.eq_ignore_ascii_case("g")
+        {
+            if !event.is_held {
+                self.toggle_quick_glance(Some(window), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if cmd_or_ctrl && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("k") {
             if !event.is_held {
                 self.toggle_palette_view();
@@ -679,6 +972,9 @@ impl BaroGuiView {
                 self.reset_palette_scroll();
                 match executed {
                     Some(GuiAction::ToggleHudOverlay) => self.toggle_hud_overlay(window, cx),
+                    Some(GuiAction::ToggleQuickGlance) => {
+                        self.toggle_quick_glance(Some(window), cx);
+                    }
                     Some(GuiAction::CycleHudCorner) => {
                         self.reanchor_hud_after_corner_change(window, cx);
                     }
@@ -731,9 +1027,13 @@ impl BaroGuiView {
     }
 }
 
-impl Render for BaroGuiView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = self.state.resolved_palette();
+impl BaroGuiView {
+    fn render_workspace_shell(
+        &mut self,
+        pal: &GuiPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let peers = self.state.peer_summaries();
         let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
@@ -749,13 +1049,14 @@ impl Render for BaroGuiView {
 
         let view = self.state.active_view();
         let hud_active = self.is_hud_active();
-        let toolbar = self.render_toolbar(&view, &pal, style, hud_active, cx);
-        let rail = (!hide_rail).then(|| self.render_left_rail(&view, &peers, &pal, style, cx));
-        let workspace = self.render_workspace(&view, &pal, style, cx);
+        let toolbar = self.render_toolbar(&view, pal, style, hud_active, cx);
+        let rail = (!hide_rail).then(|| self.render_left_rail(&view, &peers, pal, style, cx));
+        let workspace = self.render_workspace(&view, pal, style, cx);
         let inspector_overlay = viewport_w < INSPECTOR_OVERLAY_WIDTH_PX;
-        let inspector = self.state.inspector_open.then(|| {
-            Self::render_inspector(&view, &pal, inspector_w, inspector_overlay, style, cx)
-        });
+        let inspector = self
+            .state
+            .inspector_open
+            .then(|| Self::render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx));
         let (inline_inspector, overlay_inspector) = if inspector_overlay {
             (None, inspector)
         } else {
@@ -764,7 +1065,7 @@ impl Render for BaroGuiView {
 
         let in_window_hud = self
             .is_hud_in_window()
-            .then(|| self.render_in_window_hud(&view, &pal, style.chrome, window));
+            .then(|| self.render_in_window_hud(&view, pal, style.chrome, window));
 
         let mut content = div()
             .relative()
@@ -790,7 +1091,7 @@ impl Render for BaroGuiView {
 
         if self.state.palette_open {
             content = content.child(Self::render_palette_modal(
-                &pal,
+                pal,
                 style.chrome,
                 &self.state.palette_query,
                 self.state.palette_selected,
@@ -799,6 +1100,15 @@ impl Render for BaroGuiView {
                 cx,
             ));
         }
+
+        content
+    }
+}
+
+impl Render for BaroGuiView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.state.resolved_palette();
+        let content = self.render_workspace_shell(&pal, window, cx);
 
         div()
             .id("baro-root")
@@ -810,11 +1120,20 @@ impl Render for BaroGuiView {
             .font_features(tabular_features())
             .track_focus(&self.focus_handle)
             .on_action::<CloseWindow>(cx.listener(|this, _, window, cx| {
-                this.close_hud_overlay(cx);
+                if !this.keep_alive_in_tray {
+                    this.close_hud_overlay(cx);
+                    this.close_quick_glance(cx);
+                }
                 window.remove_window();
             }))
             .on_action::<ToggleHudOverlay>(cx.listener(|this, _, window, cx| {
                 this.toggle_hud_overlay(window, cx);
+            }))
+            .on_action::<ToggleQuickGlance>(cx.listener(|this, _, window, cx| {
+                this.toggle_quick_glance(Some(window), cx);
+            }))
+            .on_action::<CycleTrayReadout>(cx.listener(|this, _, window, cx| {
+                this.dispatch_gui_action(GuiAction::CycleTrayReadout, window, cx);
             }))
             .on_action::<CycleHudCorner>(cx.listener(|this, _, window, cx| {
                 this.dispatch_gui_action(GuiAction::CycleHudCorner, window, cx);
@@ -2703,7 +3022,7 @@ fn flush_ribbon_path(window: &mut Window, builder: Option<PathBuilder>, color: O
     }
 }
 
-fn paint_bullet_bar(
+pub(crate) fn paint_bullet_bar(
     bounds: Bounds<Pixels>,
     ratio: f32,
     track_empty: Hsla,
@@ -2903,8 +3222,7 @@ async fn run_hud_open_task(
                     view.wayland_layer_shell_unsupported = true;
                 }
                 if view.is_hud_expecting_generation(generation) {
-                    view.hud_lifecycle = HudOverlayLifecycle::InWindow;
-                    cx.notify();
+                    view.open_hud_in_window(cx);
                 }
             });
         }
@@ -2963,6 +3281,101 @@ async fn open_hud_attempt(
             let layer_shell_unsupported = false;
             (None, layer_shell_unsupported)
         }
+    }
+}
+
+fn close_deferred_windows(
+    hud_win: Option<WindowHandle<HudOverlayView>>,
+    qg_win: Option<WindowHandle<QuickGlanceView>>,
+    cx: &mut gpui::App,
+) {
+    if hud_win.is_some() || qg_win.is_some() {
+        // Defer so the outer `window_closed_observers` dispatch finishes and restores subscribers
+        // before removing auxiliary windows, ensuring macOS `cx.windows().is_empty()` quit runs.
+        cx.defer(move |cx| {
+            if let Some(win) = hud_win {
+                let _ = win.update(cx, |_, w, _| w.remove_window());
+            }
+            if let Some(win) = qg_win {
+                let _ = win.update(cx, |_, w, _| w.remove_window());
+            }
+        });
+    }
+}
+
+async fn run_quick_glance_open_task(
+    this: gpui::WeakEntity<BaroGuiView>,
+    main_entity: gpui::Entity<BaroGuiView>,
+    target: QuickGlanceTarget,
+    plan: QuickGlanceWindowPlan,
+    generation: u64,
+    cx: &mut gpui::AsyncApp,
+) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = target;
+    let still_expected = this
+        .read_with(cx, |view, _| {
+            view.is_quick_glance_expecting_generation(generation)
+        })
+        .unwrap_or(false);
+    if !still_expected {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut opened = cx
+        .open_window(plan.options, {
+            let main_clone = main_entity.clone();
+            move |win, cx| cx.new(|cx| QuickGlanceView::new(&main_clone, win, cx))
+        })
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    let opened = cx
+        .open_window(plan.options, move |win, cx| {
+            cx.new(|cx| QuickGlanceView::new(&main_entity, win, cx))
+        })
+        .await;
+
+    #[cfg(target_os = "linux")]
+    if let Err(err) = &opened
+        && target.wayland_layer_shell
+        && err
+            .downcast_ref::<gpui::layer_shell::LayerShellNotSupportedError>()
+            .is_some()
+    {
+        let _ = this.update(cx, |view, _| view.wayland_layer_shell_unsupported = true);
+        let fallback = build_quick_glance_window_plan(QuickGlanceTarget {
+            wayland_layer_shell: false,
+            ..target
+        });
+        let main_fallback = main_entity;
+        opened = cx
+            .open_window(fallback.options, move |win, cx| {
+                cx.new(|cx| QuickGlanceView::new(&main_fallback, win, cx))
+            })
+            .await;
+    }
+
+    let Ok(handle) = opened else {
+        let _ = this.update(cx, |view, cx| {
+            if view.is_quick_glance_expecting_generation(generation) {
+                view.quick_glance_lifecycle = QuickGlanceLifecycle::Closed;
+                cx.notify();
+            }
+        });
+        return;
+    };
+
+    let mut orphan = true;
+    let _ = this.update(cx, |view, cx| {
+        if view.is_quick_glance_expecting_generation(generation) {
+            orphan = false;
+            view.quick_glance_lifecycle = QuickGlanceLifecycle::Open { window: handle };
+            cx.notify();
+        }
+    });
+    if orphan {
+        let _ = handle.update(cx, |_, win, _| win.remove_window());
     }
 }
 

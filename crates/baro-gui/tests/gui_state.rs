@@ -12,11 +12,21 @@ use baro_gui::hud::{
     X11_OFFSCREEN_STAGE_PX, build_hud_readout, build_overlay_window_plan, detect_display_server,
     in_window_hud_rect, pick_containing_monitor, resolve_hud_open_outcome,
 };
+use baro_gui::quick_glance::{
+    QUICK_GLANCE_MARGIN_PX, QUICK_GLANCE_WIDTH_PX, QuickGlanceTarget, build_quick_glance_model,
+    build_quick_glance_window_plan, quick_glance_window_bounds,
+};
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{
     Density, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
     main_window_titlebar_options, wcag_contrast_ratio,
+};
+use baro_gui::tray::{
+    TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuCommand, TrayMenuItem,
+    TrayReadoutMode, build_tray_menu, build_tray_snapshot, command_to_id, encode_rgba_png,
+    id_to_command, render_tray_icon_rgba, render_tray_icon_rgba_outlined, rgba_to_argb32_be,
+    rgba_to_bgra,
 };
 use baro_gui::view::{build_subsystem_rows, demo_multi_host_collectors, preseed_demo_multi};
 use barod::client::PeerUpdate;
@@ -1273,4 +1283,492 @@ fn custom_ghostty_theme_with_native_mode_cycles_cleanly() {
         dark_state.desired_app_appearance(),
         Some(WindowAppearance::Dark)
     );
+}
+
+fn test_crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in chunk_type.iter().chain(data.iter()).copied() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn assert_tray_rasterizer_and_png() {
+    let healthy_dark = render_tray_icon_rgba(TrayHealthBadge::Healthy, 32, true);
+    let healthy_light = render_tray_icon_rgba(TrayHealthBadge::Healthy, 32, false);
+    let pressured = render_tray_icon_rgba(TrayHealthBadge::Pressured, 32, true);
+    let stalled = render_tray_icon_rgba(TrayHealthBadge::Stalled, 32, true);
+    assert_eq!(healthy_dark.len(), 32 * 32 * 4);
+    assert_eq!(healthy_light.len(), 32 * 32 * 4);
+    assert_eq!(pressured.len(), 32 * 32 * 4);
+    assert_eq!(stalled.len(), 32 * 32 * 4);
+
+    for [r, g, b, a] in healthy_dark.as_chunks::<4>().0.iter().copied() {
+        if a > 0 {
+            assert_eq!((r, g, b), (0xF5, 0xF7, 0xFA));
+        }
+    }
+    for [r, g, b, a] in healthy_light.as_chunks::<4>().0.iter().copied() {
+        if a > 0 {
+            assert_eq!((r, g, b), (0x1C, 0x1E, 0x22));
+        }
+    }
+
+    let mut pressured_amber_pixels = 0_usize;
+    let mut stalled_crimson_pixels = 0_usize;
+    let h_chunks = healthy_dark.as_chunks::<4>().0;
+    let p_chunks = pressured.as_chunks::<4>().0;
+    let s_chunks = stalled.as_chunks::<4>().0;
+    for row in 0..32_usize {
+        for col in 0..32_usize {
+            let idx = row * 32 + col;
+            let h_px = h_chunks.get(idx).copied();
+            let p_px = p_chunks.get(idx).copied();
+            let s_px = s_chunks.get(idx).copied();
+            if row < 14 && col < 14 {
+                assert!(h_px.is_some());
+                assert_eq!(p_px, h_px);
+                assert_eq!(s_px, h_px);
+            }
+            if row >= 21
+                && col >= 21
+                && let (Some([pr, pg, pb, pa]), Some([sr, sg, sb, sa])) = (p_px, s_px)
+            {
+                if pa > 200 && pr > pb.saturating_add(40) && pg > pb.saturating_add(20) {
+                    pressured_amber_pixels += 1;
+                }
+                if sa > 200 && sr > sg.saturating_add(40) && sr > sb.saturating_add(40) {
+                    stalled_crimson_pixels += 1;
+                }
+            }
+        }
+    }
+    assert!(pressured_amber_pixels >= 12);
+    assert!(stalled_crimson_pixels >= 12);
+
+    let png = encode_rgba_png(&stalled, 32, 32);
+    assert_eq!(png.get(..8), Some(&[137, 80, 78, 71, 13, 10, 26, 10][..]));
+    let mut cursor = 8_usize;
+    let mut chunk_names = Vec::new();
+    while cursor < png.len() {
+        let len_opt: Option<[u8; 4]> = png.get(cursor..cursor + 4).and_then(|s| s.try_into().ok());
+        assert!(len_opt.is_some());
+        let len = len_opt.map_or(0, u32::from_be_bytes) as usize;
+        let kind_opt: Option<[u8; 4]> = png
+            .get(cursor + 4..cursor + 8)
+            .and_then(|s| s.try_into().ok());
+        assert!(kind_opt.is_some());
+        let kind = kind_opt.unwrap_or([0; 4]);
+        let data_opt = png.get(cursor + 8..cursor + 8 + len);
+        assert!(data_opt.is_some());
+        let data = data_opt.unwrap_or(&[]);
+        let crc_opt: Option<[u8; 4]> = png
+            .get(cursor + 8 + len..cursor + 12 + len)
+            .and_then(|s| s.try_into().ok());
+        assert_eq!(
+            crc_opt.map(u32::from_be_bytes),
+            Some(test_crc32(kind, data))
+        );
+        if &kind == b"IHDR" {
+            assert_eq!(data.len(), 13);
+            assert_eq!(data.get(..4), Some(&32_u32.to_be_bytes()[..]));
+            assert_eq!(data.get(4..8), Some(&32_u32.to_be_bytes()[..]));
+            assert_eq!(data.get(8..13), Some(&[8, 6, 0, 0, 0][..]));
+        } else if &kind == b"IDAT" {
+            assert_eq!(data.get(..2), Some(&[0x78, 0x01][..]));
+        }
+        chunk_names.push(kind);
+        cursor += 12 + len;
+    }
+    assert_eq!(chunk_names, vec![*b"IHDR", *b"IDAT", *b"IEND"]);
+
+    let sample_rgba = [0x11, 0x22, 0x33, 0xAA, 0x44, 0x55, 0x66, 0x00];
+    assert_eq!(
+        rgba_to_argb32_be(&sample_rgba),
+        vec![0xAA, 0x11, 0x22, 0x33, 0x00, 0x44, 0x55, 0x66]
+    );
+    assert_eq!(
+        rgba_to_bgra(&sample_rgba),
+        vec![0x33, 0x22, 0x11, 0xAA, 0x66, 0x55, 0x44, 0x00]
+    );
+}
+
+fn assert_outlined_tray_icon_contrast() {
+    // Panel-agnostic outlined Linux SNI icons render bright bars framed by a dark contrasting halo.
+    let outlined_healthy = render_tray_icon_rgba_outlined(TrayHealthBadge::Healthy, 22);
+    assert_eq!(outlined_healthy.len(), 22 * 22 * 4);
+    assert_eq!(outlined_healthy.get(..4), Some(&[0, 0, 0, 0][..]));
+    let mut outlined_bright = 0_usize;
+    let mut outlined_halo = 0_usize;
+    for [r, g, b, a] in outlined_healthy.as_chunks::<4>().0.iter().copied() {
+        if a == 255 && r >= 240 && g >= 240 && b >= 240 {
+            outlined_bright += 1;
+        } else if a >= 150 && r <= 30 && g <= 30 && b <= 30 {
+            outlined_halo += 1;
+        }
+    }
+    assert!(outlined_bright >= 24);
+    assert!(outlined_halo >= 24);
+
+    let outlined_stalled = render_tray_icon_rgba_outlined(TrayHealthBadge::Stalled, 32);
+    assert_eq!(outlined_stalled.len(), 32 * 32 * 4);
+    let outlined_crimson = outlined_stalled
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .filter(|[r, g, b, a]| *a > 200 && *r > g.saturating_add(40) && *r > b.saturating_add(40))
+        .count();
+    assert!(outlined_crimson >= 12);
+}
+
+#[test]
+fn tray_snapshot_icon_rasterizer_png_and_menu_roundtrip() {
+    assert_tray_rasterizer_and_png();
+    assert_outlined_tray_icon_contrast();
+
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+    let mut power_missing = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    power_missing.set_tray_readout(TrayReadoutMode::PowerWatts);
+    assert_eq!(
+        build_tray_snapshot(&power_missing, false).menu_bar_title,
+        "--"
+    );
+
+    preseed_demo_multi(&mut state, &mut sims, 10);
+    assert_eq!(build_tray_snapshot(&state, false).menu_bar_title, "");
+
+    state.apply_action(GuiAction::CycleTrayReadout);
+    assert_eq!(state.tray_readout, TrayReadoutMode::CpuPercent);
+    assert!(
+        build_tray_snapshot(&state, false)
+            .menu_bar_title
+            .ends_with('%')
+    );
+
+    state.apply_action(GuiAction::CycleTrayReadout);
+    assert_eq!(state.tray_readout, TrayReadoutMode::PowerWatts);
+    let power_snap = build_tray_snapshot(&state, true);
+    assert!(power_snap.menu_bar_title.ends_with('W') || power_snap.menu_bar_title == "--");
+
+    let menu = build_tray_menu(&power_snap);
+    let mut action_ids = Vec::new();
+    let mut checked_power = false;
+    let mut checked_active_host = false;
+    for item in &menu {
+        if let TrayMenuItem::Action { id, label, checked } = item {
+            action_ids.push(*id);
+            let cmd = id_to_command(*id).expect("roundtrip menu command");
+            assert_eq!(command_to_id(cmd), *id);
+            if cmd == TrayMenuCommand::SetReadoutMode(TrayReadoutMode::PowerWatts) {
+                checked_power = *checked;
+            }
+            if cmd == TrayMenuCommand::SelectHost(0) {
+                checked_active_host = *checked;
+            }
+            assert_ne!(label, "");
+        }
+    }
+    assert!(checked_power);
+    assert!(checked_active_host);
+    assert!(action_ids.contains(&command_to_id(TrayMenuCommand::OpenMainWindow)));
+    assert!(action_ids.contains(&command_to_id(TrayMenuCommand::ToggleQuickGlance)));
+    assert!(action_ids.contains(&command_to_id(TrayMenuCommand::ToggleHudOverlay)));
+    assert!(action_ids.contains(&command_to_id(TrayMenuCommand::Quit)));
+
+    // Reconnecting escalates Healthy -> Pressured; Stalled dominates Pressured.
+    state.apply_peer_updates(vec![PeerUpdate::Status {
+        host_idx: 2,
+        status: PeerStatus::Reconnecting {
+            last_error: Some(String::from("timeout")),
+        },
+    }]);
+    assert_eq!(
+        TrayHealthBadge::from_peers(&state.peer_summaries()),
+        TrayHealthBadge::Pressured
+    );
+    let mut throttled = sims
+        .get_mut(1)
+        .expect("linux sim")
+        .preseed_history(1)
+        .remove(0);
+    throttled.timestamp_ms += 5_000;
+    if let Some(gpu) = throttled.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    state.push_peer_snapshot(1, throttled);
+    assert_eq!(
+        TrayHealthBadge::from_peers(&state.peer_summaries()),
+        TrayHealthBadge::Stalled
+    );
+
+    for cmd in [
+        TrayMenuCommand::OpenMainWindow,
+        TrayMenuCommand::ToggleQuickGlance,
+        TrayMenuCommand::ToggleHudOverlay,
+        TrayMenuCommand::SetReadoutMode(TrayReadoutMode::Off),
+        TrayMenuCommand::SetReadoutMode(TrayReadoutMode::CpuPercent),
+        TrayMenuCommand::SetReadoutMode(TrayReadoutMode::PowerWatts),
+        TrayMenuCommand::Quit,
+    ] {
+        let id = command_to_id(cmd);
+        assert_ne!(id, 0);
+        assert_eq!(id_to_command(id), Some(cmd));
+    }
+    for host_idx in 0..16 {
+        let cmd = TrayMenuCommand::SelectHost(host_idx);
+        let id = command_to_id(cmd);
+        assert_eq!(id_to_command(id), Some(cmd));
+    }
+    assert_eq!(command_to_id(TrayMenuCommand::SelectHost(128)), 0);
+    assert_eq!(id_to_command(0), None);
+    assert_eq!(id_to_command(999), None);
+}
+
+#[test]
+fn tray_event_queue_wakes_and_drains_in_order() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::{Duration, Instant};
+
+    struct CountWaker(Arc<AtomicUsize>);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let queue = TrayEventQueue::new();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(CountWaker(Arc::clone(&wake_count))));
+    let mut task_cx = Context::from_waker(&waker);
+
+    let mut recv = queue.recv();
+    assert!(matches!(
+        Pin::new(&mut recv).poll(&mut task_cx),
+        Poll::Pending
+    ));
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+
+    let producer = queue.clone();
+    let ev1 = TrayEvent::ToggleQuickGlance(Some(TrayAnchorPoint::new(120.0, 24.0)));
+    let ev2 = TrayEvent::MenuAction(TrayMenuCommand::SelectHost(1));
+    let handle = std::thread::spawn(move || {
+        producer.push(ev1);
+        producer.push(ev2);
+    });
+    handle.join().expect("producer join");
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while wake_count.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(wake_count.load(Ordering::SeqCst) >= 1);
+
+    assert_eq!(
+        Pin::new(&mut recv).poll(&mut task_cx),
+        Poll::Ready(Some(ev1))
+    );
+    assert_eq!(
+        Pin::new(&mut recv).poll(&mut task_cx),
+        Poll::Ready(Some(ev2))
+    );
+    assert!(matches!(
+        Pin::new(&mut recv).poll(&mut task_cx),
+        Poll::Pending
+    ));
+
+    let before_close = wake_count.load(Ordering::SeqCst);
+    queue.close();
+    assert!(wake_count.load(Ordering::SeqCst) > before_close);
+    assert_eq!(Pin::new(&mut recv).poll(&mut task_cx), Poll::Ready(None));
+
+    // Pushes after close are dropped silently.
+    queue.push(ev1);
+    assert!(queue.try_pop().is_none());
+    assert_eq!(Pin::new(&mut recv).poll(&mut task_cx), Poll::Ready(None));
+}
+
+fn assert_quick_glance_window_plans(display: Bounds<gpui::Pixels>) {
+    let mac_chrome = PlatformChrome::for_mode(TargetOs::MacOs, GuiThemeMode::Native, false, false);
+    let mac_plan = build_quick_glance_window_plan(QuickGlanceTarget {
+        server: OverlayDisplayServer::MacOs,
+        anchor: Some(TrayAnchorPoint {
+            x: 1400.0,
+            y: 30.0,
+            display_id: Some(42),
+        }),
+        display_bounds: display,
+        display_id: None,
+        peer_count: 3,
+        target_os: TargetOs::MacOs,
+        chrome: mac_chrome,
+        wayland_layer_shell: false,
+    });
+    assert_eq!(mac_plan.options.kind, WindowKind::PopUp);
+    assert_eq!(
+        mac_plan.options.window_background,
+        mac_chrome.window_background
+    );
+
+    let win_chrome = PlatformChrome::for_mode(TargetOs::Windows, GuiThemeMode::Native, false, true);
+    let win_plan = build_quick_glance_window_plan(QuickGlanceTarget {
+        server: OverlayDisplayServer::Windows,
+        anchor: Some(TrayAnchorPoint::new(1850.0, 1060.0)),
+        display_bounds: display,
+        display_id: None,
+        peer_count: 3,
+        target_os: TargetOs::Windows,
+        chrome: win_chrome,
+        wayland_layer_shell: false,
+    });
+    assert_eq!(win_plan.options.kind, WindowKind::PopUp);
+    assert_eq!(
+        win_plan.options.window_background,
+        win_chrome.window_background
+    );
+
+    let linux_chrome =
+        PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Native, false, false);
+    let wl_layer_plan = build_quick_glance_window_plan(QuickGlanceTarget {
+        server: OverlayDisplayServer::Wayland,
+        anchor: None,
+        display_bounds: display,
+        display_id: None,
+        peer_count: 3,
+        target_os: TargetOs::Linux,
+        chrome: linux_chrome,
+        wayland_layer_shell: true,
+    });
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        wl_layer_plan.options.kind,
+        WindowKind::LayerShell(_)
+    ));
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(wl_layer_plan.options.kind, WindowKind::Floating);
+
+    for server in [
+        OverlayDisplayServer::Wayland,
+        OverlayDisplayServer::X11,
+        OverlayDisplayServer::Headless,
+    ] {
+        let plan = build_quick_glance_window_plan(QuickGlanceTarget {
+            server,
+            anchor: None,
+            display_bounds: display,
+            display_id: None,
+            peer_count: 3,
+            target_os: TargetOs::Linux,
+            chrome: linux_chrome,
+            wayland_layer_shell: false,
+        });
+        assert_eq!(plan.options.kind, WindowKind::Floating);
+        assert_eq!(
+            plan.options.window_background,
+            WindowBackgroundAppearance::Opaque
+        );
+    }
+}
+
+#[test]
+fn quick_glance_model_and_anchor_bounds_clamping() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state =
+        GuiState::with_peers(slots, 2, GuiThemeMode::Native, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 15);
+    state.apply_peer_updates(vec![PeerUpdate::Status {
+        host_idx: 1,
+        status: PeerStatus::Reconnecting {
+            last_error: Some(String::from("dial refused")),
+        },
+    }]);
+
+    let model = build_quick_glance_model(&state, true);
+    assert_eq!(model.active_host_idx, 2);
+    assert_eq!(model.active_host_label, "win-gaming");
+    assert!(model.vitals.len() >= 2 && model.vitals.len() <= 4);
+    assert_eq!(model.peers.len(), 3);
+    assert!(model.peers.get(2).is_some_and(|p| p.is_active));
+    assert_eq!(
+        model.peers.get(1).map(|p| p.summary.as_str()),
+        Some("Reconnecting")
+    );
+    assert!(model.hud_active);
+    assert_eq!(model.theme_tag, state.effective_theme_tag());
+
+    state.select_host(1);
+    let reconn_model = build_quick_glance_model(&state, false);
+    assert_eq!(reconn_model.headline, "dial refused");
+
+    // Anchor placement opens below top tray bars, flips above bottom taskbars, and clamps inside tiny displays.
+    let display = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)));
+    let top_win = quick_glance_window_bounds(
+        Some(TrayAnchorPoint::new(1000.0, 28.0)),
+        display,
+        3,
+        TargetOs::Linux,
+    );
+    assert_eq!(top_win.size.width, px(QUICK_GLANCE_WIDTH_PX));
+    assert!(top_win.origin.y >= px(28.0));
+
+    let bottom_win = quick_glance_window_bounds(
+        Some(TrayAnchorPoint::new(1890.0, 1060.0)),
+        display,
+        3,
+        TargetOs::Windows,
+    );
+    assert!(bottom_win.bottom() <= px(1060.0));
+    assert!(bottom_win.right() <= px(1920.0 - QUICK_GLANCE_MARGIN_PX));
+
+    let mac_anchor = quick_glance_window_bounds(
+        Some(TrayAnchorPoint::new(1400.0, 30.0)),
+        display,
+        3,
+        TargetOs::MacOs,
+    );
+    assert!(mac_anchor.origin.y > px(30.0));
+
+    let tiny = Bounds::new(point(px(20.0), px(10.0)), size(px(220.0), px(240.0)));
+    let clamped = quick_glance_window_bounds(None, tiny, 5, TargetOs::Linux);
+    assert!(clamped.origin.x >= tiny.origin.x);
+    assert!(clamped.origin.y >= tiny.origin.y);
+    assert!(clamped.right() <= tiny.right());
+    assert!(clamped.bottom() <= tiny.bottom());
+
+    // Sub-216px and degenerate 0x0 displays never panic in `f32::clamp` with or without an anchor.
+    for (sub, anchor) in [
+        (
+            Bounds::new(point(px(15.0), px(12.0)), size(px(210.0), px(210.0))),
+            None,
+        ),
+        (
+            Bounds::new(point(px(15.0), px(12.0)), size(px(210.0), px(210.0))),
+            Some(TrayAnchorPoint::new(100.0, 20.0)),
+        ),
+        (
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
+            None,
+        ),
+        (
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
+            Some(TrayAnchorPoint::new(120.0, 40.0)),
+        ),
+    ] {
+        let bounded = quick_glance_window_bounds(anchor, sub, 5, TargetOs::Linux);
+        assert!(bounded.origin.x >= sub.origin.x);
+        assert!(bounded.origin.y >= sub.origin.y);
+        assert!(bounded.right() <= sub.right());
+        assert!(bounded.bottom() <= sub.bottom());
+    }
+
+    assert_quick_glance_window_plans(display);
 }

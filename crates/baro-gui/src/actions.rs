@@ -5,7 +5,14 @@ use crate::theme::GuiThemeMode;
 
 gpui::actions!(
     baro_gui,
-    [QuitApp, CloseWindow, ToggleHudOverlay, CycleHudCorner]
+    [
+        QuitApp,
+        CloseWindow,
+        ToggleHudOverlay,
+        CycleHudCorner,
+        ToggleQuickGlance,
+        CycleTrayReadout
+    ]
 );
 
 /// Typed GUI actions dispatched from keyboard shortcuts, buttons, and the Command Palette.
@@ -24,6 +31,8 @@ pub enum GuiAction {
     TogglePalette,
     ToggleHudOverlay,
     CycleHudCorner,
+    ToggleQuickGlance,
+    CycleTrayReadout,
 }
 
 /// Pure key-dispatch outcome separating modifier/repeat guards from live view mutation.
@@ -85,7 +94,7 @@ pub fn build_palette_commands(
     active_spike_available: bool,
     is_live: bool,
 ) -> Vec<CommandEntry> {
-    let mut entries = Vec::with_capacity(peers.len() + 13);
+    let mut entries = Vec::with_capacity(peers.len() + 15);
     for peer in peers {
         entries.push(CommandEntry {
             group: "Host",
@@ -143,12 +152,23 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
     } else {
         "Ctrl+Shift+O"
     };
+    let qg_shortcut = if cfg!(target_os = "macos") {
+        "Cmd+Shift+G"
+    } else {
+        "Ctrl+Shift+G"
+    };
     for (group, label, shortcut, action) in [
         (
             "Overlay",
             "Toggle Gaming HUD overlay",
             hud_shortcut,
             GuiAction::ToggleHudOverlay,
+        ),
+        (
+            "Overlay",
+            "Toggle Quick-Glance popover",
+            qg_shortcut,
+            GuiAction::ToggleQuickGlance,
         ),
         (
             "Overlay",
@@ -179,6 +199,12 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             "Theme: Baro Daylight",
             "",
             GuiAction::SetTheme(GuiThemeMode::Daylight),
+        ),
+        (
+            "Appearance",
+            "Cycle menu bar readout (Off / CPU % / Power W)",
+            "",
+            GuiAction::CycleTrayReadout,
         ),
         (
             "Appearance",

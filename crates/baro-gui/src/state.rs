@@ -16,6 +16,7 @@ use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_pal
 use crate::hud::HudCorner;
 use crate::ribbon::{RibbonFrameSummary, RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
 use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs};
+use crate::tray::TrayReadoutMode;
 
 const MAX_PALETTE_QUERY_CHARS: usize = 64;
 
@@ -161,6 +162,7 @@ pub struct GuiState {
     pub system_appearance: SystemAppearance,
     target_os: TargetOs,
     pub hud_corner: HudCorner,
+    pub tray_readout: TrayReadoutMode,
     pub custom_tokens: Option<BaroThemeTokens>,
     saved_custom_tokens: Option<BaroThemeTokens>,
     windows_backdrop: WindowsBackdropSupport,
@@ -232,6 +234,7 @@ impl GuiState {
             system_appearance: SystemAppearance::Dark,
             target_os: TargetOs::current(),
             hud_corner: HudCorner::TopRight,
+            tray_readout: TrayReadoutMode::Off,
             custom_tokens,
             saved_custom_tokens: custom_tokens,
             windows_backdrop: WindowsBackdropSupport::from_supported(
@@ -267,6 +270,11 @@ impl GuiState {
     /// Records host desktop light/dark appearance (used when `theme_mode` is `Native`).
     pub const fn set_system_appearance(&mut self, appearance: SystemAppearance) {
         self.system_appearance = appearance;
+    }
+
+    /// Sets the optional menu bar / tray metric readout mode (`Off`, `CpuPercent`, `PowerWatts`).
+    pub const fn set_tray_readout(&mut self, mode: TrayReadoutMode) {
+        self.tray_readout = mode;
     }
 
     /// Updates `system_appearance` only when tracking OS appearance (`Native` mode without custom tokens).
@@ -937,8 +945,9 @@ impl GuiState {
                     self.open_palette();
                 }
             }
-            GuiAction::ToggleHudOverlay => {}
+            GuiAction::ToggleHudOverlay | GuiAction::ToggleQuickGlance => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
+            GuiAction::CycleTrayReadout => self.tray_readout = self.tray_readout.cycle(),
         }
     }
 

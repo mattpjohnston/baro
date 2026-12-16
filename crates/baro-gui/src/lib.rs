@@ -3,9 +3,12 @@
 pub mod actions;
 pub mod hud;
 mod overlay_sys;
+pub mod quick_glance;
 pub mod ribbon;
 pub mod state;
 pub mod theme;
+pub mod tray;
+mod tray_sys;
 pub mod view;
 
 /// Records startup display environment variables before GPUI initializes platform sockets.

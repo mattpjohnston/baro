@@ -12,6 +12,7 @@ use baro_gui::hud::{
 };
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, SystemAppearance, TargetOs};
+use baro_gui::tray::build_tray_snapshot;
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
@@ -19,7 +20,7 @@ use barod::client::PeerUpdate;
 use gpui::{
     AppContext as _, Bounds, Context, Entity, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
     MouseButton, Pixels, Point, Render, Size, TestAppContext, VisualTestContext, Window,
-    WindowBackgroundAppearance, div, point, prelude::*, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 
 fn open_window_with_state(
@@ -1317,4 +1318,250 @@ fn windows_fluent_chrome_and_mica_guard_align_rows_cleanly() {
     assert!(vcx.debug_bounds("baro-fluent-active-host").is_none());
 
     cleanup_window(vcx);
+}
+
+#[test]
+fn quick_glance_popover_switches_hosts_toggles_hud_and_dismisses_cleanly() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+    let open_calls = Rc::new(Cell::new(0_usize));
+    let quit_calls = Rc::new(Cell::new(0_usize));
+    let open_clone = Rc::clone(&open_calls);
+    let quit_clone = Rc::clone(&quit_calls);
+
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.set_app_callbacks(
+                Rc::new(move |_| {
+                    open_clone.set(open_clone.get() + 1);
+                }),
+                Rc::new(move |_| {
+                    quit_clone.set(quit_clone.get() + 1);
+                }),
+            );
+        });
+    });
+
+    // Open Quick-Glance via Ctrl+Shift+G shortcut.
+    vcx.simulate_keystrokes("ctrl-shift-g");
+    assert!(vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+
+    let qg_handle = vcx
+        .read_entity(&view, |v, _| v.quick_glance_window_handle())
+        .expect("quick-glance handle");
+    let mut qg_vcx = VisualTestContext::from_window(qg_handle.into(), &vcx.cx);
+    qg_vcx.refresh().expect("refresh quick-glance");
+    qg_vcx.run_until_parked();
+    assert!(qg_vcx.debug_bounds("baro-quick-glance").is_some());
+    assert!(qg_vcx.debug_bounds("baro-qg-theme-Dark").is_some());
+    assert!(qg_vcx.debug_bounds("baro-qg-host-0").is_some());
+    assert!(qg_vcx.debug_bounds("baro-qg-host-1").is_some());
+
+    // Clicking host row switches active host live on the backing GuiState.
+    let host2 = qg_vcx.debug_bounds("baro-qg-host-2").expect("qg host 2");
+    qg_vcx.simulate_click(host2.center(), Modifiers::none());
+    qg_vcx.run_until_parked();
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_string()),
+        "win-gaming"
+    );
+
+    // Clicking HUD button toggles Gaming HUD overlay on and off from Quick-Glance.
+    let hud_btn = qg_vcx.debug_bounds("baro-qg-hud").expect("qg hud btn");
+    qg_vcx.simulate_click(hud_btn.center(), Modifiers::none());
+    qg_vcx.run_until_parked();
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 3);
+
+    let hud_btn_off = qg_vcx.debug_bounds("baro-qg-hud").expect("qg hud btn off");
+    qg_vcx.simulate_click(hud_btn_off.center(), Modifiers::none());
+    qg_vcx.run_until_parked();
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_hud_active()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 2);
+
+    // Clicking Open Baro fires the app open callback and closes Quick-Glance.
+    let open_btn = qg_vcx.debug_bounds("baro-qg-open").expect("qg open btn");
+    qg_vcx.simulate_click(open_btn.center(), Modifiers::none());
+    qg_vcx.run_until_parked();
+    vcx.run_until_parked();
+    assert_eq!(open_calls.get(), 1);
+    assert_eq!(quit_calls.get(), 0);
+    assert!(!vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Command Palette opens Quick-Glance and Escape closes it cleanly.
+    vcx.simulate_keystrokes("ctrl-k t o g g l e space q u i c k enter");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+    let qg_handle2 = vcx
+        .read_entity(&view, |v, _| v.quick_glance_window_handle())
+        .expect("quick-glance palette handle");
+    let mut qg_vcx2 = VisualTestContext::from_window(qg_handle2.into(), &vcx.cx);
+    qg_vcx2.refresh().expect("refresh quick-glance 2");
+    qg_vcx2.simulate_keystrokes("escape");
+    qg_vcx2.run_until_parked();
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // OS blur dismissal closes Quick-Glance and sets the 250ms tray-click debounce guard.
+    vcx.simulate_keystrokes("ctrl-shift-g");
+    let qg_handle3 = vcx
+        .read_entity(&view, |v, _| v.quick_glance_window_handle())
+        .expect("quick-glance blur handle");
+    let mut qg_vcx3 = VisualTestContext::from_window(qg_handle3.into(), &vcx.cx);
+    qg_vcx3.refresh().expect("refresh quick-glance 3");
+    qg_vcx3.update(|win, _| win.activate_window());
+    qg_vcx3.run_until_parked();
+    qg_vcx3.deactivate_window();
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+    assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    // Tray icon click within debounce window stays closed rather than reopening immediately.
+    vcx.update(|win, app| {
+        view.update(app, |gui, cx| {
+            gui.toggle_quick_glance_from_tray(None, Some(win), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
+
+    cleanup_window(vcx);
+}
+
+fn reopen_attached_main_window(
+    app_cx: &TestAppContext,
+    view: &Entity<BaroGuiView>,
+) -> Option<gpui::WindowHandle<BaroGuiView>> {
+    let reopened_slot = Rc::new(RefCell::new(None));
+    let slot_clone = Rc::clone(&reopened_slot);
+    let view_for_open = view.clone();
+    app_cx.update(|app| {
+        let open_task = app.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(1280.0), px(820.0)),
+                ))),
+                focus: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                view_for_open.update(cx, |gui, cx| gui.attach_main_window(window, cx));
+                view_for_open
+            },
+        );
+        app.spawn(async move |_| {
+            if let Ok(win) = open_task.await {
+                *slot_clone.borrow_mut() = Some(win);
+            }
+        })
+        .detach();
+    });
+    app_cx.run_until_parked();
+    reopened_slot.borrow_mut().take()
+}
+
+#[test]
+fn tray_keep_alive_preserves_state_and_reattaches_main_window() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+    let app_cx = vcx.cx.clone();
+    // TestPlatform uses light OS appearance; launching with forced Dark theme must preserve `system_appearance`.
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.system_appearance,
+            build_tray_snapshot(&v.state, false).dark_panel
+        )),
+        (SystemAppearance::Light, false)
+    );
+
+    let reopen_requests = Rc::new(Cell::new(0_usize));
+    let reopen_req_clone = Rc::clone(&reopen_requests);
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.set_keep_alive_in_tray(true);
+            gui.set_app_callbacks(
+                Rc::new(move |_| {
+                    reopen_req_clone.set(reopen_req_clone.get() + 1);
+                }),
+                Rc::new(|_| {}),
+            );
+        });
+    });
+    vcx.simulate_keystrokes("h");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.active_host_index(),
+            v.state.active_view().host_label.to_string(),
+            v.state.history().len()
+        )),
+        (1, String::from("linux-ml"), 30)
+    );
+
+    // Closing the main window removes all windows while BaroGuiView retains telemetry & host state.
+    vcx.update(|win, _| win.remove_window());
+    vcx.run_until_parked();
+    assert!(app_cx.update(|app| app.windows().is_empty()));
+    assert_eq!(
+        app_cx.read_entity(&view, |gui, _| (
+            gui.state.active_host_index(),
+            gui.state.history().len()
+        )),
+        (1, 30)
+    );
+
+    // Falling back to in-window HUD while closed in tray requests reopening the main window.
+    app_cx.update(|app| {
+        view.update(app, |gui, cx| {
+            gui.toggle_quick_glance_from_tray(None, None, cx);
+            gui.open_hud_in_window(cx);
+        });
+    });
+    app_cx.run_until_parked();
+    assert_eq!(reopen_requests.get(), 1);
+    assert!(app_cx.read_entity(&view, |gui, _| gui.is_hud_in_window()));
+    app_cx.update(|app| {
+        view.update(app, BaroGuiView::close_quick_glance);
+    });
+    app_cx.run_until_parked();
+
+    // Reopen Baro by attaching a fresh GPUI window to the preserved `BaroGuiView` entity.
+    let reopened = reopen_attached_main_window(&app_cx, &view).expect("reopen main window");
+    assert_eq!(app_cx.update(|app| app.windows().len()), 1);
+
+    let mut vcx2 = VisualTestContext::from_window(reopened.into(), &app_cx);
+    vcx2.refresh().expect("refresh reopened window");
+    vcx2.run_until_parked();
+    assert!(vcx2.debug_bounds("baro-left-rail").is_some());
+    assert!(vcx2.debug_bounds("baro-hud-in-window").is_some());
+    vcx2.update(|_, app| {
+        view.update(app, BaroGuiView::close_hud_overlay);
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.read_entity(&view, |v, _| (
+            v.state.active_host_index(),
+            v.state.theme_mode,
+            v.state.system_appearance,
+            build_tray_snapshot(&v.state, false).dark_panel
+        )),
+        (1, GuiThemeMode::Dark, SystemAppearance::Light, false)
+    );
+
+    // Re-attached focus and keyboard controls remain active.
+    vcx2.simulate_keystrokes("t");
+    assert_eq!(
+        vcx2.read_entity(&view, |v, _| v.state.theme_mode),
+        GuiThemeMode::Daylight
+    );
+
+    vcx2.update(|_, app| {
+        view.update(app, |gui, _| gui.set_keep_alive_in_tray(false));
+    });
+    cleanup_window(vcx2);
+    assert!(app_cx.update(|app| app.windows().is_empty()));
 }
