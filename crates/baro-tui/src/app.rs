@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use baro_core::history::HistoryStore;
+use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate};
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
@@ -271,9 +271,15 @@ impl AppState {
             {
                 slot.label = last.host.id.clone();
             }
+            let pinned_ts = self.scrub_timestamp_ms();
             for snap in frames {
                 self.history.push(snap);
             }
+            self.history.compact_aged_processes(
+                AGED_FULL_RECENT_FRAMES,
+                AGED_COMPACT_MAX_PROCESSES,
+                pinned_ts,
+            );
             match self.playback {
                 PlaybackMode::Live => self.recompute_workloads(false),
                 PlaybackMode::Scrubbed { .. } => {
@@ -288,9 +294,18 @@ impl AppState {
             return;
         };
         slot.last_poll_error = None;
+        let pinned_ts = match slot.playback {
+            PlaybackMode::Live => None,
+            PlaybackMode::Scrubbed { timestamp_ms } => Some(timestamp_ms),
+        };
         for snap in frames {
             slot.history.push(snap);
         }
+        slot.history.compact_aged_processes(
+            AGED_FULL_RECENT_FRAMES,
+            AGED_COMPACT_MAX_PROCESSES,
+            pinned_ts,
+        );
     }
 
     /// Appends a live snapshot for peer `host_idx`.
@@ -303,7 +318,16 @@ impl AppState {
             return;
         };
         slot.last_poll_error = None;
+        let pinned_ts = match slot.playback {
+            PlaybackMode::Live => None,
+            PlaybackMode::Scrubbed { timestamp_ms } => Some(timestamp_ms),
+        };
         slot.history.push(snapshot);
+        slot.history.compact_aged_processes(
+            AGED_FULL_RECENT_FRAMES,
+            AGED_COMPACT_MAX_PROCESSES,
+            pinned_ts,
+        );
     }
 
     /// Applies a [`PeerUpdate`] received from `barod::client::MultiHostManager`.
@@ -397,6 +421,11 @@ impl AppState {
         }
         let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
         self.history.push(snapshot);
+        self.history.compact_aged_processes(
+            AGED_FULL_RECENT_FRAMES,
+            AGED_COMPACT_MAX_PROCESSES,
+            self.scrub_timestamp_ms(),
+        );
         match self.playback {
             PlaybackMode::Live => self.recompute_workloads(false),
             PlaybackMode::Scrubbed { .. } => {
@@ -442,6 +471,11 @@ impl AppState {
                 self.playback = PlaybackMode::Scrubbed {
                     timestamp_ms: snap.timestamp_ms,
                 };
+                self.history.compact_aged_processes(
+                    AGED_FULL_RECENT_FRAMES,
+                    AGED_COMPACT_MAX_PROCESSES,
+                    self.scrub_timestamp_ms(),
+                );
                 self.recompute_workloads(true);
             }
         } else {
@@ -459,6 +493,11 @@ impl AppState {
     /// Resumes live streaming at the newest frame.
     pub fn return_to_live(&mut self) {
         self.playback = PlaybackMode::Live;
+        self.history.compact_aged_processes(
+            AGED_FULL_RECENT_FRAMES,
+            AGED_COMPACT_MAX_PROCESSES,
+            None,
+        );
         self.recompute_workloads(false);
     }
 

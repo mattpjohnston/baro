@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::collector::{CollectError, Collector};
 use crate::types::{
@@ -154,6 +154,7 @@ impl SimCollector {
             frame: None,
             processes: ml_processes(stall_weight),
             collector_duration_us: 420,
+            compacted_omitted_procs: 0,
         }
     }
 
@@ -222,6 +223,7 @@ impl SimCollector {
             frame: None,
             processes: agent_processes(press_weight),
             collector_duration_us: 380,
+            compacted_omitted_procs: 0,
         }
     }
 
@@ -297,9 +299,9 @@ impl SimCollector {
             processes: vec![ProcessSample {
                 pid: Pid::new(18420).unwrap_or(Pid::ONE),
                 ppid: 1,
-                name: Arc::from("Cyberpunk2077.exe"),
-                cmdline: Arc::from("Cyberpunk2077.exe -dx12"),
-                cwd: Some(Arc::from("C:\\Games\\Cyberpunk 2077")),
+                name: Arc::clone(&sim_strings().cyberpunk_name),
+                cmdline: Arc::clone(&sim_strings().cyberpunk_cmd),
+                cwd: Some(Arc::clone(&sim_strings().cyberpunk_cwd)),
                 session_tag: None,
                 cpu_pct: NonNegF32::new(44.0 + stutter_weight * 58.0),
                 rss: Bytes(12_600 * 1024 * 1024),
@@ -307,6 +309,7 @@ impl SimCollector {
                 io_bytes_per_sec: (40.0 + stutter_weight * 280.0) as u64 * 1024 * 1024,
             }],
             collector_duration_us: 390,
+            compacted_omitted_procs: 0,
         }
     }
 }
@@ -328,14 +331,66 @@ fn per_core_series(count: usize, avg: Percent) -> Vec<Percent> {
         .collect()
 }
 
+struct SimStrings {
+    cyberpunk_name: Arc<str>,
+    cyberpunk_cmd: Arc<str>,
+    cyberpunk_cwd: Arc<str>,
+    train_name: Arc<str>,
+    train_cmd: Arc<str>,
+    vision_cwd: Arc<str>,
+    worker_name: Arc<str>,
+    worker_cmd: Arc<str>,
+    claude_name: Arc<str>,
+    claude_cmd: Arc<str>,
+    baro_cwd: Arc<str>,
+    agents_core_tag: Arc<str>,
+    ra_name: Arc<str>,
+    ra_cmd: Arc<str>,
+    codex_name: Arc<str>,
+    codex_cmd: Arc<str>,
+    webapp_cwd: Arc<str>,
+    agents_web_tag: Arc<str>,
+    vitest_name: Arc<str>,
+    vitest_cmd: Arc<str>,
+    agents_baro_tag: Arc<str>,
+}
+
+fn sim_strings() -> &'static SimStrings {
+    static STRINGS: OnceLock<SimStrings> = OnceLock::new();
+    STRINGS.get_or_init(|| SimStrings {
+        cyberpunk_name: Arc::from("Cyberpunk2077.exe"),
+        cyberpunk_cmd: Arc::from("Cyberpunk2077.exe -dx12"),
+        cyberpunk_cwd: Arc::from("C:\\Games\\Cyberpunk 2077"),
+        train_name: Arc::from("train_eval.py"),
+        train_cmd: Arc::from("python3 train_eval.py --bf16"),
+        vision_cwd: Arc::from("~/work/vision-ft"),
+        worker_name: Arc::from("pt_data_worker"),
+        worker_cmd: Arc::from("python3 -m torch.utils.data"),
+        claude_name: Arc::from("claude"),
+        claude_cmd: Arc::from("claude --session baro"),
+        baro_cwd: Arc::from("~/repos/baro"),
+        agents_core_tag: Arc::from("agents/core"),
+        ra_name: Arc::from("rust-analyzer"),
+        ra_cmd: Arc::from("rust-analyzer --stdio"),
+        codex_name: Arc::from("codex"),
+        codex_cmd: Arc::from("codex-cli --full-auto"),
+        webapp_cwd: Arc::from("~/repos/web-app"),
+        agents_web_tag: Arc::from("agents/web"),
+        vitest_name: Arc::from("vitest"),
+        vitest_cmd: Arc::from("node vitest --watch"),
+        agents_baro_tag: Arc::from("agents/baro"),
+    })
+}
+
 fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
+    let s = sim_strings();
     vec![
         ProcessSample {
             pid: Pid::new(1010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: Arc::from("train_eval.py"),
-            cmdline: Arc::from("python3 train_eval.py --bf16"),
-            cwd: Some(Arc::from("~/work/vision-ft")),
+            name: Arc::clone(&s.train_name),
+            cmdline: Arc::clone(&s.train_cmd),
+            cwd: Some(Arc::clone(&s.vision_cwd)),
             session_tag: None,
             cpu_pct: NonNegF32::new(145.0 + stall_weight * 90.0),
             rss: Bytes(14 * 1024 * 1024 * 1024),
@@ -345,9 +400,9 @@ fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(1011).unwrap_or(Pid::ONE),
             ppid: 1010,
-            name: Arc::from("pt_data_worker"),
-            cmdline: Arc::from("python3 -m torch.utils.data"),
-            cwd: Some(Arc::from("~/work/vision-ft")),
+            name: Arc::clone(&s.worker_name),
+            cmdline: Arc::clone(&s.worker_cmd),
+            cwd: Some(Arc::clone(&s.vision_cwd)),
             session_tag: None,
             cpu_pct: NonNegF32::new(235.0 + stall_weight * 210.0),
             rss: Bytes(9 * 1024 * 1024 * 1024),
@@ -357,10 +412,10 @@ fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(2010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: Arc::from("claude"),
-            cmdline: Arc::from("claude --session baro"),
-            cwd: Some(Arc::from("~/repos/baro")),
-            session_tag: Some(Arc::from("agents/core")),
+            name: Arc::clone(&s.claude_name),
+            cmdline: Arc::clone(&s.claude_cmd),
+            cwd: Some(Arc::clone(&s.baro_cwd)),
+            session_tag: Some(Arc::clone(&s.agents_core_tag)),
             cpu_pct: NonNegF32::new(12.0),
             rss: Bytes(360 * 1024 * 1024),
             vram: Bytes(0),
@@ -369,10 +424,10 @@ fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(2011).unwrap_or(Pid::ONE),
             ppid: 2010,
-            name: Arc::from("rust-analyzer"),
-            cmdline: Arc::from("rust-analyzer --stdio"),
-            cwd: Some(Arc::from("~/repos/baro")),
-            session_tag: Some(Arc::from("agents/core")),
+            name: Arc::clone(&s.ra_name),
+            cmdline: Arc::clone(&s.ra_cmd),
+            cwd: Some(Arc::clone(&s.baro_cwd)),
+            session_tag: Some(Arc::clone(&s.agents_core_tag)),
             cpu_pct: NonNegF32::new(48.0),
             rss: Bytes(1_800 * 1024 * 1024),
             vram: Bytes(0),
@@ -382,14 +437,15 @@ fn ml_processes(stall_weight: f32) -> Vec<ProcessSample> {
 }
 
 fn agent_processes(press_weight: f32) -> Vec<ProcessSample> {
+    let s = sim_strings();
     vec![
         ProcessSample {
             pid: Pid::new(4010).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: Arc::from("codex"),
-            cmdline: Arc::from("codex-cli --full-auto"),
-            cwd: Some(Arc::from("~/repos/web-app")),
-            session_tag: Some(Arc::from("agents/web")),
+            name: Arc::clone(&s.codex_name),
+            cmdline: Arc::clone(&s.codex_cmd),
+            cwd: Some(Arc::clone(&s.webapp_cwd)),
+            session_tag: Some(Arc::clone(&s.agents_web_tag)),
             cpu_pct: NonNegF32::new(44.0 + press_weight * 48.0),
             rss: Bytes(((3.2 + press_weight * 8.4) * 1_073_741_824.0) as u64),
             vram: Bytes(0),
@@ -398,10 +454,10 @@ fn agent_processes(press_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(4011).unwrap_or(Pid::ONE),
             ppid: 4010,
-            name: Arc::from("vitest"),
-            cmdline: Arc::from("node vitest --watch"),
-            cwd: Some(Arc::from("~/repos/web-app")),
-            session_tag: Some(Arc::from("agents/web")),
+            name: Arc::clone(&s.vitest_name),
+            cmdline: Arc::clone(&s.vitest_cmd),
+            cwd: Some(Arc::clone(&s.webapp_cwd)),
+            session_tag: Some(Arc::clone(&s.agents_web_tag)),
             cpu_pct: NonNegF32::new(42.0 + press_weight * 30.0),
             rss: Bytes(((2.1 + press_weight * 6.0) * 1_073_741_824.0) as u64),
             vram: Bytes(0),
@@ -410,10 +466,10 @@ fn agent_processes(press_weight: f32) -> Vec<ProcessSample> {
         ProcessSample {
             pid: Pid::new(4020).unwrap_or(Pid::ONE),
             ppid: 1,
-            name: Arc::from("claude"),
-            cmdline: Arc::from("claude --session baro"),
-            cwd: Some(Arc::from("~/repos/baro")),
-            session_tag: Some(Arc::from("agents/baro")),
+            name: Arc::clone(&s.claude_name),
+            cmdline: Arc::clone(&s.claude_cmd),
+            cwd: Some(Arc::clone(&s.baro_cwd)),
+            session_tag: Some(Arc::clone(&s.agents_baro_tag)),
             cpu_pct: NonNegF32::new(36.0),
             rss: Bytes(2 * 1024 * 1024 * 1024),
             vram: Bytes(0),

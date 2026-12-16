@@ -545,12 +545,50 @@ fn apply_x11_click_through(
     )
 }
 
+/// Caps macOS `CAMetalLayer.maximumDrawableCount` to `2` (double-buffering) so Baro's
+/// 1 Hz desktop windows do not allocate a third Retina `IOSurface` drawable (~12-16 MB each).
+pub(crate) fn configure_macos_metal_layer_memory(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{msg_send, sel};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        let ns_view: *mut AnyObject = appkit.ns_view.as_ptr().cast();
+        // SAFETY: `ns_view` comes from GPUI's live `MacWindow` on the AppKit main thread.
+        let layer: *mut AnyObject = unsafe { msg_send![ns_view, layer] };
+        if layer.is_null() {
+            return;
+        }
+        let sel = sel!(setMaximumDrawableCount:);
+        // SAFETY: `layer` is a non-null Obj-C `CALayer` owned by `ns_view`; `respondsToSelector:` guards `setMaximumDrawableCount:`.
+        let responds: Bool = unsafe { msg_send![layer, respondsToSelector: sel] };
+        if responds.as_bool() {
+            // SAFETY: `CAMetalLayer` verified above supports `setMaximumDrawableCount:` (`2` or `3` valid).
+            unsafe {
+                let _: () = msg_send![layer, setMaximumDrawableCount: 2_usize];
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn apply_macos_click_through(window: &Window) -> OverlayClickThrough {
     use objc2::msg_send;
     use objc2::runtime::{AnyObject, Bool};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    configure_macos_metal_layer_memory(window);
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return OverlayClickThrough::Unsupported;
     };

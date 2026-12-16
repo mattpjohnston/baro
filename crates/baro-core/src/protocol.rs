@@ -343,6 +343,7 @@ impl DeltaDecoder {
                     frame: delta.frame,
                     processes,
                     collector_duration_us: delta.collector_duration_us,
+                    compacted_omitted_procs: 0,
                 })
             }
         }

@@ -1082,3 +1082,82 @@ fn stdio_proxy_exits_promptly_when_shutdown_hits_broken_pipe() {
         let _ = std::fs::remove_dir_all(parent);
     }
 }
+
+#[test]
+fn multi_host_manager_compacts_aged_backfill_frames_and_keeps_recent_full() {
+    use std::sync::Arc;
+
+    use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
+    use baro_core::types::{Bytes, NonNegF32, Pid, ProcessSample};
+
+    let mut sim = SimCollector::with_scenario(41, SimScenario::AgentsMemory);
+    let mut preseed = sim.preseed_history(40);
+    for snap in &mut preseed {
+        snap.host.id = HostId::new("big-host").expect("host");
+        for i in 0_u32..80 {
+            snap.processes.push(ProcessSample {
+                pid: Pid::new(5000 + i).expect("pid"),
+                ppid: 1,
+                name: Arc::from(format!("svc-{i:02}")),
+                cmdline: Arc::from(format!("/usr/bin/svc-{i:02}")),
+                cwd: None,
+                session_tag: None,
+                cpu_pct: NonNegF32::ZERO,
+                rss: Bytes((4 + u64::from(i)) * 1024 * 1024),
+                vram: Bytes(0),
+                io_bytes_per_sec: 0,
+            });
+        }
+    }
+    let full_proc_count = preseed.first().expect("frame 0").processes.len();
+    assert!(full_proc_count > 80);
+
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 1_000,
+            history_capacity: NonZeroUsize::MIN.saturating_add(63),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn server");
+    let (addr, handle) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let ep = Endpoint::Tcp {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+    };
+    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+        label: HostId::new("big-host").expect("host"),
+        endpoints: vec![ep],
+    }]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = None;
+    while Instant::now() < deadline && received.is_none() {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Backfill { frames, .. } = upd {
+                received = Some(frames);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let frames = received.expect("received backfill frames");
+    assert_eq!(frames.len(), 40);
+    let aged_count = frames.len() - AGED_FULL_RECENT_FRAMES;
+    for (idx, frame) in frames.iter().enumerate() {
+        if idx < aged_count {
+            assert!(frame.processes.len() <= AGED_COMPACT_MAX_PROCESSES + 4);
+            assert!(frame.compacted_omitted_procs > 0);
+        } else {
+            assert_eq!(frame.processes.len(), full_proc_count);
+            assert_eq!(frame.compacted_omitted_procs, 0);
+        }
+    }
+
+    drop(manager);
+    server.shutdown();
+    let _ = handle.join();
+}

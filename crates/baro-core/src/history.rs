@@ -1,22 +1,46 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 
 use crate::types::SystemSnapshot;
+
+/// Number of newest frames kept with full uncompacted process lists for fine-grained scrubbing.
+pub const AGED_FULL_RECENT_FRAMES: usize = 30;
+/// Target maximum number of processes retained per aged historical frame (plus ancestor PIDs).
+pub const AGED_COMPACT_MAX_PROCESSES: usize = 32;
+
+const INITIAL_RING_RESERVE: usize = 64;
+const TWO_GIB_BYTES: u64 = 2 * 1_073_741_824;
+const FOUR_GIB_BYTES: u64 = 4 * 1_073_741_824;
 
 /// Fixed-capacity ring buffer storing recent [`SystemSnapshot`] history for time-travel scrubbing.
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
     frames: VecDeque<SystemSnapshot>,
     capacity: NonZeroUsize,
+    compacted_through_ts: Option<u64>,
+    deferred_pinned_ts: Option<u64>,
 }
 
 impl HistoryStore {
-    /// Creates an empty ring buffer with a non-zero frame capacity.
+    /// Creates an empty ring buffer with a non-zero frame capacity, growing lazily up to `capacity`.
     #[must_use]
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            frames: VecDeque::with_capacity(capacity.get()),
+            frames: VecDeque::with_capacity(capacity.get().min(INITIAL_RING_RESERVE)),
             capacity,
+            compacted_through_ts: None,
+            deferred_pinned_ts: None,
+        }
+    }
+
+    /// Creates a zero-allocation ring buffer (used for inactive peer slots until frames arrive).
+    #[must_use]
+    pub const fn new_empty_lazy(capacity: NonZeroUsize) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            capacity,
+            compacted_through_ts: None,
+            deferred_pinned_ts: None,
         }
     }
 
@@ -56,6 +80,17 @@ impl HistoryStore {
         {
             snapshot.timestamp_ms = u64::MAX;
             *prev = snapshot;
+            if self.compacted_through_ts == Some(u64::MAX) {
+                self.compacted_through_ts = self
+                    .frames
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|idx| self.frames.get(idx))
+                    .map(|f| f.timestamp_ms);
+            }
+            if self.deferred_pinned_ts == Some(u64::MAX) {
+                self.deferred_pinned_ts = None;
+            }
         } else {
             if let Some(prev) = self.frames.back()
                 && snapshot.timestamp_ms <= prev.timestamp_ms
@@ -75,6 +110,52 @@ impl HistoryStore {
                 .zip(self.frames.iter().skip(1))
                 .all(|(a, b)| a.timestamp_ms < b.timestamp_ms)
         );
+    }
+
+    /// Compacts aged frames older than the newest `keep_full_recent` snapshots so long-lived
+    /// client ring buffers keep bounded process-list memory while preserving recent scrub detail.
+    ///
+    /// A currently paused/scrubbed frame matching `pinned_ts` is left intact until unpinned.
+    pub fn compact_aged_processes(
+        &mut self,
+        keep_full_recent: usize,
+        max_aged_procs: usize,
+        pinned_ts: Option<u64>,
+    ) {
+        let cutoff = self.frames.len().saturating_sub(keep_full_recent);
+        if cutoff == 0 {
+            return;
+        }
+        if let Some(prev_deferred) = self.deferred_pinned_ts
+            && Some(prev_deferred) != pinned_ts
+        {
+            let pos = self
+                .frames
+                .partition_point(|frame| frame.timestamp_ms < prev_deferred);
+            if pos < cutoff
+                && let Some(frame) = self.frames.get_mut(pos)
+                && frame.timestamp_ms == prev_deferred
+            {
+                compact_snapshot_processes(frame, max_aged_procs);
+            }
+            self.deferred_pinned_ts = None;
+        }
+        let start = self.compacted_through_ts.map_or(0, |ts| {
+            self.frames
+                .partition_point(|frame| frame.timestamp_ms <= ts)
+        });
+        for idx in start..cutoff {
+            if let Some(frame) = self.frames.get_mut(idx) {
+                if Some(frame.timestamp_ms) == pinned_ts {
+                    self.deferred_pinned_ts = pinned_ts;
+                } else {
+                    compact_snapshot_processes(frame, max_aged_procs);
+                }
+            }
+        }
+        if let Some(last_compacted) = self.frames.get(cutoff.saturating_sub(1)) {
+            self.compacted_through_ts = Some(last_compacted.timestamp_ms);
+        }
     }
 
     /// Most recent snapshot.
@@ -151,6 +232,248 @@ impl HistoryStore {
             .filter(|(_, frame)| has_non_healthy_subsystem(frame))
             .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
             .map(|(idx, _)| idx)
+    }
+}
+
+/// Compacts `snapshot.processes` to at most `max_procs` multi-domain pressure culprits
+/// (reserving top RSS, I/O, VRAM, and CPU slots) plus lens-critical representatives and
+/// parent-PID ancestor chains, shrinking excess capacity and recording omitted count.
+pub fn compact_snapshot_processes(snapshot: &mut SystemSnapshot, max_procs: usize) {
+    let orig_len = snapshot.processes.len();
+    if orig_len <= max_procs {
+        return;
+    }
+
+    let procs = &snapshot.processes;
+    let by_pid: HashMap<u32, usize> = procs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.pid.get(), idx))
+        .collect();
+
+    let mut by_cpu: Vec<usize> = (0..orig_len).collect();
+    by_cpu.sort_by(|&a, &b| compare_proc_by_cpu(procs, a, b));
+
+    let mut keep = vec![false; orig_len];
+    let mut kept_count = mark_lens_critical_processes(procs, &by_cpu, &mut keep);
+
+    // Reserve dedicated multi-domain culprit quotas so 0%-CPU memory leaks, heavy disk I/O,
+    // and high-VRAM workloads are never evicted by CPU-active peers during aged compaction.
+    let domain_quota = (max_procs / 4).max(1);
+    let mut scratch: Vec<usize> = (0..orig_len).collect();
+
+    scratch.sort_by(|&a, &b| compare_proc_by_rss(procs, a, b));
+    kept_count = mark_top_candidates(
+        &scratch,
+        domain_quota,
+        max_procs,
+        kept_count,
+        &mut keep,
+        |_| true,
+    );
+
+    scratch.sort_by(|&a, &b| compare_proc_by_io(procs, a, b));
+    kept_count = mark_top_candidates(
+        &scratch,
+        domain_quota,
+        max_procs,
+        kept_count,
+        &mut keep,
+        |idx| procs.get(idx).is_some_and(|p| p.io_bytes_per_sec > 0),
+    );
+
+    scratch.sort_by(|&a, &b| compare_proc_by_vram(procs, a, b));
+    kept_count = mark_top_candidates(
+        &scratch,
+        domain_quota,
+        max_procs,
+        kept_count,
+        &mut keep,
+        |idx| procs.get(idx).is_some_and(|p| p.vram.as_u64() > 0),
+    );
+
+    let _ = mark_top_candidates(&by_cpu, max_procs, max_procs, kept_count, &mut keep, |_| {
+        true
+    });
+
+    retain_ancestor_chains(procs, &by_pid, &mut keep);
+
+    let mut idx = 0_usize;
+    snapshot.processes.retain(|_| {
+        let keep_this = keep.get(idx).copied().unwrap_or(false);
+        idx = idx.saturating_add(1);
+        keep_this
+    });
+    let dropped = orig_len.saturating_sub(snapshot.processes.len());
+    snapshot.compacted_omitted_procs = snapshot
+        .compacted_omitted_procs
+        .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
+    snapshot.processes.shrink_to_fit();
+}
+
+fn mark_top_candidates(
+    sorted_indices: &[usize],
+    quota: usize,
+    max_total: usize,
+    mut kept_total: usize,
+    keep: &mut [bool],
+    predicate: impl Fn(usize) -> bool,
+) -> usize {
+    let mut picked_here = 0_usize;
+    for &idx in sorted_indices {
+        if kept_total >= max_total || picked_here >= quota {
+            break;
+        }
+        if !predicate(idx) {
+            continue;
+        }
+        picked_here = picked_here.saturating_add(1);
+        if let Some(slot) = keep.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
+            kept_total = kept_total.saturating_add(1);
+        }
+    }
+    kept_total
+}
+
+fn compare_proc_by_cpu(
+    procs: &[crate::types::ProcessSample],
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    pb.cpu_pct
+        .cmp(&pa.cpu_pct)
+        .then_with(|| pb.rss.cmp(&pa.rss))
+        .then_with(|| pb.io_bytes_per_sec.cmp(&pa.io_bytes_per_sec))
+        .then_with(|| pb.vram.cmp(&pa.vram))
+        .then_with(|| pa.pid.cmp(&pb.pid))
+}
+
+fn compare_proc_by_rss(
+    procs: &[crate::types::ProcessSample],
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    pb.rss
+        .cmp(&pa.rss)
+        .then_with(|| pb.cpu_pct.cmp(&pa.cpu_pct))
+        .then_with(|| pa.pid.cmp(&pb.pid))
+}
+
+fn compare_proc_by_io(
+    procs: &[crate::types::ProcessSample],
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    pb.io_bytes_per_sec
+        .cmp(&pa.io_bytes_per_sec)
+        .then_with(|| pb.cpu_pct.cmp(&pa.cpu_pct))
+        .then_with(|| pb.rss.cmp(&pa.rss))
+        .then_with(|| pa.pid.cmp(&pb.pid))
+}
+
+fn compare_proc_by_vram(
+    procs: &[crate::types::ProcessSample],
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    pb.vram
+        .cmp(&pa.vram)
+        .then_with(|| pb.cpu_pct.cmp(&pa.cpu_pct))
+        .then_with(|| pb.rss.cmp(&pa.rss))
+        .then_with(|| pa.pid.cmp(&pb.pid))
+}
+
+fn mark_lens_critical_processes(
+    procs: &[crate::types::ProcessSample],
+    ranked: &[usize],
+    keep: &mut [bool],
+) -> usize {
+    let mut kept = 0_usize;
+    let mut has_4g_vram = false;
+    let mut has_2g_vram = false;
+    let mut sessions: HashSet<&str> = HashSet::with_capacity(2);
+
+    for &idx in ranked {
+        let Some(p) = procs.get(idx) else {
+            continue;
+        };
+        let mut need = false;
+        let vram = p.vram.as_u64();
+        if !has_4g_vram && vram >= FOUR_GIB_BYTES {
+            has_4g_vram = true;
+            has_2g_vram = true;
+            need = true;
+        } else if !has_2g_vram && vram >= TWO_GIB_BYTES {
+            has_2g_vram = true;
+            need = true;
+        }
+        if sessions.len() < 2
+            && let Some(tag) = p.session_tag.as_deref()
+            && sessions.insert(tag)
+        {
+            need = true;
+        }
+        if need
+            && let Some(slot) = keep.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
+            kept = kept.saturating_add(1);
+        }
+        if has_4g_vram && has_2g_vram && sessions.len() >= 2 {
+            break;
+        }
+    }
+    kept
+}
+
+fn retain_ancestor_chains(
+    procs: &[crate::types::ProcessSample],
+    by_pid: &HashMap<u32, usize>,
+    keep: &mut [bool],
+) {
+    let seeds: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &flag)| flag.then_some(idx))
+        .collect();
+    for start_idx in seeds {
+        let mut cur_idx = start_idx;
+        let mut hops = 0_usize;
+        while hops < 32 {
+            let Some(cur) = procs.get(cur_idx) else {
+                break;
+            };
+            if cur.ppid <= 1 || cur.ppid == cur.pid.get() {
+                break;
+            }
+            let Some(&parent_idx) = by_pid.get(&cur.ppid) else {
+                break;
+            };
+            if let Some(slot) = keep.get_mut(parent_idx) {
+                if *slot {
+                    break;
+                }
+                *slot = true;
+            }
+            cur_idx = parent_idx;
+            hops = hops.saturating_add(1);
+        }
     }
 }
 

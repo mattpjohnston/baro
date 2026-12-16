@@ -33,6 +33,7 @@ pub enum GuiAction {
     CycleHudCorner,
     ToggleQuickGlance,
     CycleTrayReadout,
+    ToggleShowAllIdle,
 }
 
 /// Pure key-dispatch outcome separating modifier/repeat guards from live view mutation.
@@ -72,6 +73,7 @@ pub fn map_workspace_key(
         "enter" if !is_held => WorkspaceKeyOutcome::ToggleInspector,
         "d" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleDensity),
         "t" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleTheme),
+        "i" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleShowAllIdle),
         "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
         "escape" if !is_held => WorkspaceKeyOutcome::Escape,
         _ => WorkspaceKeyOutcome::Ignore,
@@ -175,6 +177,12 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             "Move Gaming HUD corner",
             "",
             GuiAction::CycleHudCorner,
+        ),
+        (
+            "Workloads",
+            "Toggle expanded idle workloads",
+            "i",
+            GuiAction::ToggleShowAllIdle,
         ),
         (
             "Appearance",

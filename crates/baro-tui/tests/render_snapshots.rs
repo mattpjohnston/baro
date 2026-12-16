@@ -823,3 +823,74 @@ fn backfill_and_rapid_host_switching_isolate_scrub_and_hysteresis() {
         AttentionBucket::Pressured
     );
 }
+
+#[test]
+fn tui_compacts_aged_live_frames_consistently_and_labels_partial_scrubbed_frames() {
+    use std::sync::Arc;
+
+    use baro_core::collector::Collector as _;
+    use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
+    use baro_core::types::{Bytes, NonNegF32, Pid, ProcessSample};
+
+    let mut sim = SimCollector::new(23);
+    let mut base = sim.collect().expect("base");
+    base.processes.clear();
+    for i in 0_u32..100 {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(6000 + i).expect("pid"),
+            ppid: 1,
+            name: Arc::from(format!("svc-{i:02}")),
+            cmdline: Arc::from(format!("/bin/svc-{i:02}")),
+            cwd: None,
+            session_tag: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes((4 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+
+    let mut state = AppState::new(ThemeKind::Dark);
+    for tick in 0_u64..40 {
+        let mut frame = base.clone();
+        frame.timestamp_ms = 5_000_000 + tick * 1_000;
+        state.push_snapshot(frame);
+    }
+    assert!(state.history.get(0).expect("aged 0").processes.len() <= AGED_COMPACT_MAX_PROCESSES);
+    assert!(
+        state
+            .history
+            .get(0)
+            .expect("aged 0")
+            .compacted_omitted_procs
+            > 0
+    );
+    assert_eq!(
+        state
+            .history
+            .get(40 - AGED_FULL_RECENT_FRAMES)
+            .expect("recent")
+            .processes
+            .len(),
+        100
+    );
+
+    // Scrubbing to compacted aged frame 0 displays the partial-frame indicator across full,
+    // compact (80 cols), and narrow (44 cols) breakpoints without right-edge clipping.
+    state.set_scrub_index(Some(0));
+    let rendered_full = render_to_string(&state, 120, 32);
+    assert!(
+        rendered_full.contains("aged: top") && rendered_full.contains("omitted"),
+        "expected aged partial-frame indicator in full TUI:\n{rendered_full}"
+    );
+    let rendered_compact = render_to_string(&state, 80, 24);
+    assert!(
+        rendered_compact.contains("aged: top") && rendered_compact.contains("omitted"),
+        "expected aged partial-frame indicator in 80-col compact TUI:\n{rendered_compact}"
+    );
+    let rendered_narrow = render_to_string(&state, 44, 18);
+    assert!(
+        rendered_narrow.contains("aged: top") && rendered_narrow.contains("(-"),
+        "expected aged partial-frame indicator in narrow TUI:\n{rendered_narrow}"
+    );
+}

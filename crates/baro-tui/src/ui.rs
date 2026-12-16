@@ -1133,6 +1133,34 @@ fn render_subsystems_narrow(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn aged_omitted_line(
+    state: &AppState,
+    narrow: bool,
+    palette: &ThemePalette,
+) -> Option<Line<'static>> {
+    let snap = state.active_snapshot()?;
+    if snap.compacted_omitted_procs == 0 {
+        return None;
+    }
+    let text = if narrow {
+        format!(
+            " aged: top {} (-{})",
+            snap.processes.len(),
+            snap.compacted_omitted_procs
+        )
+    } else {
+        format!(
+            "  aged: top {} procs ({} omitted)",
+            snap.processes.len(),
+            snap.compacted_omitted_procs
+        )
+    };
+    Some(Line::from(Span::styled(
+        text,
+        Style::default().fg(palette.text_secondary),
+    )))
+}
+
 fn render_workloads(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1148,6 +1176,7 @@ fn render_workloads(
     } else {
         ""
     };
+    let aged_notice = aged_omitted_line(state, narrow, palette);
     let pressured_color = if eval.health == HealthState::Stalled {
         palette.stall
     } else {
@@ -1155,7 +1184,15 @@ fn render_workloads(
     };
 
     if narrow {
-        render_workloads_narrow(frame, area, &rows, sel_idx, pressured_color, palette);
+        render_workloads_narrow(
+            frame,
+            area,
+            &rows,
+            sel_idx,
+            pressured_color,
+            palette,
+            aged_notice,
+        );
         return;
     }
 
@@ -1239,8 +1276,22 @@ fn render_workloads(
         ));
     }
 
-    let visible_body = usize::from(area.height.saturating_sub(1));
+    render_workloads_lines(frame, area, header, aged_notice, body_lines, sel_idx);
+}
+
+fn render_workloads_lines(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    header: Line<'_>,
+    aged_notice: Option<Line<'static>>,
+    body_lines: Vec<(Option<usize>, Line<'_>)>,
+    sel_idx: Option<usize>,
+) {
     let mut lines = vec![header];
+    if let Some(notice) = aged_notice {
+        lines.push(notice);
+    }
+    let visible_body = usize::from(area.height).saturating_sub(lines.len());
     lines.extend(windowed_body_lines(body_lines, sel_idx, visible_body));
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -1252,6 +1303,7 @@ fn render_workloads_narrow(
     sel_idx: Option<usize>,
     pressured_color: Color,
     palette: &ThemePalette,
+    aged_notice: Option<Line<'static>>,
 ) {
     let name_w = usize::from(area.width).saturating_sub(24).clamp(10, 20);
     let header = Line::from(Span::styled(
@@ -1294,10 +1346,7 @@ fn render_workloads_narrow(
         })
         .collect();
 
-    let visible_body = usize::from(area.height.saturating_sub(1));
-    let mut lines = vec![header];
-    lines.extend(windowed_body_lines(body_lines, sel_idx, visible_body));
-    frame.render_widget(Paragraph::new(lines), area);
+    render_workloads_lines(frame, area, header, aged_notice, body_lines, sel_idx);
 }
 
 fn windowed_body_lines(

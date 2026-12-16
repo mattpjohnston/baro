@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Repeatable multi-run memory profiler for baro-gui on Linux and macOS."""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import platform
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Profile baro-gui memory footprint.")
+    parser.add_argument(
+        "--bin",
+        default="target/release/baro-gui",
+        help="Path to baro-gui release binary.",
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=5,
+        help="Number of repeated runs for median/range reporting.",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=float,
+        default=6.0,
+        help="Seconds to let the window settle before sampling.",
+    )
+    parser.add_argument(
+        "--json-out",
+        default="",
+        help="Optional output path for structured JSON artifact.",
+    )
+    parser.add_argument(
+        "gui_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments passed to baro-gui after '--'.",
+    )
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    if args.warmup < 0:
+        parser.error("--warmup must be non-negative")
+    if args.gui_args and args.gui_args[0] == "--":
+        args.gui_args = args.gui_args[1:]
+    if not args.gui_args:
+        args.gui_args = ["--demo-multi-host", "--theme", "native", "--no-tray"]
+    return args
+
+
+def parse_size_to_kib(token: str) -> float:
+    token = token.strip()
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([BKMGT]B?|[BKMGT])$", token, re.IGNORECASE)
+    if not m:
+        raise ValueError(f"unrecognized size token: {token!r}")
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    if unit == "B":
+        return val / 1024.0
+    if unit in ("K", "KB"):
+        return val
+    if unit in ("M", "MB"):
+        return val * 1024.0
+    if unit in ("G", "GB"):
+        return val * 1024.0 * 1024.0
+    if unit in ("T", "TB"):
+        return val * 1024.0 * 1024.0 * 1024.0
+    raise ValueError(f"unrecognized size unit: {unit!r}")
+
+
+def sample_linux(pid: int) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+        for line in f:
+            for key in ("VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "Threads"):
+                if line.startswith(f"{key}:"):
+                    metrics[key] = float(line.split()[1])
+    with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as f:
+        for line in f:
+            for key in ("Rss", "Pss", "Private_Dirty", "Anonymous"):
+                if line.startswith(f"{key}:"):
+                    metrics[f"rollup_{key}"] = float(line.split()[1])
+    if "VmRSS" not in metrics or "rollup_Pss" not in metrics:
+        raise ValueError(f"incomplete /proc/{pid} memory metrics")
+
+    cats: dict[str, float] = collections.defaultdict(float)
+    cur_cat: str | None = None
+    with open(f"/proc/{pid}/smaps", encoding="utf-8") as f:
+        for line in f:
+            if "-" in line and (":" not in line or line.split()[0].count("-") == 1):
+                parts = line.split(None, 5)
+                name = parts[5].strip() if len(parts) >= 6 else "[anon]"
+                if any(
+                    tok in name
+                    for tok in (
+                        "/dev/dri",
+                        "dmabuf",
+                        "radeon",
+                        "amdgpu",
+                        "nvidia",
+                        "vulkan",
+                        "mesa",
+                        "LLVM",
+                        "gallium",
+                        "libEGL",
+                        "libGL",
+                        "libgbm",
+                        "libdrm",
+                    )
+                ):
+                    cur_cat = "gpu_driver_rss"
+                elif "baro-gui" in name:
+                    cur_cat = "binary_rss"
+                else:
+                    cur_cat = None
+            elif cur_cat is not None and line.startswith("Rss:"):
+                cats[cur_cat] += float(line.split()[1])
+
+    return {
+        "rss_mb": metrics.get("VmRSS", 0.0) / 1024.0,
+        "hwm_mb": metrics.get("VmHWM", 0.0) / 1024.0,
+        "pss_mb": metrics.get("rollup_Pss", 0.0) / 1024.0,
+        "priv_dirty_mb": metrics.get("rollup_Private_Dirty", 0.0) / 1024.0,
+        "anon_mb": metrics.get("RssAnon", 0.0) / 1024.0,
+        "file_mb": metrics.get("RssFile", 0.0) / 1024.0,
+        "shmem_mb": metrics.get("RssShmem", 0.0) / 1024.0,
+        "binary_rss_mb": cats["binary_rss"] / 1024.0,
+        "gpu_driver_rss_mb": cats["gpu_driver_rss"] / 1024.0,
+        "threads": metrics.get("Threads", 0.0),
+    }
+
+
+def sample_macos(pid: int) -> dict[str, float]:
+    ps_out = subprocess.check_output(
+        ["ps", "-o", "rss=", "-p", str(pid)], text=True, timeout=15
+    ).strip()
+    if not ps_out:
+        raise ValueError(f"ps returned empty rss for pid {pid}")
+    rss_kb = float(ps_out)
+
+    fp_out = subprocess.check_output(
+        ["footprint", str(pid)], text=True, stderr=subprocess.STDOUT, timeout=15
+    )
+    phys_mb: float | None = None
+    peak_mb: float | None = None
+    iosurface_mb = 0.0
+    malloc_mb = 0.0
+    graphics_mb = 0.0
+    unmapped_gfx_mb = 0.0
+    for line in fp_out.splitlines():
+        if "phys_footprint:" in line:
+            phys_mb = parse_size_to_kib(line.split("phys_footprint:", 1)[1]) / 1024.0
+        elif "phys_footprint_peak:" in line:
+            peak_mb = parse_size_to_kib(line.split("phys_footprint_peak:", 1)[1]) / 1024.0
+        else:
+            m = re.match(
+                r"^\s*([0-9.]+\s*[BKMGT]B?)\s+([0-9.]+\s*[BKMGT]B?)\s+([0-9.]+\s*[BKMGT]B?)\s+[0-9]+\s+(.+)$",
+                line,
+            )
+            if not m:
+                continue
+            dirty_mb = parse_size_to_kib(m.group(1)) / 1024.0
+            cat = m.group(4).strip()
+            if cat == "IOSurface":
+                iosurface_mb += dirty_mb
+            elif cat.startswith("Malloc"):
+                malloc_mb += dirty_mb
+            elif cat.startswith("IOAccelerator"):
+                graphics_mb += dirty_mb
+            elif cat == "Owned physical footprint (unmapped) (graphics)":
+                unmapped_gfx_mb += dirty_mb
+
+    if phys_mb is None or peak_mb is None:
+        raise ValueError("footprint output missing phys_footprint or phys_footprint_peak")
+
+    return {
+        "rss_mb": rss_kb / 1024.0,
+        "phys_footprint_mb": phys_mb,
+        "phys_footprint_peak_mb": peak_mb,
+        "iosurface_mb": iosurface_mb,
+        "malloc_dirty_mb": malloc_mb,
+        "ioaccelerator_mb": graphics_mb,
+        "unmapped_graphics_mb": unmapped_gfx_mb,
+    }
+
+
+def unexpected_stderr_lines(stderr_text: str) -> list[str]:
+    bad: list[str] = []
+    for line in stderr_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("MESA-EGL: warning:", "MESA-LOADER:")):
+            continue
+        bad.append(s)
+    return bad
+
+
+def run_once(bin_path: Path, gui_args: list[str], warmup: float, os_name: str) -> dict[str, object]:
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as err_f:
+        proc = subprocess.Popen(
+            [str(bin_path), *gui_args],
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+        )
+        alive = False
+        sample: dict[str, float] = {}
+        error = ""
+        try:
+            time.sleep(warmup)
+            alive = proc.poll() is None
+            if alive:
+                try:
+                    sample = (
+                        sample_macos(proc.pid) if os_name == "Darwin" else sample_linux(proc.pid)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    error = f"sample failed: {exc}"
+            else:
+                error = f"exited early with code {proc.returncode}"
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+        err_f.seek(0)
+        bad_err = unexpected_stderr_lines(err_f.read())
+        return {
+            "ok": alive and not error and not bad_err,
+            "error": error,
+            "unexpected_stderr": bad_err,
+            "metrics": sample,
+        }
+
+
+def summarize(runs: list[dict[str, object]]) -> dict[str, dict[str, float]]:
+    ok_runs = [r for r in runs if r["ok"]]
+    if not ok_runs:
+        return {}
+    keys = list(ok_runs[0]["metrics"].keys())  # type: ignore[union-attr]
+    out: dict[str, dict[str, float]] = {}
+    for k in keys:
+        vals = [float(r["metrics"][k]) for r in ok_runs]  # type: ignore[index]
+        out[k] = {
+            "median": round(statistics.median(vals), 2),
+            "min": round(min(vals), 2),
+            "max": round(max(vals), 2),
+        }
+    return out
+
+
+def main() -> int:
+    args = parse_args()
+    bin_path = Path(args.bin).resolve()
+    if not bin_path.is_file():
+        print(f"error: binary not found: {bin_path}", file=sys.stderr)
+        return 2
+
+    os_name = platform.system()
+    uptime = subprocess.check_output(["uptime"], text=True).strip()
+    cpus = os.cpu_count() or 0
+    bin_mb = round(bin_path.stat().st_size / (1024.0 * 1024.0), 2)
+
+    runs: list[dict[str, object]] = []
+    for idx in range(args.runs):
+        res = run_once(bin_path, args.gui_args, args.warmup, os_name)
+        runs.append(res)
+        status = "ok" if res["ok"] else f"ERR({res['error'] or res['unexpected_stderr']})"
+        print(f"run {idx + 1}/{args.runs}: {status} {res['metrics']}", file=sys.stderr)
+
+    summary = summarize(runs)
+    errors = sum(0 if r["ok"] else 1 for r in runs)
+    payload = {
+        "os": os_name,
+        "arch": platform.machine(),
+        "cpus": cpus,
+        "uptime": uptime,
+        "binary": str(bin_path),
+        "binary_size_mb": bin_mb,
+        "gui_args": args.gui_args,
+        "warmup_secs": args.warmup,
+        "runs_total": args.runs,
+        "runs_failed": errors,
+        "summary": summary,
+        "runs": runs,
+    }
+
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(payload["summary"], indent=2))
+    print(
+        f"binary_size_mb={bin_mb} runs_ok={args.runs - errors}/{args.runs} cpus={cpus} uptime='{uptime}'",
+        file=sys.stderr,
+    )
+    return 0 if errors == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

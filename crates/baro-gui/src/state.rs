@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
 
-use baro_core::history::HistoryStore;
+use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::{EvaluatedView, evaluate};
 use baro_core::theme::BaroThemeTokens;
-use baro_core::types::{HealthState, HostId, Lens, Percent, SystemSnapshot, Watts};
+use baro_core::types::{
+    AttentionBucket, HealthState, HostId, Lens, Percent, SystemSnapshot, Watts,
+};
 use baro_core::workloads::{
     StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
 };
@@ -19,6 +21,100 @@ use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppe
 use crate::tray::TrayReadoutMode;
 
 const MAX_PALETTE_QUERY_CHARS: usize = 64;
+/// Maximum idle workloads rendered before clicking the inline expand toggle.
+pub const COLLAPSED_IDLE_WORKLOAD_LIMIT: usize = 8;
+/// Maximum idle workloads rendered when expanded so GPUI layout stays bounded on 500+ process hosts.
+pub const EXPANDED_IDLE_WORKLOAD_LIMIT: usize = 64;
+/// Maximum process rows rendered inside the Detail Inspector tree.
+pub const INSPECTOR_PROCESS_TREE_LIMIT: usize = 64;
+
+/// Bounded visible-workload projection shared by the Workloads renderer and keyboard navigation.
+#[derive(Debug, Clone)]
+pub struct VisibleWorkloads<'a> {
+    pub pressured: Vec<&'a StabilizedWorkload>,
+    pub active: Vec<&'a StabilizedWorkload>,
+    pub idle: Vec<&'a StabilizedWorkload>,
+    pub total_idle: usize,
+    pub hidden_idle: usize,
+    pub expandable_idle: usize,
+    pub show_all_idle: bool,
+}
+
+impl<'a> VisibleWorkloads<'a> {
+    /// Iterates every visible workload in rendered bucket order (`Pressured`, `Active`, `Idle`).
+    pub fn iter_all(&self) -> impl Iterator<Item = &'a StabilizedWorkload> + '_ {
+        self.pressured
+            .iter()
+            .chain(self.active.iter())
+            .chain(self.idle.iter())
+            .copied()
+    }
+}
+
+/// Projects stabilized workloads into the bounded visible buckets rendered by the desktop UI.
+#[must_use]
+pub fn select_visible_workloads<'a>(
+    workloads: &'a [StabilizedWorkload],
+    selected_workload_id: Option<&str>,
+    show_all_idle: bool,
+) -> VisibleWorkloads<'a> {
+    let mut pressured = Vec::new();
+    let mut active = Vec::new();
+    let mut idle_all = Vec::new();
+
+    for item in workloads {
+        match item.bucket {
+            AttentionBucket::Pressured => pressured.push(item),
+            AttentionBucket::Active => active.push(item),
+            AttentionBucket::Idle => idle_all.push(item),
+        }
+    }
+
+    let total_idle = idle_all.len();
+    let limit = if show_all_idle {
+        EXPANDED_IDLE_WORKLOAD_LIMIT
+    } else {
+        COLLAPSED_IDLE_WORKLOAD_LIMIT
+    };
+
+    let mut idle: Vec<&'a StabilizedWorkload> = idle_all.iter().copied().take(limit).collect();
+    if let Some(sel_id) = selected_workload_id
+        && !idle.iter().any(|w| w.group.id == sel_id)
+        && let Some(sel_idle) = idle_all
+            .iter()
+            .skip(limit)
+            .copied()
+            .find(|w| w.group.id == sel_id)
+    {
+        idle.push(sel_idle);
+    }
+
+    let selected_past_expanded = selected_workload_id.is_some_and(|sel_id| {
+        idle_all
+            .iter()
+            .skip(EXPANDED_IDLE_WORKLOAD_LIMIT)
+            .any(|w| w.group.id == sel_id)
+    });
+    let expanded_shown = total_idle
+        .min(EXPANDED_IDLE_WORKLOAD_LIMIT)
+        .saturating_add(usize::from(selected_past_expanded));
+    let expandable_idle = if show_all_idle {
+        0
+    } else {
+        expanded_shown.saturating_sub(idle.len())
+    };
+    let hidden_idle = total_idle.saturating_sub(idle.len());
+
+    VisibleWorkloads {
+        pressured,
+        active,
+        idle,
+        total_idle,
+        hidden_idle,
+        expandable_idle,
+        show_all_idle,
+    }
+}
 
 /// Timeline playback state for one host slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +124,15 @@ pub enum PlaybackMode {
     Scrubbed {
         timestamp_ms: u64,
     },
+}
+
+impl PlaybackMode {
+    const fn pinned_timestamp_ms(self) -> Option<u64> {
+        match self {
+            Self::Live => None,
+            Self::Scrubbed { timestamp_ms } => Some(timestamp_ms),
+        }
+    }
 }
 
 /// OS window activation state for focus-based workspace dimming.
@@ -52,6 +157,26 @@ pub enum WorkloadsHoverState {
     #[default]
     Away,
     Hovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum IdleWorkloadsVisibility {
+    #[default]
+    Collapsed,
+    Expanded,
+}
+
+impl IdleWorkloadsVisibility {
+    const fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+
+    const fn toggle(self) -> Self {
+        match self {
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Collapsed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +230,7 @@ struct PeerSlot {
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     inspector_open: bool,
+    idle_visibility: IdleWorkloadsVisibility,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
@@ -115,14 +241,15 @@ impl PeerSlot {
         Self {
             label,
             status,
-            history: HistoryStore::new(cap),
-            ribbon_frames: VecDeque::with_capacity(cap.get()),
+            history: HistoryStore::new_empty_lazy(cap),
+            ribbon_frames: VecDeque::new(),
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
             last_poll_error: None,
             selected_workload_id: None,
             inspector_open: false,
+            idle_visibility: IdleWorkloadsVisibility::Collapsed,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -155,6 +282,7 @@ pub struct GuiState {
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
+    idle_visibility: IdleWorkloadsVisibility,
     pub rail_collapsed: bool,
     rail_viewport: RailViewportFit,
     pub density: Density,
@@ -209,24 +337,21 @@ impl GuiState {
         };
         let cap = NonZeroUsize::MIN.saturating_add(899);
         let clamped = active_host.min(specs.len().saturating_sub(1));
-        let mut peers: Vec<PeerSlot> = specs
+        let peers: Vec<PeerSlot> = specs
             .into_iter()
             .map(|(label, status)| PeerSlot::new(label, status, cap))
             .collect();
-        if let Some(slot) = peers.get_mut(clamped) {
-            slot.history = HistoryStore::new(NonZeroUsize::MIN);
-            slot.ribbon_frames = VecDeque::new();
-        }
 
         Self {
             history: HistoryStore::default_fifteen_minutes(),
-            ribbon_frames: VecDeque::with_capacity(cap.get()),
+            ribbon_frames: VecDeque::new(),
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
+            idle_visibility: IdleWorkloadsVisibility::Collapsed,
             rail_collapsed: false,
             rail_viewport: RailViewportFit::Fits,
             density,
@@ -508,6 +633,7 @@ impl GuiState {
             &mut slot.history,
             &mut slot.ribbon_frames,
             &mut slot.spike_count,
+            slot.playback.pinned_timestamp_ms(),
             snapshot,
         );
         None
@@ -525,6 +651,7 @@ impl GuiState {
             &mut self.history,
             &mut self.ribbon_frames,
             &mut self.spike_count,
+            self.playback.pinned_timestamp_ms(),
             snapshot,
         );
         match self.playback {
@@ -552,11 +679,13 @@ impl GuiState {
             {
                 slot.label = last.host.id.clone();
             }
+            let pinned_ts = self.playback.pinned_timestamp_ms();
             for snap in frames {
                 push_history_with_summary(
                     &mut self.history,
                     &mut self.ribbon_frames,
                     &mut self.spike_count,
+                    pinned_ts,
                     snap,
                 );
             }
@@ -569,11 +698,13 @@ impl GuiState {
         }
         let slot = self.peers.get_mut(host_idx)?;
         slot.last_poll_error = None;
+        let pinned_ts = slot.playback.pinned_timestamp_ms();
         for snap in frames {
             push_history_with_summary(
                 &mut slot.history,
                 &mut slot.ribbon_frames,
                 &mut slot.spike_count,
+                pinned_ts,
                 snap,
             );
         }
@@ -615,6 +746,7 @@ impl GuiState {
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
+                    idle_visibility: &mut self.idle_visibility,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
                     last_stabilized_ts: &mut self.last_stabilized_ts,
@@ -633,6 +765,7 @@ impl GuiState {
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
+                    idle_visibility: &mut self.idle_visibility,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
                     last_stabilized_ts: &mut self.last_stabilized_ts,
@@ -691,6 +824,7 @@ impl GuiState {
                 return false;
             }
             self.playback = PlaybackMode::Live;
+            self.compact_released_history();
             self.recompute_workloads(false);
             return true;
         }
@@ -708,6 +842,7 @@ impl GuiState {
         self.playback = PlaybackMode::Scrubbed {
             timestamp_ms: target_ts,
         };
+        self.compact_released_history();
         self.recompute_workloads(true);
         true
     }
@@ -740,6 +875,7 @@ impl GuiState {
         self.playback = PlaybackMode::Scrubbed {
             timestamp_ms: target_ts,
         };
+        self.compact_released_history();
         self.recompute_workloads(true);
     }
 
@@ -752,6 +888,7 @@ impl GuiState {
             self.playback = PlaybackMode::Scrubbed {
                 timestamp_ms: snap.timestamp_ms,
             };
+            self.compact_released_history();
             self.recompute_workloads(true);
         }
     }
@@ -760,7 +897,16 @@ impl GuiState {
     pub fn return_to_live(&mut self) {
         self.playback = PlaybackMode::Live;
         self.scrub_state = ScrubState::Idle;
+        self.compact_released_history();
         self.recompute_workloads(false);
+    }
+
+    fn compact_released_history(&mut self) {
+        self.history.compact_aged_processes(
+            AGED_FULL_RECENT_FRAMES,
+            AGED_COMPACT_MAX_PROCESSES,
+            self.playback.pinned_timestamp_ms(),
+        );
     }
 
     /// Enables or releases hover-freeze on the Workloads table and remembers global hover state.
@@ -781,22 +927,41 @@ impl GuiState {
         }
     }
 
-    /// Moves keyboard workload selection up (`-1`) or down (`1`).
+    /// Whether the active host currently expands idle workloads beyond the default collapsed cap.
+    #[must_use]
+    pub const fn show_all_idle(&self) -> bool {
+        self.idle_visibility.is_expanded()
+    }
+
+    /// Bounded visible workloads for the active host in rendered bucket order.
+    #[must_use]
+    pub fn visible_workloads(&self) -> VisibleWorkloads<'_> {
+        select_visible_workloads(
+            &self.cached_workloads,
+            self.selected_workload_id.as_deref(),
+            self.show_all_idle(),
+        )
+    }
+
+    /// Moves keyboard workload selection up (`-1`) or down (`1`) across visible workloads.
     pub fn move_workload_selection(&mut self, delta: isize) {
-        if self.cached_workloads.is_empty() {
-            self.selected_workload_id = None;
-            return;
-        }
-        let len = self.cached_workloads.len();
-        let cur = self
-            .selected_workload_id
-            .as_deref()
-            .and_then(|id| self.cached_workloads.iter().position(|w| w.group.id == id))
-            .unwrap_or(0);
-        let next = cur.saturating_add_signed(delta).min(len.saturating_sub(1));
-        if let Some(item) = self.cached_workloads.get(next) {
-            self.selected_workload_id = Some(item.group.id.clone());
-        }
+        let next_id = {
+            let visible = self.visible_workloads();
+            let visible_ids: Vec<&str> = visible.iter_all().map(|w| w.group.id.as_str()).collect();
+            if visible_ids.is_empty() {
+                None
+            } else {
+                let len = visible_ids.len();
+                let cur = self
+                    .selected_workload_id
+                    .as_deref()
+                    .and_then(|id| visible_ids.iter().position(|&vid| vid == id))
+                    .unwrap_or(0);
+                let next = cur.saturating_add_signed(delta).min(len.saturating_sub(1));
+                visible_ids.get(next).map(|&id| id.to_owned())
+            }
+        };
+        self.selected_workload_id = next_id;
     }
 
     /// Toggles the Detail Inspector drawer using the currently selected (or first) workload.
@@ -948,6 +1113,7 @@ impl GuiState {
             GuiAction::ToggleHudOverlay | GuiAction::ToggleQuickGlance => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
             GuiAction::CycleTrayReadout => self.tray_readout = self.tray_readout.cycle(),
+            GuiAction::ToggleShowAllIdle => self.idle_visibility = self.idle_visibility.toggle(),
         }
     }
 
@@ -1143,6 +1309,7 @@ fn push_history_with_summary(
     history: &mut HistoryStore,
     summaries: &mut VecDeque<RibbonFrameSummary>,
     spike_count: &mut usize,
+    pinned_ts: Option<u64>,
     snapshot: SystemSnapshot,
 ) {
     let summary = RibbonFrameSummary::from_snapshot(&snapshot);
@@ -1150,6 +1317,11 @@ fn push_history_with_summary(
         .latest()
         .is_some_and(|prev| prev.timestamp_ms == u64::MAX);
     history.push(snapshot);
+    history.compact_aged_processes(
+        AGED_FULL_RECENT_FRAMES,
+        AGED_COMPACT_MAX_PROCESSES,
+        pinned_ts,
+    );
     if overwrites_back {
         if let Some(last) = summaries.back_mut() {
             if last.is_spike() {
@@ -1188,6 +1360,7 @@ struct ActiveMut<'a> {
     last_poll_error: &'a mut Option<String>,
     selected_workload_id: &'a mut Option<String>,
     inspector_open: &'a mut bool,
+    idle_visibility: &'a mut IdleWorkloadsVisibility,
     cached_workloads: &'a mut Vec<StabilizedWorkload>,
     live_workloads: &'a mut Vec<StabilizedWorkload>,
     last_stabilized_ts: &'a mut Option<u64>,
@@ -1202,6 +1375,7 @@ fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);
     mem::swap(active.selected_workload_id, &mut slot.selected_workload_id);
     mem::swap(active.inspector_open, &mut slot.inspector_open);
+    mem::swap(active.idle_visibility, &mut slot.idle_visibility);
     mem::swap(active.cached_workloads, &mut slot.cached_workloads);
     mem::swap(active.live_workloads, &mut slot.live_workloads);
     mem::swap(active.last_stabilized_ts, &mut slot.last_stabilized_ts);

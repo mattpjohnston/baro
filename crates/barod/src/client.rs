@@ -15,6 +15,9 @@ use std::os::unix::net::UnixStream;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
+use baro_core::history::{
+    AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
+};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
@@ -1577,6 +1580,7 @@ fn stream_endpoint(
 
     let mut decoder = DeltaDecoder::new();
     let mut batch = Vec::new();
+    let mut batch_last_ts = *last_seen_ts;
     loop {
         let bf_deadline = Instant::now().checked_add(MID_FRAME_TIMEOUT);
         match read_msg_with_deadline(stream, ctx.shutdown, bf_deadline) {
@@ -1590,8 +1594,16 @@ fn stream_endpoint(
                 for frame in frames {
                     match decoder.decode(frame) {
                         Ok(snap) => {
-                            *last_seen_ts = Some(snap.timestamp_ms);
+                            batch_last_ts = Some(snap.timestamp_ms);
                             batch.push(snap);
+                            // Compact frames aging past the recent scrub window immediately so
+                            // 900-frame backfill never spikes client heap across 500+ process hosts.
+                            if let Some(age_idx) =
+                                batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
+                                && let Some(aged) = batch.get_mut(age_idx)
+                            {
+                                compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
+                            }
                         }
                         Err(err) => {
                             return StreamOutcome::Disconnected(CollectError::Parse(
@@ -1626,6 +1638,7 @@ fn stream_endpoint(
     {
         return StreamOutcome::ChannelClosed;
     }
+    *last_seen_ts = batch_last_ts;
 
     stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts, tick_ms)
 }

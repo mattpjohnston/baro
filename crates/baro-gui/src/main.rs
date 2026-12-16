@@ -284,6 +284,9 @@ fn load_registry_for_cli(
     Ok(load_host_registry(registry_path)?)
 }
 
+const DEFAULT_MAIN_WINDOW_WIDTH_PX: f32 = 1120.0;
+const DEFAULT_MAIN_WINDOW_HEIGHT_PX: f32 = 700.0;
+
 #[derive(Default)]
 struct AppRuntime {
     main_window: Option<WindowHandle<BaroGuiView>>,
@@ -413,7 +416,14 @@ fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::A
             gui.state.platform_chrome().window_background,
         )
     });
-    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(DEFAULT_MAIN_WINDOW_WIDTH_PX),
+            px(DEFAULT_MAIN_WINDOW_HEIGHT_PX),
+        ),
+        cx,
+    );
     let view_for_open = view.clone();
     let open_task = cx.open_window(
         WindowOptions {
@@ -662,7 +672,14 @@ fn open_initial_main_window(
 ) {
     let target_os = plan.state.target_os();
     let init_bg = plan.state.platform_chrome().window_background;
-    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(DEFAULT_MAIN_WINDOW_WIDTH_PX),
+            px(DEFAULT_MAIN_WINDOW_HEIGHT_PX),
+        ),
+        cx,
+    );
     let rt_open = Rc::clone(runtime);
     let open_task = cx.open_window(
         WindowOptions {

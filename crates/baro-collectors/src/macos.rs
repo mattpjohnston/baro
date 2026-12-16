@@ -342,6 +342,7 @@ impl Collector for MacosCollector {
             frame: None,
             processes,
             collector_duration_us: elapsed_us,
+            compacted_omitted_procs: 0,
         })
     }
 }

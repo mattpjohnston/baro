@@ -624,6 +624,9 @@ pub struct SystemSnapshot {
     pub frame: Option<FrameMetrics>,
     pub processes: Vec<ProcessSample>,
     pub collector_duration_us: u64,
+    /// Number of low-priority processes omitted after client-side aged history compaction (not serialized on wire).
+    #[serde(skip)]
+    pub compacted_omitted_procs: u32,
 }
 
 /// Formats bytes/sec throughput cleanly (`120M/s`, `8K/s`).

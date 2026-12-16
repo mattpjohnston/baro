@@ -35,14 +35,67 @@ use crate::quick_glance::{
     QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan, build_quick_glance_window_plan,
 };
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
-use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
+use crate::state::{
+    ActiveGuiView, COLLAPSED_IDLE_WORKLOAD_LIMIT, GuiPeerSummary, GuiState,
+    INSPECTOR_PROCESS_TREE_LIMIT, VisibleWorkloads, select_visible_workloads,
+};
 use crate::theme::{DensityMetrics, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance};
 use crate::tray::TrayAnchorPoint;
 
-const POLL_INTERVAL_MS: u64 = 100;
+/// Poll interval while waiting for the first live backfill frame.
+pub const LIVE_CONNECTING_POLL_MS: u64 = 100;
+/// Poll interval when the main workspace is focused or a floating overlay/Quick-Glance is visible.
+pub const LIVE_ACTIVE_POLL_MS: u64 = 250;
+/// Poll interval when the main window is open but unfocused (no floating overlay visible).
+pub const LIVE_INACTIVE_POLL_MS: u64 = 500;
+/// Poll interval when closed to the OS tray with no visible windows (matches 1 Hz daemon cadence).
+pub const LIVE_TRAY_ONLY_POLL_MS: u64 = 1_000;
+const MIN_DEMO_POLL_MS: u64 = 50;
+const MAX_DEMO_POLL_MS: u64 = 5_000;
 const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
 const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
 const QUICK_GLANCE_BLUR_DEBOUNCE_MS: u64 = 250;
+
+/// Visibility state of the main workspace window for adaptive live polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveWindowVisibility {
+    Active,
+    Inactive,
+    ClosedInTray,
+}
+
+/// Pure poll-cadence selector for live telemetry streams.
+#[must_use]
+pub const fn compute_live_poll_delay(
+    awaiting_initial_frame: bool,
+    visibility: LiveWindowVisibility,
+    overlay_or_popover_open: bool,
+) -> Duration {
+    if !overlay_or_popover_open && matches!(visibility, LiveWindowVisibility::ClosedInTray) {
+        return Duration::from_millis(LIVE_TRAY_ONLY_POLL_MS);
+    }
+    if awaiting_initial_frame {
+        return Duration::from_millis(LIVE_CONNECTING_POLL_MS);
+    }
+    if overlay_or_popover_open {
+        return Duration::from_millis(LIVE_ACTIVE_POLL_MS);
+    }
+    match visibility {
+        LiveWindowVisibility::Active => Duration::from_millis(LIVE_ACTIVE_POLL_MS),
+        LiveWindowVisibility::Inactive => Duration::from_millis(LIVE_INACTIVE_POLL_MS),
+        LiveWindowVisibility::ClosedInTray => Duration::from_millis(LIVE_TRAY_ONLY_POLL_MS),
+    }
+}
+
+/// Pure poll-cadence selector for simulated demo streams.
+#[must_use]
+pub fn compute_demo_poll_delay(tick_ms: u64, elapsed: Duration) -> Duration {
+    let target = Duration::from_millis(tick_ms.max(MIN_DEMO_POLL_MS));
+    target.saturating_sub(elapsed).clamp(
+        Duration::from_millis(MIN_DEMO_POLL_MS),
+        Duration::from_millis(MAX_DEMO_POLL_MS),
+    )
+}
 
 #[derive(Clone, Copy)]
 struct UiFrameStyle {
@@ -219,18 +272,37 @@ impl BaroGuiView {
         })
         .detach();
 
+        let initial_delay = match &source {
+            TelemetrySource::LiveMulti(_) => compute_live_poll_delay(
+                state.history().is_empty(),
+                if window.is_window_active() {
+                    LiveWindowVisibility::Active
+                } else {
+                    LiveWindowVisibility::Inactive
+                },
+                false,
+            ),
+            TelemetrySource::DemoMulti {
+                tick_ms, last_tick, ..
+            }
+            | TelemetrySource::DemoSingle {
+                tick_ms, last_tick, ..
+            } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
+        };
+
         let poll_task = cx.spawn(async move |this, cx| {
+            let mut next_delay = initial_delay;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
-                    .await;
-                let keep_running = this.update(cx, |view, cx| {
+                cx.background_executor().timer(next_delay).await;
+                let next = this.update(cx, |view, cx| {
                     if view.poll_sources() {
                         cx.notify();
                     }
+                    view.next_poll_delay()
                 });
-                if keep_running.is_err() {
-                    break;
+                match next {
+                    Ok(delay) => next_delay = delay,
+                    Err(_) => break,
                 }
             }
         });
@@ -264,6 +336,8 @@ impl BaroGuiView {
     /// Binds activation, appearance, and focus listeners to a newly opened main workspace window.
     pub fn attach_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_subs.clear();
+        crate::overlay_sys::configure_macos_metal_layer_memory(window);
+        let _ = self.poll_sources();
         self.main_window_id = Some(gpui::Window::window_handle(window).window_id());
         self.focus_handle.focus(window, cx);
         self.state.set_window_active(window.is_window_active());
@@ -495,6 +569,7 @@ impl BaroGuiView {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
             });
         }
+        let _ = self.poll_sources();
         let generation = self.quick_glance_generation;
         let server = window.map_or_else(
             crate::overlay_sys::fallback_display_server_for_process,
@@ -583,6 +658,7 @@ impl BaroGuiView {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
             });
         }
+        let _ = self.poll_sources();
         let generation = self.hud_generation;
 
         let server = window.map_or_else(
@@ -786,6 +862,35 @@ impl BaroGuiView {
                 self.state.apply_action(other);
                 cx.notify();
             }
+        }
+    }
+
+    /// Next adaptive poll timer delay matching telemetry cadence and window visibility.
+    #[must_use]
+    pub fn next_poll_delay(&self) -> Duration {
+        match &self.source {
+            TelemetrySource::LiveMulti(_) => {
+                let visibility = if self.main_window_id.is_none() {
+                    LiveWindowVisibility::ClosedInTray
+                } else if self.state.is_window_active() {
+                    LiveWindowVisibility::Active
+                } else {
+                    LiveWindowVisibility::Inactive
+                };
+                let awaiting_initial =
+                    self.state.history().is_empty() && self.state.last_poll_error.is_none();
+                compute_live_poll_delay(
+                    awaiting_initial,
+                    visibility,
+                    self.is_hud_open() || self.is_quick_glance_open(),
+                )
+            }
+            TelemetrySource::DemoMulti {
+                tick_ms, last_tick, ..
+            }
+            | TelemetrySource::DemoSingle {
+                tick_ms, last_tick, ..
+            } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
         }
     }
 
@@ -2099,17 +2204,14 @@ impl BaroGuiView {
                 cx.notify();
             }));
 
+        let visible =
+            select_visible_workloads(view.workloads, selected_id, self.state.show_all_idle());
         let mut row_idx = 0_usize;
-        for bucket in [
-            AttentionBucket::Pressured,
-            AttentionBucket::Active,
-            AttentionBucket::Idle,
+        for (bucket, group_items) in [
+            (AttentionBucket::Pressured, visible.pressured.as_slice()),
+            (AttentionBucket::Active, visible.active.as_slice()),
+            (AttentionBucket::Idle, visible.idle.as_slice()),
         ] {
-            let group_items: Vec<&StabilizedWorkload> = view
-                .workloads
-                .iter()
-                .filter(|w| w.bucket == bucket)
-                .collect();
             if group_items.is_empty() {
                 continue;
             }
@@ -2124,24 +2226,31 @@ impl BaroGuiView {
                 AttentionBucket::Active => pal.accent,
                 AttentionBucket::Idle => pal.text_muted,
             };
-            list = list.child(
-                div()
-                    .px(pad_x)
-                    .pt_2()
-                    .pb_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(dot_badge(bucket_color))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(pal.text_secondary)
-                            .child(bucket.label()),
-                    ),
-            );
+            let mut bucket_header = div()
+                .px(pad_x)
+                .pt_2()
+                .pb_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(dot_badge(bucket_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_secondary)
+                        .child(bucket.label()),
+                );
+            if bucket == AttentionBucket::Idle && visible.hidden_idle > 0 {
+                bucket_header =
+                    bucket_header.child(div().text_xs().text_color(pal.text_muted).child(format!(
+                        "{} of {}",
+                        visible.idle.len(),
+                        visible.total_idle
+                    )));
+            }
+            list = list.child(bucket_header);
 
             for item in group_items {
                 let is_sel = selected_id == Some(item.group.id.as_str());
@@ -2150,7 +2259,16 @@ impl BaroGuiView {
                 ));
                 row_idx += 1;
             }
+
+            if bucket == AttentionBucket::Idle {
+                list = Self::append_idle_bucket_controls(list, &visible, pal, metrics, cx);
+            }
         }
+
+        let aged_partial = view
+            .snapshot
+            .filter(|s| s.compacted_omitted_procs > 0)
+            .map(|s| (s.processes.len(), s.compacted_omitted_procs));
 
         div()
             .py(pad_y)
@@ -2158,6 +2276,7 @@ impl BaroGuiView {
             .flex_col()
             .child(Self::render_workloads_header(
                 frozen,
+                aged_partial,
                 extra_header,
                 pal,
                 pad_x,
@@ -2165,12 +2284,129 @@ impl BaroGuiView {
             .child(list)
     }
 
+    fn append_idle_bucket_controls(
+        mut list: Stateful<Div>,
+        visible: &VisibleWorkloads<'_>,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pad_x = px(metrics.section_pad_x);
+        if !visible.show_all_idle && visible.expandable_idle > 0 {
+            let toggle_label = if visible.total_idle
+                > visible.idle.len().saturating_add(visible.expandable_idle)
+            {
+                format!(
+                    "Show {} more idle ({} total)",
+                    visible.expandable_idle, visible.total_idle
+                )
+            } else {
+                let unit = if visible.expandable_idle == 1 {
+                    "workload"
+                } else {
+                    "workloads"
+                };
+                format!("Show {} more idle {unit}", visible.expandable_idle)
+            };
+            list = list.child(
+                div()
+                    .id("workloads-toggle-idle")
+                    .debug_selector(|| String::from("baro-workloads-toggle-idle"))
+                    .h(px(metrics.row_height_px))
+                    .px(pad_x)
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .text_xs()
+                    .text_color(pal.accent_text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.apply_action(GuiAction::ToggleShowAllIdle);
+                        cx.notify();
+                    }))
+                    .child(toggle_label),
+            );
+        } else if visible.show_all_idle && visible.total_idle > COLLAPSED_IDLE_WORKLOAD_LIMIT {
+            list = list.child(
+                div()
+                    .id("workloads-toggle-idle")
+                    .debug_selector(|| String::from("baro-workloads-toggle-idle"))
+                    .h(px(metrics.row_height_px))
+                    .px(pad_x)
+                    .hover(|s| s.bg(pal.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .text_xs()
+                    .text_color(pal.accent_text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.apply_action(GuiAction::ToggleShowAllIdle);
+                        cx.notify();
+                    }))
+                    .child("Show fewer idle workloads"),
+            );
+            if visible.hidden_idle > 0 {
+                let unit = if visible.hidden_idle == 1 {
+                    "workload"
+                } else {
+                    "workloads"
+                };
+                list = list.child(
+                    div()
+                        .debug_selector(|| String::from("baro-workloads-idle-overflow"))
+                        .px(pad_x)
+                        .pb_1()
+                        .text_xs()
+                        .text_color(pal.text_muted)
+                        .child(format!(
+                            "and {} more background {unit}",
+                            visible.hidden_idle
+                        )),
+                );
+            }
+        }
+        list
+    }
+
     fn render_workloads_header(
         frozen: bool,
+        aged_partial: Option<(usize, u32)>,
         extra_header: &'static str,
         pal: &GuiPalette,
         pad_x: Pixels,
     ) -> Div {
+        let mut title_group = div()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap_2()
+            .child(section_heading("Workloads", pal))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if frozen {
+                        pal.accent_text
+                    } else {
+                        pal.text_muted
+                    })
+                    .child(if frozen {
+                        "Order frozen"
+                    } else {
+                        "Hover to freeze order"
+                    }),
+            );
+        if let Some((kept, omitted)) = aged_partial {
+            title_group = title_group.child(
+                div()
+                    .debug_selector(|| String::from("baro-workloads-aged-partial"))
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .child(format!("Aged: top {kept} procs ({omitted} omitted)")),
+            );
+        }
+
         div()
             .px(pad_x)
             .pb_2()
@@ -2181,28 +2417,7 @@ impl BaroGuiView {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap_2()
-                    .child(section_heading("Workloads", pal))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if frozen {
-                                pal.accent_text
-                            } else {
-                                pal.text_muted
-                            })
-                            .child(if frozen {
-                                "Order frozen"
-                            } else {
-                                "Hover to freeze order"
-                            }),
-                    ),
-            )
+            .child(title_group)
             .child(
                 div()
                     .flex()
@@ -2457,7 +2672,7 @@ impl BaroGuiView {
             .overflow_y_scroll()
             .gap_1();
 
-        for proc_item in members {
+        for proc_item in members.iter().take(INSPECTOR_PROCESS_TREE_LIMIT) {
             tree_list = tree_list.child(
                 div()
                     .p_2()
@@ -2496,6 +2711,24 @@ impl BaroGuiView {
                             .truncate()
                             .child(proc_item.cmdline.as_ref().to_string()),
                     ),
+            );
+        }
+
+        let hidden_procs = members.len().saturating_sub(INSPECTOR_PROCESS_TREE_LIMIT);
+        if hidden_procs > 0 {
+            let unit = if hidden_procs == 1 {
+                "process"
+            } else {
+                "processes"
+            };
+            tree_list = tree_list.child(
+                div()
+                    .debug_selector(|| String::from("baro-inspector-tree-overflow"))
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .child(format!("and {hidden_procs} more {unit}")),
             );
         }
 

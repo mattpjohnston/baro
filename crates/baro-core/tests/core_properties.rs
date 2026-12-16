@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use baro_core::collector::{HostSource, LocalHostSource};
-use baro_core::history::HistoryStore;
+use baro_core::collector::{Collector, HostSource, LocalHostSource};
+use baro_core::history::{
+    AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
+};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::lens::{evaluate, evaluate_gpu_health};
 use baro_core::protocol::{
@@ -1192,4 +1194,270 @@ fn history_find_peak_spike_index_returns_none_on_healthy_history() {
     let spike_frame = ml_sim.preseed_history(85).remove(80);
     store.push(spike_frame);
     assert_eq!(store.find_peak_spike_index(), Some(5));
+}
+
+fn make_many_proc_snapshot() -> baro_core::types::SystemSnapshot {
+    let mut sim = SimCollector::with_scenario(9, SimScenario::AgentsMemory);
+    let mut base = sim.preseed_history(1).remove(0);
+    // Clear GPU activity so auto-lens relies purely on processes.
+    for g in &mut base.gpus {
+        g.busy_pct = Percent::ZERO;
+        g.vram_used = Bytes(0);
+    }
+    base.processes.clear();
+
+    // Ancestor chain: 10 (0% CPU, 1 MiB) -> 11 (0% CPU, 1 MiB) -> 12 (85% CPU active worker).
+    for (pid, ppid, name, cmd, cpu, rss_mb) in [
+        (
+            10_u32,
+            1_u32,
+            "supervisor",
+            "supervisor --serve",
+            0.0_f32,
+            1_u64,
+        ),
+        (11, 10, "bash", "bash -c run", 0.0, 1),
+        (12, 11, "worker", "worker --threads 8", 85.0, 512),
+    ] {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(pid).unwrap_or(Pid::ONE),
+            ppid,
+            name: Arc::from(name),
+            cmdline: Arc::from(cmd),
+            cwd: Some(Arc::from("/srv/app")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(cpu),
+            rss: Bytes(rss_mb * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+
+    // Two distinct low-CPU session_tag processes so auto-lens resolves to Agents.
+    for (pid, tag) in [(20_u32, "agents/a"), (21_u32, "agents/b")] {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(pid).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from("agent-idle"),
+            cmdline: Arc::from("agent-idle"),
+            cwd: None,
+            session_tag: Some(Arc::from(tag)),
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes(2 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+
+    // 400 idle background daemons with larger RSS than the ancestor/session procs.
+    for i in 0_u32..400 {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(1000 + i).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from(format!("bg-{i:03}")),
+            cmdline: Arc::from(format!("/usr/libexec/bg-{i:03}")),
+            cwd: None,
+            session_tag: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes((50 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+    base
+}
+
+#[test]
+fn aged_history_compaction_bounds_memory_while_preserving_lens_and_ancestors() {
+    let base = make_many_proc_snapshot();
+
+    assert_eq!(evaluate(&base, Lens::Auto).effective_lens, Lens::Agents);
+    let mut compacted = base.clone();
+    compact_snapshot_processes(&mut compacted, AGED_COMPACT_MAX_PROCESSES);
+
+    // Bounded size + shrunk backing allocation + lens and ancestor chain intact.
+    assert!(compacted.processes.len() <= AGED_COMPACT_MAX_PROCESSES + 4);
+    assert!(compacted.processes.capacity() <= compacted.processes.len().saturating_mul(2));
+    assert_eq!(
+        evaluate(&compacted, Lens::Auto).effective_lens,
+        Lens::Agents
+    );
+    assert!(compacted.processes.iter().any(|p| p.pid.get() == 10));
+    assert!(compacted.processes.iter().any(|p| p.pid.get() == 11));
+    assert!(compacted.processes.iter().any(|p| p.pid.get() == 12));
+    let groups = group_workloads(&compacted.processes);
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.label == "supervisor" && g.proc_count == 3)
+    );
+
+    // Also verify high-VRAM process keeps MlCompute auto-lens invariant.
+    let mut vram_snap = base.clone();
+    vram_snap.processes.push(ProcessSample {
+        pid: Pid::new(30).expect("pid"),
+        ppid: 1,
+        name: Arc::from("vllm"),
+        cmdline: Arc::from("vllm serve"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(1024 * 1024),
+        vram: Bytes(5 * 1_073_741_824),
+        io_bytes_per_sec: 0,
+    });
+    assert_eq!(
+        evaluate(&vram_snap, Lens::Auto).effective_lens,
+        Lens::MlCompute
+    );
+    compact_snapshot_processes(&mut vram_snap, AGED_COMPACT_MAX_PROCESSES);
+    assert_eq!(
+        evaluate(&vram_snap, Lens::Auto).effective_lens,
+        Lens::MlCompute
+    );
+
+    // HistoryStore::compact_aged_processes compacts aged frames while keeping newest 30 full.
+    let mut store = HistoryStore::new_empty_lazy(NonZeroUsize::new(900).expect("cap"));
+    for tick in 0_u64..45 {
+        let mut snap = base.clone();
+        snap.timestamp_ms = 1_000_000 + tick * 1_000;
+        store.push(snap);
+        store.compact_aged_processes(AGED_FULL_RECENT_FRAMES, AGED_COMPACT_MAX_PROCESSES, None);
+    }
+    assert_eq!(store.len(), 45);
+    for idx in 0..15 {
+        let len = store.get(idx).expect("aged frame").processes.len();
+        assert!(
+            len <= AGED_COMPACT_MAX_PROCESSES + 4,
+            "aged frame {idx} had {len} procs"
+        );
+    }
+    for idx in 15..45 {
+        assert_eq!(
+            store.get(idx).expect("recent frame").processes.len(),
+            base.processes.len()
+        );
+    }
+}
+
+#[test]
+fn sim_collector_reuses_interned_arc_strings_across_ticks() {
+    let mut sim = SimCollector::with_scenario(1, SimScenario::MlDataloader);
+    let a = sim.collect().expect("tick 0");
+    let b = sim.collect().expect("tick 1");
+    let pa = a.processes.first().expect("proc a");
+    let pb = b.processes.first().expect("proc b");
+    assert!(Arc::ptr_eq(&pa.name, &pb.name));
+    assert!(Arc::ptr_eq(&pa.cmdline, &pb.cmdline));
+    assert!(Arc::ptr_eq(
+        pa.cwd.as_ref().expect("cwd a"),
+        pb.cwd.as_ref().expect("cwd b")
+    ));
+}
+
+#[test]
+fn compaction_preserves_multi_domain_culprits_records_omitted_and_handles_u64_max() {
+    let mut sim = SimCollector::new(5);
+    let mut snap = sim.collect().expect("snap");
+    snap.processes.clear();
+
+    // 40 CPU-active processes (5% CPU each, small RSS/IO/VRAM).
+    for i in 0_u32..40 {
+        snap.processes.push(ProcessSample {
+            pid: Pid::new(100 + i).expect("pid"),
+            ppid: 1,
+            name: Arc::from(format!("cpu-{i:02}")),
+            cmdline: Arc::from(format!("cpu-{i:02}")),
+            cwd: None,
+            session_tag: None,
+            cpu_pct: NonNegF32::new(5.0 + (i as f32) * 0.2),
+            rss: Bytes(16 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+    // 0%-CPU 40 GiB memory leak, 0%-CPU 500 MB/s disk I/O culprit, and 0%-CPU 1.5 GiB VRAM culprit.
+    snap.processes.push(ProcessSample {
+        pid: Pid::new(9001).expect("pid"),
+        ppid: 1,
+        name: Arc::from("mem-leak"),
+        cmdline: Arc::from("mem-leak"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(40 * 1_073_741_824),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+    });
+    snap.processes.push(ProcessSample {
+        pid: Pid::new(9002).expect("pid"),
+        ppid: 1,
+        name: Arc::from("disk-hog"),
+        cmdline: Arc::from("disk-hog"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(4 * 1024 * 1024),
+        vram: Bytes(0),
+        io_bytes_per_sec: 500 * 1024 * 1024,
+    });
+    snap.processes.push(ProcessSample {
+        pid: Pid::new(9003).expect("pid"),
+        ppid: 1,
+        name: Arc::from("vram-hog"),
+        cmdline: Arc::from("vram-hog"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(4 * 1024 * 1024),
+        vram: Bytes(1_500 * 1024 * 1024),
+        io_bytes_per_sec: 0,
+    });
+
+    let orig_len = snap.processes.len();
+    compact_snapshot_processes(&mut snap, AGED_COMPACT_MAX_PROCESSES);
+    assert_eq!(snap.processes.len(), AGED_COMPACT_MAX_PROCESSES);
+    assert_eq!(
+        usize::try_from(snap.compacted_omitted_procs).expect("u32 fits"),
+        orig_len - snap.processes.len()
+    );
+    assert!(snap.processes.iter().any(|p| p.pid.get() == 9001));
+    assert!(snap.processes.iter().any(|p| p.pid.get() == 9002));
+    assert!(snap.processes.iter().any(|p| p.pid.get() == 9003));
+
+    // Memory culprit still classifies as Pressured under Memory pressure context.
+    let groups = group_workloads(&snap.processes);
+    let classified = classify_historical(
+        groups,
+        PressureContext {
+            domain: PressureDomain::Memory,
+            total_ram: Bytes(64 * 1_073_741_824),
+        },
+    );
+    let mem_row = classified
+        .iter()
+        .find(|w| w.group.label == "mem-leak")
+        .expect("mem-leak group");
+    assert_eq!(mem_row.bucket, AttentionBucket::Pressured);
+
+    // u64::MAX back-overwrite resets compaction watermark cleanly when keep_full_recent == 0.
+    let mut store = HistoryStore::new_empty_lazy(NonZeroUsize::new(8).expect("cap"));
+    let mut full = make_many_proc_snapshot();
+    full.timestamp_ms = u64::MAX;
+    store.push(full.clone());
+    store.compact_aged_processes(0, AGED_COMPACT_MAX_PROCESSES, None);
+    assert!(store.latest().expect("max 1").compacted_omitted_procs > 0);
+    store.push(full);
+    assert_eq!(
+        store.latest().expect("overwritten").compacted_omitted_procs,
+        0
+    );
+    store.compact_aged_processes(0, AGED_COMPACT_MAX_PROCESSES, None);
+    assert!(
+        store
+            .latest()
+            .expect("re-compacted")
+            .compacted_omitted_procs
+            > 0
+    );
 }

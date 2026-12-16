@@ -1,9 +1,15 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use baro_core::collector::Collector as _;
+use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::evaluate;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
-    AttentionBucket, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
+    AttentionBucket, Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
+    Pid, ProcessSample,
 };
 use baro_gui::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
 use baro_gui::hud::{
@@ -17,7 +23,7 @@ use baro_gui::quick_glance::{
     build_quick_glance_window_plan, quick_glance_window_bounds, uses_native_panel_frame,
 };
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
-use baro_gui::state::GuiState;
+use baro_gui::state::{COLLAPSED_IDLE_WORKLOAD_LIMIT, EXPANDED_IDLE_WORKLOAD_LIMIT, GuiState};
 use baro_gui::theme::{
     Density, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
     main_window_titlebar_options, wcag_contrast_ratio,
@@ -28,7 +34,11 @@ use baro_gui::tray::{
     id_to_command, render_tray_icon_rgba, render_tray_icon_rgba_outlined, rgba_to_argb32_be,
     rgba_to_bgra,
 };
-use baro_gui::view::{build_subsystem_rows, demo_multi_host_collectors, preseed_demo_multi};
+use baro_gui::view::{
+    LIVE_ACTIVE_POLL_MS, LIVE_CONNECTING_POLL_MS, LIVE_INACTIVE_POLL_MS, LIVE_TRAY_ONLY_POLL_MS,
+    LiveWindowVisibility, build_subsystem_rows, compute_demo_poll_delay, compute_live_poll_delay,
+    demo_multi_host_collectors, preseed_demo_multi,
+};
 use barod::client::PeerUpdate;
 use gpui::{
     Bounds, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind, point, px, size,
@@ -1777,4 +1787,300 @@ fn quick_glance_model_and_anchor_bounds_clamping() {
     assert!(!uses_native_panel_frame(OverlayDisplayServer::Headless));
 
     assert_quick_glance_window_plans(display);
+}
+
+#[test]
+fn idle_workloads_collapse_expand_keep_selection_and_isolate_per_host() {
+    let mut sim = SimCollector::new(42);
+    let mut snap = sim.collect().expect("base snapshot");
+    snap.processes.clear();
+
+    // 1 active workload + 100 distinct idle background daemons.
+    snap.processes.push(ProcessSample {
+        pid: Pid::new(100).expect("pid"),
+        ppid: 1,
+        name: Arc::from("rustc"),
+        cmdline: Arc::from("rustc --crate-name baro"),
+        cwd: Some(Arc::from("/home/matt/repos/baro")),
+        cpu_pct: NonNegF32::new(42.0),
+        rss: Bytes(256 * 1024 * 1024),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+        session_tag: None,
+    });
+    for i in 0_u32..100 {
+        snap.processes.push(ProcessSample {
+            pid: Pid::new(1000 + i).expect("pid"),
+            ppid: 1,
+            name: Arc::from(format!("daemon-{i:03}")),
+            cmdline: Arc::from(format!("/usr/libexec/daemon-{i:03}")),
+            cwd: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes((10 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+            session_tag: None,
+        });
+    }
+
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("busy-host").expect("host"), PeerStatus::Local),
+            (HostId::new("other-host").expect("host"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    state.push_local_snapshot(snap);
+
+    let collapsed = state.visible_workloads();
+    assert_eq!(collapsed.active.len(), 1);
+    assert_eq!(collapsed.idle.len(), COLLAPSED_IDLE_WORKLOAD_LIMIT);
+    assert_eq!(collapsed.total_idle, 100);
+    assert_eq!(collapsed.hidden_idle, 100 - COLLAPSED_IDLE_WORKLOAD_LIMIT);
+    assert_eq!(
+        collapsed.expandable_idle,
+        EXPANDED_IDLE_WORKLOAD_LIMIT - COLLAPSED_IDLE_WORKLOAD_LIMIT
+    );
+
+    // Keyboard navigation stays bounded to visible rows while collapsed.
+    for _ in 0..20 {
+        state.move_workload_selection(1);
+    }
+    let last_collapsed_id = state.selected_workload_id.clone().expect("selected");
+    assert_eq!(
+        last_collapsed_id,
+        state
+            .visible_workloads()
+            .idle
+            .last()
+            .expect("last visible idle")
+            .group
+            .id
+    );
+
+    // Expanding shows up to EXPANDED_IDLE_WORKLOAD_LIMIT (64) and reports remaining hidden daemons.
+    state.apply_action(GuiAction::ToggleShowAllIdle);
+    assert!(state.show_all_idle());
+    let expanded = state.visible_workloads();
+    assert_eq!(expanded.idle.len(), EXPANDED_IDLE_WORKLOAD_LIMIT);
+    assert_eq!(expanded.hidden_idle, 100 - EXPANDED_IDLE_WORKLOAD_LIMIT);
+    assert_eq!(expanded.expandable_idle, 0);
+
+    // Selecting an idle workload past the collapsed limit stays visible after collapsing again.
+    let deep_idle_id = expanded
+        .idle
+        .get(20)
+        .expect("expanded idle 20")
+        .group
+        .id
+        .clone();
+    state.select_workload(deep_idle_id.clone(), true);
+    state.apply_action(GuiAction::ToggleShowAllIdle);
+    assert!(!state.show_all_idle());
+    let collapsed_with_sel = state.visible_workloads();
+    assert_eq!(
+        collapsed_with_sel.idle.len(),
+        COLLAPSED_IDLE_WORKLOAD_LIMIT + 1
+    );
+    assert!(
+        collapsed_with_sel
+            .idle
+            .iter()
+            .any(|w| w.group.id == deep_idle_id)
+    );
+
+    // Host switching isolates `show_all_idle` per host slot.
+    state.apply_action(GuiAction::ToggleShowAllIdle);
+    assert!(state.show_all_idle());
+    state.select_host(1);
+    assert!(!state.show_all_idle());
+    state.select_host(0);
+    assert!(state.show_all_idle());
+}
+
+#[test]
+fn adaptive_poll_delays_and_gui_state_aged_compaction_bound_work_and_memory() {
+    assert_eq!(
+        compute_live_poll_delay(true, LiveWindowVisibility::Active, false),
+        Duration::from_millis(LIVE_CONNECTING_POLL_MS)
+    );
+    assert_eq!(
+        compute_live_poll_delay(true, LiveWindowVisibility::ClosedInTray, false),
+        Duration::from_millis(LIVE_TRAY_ONLY_POLL_MS)
+    );
+    assert_eq!(
+        compute_live_poll_delay(false, LiveWindowVisibility::Active, false),
+        Duration::from_millis(LIVE_ACTIVE_POLL_MS)
+    );
+    assert_eq!(
+        compute_live_poll_delay(false, LiveWindowVisibility::Inactive, false),
+        Duration::from_millis(LIVE_INACTIVE_POLL_MS)
+    );
+    assert_eq!(
+        compute_live_poll_delay(false, LiveWindowVisibility::ClosedInTray, false),
+        Duration::from_millis(LIVE_TRAY_ONLY_POLL_MS)
+    );
+    assert_eq!(
+        compute_live_poll_delay(false, LiveWindowVisibility::ClosedInTray, true),
+        Duration::from_millis(LIVE_ACTIVE_POLL_MS)
+    );
+
+    assert_eq!(
+        compute_demo_poll_delay(1_000, Duration::ZERO),
+        Duration::from_millis(1_000)
+    );
+    assert_eq!(
+        compute_demo_poll_delay(1_000, Duration::from_millis(980)),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        compute_demo_poll_delay(10_000, Duration::ZERO),
+        Duration::from_millis(5_000)
+    );
+    assert_eq!(
+        compute_demo_poll_delay(10_000, Duration::from_secs(7)),
+        Duration::from_secs(3)
+    );
+
+    // Keyboard shortcut `i` and Command Palette expose idle expansion without a mouse.
+    assert_eq!(
+        map_workspace_key("i", false, false),
+        WorkspaceKeyOutcome::Action(GuiAction::ToggleShowAllIdle)
+    );
+    assert_eq!(
+        map_workspace_key("i", false, true),
+        WorkspaceKeyOutcome::Ignore
+    );
+    let state = GuiState::with_peers(
+        vec![
+            (HostId::new("h0").expect("h0"), PeerStatus::Local),
+            (HostId::new("h1").expect("h1"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    assert!(
+        state
+            .palette_commands()
+            .iter()
+            .any(|c| c.action == GuiAction::ToggleShowAllIdle)
+    );
+}
+
+#[test]
+fn paused_frame_skips_aged_compaction_until_released() {
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("h0").expect("h0"), PeerStatus::Local),
+            (HostId::new("h1").expect("h1"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut sim = SimCollector::new(11);
+    let mut base = sim.collect().expect("base");
+    base.processes.clear();
+    for i in 0_u32..120 {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(3000 + i).expect("pid"),
+            ppid: 1,
+            name: Arc::from(format!("proc-{i:03}")),
+            cmdline: Arc::from(format!("/bin/proc-{i:03}")),
+            cwd: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes((2 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+            session_tag: None,
+        });
+    }
+
+    // Pause on frame 0 and select a low-RSS idle workload; streaming 39 more ticks must NOT compact
+    // the pinned frame even across a lens switch or host switch until returned to live.
+    let mut frame0 = base.clone();
+    frame0.timestamp_ms = 2_000_000;
+    state.push_local_snapshot(frame0);
+    state.toggle_pause();
+    let low_idle_id = state
+        .active_view()
+        .workloads
+        .last()
+        .expect("low rss idle workload")
+        .group
+        .id
+        .clone();
+    state.select_workload(low_idle_id.clone(), true);
+
+    for tick in 1_u64..40 {
+        let mut frame = base.clone();
+        frame.timestamp_ms = 2_000_000 + tick * 1_000;
+        state.push_local_snapshot(frame);
+    }
+    assert_eq!(state.history().len(), 40);
+    assert_eq!(
+        state
+            .history()
+            .get(0)
+            .expect("pinned frame 0")
+            .processes
+            .len(),
+        120
+    );
+    assert_eq!(
+        state
+            .history()
+            .get(0)
+            .expect("pinned frame 0")
+            .compacted_omitted_procs,
+        0
+    );
+    state.set_lens(Lens::Agents);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some(low_idle_id.as_str())
+    );
+    assert!(state.inspector_open);
+
+    // Other aged frames (1..10) were compacted while recent 30 stay full.
+    for idx in 1..(40 - AGED_FULL_RECENT_FRAMES) {
+        let f = state.history().get(idx).expect("aged");
+        assert!(f.processes.len() <= AGED_COMPACT_MAX_PROCESSES);
+        assert!(f.compacted_omitted_procs > 0);
+    }
+    assert_eq!(
+        state.history().latest().expect("latest").processes.len(),
+        120
+    );
+
+    // Returning to live releases the pin and compacts frame 0 immediately.
+    state.return_to_live();
+    assert!(
+        state
+            .history()
+            .get(0)
+            .expect("released frame 0")
+            .processes
+            .len()
+            <= AGED_COMPACT_MAX_PROCESSES
+    );
+    assert!(
+        state
+            .history()
+            .get(0)
+            .expect("released frame 0")
+            .compacted_omitted_procs
+            > 0
+    );
+
+    // Switching hosts preserves full 900-frame capacity on lazy peer slots.
+    state.select_host(1);
+    assert_eq!(state.history().capacity(), 900);
+    assert!(state.history().is_empty());
 }

@@ -2,10 +2,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use baro_core::collector::Collector as _;
 use baro_core::hosts::PeerStatus;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{FrameMetrics, HostId, Lens, Millis, NonNegF32, Percent};
+use baro_core::types::{
+    Bytes, FrameMetrics, HostId, Lens, Millis, NonNegF32, Percent, Pid, ProcessSample,
+};
 use baro_gui::actions::{CloseWindow, CycleHudCorner, ToggleHudOverlay};
 use baro_gui::hud::{
     HudCorner, HudOverlayConfig, HudOverlayView, OverlayBackendKind, OverlayClickThrough,
@@ -14,9 +19,10 @@ use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, SystemAppearance, TargetOs};
 use baro_gui::tray::build_tray_snapshot;
 use baro_gui::view::{
-    BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
+    BaroGuiView, LIVE_ACTIVE_POLL_MS, LIVE_CONNECTING_POLL_MS, LIVE_INACTIVE_POLL_MS,
+    LIVE_TRAY_ONLY_POLL_MS, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
-use barod::client::PeerUpdate;
+use barod::client::{MultiHostManager, PeerUpdate};
 use gpui::{
     AppContext as _, Bounds, Context, Entity, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
     MouseButton, Pixels, Point, Render, Size, TestAppContext, VisualTestContext, Window,
@@ -1564,4 +1570,199 @@ fn tray_keep_alive_preserves_state_and_reattaches_main_window() {
     });
     cleanup_window(vcx2);
     assert!(app_cx.update(|app| app.windows().is_empty()));
+}
+
+#[test]
+fn idle_workloads_collapse_toggle_and_inspector_tree_cap_in_live_view() {
+    let mut sim = SimCollector::new(77);
+    let mut snap = sim.collect().expect("base snapshot");
+    snap.processes.clear();
+
+    // One large active workload with 80 worker processes (tests inspector tree cap of 64).
+    let root_pid = Pid::new(500).expect("root pid");
+    snap.processes.push(ProcessSample {
+        pid: root_pid,
+        ppid: 1,
+        name: Arc::from("cargo-build"),
+        cmdline: Arc::from("cargo build --release"),
+        cwd: Some(Arc::from("/home/matt/repos/baro")),
+        cpu_pct: NonNegF32::new(65.0),
+        rss: Bytes(512 * 1024 * 1024),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+        session_tag: None,
+    });
+    for i in 1_u32..80 {
+        snap.processes.push(ProcessSample {
+            pid: Pid::new(500 + i).expect("worker pid"),
+            ppid: root_pid.get(),
+            name: Arc::from(format!("worker-{i:02}")),
+            cmdline: Arc::from(format!("rustc worker-{i:02}")),
+            cwd: Some(Arc::from("/home/matt/repos/baro")),
+            cpu_pct: NonNegF32::new(0.5),
+            rss: Bytes(16 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+            session_tag: None,
+        });
+    }
+    // 80 distinct idle daemons (tests default collapse to 8 + expand to 64 + overflow caption).
+    for i in 0_u32..80 {
+        snap.processes.push(ProcessSample {
+            pid: Pid::new(2000 + i).expect("idle pid"),
+            ppid: 1,
+            name: Arc::from(format!("idle-svc-{i:02}")),
+            cmdline: Arc::from(format!("/usr/sbin/idle-svc-{i:02}")),
+            cwd: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes((4 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+            session_tag: None,
+        });
+    }
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(snap);
+
+    let (view, mut vcx) = open_window_with_state(
+        state,
+        TelemetrySource::DemoMulti {
+            hosts: Vec::new(),
+            tick_ms: 60_000,
+            last_tick: Instant::now(),
+        },
+        size(px(1120.0), px(1200.0)),
+    )
+    .expect("many-procs window");
+
+    // 1 active row (row 0) + 8 collapsed idle rows (rows 1..=8), no row 9 yet.
+    assert!(vcx.debug_bounds("baro-workload-row-0").is_some());
+    assert!(vcx.debug_bounds("baro-workload-row-8").is_some());
+    assert!(vcx.debug_bounds("baro-workload-row-9").is_none());
+    let toggle_bounds = vcx
+        .debug_bounds("baro-workloads-toggle-idle")
+        .expect("expand idle toggle button");
+    assert!(vcx.debug_bounds("baro-workloads-idle-overflow").is_none());
+
+    // Clicking the toggle expands idle workloads up to 64 and reveals the background overflow caption.
+    vcx.simulate_click(toggle_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.show_all_idle()));
+    assert!(vcx.debug_bounds("baro-workload-row-64").is_some());
+    assert!(vcx.debug_bounds("baro-workload-row-65").is_none());
+    assert!(vcx.debug_bounds("baro-workloads-idle-overflow").is_some());
+
+    // Clicking the active 80-process workload opens the inspector capped at 64 processes with overflow.
+    let active_row = vcx
+        .debug_bounds("baro-workload-row-0")
+        .expect("active workload row");
+    vcx.simulate_click(active_row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-inspector").is_some());
+    assert!(vcx.debug_bounds("baro-inspector-tree-overflow").is_some());
+
+    // Keyboard shortcut `i` collapses expanded idle rows back to 8 without mouse clicks.
+    vcx.simulate_keystrokes("i");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.show_all_idle()));
+    assert!(vcx.debug_bounds("baro-workload-row-9").is_none());
+
+    // Scrubbing onto a compacted aged frame shows the partial-history indicator badge.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            let mut extra = gui.state.history().latest().expect("latest").clone();
+            for tick in 1_u64..35 {
+                extra.timestamp_ms = extra.timestamp_ms.saturating_add(1_000);
+                gui.state.push_local_snapshot(extra.clone());
+                let _ = tick;
+            }
+            gui.state.scrub_to_ratio(0.0);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-workloads-aged-partial").is_some());
+
+    cleanup_window(vcx);
+}
+
+#[test]
+fn live_view_next_poll_delay_adapts_across_connecting_active_inactive_overlay_and_tray() {
+    let state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let manager = MultiHostManager::start(Vec::new());
+    let (view, mut vcx) = open_window_with_state(
+        state,
+        TelemetrySource::LiveMulti(manager),
+        size(px(1120.0), px(700.0)),
+    )
+    .expect("live view");
+    let app_cx = vcx.cx.clone();
+
+    // Empty connecting state polls at 100ms while window is open.
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_CONNECTING_POLL_MS)
+    );
+
+    // An unreachable host error backs off from 100ms even while history is empty.
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.state.last_poll_error = Some(String::from("connection refused"));
+            gui.state.set_window_active(true);
+        });
+    });
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_ACTIVE_POLL_MS)
+    );
+
+    // Push a live frame -> active = 250ms, inactive = 500ms, closed-in-tray = 1000ms, tray+Quick-Glance = 250ms.
+    let mut sim = SimCollector::new(3);
+    let snap = sim.collect().expect("snap");
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.state.push_local_snapshot(snap);
+            gui.state.set_window_active(true);
+            gui.set_keep_alive_in_tray(true);
+        });
+    });
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_ACTIVE_POLL_MS)
+    );
+
+    vcx.update(|_, app| {
+        view.update(app, |gui, _| gui.state.set_window_active(false));
+    });
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_INACTIVE_POLL_MS)
+    );
+
+    vcx.update(|win, _| win.remove_window());
+    vcx.run_until_parked();
+    assert_eq!(
+        app_cx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_TRAY_ONLY_POLL_MS)
+    );
+
+    app_cx.update(|app| {
+        view.update(app, |gui, cx| {
+            gui.toggle_quick_glance_from_tray(None, None, cx);
+        });
+    });
+    app_cx.run_until_parked();
+    assert_eq!(
+        app_cx.read_entity(&view, |v, _| v.next_poll_delay()),
+        Duration::from_millis(LIVE_ACTIVE_POLL_MS)
+    );
+
+    app_cx.update(|app| {
+        view.update(app, |gui, cx| {
+            gui.set_keep_alive_in_tray(false);
+            gui.close_quick_glance(cx);
+        });
+    });
+    app_cx.run_until_parked();
 }

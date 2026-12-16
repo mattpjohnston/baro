@@ -355,6 +355,7 @@ impl QuickGlanceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::overlay_sys::configure_macos_metal_layer_memory(window);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let has_been_active = window.is_window_active();
