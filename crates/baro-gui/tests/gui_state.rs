@@ -14,7 +14,7 @@ use baro_gui::hud::{
 };
 use baro_gui::quick_glance::{
     QUICK_GLANCE_MARGIN_PX, QUICK_GLANCE_WIDTH_PX, QuickGlanceTarget, build_quick_glance_model,
-    build_quick_glance_window_plan, quick_glance_window_bounds,
+    build_quick_glance_window_plan, quick_glance_window_bounds, uses_native_panel_frame,
 };
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::GuiState;
@@ -1769,6 +1769,12 @@ fn quick_glance_model_and_anchor_bounds_clamping() {
         assert!(bounded.right() <= sub.right());
         assert!(bounded.bottom() <= sub.bottom());
     }
+
+    assert!(uses_native_panel_frame(OverlayDisplayServer::MacOs));
+    assert!(!uses_native_panel_frame(OverlayDisplayServer::Windows));
+    assert!(!uses_native_panel_frame(OverlayDisplayServer::Wayland));
+    assert!(!uses_native_panel_frame(OverlayDisplayServer::X11));
+    assert!(!uses_native_panel_frame(OverlayDisplayServer::Headless));
 
     assert_quick_glance_window_plans(display);
 }

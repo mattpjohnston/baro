@@ -1175,7 +1175,7 @@ impl BaroGuiView {
             pal,
             size(hud_w, hud_h),
             self.state.effective_theme_tag(),
-            px(chrome.hud_radius_px),
+            Some(px(chrome.hud_radius_px)),
             Some("In-window"),
         );
         let holder = div().absolute().w(hud_w).h(hud_h).child(card);
@@ -3311,8 +3311,7 @@ async fn run_quick_glance_open_task(
     generation: u64,
     cx: &mut gpui::AsyncApp,
 ) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = target;
+    let native_panel_frame = crate::quick_glance::uses_native_panel_frame(target.server);
     let still_expected = this
         .read_with(cx, |view, _| {
             view.is_quick_glance_expecting_generation(generation)
@@ -3326,13 +3325,15 @@ async fn run_quick_glance_open_task(
     let mut opened = cx
         .open_window(plan.options, {
             let main_clone = main_entity.clone();
-            move |win, cx| cx.new(|cx| QuickGlanceView::new(&main_clone, win, cx))
+            move |win, cx| {
+                cx.new(|cx| QuickGlanceView::new(&main_clone, native_panel_frame, win, cx))
+            }
         })
         .await;
     #[cfg(not(target_os = "linux"))]
     let opened = cx
         .open_window(plan.options, move |win, cx| {
-            cx.new(|cx| QuickGlanceView::new(&main_entity, win, cx))
+            cx.new(|cx| QuickGlanceView::new(&main_entity, native_panel_frame, win, cx))
         })
         .await;
 
@@ -3351,7 +3352,7 @@ async fn run_quick_glance_open_task(
         let main_fallback = main_entity;
         opened = cx
             .open_window(fallback.options, move |win, cx| {
-                cx.new(|cx| QuickGlanceView::new(&main_fallback, win, cx))
+                cx.new(|cx| QuickGlanceView::new(&main_fallback, native_panel_frame, win, cx))
             })
             .await;
     }

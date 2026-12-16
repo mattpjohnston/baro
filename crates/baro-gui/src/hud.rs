@@ -717,12 +717,17 @@ impl Render for HudOverlayView {
             (pal, build_hud_readout(&active), theme_tag, hud_radius)
         });
 
+        let frame_radius = if self.backend == OverlayBackendKind::MacOsPanel {
+            None
+        } else {
+            Some(hud_radius)
+        };
         render_hud_card(
             &readout,
             &pal,
             window.viewport_size(),
             theme_tag,
-            hud_radius,
+            frame_radius,
             None,
         )
     }
@@ -734,7 +739,7 @@ pub(crate) fn render_hud_card(
     pal: &GuiPalette,
     card_size: Size<Pixels>,
     theme_tag: &'static str,
-    corner_radius: Pixels,
+    frame_radius: Option<Pixels>,
     in_window_badge: Option<&'static str>,
 ) -> Div {
     let viewport_width = card_size.width;
@@ -761,19 +766,24 @@ pub(crate) fn render_hud_card(
     let host_selector = format!("baro-hud-host-{}", readout.host_label);
     let theme_selector = format!("baro-hud-theme-{theme_tag}");
 
+    // Detached macOS `NSPanel` HUDs rely on the OS window mask/rim so smaller GPUI borders are not clipped.
     let mut card = div()
         .relative()
         .debug_selector(|| String::from("baro-hud-root"))
         .size_full()
         .overflow_hidden()
-        .rounded(corner_radius)
-        .border_1()
-        .border_color(border_color)
         .bg(background)
-        .px_3()
         .font_features(tabular_features())
         .flex()
         .flex_col();
+    card = if let Some(corner_radius) = frame_radius {
+        card.px_3()
+            .rounded(corner_radius)
+            .border_1()
+            .border_color(border_color)
+    } else {
+        card.px(px(13.0))
+    };
     card = if compact_vertical {
         card.py_0p5()
     } else {
@@ -1015,7 +1025,7 @@ fn render_hud_metrics_row(readout: &HudReadout, pal: &GuiPalette, viewport_width
     let cpu_color = metric_value_color(readout, readout.cpu_health, pal);
     let neutral_color = metric_value_color(readout, HealthState::Healthy, pal);
 
-    // Inner row width subtracts horizontal card padding (`px_3` = 24px) and `border_1` (2px).
+    // Inner row width subtracts 26px total horizontal inset (`px_3` + `border_1`, or `px(13.0)` frameless).
     let inner_w = (f32::from(viewport_width) - 26.0).max(0.0);
     let cell_gap = 6.0;
     let frame_w = estimate_metric_cell_px("Frame", &readout.frametime_text);

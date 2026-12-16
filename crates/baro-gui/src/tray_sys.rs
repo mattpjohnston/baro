@@ -624,6 +624,7 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
+    use std::rc::Rc;
 
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
@@ -631,13 +632,16 @@ mod macos {
         AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
     };
     use objc2_app_kit::{
+        NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSApplication, NSCellImagePosition, NSControlStateValueOff, NSControlStateValueOn,
         NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSMenu,
         NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
         NSVariableStatusItemLength, NSView,
     };
-    use objc2_core_foundation::{CGPoint, CGSize};
-    use objc2_foundation::{NSData, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSString};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::{
+        NSArray, NSData, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSString,
+    };
 
     use crate::tray::{
         TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem, TraySnapshot,
@@ -646,7 +650,7 @@ mod macos {
 
     struct MacTrayIvars {
         queue: TrayEventQueue,
-        snapshot: RefCell<TraySnapshot>,
+        snapshot: Rc<RefCell<TraySnapshot>>,
     }
 
     define_class!(
@@ -688,20 +692,57 @@ mod macos {
         fn new(
             mtm: MainThreadMarker,
             queue: TrayEventQueue,
-            initial: TraySnapshot,
+            snapshot: Rc<RefCell<TraySnapshot>>,
         ) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(MacTrayIvars {
-                queue,
-                snapshot: RefCell::new(initial),
-            });
+            let this = Self::alloc(mtm).set_ivars(MacTrayIvars { queue, snapshot });
             // SAFETY: Calling designated initializer `init` on newly allocated `NSObject` subclass on the main thread.
             unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct MacAppearanceObserverIvars {
+        snapshot: Rc<RefCell<TraySnapshot>>,
+    }
+
+    define_class!(
+        // SAFETY: `NSView` subclassing requires `MainThreadOnly` and has no custom `Drop`.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = MacAppearanceObserverIvars]
+        struct BaroAppearanceObserver;
+
+        impl BaroAppearanceObserver {
+            // SAFETY: Standard AppKit `NSView` callback invoked synchronously on the main thread when effective appearance changes.
+            #[unsafe(method(viewDidChangeEffectiveAppearance))]
+            fn view_did_change_effective_appearance(&self) {
+                // SAFETY: Forwarding appearance notification to superclass `NSView`.
+                let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+                // SAFETY: Reading live superview on the AppKit main thread inside a view callback.
+                if let Some(superview) = unsafe { self.superview() }
+                    && let Ok(button) = superview.downcast::<NSStatusBarButton>()
+                {
+                    let snapshot = self.ivars().snapshot.borrow().clone();
+                    if snapshot.badge != TrayHealthBadge::Healthy {
+                        apply_button_snapshot(&button, &snapshot);
+                    }
+                }
+            }
+        }
+    );
+
+    impl BaroAppearanceObserver {
+        fn new(mtm: MainThreadMarker, snapshot: Rc<RefCell<TraySnapshot>>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(MacAppearanceObserverIvars { snapshot });
+            let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
+            // SAFETY: Calling designated initializer `initWithFrame:` on newly allocated `NSView` subclass on the main thread.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
         }
     }
 
     pub(super) struct MacTrayHandle {
         item: Retained<NSStatusItem>,
         target: Retained<BaroTrayTarget>,
+        observer: Option<Retained<BaroAppearanceObserver>>,
         mtm: MainThreadMarker,
     }
 
@@ -713,9 +754,10 @@ mod macos {
             if let Some(button) = item.button(mtm) {
                 apply_button_snapshot(&button, &initial);
             }
-            let target = BaroTrayTarget::new(mtm, queue, initial);
+            let shared_snapshot = Rc::new(RefCell::new(initial));
+            let target = BaroTrayTarget::new(mtm, queue, Rc::clone(&shared_snapshot));
 
-            if let Some(button) = item.button(mtm) {
+            let observer = if let Some(button) = item.button(mtm) {
                 button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
                 let target_obj: &AnyObject = (**target).as_ref();
                 // SAFETY: `target` stays retained by `MacTrayHandle` for the lifetime of `item` and is cleared on `Drop`.
@@ -723,21 +765,35 @@ mod macos {
                     button.setTarget(Some(target_obj));
                     button.setAction(Some(sel!(baroTrayClicked:)));
                 }
-            }
+                let obs = BaroAppearanceObserver::new(mtm, shared_snapshot);
+                button.addSubview(&obs);
+                Some(obs)
+            } else {
+                None
+            };
 
-            Some(Self { item, target, mtm })
+            Some(Self {
+                item,
+                target,
+                observer,
+                mtm,
+            })
         }
 
         pub(super) fn update(&self, snapshot: TraySnapshot) {
-            if let Some(button) = self.item.button(self.mtm) {
-                apply_button_snapshot(&button, &snapshot);
-            }
             *self.target.ivars().snapshot.borrow_mut() = snapshot;
+            if let Some(button) = self.item.button(self.mtm) {
+                let current = self.target.ivars().snapshot.borrow().clone();
+                apply_button_snapshot(&button, &current);
+            }
         }
     }
 
     impl Drop for MacTrayHandle {
         fn drop(&mut self) {
+            if let Some(observer) = &self.observer {
+                observer.removeFromSuperview();
+            }
             if let Some(button) = self.item.button(self.mtm) {
                 // SAFETY: Clear target and action selector before removing `NSStatusItem` from the status bar.
                 unsafe {
@@ -749,9 +805,21 @@ mod macos {
         }
     }
 
+    fn button_uses_dark_menubar(button: &NSStatusBarButton, fallback: bool) -> bool {
+        // SAFETY: `NSAppearanceNameAqua` and `NSAppearanceNameDarkAqua` are static AppKit string constants.
+        let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+        let names = NSArray::from_slice(&[aqua, dark_aqua]);
+        button
+            .effectiveAppearance()
+            .bestMatchFromAppearancesWithNames(&names)
+            .map_or(fallback, |matched| &*matched == dark_aqua)
+    }
+
     fn apply_button_snapshot(button: &NSStatusBarButton, snapshot: &TraySnapshot) {
         autoreleasepool(|_| {
-            let rgba = render_tray_icon_rgba(snapshot.badge, 36, snapshot.dark_panel);
+            // macOS menu bar polarity tracks wallpaper luminance behind the status bar, not app mode.
+            let dark_menubar = button_uses_dark_menubar(button, snapshot.dark_panel);
+            let rgba = render_tray_icon_rgba(snapshot.badge, 36, dark_menubar);
             let png = encode_rgba_png(&rgba, 36, 36);
             let data = NSData::with_bytes(&png);
             if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {

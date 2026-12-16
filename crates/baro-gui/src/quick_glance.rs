@@ -317,11 +317,18 @@ pub fn build_quick_glance_window_plan(spec: QuickGlanceTarget) -> QuickGlanceWin
     }
 }
 
+/// Whether Quick-Glance uses an OS-native macOS `NSPanel` frame that owns outer corner rounding.
+#[must_use]
+pub const fn uses_native_panel_frame(server: OverlayDisplayServer) -> bool {
+    matches!(server, OverlayDisplayServer::MacOs)
+}
+
 /// Interactive GPUI Quick-Glance tray popover anchored near the system tray / menu bar.
 pub struct QuickGlanceView {
     main_view: WeakEntity<BaroGuiView>,
     focus_handle: FocusHandle,
     has_been_active: bool,
+    native_panel_frame: bool,
     _observe_sub: Subscription,
     _activation_sub: Subscription,
 }
@@ -344,6 +351,7 @@ impl QuickGlanceView {
     /// Initializes Quick-Glance, focuses it for `Escape`, and closes when activation leaves it.
     pub fn new(
         main_view: &gpui::Entity<BaroGuiView>,
+        native_panel_frame: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -365,6 +373,7 @@ impl QuickGlanceView {
             main_view: main_view.downgrade(),
             focus_handle,
             has_been_active,
+            native_panel_frame,
             _observe_sub: observe_sub,
             _activation_sub: activation_sub,
         }
@@ -404,22 +413,27 @@ impl Render for QuickGlanceView {
         });
 
         let tag = model.theme_tag;
-        div()
+        // On macOS, GPUI's titled `NSPanel` clips to the native OS continuous corner mask and draws
+        // the native rim; drawing a smaller GPUI rounded border gets sliced off at all four corners.
+        let mut root = div()
             .id("quick-glance-root")
             .debug_selector(|| String::from("baro-quick-glance"))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .p_3()
-            .rounded(px(chrome.modal_radius_px))
-            .border_1()
-            .border_color(pal.border_strong)
             .bg(pal.bg_rail_surface)
             .text_color(pal.text_primary)
             .flex()
             .flex_col()
-            .gap_2()
-            .child(div().debug_selector(move || format!("baro-qg-theme-{tag}")))
+            .gap_2();
+        if !self.native_panel_frame {
+            root = root
+                .rounded(px(chrome.modal_radius_px))
+                .border_1()
+                .border_color(pal.border_strong);
+        }
+        root.child(div().debug_selector(move || format!("baro-qg-theme-{tag}")))
             .child(Self::render_header(&model, &pal))
             .child(render_headline(&model, &pal))
             .child(Self::render_vitals(&model, &pal))
