@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 /// Wire protocol version exchanged between `barod` servers and clients.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -158,7 +158,7 @@ pub enum ServerMessage {
 /// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.
 #[derive(Debug, Default)]
 pub struct DeltaEncoder {
-    last_host_identity: Option<(HostId, String, String)>,
+    last_host_identity: Option<(HostId, String, String, u32)>,
     procs: HashMap<u32, ProcessSample>,
 }
 
@@ -174,8 +174,11 @@ impl DeltaEncoder {
         let same_host = self
             .last_host_identity
             .as_ref()
-            .is_some_and(|(id, os, hw)| {
-                *id == snap.host.id && *os == snap.host.os_name && *hw == snap.host.hardware_summary
+            .is_some_and(|(id, os, hw, cores)| {
+                *id == snap.host.id
+                    && *os == snap.host.os_name
+                    && *hw == snap.host.hardware_summary
+                    && *cores == snap.host.logical_cores
             });
 
         if !same_host {
@@ -243,6 +246,7 @@ impl DeltaEncoder {
             snap.host.id.clone(),
             snap.host.os_name.clone(),
             snap.host.hardware_summary.clone(),
+            snap.host.logical_cores,
         ));
         self.procs.clear();
         self.procs.reserve(snap.processes.len());

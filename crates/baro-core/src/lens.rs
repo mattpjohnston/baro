@@ -146,8 +146,21 @@ fn gpu_dataloader_state(
 ) -> Option<HealthState> {
     const FOUR_GIB: u64 = 4 * 1_073_741_824;
     const TWO_GIB: u64 = 2 * 1_073_741_824;
+    const ONE_MIB_PER_SEC: u64 = 1_048_576;
 
-    if io_some < 25.0 && io_full < 5.0 {
+    let (io_pressured, io_stalled) = if snapshot.storage.psi.is_some() {
+        (io_some >= 25.0 || io_full >= 5.0, io_full >= 5.0)
+    } else {
+        // Non-PSI hosts (Windows, macOS): require high storage latency paired with direct disk-read
+        // throughput so unrelated network/pipe I/O or an idle slow peripheral never falsely blames a dataloader.
+        let await_ms = snapshot.storage.await_ms.value();
+        let active_disk_read = snapshot.storage.read_bytes_per_sec >= ONE_MIB_PER_SEC;
+        (
+            active_disk_read && await_ms >= 15.0,
+            active_disk_read && await_ms >= 50.0,
+        )
+    };
+    if !io_pressured {
         return None;
     }
     let has_compute_proc = snapshot.gpus.len() == 1
@@ -161,7 +174,7 @@ fn gpu_dataloader_state(
     if !is_starved {
         return None;
     }
-    Some(if io_full >= 5.0 {
+    Some(if io_stalled {
         HealthState::Stalled
     } else {
         HealthState::Pressured
@@ -198,7 +211,12 @@ fn detect_dataloader_starved(
 pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
     let frame_stutter = snapshot.frame.as_ref().is_some_and(|f| {
         let ft = f.frametime_ms.value();
-        ft > 13.0 && f.gpu_busy_ms.value() < ft * 0.65
+        let low_fps = f.one_pct_low_fps.value();
+        let avg_fps = if ft > 0.0 { 1_000.0 / ft } else { 0.0 };
+        // Require a real pacing tail deviation (1% low >= 10% below average cadence) so steady
+        // VSync or frame-capped gameplay (e.g. locked 60 FPS with low GPU work) stays Healthy.
+        let tail_jitter = low_fps > 0.0 && avg_fps > 0.0 && low_fps < avg_fps * 0.90;
+        ft > 13.0 && f.gpu_busy_ms.value() < ft * 0.65 && tail_jitter
     });
     if frame_stutter {
         HealthState::Stalled
@@ -213,10 +231,31 @@ pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
     let cpu_psi_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
     let cpu_psi_full = snapshot.cpu.psi.map_or(0.0, |p| p.full_avg10.value());
     let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
+    let logical_cores = if snapshot.host.logical_cores > 0 {
+        snapshot.host.logical_cores
+    } else {
+        u32::try_from(snapshot.cpu.per_core_pct.len()).unwrap_or(0)
+    };
     let cpu = if cpu_psi_full >= 5.0 || irq_full >= 10.0 {
         HealthState::Stalled
     } else if cpu_psi_some >= 35.0 || irq_full >= 3.0 {
         HealthState::Pressured
+    } else if snapshot.cpu.psi.is_none() && logical_cores > 0 {
+        // Non-PSI platforms: normalize to waiting threads (Windows PDH reports waiting-only;
+        // Linux `procs_running` and macOS runnable threads include currently executing tasks).
+        let waiting = if snapshot.host.os_name.starts_with("Windows") {
+            snapshot.cpu.run_queue_len
+        } else {
+            snapshot.cpu.run_queue_len.saturating_sub(logical_cores)
+        };
+        let total = snapshot.cpu.total_pct.value();
+        if total >= 90.0 && waiting >= logical_cores.saturating_mul(2).max(4) {
+            HealthState::Stalled
+        } else if total >= 80.0 && waiting >= logical_cores.max(2) {
+            HealthState::Pressured
+        } else {
+            HealthState::Healthy
+        }
     } else {
         HealthState::Healthy
     };
@@ -244,12 +283,29 @@ pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
         .psi
         .map_or(0.0, |p| p.primary_some().value());
     let io_full = snapshot.storage.psi.map_or(0.0, |p| p.full_avg10.value());
-    let storage = if io_full >= 5.0 || snapshot.storage.await_ms.value() >= 50.0 {
-        HealthState::Stalled
-    } else if io_some >= 25.0 || snapshot.storage.await_ms.value() >= 15.0 {
-        HealthState::Pressured
+    let storage = if snapshot.storage.psi.is_some() {
+        if io_full >= 5.0 {
+            HealthState::Stalled
+        } else if io_some >= 25.0 {
+            HealthState::Pressured
+        } else {
+            HealthState::Healthy
+        }
     } else {
-        HealthState::Healthy
+        let active_disk = snapshot
+            .storage
+            .read_bytes_per_sec
+            .saturating_add(snapshot.storage.write_bytes_per_sec)
+            >= 64 * 1024
+            || snapshot.storage.busy_pct.value() >= 5.0;
+        let await_ms = snapshot.storage.await_ms.value();
+        if active_disk && await_ms >= 50.0 {
+            HealthState::Stalled
+        } else if active_disk && await_ms >= 15.0 {
+            HealthState::Pressured
+        } else {
+            HealthState::Healthy
+        }
     };
 
     let any_throttled = snapshot.gpus.iter().any(|g| g.throttled);
@@ -311,15 +367,25 @@ fn detect_anomaly(
     let io_full = snapshot.storage.psi.map_or(0.0, |p| p.full_avg10.value());
 
     if let Some((starved_gpu, dl_state)) = detect_dataloader_starved(snapshot, io_some, io_full) {
+        let detail = if snapshot.storage.psi.is_some() {
+            format!(
+                "I/O PSI {io_some:.0}% some / {io_full:.0}% full while {} dipped to {:.0}%",
+                starved_gpu.name,
+                starved_gpu.busy_pct.value()
+            )
+        } else {
+            format!(
+                "Storage await {:.1}ms while {} dipped to {:.0}%",
+                snapshot.storage.await_ms.value(),
+                starved_gpu.name,
+                starved_gpu.busy_pct.value()
+            )
+        };
         candidates.push((
             Anomaly {
                 state: dl_state,
                 title: String::from("Dataloader I/O starvation detected"),
-                detail: format!(
-                    "I/O PSI {io_some:.0}% some / {io_full:.0}% full while {} dipped to {:.0}%",
-                    starved_gpu.name,
-                    starved_gpu.busy_pct.value()
-                ),
+                detail,
             },
             PressureDomain::Io,
         ));
@@ -359,12 +425,6 @@ fn push_subsystem_anomalies(
     io_full: f32,
 ) {
     if subsystems.memory != HealthState::Healthy {
-        let mem_some = snapshot
-            .memory
-            .psi
-            .map_or(0.0, |p| p.primary_some().value());
-        let mem_full = snapshot.memory.psi.map_or(0.0, |p| p.full_avg10.value());
-        let mem_press = snapshot.memory.pressure_pct.value();
         let title = if subsystems.memory == HealthState::Stalled {
             "Memory reclaim stall"
         } else {
@@ -374,10 +434,7 @@ fn push_subsystem_anomalies(
             Anomaly {
                 state: subsystems.memory,
                 title: String::from(title),
-                detail: format!(
-                    "Pressure {mem_press:.0}%, PSI {mem_some:.0}% some / {mem_full:.0}% full, swap {}",
-                    snapshot.memory.swap_used.format_compact()
-                ),
+                detail: format_memory_anomaly_detail(snapshot),
             },
             PressureDomain::Memory,
         ));
@@ -393,10 +450,7 @@ fn push_subsystem_anomalies(
             Anomaly {
                 state: subsystems.storage,
                 title: String::from(title),
-                detail: format!(
-                    "I/O PSI {io_some:.0}% some / {io_full:.0}% full, await {:.1}ms",
-                    snapshot.storage.await_ms.value()
-                ),
+                detail: format_storage_anomaly_detail(snapshot, io_some, io_full),
             },
             PressureDomain::Io,
         ));
@@ -413,14 +467,29 @@ fn push_subsystem_anomalies(
         } else {
             "CPU run-queue saturation"
         };
+        let cores = if snapshot.host.logical_cores > 0 {
+            snapshot.host.logical_cores as usize
+        } else {
+            snapshot.cpu.per_core_pct.len().max(1)
+        };
+        let detail = if snapshot.cpu.psi.is_some() || snapshot.cpu.irq_psi.is_some() {
+            format!(
+                "CPU PSI {cpu_some:.1}% some, IRQ PSI {irq_full:.1}% (runq {})",
+                snapshot.cpu.run_queue_len
+            )
+        } else {
+            format!(
+                "Run queue {} across {} logical cores (CPU {:.0}%)",
+                snapshot.cpu.run_queue_len,
+                cores,
+                snapshot.cpu.total_pct.value()
+            )
+        };
         candidates.push((
             Anomaly {
                 state: subsystems.cpu,
                 title: String::from(title),
-                detail: format!(
-                    "CPU PSI {cpu_some:.1}% some, IRQ PSI {irq_full:.1}% (runq {})",
-                    snapshot.cpu.run_queue_len
-                ),
+                detail,
             },
             PressureDomain::Cpu,
         ));
@@ -438,6 +507,40 @@ fn push_subsystem_anomalies(
             },
             PressureDomain::None,
         ));
+    }
+}
+
+fn format_memory_anomaly_detail(snapshot: &SystemSnapshot) -> String {
+    let mem_press = snapshot.memory.pressure_pct.value();
+    if let Some(psi) = snapshot.memory.psi {
+        format!(
+            "Pressure {mem_press:.0}%, PSI {:.0}% some / {:.0}% full, swap {}",
+            psi.primary_some().value(),
+            psi.full_avg10.value(),
+            snapshot.memory.swap_used.format_compact()
+        )
+    } else {
+        format!(
+            "Pressure {mem_press:.0}%, avail {} / {}, swap {}",
+            snapshot.memory.available.format_compact(),
+            snapshot.memory.total.format_compact(),
+            snapshot.memory.swap_used.format_compact()
+        )
+    }
+}
+
+fn format_storage_anomaly_detail(snapshot: &SystemSnapshot, io_some: f32, io_full: f32) -> String {
+    if snapshot.storage.psi.is_some() {
+        format!(
+            "I/O PSI {io_some:.0}% some / {io_full:.0}% full, await {:.1}ms",
+            snapshot.storage.await_ms.value()
+        )
+    } else {
+        format!(
+            "Disk await {:.1}ms, busy {:.0}%",
+            snapshot.storage.await_ms.value(),
+            snapshot.storage.busy_pct.value()
+        )
     }
 }
 

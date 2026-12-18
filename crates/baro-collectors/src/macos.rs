@@ -325,6 +325,7 @@ impl Collector for MacosCollector {
                 os_name,
                 hardware_summary,
                 uptime_secs,
+                logical_cores: u32::try_from(per_core_pct.len()).unwrap_or(0),
             },
             cpu: CpuMetrics {
                 total_pct,

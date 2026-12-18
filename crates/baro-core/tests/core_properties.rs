@@ -762,7 +762,7 @@ fn protocol_delta_shrinks_idle_snapshots_guards_framing_and_orders_backfill() {
         read_frame::<_, ServerMessage>(&mut bad_cur),
         Err(ProtocolError::FrameTooLarge(_))
     ));
-    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 2);
 
     // HistoryStore backfill returns strictly newer chronological frames.
     let mut store = HistoryStore::default_fifteen_minutes();
@@ -1459,5 +1459,207 @@ fn compaction_preserves_multi_domain_culprits_records_omitted_and_handles_u64_ma
             .expect("re-compacted")
             .compacted_omitted_procs
             > 0
+    );
+}
+
+#[test]
+fn non_psi_cpu_queue_storage_await_and_frame_cap_health_behave_accurately() {
+    let mut sim = SimCollector::new(42);
+
+    // Non-PSI Linux/macOS fully occupied machine (8 executing tasks on 8 cores, 0 waiting) stays Healthy (M8).
+    let mut unix_full = sim.collect().expect("unix snap");
+    unix_full.host.os_name = String::from("macOS 15.3");
+    unix_full.host.logical_cores = 8;
+    unix_full.cpu.psi = None;
+    unix_full.cpu.irq_psi = None;
+    unix_full.memory.psi = None;
+    unix_full.storage.psi = None;
+    unix_full.storage.await_ms = Millis::new(1.0);
+    unix_full.cpu.per_core_pct = vec![Percent::new(96.0); 8];
+    unix_full.cpu.total_pct = Percent::new(96.0);
+    unix_full.cpu.run_queue_len = 8;
+    assert_eq!(
+        evaluate(&unix_full, Lens::Auto).subsystems.cpu,
+        HealthState::Healthy
+    );
+
+    // 16 runnable tasks on 8 cores => 8 waiting => Pressured; 24 runnable => 16 waiting => Stalled.
+    unix_full.cpu.run_queue_len = 16;
+    assert_eq!(
+        evaluate(&unix_full, Lens::Auto).subsystems.cpu,
+        HealthState::Pressured
+    );
+    unix_full.cpu.run_queue_len = 24;
+    assert_eq!(
+        evaluate(&unix_full, Lens::Auto).subsystems.cpu,
+        HealthState::Stalled
+    );
+
+    // Windows PDH Processor Queue Length reports waiting threads directly.
+    let mut win = unix_full.clone();
+    win.host.os_name = String::from("Windows 11 (26100)");
+    win.cpu.run_queue_len = 2;
+    assert_eq!(
+        evaluate(&win, Lens::Auto).subsystems.cpu,
+        HealthState::Healthy
+    );
+    win.cpu.run_queue_len = 8;
+    let pressured = evaluate(&win, Lens::Auto);
+    assert_eq!(pressured.subsystems.cpu, HealthState::Pressured);
+    assert_eq!(pressured.pressure_context.domain, PressureDomain::Cpu);
+    win.cpu.run_queue_len = 16;
+    let stalled = evaluate(&win, Lens::Auto);
+    assert_eq!(stalled.subsystems.cpu, HealthState::Stalled);
+    assert!(
+        stalled
+            .anomaly
+            .as_ref()
+            .is_some_and(|a| a.detail.contains("Run queue 16")),
+        "expected non-PSI run queue anomaly detail"
+    );
+
+    // Aggregate-only Windows fallback (`per_core_pct` empty) still detects saturation using `host.logical_cores` (M8).
+    let mut win_agg = win.clone();
+    win_agg.cpu.per_core_pct.clear();
+    win_agg.host.logical_cores = 8;
+    assert_eq!(
+        evaluate(&win_agg, Lens::Auto).subsystems.cpu,
+        HealthState::Stalled
+    );
+}
+
+#[test]
+fn non_psi_storage_await_requires_disk_evidence_without_overriding_psi() {
+    let mut sim = SimCollector::new(42);
+    // Healthy Linux PSI must NOT be overridden by storage await into false dataloader starvation (M7).
+    let mut linux_psi = sim.collect().expect("linux psi snap");
+    linux_psi.storage.psi = Some(PsiMetric {
+        some_avg10: Some(Percent::new(2.0)),
+        some_avg60: Some(Percent::new(1.0)),
+        some_avg300: Some(Percent::new(1.0)),
+        full_avg10: Percent::ZERO,
+        full_avg60: Percent::ZERO,
+        full_avg300: Percent::ZERO,
+    });
+    linux_psi.storage.await_ms = Millis::new(80.0);
+    linux_psi.storage.read_bytes_per_sec = 50 * 1_048_576;
+    linux_psi.gpus = vec![baro_core::types::GpuMetrics {
+        index: 0,
+        name: String::from("RTX 4090"),
+        busy_pct: Percent::new(18.0),
+        vram_used: Bytes(12 * 1_073_741_824),
+        vram_total: Bytes(24 * 1_073_741_824),
+        power_w: None,
+        temp_c: None,
+        junction_temp_c: None,
+        fan_rpm: None,
+        throttled: false,
+    }];
+    let linux_eval = evaluate(&linux_psi, Lens::MlCompute);
+    assert_eq!(linux_eval.subsystems.gpu, HealthState::Healthy);
+    assert_eq!(linux_eval.subsystems.storage, HealthState::Healthy);
+
+    // Non-PSI host with idle slow disk (0 read/write, 0% busy) stays Healthy across storage, GPU, and overall (M9).
+    let mut dl = linux_psi;
+    dl.cpu.psi = None;
+    dl.cpu.irq_psi = None;
+    dl.cpu.run_queue_len = 1;
+    dl.memory.psi = None;
+    dl.storage.psi = None;
+    dl.storage.await_ms = Millis::new(62.0);
+    dl.storage.read_bytes_per_sec = 0;
+    dl.storage.write_bytes_per_sec = 0;
+    dl.storage.busy_pct = Percent::ZERO;
+    dl.processes.clear();
+    let idle_eval = evaluate(&dl, Lens::MlCompute);
+    assert_eq!(idle_eval.subsystems.gpu, HealthState::Healthy);
+    assert_eq!(idle_eval.subsystems.storage, HealthState::Healthy);
+    assert_eq!(idle_eval.health, HealthState::Healthy);
+
+    // Non-disk process I/O (e.g. network socket traffic counted in Windows process I/O) with 0 disk read stays Healthy.
+    dl.processes.push(ProcessSample {
+        pid: Pid::new(4242).expect("pid"),
+        ppid: 1,
+        name: Arc::from("net-worker"),
+        cmdline: Arc::from("net-worker"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::new(20.0),
+        rss: Bytes(100 * 1024 * 1024),
+        vram: Bytes(4 * 1_073_741_824),
+        io_bytes_per_sec: 200 * 1_048_576,
+    });
+    assert_eq!(
+        evaluate(&dl, Lens::MlCompute).subsystems.gpu,
+        HealthState::Healthy
+    );
+
+    dl.storage.read_bytes_per_sec = 120 * 1_048_576;
+    let dl_eval = evaluate(&dl, Lens::MlCompute);
+    assert_eq!(dl_eval.subsystems.gpu, HealthState::Stalled);
+    assert_eq!(dl_eval.subsystems.storage, HealthState::Stalled);
+    assert_eq!(dl_eval.pressure_context.domain, PressureDomain::Io);
+    assert!(
+        dl_eval
+            .anomaly
+            .as_ref()
+            .is_some_and(|a| a.title.contains("Dataloader") && a.detail.contains("62.0ms")),
+        "expected storage-await dataloader anomaly"
+    );
+
+    // Non-PSI standalone storage and memory alerts must never fabricate `0% some / 0% full` PSI text.
+    let mut storage_only = dl.clone();
+    storage_only.gpus.clear();
+    let st_eval = evaluate(&storage_only, Lens::Auto);
+    assert_eq!(st_eval.subsystems.storage, HealthState::Stalled);
+    assert!(
+        st_eval
+            .anomaly
+            .as_ref()
+            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("62.0ms")),
+        "unexpected non-PSI storage anomaly detail: {:?}",
+        st_eval.anomaly
+    );
+
+    let mut mem_only = storage_only;
+    mem_only.storage.read_bytes_per_sec = 0;
+    mem_only.storage.await_ms = Millis::new(0.0);
+    mem_only.memory.pressure_pct = Percent::new(88.0);
+    let mem_eval = evaluate(&mem_only, Lens::Auto);
+    assert_eq!(mem_eval.subsystems.memory, HealthState::Stalled);
+    assert!(
+        mem_eval
+            .anomaly
+            .as_ref()
+            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("88%")),
+        "unexpected non-PSI memory anomaly detail: {:?}",
+        mem_eval.anomaly
+    );
+}
+
+#[test]
+fn steady_capped_gameplay_stays_healthy_while_tail_drop_stalls() {
+    let mut sim = SimCollector::new(42);
+    // Steady 60 FPS capped gameplay stays Healthy; real CPU-bound stutter with tail drop stalls (M9).
+    let mut gaming = sim.collect().expect("gaming snap");
+    gaming.frame = Some(baro_core::types::FrameMetrics {
+        frametime_ms: Millis::new(16.67),
+        gpu_busy_ms: Millis::new(6.0),
+        one_pct_low_fps: NonNegF32::new(59.0),
+        target_name: String::from("eldenring.exe"),
+    });
+    assert_eq!(
+        evaluate(&gaming, Lens::Gaming).subsystems.gpu,
+        HealthState::Healthy
+    );
+    gaming.frame = Some(baro_core::types::FrameMetrics {
+        frametime_ms: Millis::new(18.5),
+        gpu_busy_ms: Millis::new(6.5),
+        one_pct_low_fps: NonNegF32::new(36.0),
+        target_name: String::from("eldenring.exe"),
+    });
+    assert_eq!(
+        evaluate(&gaming, Lens::Gaming).subsystems.gpu,
+        HealthState::Stalled
     );
 }

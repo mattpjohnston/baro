@@ -1,16 +1,27 @@
+use std::collections::HashMap;
+
 use baro_collectors::parsers::{
-    MacosCpuEnergyState, MacosEnergyChannel, MacosSmcPowerDomain, MacosTempKind,
-    classify_macos_energy_channel, classify_macos_temp_sensor, compute_macos_memory_breakdown,
-    compute_macos_memory_pressure, decode_smc_value, ioreport_energy_to_watts,
-    is_supported_smc_data_type, is_virtual_iface_name, macos_iflist2_abi, macos_storage_busy_pct,
-    parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag, parse_iokit_user_client_creator,
-    parse_kern_procargs2, parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io,
-    parse_proc_pid_stat, parse_proc_stat, parse_psi, parse_uptime_secs, resolve_macos_cpu_power_w,
+    CpuTicks, MacosCpuEnergyState, MacosEnergyChannel, MacosSmcPowerDomain, MacosTempKind,
+    WindowsCpuSample, WindowsDxgiAdapterInfo, WindowsNvmlGpuInfo, aggregate_windows_disk_busy,
+    aggregate_windows_gpu_engine_busy, classify_macos_energy_channel, classify_macos_temp_sensor,
+    compute_macos_memory_breakdown, compute_macos_memory_pressure, compute_windows_cpu_deltas,
+    compute_windows_memory_breakdown, decode_smc_value, expand_windows_trusted_service_path,
+    format_windows_os_name, ioreport_energy_to_watts, is_supported_smc_data_type,
+    is_virtual_iface_name, is_virtual_windows_iface, is_windows_shell_or_system_overlay_exe,
+    macos_iflist2_abi, macos_storage_busy_pct, merge_windows_gpus, merge_windows_process_vram,
+    normalize_windows_cwd, pack_windows_luid, parse_diskstats, parse_drm_fdinfo,
+    parse_environ_session_tag, parse_iokit_user_client_creator, parse_kern_procargs2,
+    parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io, parse_proc_pid_stat,
+    parse_proc_stat, parse_psi, parse_uptime_secs, parse_windows_pdh_gpu_adapter_mem_instance,
+    parse_windows_pdh_gpu_engine_instance, parse_windows_pdh_gpu_mem_instance,
+    parse_windows_service_image_dir, parse_windows_utf16_environ_session_tag,
+    resolve_macos_cpu_power_w, resolve_windows_frame_metrics, select_windows_presentmon_chain,
+    windows_cpu_ticks_from_100ns,
 };
 use baro_core::collector::Collector;
 use baro_core::lens::evaluate;
 use baro_core::sim::SimCollector;
-use baro_core::types::{HealthState, Lens};
+use baro_core::types::{HealthState, Lens, Percent};
 use proptest::prelude::*;
 
 fn assert_snapshot_contract(snap: &baro_core::types::SystemSnapshot) {
@@ -119,6 +130,213 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
         self_proc.cwd.is_some(),
         "expected resolved working directory for self PID"
     );
+    assert!(
+        third.collector_duration_us < 100_000,
+        "warm collector took {} us (expected < 100 ms in debug)",
+        third.collector_duration_us
+    );
+}
+
+#[cfg(target_os = "windows")]
+struct WinTestDirGuard(std::path::PathBuf);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinTestDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(target_os = "windows")]
+// REASON(2026-12-17): Integration test holds a single Windows child process handle for remote cmdline/PEB verification.
+#[allow(clippy::disallowed_types)]
+struct WinTestChildGuard {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinTestChildGuard {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "windows")]
+// REASON(2026-12-17): Integration test spawns a single Windows cmd.exe child with `/D` (no AutoRun) and a bounded readiness handshake to verify remote cmdline and 64-bit PEB reading.
+#[allow(clippy::disallowed_types)]
+fn spawn_ready_windows_child(
+    child_dir: &std::path::Path,
+) -> std::io::Result<(u32, WinTestChildGuard, String)> {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut child_cmd = std::process::Command::new("cmd.exe")
+        .args(["/D", "/E:ON", "/Q", "/C", "echo READY & set /p _baro_wait="])
+        .current_dir(child_dir)
+        .env("BARO_WORKLOAD", "win-peb-check")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let child_pid = child_cmd.id();
+    let stdin = child_cmd.stdin.take();
+    let stdout = child_cmd
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing piped child stdout"))?;
+    let guard = WinTestChildGuard {
+        child: child_cmd,
+        stdin,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+    let ready_line = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "child READY handshake timed out",
+        )
+    })??;
+    Ok((child_pid, guard, ready_line))
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_drive_rooted(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+#[cfg(target_os = "windows")]
+fn create_windows_test_child_dir() -> std::io::Result<(std::path::PathBuf, bool)> {
+    let dir_name = format!("baro-win-peb-{}", std::process::id());
+    let candidates: Vec<std::path::PathBuf> = [
+        Some(std::env::temp_dir()),
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    // `cmd.exe` falls back to `%SystemRoot%` on UNC CWDs: try writable drive-rooted candidates first,
+    // then fall back to any writable candidate (e.g. writable UNC `TEMP`) only after `create_dir_all` succeeds.
+    let mut last_err = None;
+    for require_drive_root in [true, false] {
+        for base in &candidates {
+            let is_drive = is_windows_drive_rooted(base);
+            if require_drive_root && !is_drive {
+                continue;
+            }
+            let dir = base.join(&dir_name);
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => return Ok((dir, is_drive)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no writable test directory candidate")))
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_collector_satisfies_contract_and_reads_remote_child_peb_on_real_host() {
+    let (child_dir, drive_rooted_cwd) =
+        create_windows_test_child_dir().expect("create writable windows test child dir");
+    // Declared first so `_dir_guard` drops AFTER `_child_guard` kills and waits for the child.
+    let _dir_guard = WinTestDirGuard(child_dir.clone());
+    let (child_pid, _child_guard, ready_line) =
+        spawn_ready_windows_child(&child_dir).expect("spawn ready windows child");
+    assert!(
+        ready_line.trim().starts_with("READY"),
+        "expected READY handshake from child cmd.exe, got {ready_line:?}"
+    );
+
+    let mut collector = baro_collectors::NativeCollector::new();
+    let first = collector.collect().expect("first windows snapshot");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let second = collector.collect().expect("second windows snapshot");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let third = collector.collect().expect("third windows snapshot");
+
+    assert_snapshot_contract(&first);
+    assert_snapshot_contract(&second);
+    assert_snapshot_contract(&third);
+    assert!(second.timestamp_ms >= first.timestamp_ms);
+    assert!(third.host.os_name.starts_with("Windows"));
+    assert!(third.host.logical_cores >= 1);
+    let expected_cores = std::thread::available_parallelism().map_or(1, usize::from);
+    if !third.cpu.per_core_pct.is_empty() {
+        assert!(third.cpu.per_core_pct.len() >= expected_cores);
+    }
+    assert!(
+        !third.processes.is_empty(),
+        "expected live Windows processes"
+    );
+
+    let self_pid = std::process::id();
+    let unique_pids: std::collections::HashSet<u32> =
+        third.processes.iter().map(|p| p.pid.get()).collect();
+    assert_eq!(unique_pids.len(), third.processes.len());
+    assert!(third.processes.iter().all(|p| p.pid.get() > 4));
+    let self_proc = third
+        .processes
+        .iter()
+        .find(|p| p.pid.get() == self_pid)
+        .expect("expected current test process PID in live snapshot");
+    assert!(self_proc.rss.as_u64() > 0);
+    assert!(!self_proc.cmdline.is_empty());
+    assert!(self_proc.cwd.is_some());
+
+    let child_proc = third
+        .processes
+        .iter()
+        .find(|p| p.pid.get() == child_pid)
+        .expect("expected spawned child PID in live snapshot");
+    assert!(
+        child_proc
+            .cmdline
+            .to_ascii_lowercase()
+            .contains("_baro_wait"),
+        "expected remote child cmdline to include _baro_wait arg, got {:?}",
+        child_proc.cmdline
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            child_proc.session_tag.as_deref(),
+            Some("baro:win-peb-check"),
+            "expected remote PEB UTF-16 BARO_WORKLOAD tag"
+        );
+        if drive_rooted_cwd {
+            assert!(
+                child_proc
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("baro-win-peb-")),
+                "expected remote PEB CWD matching child dir, got {:?}",
+                child_proc.cwd
+            );
+        } else {
+            assert!(
+                child_proc.cwd.is_some(),
+                "expected remote PEB CWD to be readable even when host TEMP is UNC"
+            );
+        }
+    }
     assert!(
         third.collector_duration_us < 100_000,
         "warm collector took {} us (expected < 100 ms in debug)",
@@ -682,6 +900,662 @@ fn macos_cpu_energy_state_recovers_after_three_consecutive_zeros() {
     assert!(!is_supported_smc_data_type(*b"hex_"));
 }
 
+#[test]
+fn windows_os_and_cpu_parsers_handle_fixtures() {
+    // Windows Server vs Client OS labeling (L5).
+    assert_eq!(
+        format_windows_os_name(10, 0, 26_100, 1),
+        "Windows 11 (26100)"
+    );
+    assert_eq!(
+        format_windows_os_name(10, 0, 26_100, 3),
+        "Windows Server 2025 (26100)"
+    );
+    assert_eq!(
+        format_windows_os_name(10, 0, 25_398, 3),
+        "Windows Server 23H2 (25398)"
+    );
+    assert_eq!(
+        format_windows_os_name(10, 0, 20_348, 3),
+        "Windows Server 2022 (20348)"
+    );
+    assert_eq!(
+        format_windows_os_name(10, 0, 27_500, 3),
+        "Windows Server (27500)"
+    );
+    assert_eq!(
+        format_windows_os_name(10, 0, 19_045, 1),
+        "Windows 10 (19045)"
+    );
+
+    // Windows KernelTime includes IdleTime; delta calculation must subtract idle first.
+    let t0 = windows_cpu_ticks_from_100ns(1_000, 1_100, 100);
+    let t1 = windows_cpu_ticks_from_100ns(1_800, 2_000, 200);
+    assert_eq!(t0.active, 200);
+    assert_eq!(t0.total, 1_200);
+    assert!((t0.delta_percent(t1).value() - 20.0).abs() < 0.05);
+    let sat = windows_cpu_ticks_from_100ns(500, 200, 100);
+    assert_eq!(sat.active, 100);
+    assert_eq!(sat.total, 600);
+
+    // Multi-group (>64 core) per-core deltas and clean resets across fallback / topology transitions (H3, M3).
+    let prev_96 = WindowsCpuSample::PerCore {
+        aggregate: CpuTicks {
+            active: 960,
+            total: 9_600,
+        },
+        per_core: vec![
+            CpuTicks {
+                active: 10,
+                total: 100
+            };
+            96
+        ],
+    };
+    let cur_96 = WindowsCpuSample::PerCore {
+        aggregate: CpuTicks {
+            active: 2_880,
+            total: 19_200,
+        },
+        per_core: vec![
+            CpuTicks {
+                active: 30,
+                total: 200
+            };
+            96
+        ],
+    };
+    let (tot_96, per_96) = compute_windows_cpu_deltas(Some(&prev_96), &cur_96, None);
+    assert!((tot_96.value() - 20.0).abs() < 0.1);
+    assert_eq!(per_96.len(), 96);
+    assert!((per_96.get(95).expect("group 2 core").value() - 20.0).abs() < 0.1);
+
+    let agg_only = WindowsCpuSample::AggregateOnly {
+        aggregate: CpuTicks {
+            active: 5_000,
+            total: 25_000,
+        },
+    };
+    let (fb_tot, fb_cores) = compute_windows_cpu_deltas(Some(&cur_96), &agg_only, None);
+    assert_eq!(fb_tot, Percent::ZERO);
+    assert_eq!(fb_cores, Vec::new());
+    let (back_tot, back_cores) = compute_windows_cpu_deltas(Some(&agg_only), &cur_96, None);
+    assert_eq!(back_tot, Percent::ZERO);
+    assert_eq!(back_cores.len(), 96);
+    assert!(back_cores.iter().all(|p| *p == Percent::ZERO));
+
+    let (unavail_tot, unavail_cores) = compute_windows_cpu_deltas(
+        Some(&cur_96),
+        &WindowsCpuSample::Unavailable,
+        Some(Percent::new(42.5)),
+    );
+    assert!((unavail_tot.value() - 42.5).abs() < 0.05);
+    assert_eq!(unavail_cores, Vec::new());
+}
+
+#[test]
+fn windows_memory_breakdown_handles_fixtures() {
+    // Memory breakdown: honest resident usage, real pagefile swap, separate commit pressure (M5, L4).
+    let gib = 1_073_741_824_u64;
+    let healthy = compute_windows_memory_breakdown(
+        32 * gib,
+        18 * gib,
+        Some(16 * gib),
+        Some(40 * gib),
+        8 * gib,
+        gib,
+    );
+    assert_eq!(healthy.available_bytes, 18 * gib);
+    // Windows does not expose a Linux active_anon vs file-cache split; leave both 0 so snapshots never mislabel used RAM.
+    assert_eq!(healthy.active_anon_bytes, 0);
+    assert_eq!(healthy.cache_bytes, 0);
+    assert_eq!(healthy.swap_total_bytes, 8 * gib);
+    assert_eq!(healthy.swap_used_bytes, gib);
+    assert!((healthy.used_pct.value() - 43.75).abs() < 0.1);
+    assert!(healthy.pressure_pct.value() < 35.0);
+
+    let commit_exhausted = compute_windows_memory_breakdown(
+        32 * gib,
+        12 * gib,
+        Some(39 * gib),
+        Some(40 * gib),
+        8 * gib,
+        0,
+    );
+    assert_eq!(commit_exhausted.swap_used_bytes, 0);
+    assert!(commit_exhausted.pressure_pct.value() >= 85.0);
+
+    let tight_no_commit = compute_windows_memory_breakdown(32 * gib, 2 * gib, None, None, 0, 0);
+    assert!(tight_no_commit.pressure_pct.value() >= 75.0);
+}
+
+#[test]
+fn windows_nic_and_disk_parsers_handle_fixtures() {
+    // Hardware vs virtual NIC filtering uses flags/type/description (never suppressed by user-edited alias; L1).
+    assert!(!is_virtual_windows_iface(
+        6,
+        true,
+        false,
+        "Intel(R) Ethernet Controller I225-V"
+    ));
+    assert!(!is_virtual_windows_iface(
+        71,
+        true,
+        false,
+        "Intel(R) Wi-Fi 6E AX210 160MHz"
+    ));
+    assert!(is_virtual_windows_iface(
+        24,
+        true,
+        false,
+        "Software Loopback"
+    ));
+    assert!(is_virtual_windows_iface(
+        131,
+        true,
+        false,
+        "Microsoft Tunnel"
+    ));
+    assert!(is_virtual_windows_iface(
+        6,
+        true,
+        true,
+        "QoS Packet Scheduler"
+    ));
+    assert!(is_virtual_windows_iface(6, false, false, "Realtek PCIe"));
+    assert!(is_virtual_windows_iface(
+        6,
+        true,
+        false,
+        "Hyper-V Virtual Ethernet Adapter"
+    ));
+    assert!(is_virtual_windows_iface(
+        6,
+        true,
+        false,
+        "Wintun Userspace Tunnel"
+    ));
+    assert!(is_virtual_windows_iface(
+        6,
+        true,
+        false,
+        "VMware Virtual Ethernet Adapter"
+    ));
+
+    // Per-disk max busy must not dilute one saturated drive among idle drives or read `_Total` (M7).
+    let disk_busy = aggregate_windows_disk_busy(&[
+        ("_Total", 75.0),
+        ("0 C:", 99.0),
+        ("1 D:", 5.0),
+        ("2 E:", 100.0),
+        ("3 F:", f64::NAN),
+    ]);
+    assert!((disk_busy.value() - 95.0).abs() < 0.05);
+    assert_eq!(
+        aggregate_windows_disk_busy(&[("_Total", 0.0)]),
+        Percent::ZERO
+    );
+}
+
+#[test]
+fn windows_pdh_gpu_and_nvml_merge_handle_multi_gpu_fixtures() {
+    let luid_nv0 = pack_windows_luid(0, 0x0001_0001);
+    let luid_igpu = pack_windows_luid(-1, 0x0000_abcd);
+
+    // PDH GPU Engine / Adapter Memory / Process Memory parsing.
+    let eng_3d_a = parse_windows_pdh_gpu_engine_instance(
+        "pid_4242_luid_0x00000000_0x00010001_phys_0_eng_0_engtype_3D",
+    )
+    .expect("valid GPU engine instance");
+    let eng_3d_b = parse_windows_pdh_gpu_engine_instance(
+        "pid_9001_luid_0x00000000_0x00010001_phys_0_eng_0_engtype_3D",
+    )
+    .expect("second pid on same 3D engine");
+    let eng_copy = parse_windows_pdh_gpu_engine_instance(
+        "pid_4242_luid_0x00000000_0x00010001_phys_0_eng_1_engtype_Copy",
+    )
+    .expect("separate copy engine");
+    let eng_igpu = parse_windows_pdh_gpu_engine_instance(
+        "pid_555_luid_0xffffffff_0x0000abcd_phys_0_eng_0_engtype_Compute_0",
+    )
+    .expect("negative high-part LUID instance");
+    assert_eq!(eng_igpu.luid, luid_igpu);
+    assert_eq!(
+        parse_windows_pdh_gpu_adapter_mem_instance("luid_0x00000000_0x00010001_phys_0"),
+        Some(luid_nv0)
+    );
+    assert_eq!(
+        parse_windows_pdh_gpu_mem_instance("pid_4242_luid_0x00000000_0x00010001_phys_0"),
+        Some((4242, luid_nv0))
+    );
+    assert!(parse_windows_pdh_gpu_engine_instance("not_a_gpu_instance").is_none());
+
+    let pdh_busy = aggregate_windows_gpu_engine_busy(&[
+        (eng_3d_a.clone(), 35.0),
+        (eng_3d_b, 25.0),
+        (eng_copy, 40.0),
+        (eng_3d_a, f64::NAN),
+        (eng_igpu.clone(), 125.0),
+        (eng_igpu, -10.0),
+    ]);
+    assert!((pdh_busy.get(&luid_nv0).expect("nv0").value() - 60.0).abs() < 0.05);
+    assert!((pdh_busy.get(&luid_igpu).expect("igpu").value() - 100.0).abs() < 0.05);
+}
+
+#[test]
+fn windows_nvml_dxgi_and_process_vram_merge_handles_multi_gpu() {
+    let luid_nv0 = pack_windows_luid(0, 0x0001_0001);
+    let luid_nv1 = pack_windows_luid(0, 0x0001_0002);
+    let luid_igpu = pack_windows_luid(-1, 0x0000_abcd);
+    let pdh_busy = HashMap::from([
+        (luid_nv0, Percent::new(60.0)),
+        (luid_igpu, Percent::new(100.0)),
+    ]);
+
+    // H4 + M8: Two NVIDIA adapters where NVML only opens one (and its util fails -> PDH fallback),
+    // plus an AMD/Intel iGPU with external VRAM allocation via PDH Adapter Memory, plus headless TCC NVML GPU.
+    let gib = 1_073_741_824_u64;
+    let dxgi = vec![
+        WindowsDxgiAdapterInfo {
+            name: String::from("RTX 4090 Primary"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: 0x1111,
+            luid: luid_nv0,
+            vram_total_bytes: 24 * gib,
+        },
+        WindowsDxgiAdapterInfo {
+            name: String::from("RTX 4090 Secondary"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: 0x2222,
+            luid: luid_nv1,
+            vram_total_bytes: 24 * gib,
+        },
+        WindowsDxgiAdapterInfo {
+            name: String::from("AMD Radeon RX 6800 XT"),
+            vendor_id: 0x1002,
+            device_id: 0x73BF,
+            subsys_id: 0x3333,
+            luid: luid_igpu,
+            vram_total_bytes: 16 * gib,
+        },
+    ];
+    let nvml = vec![
+        WindowsNvmlGpuInfo {
+            name: String::from("NVIDIA GeForce RTX 4090"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: Some(0x1111),
+            is_tcc: false,
+            busy_pct: None, // Force per-metric fallback to PDH 60%!
+            vram_used_bytes: Some(10 * gib),
+            vram_total_bytes: Some(24 * gib),
+            power_w: None,
+            temp_c: None,
+            fan_rpm: Some(1450),
+            throttled: false,
+        },
+        WindowsNvmlGpuInfo {
+            name: String::from("NVIDIA RTX 4090 TCC"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: Some(0x2222), // Same PCI IDs as Secondary WDDM, but TCC must NEVER steal DXGI!
+            is_tcc: true,
+            busy_pct: Some(Percent::new(80.0)),
+            vram_used_bytes: Some(18 * gib),
+            vram_total_bytes: Some(24 * gib),
+            power_w: None,
+            temp_c: None,
+            fan_rpm: None,
+            throttled: false,
+        },
+    ];
+    let pdh_adapter_vram = HashMap::from([(luid_nv1, 7 * gib), (luid_igpu, 12 * gib)]);
+    let pdh_proc_vram = HashMap::from([((4242, luid_nv0), 4 * gib), ((4242, luid_nv1), 6 * gib)]);
+
+    let (gpus, matched_luids) = merge_windows_gpus(&dxgi, &nvml, &pdh_busy, &pdh_adapter_vram);
+    assert_eq!(gpus.len(), 4);
+    assert_eq!(matched_luids, vec![Some(luid_nv0), None]);
+    let g0 = gpus.first().expect("matched nv0");
+    assert_eq!(g0.name, "NVIDIA GeForce RTX 4090");
+    assert!((g0.busy_pct.value() - 60.0).abs() < 0.05);
+    assert_eq!(g0.vram_used.as_u64(), 10 * gib);
+    assert_eq!(g0.fan_rpm, Some(1450));
+    let g1 = gpus.get(1).expect("unmatched second nvidia preserved");
+    assert_eq!(g1.name, "RTX 4090 Secondary");
+    assert_eq!(g1.vram_used.as_u64(), 7 * gib);
+    let g2 = gpus.get(2).expect("amd adapter gets external PDH VRAM");
+    assert_eq!(g2.vram_used.as_u64(), 12 * gib);
+    assert!((g2.busy_pct.value() - 100.0).abs() < 0.05);
+    let g3 = gpus.get(3).expect("headless TCC preserved");
+    assert_eq!(g3.name, "NVIDIA RTX 4090 TCC");
+
+    // Missing adapter PDH counter must stay 0 (never synthesize adapter VRAM by summing per-process shared usage).
+    let (gpus_no_adapter_vram, _) = merge_windows_gpus(&dxgi, &[], &pdh_busy, &HashMap::new());
+    assert!(
+        gpus_no_adapter_vram
+            .iter()
+            .all(|g| g.vram_used.as_u64() == 0)
+    );
+
+    // Multi-GPU per-process VRAM deduplicates same-LUID PDH/NVML via max and SUMS disjoint adapters!
+    let merged_proc = merge_windows_process_vram(
+        &pdh_proc_vram,
+        &[
+            (Some(luid_nv0), HashMap::from([(4242, 5 * gib)])),
+            (None, HashMap::from([(4242, 8 * gib)])),
+        ],
+    );
+    assert_eq!(merged_proc.get(&4242).copied(), Some(19 * gib));
+}
+
+#[test]
+fn windows_nvml_matcher_rejects_conflicts_and_pairs_constrained_before_wildcards() {
+    let gib = 1_073_741_824_u64;
+    let luid_a = pack_windows_luid(0, 1);
+    let luid_b = pack_windows_luid(0, 2);
+    let luid_c = pack_windows_luid(0, 3);
+    let empty_busy: HashMap<u64, Percent> = HashMap::new();
+    let empty_vram: HashMap<u64, u64> = HashMap::new();
+
+    let mk_dxgi = |name: &str, subsys: u32, luid: u64| WindowsDxgiAdapterInfo {
+        name: String::from(name),
+        vendor_id: 0x10DE,
+        device_id: 0x2684,
+        subsys_id: subsys,
+        luid,
+        vram_total_bytes: 24 * gib,
+    };
+    let mk_nvml = |name: &str, subsys: Option<u32>| WindowsNvmlGpuInfo {
+        name: String::from(name),
+        vendor_id: 0x10DE,
+        device_id: 0x2684,
+        subsys_id: subsys,
+        is_tcc: false,
+        busy_pct: Some(Percent::new(25.0)),
+        vram_used_bytes: Some(gib),
+        vram_total_bytes: Some(24 * gib),
+        power_w: None,
+        temp_c: None,
+        fan_rpm: None,
+        throttled: false,
+    };
+
+    // 1. Conflicting nonzero subsys IDs must NEVER certify a LUID or merge boards.
+    let (gpus_conflict, luids_conflict) = merge_windows_gpus(
+        &[mk_dxgi("Board A", 0x1111, luid_a)],
+        &[mk_nvml("NVML Board B", Some(0x2222))],
+        &empty_busy,
+        &empty_vram,
+    );
+    assert_eq!(gpus_conflict.len(), 2);
+    assert_eq!(luids_conflict, vec![None]);
+
+    // 2. DXGI `[A, A, B]` + NVML `[unknown, A, A]` must pair exact `A`s before wildcard -> 3 rows (not 4), no false LUIDs.
+    let (gpus_mixed, luids_mixed) = merge_windows_gpus(
+        &[
+            mk_dxgi("DXGI A0", 0xAAAA, luid_a),
+            mk_dxgi("DXGI A1", 0xAAAA, luid_b),
+            mk_dxgi("DXGI B", 0xBBBB, luid_c),
+        ],
+        &[
+            mk_nvml("NVML Unknown", None),
+            mk_nvml("NVML A0", Some(0xAAAA)),
+            mk_nvml("NVML A1", Some(0xAAAA)),
+        ],
+        &empty_busy,
+        &empty_vram,
+    );
+    assert_eq!(gpus_mixed.len(), 3);
+    assert_eq!(luids_mixed, vec![None, None, None]);
+
+    // 3. DXGI `[A, B]` + NVML `[unknown, A]`: wildcard blocks LUID certification, so neither row
+    //    receives unverified NVML enrichment while pairing still prevents duplicate rows -> 2 DXGI rows.
+    let (gpus_wild, luids_wild) = merge_windows_gpus(
+        &[
+            mk_dxgi("Board A", 0xAAAA, luid_a),
+            mk_dxgi("Board B", 0xBBBB, luid_b),
+        ],
+        &[
+            mk_nvml("NVML Unknown", None),
+            mk_nvml("NVML Exact A", Some(0xAAAA)),
+        ],
+        &empty_busy,
+        &empty_vram,
+    );
+    assert_eq!(gpus_wild.len(), 2);
+    assert_eq!(luids_wild, vec![None, None]);
+    assert_eq!(gpus_wild.first().expect("a").name, "Board A");
+    assert_eq!(gpus_wild.get(1).expect("b").name, "Board B");
+
+    // 4. Distinct known nonzero subsys IDs certify both LUIDs unambiguously.
+    let (gpus_exact, luids_exact) = merge_windows_gpus(
+        &[
+            mk_dxgi("Board A", 0xAAAA, luid_a),
+            mk_dxgi("Board B", 0xBBBB, luid_b),
+        ],
+        &[
+            mk_nvml("NVML B", Some(0xBBBB)),
+            mk_nvml("NVML A", Some(0xAAAA)),
+        ],
+        &empty_busy,
+        &empty_vram,
+    );
+    assert_eq!(gpus_exact.len(), 2);
+    assert_eq!(luids_exact, vec![Some(luid_b), Some(luid_a)]);
+}
+
+#[test]
+fn windows_nvml_matcher_keeps_identical_twins_luid_unverified() {
+    let gib = 1_073_741_824_u64;
+    let luid_a = pack_windows_luid(0, 1);
+    let luid_b = pack_windows_luid(0, 2);
+
+    // Identical twin WDDM boards are emitted once each (no duplicates) with unverified LUIDs (`None`)
+    // so neither board ever steals the other's PDH busy or mis-deduplicates VRAM.
+    let dxgi_twins = vec![
+        WindowsDxgiAdapterInfo {
+            name: String::from("Twin 0"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: 0xAAAA,
+            luid: luid_a,
+            vram_total_bytes: 24 * gib,
+        },
+        WindowsDxgiAdapterInfo {
+            name: String::from("Twin 1"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: 0xAAAA,
+            luid: luid_b,
+            vram_total_bytes: 24 * gib,
+        },
+    ];
+    let nvml_twins = vec![
+        WindowsNvmlGpuInfo {
+            name: String::from("NVML Twin 0"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: Some(0xAAAA),
+            is_tcc: false,
+            busy_pct: None,
+            vram_used_bytes: Some(gib),
+            vram_total_bytes: Some(24 * gib),
+            power_w: None,
+            temp_c: None,
+            fan_rpm: None,
+            throttled: false,
+        },
+        WindowsNvmlGpuInfo {
+            name: String::from("NVML Twin 1"),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: Some(0xAAAA),
+            is_tcc: false,
+            busy_pct: Some(Percent::new(50.0)),
+            vram_used_bytes: Some(2 * gib),
+            vram_total_bytes: Some(24 * gib),
+            power_w: None,
+            temp_c: None,
+            fan_rpm: None,
+            throttled: false,
+        },
+    ];
+    let twin_pdh_busy = HashMap::from([(luid_a, Percent::new(88.0)), (luid_b, Percent::new(12.0))]);
+    let twin_pdh_vram = HashMap::from([(luid_a, 9 * gib), (luid_b, 3 * gib)]);
+    let (gpus_twins, luids_twins) =
+        merge_windows_gpus(&dxgi_twins, &nvml_twins, &twin_pdh_busy, &twin_pdh_vram);
+    assert_eq!(gpus_twins.len(), 2);
+    assert_eq!(luids_twins, vec![None, None]);
+    let t0 = gpus_twins.first().expect("t0");
+    let t1 = gpus_twins.get(1).expect("t1");
+    assert_eq!(t0.name, "Twin 0");
+    assert!((t0.busy_pct.value() - 88.0).abs() < 0.05);
+    assert_eq!(t0.vram_used.as_u64(), 9 * gib);
+    assert_eq!(t1.name, "Twin 1");
+    assert!((t1.busy_pct.value() - 12.0).abs() < 0.05);
+    assert_eq!(t1.vram_used.as_u64(), 3 * gib);
+}
+
+#[test]
+fn windows_env_paths_and_presentmon_parsers_handle_fixtures() {
+    let encode_env = |entries: &[&str]| -> Vec<u16> {
+        let mut out = Vec::new();
+        for e in entries {
+            out.extend(e.encode_utf16());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    };
+    let mut with_trailing = encode_env(&[
+        "REX_BLOCK=blk-1",
+        "ZELLIJ_SESSION_NAME=dev",
+        "ZELLIJ_PANE_ID=7",
+        "TMUX_PANE=%3",
+    ]);
+    with_trailing.extend("BARO_WORKLOAD=ignored".encode_utf16());
+    with_trailing.push(0);
+    assert_eq!(
+        parse_windows_utf16_environ_session_tag(&with_trailing),
+        Some(String::from("tmux:%3"))
+    );
+    assert_eq!(
+        parse_windows_utf16_environ_session_tag(&encode_env(&[
+            "tmux_pane=%1",
+            "baro_workload=ml-train",
+        ])),
+        Some(String::from("baro:ml-train"))
+    );
+    // Unterminated final entry from a truncated ReadProcessMemory must be ignored (L2).
+    let truncated: Vec<u16> = "BARO_WORKLOAD=partial_trun".encode_utf16().collect();
+    assert_eq!(parse_windows_utf16_environ_session_tag(&truncated), None);
+
+    // Rooted drive and UNC CWD preservation + service ImagePath parsing (H1, L2).
+    assert_eq!(normalize_windows_cwd(r"C:\"), Some(String::from(r"C:\")));
+    assert_eq!(
+        normalize_windows_cwd(r"C:\Users\matt\"),
+        Some(String::from(r"C:\Users\matt"))
+    );
+    assert_eq!(
+        normalize_windows_cwd(r"\\fileserver\share\"),
+        Some(String::from(r"\\fileserver\share\"))
+    );
+    assert_eq!(
+        normalize_windows_cwd(r"\\fileserver\share\proj\"),
+        Some(String::from(r"\\fileserver\share\proj"))
+    );
+    assert_eq!(
+        parse_windows_service_image_dir(
+            r#""C:\Program Files\Intel\PresentMon\PresentMonService.exe" --svc"#
+        ),
+        Some(String::from(r"C:\Program Files\Intel\PresentMon"))
+    );
+    assert_eq!(parse_windows_service_image_dir(r"relative\svc.exe"), None);
+    // OS-known token expansion rejects untrusted environment tokens (H2).
+    assert_eq!(
+        expand_windows_trusted_service_path(
+            r#""%ProgramFiles%\Intel\PresentMon\PresentMonService.exe" --svc"#,
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Windows"),
+        )
+        .as_deref()
+        .and_then(parse_windows_service_image_dir),
+        Some(String::from(r"C:\Program Files\Intel\PresentMon"))
+    );
+    assert_eq!(
+        expand_windows_trusted_service_path(
+            r"%SystemRoot%\System32\PresentMonService.exe",
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Windows"),
+        )
+        .as_deref()
+        .and_then(parse_windows_service_image_dir),
+        Some(String::from(r"C:\Windows\System32"))
+    );
+    assert!(
+        expand_windows_trusted_service_path(
+            r"%USERPROFILE%\evil\PresentMonService.exe",
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Windows"),
+        )
+        .is_none()
+    );
+
+    // Shell/overlay exclusions.
+    assert!(is_windows_shell_or_system_overlay_exe("Explorer.EXE"));
+    assert!(is_windows_shell_or_system_overlay_exe("baro-gui.exe"));
+    assert!(!is_windows_shell_or_system_overlay_exe("Cyberpunk2077.exe"));
+}
+
+#[test]
+fn windows_presentmon_parsers_handle_fixtures() {
+    // Honest PresentMon metric resolution (M9): never fabricate 0.0 GPU busy or fake 1% low from avg FPS.
+    let direct = resolve_windows_frame_metrics(8.33, 6.2, 95.5, 11.0, "  eldenring.exe  ")
+        .expect("direct frame metrics");
+    assert_eq!(direct.target_name, "eldenring.exe");
+    assert!((direct.gpu_busy_ms.value() - 6.2).abs() < 0.01);
+
+    let p99_fb =
+        resolve_windows_frame_metrics(10.0, 22.5, 0.0, 20.0, "game.exe").expect("p99 fallback");
+    assert!((p99_fb.gpu_busy_ms.value() - 22.5).abs() < 0.01);
+    assert!((p99_fb.one_pct_low_fps.value() - 50.0).abs() < 0.05);
+
+    // Invalid GPU busy or missing tail stats withhold the incomplete sample cleanly.
+    assert!(resolve_windows_frame_metrics(16.0, f64::NAN, 60.0, 18.0, "game.exe").is_none());
+    assert!(resolve_windows_frame_metrics(16.0, 8.0, 0.0, 0.0, "game.exe").is_none());
+    assert!(resolve_windows_frame_metrics(0.0, 1.0, 60.0, 10.0, "game.exe").is_none());
+    assert!(resolve_windows_frame_metrics(8.0, 4.0, 60.0, 10.0, "   ").is_none());
+
+    // Multi-swapchain selection is order-independent and transitive relative to global max displayed FPS (L12).
+    let hidden_heavy =
+        resolve_windows_frame_metrics(15.0, 12.0, 60.0, 16.0, "game.exe").expect("hid");
+    let slow_displayed =
+        resolve_windows_frame_metrics(11.1, 2.0, 72.0, 14.0, "game.exe").expect("disp");
+    let chosen =
+        select_windows_presentmon_chain(&[(0.0, hidden_heavy), (0.2, slow_displayed.clone())])
+            .expect("chosen");
+    assert!((chosen.frametime_ms.value() - slow_displayed.frametime_ms.value()).abs() < 0.01);
+
+    let chain_top = resolve_windows_frame_metrics(16.6, 4.0, 58.0, 17.0, "game.exe").expect("top");
+    let chain_mid = resolve_windows_frame_metrics(16.7, 8.0, 57.0, 17.5, "game.exe").expect("mid");
+    let chain_out = resolve_windows_frame_metrics(16.8, 12.0, 56.0, 18.0, "game.exe").expect("out");
+    let forward = [
+        (60.0, chain_top.clone()),
+        (59.6, chain_mid.clone()),
+        (59.2, chain_out.clone()),
+    ];
+    let reverse = [(59.2, chain_out), (59.6, chain_mid), (60.0, chain_top)];
+    let win_fwd = select_windows_presentmon_chain(&forward).expect("fwd");
+    let win_rev = select_windows_presentmon_chain(&reverse).expect("rev");
+    assert!((win_fwd.gpu_busy_ms.value() - 8.0).abs() < 0.01);
+    assert!((win_rev.gpu_busy_ms.value() - 8.0).abs() < 0.01);
+}
+
 proptest! {
     #[test]
     fn parsers_never_panic_on_arbitrary_text(noise in "\\PC{0,256}") {
@@ -701,6 +1575,12 @@ proptest! {
         let _ = classify_macos_energy_channel(&noise);
         let _ = classify_macos_temp_sensor(&noise);
         let _ = decode_smc_value(*b"flt ", noise.as_bytes());
+        let _ = parse_windows_pdh_gpu_engine_instance(&noise);
+        let _ = parse_windows_pdh_gpu_adapter_mem_instance(&noise);
+        let _ = parse_windows_pdh_gpu_mem_instance(&noise);
+        let _ = is_windows_shell_or_system_overlay_exe(&noise);
+        let _ = normalize_windows_cwd(&noise);
+        let _ = parse_windows_service_image_dir(&noise);
     }
 
     #[test]
@@ -763,6 +1643,57 @@ proptest! {
             prop_assert!(out.is_finite());
             prop_assert!(out >= 0.0);
             prop_assert!(!out.is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn windows_helpers_preserve_invariants(
+        idle in any::<u64>(),
+        kernel in any::<u64>(),
+        user in any::<u64>(),
+        total_mb in 1_u64..1_048_576,
+        avail_mb in 0_u64..2_097_152,
+        commit_total in proptest::option::of(0_u64..4_000_000_000_000),
+        commit_limit in proptest::option::of(0_u64..4_000_000_000_000),
+        pf_total in 0_u64..4_000_000_000_000,
+        pf_used in 0_u64..4_000_000_000_000,
+        utf16_env in proptest::collection::vec(any::<u16>(), 0..256),
+        ft in any::<f64>(),
+        gpu_busy in any::<f64>(),
+        one_pct in any::<f64>(),
+        p99 in any::<f64>(),
+        target in "\\PC{0,32}",
+    ) {
+        let ticks = windows_cpu_ticks_from_100ns(idle, kernel, user);
+        prop_assert!(ticks.active <= ticks.total);
+
+        let total_phys = total_mb * 1024 * 1024;
+        let avail_phys = avail_mb * 1024 * 1024;
+        let mem = compute_windows_memory_breakdown(
+            total_phys,
+            avail_phys,
+            commit_total,
+            commit_limit,
+            pf_total,
+            pf_used,
+        );
+        prop_assert!(mem.available_bytes <= total_phys);
+        prop_assert_eq!(mem.cache_bytes, 0);
+        prop_assert_eq!(mem.active_anon_bytes, 0);
+        prop_assert!(mem.swap_used_bytes <= mem.swap_total_bytes);
+        prop_assert!((0.0..=100.0).contains(&mem.used_pct.value()));
+        prop_assert!((0.0..=100.0).contains(&mem.pressure_pct.value()));
+
+        let _ = parse_windows_utf16_environ_session_tag(&utf16_env);
+
+        if let Some(fm) = resolve_windows_frame_metrics(ft, gpu_busy, one_pct, p99, &target) {
+            prop_assert!(fm.frametime_ms.value().is_finite());
+            prop_assert!(fm.frametime_ms.value() > 0.0 && fm.frametime_ms.value() <= 10_000.0);
+            prop_assert!(fm.gpu_busy_ms.value().is_finite() && fm.gpu_busy_ms.value() >= 0.0);
+            prop_assert!(
+                fm.one_pct_low_fps.value().is_finite() && fm.one_pct_low_fps.value() > 0.0
+            );
+            prop_assert!(!fm.target_name.is_empty());
         }
     }
 }

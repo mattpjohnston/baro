@@ -1,6 +1,11 @@
-//! Pure, platform-independent parsers for Linux and macOS host telemetry.
+//! Pure, platform-independent parsers for Linux, macOS, and Windows host telemetry.
 
-use baro_core::types::{Percent, PsiMetric};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
+use baro_core::types::{
+    Bytes, Celsius, FrameMetrics, GpuMetrics, Millis, NonNegF32, Percent, PsiMetric, Watts,
+};
 
 /// Raw cumulative CPU tick counts parsed from procfs stat lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1097,4 +1102,935 @@ fn read_i32_ne(buf: &[u8], off: usize) -> Option<i32> {
 fn read_u64_ne(buf: &[u8], off: usize) -> Option<u64> {
     let raw: [u8; 8] = buf.get(off..off.saturating_add(8))?.try_into().ok()?;
     Some(u64::from_ne_bytes(raw))
+}
+
+/// Formats a Windows OS display label distinguishing Workstation (`product_type == 1`) from Server builds.
+#[must_use]
+pub fn format_windows_os_name(major: u32, minor: u32, build: u32, product_type: u8) -> String {
+    const VER_NT_WORKSTATION: u8 = 1;
+    let label = if product_type == VER_NT_WORKSTATION {
+        if major == 10 && build >= 22_000 {
+            String::from("Windows 11")
+        } else if major == 10 {
+            String::from("Windows 10")
+        } else {
+            format!("Windows {major}.{minor}")
+        }
+    } else if major == 10 {
+        match build {
+            14_393 => String::from("Windows Server 2016"),
+            17_763 => String::from("Windows Server 2019"),
+            20_348 => String::from("Windows Server 2022"),
+            25_398 => String::from("Windows Server 23H2"),
+            26_100 => String::from("Windows Server 2025"),
+            _ => String::from("Windows Server"),
+        }
+    } else {
+        format!("Windows Server {major}.{minor}")
+    };
+    format!("{label} ({build})")
+}
+
+/// Converts Windows 100-ns `IdleTime`, `KernelTime` (which includes `IdleTime`), and `UserTime`
+/// into normalized [`CpuTicks`] (`active` vs `total`).
+#[must_use]
+pub const fn windows_cpu_ticks_from_100ns(
+    idle_100ns: u64,
+    kernel_100ns: u64,
+    user_100ns: u64,
+) -> CpuTicks {
+    let kernel_busy = kernel_100ns.saturating_sub(idle_100ns);
+    let active = kernel_busy.saturating_add(user_100ns);
+    let total = active.saturating_add(idle_100ns);
+    CpuTicks { active, total }
+}
+
+/// Source-tagged Windows CPU tick snapshot separating full multi-group per-core readings,
+/// single-group aggregate-only `GetSystemTimes` fallbacks, and unavailable multi-group states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsCpuSample {
+    PerCore {
+        aggregate: CpuTicks,
+        per_core: Vec<CpuTicks>,
+    },
+    AggregateOnly {
+        aggregate: CpuTicks,
+    },
+    Unavailable,
+}
+
+/// Computes Windows aggregate and per-core CPU utilization deltas, resetting cleanly
+/// whenever the sampling source or logical-core topology changes.
+///
+/// When `cur` is [`WindowsCpuSample::Unavailable`] (e.g., multi-group NT query failure on >64-core
+/// hosts where `GetSystemTimes` only covers group 0), falls back to host-wide PDH CPU% if available.
+#[must_use]
+pub fn compute_windows_cpu_deltas(
+    prev: Option<&WindowsCpuSample>,
+    cur: &WindowsCpuSample,
+    pdh_host_cpu_pct: Option<Percent>,
+) -> (Percent, Vec<Percent>) {
+    match (prev, cur) {
+        (
+            Some(WindowsCpuSample::PerCore {
+                aggregate: prev_agg,
+                per_core: prev_cores,
+            }),
+            WindowsCpuSample::PerCore {
+                aggregate: cur_agg,
+                per_core: cur_cores,
+            },
+        ) if prev_cores.len() == cur_cores.len() => {
+            let total = prev_agg.delta_percent(*cur_agg);
+            let per_core = prev_cores
+                .iter()
+                .zip(cur_cores.iter())
+                .map(|(p, c)| p.delta_percent(*c))
+                .collect();
+            (total, per_core)
+        }
+        (
+            Some(WindowsCpuSample::AggregateOnly {
+                aggregate: prev_agg,
+            }),
+            WindowsCpuSample::AggregateOnly { aggregate: cur_agg },
+        ) => (prev_agg.delta_percent(*cur_agg), Vec::new()),
+        (_, WindowsCpuSample::PerCore { per_core, .. }) => {
+            (Percent::ZERO, vec![Percent::ZERO; per_core.len()])
+        }
+        (_, WindowsCpuSample::AggregateOnly { .. }) => (Percent::ZERO, Vec::new()),
+        (_, WindowsCpuSample::Unavailable) => {
+            (pdh_host_cpu_pct.unwrap_or(Percent::ZERO), Vec::new())
+        }
+    }
+}
+
+/// Computed Windows physical RAM, pagefile, and commit-driven memory pressure breakdown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowsMemBreakdown {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_pct: Percent,
+    pub active_anon_bytes: u64,
+    pub cache_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub pressure_pct: Percent,
+}
+
+/// Derives normalized memory and commit-pressure metrics from Windows `GlobalMemoryStatusEx`,
+/// `GetPerformanceInfo`, and `EnumPageFilesW` counters without conflating Standby pages with
+/// isolated file cache or inventing swap occupancy from commit charge.
+#[must_use]
+pub fn compute_windows_memory_breakdown(
+    total_phys_bytes: u64,
+    avail_phys_bytes: u64,
+    commit_total_bytes: Option<u64>,
+    commit_limit_bytes: Option<u64>,
+    pagefile_total_bytes: u64,
+    pagefile_used_bytes: u64,
+) -> WindowsMemBreakdown {
+    let available_bytes = avail_phys_bytes.min(total_phys_bytes);
+    let used_bytes = total_phys_bytes.saturating_sub(available_bytes);
+    // Windows `GlobalMemoryStatusEx`/`GetPerformanceInfo` measures total resident used RAM
+    // (`total - available`) without separating anonymous working sets from kernel/file pages,
+    // and `SystemCache` conflates Standby pages with file cache; report both breakdown fields
+    // as unavailable (`0`) while `total`, `available`, and `used_pct` carry exact physical usage.
+    let active_anon_bytes = 0;
+    let cache_bytes = 0;
+
+    let swap_total_bytes = pagefile_total_bytes;
+    let swap_used_bytes = pagefile_used_bytes.min(swap_total_bytes);
+
+    let used_pct = Percent::from_ratio(used_bytes, total_phys_bytes);
+    let commit_pressure = match (commit_total_bytes, commit_limit_bytes) {
+        (Some(commit_total), Some(commit_limit)) if commit_limit > 0 => {
+            let commit_pct = Percent::from_ratio(commit_total, commit_limit).value();
+            if commit_pct >= 92.0 {
+                75.0 + ((commit_pct - 92.0) / 8.0) * 25.0
+            } else if commit_pct >= 75.0 {
+                35.0 + ((commit_pct - 75.0) / 17.0) * 40.0
+            } else {
+                commit_pct * 0.45
+            }
+        }
+        _ => 0.0,
+    };
+    let phys_tight_pressure = if used_pct.value() >= 90.0 {
+        65.0 + ((used_pct.value() - 90.0) / 10.0) * 35.0
+    } else if used_pct.value() >= 82.0 {
+        30.0 + ((used_pct.value() - 82.0) / 8.0) * 35.0
+    } else {
+        0.0
+    };
+    let pressure_pct = Percent::new(commit_pressure.max(phys_tight_pressure));
+
+    WindowsMemBreakdown {
+        total_bytes: total_phys_bytes,
+        available_bytes,
+        used_pct,
+        active_anon_bytes,
+        cache_bytes,
+        swap_total_bytes,
+        swap_used_bytes,
+        pressure_pct,
+    }
+}
+
+/// Returns `true` for Windows loopback, tunnel, NDIS filter, or virtual/container NICs.
+///
+/// Classifies strictly from NDIS flags, interface type, and adapter driver `description`
+/// so user-edited friendly aliases on real physical NICs are never suppressed.
+#[must_use]
+pub fn is_virtual_windows_iface(
+    if_type: u32,
+    is_hardware: bool,
+    is_filter: bool,
+    description: &str,
+) -> bool {
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_TUNNEL: u32 = 131;
+
+    if is_filter || !is_hardware || matches!(if_type, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL) {
+        return true;
+    }
+    let desc_low = description.to_ascii_lowercase();
+    for needle in [
+        "loopback",
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "zerotier",
+        "tap-windows",
+        "vmware",
+        "virtualbox",
+        "teredo",
+        "isatap",
+        "6to4",
+        "wan miniport",
+        "kernel debug",
+        "bluetooth",
+        "npcap",
+        "virtual",
+    ] {
+        if desc_low.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parsed identity of one Windows PDH `\GPU Engine(*)` instance string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdhGpuEngineInstance {
+    pub pid: u32,
+    pub luid: u64,
+    pub phys: u32,
+    pub eng: u32,
+    pub engtype: String,
+}
+
+/// Packs a Windows `LUID` (`high_part`, `low_part`) into a stable `u64` key.
+#[must_use]
+pub const fn pack_windows_luid(high: i32, low: u32) -> u64 {
+    ((high.cast_unsigned() as u64) << 32) | (low as u64)
+}
+
+/// Parses a Windows PDH `\GPU Engine(*)` instance name such as
+/// `pid_4242_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D`.
+#[must_use]
+pub fn parse_windows_pdh_gpu_engine_instance(instance: &str) -> Option<PdhGpuEngineInstance> {
+    let rest = instance.strip_prefix("pid_")?;
+    let (pid_str, rest) = rest.split_once("_luid_")?;
+    let pid: u32 = pid_str.parse().ok()?;
+    let (luid_part, rest) = rest.split_once("_phys_")?;
+    let luid = parse_pdh_luid_pair(luid_part)?;
+    let (phys_str, rest) = rest.split_once("_eng_")?;
+    let phys: u32 = phys_str.parse().ok()?;
+    let (eng_str, engtype) = rest.split_once("_engtype_")?;
+    let eng: u32 = eng_str.parse().ok()?;
+    if engtype.is_empty() {
+        return None;
+    }
+    Some(PdhGpuEngineInstance {
+        pid,
+        luid,
+        phys,
+        eng,
+        engtype: engtype.to_owned(),
+    })
+}
+
+/// Parses a Windows PDH `\GPU Adapter Memory(*)` instance name such as
+/// `luid_0x00000000_0x00012345_phys_0` into a packed `u64` adapter LUID.
+#[must_use]
+pub fn parse_windows_pdh_gpu_adapter_mem_instance(instance: &str) -> Option<u64> {
+    let rest = instance.strip_prefix("luid_")?;
+    let luid_part = rest.split_once("_phys_").map_or(rest, |(lhs, _)| lhs);
+    parse_pdh_luid_pair(luid_part)
+}
+
+/// Parses a Windows PDH `\GPU Process Memory(*)` instance name such as
+/// `pid_4242_luid_0x00000000_0x00012345_phys_0` into `(pid, packed_luid)`.
+#[must_use]
+pub fn parse_windows_pdh_gpu_mem_instance(instance: &str) -> Option<(u32, u64)> {
+    let rest = instance.strip_prefix("pid_")?;
+    let (pid_str, rest) = rest.split_once("_luid_")?;
+    let pid: u32 = pid_str.parse().ok()?;
+    let luid_part = rest.split_once("_phys_").map_or(rest, |(lhs, _)| lhs);
+    let luid = parse_pdh_luid_pair(luid_part)?;
+    Some((pid, luid))
+}
+
+fn parse_pdh_luid_pair(s: &str) -> Option<u64> {
+    let (high_s, low_s) = s.split_once('_')?;
+    let high_hex = high_s
+        .strip_prefix("0x")
+        .or_else(|| high_s.strip_prefix("0X"))?;
+    let low_hex = low_s
+        .strip_prefix("0x")
+        .or_else(|| low_s.strip_prefix("0X"))?;
+    let high = u32::from_str_radix(high_hex, 16).ok()?;
+    let low = u32::from_str_radix(low_hex, 16).ok()?;
+    Some((u64::from(high) << 32) | u64::from(low))
+}
+
+/// Aggregates WDDM `\GPU Engine(*)\Utilization Percentage` readings per adapter LUID using the
+/// Windows Task Manager formula (sum per physical engine across PIDs, then max across engines).
+#[must_use]
+pub fn aggregate_windows_gpu_engine_busy(
+    samples: &[(PdhGpuEngineInstance, f64)],
+) -> HashMap<u64, Percent> {
+    let mut per_engine: HashMap<(u64, u32, u32, &str), f64> = HashMap::new();
+    for (inst, val) in samples {
+        if !val.is_finite() || *val < 0.0 {
+            continue;
+        }
+        let key = (inst.luid, inst.phys, inst.eng, inst.engtype.as_str());
+        let entry = per_engine.entry(key).or_insert(0.0);
+        *entry += *val;
+    }
+
+    let mut per_luid_max: HashMap<u64, f64> = HashMap::new();
+    for ((luid, _, _, _), sum) in per_engine {
+        let clamped = sum.clamp(0.0, 100.0);
+        let entry = per_luid_max.entry(luid).or_insert(0.0);
+        if clamped > *entry {
+            *entry = clamped;
+        }
+    }
+
+    per_luid_max
+        .into_iter()
+        .map(|(luid, pct)| (luid, Percent::new(pct as f32)))
+        .collect()
+}
+
+/// Computes worst-drive storage busy percentage from PDH `\PhysicalDisk(*)\% Idle Time` instances,
+/// skipping `_Total` so one saturated disk is never diluted by idle drives.
+#[must_use]
+pub fn aggregate_windows_disk_busy(idle_samples: &[(&str, f64)]) -> Percent {
+    let mut max_busy = 0.0_f64;
+    for &(name, idle_pct) in idle_samples {
+        if name.eq_ignore_ascii_case("_Total") || !idle_pct.is_finite() {
+            continue;
+        }
+        let busy = (100.0 - idle_pct).clamp(0.0, 100.0);
+        if busy > max_busy {
+            max_busy = busy;
+        }
+    }
+    Percent::new(max_busy as f32)
+}
+
+/// Static DXGI hardware adapter identity cached between topology refreshes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsDxgiAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_id: u32,
+    pub luid: u64,
+    pub vram_total_bytes: u64,
+}
+
+/// Live NVML adapter reading paired with PCI identity and driver model for DXGI matching.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowsNvmlGpuInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_id: Option<u32>,
+    pub is_tcc: bool,
+    pub busy_pct: Option<Percent>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub power_w: Option<Watts>,
+    pub temp_c: Option<Celsius>,
+    pub fan_rpm: Option<u32>,
+    pub throttled: bool,
+}
+
+struct NvmlDxgiMatch {
+    /// Verified unambiguous DXGI adapter LUID per NVML device (`None` for TCC or ambiguous twin boards).
+    verified_luid_by_nvml: Vec<Option<u64>>,
+    /// Per DXGI adapter: `(nvml_index, luid_verified)` when paired with an NVML device.
+    dxgi_to_nvml: Vec<Option<(usize, bool)>>,
+    /// Whether an NVML device was already emitted via a paired DXGI slot.
+    nvml_paired: Vec<bool>,
+}
+
+fn subsys_compatible(nv_subsys: Option<u32>, dxgi_subsys: u32) -> bool {
+    match nv_subsys.filter(|&s| s != 0) {
+        Some(nv_s) if dxgi_subsys != 0 => nv_s == dxgi_subsys,
+        _ => true,
+    }
+}
+
+fn match_nvml_to_dxgi(
+    dxgi_adapters: &[WindowsDxgiAdapterInfo],
+    nvml_devices: &[WindowsNvmlGpuInfo],
+) -> NvmlDxgiMatch {
+    let mut state = NvmlDxgiMatch {
+        verified_luid_by_nvml: vec![None; nvml_devices.len()],
+        dxgi_to_nvml: vec![None; dxgi_adapters.len()],
+        nvml_paired: vec![false; nvml_devices.len()],
+    };
+    let mut claimed_dxgi = vec![false; dxgi_adapters.len()];
+
+    certify_exact_nvml_luids(dxgi_adapters, nvml_devices, &mut claimed_dxgi, &mut state);
+    pair_remaining_nvml_twins(dxgi_adapters, nvml_devices, &mut claimed_dxgi, &mut state);
+    state
+}
+
+/// Pass 1: certify a DXGI LUID ONLY when non-TCC NVML and DXGI share an exact nonzero
+/// `(vendor_id, device_id, subsys_id)` AND no other compatible candidate (including missing/zero-subsys
+/// wildcards) exists on either side.
+fn certify_exact_nvml_luids(
+    dxgi_adapters: &[WindowsDxgiAdapterInfo],
+    nvml_devices: &[WindowsNvmlGpuInfo],
+    claimed_dxgi: &mut [bool],
+    state: &mut NvmlDxgiMatch,
+) {
+    for (nv_idx, nv) in nvml_devices.iter().enumerate() {
+        if nv.is_tcc
+            || state.nvml_paired.get(nv_idx).copied().unwrap_or(true)
+            || nv.vendor_id == 0
+            || nv.device_id == 0
+        {
+            continue;
+        }
+        let Some(subsys) = nv.subsys_id.filter(|&s| s != 0) else {
+            continue;
+        };
+        let compat_dxgi: Vec<usize> = dxgi_adapters
+            .iter()
+            .enumerate()
+            .filter_map(|(di, da)| {
+                (!claimed_dxgi.get(di).copied().unwrap_or(true)
+                    && da.vendor_id == nv.vendor_id
+                    && da.device_id == nv.device_id
+                    && subsys_compatible(Some(subsys), da.subsys_id))
+                .then_some(di)
+            })
+            .collect();
+        if compat_dxgi.len() != 1 {
+            continue;
+        }
+        let Some(&di) = compat_dxgi.first() else {
+            continue;
+        };
+        let Some(da) = dxgi_adapters.get(di) else {
+            continue;
+        };
+        if da.subsys_id != subsys {
+            continue;
+        }
+        let compat_nv_count = nvml_devices
+            .iter()
+            .enumerate()
+            .filter(|(i, d)| {
+                !state.nvml_paired.get(*i).copied().unwrap_or(true)
+                    && !d.is_tcc
+                    && d.vendor_id == da.vendor_id
+                    && d.device_id == da.device_id
+                    && subsys_compatible(d.subsys_id, da.subsys_id)
+            })
+            .count();
+        if compat_nv_count == 1 {
+            if let Some(c) = claimed_dxgi.get_mut(di) {
+                *c = true;
+            }
+            if let Some(p) = state.nvml_paired.get_mut(nv_idx) {
+                *p = true;
+            }
+            if let Some(slot) = state.verified_luid_by_nvml.get_mut(nv_idx) {
+                *slot = Some(da.luid);
+            }
+            if let Some(slot) = state.dxgi_to_nvml.get_mut(di) {
+                *slot = Some((nv_idx, true));
+            }
+        }
+    }
+}
+
+/// Pass 2: pair remaining non-TCC boards for display without certifying LUIDs — constrained exact
+/// subsys matches first, then constrained-to-wildcard, then wildcard-to-any, always rejecting conflicts.
+fn pair_remaining_nvml_twins(
+    dxgi_adapters: &[WindowsDxgiAdapterInfo],
+    nvml_devices: &[WindowsNvmlGpuInfo],
+    claimed_dxgi: &mut [bool],
+    state: &mut NvmlDxgiMatch,
+) {
+    for tier in 0..3_u8 {
+        for (nv_idx, nv) in nvml_devices.iter().enumerate() {
+            if nv.is_tcc
+                || state.nvml_paired.get(nv_idx).copied().unwrap_or(true)
+                || nv.vendor_id == 0
+                || nv.device_id == 0
+            {
+                continue;
+            }
+            let nv_sub = nv.subsys_id.filter(|&s| s != 0);
+            if (tier < 2 && nv_sub.is_none()) || (tier == 2 && nv_sub.is_some()) {
+                continue;
+            }
+            let twin = dxgi_adapters.iter().enumerate().find_map(|(di, da)| {
+                if claimed_dxgi.get(di).copied().unwrap_or(true)
+                    || da.vendor_id != nv.vendor_id
+                    || da.device_id != nv.device_id
+                    || !subsys_compatible(nv.subsys_id, da.subsys_id)
+                {
+                    return None;
+                }
+                let ok_tier = match tier {
+                    0 => nv_sub.is_some_and(|s| da.subsys_id == s),
+                    1 => da.subsys_id == 0,
+                    _ => true,
+                };
+                ok_tier.then_some(di)
+            });
+            if let Some(di) = twin {
+                if let Some(c) = claimed_dxgi.get_mut(di) {
+                    *c = true;
+                }
+                if let Some(p) = state.nvml_paired.get_mut(nv_idx) {
+                    *p = true;
+                }
+                if let Some(slot) = state.dxgi_to_nvml.get_mut(di) {
+                    *slot = Some((nv_idx, false));
+                }
+            }
+        }
+    }
+}
+
+/// Merges NVML device telemetry with DXGI hardware adapters and WDDM PDH adapter metrics.
+///
+/// Reserves unique exact PCI `(vendor_id, device_id, subsys_id)` matches first, excludes TCC
+/// devices from DXGI matching, preserves unmatched adapters, and only applies LUID-keyed PDH
+/// fallback/deduplication when the DXGI adapter identity is unambiguous. Never sums per-process
+/// WDDM dedicated usage into adapter VRAM (shared cross-process surfaces would double-count).
+/// Returns `(gpus, verified_dxgi_luids_by_nvml_index)`.
+#[must_use]
+pub fn merge_windows_gpus<S1: BuildHasher, S2: BuildHasher>(
+    dxgi_adapters: &[WindowsDxgiAdapterInfo],
+    nvml_devices: &[WindowsNvmlGpuInfo],
+    pdh_busy_by_luid: &HashMap<u64, Percent, S1>,
+    pdh_adapter_vram_by_luid: &HashMap<u64, u64, S2>,
+) -> (Vec<GpuMetrics>, Vec<Option<u64>>) {
+    let matched = match_nvml_to_dxgi(dxgi_adapters, nvml_devices);
+
+    let mut gpus = Vec::with_capacity(dxgi_adapters.len().max(nvml_devices.len()));
+    for (di, da) in dxgi_adapters.iter().enumerate() {
+        let pdh_busy = pdh_busy_by_luid
+            .get(&da.luid)
+            .copied()
+            .unwrap_or(Percent::ZERO);
+        let pdh_vram = pdh_adapter_vram_by_luid.get(&da.luid).copied().unwrap_or(0);
+        let index = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
+
+        // Only enrich a DXGI adapter row with per-device NVML sensors when LUID identity is verified;
+        // ambiguous twins keep their exact LUID-keyed DXGI + PDH telemetry without duplicate rows.
+        if let Some((nv_idx, true)) = matched.dxgi_to_nvml.get(di).copied().flatten()
+            && let Some(nv) = nvml_devices.get(nv_idx)
+        {
+            let vram_total = nv.vram_total_bytes.unwrap_or(da.vram_total_bytes);
+            let vram_used_raw = nv.vram_used_bytes.unwrap_or(pdh_vram);
+            let vram_used = if vram_total > 0 {
+                vram_used_raw.min(vram_total)
+            } else {
+                vram_used_raw
+            };
+            let busy_pct = nv.busy_pct.unwrap_or(pdh_busy);
+            gpus.push(GpuMetrics {
+                index,
+                name: nv.name.clone(),
+                busy_pct,
+                vram_used: Bytes(vram_used),
+                vram_total: Bytes(vram_total),
+                power_w: nv.power_w,
+                temp_c: nv.temp_c,
+                junction_temp_c: None,
+                fan_rpm: nv.fan_rpm,
+                throttled: nv.throttled,
+            });
+        } else {
+            let vram_used = if da.vram_total_bytes > 0 {
+                pdh_vram.min(da.vram_total_bytes)
+            } else {
+                pdh_vram
+            };
+            gpus.push(GpuMetrics {
+                index,
+                name: da.name.clone(),
+                busy_pct: pdh_busy,
+                vram_used: Bytes(vram_used),
+                vram_total: Bytes(da.vram_total_bytes),
+                power_w: None,
+                temp_c: None,
+                junction_temp_c: None,
+                fan_rpm: None,
+                throttled: false,
+            });
+        }
+    }
+
+    // Preserve headless/TCC NVML compute devices not paired with any DXGI adapter.
+    for (nv_idx, nv) in nvml_devices.iter().enumerate() {
+        if matched.nvml_paired.get(nv_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let vram_total = nv.vram_total_bytes.unwrap_or(0);
+        let vram_used_raw = nv.vram_used_bytes.unwrap_or(0);
+        let vram_used = if vram_total > 0 {
+            vram_used_raw.min(vram_total)
+        } else {
+            vram_used_raw
+        };
+        gpus.push(GpuMetrics {
+            index: u32::try_from(gpus.len()).unwrap_or(u32::MAX),
+            name: nv.name.clone(),
+            busy_pct: nv.busy_pct.unwrap_or(Percent::ZERO),
+            vram_used: Bytes(vram_used),
+            vram_total: Bytes(vram_total),
+            power_w: nv.power_w,
+            temp_c: nv.temp_c,
+            junction_temp_c: None,
+            fan_rpm: nv.fan_rpm,
+            throttled: nv.throttled,
+        });
+    }
+
+    (gpus, matched.verified_luid_by_nvml)
+}
+
+/// Per-device NVML process VRAM report paired with its matched DXGI adapter LUID (if any).
+pub type NvmlDeviceProcVram<S = std::collections::hash_map::RandomState> =
+    (Option<u64>, HashMap<u32, u64, S>);
+
+/// Merges per-process VRAM across WDDM PDH `(pid, luid)` counters and NVML per-device reports.
+///
+/// Overlapping PDH and NVML readings for the same adapter LUID are deduplicated via `max`,
+/// then disjoint adapters are summed per PID so multi-GPU workloads are never undercounted.
+#[must_use]
+pub fn merge_windows_process_vram<S1: BuildHasher, S2: BuildHasher>(
+    pdh_by_pid_luid: &HashMap<(u32, u64), u64, S1>,
+    nvml_per_device: &[NvmlDeviceProcVram<S2>],
+) -> HashMap<u32, u64> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum AdapterKey {
+        Luid(u64),
+        UnmatchedNvml(usize),
+    }
+
+    let mut by_pid_adapter: HashMap<(u32, AdapterKey), u64> = HashMap::new();
+    for (&(pid, luid), &bytes) in pdh_by_pid_luid {
+        if bytes > 0 {
+            let entry = by_pid_adapter
+                .entry((pid, AdapterKey::Luid(luid)))
+                .or_insert(0);
+            *entry = (*entry).max(bytes);
+        }
+    }
+    for (dev_idx, (matched_luid, dev_procs)) in nvml_per_device.iter().enumerate() {
+        let key = matched_luid.map_or(AdapterKey::UnmatchedNvml(dev_idx), AdapterKey::Luid);
+        for (&pid, &bytes) in dev_procs {
+            if bytes > 0 {
+                let entry = by_pid_adapter.entry((pid, key)).or_insert(0);
+                *entry = (*entry).max(bytes);
+            }
+        }
+    }
+
+    let mut totals: HashMap<u32, u64> = HashMap::new();
+    for ((pid, _), bytes) in by_pid_adapter {
+        let entry = totals.entry(pid).or_insert(0);
+        *entry = entry.saturating_add(bytes);
+    }
+    totals
+}
+
+/// Extracts Baro workload session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`)
+/// from a Windows UTF-16LE NUL-delimited process environment block.
+///
+/// Only parses NUL-terminated entries so a truncated remote memory read never yields a partial tag.
+#[must_use]
+pub fn parse_windows_utf16_environ_session_tag(words: &[u16]) -> Option<String> {
+    let mut baro_wl: Option<String> = None;
+    let mut rex_block: Option<String> = None;
+    let mut tmux_pane: Option<String> = None;
+    let mut zellij_session: Option<String> = None;
+    let mut zellij_pane: Option<String> = None;
+
+    let mut pos = 0_usize;
+    while let Some(rem) = words.get(pos..) {
+        let Some(nul_rel) = rem.iter().position(|&w| w == 0) else {
+            // Trailing unterminated slice from a capped read: never fabricate a truncated tag.
+            break;
+        };
+        if nul_rel == 0 {
+            // Empty entry marks the double-NUL end of a Windows environment block.
+            break;
+        }
+        if let Some(chunk) = rem.get(..nul_rel) {
+            let entry = String::from_utf16_lossy(chunk);
+            if let Some((key, raw_val)) = entry.split_once('=') {
+                let val = raw_val.trim();
+                if !val.is_empty() {
+                    if key.eq_ignore_ascii_case("BARO_WORKLOAD") {
+                        baro_wl = Some(format!("baro:{val}"));
+                    } else if key.eq_ignore_ascii_case("REX_BLOCK") {
+                        rex_block = Some(format!("rex:{val}"));
+                    } else if key.eq_ignore_ascii_case("TMUX_PANE") {
+                        tmux_pane = Some(format!("tmux:{val}"));
+                    } else if key.eq_ignore_ascii_case("ZELLIJ_SESSION_NAME") {
+                        zellij_session = Some(val.to_owned());
+                    } else if key.eq_ignore_ascii_case("ZELLIJ_PANE_ID") {
+                        zellij_pane = Some(val.to_owned());
+                    }
+                }
+            }
+        }
+        pos = pos.saturating_add(nul_rel).saturating_add(1);
+    }
+
+    let zellij_tag = match (zellij_session, zellij_pane) {
+        (Some(sess), Some(pane)) => Some(format!("zellij:{sess}:{pane}")),
+        (Some(sess), None) => Some(format!("zellij:{sess}")),
+        (None, Some(pane)) => Some(format!("zellij:pane:{pane}")),
+        (None, None) => None,
+    };
+
+    baro_wl.or(tmux_pane).or(zellij_tag).or(rex_block)
+}
+
+/// Normalizes a Windows current working directory string while preserving rooted drive (`C:\`)
+/// and UNC share (`\\server\share\`) roots.
+#[must_use]
+pub fn normalize_windows_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':');
+    let is_unc = trimmed.starts_with(r"\\");
+    if !is_drive && !is_unc {
+        return None;
+    }
+    if is_drive {
+        let stripped = trimmed.trim_end_matches(['\\', '/']);
+        if stripped.len() == 2 {
+            // Preserve drive root `C:\` rather than collapsing to drive-relative `C:`.
+            return Some(format!("{stripped}\\"));
+        }
+        return Some(stripped.to_owned());
+    }
+    // Preserve UNC share root `\\server\share\` while trimming trailing slashes on subdirectories.
+    let without_prefix = trimmed.get(2..).unwrap_or("");
+    let body = without_prefix.trim_end_matches(['\\', '/']);
+    let slash_count = body.bytes().filter(|&b| b == b'\\' || b == b'/').count();
+    if slash_count == 0 {
+        return None;
+    }
+    if slash_count == 1 {
+        Some(format!(r"\\{body}\"))
+    } else {
+        Some(format!(r"\\{body}"))
+    }
+}
+
+/// Expands ONLY OS-known installation path tokens (`%ProgramFiles%`, `%ProgramFiles(x86)%`,
+/// `%SystemRoot%`, `%WinDir%`) inside an unexpanded service `ImagePath` string, rejecting
+/// unknown environment tokens so untrusted process env vars cannot redirect DLL resolution.
+#[must_use]
+pub fn expand_windows_trusted_service_path(
+    raw: &str,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    system_root: Option<&str>,
+) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rem = raw;
+    while let Some(open) = rem.find('%') {
+        out.push_str(rem.get(..open)?);
+        let after_open = rem.get(open.saturating_add(1)..)?;
+        let close = after_open.find('%')?;
+        let token = after_open.get(..close)?;
+        let replacement = if token.eq_ignore_ascii_case("ProgramFiles") {
+            program_files?
+        } else if token.eq_ignore_ascii_case("ProgramFiles(x86)") {
+            program_files_x86?
+        } else if token.eq_ignore_ascii_case("SystemRoot") || token.eq_ignore_ascii_case("WinDir") {
+            system_root?
+        } else {
+            return None;
+        };
+        out.push_str(replacement.trim_end_matches(['\\', '/']));
+        rem = after_open.get(close.saturating_add(1)..)?;
+    }
+    out.push_str(rem);
+    Some(out)
+}
+
+/// Extracts the parent directory from a Windows service `ImagePath` registry command line
+/// (accepting only absolute drive-rooted paths).
+#[must_use]
+pub fn parse_windows_service_image_dir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let exe_path = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        trimmed.get(..idx.saturating_add(4))?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let bytes = exe_path.as_bytes();
+    let is_abs_drive = bytes.len() >= 3
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'));
+    if !is_abs_drive {
+        return None;
+    }
+    let split = exe_path.rfind(['\\', '/'])?;
+    let dir = exe_path.get(..split)?;
+    normalize_windows_cwd(dir)
+}
+
+/// Returns `true` for Windows shell/compositor/Baro executables excluded from foreground `PresentMon` tracking.
+#[must_use]
+pub fn is_windows_shell_or_system_overlay_exe(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "" | "explorer.exe"
+            | "dwm.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "baro-gui.exe"
+            | "baro.exe"
+            | "barod.exe"
+    )
+}
+
+/// Validates and constructs [`FrameMetrics`] from `PresentMon` v2 dynamic query doubles.
+///
+/// Withholds incomplete samples rather than fabricating `0.0` GPU busy (which triggers false
+/// CPU-side stall alarms) or relabeling average FPS as 1% low FPS.
+#[must_use]
+pub fn resolve_windows_frame_metrics(
+    frametime_ms: f64,
+    gpu_busy_ms: f64,
+    one_pct_low_fps: f64,
+    p99_frametime_ms: f64,
+    target_name: &str,
+) -> Option<FrameMetrics> {
+    const MIN_FRAMETIME_MS: f64 = 0.01;
+    const MAX_FRAMETIME_MS: f64 = 10_000.0;
+    const MIN_FPS: f64 = 0.01;
+    const MAX_FPS: f64 = 100_000.0;
+
+    if !frametime_ms.is_finite() || !(MIN_FRAMETIME_MS..=MAX_FRAMETIME_MS).contains(&frametime_ms) {
+        return None;
+    }
+    if !gpu_busy_ms.is_finite() || !(0.0..=MAX_FRAMETIME_MS).contains(&gpu_busy_ms) {
+        return None;
+    }
+    let clean_one_pct = if one_pct_low_fps.is_finite() && one_pct_low_fps >= MIN_FPS {
+        one_pct_low_fps.min(MAX_FPS)
+    } else if p99_frametime_ms.is_finite()
+        && (MIN_FRAMETIME_MS..=MAX_FRAMETIME_MS).contains(&p99_frametime_ms)
+    {
+        (1_000.0 / p99_frametime_ms).min(MAX_FPS)
+    } else {
+        return None;
+    };
+    let label = target_name.trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some(FrameMetrics {
+        frametime_ms: Millis::new(frametime_ms as f32),
+        gpu_busy_ms: Millis::new(gpu_busy_ms as f32),
+        one_pct_low_fps: NonNegF32::new(clean_one_pct as f32),
+        target_name: label.to_owned(),
+    })
+}
+
+/// Selects the active displayed swap chain from multi-chain `PresentMon` dynamic query results.
+///
+/// Order-independent and transitive: finds the global maximum `displayed_fps` first, keeps chains
+/// within `0.5 FPS` of that fixed maximum (requiring `> 0 FPS` whenever any chain is displayed),
+/// and picks the chain with the largest GPU work (tie-breaking by highest FPS then shortest frametime).
+#[must_use]
+pub fn select_windows_presentmon_chain(chains: &[(f64, FrameMetrics)]) -> Option<FrameMetrics> {
+    let clean_fps = |v: f64| -> f64 { if v.is_finite() && v > 0.0 { v } else { 0.0 } };
+    let max_disp = chains
+        .iter()
+        .map(|(d, _)| clean_fps(*d))
+        .fold(0.0_f64, f64::max);
+
+    let mut best: Option<(f64, &FrameMetrics)> = None;
+    for (raw_disp, metrics) in chains {
+        let disp = clean_fps(*raw_disp);
+        if max_disp > 0.0 && (disp <= 0.0 || disp < max_disp - 0.5) {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_disp, best_m)) => {
+                let g_cmp = metrics
+                    .gpu_busy_ms
+                    .value()
+                    .total_cmp(&best_m.gpu_busy_ms.value());
+                match g_cmp {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => match disp.total_cmp(&best_disp) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => {
+                            metrics.frametime_ms.value() < best_m.frametime_ms.value()
+                        }
+                    },
+                }
+            }
+        };
+        if replace {
+            best = Some((disp, metrics));
+        }
+    }
+    best.map(|(_, m)| m.clone())
 }

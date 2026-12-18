@@ -701,31 +701,7 @@ fn render_subsystems(
             p.primary_some().value()
         ))
     );
-    let mem_ctx = if eval.effective_lens == Lens::Agents {
-        if let Some(comp) = snap.memory.compressed {
-            format!(
-                "Used {:.0}%  Comp {}  Swap {}",
-                snap.memory.used_pct.value(),
-                comp.format_compact(),
-                snap.memory.swap_used.format_compact()
-            )
-        } else {
-            format!(
-                "Used {:.0}%  Anon {}  Swap {}",
-                snap.memory.used_pct.value(),
-                snap.memory.active_anon.format_compact(),
-                snap.memory.swap_used.format_compact()
-            )
-        }
-    } else {
-        format!(
-            "Used {:.0}%  Anon {}  Cache {}  Swap {}",
-            snap.memory.used_pct.value(),
-            snap.memory.active_anon.format_compact(),
-            snap.memory.cache.format_compact(),
-            snap.memory.swap_used.format_compact()
-        )
-    };
+    let mem_ctx = format_memory_context(&snap.memory, eval.effective_lens);
 
     let cpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.cpu.total_pct.value()
@@ -765,6 +741,54 @@ fn render_subsystems(
     append_io_net_rows(&mut lines, state, snap, eval, active_idx, is_full, palette);
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn format_memory_context(mem: &baro_core::types::MemoryMetrics, lens: Lens) -> String {
+    let anon_unavailable =
+        mem.active_anon.as_u64() == 0 && mem.cache.as_u64() == 0 && mem.total.as_u64() > 0;
+    let used_bytes =
+        baro_core::types::Bytes(mem.total.as_u64().saturating_sub(mem.available.as_u64()));
+
+    if lens == Lens::Agents {
+        if let Some(comp) = mem.compressed {
+            format!(
+                "Used {:.0}%  Comp {}  Swap {}",
+                mem.used_pct.value(),
+                comp.format_compact(),
+                mem.swap_used.format_compact()
+            )
+        } else if anon_unavailable {
+            format!(
+                "Used {:.0}% ({})  Swap {}",
+                mem.used_pct.value(),
+                used_bytes.format_compact(),
+                mem.swap_used.format_compact()
+            )
+        } else {
+            format!(
+                "Used {:.0}%  Anon {}  Swap {}",
+                mem.used_pct.value(),
+                mem.active_anon.format_compact(),
+                mem.swap_used.format_compact()
+            )
+        }
+    } else if anon_unavailable {
+        format!(
+            "Used {:.0}% ({}/{})  Swap {}",
+            mem.used_pct.value(),
+            used_bytes.format_compact(),
+            mem.total.format_compact(),
+            mem.swap_used.format_compact()
+        )
+    } else {
+        format!(
+            "Used {:.0}%  Anon {}  Cache {}  Swap {}",
+            mem.used_pct.value(),
+            mem.active_anon.format_compact(),
+            mem.cache.format_compact(),
+            mem.swap_used.format_compact()
+        )
+    }
 }
 
 fn append_frametime_row(

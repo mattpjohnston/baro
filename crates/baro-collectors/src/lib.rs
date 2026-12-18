@@ -7,6 +7,10 @@ pub mod macos;
 #[cfg(target_os = "macos")]
 mod macos_sys;
 pub mod parsers;
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "windows")]
+mod windows_sys;
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::types::SystemSnapshot;
@@ -18,6 +22,8 @@ pub struct NativeCollector {
     inner: linux::LinuxCollector,
     #[cfg(target_os = "macos")]
     inner: macos::MacosCollector,
+    #[cfg(target_os = "windows")]
+    inner: windows::WindowsCollector,
 }
 
 const _: fn() = || {
@@ -34,6 +40,8 @@ impl NativeCollector {
             inner: linux::LinuxCollector::new(),
             #[cfg(target_os = "macos")]
             inner: macos::MacosCollector::new(),
+            #[cfg(target_os = "windows")]
+            inner: windows::WindowsCollector::new(),
         }
     }
 }
@@ -46,14 +54,14 @@ impl Default for NativeCollector {
 
 impl Collector for NativeCollector {
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             self.inner.collect()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             Err(CollectError::Unsupported(String::from(
-                "native collector for this OS is scheduled for M4; run with --demo",
+                "native collector is not implemented for this OS; run with --demo",
             )))
         }
     }

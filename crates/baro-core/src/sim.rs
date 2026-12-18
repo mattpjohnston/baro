@@ -99,6 +99,7 @@ impl SimCollector {
                 os_name: String::from("Linux"),
                 hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT"),
                 uptime_secs: 14 * 86_400 + 3 * 3_600 + tick,
+                logical_cores: 16,
             },
             cpu: CpuMetrics {
                 total_pct: cpu_total,
@@ -172,6 +173,7 @@ impl SimCollector {
                 os_name: String::from("macOS"),
                 hardware_summary: String::from("Apple M4 Max (16C / 40G)"),
                 uptime_secs: 6 * 86_400 + 14 * 3_600 + tick,
+                logical_cores: 16,
             },
             cpu: CpuMetrics {
                 total_pct: cpu_total,
@@ -242,6 +244,7 @@ impl SimCollector {
                 os_name: String::from("Windows"),
                 hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super"),
                 uptime_secs: 4 * 3_600 + 22 * 60 + tick,
+                logical_cores: 16,
             },
             cpu: CpuMetrics {
                 total_pct: cpu_total,

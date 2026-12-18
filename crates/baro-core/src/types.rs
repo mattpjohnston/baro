@@ -523,6 +523,8 @@ pub struct HostInfo {
     pub os_name: String,
     pub hardware_summary: String,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub logical_cores: u32,
 }
 
 /// Aggregate and per-core CPU telemetry.
