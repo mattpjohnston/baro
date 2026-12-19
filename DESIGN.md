@@ -80,7 +80,7 @@ Baro borrows core UX principles from Superlogical and Rex while retaining its ow
    - **Active** — meaningful ongoing CPU, GPU or I/O activity.
    - **Background** — lighter activity that may still consume resources.
    Keep selection attached to the workload. Update values immediately and wait for a meaningful, sustained change before moving a row. Preserve column positions, alert space and action targets as numbers change and warnings come and go.
-5. **Agent-aware process grouping.** Group process trees using parental ancestry and generic session metadata (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, or `REX_BLOCK`). Working directory provides context. Container and Job Object grouping are potential extensions. Fourteen spawned child processes can collapse into one readable workload row like `Claude Code · Baro    14 processes`.
+5. **Workload grouping.** Use ancestry, explicit workload labels (`BARO_WORKLOAD`) and available session tags (`TMUX_PANE`, `ZELLIJ_SESSION_NAME` or `REX_BLOCK`) to group related processes. Working directory provides context. Container and Job Object grouping are potential extensions. Fourteen spawned child processes can collapse into one readable workload row like `Claude Code · Baro    14 processes`.
 6. **Consistent actions.** Support keyboard navigation and the GUI command palette (`Cmd/Ctrl+K`). The TUI supports direct keys and a `/` filter. Broader programmatic action control and modal leader chords remain proposals.
 
 ### Cross-host that feels local
@@ -185,7 +185,7 @@ Exercise Healthy, Notice, Pressured, Stalled and recovery, changing digit widths
 
 Use names such as **Codex · Baro** or **Antigravity · Latis** where the project is identifiable. Reserve **QEMU · Windows verification** for an explicitly labelled workload. Preserve the useful end of ambiguous paths. Keep raw identity available and keep duplicate names distinct. A display name never grants control.
 
-As [session support](ARCHITECTURE.md) lands, put task markers on the timeline and delegated workers in the existing inspector. Show whether a relationship was declared, inherited or inferred. Distinguish a provider's status from observed resource use. Offer explicit navigation back to a verified live session. Make redaction previews and offline replay part of sharing an incident. Keep assistant features optional and leave the default workspace free of persistent chat or agent-specific navigation.
+Keep standalone services, games and scheduled jobs in the same workload list as interactive builds. A missing [session link](ARCHITECTURE.md#session-associations) needs no warning or placeholder row. In the inspector, distinguish confirmed absence from unknown attribution and label supported links as declared, inherited or inferred. Show delegated workers there and task markers on the timeline. Keep reported task status distinct from observed resource use. An optional integration may offer a shortcut only when it can verify the exact live target. Make redaction previews and offline replay part of sharing an incident. Keep assistant features optional and leave the default workspace free of persistent chat or agent-specific navigation.
 
 ---
 

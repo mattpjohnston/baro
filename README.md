@@ -1,6 +1,6 @@
 # Baro
 
-**Baro** helps you see what changed on a machine and which workloads were involved. It groups applications, builds, coding agents and their child processes. The native desktop, terminal and command line share the same Rust monitoring engine.
+**Baro** helps you see what changed on a machine and which workloads were involved. It groups applications, services, builds, coding agents and their child processes. Workloads can be monitored without a terminal or agent session. The native desktop, terminal and command line share the same Rust monitoring engine.
 
 | Interface | Start here | Current capabilities |
 | --- | --- | --- |
@@ -78,7 +78,7 @@ Direct `barod --tick-ms` and `--history-frames` arguments override the saved val
 
 ## Planned workflows
 
-Alpha 2 adds a fleet overview, remote diagnostics, portable settings backups, session queries, scoped events and redacted incident reports. Beta 1 adds optional settings sync, alerts, Rex navigation, capacity advice and an optional read-only MCP adapter. Beta 2 compares repeated runs and delegated work across hosts. Local monitoring stays usable offline without a model. Version 1.0 adds separately authorized local and remote process controls. The [roadmap](PLAN.md#later-releases) covers the desktop, terminal and command-line workflows for each.
+Alpha 2 adds a fleet overview, remote diagnostics, portable settings backups, workload queries with optional session filters, scoped events and redacted incident reports. Beta 1 lets terminals, IDEs and automation tools associate workloads with sessions through a [shared interface](ARCHITECTURE.md#session-associations). It also adds optional settings sync, alerts, capacity advice and an optional read-only MCP adapter. Beta 2 compares repeated runs and delegated work across hosts. Local monitoring stays usable offline without a model. Version 1.0 adds separately authorized local and remote process controls. The [roadmap](PLAN.md#later-releases) covers the desktop, terminal and command-line workflows for each.
 
 ## Platform support
 
