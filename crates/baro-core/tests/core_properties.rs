@@ -390,7 +390,7 @@ fn lens_resolves_agents_without_desktop_vram_hijack_and_ranks_stalls_first() {
     desktop.storage.psi = Some(PsiMetric::new(Percent::new(30.0), Percent::new(0.0)));
     desktop.processes.clear();
     let d_eval = evaluate(&desktop, Lens::Auto);
-    assert_eq!(d_eval.effective_lens, Lens::Auto);
+    assert_eq!(d_eval.effective_lens, Lens::General);
     assert_eq!(d_eval.health, HealthState::Pressured);
 
     // Pressured memory must not hide a Stalled storage subsystem.
@@ -547,7 +547,7 @@ fn single_session_stays_auto_and_irq_contention_titles_clean() {
         },
     ];
     let one_pane = evaluate(&base, Lens::Auto);
-    assert_eq!(one_pane.effective_lens, Lens::Auto);
+    assert_eq!(one_pane.effective_lens, Lens::General);
 
     // Distinct session tags engage Agents lens.
     if let Some(p1) = base.processes.get_mut(1) {

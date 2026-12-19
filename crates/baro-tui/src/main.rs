@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod history;
+mod lenses;
+
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -15,18 +20,25 @@ use ratatui::backend::CrosstermBackend;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{Collector, HostSource, LocalHostSource};
-use baro_core::hosts::{Endpoint, HostEntry, PeerStatus};
+use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
+use baro_core::profiles::LensBook;
+use baro_core::settings::DaemonSettings;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 use baro_tui::app::{AppState, LoopAction};
+use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
+use baro_tui::lens_manager::{LensCommand, LensEvent};
+use baro_tui::settings::{ActiveDaemonState, SettingsCommand, SettingsEvent};
 use baro_tui::theme::{ThemeKind, ThemePalette, load_ghostty_theme_file};
 use baro_tui::ui;
 use barod::client::{
     MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
-    ensure_local_daemon, fetch_latest_snapshot, load_host_registry, probe_endpoints,
-    resolve_target_endpoints, save_host_registry, stop_local_daemon,
+    ensure_local_daemon, fetch_latest_snapshot, load_host_registry, load_lenses, probe_endpoints,
+    resolve_target_endpoints, stop_local_daemon,
 };
+use barod::preferences::{HostEdit, edit_hosts, save_host, save_lens};
 use barod::server::{default_socket_path, default_tcp_addr};
+use barod::settings as daemon_settings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum CliScenario {
@@ -46,12 +58,24 @@ impl From<CliScenario> for SimScenario {
     }
 }
 
+fn demo_history(scenario: CliScenario) -> (SimCollector, Vec<SystemSnapshot>) {
+    let mut sim = SimCollector::with_scenario(7, scenario.into());
+    let history = sim.preseed_history(120);
+    (sim, history)
+}
+
 #[derive(Debug, Parser)]
-#[command(name = "baro", about = "Calm system & workload monitor")]
+#[command(
+    version,
+    name = "baro",
+    about = "Calm system & workload monitor",
+    after_help = "Getting started\n  baro                     Open live telemetry. Press ? for keys or q to quit.\n  baro --demo              Try sample data. Press c to investigate a peak.\n  baro history --demo --peak --json     Replay the example in a script.\n  baro-gui                 Open the desktop app.",
+    args_conflicts_with_subcommands = true
+)]
 // REASON(2026-12-10): Clap CLI long flags mirror independent command-line switches rather than internal state.
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
-    /// Subcommand for host registry or local daemon control.
+    /// Inspect recorded samples or manage lenses, hosts and the local daemon.
     #[command(subcommand)]
     command: Option<Command>,
 
@@ -102,6 +126,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List retained local samples or compare two samples with the Default lens.
+    History(history::HistoryArgs),
+    /// Manage saved workload lenses.
+    Lenses {
+        #[command(subcommand)]
+        action: lenses::LensAction,
+    },
     /// Manage saved remote hosts in `hosts.json`.
     Hosts {
         #[command(subcommand)]
@@ -141,7 +172,7 @@ enum ServerAction {
     },
     /// Probe the local `barod` daemon status.
     Status {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tcp")]
         socket: Option<PathBuf>,
         #[arg(long)]
         tcp: Option<String>,
@@ -150,6 +181,51 @@ enum ServerAction {
     Stop {
         #[arg(long)]
         socket: Option<PathBuf>,
+    },
+    /// Inspect, change, or reset persistent local `barod` settings.
+    Config {
+        #[command(subcommand)]
+        action: ServerConfigAction,
+    },
+    /// Explicitly restart the local `barod` daemon to apply saved settings (clears buffered history).
+    Restart {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerConfigAction {
+    /// Show saved and active local `barod` settings.
+    Show {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save persistent local `barod` settings without restarting the daemon.
+    #[command(group(
+        ArgGroup::new("settings_update")
+            .required(true)
+            .multiple(true)
+            .args(["tick_ms", "history_frames"])
+    ))]
+    Set {
+        /// Sampling interval in milliseconds (minimum 50).
+        #[arg(long)]
+        tick_ms: Option<u64>,
+        /// Number of history frames buffered in memory (minimum 1).
+        #[arg(long)]
+        history_frames: Option<usize>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset persistent local `barod` settings to defaults without restarting the daemon.
+    Reset {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -173,12 +249,14 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
-    if let Some(cmd) = &cli.command {
+    if let Some(cmd) = cli.command.take() {
         match cmd {
-            Command::Hosts { action } => return handle_hosts_cmd(action),
-            Command::Server { action } => return handle_server_cmd(action),
+            Command::History(args) => return history::run(&args),
+            Command::Lenses { action } => return Ok(lenses::run(action)?),
+            Command::Hosts { action } => return handle_hosts_cmd(&action),
+            Command::Server { action } => return handle_server_cmd(&action),
         }
     }
 
@@ -199,8 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cli.demo {
-        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
-        let preseed = sim.preseed_history(120);
+        let (sim, preseed) = demo_history(cli.demo_scenario);
         if cli.once {
             if let Some(last) = preseed.last() {
                 emit_once(last, cli.json)?;
@@ -210,7 +287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let host_id = preseed
             .last()
             .map_or_else(HostId::localhost, |s| s.host.id.clone());
-        let state = AppState::with_history(preseed, palette);
+        let state = AppState::with_history(preseed, palette).with_demo_mode(true);
         return run_tui(
             LocalHostSource::new(host_id, sim),
             state,
@@ -234,11 +311,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Error>> {
     let reg_path = default_hosts_registry_path();
-    let mut registry = load_host_registry(&reg_path)?;
     let mut out = io::stdout().lock();
 
     match action {
         HostsAction::List => {
+            let registry = load_host_registry(&reg_path)?;
             if registry.list().is_empty() {
                 writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
                 return Ok(());
@@ -255,16 +332,16 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
             icon,
         } => {
             let host_id = HostId::new(label)?;
-            let mut parsed = Vec::with_capacity(endpoints.len());
-            for raw in endpoints {
-                parsed.push(Endpoint::parse(raw)?);
-            }
-            registry.upsert(HostEntry {
-                label: host_id.clone(),
-                endpoints: parsed,
-                icon: icon.clone(),
-            });
-            save_host_registry(&reg_path, &registry)?;
+            edit_hosts(|registry| {
+                Ok(HostEdit::Save {
+                    original: registry
+                        .get(host_id.as_str())
+                        .map(|HostEntry { label, .. }| label.as_str().to_owned()),
+                    label: host_id.as_str().to_owned(),
+                    endpoints: endpoints.clone(),
+                    icon: icon.clone(),
+                })
+            })?;
             writeln!(
                 out,
                 "Saved host {} -> {}",
@@ -274,14 +351,13 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
             Ok(())
         }
         HostsAction::Remove { label } => {
-            if !registry.remove(label) {
-                return Err(format!("host `{label}` not found").into());
-            }
-            save_host_registry(&reg_path, &registry)?;
+            edit_hosts(|_| Ok(HostEdit::Remove(label.clone())))?;
             writeln!(out, "Removed host {label}")?;
             Ok(())
         }
-        HostsAction::Check { target } => check_hosts(target.as_deref(), &registry, &mut out),
+        HostsAction::Check { target } => {
+            check_hosts(target.as_deref(), &load_host_registry(&reg_path)?, &mut out)
+        }
     }
 }
 
@@ -391,7 +467,148 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             writeln!(out, "Stopped barod (pid {pid})")?;
             Ok(())
         }
+        ServerAction::Config { action } => handle_server_config_cmd(action, &mut out),
+        ServerAction::Restart { json } => handle_server_restart_cmd(*json, &mut out),
     }
+}
+
+fn daemon_settings_json(settings: DaemonSettings) -> serde_json::Value {
+    serde_json::json!({
+        "tick_ms": settings.tick_ms(),
+        "history_frames": settings.history_frames(),
+        "estimated_retention_ms": settings.retention_ms(),
+    })
+}
+
+fn emit_server_config_report(
+    out: &mut io::StdoutLock<'_>,
+    path: &Path,
+    saved: DaemonSettings,
+    active: &io::Result<DaemonSettings>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let restart_required = active.as_ref().is_ok_and(|live| *live != saved);
+    if json {
+        let (active_json, daemon_running, daemon_error) = match active {
+            Ok(live) => (daemon_settings_json(*live), true, serde_json::Value::Null),
+            Err(err) => (
+                serde_json::Value::Null,
+                false,
+                serde_json::Value::String(err.to_string()),
+            ),
+        };
+        let payload = serde_json::json!({
+            "target": "local",
+            "config_path": path.display().to_string(),
+            "saved": daemon_settings_json(saved),
+            "active": active_json,
+            "daemon_running": daemon_running,
+            "daemon_error": daemon_error,
+            "restart_required": restart_required,
+        });
+        serde_json::to_writer_pretty(&mut *out, &payload)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    writeln!(out, "Target: local daemon")?;
+    writeln!(out, "Config: {}", path.display())?;
+    writeln!(
+        out,
+        "Saved:  {} ms interval, {} frames (estimated retention {})",
+        saved.tick_ms(),
+        saved.history_frames(),
+        saved.retention_label()
+    )?;
+    if let Ok(live) = active {
+        writeln!(
+            out,
+            "Active: {} ms interval, {} frames (estimated retention {})",
+            live.tick_ms(),
+            live.history_frames(),
+            live.retention_label()
+        )?;
+        if restart_required {
+            writeln!(
+                out,
+                "Status: restart required to apply saved settings (run `baro server restart`; discards buffered history)"
+            )?;
+        } else {
+            writeln!(out, "Status: up to date (active matches saved)")?;
+        }
+    } else {
+        writeln!(out, "Active: offline")?;
+        writeln!(
+            out,
+            "Status: daemon offline (saved settings apply on next `baro server start`)"
+        )?;
+    }
+    Ok(())
+}
+
+fn handle_server_config_cmd(
+    action: &ServerConfigAction,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = daemon_settings::default_path();
+    let expected = daemon_settings::load(&path)?;
+    match action {
+        ServerConfigAction::Show { json } => {
+            let active = daemon_settings::active();
+            emit_server_config_report(out, &path, expected, &active, *json)
+        }
+        ServerConfigAction::Set {
+            tick_ms,
+            history_frames,
+            json,
+        } => {
+            let updated = DaemonSettings::new(
+                tick_ms.unwrap_or(expected.tick_ms()),
+                history_frames.unwrap_or(expected.history_frames()),
+            )?;
+            daemon_settings::save(&path, expected, updated)?;
+            let active = daemon_settings::active();
+            emit_server_config_report(out, &path, updated, &active, *json)
+        }
+        ServerConfigAction::Reset { json } => {
+            let updated = DaemonSettings::default();
+            daemon_settings::save(&path, expected, updated)?;
+            let active = daemon_settings::active();
+            emit_server_config_report(out, &path, updated, &active, *json)
+        }
+    }
+}
+
+fn handle_server_restart_cmd(
+    json: bool,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = daemon_settings::default_path();
+    let saved = daemon_settings::load(&path)?;
+    let active = daemon_settings::restart(saved)?;
+    if json {
+        let payload = serde_json::json!({
+            "target": "local",
+            "config_path": path.display().to_string(),
+            "restarted": true,
+            "history_discarded": true,
+            "saved": daemon_settings_json(saved),
+            "active": daemon_settings_json(active),
+            "daemon_running": true,
+            "restart_required": false,
+        });
+        serde_json::to_writer_pretty(&mut *out, &payload)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Restarted local barod (buffered history cleared): {} ms interval, {} frames (estimated retention {})",
+        active.tick_ms(),
+        active.history_frames(),
+        active.retention_label()
+    )?;
+    Ok(())
 }
 
 fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::error::Error>> {
@@ -436,7 +653,7 @@ fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std
         });
     }
 
-    let state = AppState::with_peers(initial_slots, active_idx, palette);
+    let state = AppState::with_peers(initial_slots, active_idx, palette).with_demo_mode(true);
     let manager = MultiHostManager::start(peer_specs);
     run_tui_multi(&manager, state)
 }
@@ -482,12 +699,404 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+struct SettingsWorker {
+    cmd_tx: mpsc::Sender<SettingsCommand>,
+    ev_rx: mpsc::Receiver<SettingsEvent>,
+}
+
+impl SettingsWorker {
+    fn spawn() -> io::Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SettingsCommand>();
+        let (ev_tx, ev_rx) = mpsc::channel::<SettingsEvent>();
+        thread::Builder::new()
+            .name(String::from("baro-tui-settings"))
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let event = execute_settings_command(cmd);
+                    if ev_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { cmd_tx, ev_rx })
+    }
+}
+
+fn probe_active_daemon() -> ActiveDaemonState {
+    match daemon_settings::active() {
+        Ok(settings) => ActiveDaemonState::Running(settings),
+        Err(err) => ActiveDaemonState::Offline(err.to_string()),
+    }
+}
+
+fn execute_settings_command(cmd: SettingsCommand) -> SettingsEvent {
+    let path = daemon_settings::default_path();
+    match cmd {
+        SettingsCommand::Refresh { overwrite_draft } => SettingsEvent::Refreshed {
+            saved: daemon_settings::load(&path).map_err(|e| e.to_string()),
+            active: probe_active_daemon(),
+            overwrite_draft,
+        },
+        SettingsCommand::Save { expected, updated } => {
+            match daemon_settings::save(&path, expected, updated) {
+                Ok(()) => SettingsEvent::Saved {
+                    saved: updated,
+                    active: probe_active_daemon(),
+                },
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    SettingsEvent::SaveConflict {
+                        message: err.to_string(),
+                        latest_saved: daemon_settings::load(&path).map_err(|e| e.to_string()),
+                        active: probe_active_daemon(),
+                    }
+                }
+                Err(err) => SettingsEvent::SaveFailed(err.to_string()),
+            }
+        }
+        SettingsCommand::Restart { expected } => match daemon_settings::restart(expected) {
+            Ok(active) => SettingsEvent::Restarted { active },
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => SettingsEvent::RestartConflict {
+                message: err.to_string(),
+                latest_saved: daemon_settings::load(&path).map_err(|e| e.to_string()),
+                active: probe_active_daemon(),
+            },
+            Err(err) => SettingsEvent::RestartFailed {
+                message: err.to_string(),
+                active: probe_active_daemon(),
+            },
+        },
+    }
+}
+
+fn pump_settings_worker(state: &mut AppState, worker: Option<&SettingsWorker>) -> bool {
+    let Some(worker) = worker else {
+        let _ = state.take_settings_command();
+        return false;
+    };
+    if let Some(cmd) = state.take_settings_command() {
+        let _ = worker.cmd_tx.send(cmd);
+    }
+    let mut changed = false;
+    while let Ok(event) = worker.ev_rx.try_recv() {
+        state.apply_settings_event(event);
+        changed = true;
+    }
+    changed
+}
+
+enum PrefsCommand {
+    Lens(LensCommand),
+    Host(HostCommand),
+}
+
+enum PrefsEvent {
+    Lens(LensEvent),
+    Host(HostEvent),
+}
+
+struct PrefsWorker {
+    cmd_tx: mpsc::Sender<PrefsCommand>,
+    ev_rx: mpsc::Receiver<PrefsEvent>,
+}
+
+struct PrefsWatchState {
+    lenses: Option<LensBook>,
+    lenses_err: Option<String>,
+    hosts: Option<HostRegistry>,
+    hosts_err: Option<String>,
+}
+
+impl PrefsWorker {
+    fn spawn(initial_lenses: LensBook, initial_hosts: HostRegistry) -> io::Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<PrefsCommand>();
+        let (ev_tx, ev_rx) = mpsc::channel::<PrefsEvent>();
+        thread::Builder::new()
+            .name(String::from("baro-tui-prefs"))
+            .spawn(move || {
+                let mut watch = PrefsWatchState {
+                    lenses: Some(initial_lenses),
+                    lenses_err: None,
+                    hosts: Some(initial_hosts),
+                    hosts_err: None,
+                };
+                loop {
+                    match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(cmd) => {
+                            if !execute_prefs_command(cmd, &mut watch, &ev_tx) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !poll_external_prefs(&mut watch, &ev_tx) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        Ok(Self { cmd_tx, ev_rx })
+    }
+}
+
+fn execute_prefs_command(
+    cmd: PrefsCommand,
+    watch: &mut PrefsWatchState,
+    ev_tx: &mpsc::Sender<PrefsEvent>,
+) -> bool {
+    match cmd {
+        PrefsCommand::Lens(lens_cmd) => {
+            let ev = execute_lens_command(lens_cmd, watch);
+            ev_tx.send(PrefsEvent::Lens(ev)).is_ok()
+        }
+        PrefsCommand::Host(HostCommand::Probe {
+            probe_id,
+            target,
+            endpoints,
+        }) => {
+            let tx = ev_tx.clone();
+            let worker_target = target.clone();
+            let spawned = thread::Builder::new()
+                .name(String::from("baro-tui-probe"))
+                .spawn(move || {
+                    let result = probe_endpoints(&endpoints)
+                        .map(|probe| HostProbeSummary {
+                            transport: probe.transport,
+                            rtt_ms: probe.rtt_ms,
+                            history_len: probe.history_len,
+                            history_capacity: probe.history_capacity,
+                        })
+                        .map_err(|err| err.to_string());
+                    let _ = tx.send(PrefsEvent::Host(HostEvent::Probed {
+                        probe_id,
+                        target: worker_target,
+                        result,
+                    }));
+                });
+            if let Err(err) = spawned {
+                return ev_tx
+                    .send(PrefsEvent::Host(HostEvent::Probed {
+                        probe_id,
+                        target,
+                        result: Err(format!("could not spawn probe thread: {err}")),
+                    }))
+                    .is_ok();
+            }
+            true
+        }
+        PrefsCommand::Host(host_cmd) => {
+            let ev = execute_host_command(host_cmd, watch);
+            ev_tx.send(PrefsEvent::Host(ev)).is_ok()
+        }
+    }
+}
+
+fn execute_lens_command(cmd: LensCommand, watch: &mut PrefsWatchState) -> LensEvent {
+    match cmd {
+        LensCommand::Reload => match load_lenses() {
+            Ok(book) => {
+                watch.lenses = Some(book.clone());
+                watch.lenses_err = None;
+                LensEvent::Reloaded(Ok(book))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                watch.lenses_err = Some(msg.clone());
+                LensEvent::Reloaded(Err(msg))
+            }
+        },
+        LensCommand::Save {
+            expected,
+            edit,
+            intent,
+        } => match save_lens(&expected, *edit) {
+            Ok(book) => {
+                watch.lenses = Some(book.clone());
+                watch.lenses_err = None;
+                LensEvent::Saved { book, intent }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let latest = load_lenses().map_err(|e| e.to_string());
+                match &latest {
+                    Ok(book) => {
+                        watch.lenses = Some(book.clone());
+                        watch.lenses_err = None;
+                    }
+                    Err(e) => watch.lenses_err = Some(e.clone()),
+                }
+                LensEvent::SaveConflict {
+                    message: err.to_string(),
+                    latest,
+                }
+            }
+            Err(err) => LensEvent::SaveFailed(err.to_string()),
+        },
+    }
+}
+
+fn execute_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEvent {
+    let path = default_hosts_registry_path();
+    match cmd {
+        HostCommand::Reload => match load_host_registry(&path) {
+            Ok(reg) => {
+                watch.hosts = Some(reg.clone());
+                watch.hosts_err = None;
+                HostEvent::Reloaded(Ok(reg))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                watch.hosts_err = Some(msg.clone());
+                HostEvent::Reloaded(Err(msg))
+            }
+        },
+        HostCommand::Save {
+            expected,
+            edit,
+            focus_label,
+        } => {
+            let summary = match &edit {
+                HostEdit::Save {
+                    original: None,
+                    label,
+                    ..
+                } => format!("Added host '{label}'."),
+                HostEdit::Save {
+                    original: Some(_),
+                    label,
+                    ..
+                } => format!("Saved host '{label}'."),
+                HostEdit::Remove(label) => format!("Removed host '{label}'."),
+            };
+            match save_host(&expected, edit) {
+                Ok(registry) => {
+                    watch.hosts = Some(registry.clone());
+                    watch.hosts_err = None;
+                    HostEvent::Saved {
+                        registry,
+                        focus_label,
+                        summary,
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let latest = load_host_registry(&path).map_err(|e| e.to_string());
+                    match &latest {
+                        Ok(reg) => {
+                            watch.hosts = Some(reg.clone());
+                            watch.hosts_err = None;
+                        }
+                        Err(e) => watch.hosts_err = Some(e.clone()),
+                    }
+                    HostEvent::SaveConflict {
+                        message: err.to_string(),
+                        latest,
+                    }
+                }
+                Err(err) => HostEvent::SaveFailed(err.to_string()),
+            }
+        }
+        HostCommand::Probe {
+            probe_id, target, ..
+        } => HostEvent::Probed {
+            probe_id,
+            target,
+            result: Err(String::from("probe dispatched separately")),
+        },
+    }
+}
+
+fn poll_external_prefs(watch: &mut PrefsWatchState, ev_tx: &mpsc::Sender<PrefsEvent>) -> bool {
+    match load_lenses() {
+        Ok(book) => {
+            if watch.lenses.as_ref() != Some(&book) || watch.lenses_err.is_some() {
+                watch.lenses = Some(book.clone());
+                watch.lenses_err = None;
+                if ev_tx
+                    .send(PrefsEvent::Lens(LensEvent::ExternalUpdated(Ok(book))))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if watch.lenses_err.as_deref() != Some(msg.as_str()) {
+                watch.lenses_err = Some(msg.clone());
+                if ev_tx
+                    .send(PrefsEvent::Lens(LensEvent::ExternalUpdated(Err(msg))))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let hosts_path = default_hosts_registry_path();
+    match load_host_registry(&hosts_path) {
+        Ok(reg) => {
+            if watch.hosts.as_ref() != Some(&reg) || watch.hosts_err.is_some() {
+                watch.hosts = Some(reg.clone());
+                watch.hosts_err = None;
+                if ev_tx
+                    .send(PrefsEvent::Host(HostEvent::ExternalUpdated(Ok(reg))))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if watch.hosts_err.as_deref() != Some(msg.as_str()) {
+                watch.hosts_err = Some(msg.clone());
+                if ev_tx
+                    .send(PrefsEvent::Host(HostEvent::ExternalUpdated(Err(msg))))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn pump_prefs_worker(state: &mut AppState, worker: &PrefsWorker) -> bool {
+    while let Some(cmd) = state.take_lens_command() {
+        let _ = worker.cmd_tx.send(PrefsCommand::Lens(cmd));
+    }
+    while let Some(cmd) = state.take_host_command() {
+        let _ = worker.cmd_tx.send(PrefsCommand::Host(cmd));
+    }
+    let mut changed = false;
+    while let Ok(event) = worker.ev_rx.try_recv() {
+        match event {
+            PrefsEvent::Lens(ev) => state.apply_lens_event(&ev),
+            PrefsEvent::Host(ev) => state.apply_host_event(ev),
+        }
+        changed = true;
+    }
+    changed
+}
+
 fn run_tui(
     mut source: impl HostSource,
     mut state: AppState,
     tick_ms: u64,
     fast_first_delta: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let initial_lenses = load_lenses()?;
+    let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
+    state = state
+        .with_lenses(initial_lenses.clone())
+        .with_host_registry(initial_hosts.clone());
+    let worker = if state.settings.demo_mode {
+        None
+    } else {
+        Some(SettingsWorker::spawn()?)
+    };
+    let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -501,17 +1110,32 @@ fn run_tui(
     let mut needs_redraw = true;
 
     loop {
+        if pump_settings_worker(&mut state, worker.as_ref()) {
+            needs_redraw = true;
+        }
+        if pump_prefs_worker(&mut state, &prefs_worker) {
+            needs_redraw = true;
+        }
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
             needs_redraw = false;
         }
 
-        let timeout = next_tick.saturating_duration_since(Instant::now());
+        let mut timeout = next_tick
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        if state.has_pending_background_work() {
+            timeout = timeout.min(Duration::from_millis(50));
+        }
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) => match state.handle_key(key) {
                     LoopAction::Quit => break,
-                    LoopAction::Redraw => needs_redraw = true,
+                    LoopAction::Redraw => {
+                        let _ = pump_settings_worker(&mut state, worker.as_ref());
+                        let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        needs_redraw = true;
+                    }
                     LoopAction::Ignore => {}
                 },
                 Event::Resize(_, _) => needs_redraw = true,
@@ -536,6 +1160,17 @@ fn run_tui_multi(
     manager: &MultiHostManager,
     mut state: AppState,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let initial_lenses = load_lenses()?;
+    let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
+    state = state
+        .with_lenses(initial_lenses.clone())
+        .with_host_registry(initial_hosts.clone());
+    let worker = if state.settings.demo_mode {
+        None
+    } else {
+        Some(SettingsWorker::spawn()?)
+    };
+    let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -549,6 +1184,12 @@ fn run_tui_multi(
             }
             needs_redraw = true;
         }
+        if pump_settings_worker(&mut state, worker.as_ref()) {
+            needs_redraw = true;
+        }
+        if pump_prefs_worker(&mut state, &prefs_worker) {
+            needs_redraw = true;
+        }
 
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
@@ -559,7 +1200,11 @@ fn run_tui_multi(
             match event::read()? {
                 Event::Key(key) => match state.handle_key(key) {
                     LoopAction::Quit => break,
-                    LoopAction::Redraw => needs_redraw = true,
+                    LoopAction::Redraw => {
+                        let _ = pump_settings_worker(&mut state, worker.as_ref());
+                        let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        needs_redraw = true;
+                    }
                     LoopAction::Ignore => {}
                 },
                 Event::Resize(_, _) => needs_redraw = true,

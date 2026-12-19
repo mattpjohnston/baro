@@ -1,0 +1,18 @@
+Baro development build for Apple Silicon Macs
+
+Copy Baro.app to Applications before use. This build has an ad hoc signature
+and no notarization. Gatekeeper may block launch. The desktop requires Metal.
+
+Desktop
+    Open Baro in Finder.
+
+Interactive terminal
+    Run /Applications/Baro.app/Contents/MacOS/baro
+    Press q to quit.
+
+Scripted snapshot
+    Run /Applications/Baro.app/Contents/MacOS/baro --once --json
+
+To replace or remove this build, close the clients. If the daemon is running,
+run /Applications/Baro.app/Contents/MacOS/baro server stop before moving the
+app to Trash. Removing the app leaves user settings in place.

@@ -7,14 +7,16 @@ use unicode_width::UnicodeWidthChar;
 
 use baro_core::history::HistoryStore;
 use baro_core::hosts::{PeerStatus, PeerSummary};
-use baro_core::lens::{EvaluatedView, evaluate_gpu_health, evaluate_subsystems};
+use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health};
+use baro_core::profiles::Metric;
 use baro_core::types::{
     AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts, format_rate,
     format_uptime,
 };
 use baro_core::workloads::StabilizedWorkload;
 
-use crate::app::{AppState, InputMode};
+use crate::app::{AppState, ComparisonNotice, ComparisonState, InputMode};
+use crate::settings::{ActiveDaemonState, PendingSettingsOp, SettingsBannerKind, SettingsField};
 use crate::theme::ThemePalette;
 
 const SPARK_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -29,6 +31,27 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
             Block::default().style(Style::default().bg(palette.bg)),
             area,
         );
+    }
+
+    if state.input_mode == InputMode::LensSwitcher {
+        render_lens_switcher(frame, area, state, palette);
+        return;
+    }
+    if state.input_mode == InputMode::LensManager {
+        crate::ui_manage::render_lens_manager(frame, area, state, palette);
+        return;
+    }
+    if state.input_mode == InputMode::HostManager {
+        crate::ui_manage::render_host_manager(frame, area, state, palette);
+        return;
+    }
+    if state.input_mode == InputMode::Settings {
+        render_settings(frame, area, state, palette);
+        return;
+    }
+    if state.input_mode == InputMode::Help {
+        render_help(frame, area, state, palette);
+        return;
     }
 
     let Some(snap) = state.active_snapshot() else {
@@ -60,27 +83,56 @@ fn render_full(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
+    let auto_reason = state.auto_reason();
+    let notice = if auto_reason.is_none() {
+        state.lens_notice.as_deref()
+    } else {
+        None
+    };
+    let auto_h = u16::from(auto_reason.is_some() || notice.is_some());
     let has_anomaly = eval.anomaly.is_some();
-    let scrub_banner = u16::from(state.is_scrubbed());
-    let ribbon_h = 5 + scrub_banner;
+    let scrub_banner = u16::from(state.is_scrubbed() || state.pinned_baseline_index().is_some());
+    let ribbon_tracks = ribbon_track_count(eval);
+    let ribbon_h = if eval.ribbon && ribbon_tracks > 0 {
+        1 + ribbon_tracks + scrub_banner
+    } else {
+        0
+    };
+    let ribbon_divider = u16::from(ribbon_h > 0);
     let sub_rows = subsystem_line_count(snap, eval, true);
-    let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.inspector_open
-        && state.selected_workload().is_some();
-    let reserved = 1 + 1 + ribbon_h + u16::from(has_anomaly) + 1 + sub_rows + 1 + 1 + 1;
+    let show_inspector = should_show_inspector(state);
+    let base_reserved =
+        1 + auto_h + ribbon_divider + ribbon_h + u16::from(has_anomaly) + 1 + sub_rows + 1 + 1 + 1;
+    let inline_min = if show_inspector && area.width < 112 {
+        4
+    } else {
+        0
+    };
+    let comp_max = area
+        .height
+        .saturating_sub(base_reserved + 4 + inline_min + 1)
+        .min(8);
+    let comp_lines = active_comparison_lines(state, comp_max, area.width, palette);
+    let comp_h = u16::try_from(comp_lines.len()).unwrap_or(0);
+    let comp_rule = u16::from(comp_h > 0);
     let inline_insp_h = if show_inspector && area.width < 112 {
-        area.height.saturating_sub(reserved + 4).min(8)
+        area.height
+            .saturating_sub(base_reserved + comp_rule + comp_h + 4)
+            .min(8)
     } else {
         0
     };
 
     let chunks = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(auto_h),
+        Constraint::Length(ribbon_divider),
         Constraint::Length(ribbon_h),
         Constraint::Length(u16::from(has_anomaly)),
         Constraint::Length(1),
         Constraint::Length(sub_rows),
+        Constraint::Length(comp_rule),
+        Constraint::Length(comp_h),
         Constraint::Length(1),
         Constraint::Min(4),
         Constraint::Length(inline_insp_h),
@@ -88,68 +140,50 @@ fn render_full(
         Constraint::Length(1),
     ])
     .split(area);
+    let slot = |idx| chunks.get(idx).copied().unwrap_or(area);
 
-    let [
-        hdr,
-        r1,
-        ribbon,
-        anom,
-        r2,
-        subs,
-        r3,
-        work_area,
-        insp_area,
-        r4,
-        ftr,
-    ] = [
-        chunks.first().copied().unwrap_or(area),
-        chunks.get(1).copied().unwrap_or(area),
-        chunks.get(2).copied().unwrap_or(area),
-        chunks.get(3).copied().unwrap_or(area),
-        chunks.get(4).copied().unwrap_or(area),
-        chunks.get(5).copied().unwrap_or(area),
-        chunks.get(6).copied().unwrap_or(area),
-        chunks.get(7).copied().unwrap_or(area),
-        chunks.get(8).copied().unwrap_or(area),
-        chunks.get(9).copied().unwrap_or(area),
-        chunks.get(10).copied().unwrap_or(area),
-    ];
-
-    render_header(frame, hdr, state, snap, eval, palette, false);
-    render_hairline(frame, r1, palette);
-    render_pressure_ribbon(frame, ribbon, state, snap, eval, palette);
+    render_header(frame, slot(0), state, snap, eval, palette, false);
+    if let Some(reason) = &auto_reason {
+        render_auto_reason(frame, slot(1), reason, palette);
+    } else if let Some(msg) = notice {
+        render_lens_notice(frame, slot(1), msg, palette);
+    }
+    if ribbon_h > 0 {
+        render_hairline(frame, slot(2), palette);
+        render_pressure_ribbon(frame, slot(3), state, snap, eval, palette);
+    }
     if let Some(anomaly) = &eval.anomaly {
         render_anomaly(
             frame,
-            anom,
+            slot(4),
             anomaly.state,
             &anomaly.title,
             &anomaly.detail,
             palette,
         );
     }
-    render_hairline(frame, r2, palette);
-    render_subsystems(frame, subs, state, snap, eval, palette, true);
-    render_hairline(frame, r3, palette);
-
-    if state.input_mode == InputMode::HostSwitcher {
-        render_host_switcher(frame, work_area, state, palette);
-    } else if show_inspector && area.width >= 112 {
-        let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
-            .split(work_area);
-        let left = cols.first().copied().unwrap_or(work_area);
-        let right = cols.get(1).copied().unwrap_or(work_area);
-        render_workloads(frame, left, state, eval, palette, false);
-        render_inspector(frame, right, state, palette);
-    } else {
-        render_workloads(frame, work_area, state, eval, palette, false);
-        if inline_insp_h > 0 {
-            render_inspector(frame, insp_area, state, palette);
-        }
+    render_hairline(frame, slot(5), palette);
+    render_subsystems(frame, slot(6), state, snap, eval, palette, true);
+    if comp_h > 0 {
+        render_hairline(frame, slot(7), palette);
+        frame.render_widget(Paragraph::new(comp_lines), slot(8));
     }
-
-    render_hairline(frame, r4, palette);
-    render_footer(frame, ftr, state, palette, false);
+    render_hairline(frame, slot(9), palette);
+    render_dashboard_body(
+        frame,
+        DashboardBody {
+            work_area: slot(10),
+            insp_area: slot(11),
+            side_inspector: show_inspector && area.width >= 112,
+            inline_insp_h,
+            narrow: false,
+        },
+        state,
+        eval,
+        palette,
+    );
+    render_hairline(frame, slot(12), palette);
+    render_footer(frame, slot(13), state, palette, false);
 }
 
 fn render_compact(
@@ -160,23 +194,41 @@ fn render_compact(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
+    let auto_reason = state.auto_reason();
+    let notice = if auto_reason.is_none() {
+        state.lens_notice.as_deref()
+    } else {
+        None
+    };
+    let auto_h = u16::from(auto_reason.is_some() || notice.is_some());
     let has_anomaly = eval.anomaly.is_some();
     let sub_rows = subsystem_line_count(snap, eval, false);
-    let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.inspector_open
-        && state.selected_workload().is_some();
-    let reserved = 1 + 1 + u16::from(has_anomaly) + sub_rows + 1 + 1 + 1;
+    let show_inspector = should_show_inspector(state);
+    let base_reserved = 1 + auto_h + 1 + u16::from(has_anomaly) + sub_rows + 1 + 1 + 1;
+    let inline_min = if show_inspector { 3 } else { 0 };
+    let comp_max = area
+        .height
+        .saturating_sub(base_reserved + 3 + inline_min + 1)
+        .min(7);
+    let comp_lines = active_comparison_lines(state, comp_max, area.width, palette);
+    let comp_h = u16::try_from(comp_lines.len()).unwrap_or(0);
+    let comp_rule = u16::from(comp_h > 0);
     let inline_insp_h = if show_inspector {
-        area.height.saturating_sub(reserved + 3).min(6)
+        area.height
+            .saturating_sub(base_reserved + comp_rule + comp_h + 3)
+            .min(6)
     } else {
         0
     };
 
     let chunks = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(auto_h),
         Constraint::Length(1),
         Constraint::Length(u16::from(has_anomaly)),
         Constraint::Length(sub_rows),
+        Constraint::Length(comp_rule),
+        Constraint::Length(comp_h),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(inline_insp_h),
@@ -184,43 +236,46 @@ fn render_compact(
         Constraint::Length(1),
     ])
     .split(area);
+    let slot = |idx| chunks.get(idx).copied().unwrap_or(area);
 
-    let [hdr, r1, anom, subs, r2, work_area, insp_area, r3, ftr] = [
-        chunks.first().copied().unwrap_or(area),
-        chunks.get(1).copied().unwrap_or(area),
-        chunks.get(2).copied().unwrap_or(area),
-        chunks.get(3).copied().unwrap_or(area),
-        chunks.get(4).copied().unwrap_or(area),
-        chunks.get(5).copied().unwrap_or(area),
-        chunks.get(6).copied().unwrap_or(area),
-        chunks.get(7).copied().unwrap_or(area),
-        chunks.get(8).copied().unwrap_or(area),
-    ];
-
-    render_header(frame, hdr, state, snap, eval, palette, false);
-    render_hairline(frame, r1, palette);
+    render_header(frame, slot(0), state, snap, eval, palette, false);
+    if let Some(reason) = &auto_reason {
+        render_auto_reason(frame, slot(1), reason, palette);
+    } else if let Some(msg) = notice {
+        render_lens_notice(frame, slot(1), msg, palette);
+    }
+    render_hairline(frame, slot(2), palette);
     if let Some(anomaly) = &eval.anomaly {
         render_anomaly(
             frame,
-            anom,
+            slot(3),
             anomaly.state,
             &anomaly.title,
             &anomaly.detail,
             palette,
         );
     }
-    render_subsystems(frame, subs, state, snap, eval, palette, false);
-    render_hairline(frame, r2, palette);
-    if state.input_mode == InputMode::HostSwitcher {
-        render_host_switcher(frame, work_area, state, palette);
-    } else {
-        render_workloads(frame, work_area, state, eval, palette, false);
-        if inline_insp_h > 0 {
-            render_inspector(frame, insp_area, state, palette);
-        }
+    render_subsystems(frame, slot(4), state, snap, eval, palette, false);
+    if comp_h > 0 {
+        render_hairline(frame, slot(5), palette);
+        frame.render_widget(Paragraph::new(comp_lines), slot(6));
     }
-    render_hairline(frame, r3, palette);
-    render_footer(frame, ftr, state, palette, false);
+    render_hairline(frame, slot(7), palette);
+    render_dashboard_body(
+        frame,
+        DashboardBody {
+            work_area: slot(8),
+            insp_area: slot(9),
+            side_inspector: false,
+            inline_insp_h,
+            narrow: false,
+        },
+        state,
+        eval,
+        palette,
+    );
+    render_hairline(frame, slot(10), palette);
+    render_footer(frame, slot(11), state, palette, false);
 }
 
 fn render_narrow(
@@ -231,59 +286,320 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.inspector_open
-        && state.selected_workload().is_some();
+    let auto_reason = if area.height >= 12 {
+        state.auto_reason()
+    } else {
+        None
+    };
+    let notice = if auto_reason.is_none() && area.height >= 12 {
+        state.lens_notice.as_deref()
+    } else {
+        None
+    };
+    let auto_h = u16::from(auto_reason.is_some() || notice.is_some());
+    let show_inspector = should_show_inspector(state);
+    let sub_rows = narrow_subsystem_count(eval);
+    let base_reserved = 1 + auto_h + 1 + sub_rows + 1 + 1;
+    let inline_min = if show_inspector && area.height >= 14 {
+        3
+    } else {
+        0
+    };
+    let comp_max = area
+        .height
+        .saturating_sub(base_reserved + 3 + inline_min + 1)
+        .min(7);
+    let comp_lines = active_comparison_lines(state, comp_max, area.width, palette);
+    let comp_h = u16::try_from(comp_lines.len()).unwrap_or(0);
+    let comp_rule = u16::from(comp_h > 0);
     let inline_insp_h = if show_inspector && area.height >= 13 {
-        area.height.saturating_sub(10).min(4)
+        area.height
+            .saturating_sub(base_reserved + comp_rule + comp_h + 2)
+            .min(4)
     } else {
         0
     };
     let chunks = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(auto_h),
         Constraint::Length(1),
-        Constraint::Length(4),
+        Constraint::Length(sub_rows),
+        Constraint::Length(comp_rule),
+        Constraint::Length(comp_h),
         Constraint::Length(1),
         Constraint::Min(2),
         Constraint::Length(inline_insp_h),
         Constraint::Length(1),
     ])
     .split(area);
+    let slot = |idx| chunks.get(idx).copied().unwrap_or(area);
 
-    let [hdr, r1, subs, r2, work_area, insp_area, ftr] = [
-        chunks.first().copied().unwrap_or(area),
-        chunks.get(1).copied().unwrap_or(area),
-        chunks.get(2).copied().unwrap_or(area),
-        chunks.get(3).copied().unwrap_or(area),
-        chunks.get(4).copied().unwrap_or(area),
-        chunks.get(5).copied().unwrap_or(area),
-        chunks.get(6).copied().unwrap_or(area),
-    ];
+    render_header(frame, slot(0), state, snap, eval, palette, true);
+    if let Some(reason) = &auto_reason {
+        render_auto_reason(frame, slot(1), reason, palette);
+    } else if let Some(msg) = notice {
+        render_lens_notice(frame, slot(1), msg, palette);
+    }
+    render_hairline(frame, slot(2), palette);
+    render_subsystems_narrow(frame, slot(3), snap, eval, palette);
+    if comp_h > 0 {
+        render_hairline(frame, slot(4), palette);
+        frame.render_widget(Paragraph::new(comp_lines), slot(5));
+    }
+    render_hairline(frame, slot(6), palette);
+    render_dashboard_body(
+        frame,
+        DashboardBody {
+            work_area: slot(7),
+            insp_area: slot(8),
+            side_inspector: false,
+            inline_insp_h,
+            narrow: true,
+        },
+        state,
+        eval,
+        palette,
+    );
+    render_footer(frame, slot(9), state, palette, true);
+}
 
-    render_header(frame, hdr, state, snap, eval, palette, true);
-    render_hairline(frame, r1, palette);
-    render_subsystems_narrow(frame, subs, snap, eval, palette);
-    render_hairline(frame, r2, palette);
-    if state.input_mode == InputMode::HostSwitcher {
-        render_host_switcher(frame, work_area, state, palette);
+#[derive(Clone, Copy)]
+struct DashboardBody {
+    work_area: Rect,
+    insp_area: Rect,
+    side_inspector: bool,
+    inline_insp_h: u16,
+    narrow: bool,
+}
+
+fn should_show_inspector(state: &AppState) -> bool {
+    state.input_mode != InputMode::HostSwitcher
+        && state.inspector_open
+        && state.selected_workload().is_some()
+}
+
+fn active_comparison_lines(
+    state: &AppState,
+    comp_max: u16,
+    width: u16,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    if state.input_mode != InputMode::HostSwitcher && state.has_comparison_state() && comp_max > 0 {
+        comparison_lines(state, usize::from(comp_max), usize::from(width), palette)
     } else {
-        render_workloads(frame, work_area, state, eval, palette, true);
-        if inline_insp_h > 0 {
-            render_inspector(frame, insp_area, state, palette);
+        Vec::new()
+    }
+}
+
+fn render_dashboard_body(
+    frame: &mut Frame<'_>,
+    body: DashboardBody,
+    state: &AppState,
+    eval: &EvaluatedView,
+    palette: &ThemePalette,
+) {
+    if state.input_mode == InputMode::HostSwitcher {
+        render_host_switcher(frame, body.work_area, state, palette);
+    } else if body.side_inspector {
+        let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(body.work_area);
+        let left = cols.first().copied().unwrap_or(body.work_area);
+        let right = cols.get(1).copied().unwrap_or(body.work_area);
+        render_workloads(frame, left, state, eval, palette, false);
+        render_inspector(frame, right, state, palette);
+    } else {
+        render_workloads(frame, body.work_area, state, eval, palette, body.narrow);
+        if body.inline_insp_h > 0 {
+            render_inspector(frame, body.insp_area, state, palette);
         }
     }
-    render_footer(frame, ftr, state, palette, true);
+}
+
+fn render_auto_reason(frame: &mut Frame<'_>, area: Rect, reason: &str, palette: &ThemePalette) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+    let prefix = " Auto: ";
+    let budget = width.saturating_sub(display_width(prefix));
+    let line = Line::from(vec![
+        Span::styled(prefix, Style::default().fg(palette.accent)),
+        Span::styled(
+            truncate(reason, budget),
+            Style::default().fg(palette.text_secondary),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_lens_notice(frame: &mut Frame<'_>, area: Rect, notice: &str, palette: &ThemePalette) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+    let prefix = " Notice: ";
+    let budget = width.saturating_sub(display_width(prefix));
+    let line = Line::from(vec![
+        Span::styled(prefix, Style::default().fg(palette.pressure)),
+        Span::styled(
+            truncate(notice, budget),
+            Style::default().fg(palette.text_secondary),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn comparison_lines(
+    state: &AppState,
+    max_rows: usize,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    if max_rows == 0 || width == 0 {
+        return Vec::new();
+    }
+    match state.comparison_state() {
+        ComparisonState::Inactive => Vec::new(),
+        ComparisonState::Notice(notice) => {
+            vec![comparison_notice_line(notice, width, palette)]
+        }
+        ComparisonState::Ready { comparison, .. } => {
+            let base_rows = comparison.lines(0).len();
+            let show_title = max_rows >= base_rows + 2;
+            let limit = max_rows
+                .saturating_sub(usize::from(show_title) + base_rows)
+                .min(3);
+            let mut out = Vec::with_capacity(max_rows);
+            if show_title {
+                out.push(Line::from(vec![
+                    Span::styled(
+                        " Comparison",
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  [P] Clear", Style::default().fg(palette.text_secondary)),
+                ]));
+            }
+            for (idx, raw) in comparison.lines(limit).into_iter().enumerate() {
+                let color = if idx == 0 {
+                    palette.accent
+                } else if idx == 1 {
+                    match comparison.after_health {
+                        HealthState::Healthy => palette.text_primary,
+                        HealthState::Pressured => palette.pressure,
+                        HealthState::Stalled => palette.stall,
+                    }
+                } else if comparison.partial && idx + 1 == base_rows {
+                    palette.text_secondary
+                } else {
+                    palette.text_primary
+                };
+                out.push(Line::from(Span::styled(
+                    truncate(&format!(" {raw}"), width),
+                    Style::default().fg(color),
+                )));
+            }
+            if comparison.partial
+                && out.len() > max_rows
+                && let Some(warning) = out.pop()
+            {
+                out.truncate(max_rows.saturating_sub(1));
+                out.push(warning);
+            } else {
+                out.truncate(max_rows);
+            }
+            out
+        }
+    }
+}
+
+fn comparison_notice_line(
+    notice: ComparisonNotice,
+    width: usize,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let narrow = width < 70;
+    let body = match notice {
+        ComparisonNotice::SameSample { baseline_ms } if !narrow => {
+            format!("baseline pinned ({baseline_ms} ms). Step ] or wait. [P] Clear")
+        }
+        ComparisonNotice::SameSample { .. } => {
+            String::from("baseline pinned. Step ] or wait. [P] Clear")
+        }
+        ComparisonNotice::InvalidOrder { .. } if !narrow => {
+            String::from("selected sample is before pinned baseline. Step ] or [P] Clear")
+        }
+        ComparisonNotice::InvalidOrder { .. } => {
+            String::from("selected is before baseline. Step ] or [P] Clear")
+        }
+        ComparisonNotice::HostMismatch => {
+            String::from("cannot compare across different hosts. [P] Clear")
+        }
+        ComparisonNotice::BaselineEvicted { .. } if !narrow => {
+            String::from("pinned baseline rolled out of history. [p] Pin new  [P] Clear")
+        }
+        ComparisonNotice::BaselineEvicted { .. } => {
+            String::from("baseline rolled out. [p] Pin new  [P] Clear")
+        }
+        ComparisonNotice::NoPrecedingHealthy => {
+            String::from("no preceding healthy sample. [P] Clear")
+        }
+        ComparisonNotice::NoSpikeInHistory => {
+            String::from("no spike in retained history. [P] Clear")
+        }
+    };
+    let prefix = " Compare: ";
+    let budget = width.saturating_sub(display_width(prefix));
+    Line::from(vec![
+        Span::styled(prefix, Style::default().fg(palette.accent)),
+        Span::styled(
+            truncate(&body, budget),
+            Style::default().fg(palette.text_secondary),
+        ),
+    ])
+}
+
+fn ribbon_track_count(eval: &EvaluatedView) -> u16 {
+    u16::from(eval.shows(Metric::Cpu))
+        + u16::from(eval.shows(Metric::Memory))
+        + u16::from(eval.shows(Metric::Gpu) || eval.shows(Metric::Frame))
+        + u16::from(eval.shows(Metric::Storage))
 }
 
 fn subsystem_line_count(snap: &SystemSnapshot, eval: &EvaluatedView, is_full: bool) -> u16 {
-    let frame_row = u16::from(eval.effective_lens == Lens::Gaming);
-    let gpu_rows = if is_full && snap.gpus.len() > 1 {
+    let frame_row = u16::from(eval.shows(Metric::Frame));
+    let gpu_rows = if !eval.shows(Metric::Gpu) {
+        0
+    } else if is_full && snap.gpus.len() > 1 {
         snap.gpus.len().min(3) as u16
     } else {
         1
     };
-    // CPU + Memory + GPU(s) + (Storage & Network separate in Full, merged in Compact).
-    2 + gpu_rows + frame_row + if is_full { 2 } else { 1 }
+    let io_net_rows = if is_full {
+        u16::from(eval.shows(Metric::Storage)) + u16::from(eval.shows(Metric::Network))
+    } else {
+        u16::from(eval.shows(Metric::Storage) || eval.shows(Metric::Network))
+    };
+    u16::from(eval.shows(Metric::Cpu))
+        + u16::from(eval.shows(Metric::Memory))
+        + gpu_rows
+        + frame_row
+        + io_net_rows
+}
+
+fn narrow_subsystem_count(eval: &EvaluatedView) -> u16 {
+    [
+        Metric::Cpu,
+        Metric::Memory,
+        Metric::Frame,
+        Metric::Gpu,
+        Metric::Storage,
+        Metric::Network,
+    ]
+    .into_iter()
+    .filter(|metric| eval.shows(*metric))
+    .count() as u16
 }
 
 fn render_header(
@@ -313,15 +629,23 @@ fn render_header(
     } else {
         snap.host.id.as_str()
     };
-    let mut spans = vec![
-        Span::styled(
-            " baro  ",
-            Style::default()
-                .fg(palette.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(display_host, Style::default().fg(palette.accent)),
-    ];
+    let title = Span::styled(
+        " baro  ",
+        Style::default()
+            .fg(palette.text_primary)
+            .add_modifier(Modifier::BOLD),
+    );
+    let host_style = Style::default().fg(palette.accent);
+    let host_width = usize::from(area.width).saturating_sub(title.width());
+    let mut spans = vec![title];
+    if let Some(PeerStatus::LocalFallback { reason }) = state.active_host_status() {
+        let warning = Span::styled(format!("  {reason}"), Style::default().fg(palette.pressure));
+        let budget = host_width.saturating_sub(warning.width());
+        spans.push(Span::styled(truncate(display_host, budget), host_style));
+        spans.push(warning);
+    } else {
+        spans.push(Span::styled(display_host, host_style));
+    }
     if state.host_count() > 1 {
         spans.push(Span::styled(
             format!(
@@ -354,9 +678,15 @@ fn render_header(
         spans.push(Span::raw("   "));
     }
     spans.push(Span::styled(
-        eval.effective_lens.label(),
+        eval.label.as_str(),
         Style::default().fg(palette.text_secondary),
     ));
+    if state.is_previewing_lens() {
+        spans.push(Span::styled(
+            " (preview)",
+            Style::default().fg(palette.accent),
+        ));
+    }
     spans.push(Span::raw("   "));
     spans.push(Span::styled("● ", Style::default().fg(status_color)));
     spans.push(Span::styled(
@@ -378,7 +708,7 @@ fn render_header(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_hairline(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
+pub(crate) fn render_hairline(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
     let rule = "─".repeat(usize::from(area.width));
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -390,12 +720,13 @@ fn render_hairline(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
 }
 
 struct RibbonPoint {
-    value: f32,
+    value: Option<f32>,
     state: HealthState,
 }
 
 fn bucket_history_tracks(
     history: &HistoryStore,
+    eval: &EvaluatedView,
     width: usize,
     active_idx: usize,
     show_frametime: bool,
@@ -417,14 +748,14 @@ fn bucket_history_tracks(
 
         let mut cpu_max = (0.0_f32, HealthState::Healthy);
         let mut mem_max = (0.0_f32, HealthState::Healthy);
-        let mut gpu_max = (0.0_f32, HealthState::Healthy);
+        let mut gpu_max = None::<(f32, HealthState)>;
         let mut io_max = (0.0_f32, HealthState::Healthy);
 
         for idx in start..end {
             let Some(frame) = history.get(idx) else {
                 continue;
             };
-            let st = evaluate_subsystems(frame);
+            let st = eval.subsystems_for(frame);
             let cv = frame.cpu.total_pct.value();
             if st.cpu > cpu_max.1 || (st.cpu == cpu_max.1 && cv >= cpu_max.0) {
                 cpu_max = (cv, st.cpu);
@@ -433,18 +764,29 @@ fn bucket_history_tracks(
             if st.memory > mem_max.1 || (st.memory == mem_max.1 && mv >= mem_max.0) {
                 mem_max = (mv, st.memory);
             }
-            let gv = frame.frame.as_ref().filter(|_| show_frametime).map_or_else(
-                || {
+            let gpu_sample = if show_frametime {
+                frame.frame.as_ref().map(|f| {
+                    (
+                        ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
+                        evaluate_frame_health(frame),
+                    )
+                })
+            } else {
+                Some((
                     frame
                         .gpus
                         .iter()
                         .map(|g| g.busy_pct.value())
-                        .fold(0.0_f32, f32::max)
-                },
-                |f| ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
-            );
-            if st.gpu > gpu_max.1 || (st.gpu == gpu_max.1 && gv >= gpu_max.0) {
-                gpu_max = (gv, st.gpu);
+                        .fold(0.0_f32, f32::max),
+                    st.gpu,
+                ))
+            };
+            if let Some((value, health)) = gpu_sample
+                && gpu_max.is_none_or(|(peak, peak_health)| {
+                    health > peak_health || (health == peak_health && value >= peak)
+                })
+            {
+                gpu_max = gpu_sample;
             }
             let iv = frame
                 .storage
@@ -457,19 +799,19 @@ fn bucket_history_tracks(
         }
 
         cpu.push(RibbonPoint {
-            value: cpu_max.0,
+            value: Some(cpu_max.0),
             state: cpu_max.1,
         });
         mem.push(RibbonPoint {
-            value: mem_max.0,
+            value: Some(mem_max.0),
             state: mem_max.1,
         });
         gpu.push(RibbonPoint {
-            value: gpu_max.0,
-            state: gpu_max.1,
+            value: gpu_max.map(|(value, _)| value),
+            state: gpu_max.map_or(HealthState::Healthy, |(_, health)| health),
         });
         io.push(RibbonPoint {
-            value: io_max.0,
+            value: Some(io_max.0),
             state: io_max.1,
         });
     }
@@ -502,6 +844,8 @@ fn ribbon_notes_and_gpu(
             format!("{:>4.1}ms", f.frametime_ms.value()),
             format!("busy {:.1}ms", f.gpu_busy_ms.value()),
         )
+    } else if show_frametime {
+        ("--".into(), "no frame stream".into())
     } else {
         let primary = busiest_gpu(&snap.gpus);
         let pct = primary.map_or(0.0, |g| g.busy_pct.value());
@@ -531,10 +875,22 @@ fn render_pressure_ribbon(
 ) {
     let active_idx = state.active_index().unwrap_or(0);
     let track_width = usize::from(area.width.saturating_sub(38)).clamp(12, 64);
-    let show_frametime = eval.effective_lens == Lens::Gaming && snap.frame.is_some();
-    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) =
-        bucket_history_tracks(&state.history, track_width, active_idx, show_frametime);
+    let show_frametime =
+        eval.shows(Metric::Frame) && (!eval.shows(Metric::Gpu) || snap.frame.is_some());
+    let ([cpu_pts, mem_pts, gpu_pts, io_pts], cursor_col) = bucket_history_tracks(
+        &state.history,
+        eval,
+        track_width,
+        active_idx,
+        show_frametime,
+    );
     let show_cursor = state.is_scrubbed();
+    let pin_idx = state.pinned_baseline_index();
+    let len = state.history.len();
+    let bucket_count = track_width.min(len);
+    let pin_col = pin_idx
+        .filter(|_| len > 0 && bucket_count > 0)
+        .map(|idx| ((idx * bucket_count) / len).min(bucket_count.saturating_sub(1)));
     let (cpu_note, mem_note, gpu_label, gpu_val, gpu_note, io_note) =
         ribbon_notes_and_gpu(snap, show_frametime);
 
@@ -551,63 +907,117 @@ fn render_pressure_ribbon(
         ),
     ]);
 
-    let cursor_opt = show_cursor.then_some(cursor_col);
-    let mut rows = vec![
-        title_line,
-        ribbon_line(
-            "CPU ",
-            &cpu_pts,
-            cursor_opt,
-            track_width,
-            format!("{:3.0}%", snap.cpu.total_pct.value()),
-            cpu_note,
-            palette,
+    let cursor = RibbonCursor {
+        active: show_cursor.then_some(cursor_col),
+        pinned: pin_col,
+    };
+    let mut rows = vec![title_line];
+    for (show, line) in [
+        (
+            eval.shows(Metric::Cpu),
+            ribbon_line(
+                "CPU ",
+                &cpu_pts,
+                cursor,
+                track_width,
+                format!("{:3.0}%", snap.cpu.total_pct.value()),
+                cpu_note,
+                palette,
+            ),
         ),
-        ribbon_line(
-            "Mem ",
-            &mem_pts,
-            cursor_opt,
-            track_width,
-            format!("{:3.0}%", snap.memory.pressure_pct.value()),
-            mem_note,
-            palette,
+        (
+            eval.shows(Metric::Memory),
+            ribbon_line(
+                "Mem ",
+                &mem_pts,
+                cursor,
+                track_width,
+                format!("{:3.0}%", snap.memory.pressure_pct.value()),
+                mem_note,
+                palette,
+            ),
         ),
-        ribbon_line(
-            gpu_label,
-            &gpu_pts,
-            cursor_opt,
-            track_width,
-            gpu_val,
-            gpu_note,
-            palette,
+        (
+            eval.shows(Metric::Gpu) || show_frametime,
+            ribbon_line(
+                gpu_label,
+                &gpu_pts,
+                cursor,
+                track_width,
+                gpu_val,
+                gpu_note,
+                palette,
+            ),
         ),
-        ribbon_line(
-            "I/O ",
-            &io_pts,
-            cursor_opt,
-            track_width,
-            format!("{:3.0}%", snap.storage.busy_pct.value()),
-            io_note,
-            palette,
+        (
+            eval.shows(Metric::Storage),
+            ribbon_line(
+                "I/O ",
+                &io_pts,
+                cursor,
+                track_width,
+                format!("{:3.0}%", snap.storage.busy_pct.value()),
+                io_note,
+                palette,
+            ),
         ),
-    ];
+    ] {
+        if show {
+            rows.push(line);
+        }
+    }
 
-    if show_cursor {
-        let secs = state.history.offset_secs(active_idx).unwrap_or(0);
-        let pad = " ".repeat(5 + cursor_col);
-        rows.push(Line::from(Span::styled(
-            format!("{pad}▲ -{secs}s (scrubbed)"),
-            Style::default().fg(palette.accent),
-        )));
+    if let Some(banner) =
+        ribbon_cursor_banner(state, active_idx, cursor_col, pin_idx, pin_col, palette)
+    {
+        rows.push(banner);
     }
 
     frame.render_widget(Paragraph::new(rows), area);
 }
 
+fn ribbon_cursor_banner(
+    state: &AppState,
+    active_idx: usize,
+    cursor_col: usize,
+    pin_idx: Option<usize>,
+    pin_col: Option<usize>,
+    palette: &ThemePalette,
+) -> Option<Line<'static>> {
+    if state.is_scrubbed() {
+        let secs = state.history.offset_secs(active_idx).unwrap_or(0);
+        let pad = " ".repeat(5 + cursor_col);
+        let label = match pin_idx {
+            Some(b_idx) => {
+                let pin_secs = state.history.offset_secs(b_idx).unwrap_or(0);
+                format!("{pad}▲ -{secs}s (scrubbed, pin -{pin_secs}s)")
+            }
+            None => format!("{pad}▲ -{secs}s (scrubbed)"),
+        };
+        return Some(Line::from(Span::styled(
+            label,
+            Style::default().fg(palette.accent),
+        )));
+    }
+    let b_idx = pin_idx?;
+    let pin_secs = state.history.offset_secs(b_idx).unwrap_or(0);
+    let pad = " ".repeat(5 + pin_col.unwrap_or(0));
+    Some(Line::from(Span::styled(
+        format!("{pad}▲ -{pin_secs}s (pinned baseline)"),
+        Style::default().fg(palette.accent),
+    )))
+}
+
+#[derive(Clone, Copy)]
+struct RibbonCursor {
+    active: Option<usize>,
+    pinned: Option<usize>,
+}
+
 fn ribbon_line<'a>(
     label: &'a str,
     points: &[RibbonPoint],
-    cursor_col: Option<usize>,
+    cursor: RibbonCursor,
     width: usize,
     val_text: String,
     note: String,
@@ -619,16 +1029,20 @@ fn ribbon_line<'a>(
     )];
 
     for (pos, pt) in points.iter().enumerate() {
-        let glyph = spark_char(pt.value);
+        let glyph = pt.value.map_or(' ', spark_char);
         let color = match pt.state {
             HealthState::Healthy => palette.accent,
             HealthState::Pressured => palette.pressure,
             HealthState::Stalled => palette.stall,
         };
-        let style = if cursor_col == Some(pos) {
+        let style = if cursor.active == Some(pos) {
             Style::default()
                 .fg(palette.text_primary)
                 .bg(palette.surface_hover)
+        } else if cursor.pinned == Some(pos) {
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::UNDERLINED)
         } else {
             Style::default().fg(color)
         };
@@ -710,34 +1124,39 @@ fn render_subsystems(
         s.memory.pressure_pct.value()
     });
 
-    lines.push(subsystem_line(
-        &SubsystemRow {
-            name: "CPU",
-            pct: snap.cpu.total_pct.value(),
-            val_label: &format!("{:5.0}%", snap.cpu.total_pct.value()),
-            state: sub.cpu,
-            spark: &cpu_spark,
-            context: &cpu_ctx,
-            is_full,
-        },
-        palette,
-    ));
-    lines.push(subsystem_line(
-        &SubsystemRow {
-            name: "Memory",
-            pct: snap.memory.pressure_pct.value(),
-            val_label: &format!("{:5.0}%", snap.memory.pressure_pct.value()),
-            state: sub.memory,
-            spark: &mem_spark,
-            context: &mem_ctx,
-            is_full,
-        },
-        palette,
-    ));
-
-    append_gpu_rows(
-        &mut lines, state, snap, sub.gpu, active_idx, is_full, palette,
-    );
+    if eval.shows(Metric::Cpu) {
+        lines.push(subsystem_line(
+            &SubsystemRow {
+                name: "CPU",
+                pct: snap.cpu.total_pct.value(),
+                val_label: &format!("{:5.0}%", snap.cpu.total_pct.value()),
+                state: sub.cpu,
+                spark: &cpu_spark,
+                context: &cpu_ctx,
+                is_full,
+            },
+            palette,
+        ));
+    }
+    if eval.shows(Metric::Memory) {
+        lines.push(subsystem_line(
+            &SubsystemRow {
+                name: "Memory",
+                pct: snap.memory.pressure_pct.value(),
+                val_label: &format!("{:5.0}%", snap.memory.pressure_pct.value()),
+                state: sub.memory,
+                spark: &mem_spark,
+                context: &mem_ctx,
+                is_full,
+            },
+            palette,
+        ));
+    }
+    if eval.shows(Metric::Gpu) {
+        append_gpu_rows(
+            &mut lines, state, snap, sub.gpu, active_idx, is_full, palette,
+        );
+    }
     append_io_net_rows(&mut lines, state, snap, eval, active_idx, is_full, palette);
 
     frame.render_widget(Paragraph::new(lines), area);
@@ -800,14 +1219,14 @@ fn append_frametime_row(
     is_full: bool,
     palette: &ThemePalette,
 ) {
-    if eval.effective_lens != Lens::Gaming {
+    if !eval.shows(Metric::Frame) {
         return;
     }
     let spark_len = if is_full { 10 } else { 8 };
     let ft_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.frame.as_ref().map_or(0.0, |fr| {
-            ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0)
-        })
+        s.frame
+            .as_ref()
+            .map(|fr| ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0))
     });
     if let Some(f) = &snap.frame {
         let ft_ctx = format!(
@@ -821,7 +1240,7 @@ fn append_frametime_row(
                 name: "Frametime",
                 pct: ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
                 val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
-                state: eval.subsystems.gpu,
+                state: evaluate_frame_health(snap),
                 spark: &ft_spark,
                 context: &ft_ctx,
                 is_full,
@@ -858,7 +1277,31 @@ fn append_io_net_rows(
     let io_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.storage.busy_pct.value()
     });
-    if is_full {
+    let show_storage = eval.shows(Metric::Storage);
+    let show_network = eval.shows(Metric::Network);
+    if !is_full && show_storage && show_network {
+        let io_net_ctx = format!(
+            "R {}  W {}  Rx {}  Tx {}",
+            format_rate(snap.storage.read_bytes_per_sec),
+            format_rate(snap.storage.write_bytes_per_sec),
+            format_rate(snap.network.recv_bytes_per_sec),
+            format_rate(snap.network.send_bytes_per_sec),
+        );
+        lines.push(subsystem_line(
+            &SubsystemRow {
+                name: "I/O & Net",
+                pct: snap.storage.busy_pct.value(),
+                val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
+                state: sub.storage.max(sub.network),
+                spark: &io_spark,
+                context: &io_net_ctx,
+                is_full: false,
+            },
+            palette,
+        ));
+        return;
+    }
+    if show_storage {
         let io_ctx = format!(
             "R {}  W {}  {:.1}ms wait",
             format_rate(snap.storage.read_bytes_per_sec),
@@ -873,11 +1316,12 @@ fn append_io_net_rows(
                 state: sub.storage,
                 spark: &io_spark,
                 context: &io_ctx,
-                is_full: true,
+                is_full,
             },
             palette,
         ));
-
+    }
+    if show_network {
         let net_peak = history_net_peak(&state.history);
         let net_total = snap
             .network
@@ -905,27 +1349,7 @@ fn append_io_net_rows(
                 state: sub.network,
                 spark: &net_spark,
                 context: &net_ctx,
-                is_full: true,
-            },
-            palette,
-        ));
-    } else {
-        let io_net_ctx = format!(
-            "R {}  W {}  Rx {}  Tx {}",
-            format_rate(snap.storage.read_bytes_per_sec),
-            format_rate(snap.storage.write_bytes_per_sec),
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-        );
-        lines.push(subsystem_line(
-            &SubsystemRow {
-                name: "I/O & Net",
-                pct: snap.storage.busy_pct.value(),
-                val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
-                state: sub.storage.max(sub.network),
-                spark: &io_spark,
-                context: &io_net_ctx,
-                is_full: false,
+                is_full,
             },
             palette,
         ));
@@ -1103,57 +1527,91 @@ fn render_subsystems_narrow(
     let gpu_vram = primary_gpu.map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
 
-    let gpu_or_frame_row = if eval.effective_lens == Lens::Gaming
-        && let Some(f) = &snap.frame
-    {
-        format!(
-            " Frame   {:4.1}ms  GPU busy {:.1}ms  {:.0}fps",
-            f.frametime_ms.value(),
-            f.gpu_busy_ms.value(),
-            f.one_pct_low_fps.value()
-        )
-    } else {
-        format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct))
-    };
-
+    let frame_row = snap.frame.as_ref().map_or_else(
+        || String::from(" Frame   Waiting for active frame stream"),
+        |f| {
+            format!(
+                " Frame   {:4.1}ms  GPU busy {:.1}ms  {:.0}fps",
+                f.frametime_ms.value(),
+                f.gpu_busy_ms.value(),
+                f.one_pct_low_fps.value()
+            )
+        },
+    );
     let sub_color = |st: HealthState| match st {
         HealthState::Healthy => palette.text_primary,
         HealthState::Pressured => palette.pressure,
         HealthState::Stalled => palette.stall,
     };
 
-    let lines = vec![
-        Line::from(Span::styled(
-            format!(
-                " CPU     {:3.0}%  {}  {cpu_temp}",
-                snap.cpu.total_pct.value(),
-                bar(snap.cpu.total_pct.value()),
-            ),
-            Style::default().fg(sub_color(eval.subsystems.cpu)),
-        )),
-        Line::from(Span::styled(
-            format!(
-                " Memory  {:3.0}%  {}  Used {:.0}%",
-                snap.memory.pressure_pct.value(),
-                bar(snap.memory.pressure_pct.value()),
-                snap.memory.used_pct.value(),
-            ),
-            Style::default().fg(sub_color(eval.subsystems.memory)),
-        )),
-        Line::from(Span::styled(
-            gpu_or_frame_row,
-            Style::default().fg(sub_color(eval.subsystems.gpu)),
-        )),
-        Line::from(Span::styled(
-            format!(
-                " I/O     {:3.0}%  {}  {:.1}ms",
-                snap.storage.busy_pct.value(),
-                bar(snap.storage.busy_pct.value()),
-                snap.storage.await_ms.value()
-            ),
-            Style::default().fg(sub_color(eval.subsystems.storage)),
-        )),
+    let mut lines = Vec::new();
+    let candidates = [
+        (
+            eval.shows(Metric::Cpu),
+            Line::from(Span::styled(
+                format!(
+                    " CPU     {:3.0}%  {}  {cpu_temp}",
+                    snap.cpu.total_pct.value(),
+                    bar(snap.cpu.total_pct.value()),
+                ),
+                Style::default().fg(sub_color(eval.subsystems.cpu)),
+            )),
+        ),
+        (
+            eval.shows(Metric::Memory),
+            Line::from(Span::styled(
+                format!(
+                    " Memory  {:3.0}%  {}  Used {:.0}%",
+                    snap.memory.pressure_pct.value(),
+                    bar(snap.memory.pressure_pct.value()),
+                    snap.memory.used_pct.value(),
+                ),
+                Style::default().fg(sub_color(eval.subsystems.memory)),
+            )),
+        ),
+        (
+            eval.shows(Metric::Frame),
+            Line::from(Span::styled(
+                frame_row,
+                Style::default().fg(sub_color(evaluate_frame_health(snap))),
+            )),
+        ),
+        (
+            eval.shows(Metric::Gpu),
+            Line::from(Span::styled(
+                format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct)),
+                Style::default().fg(sub_color(eval.subsystems.gpu)),
+            )),
+        ),
+        (
+            eval.shows(Metric::Storage),
+            Line::from(Span::styled(
+                format!(
+                    " I/O     {:3.0}%  {}  {:.1}ms",
+                    snap.storage.busy_pct.value(),
+                    bar(snap.storage.busy_pct.value()),
+                    snap.storage.await_ms.value()
+                ),
+                Style::default().fg(sub_color(eval.subsystems.storage)),
+            )),
+        ),
     ];
+    for (show, line) in candidates {
+        if show {
+            lines.push(line);
+        }
+    }
+    if eval.shows(Metric::Network) {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " Network Rx {}  Tx {}",
+                format_rate(snap.network.recv_bytes_per_sec),
+                format_rate(snap.network.send_bytes_per_sec)
+            ),
+            Style::default().fg(sub_color(eval.subsystems.network)),
+        )));
+    }
+
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1195,6 +1653,20 @@ fn render_workloads(
 ) {
     let rows = state.display_workloads();
     let sel_idx = state.selected_display_index();
+    render_workloads_rows(frame, area, state, eval, &rows, sel_idx, palette, narrow);
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-19): Shared renderer accepts explicit workload rows for non-mutating live draft preview.
+fn render_workloads_rows(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    eval: &EvaluatedView,
+    rows: &[&StabilizedWorkload],
+    sel_idx: Option<usize>,
+    palette: &ThemePalette,
+    narrow: bool,
+) {
     let frozen_note = if state.stabilizer.is_hover_frozen() {
         "  (order frozen)"
     } else {
@@ -1211,7 +1683,7 @@ fn render_workloads(
         render_workloads_narrow(
             frame,
             area,
-            &rows,
+            rows,
             sel_idx,
             pressured_color,
             palette,
@@ -1274,10 +1746,7 @@ fn render_workloads(
         };
 
         let extra_val = match eval.extra_col {
-            baro_core::lens::ExtraWorkloadColumn::Io
-            | baro_core::lens::ExtraWorkloadColumn::Footprint => {
-                format_rate(wl.group.io_bytes_per_sec)
-            }
+            baro_core::lens::ExtraWorkloadColumn::Io => format_rate(wl.group.io_bytes_per_sec),
             baro_core::lens::ExtraWorkloadColumn::Vram => wl.group.vram.format_compact(),
         };
 
@@ -1373,7 +1842,7 @@ fn render_workloads_narrow(
     render_workloads_lines(frame, area, header, aged_notice, body_lines, sel_idx);
 }
 
-fn windowed_body_lines(
+pub(crate) fn windowed_body_lines(
     items: Vec<(Option<usize>, Line<'_>)>,
     sel_idx: Option<usize>,
     visible_cap: usize,
@@ -1480,13 +1949,17 @@ fn render_footer(
             ),
         ])
     } else if state.input_mode == InputMode::HostSwitcher {
+        let hint = if width >= 78 {
+            "[j/k] Select  [Enter] Switch  [m] Manage  [Tab] Next  [Esc/h] Close"
+        } else if width >= 56 {
+            "[j/k] Select [Enter] Switch [m] Manage [Esc] Close"
+        } else {
+            "[j/k]Sel [Enter]Use [m]Manage [Esc]"
+        };
         Line::from(vec![
             Span::styled(" Hosts: ", Style::default().fg(palette.accent)),
             Span::styled(
-                truncate(
-                    "[j/k] Select  [Enter] Switch  [Tab] Next  [Esc/h] Close",
-                    width.saturating_sub(8),
-                ),
+                truncate(hint, width.saturating_sub(8)),
                 Style::default().fg(palette.text_secondary),
             ),
         ])
@@ -1503,7 +1976,8 @@ fn render_footer(
             format!("  Filter: \"{}\"", state.filter_text)
         };
         let filter_w = display_width(&filter_suffix);
-        let candidates = normal_footer_candidates(state.host_count(), narrow);
+        let candidates =
+            normal_footer_candidates(state.host_count(), narrow, state.has_comparison_state());
         let hint = candidates
             .iter()
             .copied()
@@ -1538,36 +2012,419 @@ fn render_footer(
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn normal_footer_candidates(host_count: usize, narrow: bool) -> &'static [&'static str] {
-    const FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
-    const MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
-    const COMPACT_HINT: &str = " [1-4] Lens  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
-    const NARROW_HINT: &str = " [1-4] Lens  [Enter] Inspect  [q] Quit";
+fn normal_footer_candidates(
+    host_count: usize,
+    narrow: bool,
+    has_comparison: bool,
+) -> &'static [&'static str] {
+    const FULL_HINT: &str = " [v] Lenses  [/] Filter  [Space] Pause  [[/]] Scrub  [p] Pin  [c] Compare  [s] Spike  [Enter] Inspect  [,] Settings  [?] Help  [q] Quit";
+    const MEDIUM_HINT: &str = " [v] Lens  [Space] Pause  [[/]] Scrub  [p] Pin  [c] Compare  [Enter] Inspect  [,] Settings  [?] Help  [q] Quit";
+    const COMPACT_HINT: &str = " [v] Lens  [p] Pin  [c] Compare  [,] Settings  [?] Help  [q] Quit";
+    const NARROW_COMPARE_HINT: &str = " [v] Lens  [p/c] Compare  [,] Settings  [?] Help  [q] Quit";
+    const NARROW_HINT: &str = " [v] Lens  [,] Settings  [?] Help  [q] Quit";
     const MIN_HINT: &str = " [q] Quit";
 
-    const MULTI_FULL_HINT: &str = " [1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [h] Hosts   [Space] Pause   [[/]] Scrub   [s] Spike   [f] Freeze   [Enter] Inspect   [q] Quit";
-    const MULTI_MEDIUM_HINT: &str = " [1-4] Lens  [/] Filter  [h] Hosts  [Space] Pause  [[/]] Scrub  [s] Spike  [f] Freeze  [Enter] Inspect  [q] Quit";
+    const FULL_PIN_HINT: &str = " [v] Lenses  [[/]] Scrub  [p] Repin  [P] Clear  [c] Compare  [Enter] Inspect  [,] Settings  [?] Help  [q] Quit";
+    const COMPACT_PIN_HINT: &str =
+        " [v] Lens  [p] Repin  [P] Clear  [,] Settings  [?] Help  [q] Quit";
+    const NARROW_PIN_HINT: &str = " [v] Lens  [P] Clear  [,] Settings  [?] Help  [q] Quit";
+
+    const MULTI_FULL_HINT: &str = " [v] Lenses  [h] Hosts  [/] Filter  [Space] Pause  [[/]] Scrub  [p] Pin  [c] Compare  [Enter] Inspect  [,] Settings  [?] Help  [q] Quit";
+    const MULTI_MEDIUM_HINT: &str = " [v] Lens  [h] Hosts  [Space] Pause  [[/]] Scrub  [p] Pin  [c] Compare  [,] Settings  [?] Help  [q] Quit";
     const MULTI_COMPACT_HINT: &str =
-        " [1-4] Lens  [h] Hosts  [Space] Pause  [[/]] Scrub  [Enter] Inspect  [q] Quit";
-    const MULTI_NARROW_HINT: &str = " [1-4] Lens  [h] Hosts  [Enter] Inspect  [q] Quit";
+        " [v] Lens  [h] Hosts  [p] Pin  [c] Compare  [,] Settings  [?] Help  [q] Quit";
+    const MULTI_NARROW_HINT: &str = " [v] Lens  [h] Hosts  [,] Settings  [?] Help  [q] Quit";
+    const MULTI_TINY_HINT: &str = " [h] Hosts  [,] Settings  [q] Quit";
+
+    const MULTI_FULL_PIN_HINT: &str = " [v] Lenses  [h] Hosts  [[/]] Scrub  [p] Repin  [P] Clear  [c] Compare  [,] Settings  [?] Help  [q] Quit";
+    const MULTI_COMPACT_PIN_HINT: &str =
+        " [v] Lens  [h] Hosts  [P] Clear  [,] Settings  [?] Help  [q] Quit";
+    const MULTI_NARROW_PIN_HINT: &str = " [h] Hosts  [P] Clear  [,] Settings  [?] Help  [q] Quit";
 
     if host_count > 1 {
-        if narrow {
-            &[MULTI_COMPACT_HINT, MULTI_NARROW_HINT, MIN_HINT]
+        if has_comparison {
+            if narrow {
+                &[
+                    MULTI_COMPACT_PIN_HINT,
+                    MULTI_NARROW_PIN_HINT,
+                    MULTI_NARROW_HINT,
+                    MULTI_TINY_HINT,
+                    MIN_HINT,
+                ]
+            } else {
+                &[
+                    MULTI_FULL_PIN_HINT,
+                    MULTI_COMPACT_PIN_HINT,
+                    MULTI_NARROW_PIN_HINT,
+                    MULTI_NARROW_HINT,
+                    MULTI_TINY_HINT,
+                    MIN_HINT,
+                ]
+            }
+        } else if narrow {
+            &[
+                MULTI_COMPACT_HINT,
+                MULTI_NARROW_HINT,
+                MULTI_TINY_HINT,
+                MIN_HINT,
+            ]
         } else {
             &[
                 MULTI_FULL_HINT,
                 MULTI_MEDIUM_HINT,
                 MULTI_COMPACT_HINT,
                 MULTI_NARROW_HINT,
+                MULTI_TINY_HINT,
+                MIN_HINT,
+            ]
+        }
+    } else if has_comparison {
+        if narrow {
+            &[COMPACT_PIN_HINT, NARROW_PIN_HINT, NARROW_HINT, MIN_HINT]
+        } else {
+            &[
+                FULL_PIN_HINT,
+                COMPACT_PIN_HINT,
+                NARROW_PIN_HINT,
+                NARROW_HINT,
                 MIN_HINT,
             ]
         }
     } else if narrow {
-        &[COMPACT_HINT, NARROW_HINT, MIN_HINT]
+        &[COMPACT_HINT, NARROW_COMPARE_HINT, NARROW_HINT, MIN_HINT]
     } else {
-        &[FULL_HINT, MEDIUM_HINT, COMPACT_HINT, NARROW_HINT, MIN_HINT]
+        &[
+            FULL_HINT,
+            MEDIUM_HINT,
+            COMPACT_HINT,
+            NARROW_COMPARE_HINT,
+            NARROW_HINT,
+            MIN_HINT,
+        ]
     }
+}
+
+fn render_lens_switcher(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(snap) = state.active_snapshot() else {
+        render_lens_switcher_list_only(frame, area, state, palette);
+        return;
+    };
+    let Some(eval) = state.evaluated() else {
+        render_lens_switcher_list_only(frame, area, state, palette);
+        return;
+    };
+    if area.height < 10 {
+        render_lens_switcher_list_only(frame, area, state, palette);
+        return;
+    }
+
+    let narrow = area.width < 70;
+    let auto_reason = if area.height >= 12 {
+        state.auto_reason()
+    } else {
+        None
+    };
+    let notice = if auto_reason.is_none() && area.height >= 12 {
+        state.lens_notice.as_deref()
+    } else {
+        None
+    };
+    let auto_h = u16::from(auto_reason.is_some() || notice.is_some());
+    let visible_count = state.lenses.visible().count().max(1);
+    let max_list_rows = if area.height >= 26 {
+        5
+    } else if area.height >= 19 {
+        4
+    } else {
+        3
+    };
+    let picker_list_h = u16::try_from(visible_count.min(max_list_rows)).unwrap_or(3);
+    let picker_h = 1 + picker_list_h;
+    let bot_rule_h = u16::from(!narrow);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(auto_h),
+        Constraint::Length(1),
+        Constraint::Length(picker_h),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(bot_rule_h),
+        Constraint::Length(1),
+    ])
+    .split(area);
+
+    let [hdr, auto_area, r1, picker_area, r2, preview_area, r3, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+        chunks.get(5).copied().unwrap_or(area),
+        chunks.get(6).copied().unwrap_or(area),
+        chunks.get(7).copied().unwrap_or(area),
+    ];
+
+    render_header(frame, hdr, state, snap, &eval, palette, narrow);
+    if let Some(reason) = &auto_reason {
+        render_auto_reason(frame, auto_area, reason, palette);
+    }
+    render_hairline(frame, r1, palette);
+    render_lens_picker_panel(frame, picker_area, state, palette);
+    render_hairline(frame, r2, palette);
+    render_lens_preview_workspace(frame, preview_area, state, snap, &eval, palette);
+    if bot_rule_h > 0 {
+        render_hairline(frame, r3, palette);
+    }
+    render_lens_switcher_footer(frame, ftr, palette);
+}
+
+fn render_lens_picker_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let width = usize::from(area.width);
+    let preview_label = state.lenses.label(state.lens_picker_idx);
+    let committed_label = state.lenses.label(state.lens);
+    let title = if state.is_previewing_lens() {
+        format!(" Lenses  Previewing {preview_label} (active: {committed_label})")
+    } else {
+        format!(" Lenses  {committed_label} (active)")
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        truncate(&title, width),
+        Style::default()
+            .fg(if state.is_previewing_lens() {
+                palette.accent
+            } else {
+                palette.text_primary
+            })
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let candidates = lens_picker_rows(state, width, palette);
+    let visible_body = usize::from(area.height.saturating_sub(1));
+    lines.extend(windowed_body_lines(
+        candidates,
+        Some(state.lens_picker_idx),
+        visible_body,
+    ));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn lens_picker_rows(
+    state: &AppState,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<(Option<usize>, Line<'static>)> {
+    state
+        .lenses
+        .visible()
+        .enumerate()
+        .map(|(idx, label)| {
+            let focused = idx == state.lens_picker_idx;
+            let cursor = if focused { '▸' } else { ' ' };
+            let active = if idx == state.lens { '●' } else { ' ' };
+            let shortcut = if idx < 9 {
+                format!("  {}", idx + 1)
+            } else {
+                String::new()
+            };
+            let text = format!(" {cursor} {active} {label}{shortcut}");
+            (
+                Some(idx),
+                Line::from(Span::styled(
+                    truncate(&text, width),
+                    Style::default().fg(palette.text_primary).bg(if focused {
+                        palette.surface_hover
+                    } else {
+                        palette.bg
+                    }),
+                )),
+            )
+        })
+        .collect()
+}
+
+fn render_lens_preview_workspace(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    palette: &ThemePalette,
+) {
+    let rows = state.display_workloads();
+    render_lens_preview_with_rows_and_sel(
+        frame,
+        area,
+        state,
+        snap,
+        eval,
+        &rows,
+        state.selected_display_index(),
+        palette,
+    );
+}
+
+pub(crate) fn render_lens_preview_with_rows(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    rows: &[&StabilizedWorkload],
+    palette: &ThemePalette,
+) {
+    render_lens_preview_with_rows_and_sel(frame, area, state, snap, eval, rows, None, palette);
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-19): Shared workspace preview helper avoids duplicating full/compact/narrow layout logic.
+fn render_lens_preview_with_rows_and_sel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    rows: &[&StabilizedWorkload],
+    sel_idx: Option<usize>,
+    palette: &ThemePalette,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let narrow = area.width < 70;
+    let is_full = area.width >= 100 && area.height >= 12;
+    if is_full {
+        let scrub_banner =
+            u16::from(state.is_scrubbed() || state.pinned_baseline_index().is_some());
+        let ribbon_tracks = ribbon_track_count(eval);
+        let raw_ribbon_h = if eval.ribbon && ribbon_tracks > 0 {
+            1 + ribbon_tracks + scrub_banner
+        } else {
+            0
+        };
+        let sub_rows = subsystem_line_count(snap, eval, true);
+        let ribbon_h = if raw_ribbon_h > 0 && area.height >= raw_ribbon_h + 1 + sub_rows + 1 + 3 {
+            raw_ribbon_h
+        } else {
+            0
+        };
+        let ribbon_rule = u16::from(ribbon_h > 0);
+        let chunks = Layout::vertical([
+            Constraint::Length(ribbon_h),
+            Constraint::Length(ribbon_rule),
+            Constraint::Length(sub_rows),
+            Constraint::Length(1),
+            Constraint::Min(2),
+        ])
+        .split(area);
+        let [ribbon_area, r1, subs_area, r2, work_area] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+            chunks.get(3).copied().unwrap_or(area),
+            chunks.get(4).copied().unwrap_or(area),
+        ];
+        if ribbon_h > 0 {
+            render_pressure_ribbon(frame, ribbon_area, state, snap, eval, palette);
+            render_hairline(frame, r1, palette);
+        }
+        render_subsystems(frame, subs_area, state, snap, eval, palette, true);
+        render_hairline(frame, r2, palette);
+        render_workloads_rows(frame, work_area, state, eval, rows, sel_idx, palette, false);
+        return;
+    }
+
+    let sub_rows = if narrow {
+        narrow_subsystem_count(eval)
+    } else {
+        subsystem_line_count(snap, eval, false)
+    };
+    let capped_subs = sub_rows.min(area.height.saturating_sub(3).max(1));
+    let show_work = area.height > capped_subs + 1;
+    let rule_h = u16::from(show_work);
+    let chunks = Layout::vertical([
+        Constraint::Length(capped_subs),
+        Constraint::Length(rule_h),
+        Constraint::Min(0),
+    ])
+    .split(area);
+    let [subs_area, rule_area, work_area] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+    ];
+    if narrow {
+        render_subsystems_narrow(frame, subs_area, snap, eval, palette);
+    } else {
+        render_subsystems(frame, subs_area, state, snap, eval, palette, false);
+    }
+    if show_work {
+        render_hairline(frame, rule_area, palette);
+        render_workloads_rows(
+            frame, work_area, state, eval, rows, sel_idx, palette, narrow,
+        );
+    }
+}
+
+fn render_lens_switcher_footer(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
+    let width = usize::from(area.width);
+    let hint = if width >= 74 {
+        " [j/k] Preview  [Enter] Apply  [m] Manage  [u] Undo  [Esc] Cancel"
+    } else if width >= 54 {
+        " [j/k]Prev [Enter]Use [m]Manage [u]Undo [Esc]Back"
+    } else {
+        " [Enter] Apply  [m] Manage  [Esc] Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(hint, width),
+            Style::default().fg(palette.text_secondary),
+        ))),
+        area,
+    );
+}
+
+fn render_lens_switcher_list_only(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let width = usize::from(area.width);
+    let mut lines = vec![Line::from(Span::styled(
+        " Lenses",
+        Style::default()
+            .fg(palette.text_primary)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let candidates = lens_picker_rows(state, width, palette);
+    let visible_body = usize::from(area.height.saturating_sub(2));
+    lines.extend(windowed_body_lines(
+        candidates,
+        Some(state.lens_picker_idx),
+        visible_body,
+    ));
+    let hint = if width >= 54 {
+        " [j/k]Prev [Enter]Use [m]Manage [u]Undo [Esc]Back"
+    } else {
+        " [Enter] Apply  [m] Manage  [Esc]"
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(hint, width),
+        Style::default().fg(palette.text_secondary),
+    )));
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
@@ -1644,7 +2501,10 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
             )));
         }
         lines.push(Line::from(Span::styled(
-            " [h] Hosts  [Tab] Next  [q] Quit",
+            truncate(
+                " [h] Hosts  [Tab] Next  [,] Settings  [?] Help  [q] Quit",
+                usize::from(area.width),
+            ),
             Style::default().fg(palette.text_secondary),
         )));
         frame.render_widget(Paragraph::new(lines), area);
@@ -1661,7 +2521,578 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
             Style::default().fg(palette.pressure),
         )));
     }
+    lines.push(Line::from(Span::styled(
+        truncate(" [,] Settings  [?] Help  [q] Quit", usize::from(area.width)),
+        Style::default().fg(palette.text_secondary),
+    )));
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let narrow = area.width < 70;
+    let width = usize::from(area.width);
+    let show_chrome = area.height >= 6;
+    let (hdr_area, top_rule, body_area, bot_rule, ftr_area) = if show_chrome {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        (
+            Some(chunks.first().copied().unwrap_or(area)),
+            Some(chunks.get(1).copied().unwrap_or(area)),
+            chunks.get(2).copied().unwrap_or(area),
+            Some(chunks.get(3).copied().unwrap_or(area)),
+            Some(chunks.get(4).copied().unwrap_or(area)),
+        )
+    } else {
+        (None, None, area, None, None)
+    };
+
+    if let Some(hdr) = hdr_area {
+        render_settings_header(frame, hdr, state, narrow, palette);
+    }
+    if let Some(rule) = top_rule {
+        render_hairline(frame, rule, palette);
+    }
+
+    let mut lines = Vec::new();
+    push_settings_field_lines(&mut lines, state, narrow, width, palette);
+    push_settings_status_lines(&mut lines, state, body_area.height, width, palette);
+    push_settings_notice_lines(&mut lines, state, body_area.height, width, palette);
+    lines.truncate(usize::from(body_area.height));
+    frame.render_widget(Paragraph::new(lines), body_area);
+
+    if let Some(rule) = bot_rule {
+        render_hairline(frame, rule, palette);
+    }
+    if let Some(ftr) = ftr_area {
+        render_settings_footer(frame, ftr, state, width, palette);
+    }
+}
+
+fn render_settings_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    narrow: bool,
+    palette: &ThemePalette,
+) {
+    let editor = &state.settings;
+    let title = if narrow {
+        "Local daemon settings"
+    } else {
+        "Settings — Local daemon"
+    };
+    let mut spans = vec![
+        Span::styled(
+            " baro  ",
+            Style::default()
+                .fg(palette.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(title, Style::default().fg(palette.accent)),
+    ];
+    if editor.demo_mode {
+        spans.push(Span::styled(
+            "  (demo)",
+            Style::default().fg(palette.text_secondary),
+        ));
+    } else if let Some(op) = editor.pending_op {
+        let label = match op {
+            PendingSettingsOp::Loading => "  loading…",
+            PendingSettingsOp::Saving => "  saving…",
+            PendingSettingsOp::Restarting => "  restarting…",
+        };
+        spans.push(Span::styled(label, Style::default().fg(palette.accent)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn push_settings_field_lines(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    narrow: bool,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.settings;
+    let validation = editor.validate();
+    let target_text = if editor.demo_mode {
+        String::from(" Target: local daemon (disabled in demo mode)")
+    } else if state.host_count() > 1 {
+        let peer_label = state.active_host_label().unwrap_or("peer");
+        let is_remote = !matches!(
+            state.active_host_status(),
+            Some(PeerStatus::Local | PeerStatus::LocalFallback { .. })
+        );
+        if is_remote {
+            format!(" Target: local daemon (viewing peer: {peer_label})")
+        } else {
+            format!(" Target: local daemon (this machine · viewing {peer_label})")
+        }
+    } else {
+        String::from(" Target: local daemon (this machine)")
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&target_text, width),
+        Style::default().fg(palette.text_secondary),
+    )));
+
+    let editable = !editor.demo_mode && editor.pending_op.is_none() && !editor.confirm_restart;
+    lines.push(settings_field_line(
+        &SettingsFieldRow {
+            focused: editor.focused == SettingsField::TickMs && !editor.confirm_restart,
+            editable,
+            label: if narrow {
+                "Interval (ms):"
+            } else {
+                "Sampling interval (ms):"
+            },
+            draft: &editor.tick_draft,
+            has_error: validation.tick_error.is_some(),
+        },
+        narrow,
+        width,
+        palette,
+    ));
+    if let Some(err) = validation.tick_error {
+        for wrapped in wrap_lines("   ! ", err, width) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(palette.stall),
+            )));
+        }
+    }
+
+    lines.push(settings_field_line(
+        &SettingsFieldRow {
+            focused: editor.focused == SettingsField::HistoryFrames && !editor.confirm_restart,
+            editable,
+            label: if narrow {
+                "History (frames):"
+            } else {
+                "History capacity (frames):"
+            },
+            draft: &editor.frames_draft,
+            has_error: validation.frames_error.is_some(),
+        },
+        narrow,
+        width,
+        palette,
+    ));
+    if let Some(err) = validation.frames_error {
+        for wrapped in wrap_lines("   ! ", err, width) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(palette.stall),
+            )));
+        }
+    }
+}
+
+fn push_settings_status_lines(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.settings;
+    let validation = editor.validate();
+    if body_height >= 12 {
+        lines.push(Line::from(""));
+    }
+
+    let saved_line = match editor.saved {
+        Some(saved) => format!(
+            " Saved:  {} ms · {} frames (est. {})",
+            saved.tick_ms(),
+            saved.history_frames(),
+            saved.retention_label()
+        ),
+        None if editor.load_error.is_some() => String::from(" Saved:  unreadable daemon.json"),
+        None => String::from(" Saved:  loading…"),
+    };
+    let saved_color = if editor.load_error.is_some() {
+        palette.stall
+    } else {
+        palette.text_primary
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&saved_line, width),
+        Style::default().fg(saved_color),
+    )));
+
+    let (active_line, active_color) = match &editor.active {
+        ActiveDaemonState::Unknown | ActiveDaemonState::Loading => (
+            String::from(" Active: checking local daemon…"),
+            palette.text_secondary,
+        ),
+        ActiveDaemonState::Running(active) => (
+            format!(
+                " Active: {} ms · {} frames (est. {})",
+                active.tick_ms(),
+                active.history_frames(),
+                active.retention_label()
+            ),
+            palette.text_primary,
+        ),
+        ActiveDaemonState::Offline(reason) => (
+            format!(" Active: offline ({reason})"),
+            palette.text_secondary,
+        ),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&active_line, width),
+        Style::default().fg(active_color),
+    )));
+
+    let (draft_line, draft_color) = match validation.parsed {
+        Some(draft) => {
+            let dirty = if !editor.demo_mode && editor.is_dirty() {
+                " · unsaved"
+            } else {
+                ""
+            };
+            (
+                format!(" Draft:  est. retention {}{dirty}", draft.retention_label()),
+                palette.text_secondary,
+            )
+        }
+        None => (
+            String::from(" Draft:  invalid (fix highlighted field)"),
+            palette.pressure,
+        ),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&draft_line, width),
+        Style::default().fg(draft_color),
+    )));
+
+    if let Some(local_frames) = state.local_buffer_frames()
+        && local_frames > 0
+    {
+        lines.push(Line::from(Span::styled(
+            truncate(
+                &format!(" Local buffer: {local_frames} frames inspectable now"),
+                width,
+            ),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+
+    if editor.restart_required() && !editor.confirm_restart {
+        lines.push(Line::from(Span::styled(
+            truncate(
+                " Restart required to apply saved settings ([r] restart).",
+                width,
+            ),
+            Style::default().fg(palette.pressure),
+        )));
+    }
+}
+
+fn push_settings_notice_lines(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.settings;
+    if editor.confirm_restart {
+        if body_height >= 12 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            truncate(" Confirm local daemon restart", width),
+            Style::default()
+                .fg(palette.pressure)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(saved) = editor.saved {
+            let summary = format!(
+                "Applies {} ms interval and {} frames (est. {}) on this machine.",
+                saved.tick_ms(),
+                saved.history_frames(),
+                saved.retention_label()
+            );
+            for wrapped in wrap_lines(" ", &summary, width) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(palette.text_primary),
+                )));
+            }
+        }
+        for wrapped in wrap_lines(
+            " Warning: ",
+            "restarting clears buffered in-memory history.",
+            width,
+        ) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(palette.pressure),
+            )));
+        }
+    } else if let Some(banner) = &editor.banner {
+        if body_height >= 13 {
+            lines.push(Line::from(""));
+        }
+        let color = match banner.kind {
+            SettingsBannerKind::Info => palette.accent,
+            SettingsBannerKind::Warning => palette.pressure,
+            SettingsBannerKind::Error => palette.stall,
+        };
+        for wrapped in wrap_lines(" ", &banner.text, width) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(color),
+            )));
+        }
+    }
+}
+
+fn render_settings_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.settings;
+    let hint = if editor.confirm_restart {
+        " [y/Enter] Confirm restart  [n/Esc] Cancel"
+    } else if editor.demo_mode {
+        " Demo mode (read-only)  [Esc] Close"
+    } else if width >= 96 {
+        " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [r] Restart  [g] Reload  [Esc] Close"
+    } else if width >= 70 {
+        " [0-9] Edit  [Tab] Field  [Enter] Save  [d] Reset  [r] Restart  [Esc] Close"
+    } else {
+        " [0-9]Edit [Enter]Save [d]Reset [r]Restart [Esc]Back"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(hint, width),
+            Style::default().fg(palette.text_secondary),
+        ))),
+        area,
+    );
+}
+
+struct SettingsFieldRow<'a> {
+    focused: bool,
+    editable: bool,
+    label: &'a str,
+    draft: &'a str,
+    has_error: bool,
+}
+
+fn settings_field_line(
+    row: &SettingsFieldRow<'_>,
+    narrow: bool,
+    width: usize,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let cursor = if row.focused { '▸' } else { ' ' };
+    let bg = if row.focused {
+        palette.surface_hover
+    } else {
+        palette.bg
+    };
+    let label_width = if narrow { 18 } else { 27 };
+    let caret = if row.focused && row.editable { "_" } else { "" };
+    let value_str = if row.draft.is_empty() && !row.focused {
+        String::from("(empty)")
+    } else {
+        format!("{}{caret}", row.draft)
+    };
+    let val_color = if row.has_error {
+        palette.stall
+    } else if row.focused {
+        palette.accent
+    } else {
+        palette.text_primary
+    };
+    let prefix = format!(" {cursor} {}", pad_right(row.label, label_width));
+    let avail = width.saturating_sub(display_width(&prefix) + 1);
+    Line::from(vec![
+        Span::styled(prefix, Style::default().fg(palette.text_primary).bg(bg)),
+        Span::styled(" ", Style::default().bg(bg)),
+        Span::styled(
+            truncate(&value_str, avail),
+            Style::default()
+                .fg(val_color)
+                .bg(bg)
+                .add_modifier(if row.focused {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ])
+}
+
+fn render_help(frame: &mut Frame<'_>, area: Rect, _state: &AppState, palette: &ThemePalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let narrow = area.width < 70;
+    let show_chrome = area.height >= 6;
+    let (hdr_area, top_rule, body_area, bot_rule, ftr_area) = if show_chrome {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        (
+            Some(chunks.first().copied().unwrap_or(area)),
+            Some(chunks.get(1).copied().unwrap_or(area)),
+            chunks.get(2).copied().unwrap_or(area),
+            Some(chunks.get(3).copied().unwrap_or(area)),
+            Some(chunks.get(4).copied().unwrap_or(area)),
+        )
+    } else {
+        (None, None, area, None, None)
+    };
+
+    if let Some(hdr) = hdr_area {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " baro  ",
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("Keyboard controls", Style::default().fg(palette.accent)),
+            ])),
+            hdr,
+        );
+    }
+    if let Some(rule) = top_rule {
+        render_hairline(frame, rule, palette);
+    }
+
+    let entries: [(&str, &str); 14] = [
+        (",", "Local daemon settings (interval, history)"),
+        ("v / V / 1-9", "Preview lenses, cycle, jump ([m] manage)"),
+        ("v -> m", "Create, edit, move, hide, restore lenses"),
+        ("h / Tab", "Switch hosts ([m] manage) or next host"),
+        ("h -> m", "Add, edit, probe, remove saved hosts"),
+        ("Space / [/]", "Pause live view and step through history"),
+        ("p / P", "Pin baseline / clear pinned baseline"),
+        ("c", "Compare spike vs preceding healthy sample"),
+        ("s / l", "Jump to peak pressure spike / live"),
+        ("/", "Filter workloads by name, dir, or proc"),
+        ("f", "Freeze or unfreeze workload row order"),
+        ("j / k / Enter", "Move selection and toggle inspector"),
+        ("?", "Toggle this keyboard help screen"),
+        ("q / Ctrl+C", "Quit baro"),
+    ];
+    let key_col = if narrow { 13 } else { 15 };
+    let mut lines: Vec<Line<'_>> = entries
+        .into_iter()
+        .map(|(keys, desc)| {
+            let key_part = format!(" {}", pad_right(keys, key_col));
+            let desc_budget = width.saturating_sub(display_width(&key_part) + 1);
+            Line::from(vec![
+                Span::styled(key_part, Style::default().fg(palette.accent)),
+                Span::raw(" "),
+                Span::styled(
+                    truncate(desc, desc_budget),
+                    Style::default().fg(palette.text_primary),
+                ),
+            ])
+        })
+        .collect();
+
+    let max_rows = usize::from(body_area.height);
+    if lines.len() > max_rows {
+        lines.truncate(max_rows);
+    }
+    frame.render_widget(Paragraph::new(lines), body_area);
+
+    if let Some(rule) = bot_rule {
+        render_hairline(frame, rule, palette);
+    }
+    if let Some(ftr) = ftr_area {
+        let hint = if width >= 66 {
+            " [v] Lenses  [h] Hosts  [,] Settings  [Esc/?] Close  [q] Quit"
+        } else {
+            " [v]Lenses [h]Hosts [,]Settings [Esc/?]Close [q]Quit"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(hint, width),
+                Style::default().fg(palette.text_secondary),
+            ))),
+            ftr,
+        );
+    }
+}
+
+pub(crate) fn wrap_lines(prefix: &str, text: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let prefix_w = display_width(prefix);
+    let cont_prefix = " ".repeat(prefix_w.min(max_cols.saturating_sub(1)));
+    let budget = max_cols.saturating_sub(prefix_w).max(1);
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0_usize;
+
+    for word in text.split_whitespace() {
+        let word_w = display_width(word);
+        if cur_w == 0 {
+            if word_w <= budget {
+                current.push_str(word);
+                cur_w = word_w;
+            } else {
+                current = truncate(word, budget);
+                cur_w = display_width(&current);
+            }
+        } else if cur_w + 1 + word_w <= budget {
+            current.push(' ');
+            current.push_str(word);
+            cur_w += 1 + word_w;
+        } else {
+            let lead = if out.is_empty() {
+                prefix
+            } else {
+                cont_prefix.as_str()
+            };
+            out.push(format!("{lead}{current}"));
+            current = if word_w <= budget {
+                word.to_string()
+            } else {
+                truncate(word, budget)
+            };
+            cur_w = display_width(&current);
+        }
+    }
+
+    if !current.is_empty() || out.is_empty() {
+        let lead = if out.is_empty() {
+            prefix
+        } else {
+            cont_prefix.as_str()
+        };
+        out.push(format!("{lead}{current}"));
+    }
+    out
 }
 
 fn render_host_switcher(
@@ -1799,6 +3230,9 @@ fn host_switcher_row_line(
 fn peer_status_meta(status: &PeerStatus, palette: &ThemePalette) -> (&'static str, String, Color) {
     match status {
         PeerStatus::Local => ("●", String::from("local"), palette.healthy),
+        PeerStatus::LocalFallback { reason } => {
+            ("●", format!("local · {reason}"), palette.pressure)
+        }
         PeerStatus::Connecting => ("○", String::from("connecting"), palette.text_secondary),
         PeerStatus::Connected { rtt_ms, transport } => {
             let desc = rtt_ms.map_or_else(|| transport.clone(), |ms| format!("{transport} {ms}ms"));
@@ -1835,7 +3269,7 @@ fn history_net_peak(history: &HistoryStore) -> u64 {
         .max(1_048_576)
 }
 
-fn health_color(health: HealthState, palette: &ThemePalette) -> Color {
+pub(crate) fn health_color(health: HealthState, palette: &ThemePalette) -> Color {
     match health {
         HealthState::Healthy => palette.healthy,
         HealthState::Pressured => palette.pressure,
@@ -1849,31 +3283,31 @@ fn spark_char(pct: f32) -> char {
     SPARK_GLYPHS.get(idx).copied().unwrap_or('█')
 }
 
-fn recent_spark(
+fn recent_spark<V: Into<Option<f32>>>(
     history: &HistoryStore,
     end_idx: usize,
     len: usize,
-    extract: impl Fn(&SystemSnapshot) -> f32,
+    extract: impl Fn(&SystemSnapshot) -> V,
 ) -> String {
     let end = (end_idx + 1).min(history.len());
     let start = end.saturating_sub(len);
     let mut out = String::with_capacity(len);
     for idx in start..end {
         if let Some(frame) = history.get(idx) {
-            out.push(spark_char(extract(frame)));
+            out.push(extract(frame).into().map_or(' ', spark_char));
         }
     }
     while out.chars().count() < len {
-        out.insert(0, '▁');
+        out.insert(0, ' ');
     }
     out
 }
 
-fn display_width(input: &str) -> usize {
+pub(crate) fn display_width(input: &str) -> usize {
     input.chars().filter_map(UnicodeWidthChar::width).sum()
 }
 
-fn pad_right(input: &str, width: usize) -> String {
+pub(crate) fn pad_right(input: &str, width: usize) -> String {
     let trunc = truncate(input, width);
     let w = display_width(&trunc);
     if w < width {
@@ -1883,7 +3317,7 @@ fn pad_right(input: &str, width: usize) -> String {
     }
 }
 
-fn truncate(input: &str, max_cols: usize) -> String {
+pub(crate) fn truncate(input: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }

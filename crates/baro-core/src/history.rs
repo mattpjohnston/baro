@@ -226,10 +226,19 @@ impl HistoryStore {
     /// Index of the highest-pressure snapshot that actually left [`HealthState::Healthy`].
     #[must_use]
     pub fn find_peak_spike_index(&self) -> Option<usize> {
+        self.find_peak_spike_index_where(has_non_healthy_subsystem)
+    }
+
+    /// Finds the most pressured frame among those matching the selected lens's warning rules.
+    #[must_use]
+    pub fn find_peak_spike_index_where(
+        &self,
+        is_spike: impl Fn(&SystemSnapshot) -> bool,
+    ) -> Option<usize> {
         self.frames
             .iter()
             .enumerate()
-            .filter(|(_, frame)| has_non_healthy_subsystem(frame))
+            .filter(|(_, frame)| is_spike(frame))
             .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
             .map(|(idx, _)| idx)
     }

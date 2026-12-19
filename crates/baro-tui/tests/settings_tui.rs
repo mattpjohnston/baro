@@ -1,0 +1,578 @@
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use baro_core::hosts::PeerStatus;
+use baro_core::settings::DaemonSettings;
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::HostId;
+use baro_tui::app::{AppState, InputMode, LoopAction};
+use baro_tui::settings::{ActiveDaemonState, SettingsCommand, SettingsEvent, SettingsField};
+use baro_tui::theme::{ThemeKind, ThemePalette};
+use baro_tui::ui;
+use barod::client::PeerUpdate;
+
+fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(term) => term,
+        Err(never) => match never {},
+    };
+    if let Err(never) = terminal.draw(|frame| ui::render(frame, state)) {
+        match never {}
+    }
+    let buf = terminal.backend().buffer();
+
+    let mut out = String::new();
+    for y in 0..height {
+        let mut skip = 0_usize;
+        for x in 0..width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if let Some(cell) = buf.cell((x, y)) {
+                let sym = cell.symbol();
+                let w = sym.width();
+                if w > 1 {
+                    skip = w - 1;
+                }
+                out.push_str(sym);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn assert_no_box_corners(rendered: &str) {
+    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !rendered.contains(corner),
+            "found forbidden box corner '{corner}' in:\n{rendered}"
+        );
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn multi_peer_state_on_remote() -> Result<AppState, Box<dyn std::error::Error>> {
+    let mut local_sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut remote_sim = SimCollector::with_scenario(19, SimScenario::AgentsMemory);
+    let local_frames = local_sim.preseed_history(30);
+    let mut remote_frames = remote_sim.preseed_history(20);
+    let remote_id = HostId::new("linux-ml")?;
+    for frame in &mut remote_frames {
+        frame.host.id = remote_id.clone();
+    }
+
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("local")?, PeerStatus::Local),
+            (
+                remote_id,
+                PeerStatus::Connected {
+                    rtt_ms: Some(4),
+                    transport: String::from("tcp"),
+                },
+            ),
+        ],
+        1,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: local_frames,
+        status: PeerStatus::Local,
+    });
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: remote_frames,
+        status: PeerStatus::Connected {
+            rtt_ms: Some(4),
+            transport: String::from("tcp"),
+        },
+    });
+    Ok(state)
+}
+
+fn open_and_seed_settings(state: &mut AppState, saved: DaemonSettings, active: ActiveDaemonState) {
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char(','))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Refresh {
+            overwrite_draft: true,
+        })
+    );
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(saved),
+        active,
+        overwrite_draft: true,
+    });
+}
+
+fn replace_focused_digits(state: &mut AppState, digits: &str) {
+    state.handle_key(ctrl('u'));
+    for ch in digits.chars() {
+        state.handle_key(key(KeyCode::Char(ch)));
+    }
+}
+
+#[test]
+fn settings_editor_58_col_peer_help_inline_validation_and_escape_cancel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+
+    let narrow_normal = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&narrow_normal);
+    assert!(narrow_normal.contains("[,] Settings"), "{narrow_normal}");
+
+    // `s` remains peak-spike navigation, not Settings.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('s'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Normal);
+
+    // `?` opens discoverable Help, and `,` jumps directly to Settings.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('?'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Help);
+    let help_view = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&help_view);
+    assert!(help_view.contains("Keyboard controls"), "{help_view}");
+    assert!(help_view.contains("Local daemon settings"), "{help_view}");
+
+    let defaults = DaemonSettings::default();
+    open_and_seed_settings(&mut state, defaults, ActiveDaemonState::Running(defaults));
+
+    let loaded_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&loaded_58);
+    assert!(loaded_58.contains("local daemon"), "{loaded_58}");
+    assert!(loaded_58.contains("viewing peer: linux-ml"), "{loaded_58}");
+    assert!(loaded_58.contains("Saved:  1000 ms"), "{loaded_58}");
+    assert!(loaded_58.contains("Active: 1000 ms"), "{loaded_58}");
+    assert!(loaded_58.contains("15m 0s"), "{loaded_58}");
+    assert!(loaded_58.contains("30 frames inspectable"), "{loaded_58}");
+
+    // Invalid drafts remain visible inline and refuse to save.
+    replace_focused_digits(&mut state, "49");
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.take_settings_command(), None);
+    assert_eq!(state.settings.tick_draft, "49");
+    let invalid_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&invalid_58);
+    assert!(invalid_58.contains("49"), "{invalid_58}");
+    assert!(invalid_58.contains("at least 50 ms"), "{invalid_58}");
+
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.settings.focused, SettingsField::HistoryFrames);
+    replace_focused_digits(&mut state, "0");
+    let invalid_both = render_to_string(&state, 58, 20);
+    assert!(
+        invalid_both.contains("at least one frame"),
+        "{invalid_both}"
+    );
+
+    // Escape discards invalid draft and restores prior peer selection.
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.active_host_index(), 1);
+    assert_eq!(state.active_host_label(), Some("linux-ml"));
+    Ok(())
+}
+
+#[test]
+fn settings_editor_58_col_save_reset_and_confirmed_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+    let defaults = DaemonSettings::default();
+    let edited = DaemonSettings::new(500, 120)?;
+    open_and_seed_settings(&mut state, defaults, ActiveDaemonState::Running(defaults));
+
+    replace_focused_digits(&mut state, "01000");
+    state.handle_key(key(KeyCode::Char('r')));
+    assert!(state.settings.confirm_restart);
+    state.handle_key(key(KeyCode::Esc));
+    replace_focused_digits(&mut state, "500");
+    state.handle_key(key(KeyCode::Tab));
+    replace_focused_digits(&mut state, "120");
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Save {
+            expected: defaults,
+            updated: edited,
+        })
+    );
+
+    state.apply_settings_event(SettingsEvent::Saved {
+        saved: edited,
+        active: ActiveDaemonState::Running(defaults),
+    });
+    assert!(state.settings.restart_required());
+    let pending_restart = render_to_string(&state, 58, 20);
+    assert!(
+        pending_restart.contains("Saved:  500 ms"),
+        "{pending_restart}"
+    );
+    assert!(
+        pending_restart.contains("Active: 1000 ms"),
+        "{pending_restart}"
+    );
+    assert!(
+        pending_restart.contains("Restart required"),
+        "{pending_restart}"
+    );
+
+    // Pressing `r` requires confirmation with a buffered-history loss warning.
+    state.handle_key(key(KeyCode::Char('r')));
+    assert!(state.settings.confirm_restart);
+    assert_eq!(state.take_settings_command(), None);
+    let confirm_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&confirm_58);
+    assert!(
+        confirm_58.contains("Confirm local daemon restart"),
+        "{confirm_58}"
+    );
+    assert!(
+        confirm_58.contains("buffered in-memory history"),
+        "{confirm_58}"
+    );
+
+    // Digits under open confirmation must not mutate drafts.
+    state.handle_key(key(KeyCode::Char('9')));
+    assert_eq!(state.settings.tick_draft, "500");
+    assert_eq!(state.settings.frames_draft, "120");
+
+    state.handle_key(key(KeyCode::Char('n')));
+    assert!(!state.settings.confirm_restart);
+    assert_eq!(state.take_settings_command(), None);
+
+    state.handle_key(key(KeyCode::Char('r')));
+    state.handle_key(key(KeyCode::Char('y')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Restart { expected: edited })
+    );
+    state.apply_settings_event(SettingsEvent::Restarted { active: edited });
+    assert!(!state.settings.restart_required());
+    assert_eq!(state.active_host_index(), 1);
+
+    // Reset to defaults loads 1000 / 900 and saves cleanly on Enter.
+    state.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(state.settings.tick_draft, "1000");
+    assert_eq!(state.settings.frames_draft, "900");
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Save {
+            expected: edited,
+            updated: defaults,
+        })
+    );
+
+    let tiny = render_to_string(&state, 40, 12);
+    assert_no_box_corners(&tiny);
+    assert!(tiny.contains("baro"), "{tiny}");
+    Ok(())
+}
+
+#[test]
+fn settings_editor_handles_save_and_restart_conflicts_preserving_draft()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+    let defaults = DaemonSettings::default();
+    let external = DaemonSettings::new(250, 900)?;
+    let local_edit = DaemonSettings::new(500, 600)?;
+
+    open_and_seed_settings(&mut state, defaults, ActiveDaemonState::Running(defaults));
+    replace_focused_digits(&mut state, "500");
+    state.handle_key(key(KeyCode::Tab));
+    replace_focused_digits(&mut state, "600");
+    state.handle_key(key(KeyCode::Enter));
+    let _ = state.take_settings_command();
+
+    state.apply_settings_event(SettingsEvent::SaveConflict {
+        message: String::from("daemon settings changed in another client"),
+        latest_saved: Ok(external),
+        active: ActiveDaemonState::Running(defaults),
+    });
+
+    assert!(state.settings.conflict);
+    assert_eq!(state.settings.tick_draft, "500");
+    assert_eq!(state.settings.frames_draft, "600");
+    assert_eq!(state.settings.saved, Some(external));
+    let conflict_view = render_to_string(&state, 80, 24);
+    assert!(conflict_view.contains("Conflict:"), "{conflict_view}");
+    assert!(conflict_view.contains("250 ms"), "{conflict_view}");
+
+    state.handle_key(key(KeyCode::Char('r')));
+    assert!(!state.settings.confirm_restart);
+
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Save {
+            expected: external,
+            updated: local_edit,
+        })
+    );
+    state.apply_settings_event(SettingsEvent::Saved {
+        saved: local_edit,
+        active: ActiveDaemonState::Running(defaults),
+    });
+    assert!(!state.settings.conflict);
+
+    state.handle_key(key(KeyCode::Char('r')));
+    state.handle_key(key(KeyCode::Char('y')));
+    let _ = state.take_settings_command();
+    state.apply_settings_event(SettingsEvent::RestartConflict {
+        message: String::from("daemon settings changed in another client"),
+        latest_saved: Ok(external),
+        active: ActiveDaemonState::Running(defaults),
+    });
+    assert!(state.settings.conflict);
+    assert!(!state.settings.confirm_restart);
+    assert_eq!(state.settings.saved, Some(external));
+
+    state.handle_key(key(KeyCode::Char('g')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Refresh {
+            overwrite_draft: true,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn demo_mode_disallows_real_service_edits_and_restart() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(20);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark))
+        .with_demo_mode(true);
+
+    state.handle_key(key(KeyCode::Char(',')));
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(state.take_settings_command(), None);
+
+    for ev in [
+        key(KeyCode::Backspace),
+        key(KeyCode::Char('5')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('d')),
+        key(KeyCode::Char('r')),
+        key(KeyCode::Char('y')),
+        key(KeyCode::Char('g')),
+    ] {
+        state.handle_key(ev);
+        assert_eq!(state.take_settings_command(), None);
+        assert!(!state.settings.confirm_restart);
+    }
+    assert_eq!(state.settings.tick_draft, "1000");
+    assert_eq!(state.settings.frames_draft, "900");
+
+    let view = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&view);
+    assert!(view.contains("demo mode"), "{view}");
+    assert!(view.contains("read-only"), "{view}");
+}
+
+#[cfg(unix)]
+struct DirCleanup(PathBuf);
+
+#[cfg(unix)]
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+const PTY_DRIVER: &str = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+baro_bin = sys.argv[1]
+mode = sys.argv[2]
+peer_arg = sys.argv[3] if len(sys.argv) > 3 else ""
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 58, 0, 0))
+
+if mode == "live":
+    cmd = [baro_bin, "--no-autostart", "--peer", peer_arg, "-S", "peer-node"]
+elif mode == "bad-config":
+    cmd = [baro_bin]
+else:
+    cmd = [baro_bin, "--demo-multi-host"]
+
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+
+buf = bytearray()
+def drain(duration):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+
+def send(data, pause=0.25):
+    os.write(master, data)
+    drain(pause)
+
+deadline = time.monotonic() + 6
+while b"Quit" not in buf and time.monotonic() < deadline:
+    drain(0.1)
+if mode == "bad-config":
+    while b"daemon.json" not in buf and time.monotonic() < deadline:
+        drain(0.1)
+    send(b"q")
+elif mode == "live":
+    send(b",", 0.35)
+    send(b"\x15250", 0.2)
+    send(b"\x1b", 0.25)
+    send(b",", 0.35)
+    send(b"\x15500\r", 0.4)
+    send(b"r", 0.25)
+    send(b"n", 0.2)
+    send(b"\x1b", 0.2)
+    send(b"q", 0.3)
+else:
+    send(b",", 0.3)
+    send(b"\x15500\r", 0.2)
+    send(b"ry", 0.2)
+    send(b"\x1b", 0.2)
+    send(b"q", 0.3)
+
+rc = proc.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+
+#[cfg(unix)]
+// REASON(2026-12-18): Drives the real `baro` binary inside an isolated 58-column PTY for black-box TUI verification.
+#[expect(clippy::disallowed_types)]
+fn run_pty_58(
+    mode: &str,
+    peer_arg: Option<&str>,
+    cfg_dir: &std::path::Path,
+    sandbox: &std::path::Path,
+) -> io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c")
+        .arg(PTY_DRIVER)
+        .arg(env!("CARGO_BIN_EXE_baro"))
+        .arg(mode);
+    if let Some(peer) = peer_arg {
+        cmd.arg(peer);
+    }
+    cmd.env("XDG_CONFIG_HOME", cfg_dir)
+        .env("XDG_RUNTIME_DIR", sandbox)
+        .env("BARO_HOSTS_PATH", sandbox.join("hosts.json"))
+        .env("BARO_LENSES_PATH", sandbox.join("lenses.json"))
+        .env("TERM", "xterm-256color")
+        .output()
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_58_column_peer_edits_cancels_saves_and_guards_demo() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use barod::server::{DaemonConfig, DaemonServer};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let sandbox = std::env::temp_dir().join(format!(
+        "baro-pty-settings-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let cfg_dir = sandbox.join("config");
+    let demo_cfg = sandbox.join("demo-config");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::create_dir_all(&demo_cfg)?;
+    let _cleanup = DirCleanup(sandbox.clone());
+
+    let local_server = DaemonServer::spawn(
+        SimCollector::with_scenario(7, SimScenario::MlDataloader),
+        DaemonConfig::default(),
+    )?;
+    let local_listener = local_server.serve_unix(&sandbox.join("baro/barod.sock"))?;
+    let remote_server = DaemonServer::spawn(
+        SimCollector::with_scenario(19, SimScenario::AgentsMemory),
+        DaemonConfig::default(),
+    )?;
+    let (remote_addr, remote_listener) = remote_server.serve_tcp("127.0.0.1:0")?;
+    let peer_arg = format!("peer-node=tcp://{remote_addr}");
+
+    let live_out = run_pty_58("live", Some(&peer_arg), &cfg_dir, &sandbox)?;
+    assert!(
+        live_out.status.success(),
+        "live 58-col PTY failed ({:?}): {}",
+        live_out.status.code(),
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_screen = String::from_utf8_lossy(&live_out.stdout);
+    assert!(
+        live_screen.contains("Confirm local daemon restart"),
+        "missing restart confirmation in 58-col PTY output"
+    );
+    assert!(
+        live_screen.contains("buffered in-memory history"),
+        "missing history loss warning in 58-col PTY output"
+    );
+    assert_eq!(
+        barod::settings::load(&cfg_dir.join("baro/daemon.json"))?,
+        DaemonSettings::new(500, 900)?
+    );
+
+    let demo_out = run_pty_58("demo", None, &demo_cfg, &sandbox)?;
+    assert!(demo_out.status.success(), "demo PTY failed");
+    assert!(
+        !demo_cfg.join("baro/daemon.json").exists(),
+        "demo mode created daemon.json"
+    );
+
+    remote_server.shutdown();
+    local_server.shutdown();
+    remote_listener.join().expect("remote listener");
+    local_listener.join().expect("local listener");
+
+    let path = cfg_dir.join("baro/daemon.json");
+    fs::write(&path, "{broken")?;
+    let fallback = run_pty_58("bad-config", None, &cfg_dir, &sandbox)?;
+    assert!(fallback.status.success());
+    assert!(String::from_utf8_lossy(&fallback.stdout).contains("daemon.json"));
+    assert_eq!(fs::read_to_string(path)?, "{broken");
+    Ok(())
+}

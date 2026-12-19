@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Package the native CI build, or smoke test prebuilt binaries with --bin-dir."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "packaging"
+SYSTEM = platform.system()
+WINDOWS = SYSTEM == "Windows"
+MAC = SYSTEM == "Darwin"
+TOOLS = Path("Baro.app/Contents/MacOS") if MAC else Path(".")
+SUFFIX = ".exe" if WINDOWS else ""
+PROGRAMS = ("baro-gui", "baro", "barod")
+
+
+def output(*args: str | Path) -> str:
+    return subprocess.check_output(args, text=True).strip()
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.sha256(stream.read()).hexdigest()
+
+
+def dependencies(binary: Path) -> str:
+    if WINDOWS:
+        imports = output("llvm-readobj", "--coff-imports", binary)
+        libraries = re.findall(r"Name: (.+\.dll)", imports, re.IGNORECASE)
+        if not libraries or any(
+            name.lower().startswith(("vcruntime", "msvcp", "concrt"))
+            for name in libraries
+        ):
+            raise SystemExit(f"Check MSVC runtime imports for {binary}: {libraries}")
+        return "\n".join(libraries)
+    if MAC:
+        return "\n".join(output("otool", "-L", binary).splitlines()[1:])
+    return re.sub(r" \(0x[0-9a-f]+\)", "", output("ldd", binary))
+
+
+def smoke(root: Path, runtime: Path) -> None:
+    tools = root / TOOLS
+    env = dict(
+        os.environ,
+        PATH=os.path.join(os.environ["SystemRoot"], "System32")
+        if WINDOWS
+        else "/usr/bin:/bin",
+        XDG_RUNTIME_DIR=str(runtime),
+        XDG_CONFIG_HOME=str(runtime / "config"),
+        BARO_HOSTS_PATH=str(runtime / "hosts.json"),
+        BARO_LENSES_PATH=str(runtime / "lenses.json"),
+    )
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+
+    def run(name: str, *args: str) -> str:
+        return subprocess.check_output(
+            [tools / (name + SUFFIX), *args],
+            cwd=runtime,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            encoding="utf-8",
+        ).strip()
+
+    versions = {name: run(name, "--version") for name in PROGRAMS}
+    version = versions["baro"].removeprefix("baro ")
+    if not version or any(
+        line != f"{name} {version}" for name, line in versions.items()
+    ):
+        raise SystemExit(f"Inconsistent Baro versions in package: {versions}")
+    run("baro-gui", "--help")
+    snapshot = json.loads(run("baro", "--once", "--json"))
+    if not snapshot["host"]["id"]:
+        raise SystemExit("Missing snapshot host")
+    pid_file = runtime / "baro/barod.pid"
+    try:
+        print(run("baro", "server", "start"))
+        # Windows shares a loopback port. Never stop a pre-existing daemon.
+        if not pid_file.is_file():
+            raise SystemExit("Expected a new bundled daemon")
+        print(run("baro", "server", "status"))
+        edited = json.loads(
+            run(
+                "baro",
+                "server",
+                "config",
+                "set",
+                "--tick-ms",
+                "500",
+                "--history-frames",
+                "120",
+                "--json",
+            )
+        )
+        if edited["active"]["tick_ms"] != 1000 or not edited["restart_required"]:
+            raise SystemExit("Saving settings changed the live daemon")
+        run("baro", "server", "restart", "--json")
+        report = json.loads(run("baro", "server", "config", "show", "--json"))
+        active = report["active"]
+        if active != report["saved"] or (
+            active["tick_ms"],
+            active["history_frames"],
+        ) != (500, 120):
+            raise SystemExit(f"Restart did not apply the saved settings: {report}")
+    finally:
+        if pid_file.is_file():
+            print(run("baro", "server", "stop"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--bin-dir", type=Path, help="Existing binaries of unknown revision"
+    )
+    args = parser.parse_args()
+    target = output("rustc", "--print", "host-tuple")
+    revision = "prebuilt"
+    if args.bin_dir is not None:
+        binaries = args.bin_dir.resolve()
+    else:
+        os.chdir(ROOT)
+        revision = output("git", "rev-parse", "HEAD")
+        if revision != os.getenv("GITHUB_SHA") or target != os.getenv(
+            "CARGO_BUILD_TARGET"
+        ):
+            raise SystemExit("CI checkout or native target mismatch")
+        binaries = ROOT / "target" / target / "release"
+
+    name = f"baro-dev-{target}-{revision}"
+    dest = ROOT / "target/packages"
+    dest.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(dir=dest) as work,
+        tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as runtime,
+    ):
+        base = Path(work)
+        stage = base / name
+        tools = stage / TOOLS
+        tools.mkdir(parents=True)
+        programs = [tools / (exe + SUFFIX) for exe in PROGRAMS]
+        for program in programs:
+            shutil.copy2(binaries / program.name, program)
+
+        if MAC:
+            resources = tools.parent / "Resources"
+            resources.mkdir()
+            shutil.copy2(ASSETS / "Baro.icns", resources)
+            for helper in programs[1:]:
+                output("codesign", "--force", "--sign", "-", helper)
+            with (tools.parent / "Info.plist").open("wb") as plist:
+                plistlib.dump(
+                    {
+                        "CFBundleExecutable": "baro-gui",
+                        "CFBundleIconFile": "Baro.icns",
+                        "CFBundleIdentifier": "com.github.mattpjohnston.baro",
+                        "CFBundleName": "Baro",
+                        "CFBundlePackageType": "APPL",
+                        "NSHighResolutionCapable": True,
+                    },
+                    plist,
+                )
+            output("codesign", "--force", "--sign", "-", stage / "Baro.app")
+            output("codesign", "--verify", "--deep", "--strict", stage / "Baro.app")
+            os_build = output("sw_vers")
+        elif WINDOWS:
+            os_build = f"{platform.platform()} {platform.version()}"
+        else:
+            shutil.copy2(ASSETS / "baro.desktop", stage)
+            shutil.copy2(ASSETS / "baro.svg", stage)
+            distro = platform.freedesktop_os_release()["PRETTY_NAME"]
+            os_build = f"{distro} {platform.platform()}"
+
+        shutil.copyfile(
+            ASSETS / ("macos.txt" if MAC else SYSTEM.lower() + ".txt"),
+            stage / "README.txt",
+        )
+        details = [
+            f"Revision: {revision}",
+            f"Native target: {target}",
+            os_build,
+            f"Runner image: {os.getenv('ImageVersion', 'local')}",
+        ]
+        if args.bin_dir is None:
+            details.extend(
+                [
+                    output("rustc", "-vV"),
+                    output("cargo", "-V"),
+                    f"Cargo.lock SHA-256: {digest(ROOT / 'Cargo.lock')}",
+                ]
+            )
+        for program in programs:
+            details.extend(
+                [f"{digest(program)}  {program.name}", dependencies(program)]
+            )
+        (stage / "build.txt").write_text("\n".join(details) + "\n", encoding="utf-8")
+
+        unpacked = base / "test extraction"
+        if MAC:
+            archive = stage.with_suffix(".dmg")
+            # Older macOS runners lack the diskutil image subcommands.
+            modern = (
+                subprocess.run(
+                    ["diskutil", "image", "create", "from", "--help"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if modern:
+                output(
+                    "diskutil",
+                    "image",
+                    "create",
+                    "from",
+                    "--volumeName",
+                    "Baro",
+                    "--format",
+                    "UDZO",
+                    stage,
+                    archive,
+                )
+                output(
+                    "diskutil",
+                    "image",
+                    "attach",
+                    "--readOnly",
+                    "--nobrowse",
+                    "--mountPoint",
+                    unpacked,
+                    archive,
+                )
+            else:
+                output(
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    "Baro",
+                    "-srcfolder",
+                    stage,
+                    "-format",
+                    "UDZO",
+                    archive,
+                )
+                output(
+                    "hdiutil",
+                    "attach",
+                    archive,
+                    "-readonly",
+                    "-nobrowse",
+                    "-mountpoint",
+                    unpacked,
+                )
+            try:
+                smoke(unpacked, Path(runtime))
+            finally:
+                output("diskutil", "eject", unpacked)
+        else:
+            archive = Path(
+                shutil.make_archive(
+                    str(stage), "zip" if WINDOWS else "gztar", base, name
+                )
+            )
+            shutil.unpack_archive(archive, unpacked)
+            smoke(unpacked / name, Path(runtime))
+
+        checksum = f"{digest(archive)}  {archive.name}\n"
+        archive.replace(dest / archive.name)
+        (dest / (archive.name + ".sha256")).write_text(checksum, encoding="ascii")
+        print(checksum, end="")
+
+
+if __name__ == "__main__":
+    main()

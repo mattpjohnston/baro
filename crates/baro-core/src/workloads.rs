@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::profiles::{Grouping, SortBy};
 use crate::types::{AttentionBucket, Bytes, NonNegF32, Pid, ProcessSample};
 
 /// Primary subsystem causing pressure, used to attribute the right workloads.
@@ -66,6 +67,7 @@ struct BucketTracker {
 #[derive(Debug, Clone, Default)]
 pub struct WorkloadStabilizer {
     trackers: HashMap<String, BucketTracker>,
+    last_context: PressureContext,
     frozen_entries: Vec<(String, AttentionBucket)>,
     hover_frozen: bool,
 }
@@ -96,6 +98,17 @@ impl WorkloadStabilizer {
         groups: Vec<WorkloadGroup>,
         ctx: PressureContext,
     ) -> Vec<StabilizedWorkload> {
+        self.update_sorted(groups, ctx, SortBy::Cpu)
+    }
+
+    /// Advances bucket hysteresis once per new live sample.
+    pub fn update_sorted(
+        &mut self,
+        groups: Vec<WorkloadGroup>,
+        ctx: PressureContext,
+        sort: SortBy,
+    ) -> Vec<StabilizedWorkload> {
+        self.last_context = ctx;
         let mut live_ids = HashSet::with_capacity(groups.len());
         for group in &groups {
             let _ = live_ids.insert(group.id.clone());
@@ -133,7 +146,7 @@ impl WorkloadStabilizer {
                     (Some(x), Some(y)) => x.cmp(&y),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => compare_canonical(a, b),
+                    (None, None) => compare(a, b, sort),
                 }
             });
             return out;
@@ -147,7 +160,38 @@ impl WorkloadStabilizer {
         }
         self.trackers.retain(|id, _| live_ids.contains(id));
 
-        out.sort_by(compare_canonical);
+        sort_workloads(&mut out, sort);
+        self.frozen_entries = out.iter().map(|w| (w.group.id.clone(), w.bucket)).collect();
+        out
+    }
+
+    /// Reapply view options without counting the current frame twice for hysteresis.
+    pub fn reproject(
+        &mut self,
+        groups: Vec<WorkloadGroup>,
+        ctx: PressureContext,
+        sort: SortBy,
+    ) -> Vec<StabilizedWorkload> {
+        // Changing warning rules can immediately change which workloads caused pressure.
+        if self.last_context != ctx {
+            self.trackers.clear();
+            self.last_context = ctx;
+        }
+        let mut out: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                let bucket = self
+                    .trackers
+                    .entry(group.id.clone())
+                    .or_insert_with(|| BucketTracker {
+                        current: classify_raw(&group, ctx),
+                        pending: None,
+                    })
+                    .current;
+                StabilizedWorkload { group, bucket }
+            })
+            .collect();
+        sort_workloads(&mut out, sort);
         self.frozen_entries = out.iter().map(|w| (w.group.id.clone(), w.bucket)).collect();
         out
     }
@@ -196,6 +240,15 @@ pub fn classify_historical(
     groups: Vec<WorkloadGroup>,
     ctx: PressureContext,
 ) -> Vec<StabilizedWorkload> {
+    classify_historical_sorted(groups, ctx, SortBy::Cpu)
+}
+
+#[must_use]
+pub fn classify_historical_sorted(
+    groups: Vec<WorkloadGroup>,
+    ctx: PressureContext,
+    sort: SortBy,
+) -> Vec<StabilizedWorkload> {
     let mut out: Vec<StabilizedWorkload> = groups
         .into_iter()
         .map(|group| {
@@ -203,13 +256,24 @@ pub fn classify_historical(
             StabilizedWorkload { group, bucket }
         })
         .collect();
-    out.sort_by(compare_canonical);
+    sort_workloads(&mut out, sort);
     out
 }
 
-fn compare_canonical(a: &StabilizedWorkload, b: &StabilizedWorkload) -> std::cmp::Ordering {
+fn sort_workloads(rows: &mut [StabilizedWorkload], sort: SortBy) {
+    rows.sort_by(|a, b| compare(a, b, sort));
+}
+
+fn compare(a: &StabilizedWorkload, b: &StabilizedWorkload, sort: SortBy) -> std::cmp::Ordering {
     a.bucket
         .cmp(&b.bucket)
+        .then_with(|| match sort {
+            SortBy::Cpu => std::cmp::Ordering::Equal,
+            SortBy::Memory => b.group.rss.cmp(&a.group.rss),
+            SortBy::Io => b.group.io_bytes_per_sec.cmp(&a.group.io_bytes_per_sec),
+            SortBy::Vram => b.group.vram.cmp(&a.group.vram),
+            SortBy::Name => a.group.label.cmp(&b.group.label),
+        })
         .then_with(|| b.group.cpu_pct.cmp(&a.group.cpu_pct))
         .then_with(|| b.group.rss.cmp(&a.group.rss))
         .then_with(|| a.group.id.cmp(&b.group.id))
@@ -248,6 +312,10 @@ fn classify_raw(group: &WorkloadGroup, ctx: PressureContext) -> AttentionBucket 
 /// Groups raw OS processes into logical workloads by session tag or process tree.
 #[must_use]
 pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
+    group_by(processes, Grouping::Workload)
+}
+
+pub(crate) fn group_by(processes: &[ProcessSample], grouping: Grouping) -> Vec<WorkloadGroup> {
     let by_pid: HashMap<u32, usize> = processes
         .iter()
         .enumerate()
@@ -257,8 +325,14 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
     let mut groups: HashMap<String, WorkloadGroup> = HashMap::new();
 
     for proc_sample in processes {
-        let (key, fallback_label, session_tag) =
-            resolve_group_identity(proc_sample, &by_pid, processes);
+        let (key, fallback_label, session_tag) = match grouping {
+            Grouping::Workload => resolve_group_identity(proc_sample, &by_pid, processes),
+            Grouping::Process => (
+                format!("pid:{}:{}", proc_sample.pid.get(), proc_sample.name),
+                proc_sample.name.to_string(),
+                proc_sample.session_tag.as_deref().map(str::to_owned),
+            ),
+        };
 
         let entry = groups.entry(key.clone()).or_insert_with(|| WorkloadGroup {
             id: key,

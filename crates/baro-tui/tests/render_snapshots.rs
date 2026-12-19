@@ -124,6 +124,10 @@ fn tui_renders_gaming_lens_and_all_themes() {
     for kind in [ThemeKind::Inherit, ThemeKind::Dark, ThemeKind::Daylight] {
         let mut state = AppState::with_history(frames.clone(), ThemePalette::from_kind(kind));
         state.set_scrub_index(Some(80));
+        let default = render_to_string(&state, 110, 32);
+        assert!(default.contains("Default"));
+        assert!(!default.lines().any(|line| line.starts_with(" Frametime")));
+        state.set_lens(1);
         let rendered = render_to_string(&state, 110, 32);
         assert!(rendered.contains("Frametime"));
         assert!(rendered.contains("GPU busy"));
@@ -138,7 +142,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     // Overriding Gaming lens manually switches the ribbon row consistently to GPU % instead of mixing "GPU " with "ms".
     let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
     state.set_scrub_index(Some(80));
-    state.lens = Lens::MlCompute;
+    state.set_lens(3);
     let ml_override = render_to_string(&state, 110, 32);
     let gpu_ribbon = ml_override
         .lines()
@@ -155,7 +159,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     state.set_scrub_index(None);
     state.push_snapshot(exited);
 
-    state.lens = Lens::Gaming;
+    state.set_lens(4);
     let post_exit = render_to_string(&state, 110, 32);
     assert!(post_exit.contains("Waiting for active frame stream"));
     let post_exit_ribbon = post_exit
@@ -171,7 +175,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
         "ribbon line was: {post_exit_ribbon}"
     );
 
-    state.lens = Lens::MlCompute;
+    state.set_lens(3);
     let ml_post_exit = render_to_string(&state, 110, 32);
     let ml_post_exit_ribbon = ml_post_exit
         .lines()
@@ -186,7 +190,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     linux_agents.memory.compressed = None;
     let mut agent_state =
         AppState::with_history(vec![linux_agents], ThemePalette::from_kind(ThemeKind::Dark));
-    agent_state.lens = Lens::Agents;
+    agent_state.set_lens(2);
     let agents_view = render_to_string(&agent_state, 110, 32);
     assert!(agents_view.contains("Anon "));
     assert!(!agents_view.contains("Comp --"));
@@ -244,7 +248,7 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
         AttentionBucket::Pressured | AttentionBucket::Active | AttentionBucket::Idle
     )));
 
-    // Jump to spike (`s`), step forward (`]`), resume live (`Space`), switch lens (`2`), quit (`q`).
+    // Jump to spike (`s`), step forward (`]`), resume live (`Space`), switch lens (`3`), quit (`q`).
     state.handle_key(key_press(KeyCode::Char('s')));
     assert!(state.is_scrubbed());
     assert!(state.scrub_timestamp_ms().is_some());
@@ -255,17 +259,17 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
     assert!(state.scrub_timestamp_ms().is_none());
 
     assert_eq!(
-        state.handle_key(key_press(KeyCode::Char('2'))),
+        state.handle_key(key_press(KeyCode::Char('3'))),
         LoopAction::Redraw
     );
-    assert_eq!(state.lens, Lens::Agents);
+    assert_eq!(state.lenses.label(state.lens), "Development");
 
-    // Switching lenses (`1`-`4`) must NOT advance live hysteresis when a peak stall frame arrives (M4).
+    // Switching lenses must NOT advance live hysteresis when a peak stall frame arrives (M4).
     let mut stall_sim = SimCollector::new(7);
     let stalled_snap = stall_sim.preseed_history(81).pop().expect("peak frame");
     state.push_snapshot(stalled_snap);
     let after_one_tick = state.display_workloads().first().expect("first").bucket;
-    state.handle_key(key_press(KeyCode::Char('3')));
+    state.handle_key(key_press(KeyCode::Char('2')));
     state.handle_key(key_press(KeyCode::Char('1')));
     assert_eq!(
         state
@@ -440,6 +444,7 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
     // With inspector_open on 120 cols, matched selection renders "Inspector:" in the right 35%
     // (placing "VRAM" inside the left 78 cols), whereas a zero-match filter drops the split
     // so "VRAM" shifts right past col 78 into the reclaimed width.
+    state.set_lens(3); // Compute uses VRAM as its trailing column.
     state.inspector_open = true;
     state.filter_text.clear();
     let split_wide = render_to_string(&state, 120, 32);
@@ -481,6 +486,26 @@ fn seed_labeled_peer_frames(
         snap.host.id = id.clone();
     }
     frames
+}
+
+#[test]
+fn narrow_header_keeps_daemon_warning_visible_on_long_hostnames() {
+    let frames = seed_labeled_peer_frames(
+        11,
+        SimScenario::MlDataloader,
+        "build-machine-12345678-1234-5678-9012-123456789012",
+        1,
+    );
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_peer_status(
+        0,
+        PeerStatus::LocalFallback {
+            reason: "invalid daemon.json".into(),
+        },
+    );
+    let screen = render_to_string(&state, 58, 22);
+    assert!(screen.contains("build-machine"));
+    assert!(screen.contains("invalid daemon.json"), "{screen}");
 }
 
 #[test]
@@ -893,4 +918,155 @@ fn tui_compacts_aged_live_frames_consistently_and_labels_partial_scrubbed_frames
         rendered_narrow.contains("aged: top") && rendered_narrow.contains("(-"),
         "expected aged partial-frame indicator in narrow TUI:\n{rendered_narrow}"
     );
+}
+
+#[test]
+fn custom_lens_controls_metrics_workloads_and_host_selection() {
+    use baro_core::lens::ExtraWorkloadColumn;
+    use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
+
+    // Hide every shipped preset and Auto. The first ten visible profiles are custom.
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    for profile in &mut config.profiles {
+        profile.hidden = true;
+    }
+    for n in 0..10 {
+        let mut profile = Profile::preset(Lens::General);
+        profile.name = format!("Custom {n}");
+        profile.ribbon = false;
+        profile.metrics = vec![Metric::Network];
+        profile.column = ExtraWorkloadColumn::Vram;
+        profile.filter = String::from("baro-fixture");
+        profile.grouping = Grouping::Process;
+        profile.sort = SortBy::Memory;
+        config.profiles.push(profile);
+    }
+    config.hosts.insert("workstation".into(), "Custom 9".into());
+    let book = LensBook::try_from(config).expect("valid custom lenses");
+    let hosts = ["workstation", "server"]
+        .into_iter()
+        .map(|label| (HostId::new(label).expect("host label"), PeerStatus::Local))
+        .collect();
+    let mut state =
+        AppState::with_peers(hosts, 0, ThemePalette::from_kind(ThemeKind::Dark)).with_lenses(book);
+
+    let mut snap = SimCollector::new(9)
+        .preseed_history(1)
+        .pop()
+        .expect("sample");
+    let mut first = snap.processes.first().expect("process").clone();
+    first.name = "baro-fixture-a".into();
+    first.rss = baro_core::types::Bytes(256);
+    let mut second = snap.processes.get(1).expect("process").clone();
+    second.name = "baro-fixture-b".into();
+    second.rss = baro_core::types::Bytes(1024);
+    // Both rows remain active, so the selected memory sort is observable within one attention bucket.
+    first.cpu_pct = baro_core::types::NonNegF32::new(20.0);
+    second.cpu_pct = baro_core::types::NonNegF32::new(20.0);
+    let unrelated = snap.processes.get(2).expect("unrelated process").clone();
+    snap.processes = vec![first, second, unrelated];
+    state.push_peer_snapshot(0, snap);
+    let rendered = render_to_string(&state, 110, 30);
+    assert!(rendered.contains("Custom 9"));
+    assert!(rendered.contains("Network"));
+    assert!(rendered.contains("VRAM"));
+    assert!(!rendered.contains("Pressure ribbon"));
+    assert!(!rendered.contains("Frametime"));
+    assert!(!rendered.contains("Storage"));
+    let rows = state.display_workloads();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.first().expect("first workload").group.label,
+        "baro-fixture-b"
+    );
+    assert!(rows.iter().all(|row| row.group.proc_count == 1));
+
+    state.handle_key(key_press(KeyCode::Char('v')));
+    assert_eq!(state.input_mode, InputMode::LensSwitcher);
+    let picker = render_to_string(&state, 55, 16);
+    assert!(picker.contains("Custom 9"));
+    assert!(!picker.contains("Gaming"));
+    assert!(!picker.contains("Auto"));
+    state.handle_key(key_press(KeyCode::Char('k')));
+    state.handle_key(key_press(KeyCode::Enter));
+    assert_eq!(state.lenses.label(state.lens), "Custom 8");
+
+    state.switch_host(1);
+    assert_eq!(state.lenses.label(state.lens), "Default");
+    state.switch_host(0);
+    assert_eq!(state.lenses.label(state.lens), "Custom 8");
+    state.handle_key(key_press(KeyCode::Char('V')));
+    assert_eq!(state.lenses.label(state.lens), "Custom 9");
+    state.handle_key(key_press(KeyCode::Char('V')));
+    assert_eq!(state.lenses.label(state.lens), "Default");
+}
+
+#[test]
+fn frame_history_ribbon_leaves_a_gap_when_no_frame_sample_exists() {
+    let mut frames = SimCollector::with_scenario(5, SimScenario::GamingStutter).preseed_history(2);
+    let previous = frames.first_mut().expect("previous frame");
+    previous.frame = None;
+    previous.gpus.first_mut().expect("previous GPU").busy_pct = Percent::new(99.0);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_lens(4);
+    let rendered = render_to_string(&state, 110, 32);
+    let ribbon = rendered
+        .lines()
+        .find(|line| line.starts_with(" Frm "))
+        .expect("frametime ribbon");
+    let mut glyphs = ribbon.chars().skip(" Frm ".chars().count());
+    assert_eq!(glyphs.next(), Some(' '), "missing sample in {ribbon}");
+    assert!(
+        glyphs
+            .next()
+            .is_some_and(|glyph| "▁▂▃▄▅▆▇█".contains(glyph)),
+        "active frame sample in {ribbon}"
+    );
+}
+
+#[test]
+fn local_lens_reclassifies_the_same_sample_and_finds_only_matching_spikes() {
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+    use baro_core::types::{Bytes, PsiMetric};
+
+    let mut config = LensConfig::default();
+    let mut early = Profile::preset(Lens::General);
+    early.name = "Early".into();
+    early.memory_warning = 41;
+    config.hosts.insert("local".into(), early.name.clone());
+    config.profiles.insert(0, early);
+    let mut sample = SimCollector::new(9).preseed_history(1).remove(0);
+    sample.memory.pressure_pct = Percent::new(45.0);
+    sample.memory.psi = None;
+    sample.processes.first_mut().expect("actor").rss = Bytes(sample.memory.total.as_u64() / 4);
+    let mut state = AppState::with_history(
+        vec![sample.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(LensBook::try_from(config).expect("config"));
+    assert_eq!(state.lenses.label(state.lens), "Early");
+    state.set_lens(0);
+    assert_ne!(
+        state.display_workloads().first().expect("group").bucket,
+        AttentionBucket::Pressured
+    );
+    state.set_lens(2);
+    assert_eq!(
+        state.display_workloads().first().expect("group").bucket,
+        AttentionBucket::Pressured
+    );
+    sample.timestamp_ms += 1000;
+    sample.memory.pressure_pct = Percent::new(40.0);
+    sample.cpu.psi = Some(PsiMetric::new(Percent::new(32.0), Percent::ZERO));
+    state.push_snapshot(sample);
+    assert_eq!(
+        state.evaluated().expect("latest").health,
+        HealthState::Healthy
+    );
+    assert_eq!(state.history.find_peak_pressure_index(), Some(1));
+    state.handle_key(key_press(KeyCode::Char('s')));
+    assert_eq!(state.active_index(), Some(0));
 }

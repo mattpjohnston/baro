@@ -19,6 +19,7 @@ use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
+use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
     read_frame_bounded, write_frame,
@@ -231,6 +232,8 @@ pub struct EndpointProbe {
     pub host_id: HostId,
     pub transport: String,
     pub rtt_ms: u32,
+    /// Active sampling interval reported by the responding daemon, in milliseconds.
+    pub tick_ms: u64,
     pub history_len: usize,
     pub history_capacity: usize,
 }
@@ -385,6 +388,8 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
 // REASON(2026-12-10): `--autostart` spawns a detached sibling `barod` daemon on first TUI launch.
 #[allow(clippy::disallowed_types)]
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
+    // The detached child cannot report a malformed configuration to the caller.
+    crate::settings::load(&crate::settings::default_path())?;
     std::process::Command::new(bin)
         .arg("--socket")
         .arg(socket_path)
@@ -394,34 +399,20 @@ fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Chil
         .spawn()
 }
 
-// REASON(2026-12-10): `baro server stop` signals the recorded local daemon PID to shut down cleanly.
-#[allow(clippy::disallowed_types)]
+#[cfg(windows)]
+// REASON(2026-12-18): Windows loopback TCP does not accept daemon shutdown requests.
+#[expect(clippy::disallowed_types)]
 fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let status = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.get().to_string())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "kill -TERM {pid} exited {status}"
-            )));
-        }
-        Ok(())
+    let status = std::process::Command::new("taskkill")
+        .args(["/FI", "IMAGENAME eq barod.exe", "/PID"])
+        .arg(pid.get().to_string())
+        .arg("/F")
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("taskkill {pid} exited {status}")));
     }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("taskkill")
-            .arg("/PID")
-            .arg(pid.get().to_string())
-            .arg("/F")
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!("taskkill {pid} exited {status}")));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Ensures a local `barod` daemon is running (`socket_path` on Unix or default TCP on Windows) when `autostart` is enabled.
@@ -503,24 +494,18 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
     }
 }
 
-/// Stops a live local `barod` daemon cleanly via authenticated Unix `Shutdown` RPC or verified PID signal.
+/// Stops the local daemon. On Unix only the listener may remove its own socket.
 ///
 /// # Errors
-/// Returns an `io::Error` if no live daemon responds, if a `.pid` file is malformed/`0`, or signaling fails.
+/// Returns an error if the daemon cannot confirm shutdown or remains reachable.
 pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
-    let pid_file = crate::server::pid_path_for_socket(socket_path);
-
     #[cfg(unix)]
     {
-        let Ok(mut stream) = UnixStream::connect(socket_path) else {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no live daemon at {}", socket_path.display()),
-            ));
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let ack_pid = if write_frame(&mut stream, &ClientRequest::Shutdown).is_ok() {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        write_frame(&mut stream, &ClientRequest::Shutdown).map_err(io::Error::other)?;
+        let ack_pid =
             match read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
             {
                 Ok(Some(ServerMessage::ShutdownAck { pid })) => parse_nonzero_u32(pid)?,
@@ -528,33 +513,28 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
                     return Err(io::Error::other(message));
                 }
                 _ => {
-                    let raw = fs::read_to_string(&pid_file)?;
-                    parse_nonzero_pid(&raw)?
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "missing daemon shutdown acknowledgement",
+                    ));
                 }
-            }
-        } else {
-            let raw = fs::read_to_string(&pid_file)?;
-            parse_nonzero_pid(&raw)?
-        };
+            };
         drop(stream);
-
-        for _ in 0..25 {
-            if UnixStream::connect(socket_path).is_err() {
-                let _ = fs::remove_file(&pid_file);
-                let _ = fs::remove_file(socket_path);
+        for _ in 0..100 {
+            if !socket_path.try_exists()? {
                 return Ok(ack_pid.get());
             }
             thread::sleep(Duration::from_millis(20));
         }
-
-        stop_pid_signal(ack_pid)?;
-        let _ = fs::remove_file(&pid_file);
-        let _ = fs::remove_file(socket_path);
-        Ok(ack_pid.get())
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "local socket still present after shutdown",
+        ))
     }
 
     #[cfg(not(unix))]
     {
+        let pid_file = crate::server::pid_path_for_socket(socket_path);
         let raw = fs::read_to_string(&pid_file)?;
         let pid = parse_nonzero_pid(&raw)?;
         let ep = Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
@@ -566,11 +546,21 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
             ));
         }
         stop_pid_signal(pid)?;
-        let _ = fs::remove_file(&pid_file);
-        Ok(pid.get())
+        for _ in 0..100 {
+            if TcpStream::connect(crate::server::default_tcp_addr()).is_err() {
+                let _ = fs::remove_file(&pid_file);
+                return Ok(pid.get());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "local daemon still listening after shutdown",
+        ))
     }
 }
 
+#[cfg(not(unix))]
 fn parse_nonzero_pid(raw: &str) -> io::Result<NonZeroU32> {
     let val = raw
         .trim()
@@ -620,7 +610,7 @@ fn try_endpoints_rpc<T>(
     Err(CollectError::Io(last_err))
 }
 
-/// Probes an ordered endpoint list with `Ping` + empty `RequestBackfill` and reports latency and ring size.
+/// Probes an ordered endpoint list for latency, active sampling interval and history capacity.
 ///
 /// # Errors
 /// Returns [`CollectError`] on connection, protocol, or server error.
@@ -653,6 +643,7 @@ pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectE
             host_id: details.host_id,
             transport: transport.to_string(),
             rtt_ms,
+            tick_ms: details.tick_ms,
             history_len: details.history_len,
             history_capacity: details.history_capacity,
         })
@@ -724,6 +715,7 @@ pub fn fetch_backfill_snapshots(
 
 struct HelloDetails {
     host_id: HostId,
+    tick_ms: u64,
     history_len: usize,
     history_capacity: usize,
 }
@@ -740,9 +732,9 @@ fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError
         ServerMessage::Hello {
             protocol_version,
             host_id,
+            tick_ms,
             history_len,
             history_capacity,
-            ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 return Err(CollectError::Parse(format!(
@@ -751,6 +743,7 @@ fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError
             }
             Ok(HelloDetails {
                 host_id,
+                tick_ms,
                 history_len,
                 history_capacity,
             })
@@ -781,23 +774,73 @@ pub fn default_hosts_registry_path() -> PathBuf {
     {
         return PathBuf::from(override_path);
     }
+    config_dir().join("hosts.json")
+}
+
+pub(crate) fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("baro/hosts.json");
+        return PathBuf::from(xdg).join("baro");
     }
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("baro\\hosts.json");
+        return PathBuf::from(appdata).join("baro");
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".config/baro/hosts.json");
+        return PathBuf::from(home).join(".config/baro");
     }
-    std::env::temp_dir().join("baro/hosts.json")
+    std::env::temp_dir().join("baro")
+}
+
+fn lenses_path() -> PathBuf {
+    std::env::var_os("BARO_LENSES_PATH")
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| config_dir().join("lenses.json"), PathBuf::from)
+}
+
+/// Reads the shared client lens configuration, using presets on first launch.
+///
+/// # Errors
+/// Returns an error for unreadable, invalid or ambiguous profiles.
+pub fn load_lenses() -> io::Result<LensBook> {
+    let path = lenses_path();
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(LensBook::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Serializes concurrent CLI edits and validates before replacing the previous file.
+///
+/// # Errors
+/// Returns an error if loading, editing, validation or atomic replacement fails.
+pub fn edit_lenses(edit: impl FnOnce(&mut LensConfig) -> Result<(), String>) -> io::Result<()> {
+    update_lenses(None, edit).map(|_| ())
+}
+
+pub(crate) fn update_lenses(
+    expected: Option<&LensBook>,
+    edit: impl FnOnce(&mut LensConfig) -> Result<(), String>,
+) -> io::Result<LensBook> {
+    let path = lenses_path();
+    let _lock = lock_config(&path, "lenses.lock")?;
+    let current = load_lenses()?;
+    if let Some(expected) = expected {
+        crate::preferences::check_current(&current, expected, "Lenses")?;
+    }
+    let mut config = current.config().clone();
+    edit(&mut config).map_err(io::Error::other)?;
+    let book = LensBook::try_from(config).map_err(io::Error::other)?;
+    save_config(&path, &book)?;
+    Ok(book)
 }
 
 /// Loads [`HostRegistry`] from disk, returning empty default when absent.
@@ -818,20 +861,37 @@ pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
 /// # Errors
 /// Returns an `io::Error` if directory creation, serialization, or rename fails.
 pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()> {
+    save_config(path, registry)
+}
+
+pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(registry)
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension(extension))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(value)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
     let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-    if let Err(err) = fs::write(&tmp, format!("{json}\n")) {
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = writeln!(file, "{json}").and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp);
         return Err(err);
-    }
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -1330,8 +1390,24 @@ fn run_peer_worker(
             if let Some(tcp_ep) = tcp_fallback.and_then(|raw| Endpoint::parse(&raw).ok()) {
                 endpoints.push(tcp_ep);
             }
-            let _ = ensure_local_daemon(&socket_path, autostart);
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, Some(tick_ms));
+            let fallback = match ensure_local_daemon(&socket_path, autostart) {
+                Err(err) if autostart => PeerStatus::LocalFallback {
+                    reason: if err.kind() == ErrorKind::InvalidData {
+                        String::from("invalid daemon.json")
+                    } else {
+                        String::from("daemon unavailable")
+                    },
+                },
+                _ => PeerStatus::Local,
+            };
+            run_remote_worker(
+                host_idx,
+                &endpoints,
+                tx,
+                shutdown,
+                children,
+                Some((tick_ms, &fallback)),
+            );
         }
     }
 }
@@ -1387,6 +1463,7 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
 fn run_local_collector_worker(
     host_idx: usize,
     tick_ms: u64,
+    status: &PeerStatus,
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
 ) {
@@ -1396,7 +1473,7 @@ fn run_local_collector_worker(
             .send(PeerUpdate::Tick {
                 host_idx,
                 snapshot: Box::new(first),
-                status: PeerStatus::Local,
+                status: status.clone(),
             })
             .is_err()
     {
@@ -1422,7 +1499,7 @@ fn run_local_collector_worker(
                     .send(PeerUpdate::Tick {
                         host_idx,
                         snapshot: Box::new(snap),
-                        status: PeerStatus::Local,
+                        status: status.clone(),
                     })
                     .is_err()
                 {
@@ -1465,7 +1542,7 @@ fn run_remote_worker(
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
     children: &ChildRegistry,
-    local_fallback_tick_ms: Option<u64>,
+    local_fallback: Option<(u64, &PeerStatus)>,
 ) {
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
@@ -1474,7 +1551,7 @@ fn run_remote_worker(
         host_idx,
         tx,
         shutdown,
-        is_local: local_fallback_tick_ms.is_some(),
+        is_local: local_fallback.is_some(),
     };
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1522,9 +1599,9 @@ fn run_remote_worker(
         }
         if !ever_connected
             && !handshaked
-            && let Some(tick_ms) = local_fallback_tick_ms
+            && let Some((tick_ms, status)) = local_fallback
         {
-            run_local_collector_worker(host_idx, tick_ms, tx, shutdown);
+            run_local_collector_worker(host_idx, tick_ms, status, tx, shutdown);
             return;
         }
 

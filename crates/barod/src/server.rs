@@ -20,6 +20,7 @@ use baro_core::protocol::{
     ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
     ServerMessage, check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
+use baro_core::settings::DaemonSettings;
 use baro_core::types::{HostId, SystemSnapshot};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
@@ -45,8 +46,8 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            tick_ms: 1_000,
-            history_capacity: NonZeroUsize::MIN.saturating_add(899),
+            tick_ms: DaemonSettings::default().tick_ms(),
+            history_capacity: DaemonSettings::default().capacity(),
             preseed: Vec::new(),
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
@@ -140,7 +141,7 @@ impl DaemonServer {
                 .map_or_else(HostId::localhost, |s| s.host.id.clone())
         };
 
-        let tick_ms = config.tick_ms.max(50);
+        let tick_ms = config.tick_ms.max(DaemonSettings::MIN_TICK_MS);
         let shared = Arc::new(DaemonShared {
             state: Mutex::new(DaemonState {
                 history,

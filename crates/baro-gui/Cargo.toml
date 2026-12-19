@@ -30,6 +30,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAppearance",
+    "NSAccessibility",
+    "NSWorkspace",
     "NSApplication",
     "NSButton",
     "NSCell",
@@ -80,3 +82,6 @@ gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"

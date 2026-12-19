@@ -1,7 +1,6 @@
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
+use crate::profiles::{Grouping, LensBook, Metric, Profile, SortBy};
 use crate::types::{GpuMetrics, HealthState, Lens, SystemSnapshot, Watts};
 use crate::workloads::{PressureContext, PressureDomain};
 
@@ -42,10 +41,10 @@ impl SubsystemStates {
 
 /// Lens-adapted trailing column in the Workloads table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExtraWorkloadColumn {
     Io,
     Vram,
-    Footprint,
 }
 
 impl ExtraWorkloadColumn {
@@ -55,15 +54,26 @@ impl ExtraWorkloadColumn {
         match self {
             Self::Io => "I/O",
             Self::Vram => "VRAM",
-            Self::Footprint => "Disk IO",
         }
     }
 }
+
+pub(crate) const MEMORY_WARNING: u8 = 65;
+pub(crate) const CPU_PSI_WARNING: u8 = 35;
 
 /// Derived lens resolution, health verdict, subsystem states, and diagnostic banner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedView {
     pub effective_lens: Lens,
+    pub label: String,
+    pub ribbon: bool,
+    memory_warning: u8,
+    cpu_psi_warning: u8,
+    pub(crate) auto_warnings: Vec<(crate::profiles::Trigger, u8, u8)>,
+    pub sort: SortBy,
+    pub(crate) metrics: Vec<Metric>,
+    pub(crate) grouping: Grouping,
+    pub(crate) filter: String,
     pub health: HealthState,
     pub subsystems: SubsystemStates,
     pub pressure_context: PressureContext,
@@ -72,70 +82,68 @@ pub struct EvaluatedView {
     pub total_power_w: Option<Watts>,
 }
 
+impl EvaluatedView {
+    /// Historical Auto samples use the warnings of the profile active at that sample.
+    #[must_use]
+    pub fn subsystems_for(&self, snapshot: &SystemSnapshot) -> SubsystemStates {
+        if self.auto_warnings.is_empty() {
+            return evaluate_with_thresholds(snapshot, self.memory_warning, self.cpu_psi_warning);
+        }
+        self.auto_warnings
+            .iter()
+            .find(|(trigger, _, _)| trigger.matches(snapshot))
+            .map_or_else(
+                || evaluate_subsystems(snapshot),
+                |&(_, memory, cpu)| evaluate_with_thresholds(snapshot, memory, cpu),
+            )
+    }
+    #[must_use]
+    pub const fn has_custom_thresholds(&self) -> bool {
+        !self.auto_warnings.is_empty()
+            || self.memory_warning != MEMORY_WARNING
+            || self.cpu_psi_warning != CPU_PSI_WARNING
+    }
+}
+
 /// Evaluates normalized telemetry according to the requested [`Lens`].
 #[must_use]
 pub fn evaluate(snapshot: &SystemSnapshot, requested: Lens) -> EvaluatedView {
-    let effective_lens = resolve_lens(snapshot, requested);
-    let subsystems = evaluate_subsystems(snapshot);
+    if requested == Lens::Auto {
+        LensBook::default().evaluate(1, snapshot)
+    } else {
+        evaluate_profile(snapshot, &Profile::preset(requested))
+    }
+}
+
+pub(crate) fn evaluate_profile(snapshot: &SystemSnapshot, profile: &Profile) -> EvaluatedView {
+    let subsystems =
+        evaluate_with_thresholds(snapshot, profile.memory_warning, profile.cpu_psi_warning);
     let (anomaly, domain) = detect_anomaly(snapshot, subsystems);
     let health = anomaly
         .as_ref()
         .map_or(HealthState::Healthy, |found| found.state);
     let total_power_w = sum_power(snapshot);
-    let extra_col = match effective_lens {
-        Lens::Agents => ExtraWorkloadColumn::Footprint,
-        Lens::MlCompute | Lens::Gaming => ExtraWorkloadColumn::Vram,
-        Lens::Auto => {
-            if snapshot.gpus.is_empty() {
-                ExtraWorkloadColumn::Io
-            } else {
-                ExtraWorkloadColumn::Vram
-            }
-        }
-    };
-
     EvaluatedView {
-        effective_lens,
+        effective_lens: profile.base,
+        label: profile.name.clone(),
+        metrics: profile.metrics.clone(),
+        sort: profile.sort,
+        grouping: profile.grouping,
+        filter: profile.filter.clone(),
+        ribbon: profile.ribbon,
+        auto_warnings: Vec::new(),
+        memory_warning: profile.memory_warning,
+        cpu_psi_warning: profile.cpu_psi_warning,
         health,
         subsystems,
         pressure_context: PressureContext {
             domain,
             total_ram: snapshot.memory.total,
         },
-        extra_col,
+        extra_col: profile.column,
         anomaly,
         total_power_w,
     }
-}
-
-fn resolve_lens(snapshot: &SystemSnapshot, requested: Lens) -> Lens {
-    const FOUR_GIB: u64 = 4 * 1_073_741_824;
-
-    if requested != Lens::Auto {
-        return requested;
-    }
-    if snapshot.frame.is_some() {
-        return Lens::Gaming;
-    }
-    let active_compute_gpu = snapshot.gpus.iter().any(|g| {
-        g.busy_pct.value() >= 35.0
-            || (g.vram_used.as_u64() >= FOUR_GIB && g.busy_pct.value() >= 15.0)
-    }) || snapshot
-        .processes
-        .iter()
-        .any(|p| p.vram.as_u64() >= FOUR_GIB);
-    if active_compute_gpu {
-        return Lens::MlCompute;
-    }
-    let distinct_sessions: HashSet<&str> = snapshot
-        .processes
-        .iter()
-        .filter_map(|p| p.session_tag.as_deref())
-        .collect();
-    if distinct_sessions.len() >= 2 {
-        return Lens::Agents;
-    }
-    Lens::Auto
 }
 
 fn gpu_dataloader_state(
@@ -228,17 +236,21 @@ pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
 /// Evaluates per-subsystem health strictly from saturation/pressure/errors rather than raw occupancy.
 #[must_use]
 pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
+    evaluate_with_thresholds(snapshot, MEMORY_WARNING, CPU_PSI_WARNING)
+}
+
+fn evaluate_with_thresholds(
+    snapshot: &SystemSnapshot,
+    memory_warning: u8,
+    cpu_psi_warning: u8,
+) -> SubsystemStates {
     let cpu_psi_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
     let cpu_psi_full = snapshot.cpu.psi.map_or(0.0, |p| p.full_avg10.value());
     let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
-    let logical_cores = if snapshot.host.logical_cores > 0 {
-        snapshot.host.logical_cores
-    } else {
-        u32::try_from(snapshot.cpu.per_core_pct.len()).unwrap_or(0)
-    };
+    let logical_cores = snapshot.logical_core_count();
     let cpu = if cpu_psi_full >= 5.0 || irq_full >= 10.0 {
         HealthState::Stalled
-    } else if cpu_psi_some >= 35.0 || irq_full >= 3.0 {
+    } else if cpu_psi_some >= f32::from(cpu_psi_warning) || irq_full >= 3.0 {
         HealthState::Pressured
     } else if snapshot.cpu.psi.is_none() && logical_cores > 0 {
         // Non-PSI platforms: normalize to waiting threads (Windows PDH reports waiting-only;
@@ -272,7 +284,7 @@ pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
 
     let memory = if mem_full >= 5.0 || mem_press >= 82.0 || (crit_low_headroom && mem_some >= 5.0) {
         HealthState::Stalled
-    } else if mem_some >= 20.0 || mem_press >= 65.0 || crit_low_headroom {
+    } else if mem_some >= 20.0 || mem_press >= f32::from(memory_warning) || crit_low_headroom {
         HealthState::Pressured
     } else {
         HealthState::Healthy
@@ -467,11 +479,7 @@ fn push_subsystem_anomalies(
         } else {
             "CPU run-queue saturation"
         };
-        let cores = if snapshot.host.logical_cores > 0 {
-            snapshot.host.logical_cores as usize
-        } else {
-            snapshot.cpu.per_core_pct.len().max(1)
-        };
+        let cores = snapshot.logical_core_count();
         let detail = if snapshot.cpu.psi.is_some() || snapshot.cpu.irq_psi.is_some() {
             format!(
                 "CPU PSI {cpu_some:.1}% some, IRQ PSI {irq_full:.1}% (runq {})",

@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::actions::GuiAction;
 use crate::hud::OverlayDisplayServer;
+use crate::ribbon::RibbonSample;
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{GuiPalette, PlatformChrome, TargetOs};
 use crate::tray::TrayAnchorPoint;
@@ -27,6 +28,7 @@ pub struct QuickGlanceVital {
     pub label: &'static str,
     pub detail: String,
     pub pct: f32,
+    pub history: Vec<RibbonSample>,
     pub health: HealthState,
 }
 
@@ -46,7 +48,7 @@ pub struct QuickGlancePeerRow {
 pub struct QuickGlanceModel {
     pub active_host_idx: usize,
     pub active_host_label: String,
-    pub active_lens_label: &'static str,
+    pub active_lens_label: String,
     pub active_health: HealthState,
     pub active_peer_status: PeerStatus,
     pub headline: String,
@@ -56,15 +58,23 @@ pub struct QuickGlanceModel {
     pub theme_tag: &'static str,
 }
 
-fn collect_quick_glance_vitals(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<QuickGlanceVital> {
+fn collect_quick_glance_vitals(
+    snap: &SystemSnapshot,
+    ev: &EvaluatedView,
+    state: &GuiState,
+    end: usize,
+) -> Vec<QuickGlanceVital> {
     let rows = build_subsystem_rows(snap, ev);
     let mut vitals = Vec::with_capacity(4);
-
+    let trace = |metric| {
+        crate::ribbon::recent_trace(state.history(), state.ribbon_frames(), end, ev, metric)
+    };
     if let Some(cpu) = rows.iter().find(|r| r.label == "CPU") {
         vitals.push(QuickGlanceVital {
             label: "CPU",
             detail: cpu.primary.clone(),
             pct: cpu.pct,
+            history: trace(cpu.metric),
             health: cpu.state,
         });
     }
@@ -73,12 +83,14 @@ fn collect_quick_glance_vitals(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec
             label: "Mem",
             detail: mem.primary.clone(),
             pct: mem.pct,
+            history: trace(mem.metric),
             health: mem.state,
         });
     }
     if let Some(gpu_or_storage) = rows
         .iter()
-        .find(|r| r.label.starts_with("GPU"))
+        .filter(|r| r.metric == baro_core::profiles::Metric::Gpu)
+        .max_by(|a, b| a.pct.total_cmp(&b.pct))
         .or_else(|| rows.iter().find(|r| r.label == "Storage"))
     {
         let short_label = if gpu_or_storage.label.starts_with("GPU") {
@@ -90,6 +102,7 @@ fn collect_quick_glance_vitals(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec
             label: short_label,
             detail: gpu_or_storage.primary.clone(),
             pct: gpu_or_storage.pct,
+            history: trace(gpu_or_storage.metric),
             health: gpu_or_storage.state,
         });
     }
@@ -98,6 +111,7 @@ fn collect_quick_glance_vitals(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec
             label: "Power",
             detail: format!("{:.0}W", watts.value()),
             pct: ((watts.value() / 250.0) * 100.0).clamp(0.0, 100.0),
+            history: Vec::new(),
             health: HealthState::Healthy,
         });
     } else if let Some(net) = rows.iter().find(|r| r.label == "Network") {
@@ -105,6 +119,7 @@ fn collect_quick_glance_vitals(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec
             label: "Net",
             detail: net.primary.clone(),
             pct: net.pct,
+            history: trace(net.metric),
             health: net.state,
         });
     }
@@ -116,7 +131,7 @@ fn format_peer_summary_line(peer: &GuiPeerSummary) -> String {
     match peer.status {
         PeerStatus::Connecting => String::from("Connecting"),
         PeerStatus::Reconnecting { .. } => String::from("Reconnecting"),
-        PeerStatus::Local | PeerStatus::Connected { .. } => {
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
             let cpu = peer
                 .cpu_pct
                 .map_or_else(|| String::from("--"), |pct| format!("{:.0}%", pct.value()));
@@ -144,17 +159,21 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
         PeerStatus::Reconnecting { .. } => active
             .last_poll_error
             .map_or_else(|| String::from("Reconnecting to host..."), str::to_string),
-        PeerStatus::Local | PeerStatus::Connected { .. } => active.evaluated.as_ref().map_or_else(
-            || String::from("Collecting telemetry..."),
-            |ev| match &ev.anomaly {
-                Some(anomaly) => format!("{} · {}", anomaly.title, anomaly.detail),
-                None => String::from("Healthy baseline"),
-            },
-        ),
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+            active.evaluated.as_ref().map_or_else(
+                || String::from("Collecting telemetry..."),
+                |ev| match &ev.anomaly {
+                    Some(anomaly) => format!("{} · {}", anomaly.title, anomaly.detail),
+                    None => String::from("Healthy baseline"),
+                },
+            )
+        }
     };
 
     let vitals = match (active.snapshot, active.evaluated.as_ref()) {
-        (Some(snap), Some(ev)) => collect_quick_glance_vitals(snap, ev),
+        (Some(snap), Some(ev)) => {
+            collect_quick_glance_vitals(snap, ev, state, state.active_index().map_or(0, |i| i + 1))
+        }
         _ => Vec::new(),
     };
 
@@ -173,7 +192,7 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
     QuickGlanceModel {
         active_host_idx: active_idx,
         active_host_label: active.host_label.to_string(),
-        active_lens_label: state.lens.label(),
+        active_lens_label: state.lens_label(),
         active_health,
         active_peer_status: active.peer_status.clone(),
         headline,
@@ -352,6 +371,7 @@ impl QuickGlanceView {
     pub fn new(
         main_view: &gpui::Entity<BaroGuiView>,
         native_panel_frame: bool,
+        layer_shell: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -360,8 +380,14 @@ impl QuickGlanceView {
         focus_handle.focus(window, cx);
         let has_been_active = window.is_window_active();
         let observe_sub = cx.observe(main_view, |_, _, cx| cx.notify());
-        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+        let activation_sub = cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() && layer_shell {
+                // Sway can enter and leave a newly mapped layer in one event batch.
+                cx.on_next_frame(window, |view, window, _| {
+                    view.has_been_active = window.is_window_active();
+                });
+                cx.notify();
+            } else if window.is_window_active() {
                 this.has_been_active = true;
             } else if this.has_been_active
                 && let Some(main) = this.main_view.upgrade()
@@ -386,13 +412,30 @@ impl QuickGlanceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.is_held
-            && event.keystroke.key.eq_ignore_ascii_case("escape")
-            && let Some(main) = self.main_view.upgrade()
+        let stroke = &event.keystroke;
+        if event.is_held
+            || stroke.modifiers.control
+            || stroke.modifiers.platform
+            || stroke.modifiers.alt
         {
-            main.update(cx, BaroGuiView::close_quick_glance);
-            cx.stop_propagation();
+            return;
         }
+        let Some(main) = self.main_view.upgrade() else {
+            return;
+        };
+        match stroke.key.as_str() {
+            "escape" => main.update(cx, BaroGuiView::close_quick_glance),
+            "enter" => main.update(cx, |gui, cx| {
+                gui.close_quick_glance(cx);
+                gui.request_open_main_window(cx);
+            }),
+            "h" => main.update(cx, |gui, cx| {
+                gui.state.cycle_host();
+                cx.notify();
+            }),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -418,6 +461,12 @@ impl Render for QuickGlanceView {
         // the native rim; drawing a smaller GPUI rounded border gets sliced off at all four corners.
         let mut root = div()
             .id("quick-glance-root")
+            .role(gpui::Role::Dialog)
+            .aria_label(format!(
+                "Quick-Glance · {} · {}",
+                model.active_host_label, model.headline
+            ))
+            .aria_description("Press H to switch host, Enter to open Baro or Escape to dismiss.")
             .debug_selector(|| String::from("baro-quick-glance"))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -459,11 +508,13 @@ impl QuickGlanceView {
         let status_text = match model.active_peer_status {
             PeerStatus::Connecting => "Connecting",
             PeerStatus::Reconnecting { .. } => "Reconnecting",
-            PeerStatus::Local | PeerStatus::Connected { .. } => match model.active_health {
-                HealthState::Healthy => "Healthy",
-                HealthState::Pressured => "Pressured",
-                HealthState::Stalled => "Stalled",
-            },
+            PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+                match model.active_health {
+                    HealthState::Healthy => "Healthy",
+                    HealthState::Pressured => "Pressured",
+                    HealthState::Stalled => "Stalled",
+                }
+            }
         };
 
         div()
@@ -499,7 +550,7 @@ impl QuickGlanceView {
                         div()
                             .text_xs()
                             .text_color(pal.text_secondary)
-                            .child(model.active_lens_label),
+                            .child(model.active_lens_label.clone()),
                     )
                     .child(
                         div()
@@ -537,11 +588,17 @@ impl QuickGlanceView {
             } else {
                 pal.status_color(vital.health)
             };
+            let history = vital.history.clone();
+            let show_trace = history.iter().filter(|s| s.norm.is_some()).take(2).count() == 2;
+            let palette = *pal;
             let track_empty = pal.track_empty;
             let ratio = (vital.pct / 100.0).clamp(0.0, 1.0);
 
             col = col.child(
                 div()
+                    .id(vital.label)
+                    .role(gpui::Role::Group)
+                    .aria_label(format!("{} {}", vital.label, vital.detail))
                     .h(px(20.0))
                     .flex()
                     .flex_row()
@@ -555,15 +612,35 @@ impl QuickGlanceView {
                             .child(vital.label),
                     )
                     .child(
-                        div().flex_1().h(px(6.0)).child(
-                            canvas(
-                                |bounds, _, _| bounds,
-                                move |bounds, _, window, _| {
-                                    paint_bullet_bar(bounds, ratio, track_empty, fill, window);
-                                },
-                            )
-                            .size_full(),
-                        ),
+                        div()
+                            .flex_1()
+                            .h(px(if show_trace { 16.0 } else { 6.0 }))
+                            .child(
+                                canvas(
+                                    |bounds, _, _| bounds,
+                                    move |bounds, _, window, _| {
+                                        if show_trace {
+                                            crate::view::paint_ribbon_series(
+                                                bounds,
+                                                bounds.size.width.into(),
+                                                bounds.size.height.into(),
+                                                &history,
+                                                &palette,
+                                                window,
+                                            );
+                                        } else {
+                                            paint_bullet_bar(
+                                                bounds,
+                                                ratio,
+                                                track_empty,
+                                                fill,
+                                                window,
+                                            );
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
                     )
                     .child(
                         div()
@@ -613,6 +690,9 @@ impl QuickGlanceView {
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("qg-host-row-{idx}")))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(format!("{} {}", peer.label, peer.summary))
+                    .aria_toggled(peer.is_active.into())
                     .debug_selector(move || format!("baro-qg-host-{idx}"))
                     .relative()
                     .h(px(28.0))
@@ -784,6 +864,8 @@ fn qg_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .debug_selector(move || String::from(debug_name))
         .whitespace_nowrap()
         .px_2p5()

@@ -4,51 +4,90 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   verify:
-    name: Full gate (Linux)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Cross-platform check (windows-latest)
+            os: windows-latest
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - name: Full gate (Linux)
+            os: ubuntu-latest
+            arch: X64
+            target: x86_64-unknown-linux-gnu
+          - name: Cross-platform check (macos-latest)
+            os: macos-latest
+            arch: ARM64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      - name: Check native runner and Rust host
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = "${{ matrix.arch }}"
+          rustc -vV
+          test "$(rustc --print host-tuple)" = "$CARGO_BUILD_TARGET"
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
       - name: Run full verification gate
+        if: runner.os == 'Linux'
         run: ./scripts/check
-
-  cross-platform-check:
-    name: Cross-platform check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
       - name: Check architecture boundaries on macOS
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: ./scripts/check-arch
       - name: Check workspace clippy
+        if: runner.os != 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check precompiled Metal shaders (AOT Xcode build)
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: cargo check -p baro-gui --no-default-features --locked
       - name: Run workspace tests
+        if: runner.os != 'Linux'
         run: cargo test --workspace --locked
+      - name: Build native release binaries
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --workspace --release --locked
+      - name: Package and smoke test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/package
+          else
+            python3 scripts/package
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: baro-dev-${{ matrix.target }}-${{ github.sha }}
+          path: target/packages/baro-dev-${{ matrix.target }}-${{ github.sha }}.*
+          if-no-files-found: error
+          compression-level: 0
