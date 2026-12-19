@@ -1,33 +1,127 @@
 # Baro
 
-**Baro** is a calm, cross-platform system and workload monitor built in Rust with both a terminal interface (**Ratatui**) and a native 120 fps GPU-accelerated desktop app (**GPUI**).
+**Baro** helps you see what changed on a machine and which workloads were involved. It groups applications, builds, coding agents and their child processes. The native desktop, terminal and command line share the same Rust monitoring engine.
 
-Traditional monitors either drown you in neon dashboard clutter (`btop`) or freeze you in a 1990s process spreadsheet blind to GPUs, pressure stalls, and multi-process workloads (`htop`). Baro pairs **Brendan Gregg's USE method** and OS-native pressure signals with **Tufte/Few visual discipline** and **Superlogical/Rex interaction craft**: calm typography, hairline hierarchy, zero nested boxes, and semantic color that speaks only when your machine is actually constrained.
+| Interface | Start here | Current capabilities |
+| --- | --- | --- |
+| Desktop GUI | `baro-gui` | Inspect workloads, scrub history, manage hosts and lenses, open Quick-Glance and the HUD |
+| Interactive TUI | `baro` | Monitor from a terminal, filter workloads, inspect history and edit hosts and lenses with the keyboard |
+| Scriptable CLI | `baro --once --json` | Capture a snapshot without a display, manage hosts and lenses, and control the local daemon |
 
-Like Rex, Baro treats local and remote machines as equal peers over a background delta mesh with pre-warmed 5-minute history, so switching to your Linux ML rig or Windows PC feels indistinguishable from monitoring localhost.
+Baro pairs Brendan Gregg's USE method and OS-native pressure signals with Tufte/Few visual discipline and Superlogical/Rex interaction craft. The result is calm typography, hairline hierarchy, grouped workloads, and semantic color reserved for real constraints.
+
+Local and remote machines share the same workspace. Background telemetry and historical backfill let you switch hosts and investigate past spikes, subject to the available history on each peer.
+
+## Release status
+
+Baro is in development. The [first downloadable alpha](https://github.com/mattpjohnston/baro/milestone/5) targets local monitoring on Linux, macOS and Windows. Each package should let someone use the desktop, terminal or command line independently. See the [release plan](PLAN.md#3-release-roadmap) for what still needs verification.
+
+## Investigate a stall
+
+Try the same simulated workload in all three interfaces. The example captures a storage stall during model training.
+
+| Interface | Start | Investigate |
+| --- | --- | --- |
+| Desktop | `baro-gui --demo --demo-scenario ml` | Choose **Investigate peak** or press `X`. Right-click a trace to compare a particular moment. For an exact pair, pause on an earlier sample, press `P`, move right and press `C`. |
+| Terminal | `baro --demo --demo-scenario ml` | Press `c` for the peak from live mode. For an exact pair, scrub back with `[`, pin with `p` and step forward with `]`. The comparison follows the cursor. Clear it with `P`. |
+| CLI | `baro history --demo --peak --json` | Replay the same pair with `baro history --demo --from 1765320066000 --to 1765320080000 --json`. |
+
+The peak comparison chooses a recorded sample representative of up to 30 seconds of preceding unconstrained activity. A Notice can be part of that period when investigating pressure. For a Notice alone, Baro looks for Healthy readings. With fewer than three eligible samples, it labels the fallback and uses the latest one. Check `baseline_period` for the range and count in automatic JSON comparisons. Manual pins and explicit timestamps always compare the exact pair.
+
+For real data, run `baro history` to list samples retained by the local daemon. Use the exact Unix millisecond timestamps from this listing. The comparison uses Default for a consistent baseline. A positive CPU delta means an increase in percentage points. A workload can span multiple cores. Changes show what coincided with the stall and cannot establish its cause. When process history is incomplete, only groups with matching retained members are compared.
+
+Open **Getting started** in the desktop window and press `E` to explore an example stall without changing your history or pins. Press `?` in the terminal for keys or run `baro --help` for examples. **Appearance** controls light and dark palettes, density, glass and cursor feedback. Choose **Off** for instant transitions or launch with `BARO_REDUCE_MOTION=1`. Quick-Glance shows up to 60 readings ending at the selected sample.
+
+## Reading the dashboard
+
+- **Memory** shows the share of RAM in use. A machine can have 55% used and almost no memory pressure. On Linux, **Wait** shows the share of the last 10 seconds when some or all runnable work stalled for memory. The **pressure score** runs from 0 to 100. In JSON, `memory.used_pct` reports usage and the existing `memory.pressure_pct` field carries that score.
+- **CPU** in the overview covers the whole machine. Workload CPU uses one logical core as 100%, so a parallel build can reach 240%.
+- **Power** names the components reporting watts. A reading of `GPU 6W` covers only the GPU.
+- **Network** adds receive and transmit rates. Isolated drops or errors produce a Notice. Sustained degradation on a known physical link can become Pressured. Inspect `network.evidence` for the interface, direction, interval counters and duration. The local counter fraction cannot establish end-to-end loss.
+- **History** shows each trace and its peak over the retained span. The network peak is the higher of the drop and error rates because those counters can overlap. Read the resource rows for current values or the selected time while scrubbing. Missing GPU readings leave gaps.
+- **Workloads** pair familiar names with project context, such as Codex · Baro. Where process metadata is readable, launching a VM with `BARO_WORKLOAD="Windows verification"` gives QEMU an explicit label. Without a label Baro cannot infer a VM's purpose. Inspect the workload for the underlying processes and path.
+
+Readings update immediately. Live workload order tolerates small fluctuations and brief spikes so that rows are easier to follow. Pause to inspect a fixed sample.
+
+## Workload lenses
+
+Baro starts in **Default**, a stable general-purpose monitoring view. **Auto** adapts the view to the current workload. Optional presets for Development, Compute, Gaming and Server provide starting points for custom lenses. Use the desktop sidebar or command palette, or press `v` in the TUI to open the picker and `V` to cycle. Digits select the first nine visible lenses.
+
+Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses or `h` then `m` for hosts. Use `baro lenses` and `baro hosts` in scripts. All three edit the same local files. Saving a connection leaves the current monitoring session on its original host. See [Editing lenses](LENSES.md#editing-lenses) for previews, shortcuts and per-host defaults.
+
+All views consume the same normalized telemetry schema on Linux, macOS and Windows. Available metrics depend on OS APIs, hardware, drivers and process permissions. The Gaming HUD can operate with CPU and GPU telemetry while waiting for game frame timing.
+
+## Daemon settings
+
+This development revision uses protocol v3 for network evidence. Install matching clients and daemon on each peer. If upgrading from v2, stop the old daemon with the old client when ready to lose its in-memory history.
+
+The sampling interval and history capacity belong to the local `barod`, even while you view a remote host. All three interfaces use the same settings. Saving leaves the current daemon running. **Restarting clears its in-memory history** and applies the saved values.
+
+- **Desktop** — Press Ctrl+, (Cmd+, on macOS) or choose Local daemon settings in the command palette. Edit the fields, save, then choose Restart daemon and confirm.
+- **Terminal** — Press `,` to open Settings. Tab switches fields, Ctrl+U clears a field, Enter saves and Escape cancels. Press `r` to review the restart warning and Enter to confirm.
+- **Command line** — Start the daemon if needed with `baro server start`. Inspect the saved and active values before and after a restart.
+
+```sh
+baro server config show --json
+baro server config set --tick-ms 500 --history-frames 900
+baro server restart --json
+baro server config show --json
+```
+
+At 500 ms per sample, 900 frames hold about 7 minutes and 30 seconds once the buffer fills. To restore 1,000 ms and 900 frames, choose Defaults and save in the desktop, press `d` then Enter in the TUI, or run `baro server config reset`. Restart when ready. If the daemon is stopped, the next start uses the saved settings.
+
+Direct `barod --tick-ms` and `--history-frames` arguments override the saved values for one run. The client’s `--tick-ms` does not change the daemon. If `daemon.json` is invalid, repair the file at the reported path or move it aside to restore defaults. Baro preserves the file on errors.
+
+**Remote hosts.** Use `baro -S lab --once --json` for a snapshot from a configured host named `lab`. Monitoring options such as `-S` and `--peer` cannot precede `server`, `hosts` or `lenses`. To check a saved host, use `baro hosts check lab`.
+
+[Alpha 2](PLAN.md#remote-daemon-administration) will let an authorized user configure and restart an already installed remote daemon from the GUI, TUI or CLI. The host owner controls access. Beta 1 adds remote installation and updates. Host lists and lenses are local by default.
+
+## Planned workflows
+
+Alpha 2 adds a fleet overview, remote diagnostics, portable settings backups, session queries, scoped events and redacted incident reports. Beta 1 adds optional settings sync, alerts, Rex navigation, capacity advice and an optional read-only MCP adapter. Beta 2 compares repeated runs and delegated work across hosts. Local monitoring stays usable offline without a model. Version 1.0 adds separately authorized local and remote process controls. The [roadmap](PLAN.md#later-releases) covers the desktop, terminal and command-line workflows for each.
+
+## Platform support
+
+| Platform | Native GUI | Native collector | Remaining verification and gaps |
+| :--- | :--- | :--- | :--- |
+| Linux | wgpu (Vulkan preferred, GL fallback) | procfs, PSI, DRM/sysfs/hwmon for compatible GPUs, optional NVIDIA NVML | Opt-in game frame timing, additional GPU/driver coverage, compositor-specific HUD behavior |
+| macOS | Metal | Mach memory/CPU, libproc process trees and physical footprint, IOReport/SMC/IOKit for Apple Silicon power, thermals and GPU metrics | Opt-in Metal game frame timing |
+| Windows | Direct3D 11 | Win32/NT CPU, memory and processes, PDH, IP Helper, DXGI, optional NVIDIA NVML and PresentMon | Windows 11 VM for alpha workflows, physical desktop for beta graphics, GPU and PresentMon checks |
+
+The Windows collector has passed its native CI contract test, including process metadata collection on a real Windows runner. An earlier development ZIP passed Windows 11 VM smoke checks. The release candidate still needs clean-machine verification. Both alphas require working desktop, terminal and scripted workflows in a clean Windows 11 VM. Beta adds physical graphics and gaming tests. Stable requires both environments. Linux and macOS game frame providers are planned.
+
+See the [technology and target policy](PLAN.md#technology-choices-and-release-targets) and [planned builds](PLAN.md#alpha-1-work-in-order) for the first release.
 
 ## Documents
 
-- **[DESIGN.md](DESIGN.md)** — Product thesis, why `htop` and `btop` fail, research-backed information architecture, Superlogical/Rex UX principles and cross-host mesh guarantees, color/typography tokens, wireframes for GUI and TUI, and adaptive workload lenses.
-- **[PLAN.md](PLAN.md)** — Rust workspace architecture, cross-platform telemetry backends (`Linux`, `macOS`, `Windows`), `barod` daemon, CLI surface and SSH/Tailscale mesh transport, performance budgets, phased milestones, and technical risk mitigations.
-- **[REX_SPIKE.md](REX_SPIKE.md)** — Deep architectural and UX dissection of Superlogical's Rex and what `baro` adopts, adapts, or intentionally skips.
-- **[mockup.html](mockup.html)** — Self-contained interactive prototype for Desktop GUI (GPUI), Terminal UI (Ratatui), and click-through Gaming HUD Overlay.
-
-## Cross-Platform Lenses & Reference Hardware
-
-Every Baro workload lens (`Auto`, `Agents`, `ML & Compute`, and `Gaming`, including the click-through Gaming HUD overlay) offers the exact same views and controls across **Linux, macOS, and Windows**. Each platform backend populates normalized telemetry feeds dynamically so any view works seamlessly on your local machine or across remote peers:
-
-| Platform | Reference Hardware | Common Focus | Native Telemetry Sources Across All 4 Lenses |
-| :--- | :--- | :--- | :--- |
-| **Linux** *(local dev box)* | AMD Ryzen 7 5800X3D (8C/16T), AMD Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21), live `/proc/pressure` PSI, Rust `1.100.1` | Heavy CPU/GPU ML, agents, and Linux gaming | Linux PSI (`some`/`full` CPU, Memory, I/O, IRQ), DRM `fdinfo` + `sysfs`/`hwmon` + dynamic `nvml-wrapper`, `/proc` tree & `session_tag` rollups, opt-in Vulkan/OpenGL present-timing stream (`VK_EXT_present_timing` / `wp_presentation`) + Wayland/X11 click-through HUD |
-| **macOS** | Apple Silicon MacBook | 10–15 concurrent AI coding agents, Metal/MLX compute, and Metal gaming | Sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` P/E clusters & ANE/GPU watts, Unified Memory pressure & pageout velocity, `libproc` (`ri_phys_footprint`) agent trees, `IOAccelerator` `AppUsage` + Metal pacing + `NSPanel` click-through HUD |
-| **Windows** | Desktop gaming & GPU workstation | High-refresh gaming, local compute, and multi-process workflows | Intel `PresentMonAPI2` FFI (`Frametime`, `1%` low, `GPU Busy`), DXGI/`D3DKMT` + dynamic `nvml-wrapper`, Win32/Job Object/PDH process trees & commit pressure, topmost layered click-through HUD |
+- [DESIGN.md](DESIGN.md) — Product principles, visual system, layouts, and interaction design.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Workload identity, evidence, agent integration and privacy boundaries.
+- [PLAN.md](PLAN.md) — Architecture, implementation status, outstanding milestones and verification goals.
+- [LENSES.md](LENSES.md) — View configuration and management.
+- [REX_SPIKE.md](REX_SPIKE.md) — Research behind the Rex-inspired design.
+- [desktop-study.html](desktop-study.html) — Approved desktop design. Open locally to try the history cursor, appearance and lens controls with sample data.
+- [mockup.html](mockup.html) — Earlier desktop, terminal and Gaming HUD exploration.
 
 ## Development
 
-Enable the repository git hooks once on a fresh clone, then run the full verification gate:
+Enable the repository git hooks once on a fresh clone, then run the full verification gate.
 
 ```bash
 git config core.hooksPath .githooks
 ./scripts/check
+```
+
+The check builds all three executables under `target/release`. To run a local Linux build from any directory, install them together in a directory on your `PATH`. The following commands replace any previous copies in that directory.
+
+```bash
+install -d "$HOME/.local/bin"
+install -m 755 target/release/{baro,barod,baro-gui} "$HOME/.local/bin/"
+```
+
+Try the desktop, interactive terminal and CLI with simulated telemetry without installing them.
+
+```bash
+cargo run --release -p baro-gui -- --demo-multi-host
+cargo run --release -p baro-tui -- --demo-multi-host
+cargo run --release -p baro-tui -- --demo --once --json
 ```
