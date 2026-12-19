@@ -71,6 +71,7 @@ pub struct MacosCollector {
     prev_pageouts: Option<(u64, Instant)>,
     prev_disks: Option<(HashMap<u64, MacosBlockDevRaw>, Instant)>,
     prev_net: Option<(HashMap<String, NetIfaceRaw>, Instant)>,
+    network_tracker: baro_core::network::NetworkTracker,
     prev_proc_cpu: HashMap<ProcKey, (u64, Instant)>,
     prev_proc_io: HashMap<ProcKey, (u64, Instant)>,
     proc_meta: HashMap<ProcKey, CachedMacosProcMeta>,
@@ -84,6 +85,24 @@ const _: fn() = || {
 };
 
 impl MacosCollector {
+    fn collect_network(&mut self, start: Instant) -> NetworkMetrics {
+        let net_raw = macos_sys::read_net_ifaces();
+        let (mut network, next_net) = compute_net_deltas(self.prev_net.as_ref(), &net_raw, start);
+        network.evidence = if let Some((previous, time)) = &self.prev_net {
+            self.network_tracker.observe(
+                next_net
+                    .values()
+                    .filter_map(|iface| previous.get(&iface.name).map(|prev| (iface, prev)))
+                    .flat_map(|(iface, prev)| crate::network::intervals(iface, prev)),
+                start.duration_since(*time).as_millis() as u64,
+            )
+        } else {
+            None
+        };
+        self.prev_net = Some((next_net, start));
+        network
+    }
+
     /// Initializes fast macOS hardware metadata (`timebase`, `pagesize`, `hw.memsize`).
     #[must_use]
     pub fn new() -> Self {
@@ -116,6 +135,7 @@ impl MacosCollector {
             prev_pageouts: None,
             prev_disks: None,
             prev_net: None,
+            network_tracker: baro_core::network::NetworkTracker::default(),
             prev_proc_cpu: HashMap::with_capacity(256),
             prev_proc_io: HashMap::with_capacity(256),
             proc_meta: HashMap::with_capacity(256),
@@ -294,9 +314,7 @@ impl Collector for MacosCollector {
         let (storage, next_disks) = compute_disk_deltas(self.prev_disks.as_ref(), &disk_raw, start);
         self.prev_disks = Some((next_disks, start));
 
-        let net_raw = macos_sys::read_net_ifaces();
-        let (network, next_net) = compute_net_deltas(self.prev_net.as_ref(), &net_raw, start);
-        self.prev_net = Some((next_net, start));
+        let network = self.collect_network(start);
 
         let mut proc_ctx = MacosProcCtx {
             prev_cpu: &mut self.prev_proc_cpu,
@@ -555,6 +573,7 @@ fn compute_net_deltas(
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             next_map,
         );
@@ -568,6 +587,7 @@ fn compute_net_deltas(
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             next_map,
         );
@@ -608,6 +628,7 @@ fn compute_net_deltas(
             send_bytes_per_sec: (d_tx as f64 / dt) as u64,
             drops_per_sec: rate_floor(d_drops),
             errs_per_sec: rate_floor(d_errs),
+            evidence: None,
         },
         next_map,
     )
@@ -926,6 +947,9 @@ mod tests {
 
         let n0 = vec![NetIfaceRaw {
             name: String::from("en0"),
+            kind: baro_core::network::InterfaceKind::Unknown,
+            recv_packets: None,
+            send_packets: None,
             recv_bytes: 1000,
             recv_errs: 0,
             recv_drops: 0,
@@ -936,6 +960,9 @@ mod tests {
         let (_, net_state) = compute_net_deltas(None, &n0, t0);
         let n1 = vec![NetIfaceRaw {
             name: String::from("en0"),
+            kind: baro_core::network::InterfaceKind::Unknown,
+            recv_packets: None,
+            send_packets: None,
             recv_bytes: 11_000,
             recv_errs: 1,
             recv_drops: 2,

@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 /// Wire protocol version exchanged between `barod` servers and clients.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;

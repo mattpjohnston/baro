@@ -173,7 +173,7 @@ pub fn build_palette_commands(
         ),
         (
             "Timeline",
-            "Compare peak with prior healthy sample",
+            "Compare peak with prior unconstrained sample",
             "X",
             GuiAction::ComparePeak,
         ),
@@ -245,7 +245,7 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
         ),
         (
             "Workloads",
-            "Toggle expanded idle workloads",
+            "Toggle expanded background workloads",
             "i",
             GuiAction::ToggleShowAllIdle,
         ),

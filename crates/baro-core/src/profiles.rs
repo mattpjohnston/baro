@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::history::HistoryStore;
 use crate::lens::{
     CPU_PSI_WARNING, EvaluatedView, ExtraWorkloadColumn, MEMORY_WARNING, evaluate_profile,
 };
@@ -278,6 +279,52 @@ impl LensBook {
     }
 
     #[must_use]
+    pub fn resolved_live(&self, index: usize, history: &HistoryStore) -> usize {
+        if index != 1 || self.0.hide_auto {
+            return history.latest().map_or(0, |s| self.resolved(index, s));
+        }
+        let mut previous = None;
+        let mut consecutive = 0;
+        for i in (0..history.len()).rev() {
+            let Some(sample) = history.get(i) else { break };
+            let choice = self.resolved(index, sample);
+            consecutive = if previous == Some(choice) {
+                consecutive + 1
+            } else {
+                1
+            };
+            if consecutive == 3 {
+                return choice;
+            }
+            previous = Some(choice);
+        }
+        0
+    }
+
+    #[must_use]
+    pub fn evaluate_live(&self, index: usize, history: &HistoryStore) -> Option<EvaluatedView> {
+        let latest = history.latest()?;
+        let mut view = self.evaluate_resolved(index, self.resolved_live(index, history), latest);
+        if !view.auto_warnings.is_empty() {
+            view.live_auto_ms = Some(latest.timestamp_ms);
+        }
+        Some(view)
+    }
+
+    #[must_use]
+    pub fn auto_reason_live(&self, history: &HistoryStore) -> String {
+        let Some(latest) = history.latest() else {
+            return String::new();
+        };
+        let choice = self.resolved_live(1, history);
+        if self.resolved(1, latest) == choice {
+            self.auto_reason(latest)
+        } else {
+            format!("{} · Waiting for a stable signal", self.label(choice))
+        }
+    }
+
+    #[must_use]
     pub fn auto_reason(&self, snapshot: &SystemSnapshot) -> String {
         let Some((_, profile)) = self.auto_choice(snapshot) else {
             return String::from("Default · No visible rule matched");
@@ -305,7 +352,15 @@ impl LensBook {
 
     #[must_use]
     pub fn evaluate(&self, index: usize, snapshot: &SystemSnapshot) -> EvaluatedView {
-        let resolved = self.resolved(index, snapshot);
+        self.evaluate_resolved(index, self.resolved(index, snapshot), snapshot)
+    }
+
+    fn evaluate_resolved(
+        &self,
+        index: usize,
+        resolved: usize,
+        snapshot: &SystemSnapshot,
+    ) -> EvaluatedView {
         let profile = self
             .profiles()
             .find_map(|(i, p)| (i == resolved).then_some(p));
@@ -371,14 +426,7 @@ impl EvaluatedView {
     pub fn groups(&self, snapshot: &SystemSnapshot) -> Vec<WorkloadGroup> {
         let mut groups = group_by(&snapshot.processes, self.grouping);
         if !self.filter.is_empty() {
-            let needle = self.filter.to_lowercase();
-            let matches = |s: &str| s.to_lowercase().contains(&needle);
-            groups.retain(|g| {
-                matches(&g.label)
-                    || matches(&g.directory)
-                    || g.session_tag.as_deref().is_some_and(matches)
-                    || g.members.iter().any(|m| matches(&m.name))
-            });
+            groups.retain(|g| g.matches_query(&self.filter));
         }
         groups
     }

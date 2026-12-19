@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 
-use crate::types::SystemSnapshot;
+use crate::lens::evaluate_subsystems;
+use crate::types::{HealthState, SystemSnapshot};
 
 /// Number of newest frames kept with full uncompacted process lists for fine-grained scrubbing.
 pub const AGED_FULL_RECENT_FRAMES: usize = 30;
@@ -223,24 +224,36 @@ impl HistoryStore {
             .map(|(idx, _)| idx)
     }
 
-    /// Index of the highest-pressure snapshot that actually left [`HealthState::Healthy`].
+    /// Selects the most severe retained observation, favoring real constraints over notices.
     #[must_use]
     pub fn find_peak_spike_index(&self) -> Option<usize> {
-        self.find_peak_spike_index_where(has_non_healthy_subsystem)
+        self.find_peak_spike_index_by(|frame| evaluate_subsystems(frame).worst())
     }
 
-    /// Finds the most pressured frame among those matching the selected lens's warning rules.
+    /// Uses the supplied lens's warning rules to rank the retained samples.
     #[must_use]
-    pub fn find_peak_spike_index_where(
+    pub fn find_peak_spike_index_by(
         &self,
-        is_spike: impl Fn(&SystemSnapshot) -> bool,
+        health: impl Fn(&SystemSnapshot) -> HealthState,
     ) -> Option<usize> {
         self.frames
             .iter()
             .enumerate()
-            .filter(|(_, frame)| is_spike(frame))
-            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
-            .map(|(idx, _)| idx)
+            .filter_map(|(idx, frame)| {
+                let severity = health(frame);
+                (severity != HealthState::Healthy).then(|| {
+                    let score = if severity == HealthState::Notice {
+                        frame.network.peak_counter_rate() as f32
+                    } else {
+                        pressure_score(frame)
+                    };
+                    (idx, severity, score)
+                })
+            })
+            .max_by(|(_, a, a_score), (_, b, b_score)| {
+                a.cmp(b).then_with(|| a_score.total_cmp(b_score))
+            })
+            .map(|(idx, _, _)| idx)
     }
 }
 
@@ -486,10 +499,6 @@ fn retain_ancestor_chains(
     }
 }
 
-fn has_non_healthy_subsystem(s: &SystemSnapshot) -> bool {
-    crate::lens::evaluate_subsystems(s).has_non_healthy()
-}
-
 fn pressure_score(s: &SystemSnapshot) -> f32 {
     let cpu_psi = s.cpu.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0
@@ -512,7 +521,16 @@ fn pressure_score(s: &SystemSnapshot) -> f32 {
         .as_ref()
         .map_or(0.0, |f| (f.frametime_ms.value() - 10.0).max(0.0) * 3.0);
 
+    let network = s
+        .network
+        .evidence
+        .as_ref()
+        .filter(|e| e.health == HealthState::Pressured && !e.recovering && e.age_ms == 0)
+        .and_then(|e| e.interval.affected_pct())
+        .map_or(0.0, crate::types::Percent::value);
+
     cpu_psi
+        + network
         + irq_psi
         + mem_psi
         + io_psi

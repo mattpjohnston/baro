@@ -345,7 +345,7 @@ fn responsive_rail_auto_collapse_and_toolbar_theme_density_controls() {
     );
     assert!(vcx.debug_bounds("baro-ribbon-canvas").is_some());
 
-    // Shrinking below 760px auto-hides rail + toggle button and ignores `b` toggle.
+    // Keep the readings visible before allocating space to the rail.
     vcx.simulate_resize(size(px(700.0), px(820.0)));
     vcx.refresh().expect("narrow resize redraw");
     vcx.run_until_parked();
@@ -2031,5 +2031,69 @@ fn settings_pointer_validation_conflict_reset_and_cancel() {
         (ed.interval_draft.as_str(), ed.history_draft.as_str()),
         ("100", "120")
     );
+    cleanup_window(vcx);
+}
+
+#[test]
+fn health_and_history_updates_keep_workspace_controls_and_table_in_place() {
+    let mut sim = SimCollector::with_scenario(12, SimScenario::MlDataloader);
+    let mut initial = sim.preseed_history(5).remove(0);
+    initial.storage.psi = None;
+    initial.storage.await_ms = Millis::new(0.1);
+    initial.memory.psi = None;
+    initial.memory.pressure_pct = Percent::new(0.0);
+    initial.network.drops_per_sec = 0;
+    initial.network.errs_per_sec = 0;
+    let mut next = initial.clone();
+    next.timestamp_ms += 1000;
+    next.memory.pressure_pct = Percent::new(99.0);
+    let mut recovered = initial.clone();
+    recovered.timestamp_ms += 3000;
+    let mut notice = initial.clone();
+    notice.timestamp_ms += 2000;
+    notice.network.drops_per_sec = 10_000;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(initial);
+    let source = TelemetrySource::DemoSingle {
+        sim,
+        tick_ms: 60_000,
+        last_tick: Instant::now(),
+    };
+    let (view, mut vcx) =
+        open_window_with_state(state, source, size(px(1280.0), px(820.0))).expect("workspace");
+    let selectors = [
+        "baro-health-strip",
+        "baro-ribbon-canvas",
+        "pause-ribbon-btn",
+        "baro-workloads-hover",
+    ];
+    let before = selectors.map(|id| vcx.debug_bounds(id).expect(id));
+    for sample in [next, notice, recovered] {
+        vcx.update(|_, app| {
+            view.update(app, |gui, cx| {
+                gui.state.push_local_snapshot(sample);
+                cx.notify();
+            });
+        });
+        vcx.refresh().expect("updated frame");
+        vcx.run_until_parked();
+        for (id, previous) in selectors.into_iter().zip(before) {
+            let current = vcx.debug_bounds(id).expect(id);
+            assert_eq!(current.origin, previous.origin, "{id} moved on telemetry");
+            if id != "baro-workloads-hover" {
+                assert_eq!(current.size, previous.size, "{id} resized on telemetry");
+            }
+        }
+    }
+    cleanup_window(vcx);
+}
+
+#[test]
+fn a_short_workspace_keeps_the_first_workload_in_view() {
+    let (_, mut vcx) = open_demo_view(size(px(900.0), px(610.0)), 20).expect("workspace");
+    let row = vcx
+        .debug_bounds("baro-workload-row-0")
+        .expect("first workload");
+    assert!(row.bottom() <= px(610.0), "first row offscreen: {row:?}");
     cleanup_window(vcx);
 }

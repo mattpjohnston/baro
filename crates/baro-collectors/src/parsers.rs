@@ -60,6 +60,9 @@ pub struct DiskDeviceRaw {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NetIfaceRaw {
     pub name: String,
+    pub kind: baro_core::network::InterfaceKind,
+    pub recv_packets: Option<u64>,
+    pub send_packets: Option<u64>,
     pub recv_bytes: u64,
     pub recv_errs: u64,
     pub recv_drops: u64,
@@ -440,21 +443,35 @@ pub fn parse_net_dev(content: &str) -> Vec<NetIfaceRaw> {
             continue;
         }
 
-        let parse_col = |idx: usize| -> u64 {
-            cols.get(idx)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-
-        ifaces.push(NetIfaceRaw {
-            name: iface.to_string(),
-            recv_bytes: parse_col(0),
-            recv_errs: parse_col(2),
-            recv_drops: parse_col(3),
-            send_bytes: parse_col(8),
-            send_errs: parse_col(10),
-            send_drops: parse_col(11),
-        });
+        let values: Option<Vec<u64>> = [0, 1, 2, 3, 8, 9, 10, 11]
+            .iter()
+            .map(|idx| cols.get(*idx).and_then(|value| value.parse().ok()))
+            .collect();
+        let Some(values) = values else { continue };
+        if let [
+            recv_bytes,
+            recv_packets,
+            recv_errs,
+            recv_drops,
+            send_bytes,
+            send_packets,
+            send_errs,
+            send_drops,
+        ] = values.as_slice()
+        {
+            ifaces.push(NetIfaceRaw {
+                name: iface.to_string(),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: Some(*recv_packets),
+                send_packets: Some(*send_packets),
+                recv_bytes: *recv_bytes,
+                recv_errs: *recv_errs,
+                recv_drops: *recv_drops,
+                send_bytes: *send_bytes,
+                send_errs: *send_errs,
+                send_drops: *send_drops,
+            });
+        }
     }
 
     ifaces
@@ -1025,6 +1042,9 @@ pub mod macos_iflist2_abi {
     pub const IFM_FLAGS_OFF: usize = 8;
     pub const IFM_SND_DROPS_OFF: usize = 24;
     pub const IFM_DATA_OFF: usize = 32;
+    pub const IFI_IPACKETS_OFF: usize = IFM_DATA_OFF + 24;
+    pub const IFI_OPACKETS_OFF: usize = IFM_DATA_OFF + 40;
+    pub const IFI_TYPE_OFF: usize = IFM_DATA_OFF;
     pub const IFI_IERRORS_OFF: usize = IFM_DATA_OFF + 32;
     pub const IFI_OERRORS_OFF: usize = IFM_DATA_OFF + 48;
     pub const IFI_IBYTES_OFF: usize = IFM_DATA_OFF + 64;
@@ -1075,7 +1095,16 @@ pub fn parse_macos_iflist2(buf: &[u8]) -> Vec<NetIfaceRaw> {
                     if !name.is_empty() && !is_virtual_iface_name(&name) {
                         let snd_drops = read_i32_ne(msg, IFM_SND_DROPS_OFF).unwrap_or(0);
                         out.push(NetIfaceRaw {
+                            kind: match msg.get(macos_iflist2_abi::IFI_TYPE_OFF) {
+                                Some(6) if name.starts_with("en") => {
+                                    baro_core::network::InterfaceKind::Physical
+                                }
+                                Some(71) => baro_core::network::InterfaceKind::Wireless,
+                                _ => baro_core::network::InterfaceKind::Unknown,
+                            },
                             name,
+                            recv_packets: read_u64_ne(msg, macos_iflist2_abi::IFI_IPACKETS_OFF),
+                            send_packets: read_u64_ne(msg, macos_iflist2_abi::IFI_OPACKETS_OFF),
                             recv_bytes: read_u64_ne(msg, IFI_IBYTES_OFF).unwrap_or(0),
                             recv_errs: read_u64_ne(msg, IFI_IERRORS_OFF).unwrap_or(0),
                             recv_drops: read_u64_ne(msg, IFI_IQDROPS_OFF).unwrap_or(0),

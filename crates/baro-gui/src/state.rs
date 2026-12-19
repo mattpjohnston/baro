@@ -10,7 +10,7 @@ use baro_core::hosts::PeerStatus;
 use baro_core::lens::EvaluatedView;
 use baro_core::profiles::LensBook;
 use baro_core::theme::BaroThemeTokens;
-use baro_core::types::{AttentionBucket, HealthState, HostId, Percent, SystemSnapshot, Watts};
+use baro_core::types::{AttentionBucket, HealthState, HostId, Percent, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::PeerUpdate;
 
@@ -213,7 +213,7 @@ pub struct GuiPeerSummary {
     pub label: HostId,
     pub status: PeerStatus,
     pub health: HealthState,
-    pub total_power_w: Option<Watts>,
+    pub power_label: String,
     pub cpu_pct: Option<Percent>,
     pub frame_count: usize,
 }
@@ -277,7 +277,7 @@ pub struct ActiveGuiView<'a> {
 #[derive(Debug)]
 pub struct GuiState {
     pub panel: Option<Panel>,
-    pinned_time: Option<u64>,
+    pinned_time: Option<investigation::ComparisonPin>,
     undo_lens: Option<usize>,
     history: HistoryStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
@@ -437,10 +437,8 @@ impl GuiState {
     /// Current selected lens label, including the resolved target of Auto.
     #[must_use]
     pub fn lens_label(&self) -> String {
-        self.active_snapshot().map_or_else(
-            || self.lenses.label(self.lens).to_string(),
-            |snap| self.lenses.evaluate(self.lens, snap).label,
-        )
+        self.active_evaluation()
+            .map_or_else(|| self.lenses.label(self.lens).to_string(), |ev| ev.label)
     }
 
     /// Active host index in `0..host_count()`.
@@ -575,9 +573,17 @@ impl GuiState {
     }
 
     fn custom_threshold_evaluation(&self) -> Option<EvaluatedView> {
-        self.active_snapshot()
-            .map(|snap| self.lenses.evaluate(self.lens, snap))
+        self.active_evaluation()
             .filter(EvaluatedView::has_custom_thresholds)
+    }
+
+    fn active_evaluation(&self) -> Option<EvaluatedView> {
+        if self.is_scrubbed() {
+            self.active_snapshot()
+                .map(|snap| self.lenses.evaluate(self.lens, snap))
+        } else {
+            self.lenses.evaluate_live(self.lens, &self.history)
+        }
     }
 
     /// Whether narrow viewport width currently auto-hides the Hosts & Lenses rail.
@@ -886,7 +892,10 @@ impl GuiState {
         if let Some(snap) = self.history.latest()
             && self.last_stabilized_ts == Some(snap.timestamp_ms)
         {
-            let ev = self.lenses.evaluate(self.lens, snap);
+            let ev = self
+                .lenses
+                .evaluate_live(self.lens, &self.history)
+                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
             self.live_workloads =
                 self.stabilizer
                     .reproject(ev.groups(snap), ev.pressure_context, ev.sort);
@@ -980,7 +989,7 @@ impl GuiState {
             || self.history.find_peak_spike_index(),
             |ev| {
                 self.history
-                    .find_peak_spike_index_where(|snap| ev.subsystems_for(snap).has_non_healthy())
+                    .find_peak_spike_index_by(|snap| ev.subsystems_for(snap).worst())
             },
         );
         let Some(peak_idx) = peak_idx else {
@@ -1299,7 +1308,7 @@ impl GuiState {
         GuiPalette::inactive_opacity(self.is_window_active(), Self::worst_peer_health_for(peers))
     }
 
-    /// Effective workspace opacity (`0.80` while unfocused and healthy, `1.0` when active or alerted).
+    /// Effective workspace opacity (`0.80` while unfocused without constraints, `1.0` when active or alerted).
     #[must_use]
     pub fn effective_opacity(&self) -> f32 {
         let peers = self.peer_summaries();
@@ -1325,17 +1334,17 @@ impl GuiState {
                     &slot.history
                 };
                 let latest = hist.latest();
-                let (health, total_power_w) =
-                    match latest.map(|s| self.lenses.evaluate(slot.chosen_lens, s)) {
-                        Some(ev) => (ev.health, ev.total_power_w),
-                        None => (HealthState::Healthy, None),
-                    };
+                let health = self
+                    .lenses
+                    .evaluate_live(slot.chosen_lens, hist)
+                    .map_or(HealthState::Healthy, |ev| ev.health);
                 GuiPeerSummary {
                     host_idx,
                     label: slot.label.clone(),
                     status: slot.status.clone(),
                     health,
-                    total_power_w,
+                    power_label: latest
+                        .map_or_else(String::new, baro_core::presentation::power_label),
                     cpu_pct: latest.map(|s| s.cpu.total_pct),
                     frame_count: hist.len(),
                 }
@@ -1351,7 +1360,7 @@ impl GuiState {
         let peer_status = active_slot.map_or(&PeerStatus::Local, |s| &s.status);
         let active_idx = self.active_index();
         let snapshot = active_idx.and_then(|idx| self.history.get(idx));
-        let evaluated = snapshot.map(|s| self.lenses.evaluate(self.lens, s));
+        let evaluated = self.active_evaluation();
         let is_live = !self.is_scrubbed();
         let ribbon = build_ribbon(
             &self.history,
@@ -1408,7 +1417,9 @@ impl GuiState {
         if !scrubbed && self.last_stabilized_ts == Some(snap_ts) {
             self.cached_workloads.clone_from(&self.live_workloads);
         } else {
-            let ev = self.lenses.evaluate(self.lens, snap);
+            let ev = self
+                .active_evaluation()
+                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
             let groups = ev.groups(snap);
             if scrubbed {
                 self.cached_workloads =

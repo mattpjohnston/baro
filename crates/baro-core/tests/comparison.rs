@@ -30,8 +30,8 @@ fn peak_needs_a_real_spike_and_an_earlier_healthy_sample_on_that_host() {
     pressure.memory.pressure_pct = Percent::new(80.0);
     history.push(pressure);
     history.push(spike);
-    assert_eq!(preceding_healthy(&history, 3), Some(2));
-    assert_eq!(peak_pair(&history), Some((3, 5)));
+    assert_eq!(preceding_healthy(&history, 3).map(|b| b.index), Some(2));
+    assert_eq!(peak_pair(&history).map(|(a, b)| (a.index, b)), Some((3, 5)));
 }
 
 #[test]
@@ -54,16 +54,19 @@ fn shared_demo_peak_reports_grouped_changes_and_health() {
         history.push(frame);
     }
     let (a, b) = peak_pair(&history).expect("seeded spike");
-    assert_eq!((a, b), (77, 80));
+    assert_eq!(b, 80);
+    assert!(a.index <= 77);
+    assert!(a.period.sample_count >= 3);
+    assert!(!a.period.short_history);
     let result = compare(
-        history.get(a).expect("baseline"),
+        history.get(a.index).expect("baseline"),
         history.get(b).expect("peak"),
     )
     .expect("same host");
     assert!(!result.partial);
     assert_eq!(result.before_health, HealthState::Healthy);
     assert_eq!(result.after_health, HealthState::Stalled);
-    assert!((result.memory_delta_pp - 2.8125).abs() < 0.001);
+    assert!((result.memory_delta_pp - 4.6875).abs() < 0.001);
     assert!(result.cpu_delta_pp > 14.0);
     assert!(result.max_gpu_busy_delta_pp.is_some_and(|d| d < -35.0));
     assert!(result.storage_await_delta_ms > 2.0);
@@ -71,12 +74,12 @@ fn shared_demo_peak_reports_grouped_changes_and_health() {
     let group = result.workloads.first().expect("changed group");
     assert_eq!(group.label, "train_eval.py");
     assert!(
-        matches!(group.change, Change::Both { cpu_delta_pp, io_delta_bytes_per_sec, .. } if (cpu_delta_pp - 180.0).abs() < 0.01 && io_delta_bytes_per_sec > 1_073_741_824)
+        matches!(group.change, Change::Both { cpu_delta_pp, io_delta_bytes_per_sec, .. } if (cpu_delta_pp - 300.0).abs() < 0.01 && io_delta_bytes_per_sec > 1_073_741_824)
     );
     let text = result.lines(1).join("\n");
     assert!(text.contains("Healthy -> Stalled"));
     assert!(text.contains("I/O"));
-    assert!(text.contains("train_eval.py"));
+    assert!(text.contains("train_eval.py · Vision-ft"), "{text}");
     assert!(!result.lines(0).join("\n").contains("train_eval.py"));
 }
 
@@ -211,6 +214,123 @@ fn partial_summary_keeps_a_complete_group_and_its_largest_change() {
     assert!(report.partial);
     let lines = report.lines(1);
     let row = lines.last().expect("matched group");
-    assert!(row.contains("train_eval.py  I/O +"));
+    assert!(
+        row.contains("train_eval.py") && row.contains("I/O +"),
+        "{row}"
+    );
     assert!(row.contains("G/s"));
+}
+
+#[test]
+fn notices_preserve_a_baseline_and_never_displace_stalls() {
+    let mut history = HistoryStore::default_five_minutes();
+    let baseline = sample();
+    history.push(baseline.clone());
+
+    let mut notice = baseline.clone();
+    notice.timestamp_ms += 1000;
+    notice.network.drops_per_sec = 5;
+    notice.network.errs_per_sec = 1;
+    let observation = baro_core::lens::evaluate(&notice, baro_core::types::Lens::General);
+    assert_eq!(observation.health, HealthState::Notice);
+    assert_eq!(observation.subsystems.network, HealthState::Notice);
+    let anomaly = observation.anomaly.expect("network notice");
+    assert!(anomaly.detail.contains("5/s drops"));
+    assert!(anomaly.detail.contains("1/s errors"));
+    history.push(notice.clone());
+    assert_eq!(peak_pair(&history).map(|(a, b)| (a.index, b)), Some((0, 1)));
+    let comparison = compare(&baseline, &notice).expect("network comparison");
+    assert_eq!(comparison.network_before.drops_per_sec, 0);
+    assert_eq!(comparison.network_after.drops_per_sec, 5);
+    assert_eq!(comparison.network_after.errs_per_sec, 1);
+    assert!(comparison.lines(0).join("\n").contains("Drops/s 0 -> 5"));
+
+    let mut burst = notice.clone();
+    burst.timestamp_ms += 1000;
+    burst.network.drops_per_sec = 10_000;
+    history.push(burst.clone());
+    assert_eq!(peak_pair(&history).map(|(a, b)| (a.index, b)), Some((0, 2)));
+
+    let mut stalled = burst.clone();
+    stalled.timestamp_ms += 1000;
+    stalled.network.drops_per_sec = 0;
+    stalled.memory.pressure_pct = Percent::new(99.0);
+    history.push(stalled);
+    assert_eq!(peak_pair(&history).map(|(a, b)| (a.index, b)), Some((2, 3)));
+
+    burst.timestamp_ms += 2000;
+    burst.network.drops_per_sec = u64::MAX;
+    history.push(burst);
+    assert_eq!(peak_pair(&history).map(|(a, b)| (a.index, b)), Some((2, 3)));
+}
+
+#[test]
+fn network_notice_does_not_change_auto_lens_or_assign_workload_blame() {
+    use baro_core::lens::evaluate;
+    use baro_core::types::Lens;
+    use baro_core::workloads::PressureDomain;
+
+    let mut frame = sample();
+    let initial = evaluate(&frame, Lens::Auto);
+    frame.network.errs_per_sec = 12;
+    let observed = evaluate(&frame, Lens::Auto);
+    assert_eq!(observed.health, HealthState::Notice);
+    assert_eq!(observed.effective_lens, initial.effective_lens);
+    assert_eq!(observed.pressure_context.domain, PressureDomain::None);
+    frame.network.errs_per_sec = 0;
+    assert_eq!(evaluate(&frame, Lens::Auto).health, initial.health);
+}
+
+#[test]
+fn representative_baseline_resists_outliers_and_does_not_cross_gaps_or_constraints() {
+    let mut history = HistoryStore::default_five_minutes();
+    let mut frame = sample();
+    frame.timestamp_ms = 1_000;
+    for cpu in [20.0, 20.0, 90.0, 20.0, 100.0] {
+        frame.cpu.total_pct = Percent::new(cpu);
+        history.push(frame.clone());
+        frame.timestamp_ms += 1_000;
+    }
+    frame.memory.pressure_pct = Percent::new(99.0);
+    history.push(frame.clone());
+    let (baseline, at) = peak_pair(&history).expect("peak");
+    assert_eq!(at, 5);
+    assert_eq!(baseline.index, 3);
+    assert_eq!(baseline.period.first_ms, 1_000);
+    assert_eq!(baseline.period.last_ms, 5_000);
+    assert_eq!(baseline.period.sample_count, 5);
+    assert!(!baseline.period.short_history);
+    frame.memory.pressure_pct = Percent::ZERO;
+    frame.timestamp_ms += 100_000;
+    history.push(frame.clone());
+    frame.timestamp_ms += 1_000;
+    frame.cpu.total_pct = Percent::new(30.0);
+    history.push(frame.clone());
+    frame.timestamp_ms += 1_000;
+    frame.memory.pressure_pct = Percent::new(99.0);
+    history.push(frame);
+    let short = preceding_healthy(&history, 8).expect("short baseline");
+    assert_eq!(short.index, 7);
+    assert_eq!(short.period.sample_count, 2);
+    assert!(short.period.short_history);
+    assert_eq!(short.period.first_ms, 106_000);
+    assert_eq!(short.period.last_ms, 107_000);
+}
+
+#[test]
+fn representative_period_stops_at_a_gap_even_if_every_preceding_sample_is_healthy() {
+    let mut history = HistoryStore::default_five_minutes();
+    let mut frame = sample();
+    for timestamp in [1_000, 2_000, 3_000, 20_000, 21_000, 22_000] {
+        frame.timestamp_ms = timestamp;
+        history.push(frame.clone());
+    }
+    frame.timestamp_ms = 23_000;
+    frame.memory.pressure_pct = Percent::new(99.0);
+    history.push(frame);
+    let (baseline, _) = peak_pair(&history).expect("peak");
+    assert_eq!(baseline.period.first_ms, 20_000);
+    assert_eq!(baseline.period.last_ms, 22_000);
+    assert_eq!(baseline.period.sample_count, 3);
+    assert!(!baseline.period.short_history);
 }

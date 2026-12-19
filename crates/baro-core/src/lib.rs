@@ -6,6 +6,8 @@ pub mod comparison;
 pub mod history;
 pub mod hosts;
 pub mod lens;
+pub mod network;
+pub mod presentation;
 pub mod profiles;
 pub mod protocol;
 pub mod settings;

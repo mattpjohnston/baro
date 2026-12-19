@@ -285,7 +285,7 @@ fn healthy_baseline_ticks_evaluate_healthy_and_spikes_detect_correctly() {
     assert_eq!(eval.effective_lens, Lens::MlCompute);
     assert_eq!(eval.health, HealthState::Stalled);
     let anomaly = eval.anomaly.expect("stall anomaly expected");
-    assert!(anomaly.title.contains("Dataloader I/O starvation"));
+    assert!(anomaly.title.contains("Possible I/O-limited GPU workload"));
 
     // Periodic spike continues past tick 119 (L2 regression).
     let later = sim.preseed_history(90);
@@ -308,7 +308,7 @@ fn healthy_baseline_ticks_evaluate_healthy_and_spikes_detect_correctly() {
             .anomaly
             .expect("gaming anomaly")
             .title
-            .contains("CPU-bound")
+            .contains("Frame pacing spike")
     );
 }
 
@@ -620,7 +620,7 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(1).expect("gpu1")),
-        HealthState::Pressured
+        HealthState::Notice
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(2).expect("gpu2")),
@@ -638,7 +638,7 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     }
     assert_eq!(
         evaluate_gpu_health(&single, single.gpus.first().expect("single gpu")),
-        HealthState::Pressured
+        HealthState::Notice
     );
     single.processes.clear();
     assert_eq!(
@@ -762,7 +762,7 @@ fn protocol_delta_shrinks_idle_snapshots_guards_framing_and_orders_backfill() {
         read_frame::<_, ServerMessage>(&mut bad_cur),
         Err(ProtocolError::FrameTooLarge(_))
     ));
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
 
     // HistoryStore backfill returns strictly newer chronological frames.
     let mut store = HistoryStore::default_fifteen_minutes();
@@ -1596,14 +1596,15 @@ fn non_psi_storage_await_requires_disk_evidence_without_overriding_psi() {
 
     dl.storage.read_bytes_per_sec = 120 * 1_048_576;
     let dl_eval = evaluate(&dl, Lens::MlCompute);
-    assert_eq!(dl_eval.subsystems.gpu, HealthState::Stalled);
+    assert_eq!(dl_eval.subsystems.gpu, HealthState::Notice);
     assert_eq!(dl_eval.subsystems.storage, HealthState::Stalled);
     assert_eq!(dl_eval.pressure_context.domain, PressureDomain::Io);
     assert!(
         dl_eval
             .anomaly
             .as_ref()
-            .is_some_and(|a| a.title.contains("Dataloader") && a.detail.contains("62.0ms")),
+            .is_some_and(|a| a.title.contains("Possible I/O-limited GPU workload")
+                && a.detail.contains("62.0ms")),
         "expected storage-await dataloader anomaly"
     );
 
@@ -1631,7 +1632,7 @@ fn non_psi_storage_await_requires_disk_evidence_without_overriding_psi() {
         mem_eval
             .anomaly
             .as_ref()
-            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("88%")),
+            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("88/100")),
         "unexpected non-PSI memory anomaly detail: {:?}",
         mem_eval.anomaly
     );

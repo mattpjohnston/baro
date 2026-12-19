@@ -151,6 +151,7 @@ impl SimCollector {
                 send_bytes_per_sec: 1_900_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: None,
             processes: ml_processes(stall_weight),
@@ -221,6 +222,7 @@ impl SimCollector {
                 send_bytes_per_sec: 150_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: None,
             processes: agent_processes(press_weight),
@@ -292,6 +294,7 @@ impl SimCollector {
                 send_bytes_per_sec: 120_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: Some(FrameMetrics {
                 frametime_ms: Millis::new(ft_ms),

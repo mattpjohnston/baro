@@ -625,6 +625,17 @@ fn push_ifinfo2(out: &mut Vec<u8>, iface: &FakeIfaceMsg<'_>) {
     write_test_bytes(&mut msg, IFM_TYPE_OFF, &[RTM_IFINFO2]);
     write_test_bytes(&mut msg, IFM_FLAGS_OFF, &iface.flags.to_ne_bytes());
     write_test_bytes(&mut msg, IFM_SND_DROPS_OFF, &iface.snd_drops.to_ne_bytes());
+    write_test_bytes(
+        &mut msg,
+        macos_iflist2_abi::IFI_IPACKETS_OFF,
+        &123_u64.to_ne_bytes(),
+    );
+    write_test_bytes(
+        &mut msg,
+        macos_iflist2_abi::IFI_OPACKETS_OFF,
+        &456_u64.to_ne_bytes(),
+    );
+    write_test_bytes(&mut msg, macos_iflist2_abi::IFI_TYPE_OFF, &[6]);
     write_test_bytes(&mut msg, IFI_IERRORS_OFF, &iface.ierrors.to_ne_bytes());
     write_test_bytes(&mut msg, IFI_OERRORS_OFF, &iface.oerrors.to_ne_bytes());
     write_test_bytes(&mut msg, IFI_IBYTES_OFF, &iface.ibytes.to_ne_bytes());
@@ -717,6 +728,9 @@ fn macos_iflist2_parser_skips_rtm_newaddr_and_virtual_nics() {
     let en0 = parsed.first().expect("en0");
     assert_eq!(en0.name, "en0");
     assert_eq!(en0.recv_bytes, 5_000_000_000);
+    assert_eq!(en0.recv_packets, Some(123));
+    assert_eq!(en0.send_packets, Some(456));
+    assert_eq!(en0.kind, baro_core::network::InterfaceKind::Physical);
     assert_eq!(en0.send_bytes, 2_500_000_000);
     assert_eq!(en0.recv_errs, 2);
     assert_eq!(en0.send_errs, 1);
@@ -1696,4 +1710,16 @@ proptest! {
             prop_assert!(!fm.target_name.is_empty());
         }
     }
+}
+
+#[test]
+fn network_parser_retains_packet_denominators_and_rejects_invalid_counters() {
+    let ifaces = parse_net_dev("wlo1: 1000 10 0 2 0 0 0 0 500 5 0 3 0 0 0 0");
+    let wifi = ifaces.first().expect("wlo1");
+    assert_eq!(wifi.recv_packets, Some(10));
+    assert_eq!(wifi.send_packets, Some(5));
+    assert_eq!(
+        parse_net_dev("eth0: 100 bogus 0 0 0 0 0 0 50 1 0 0"),
+        Vec::new()
+    );
 }

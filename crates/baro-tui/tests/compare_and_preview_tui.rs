@@ -269,6 +269,42 @@ fn keyboard_pin_compare_selected_against_pin_clear_and_58_col_layout() {
 }
 
 #[test]
+fn automatic_pin_does_not_report_a_period_that_includes_or_follows_the_cursor() {
+    let mut state = AppState::with_history(
+        SimCollector::new(7).preseed_history(120),
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    let peak = state.active_comparison().expect("peak comparison");
+    let period = peak.baseline_period.expect("period");
+    assert!(peak.before_ms < period.last_ms);
+    let peak_index = state.active_index().expect("peak index");
+    let period_end = state
+        .history
+        .index_by_timestamp(period.last_ms)
+        .expect("period end");
+
+    state.set_scrub_index(Some(period_end));
+    let earlier = state.active_comparison().expect("exact pair within period");
+    assert_eq!(
+        (earlier.before_ms, earlier.after_ms),
+        (peak.before_ms, period.last_ms)
+    );
+    assert!(earlier.baseline_period.is_none());
+
+    state.set_scrub_index(Some(peak_index));
+    let restored = state.active_comparison().expect("restored peak comparison");
+    assert_eq!(
+        (restored.before_ms, restored.after_ms),
+        (peak.before_ms, peak.after_ms)
+    );
+    assert_eq!(restored.baseline_period, Some(period));
+}
+
+#[test]
 fn spike_compare_shortcut_handles_peak_pair_scrubbed_spike_and_no_healthy_cases()
 -> Result<(), Box<dyn std::error::Error>> {
     let frames = vec![
@@ -286,7 +322,8 @@ fn spike_compare_shortcut_handles_peak_pair_scrubbed_spike_and_no_healthy_cases(
         LoopAction::Redraw
     );
     let expected_peak = comparison::peak_pair(&state.history).expect("peak pair");
-    assert_eq!(expected_peak, (3, 4));
+    assert_eq!((expected_peak.0.index, expected_peak.1), (3, 4));
+    assert!(expected_peak.0.period.short_history);
     assert_eq!(state.pinned_baseline_index(), Some(3));
     assert_eq!(state.active_index(), Some(4));
     assert!(state.active_comparison().is_some());
@@ -300,7 +337,10 @@ fn spike_compare_shortcut_handles_peak_pair_scrubbed_spike_and_no_healthy_cases(
     assert_eq!(state.active_index(), Some(2));
     let comp = state.active_comparison().expect("earlier spike comparison");
     assert_eq!(comp.before_ms, 2_000);
+    assert!(comp.baseline_period.expect("short baseline").short_history);
     assert_eq!(comp.after_ms, 3_000);
+    let period_text = render_to_string(&state, 58, 20);
+    assert!(period_text.contains("Short baseline"), "{period_text}");
 
     let no_prior = vec![
         stalled_snapshot("ws", 1_000, 96.0, 30.0)?,
@@ -321,7 +361,7 @@ fn spike_compare_shortcut_handles_peak_pair_scrubbed_spike_and_no_healthy_cases(
     let rendered_58 = render_to_string(&no_prior_state, 58, 20);
     assert_no_box_corners(&rendered_58);
     assert!(
-        rendered_58.contains("no preceding healthy sample"),
+        rendered_58.contains("no earlier clear baseline"),
         "{rendered_58}"
     );
 

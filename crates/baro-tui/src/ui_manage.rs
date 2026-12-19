@@ -340,7 +340,7 @@ fn selected_lens_detail_lines(
                 Line::from(Span::styled(
                     truncate(
                         &format!(
-                            " Group: {}  Sort: {}  Auto: {}  Warn: {}%/{}%  Filter: {filter}",
+                            " Group: {}  Sort: {}  Auto: {}  Memory score {}  CPU PSI {}%  Filter: {filter}",
                             grouping_label(profile.grouping),
                             sort_label(profile.sort),
                             trigger_label(profile.when),
@@ -669,9 +669,9 @@ fn lens_edit_field_spec(
         ),
         LensEditField::MemoryWarning => (
             if narrow {
-                "Mem warn (1-81):"
+                "Mem score (1-81):"
             } else {
-                "Memory warning (1–81):"
+                "Memory score (1–81):"
             },
             draft.memory_warning.clone(),
             "65",
@@ -793,7 +793,7 @@ fn render_lens_inline_preview(
             truncate(
                 &format!(
                     "  ▸ {}  {:>4.0}%  {}",
-                    wl.group.label,
+                    wl.group.display_name(),
                     wl.group.cpu_pct.value(),
                     wl.group.rss.format_compact()
                 ),

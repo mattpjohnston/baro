@@ -22,6 +22,7 @@ fn explicit_comparison_keeps_both_sample_times_and_does_not_drift() {
     state.apply_action(GuiAction::CompareSample);
     let changes = state.changes().unwrap();
     assert_eq!((changes.before_ms, changes.after_ms), (before, after));
+    assert!(changes.baseline_period.is_none());
     state.apply_action(GuiAction::ReturnToLive);
     assert!(state.changes().is_none());
     assert!(state.pinned_time().is_none());
@@ -37,14 +38,58 @@ fn peak_shortcut_finds_a_real_healthy_sample_and_undo_restores_the_lens() {
         baro_core::types::HealthState::Healthy
     );
     assert!(changes.before_ms < changes.after_ms);
+    let period = changes.baseline_period.expect("automatic period");
+    assert!(period.sample_count >= 3);
+    assert!(period.first_ms <= changes.before_ms && changes.before_ms <= period.last_ms);
+    assert!(period.last_ms < changes.after_ms);
     assert_eq!(
         state.active_view().snapshot.unwrap().timestamp_ms,
         changes.after_ms
     );
+    let before = changes.before_ms;
+    state.dismiss_panel();
+    state.apply_action(GuiAction::CompareSample);
+    let reopened = state.changes().expect("same comparison");
+    assert_eq!(reopened.before_ms, before);
+    assert_eq!(reopened.baseline_period, Some(period));
     state.apply_action(GuiAction::SelectLens(1));
     state.apply_action(GuiAction::UndoLens);
     assert_eq!(state.lens, 0);
     assert!(state.is_scrubbed());
+}
+
+#[test]
+fn automatic_pin_keeps_its_period_only_when_the_whole_period_precedes_the_cursor() {
+    let mut state = demo();
+    state.apply_action(GuiAction::ComparePeak);
+    let peak = state.changes().expect("peak comparison");
+    let before = peak.before_ms;
+    let after = peak.after_ms;
+    let period = peak.baseline_period.expect("period");
+    assert!(before < period.last_ms);
+
+    let peak_index = state.active_index().expect("peak index");
+    let period_end = state
+        .history()
+        .index_by_timestamp(period.last_ms)
+        .expect("period end");
+    let steps = isize::try_from(peak_index - period_end).expect("step count");
+    state.dismiss_panel();
+    state.step_scrub(-steps);
+    state.apply_action(GuiAction::CompareSample);
+    let earlier = state.changes().expect("exact pair within period");
+    assert_eq!(
+        (earlier.before_ms, earlier.after_ms),
+        (before, period.last_ms)
+    );
+    assert!(earlier.baseline_period.is_none());
+
+    state.dismiss_panel();
+    state.step_scrub(steps);
+    state.apply_action(GuiAction::CompareSample);
+    let restored = state.changes().expect("restored peak comparison");
+    assert_eq!((restored.before_ms, restored.after_ms), (before, after));
+    assert_eq!(restored.baseline_period, Some(period));
 }
 
 #[test]

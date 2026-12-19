@@ -27,7 +27,7 @@ pub const QUICK_GLANCE_MARGIN_PX: f32 = 8.0;
 pub struct QuickGlanceVital {
     pub label: &'static str,
     pub detail: String,
-    pub pct: f32,
+    pub pct: Option<f32>,
     pub history: Vec<RibbonSample>,
     pub health: HealthState,
 }
@@ -73,7 +73,7 @@ fn collect_quick_glance_vitals(
         vitals.push(QuickGlanceVital {
             label: "CPU",
             detail: cpu.primary.clone(),
-            pct: cpu.pct,
+            pct: Some(cpu.pct),
             history: trace(cpu.metric),
             health: cpu.state,
         });
@@ -82,14 +82,14 @@ fn collect_quick_glance_vitals(
         vitals.push(QuickGlanceVital {
             label: "Mem",
             detail: mem.primary.clone(),
-            pct: mem.pct,
+            pct: Some(mem.pct),
             history: trace(mem.metric),
             health: mem.state,
         });
     }
     if let Some(gpu_or_storage) = rows
         .iter()
-        .filter(|r| r.metric == baro_core::profiles::Metric::Gpu)
+        .filter(|r| !snap.gpus.is_empty() && r.metric == baro_core::profiles::Metric::Gpu)
         .max_by(|a, b| a.pct.total_cmp(&b.pct))
         .or_else(|| rows.iter().find(|r| r.label == "Storage"))
     {
@@ -101,24 +101,16 @@ fn collect_quick_glance_vitals(
         vitals.push(QuickGlanceVital {
             label: short_label,
             detail: gpu_or_storage.primary.clone(),
-            pct: gpu_or_storage.pct,
+            pct: Some(gpu_or_storage.pct),
             history: trace(gpu_or_storage.metric),
             health: gpu_or_storage.state,
         });
     }
-    if let Some(watts) = ev.total_power_w {
-        vitals.push(QuickGlanceVital {
-            label: "Power",
-            detail: format!("{:.0}W", watts.value()),
-            pct: ((watts.value() / 250.0) * 100.0).clamp(0.0, 100.0),
-            history: Vec::new(),
-            health: HealthState::Healthy,
-        });
-    } else if let Some(net) = rows.iter().find(|r| r.label == "Network") {
+    if let Some(net) = rows.iter().find(|r| r.label == "Network") {
         vitals.push(QuickGlanceVital {
             label: "Net",
             detail: net.primary.clone(),
-            pct: net.pct,
+            pct: None,
             history: trace(net.metric),
             health: net.state,
         });
@@ -135,9 +127,10 @@ fn format_peer_summary_line(peer: &GuiPeerSummary) -> String {
             let cpu = peer
                 .cpu_pct
                 .map_or_else(|| String::from("--"), |pct| format!("{:.0}%", pct.value()));
-            match peer.total_power_w {
-                Some(w) => format!("CPU {cpu}  {:.0}W", w.value()),
-                None => format!("CPU {cpu}"),
+            if peer.power_label.is_empty() {
+                format!("CPU {cpu}")
+            } else {
+                format!("CPU {cpu}  {}", peer.power_label)
             }
         }
     }
@@ -164,7 +157,7 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
                 || String::from("Collecting telemetry..."),
                 |ev| match &ev.anomaly {
                     Some(anomaly) => format!("{} · {}", anomaly.title, anomaly.detail),
-                    None => String::from("Healthy baseline"),
+                    None => String::from("No resource constraints detected"),
                 },
             )
         }
@@ -511,6 +504,7 @@ impl QuickGlanceView {
             PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
                 match model.active_health {
                     HealthState::Healthy => "Healthy",
+                    HealthState::Notice => "Notice",
                     HealthState::Pressured => "Pressured",
                     HealthState::Stalled => "Stalled",
                 }
@@ -592,7 +586,7 @@ impl QuickGlanceView {
             let show_trace = history.iter().filter(|s| s.norm.is_some()).take(2).count() == 2;
             let palette = *pal;
             let track_empty = pal.track_empty;
-            let ratio = (vital.pct / 100.0).clamp(0.0, 1.0);
+            let ratio = vital.pct.map(|pct| (pct / 100.0).clamp(0.0, 1.0));
 
             col = col.child(
                 div()
@@ -628,7 +622,7 @@ impl QuickGlanceView {
                                                 &palette,
                                                 window,
                                             );
-                                        } else {
+                                        } else if let Some(ratio) = ratio {
                                             paint_bullet_bar(
                                                 bounds,
                                                 ratio,

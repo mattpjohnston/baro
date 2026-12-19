@@ -87,7 +87,8 @@ impl BaroGuiView {
     ) -> Div {
         let mut row = div()
             .flex()
-            .flex_wrap()
+            .flex_row()
+            .overflow_hidden()
             .gap_2()
             .items_center()
             .py_1()
@@ -95,9 +96,6 @@ impl BaroGuiView {
             .text_xs()
             .text_color(pal.text_secondary);
         let pinned = self.state.pinned_time();
-        if let Some(when) = pinned {
-            row = row.child(format!("Pinned {} UTC", time(when)));
-        }
         for (id, label, action) in [
             (
                 "pin",
@@ -118,6 +116,9 @@ impl BaroGuiView {
                     .cursor_pointer()
                     .px_2()
                     .py_1()
+                    .when(id == "pin", |el| el.w(px(52.0)).text_center())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .rounded_md()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -127,12 +128,37 @@ impl BaroGuiView {
                     .child(label),
             );
         }
-        if self.state.lenses.label(self.state.lens) == "Auto"
-            && let Some(snap) = snapshot
-        {
-            row = row.child(self.state.lenses.auto_reason(snap));
-        }
-        row
+        let auto_reason = if self.state.lenses.label(self.state.lens) == "Auto" {
+            if self.state.is_scrubbed() {
+                snapshot.map_or_else(String::new, |snap| self.state.lenses.auto_reason(snap))
+            } else {
+                self.state.lenses.auto_reason_live(self.state.history())
+            }
+        } else {
+            String::new()
+        };
+        let pin_label = pinned.map_or_else(
+            || "No pinned sample".to_string(),
+            |when| format!("Pinned {} UTC", time(when)),
+        );
+        div().flex().flex_col().child(row).child(
+            div()
+                .h(px(18.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .text_xs()
+                .text_color(pal.text_muted)
+                .child(
+                    div()
+                        .w(px(176.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(pin_label),
+                )
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(auto_reason)),
+        )
     }
 
     pub(super) fn investigation_panel(
@@ -295,7 +321,7 @@ impl BaroGuiView {
         for (key, caption, action) in [
             (
                 "X",
-                "Investigate peak pressure against an earlier healthy sample",
+                "Investigate peak pressure against a representative earlier reading",
                 GuiAction::ComparePeak,
             ),
             (
@@ -305,7 +331,7 @@ impl BaroGuiView {
             ),
             (
                 "C",
-                "Compare with the pin or an earlier healthy sample",
+                "Compare with the pin or a representative earlier reading",
                 GuiAction::CompareSample,
             ),
             (
@@ -410,6 +436,18 @@ impl BaroGuiView {
                 )),
         );
 
+        if let Some(period) = report.baseline_period {
+            body = body.child(
+                div()
+                    .text_color(pal.text_secondary)
+                    .text_xs()
+                    .child(format!(
+                        "Baseline period {} → {} UTC",
+                        time(period.first_ms),
+                        time(period.last_ms)
+                    )),
+            );
+        }
         let first_workload = lines.len().saturating_sub(changes);
         for (index, line) in lines.into_iter().enumerate().skip(1) {
             if index == first_workload {

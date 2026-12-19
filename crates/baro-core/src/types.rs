@@ -440,6 +440,7 @@ impl Lens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HealthState {
     Healthy,
+    Notice,
     Pressured,
     Stalled,
 }
@@ -450,6 +451,7 @@ impl HealthState {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Healthy => "Healthy",
+            Self::Notice => "Notice",
             Self::Pressured => "Pressured",
             Self::Stalled => "Stalled",
         }
@@ -471,7 +473,7 @@ impl AttentionBucket {
         match self {
             Self::Pressured => "Pressured",
             Self::Active => "Active",
-            Self::Idle => "Idle",
+            Self::Idle => "Background",
         }
     }
 }
@@ -579,6 +581,15 @@ pub struct NetworkMetrics {
     pub send_bytes_per_sec: u64,
     pub drops_per_sec: u64,
     pub errs_per_sec: u64,
+    #[serde(default)]
+    pub evidence: Option<crate::network::NetworkEvidence>,
+}
+
+impl NetworkMetrics {
+    #[must_use]
+    pub fn peak_counter_rate(&self) -> u64 {
+        self.drops_per_sec.max(self.errs_per_sec)
+    }
 }
 
 /// Cross-platform frame pacing metrics for Gaming Lens (`PresentMon` on Windows, Vulkan/OpenGL layer on Linux, Metal/IOAccelerator on macOS).

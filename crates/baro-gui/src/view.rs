@@ -2,13 +2,13 @@ mod investigation;
 mod management;
 
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use baro_core::collector::Collector as _;
 use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health};
+use baro_core::presentation::{history_span, network_rate, power_label, short_directory};
 use baro_core::profiles::Metric;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
@@ -64,8 +64,7 @@ pub const LIVE_INACTIVE_POLL_MS: u64 = 500;
 pub const LIVE_TRAY_ONLY_POLL_MS: u64 = 1_000;
 const MIN_DEMO_POLL_MS: u64 = 50;
 const MAX_DEMO_POLL_MS: u64 = 5_000;
-const RAIL_AUTO_COLLAPSE_WIDTH_PX: f32 = 760.0;
-const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 960.0;
+const MONITOR_WIDTH_PX: f32 = 668.0;
 const QUICK_GLANCE_BLUR_DEBOUNCE_MS: u64 = 250;
 
 /// Visibility state of the main workspace window for adaptive live polling.
@@ -1309,9 +1308,16 @@ impl Focusable for BaroGuiView {
 
 impl BaroGuiView {
     fn frame_style(&self, peers: &[GuiPeerSummary], window: &Window) -> UiFrameStyle {
+        let mut metrics = self.state.density.metrics();
+        if window.viewport_size().height < px(740.0) {
+            let compact = Density::Compact.metrics();
+            metrics.row_height_px = compact.row_height_px;
+            metrics.ribbon_track_height_px = compact.ribbon_track_height_px;
+            metrics.section_pad_y = 4.0;
+        }
         UiFrameStyle {
             chrome: self.state.platform_chrome(),
-            metrics: self.state.density.metrics(),
+            metrics,
             opacity: self.state.effective_opacity_for(peers),
             is_fullscreen: window.is_fullscreen(),
         }
@@ -1328,7 +1334,7 @@ impl BaroGuiView {
         let peers = self.state.peer_summaries();
         let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
-        let rail_auto_collapsed = viewport_w < RAIL_AUTO_COLLAPSE_WIDTH_PX;
+        let rail_auto_collapsed = viewport_w < MONITOR_WIDTH_PX + style.metrics.rail_width_px;
         let filtered_palette = self
             .state
             .sync_rail_viewport_and_palette(rail_auto_collapsed, &peers);
@@ -1358,7 +1364,12 @@ impl BaroGuiView {
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
         let workspace = self.render_workspace(&view, pal, style, cx);
-        let inspector_overlay = viewport_w < INSPECTOR_OVERLAY_WIDTH_PX;
+        let sidebar_w = if hide_rail {
+            0.0
+        } else {
+            style.metrics.rail_width_px
+        };
+        let inspector_overlay = viewport_w < MONITOR_WIDTH_PX + sidebar_w + inspector_w;
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
             Self::render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
@@ -1710,9 +1721,15 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Div {
         let active_lens = self.state.lens;
-        let resolved_lens = view.snapshot.map_or(active_lens, |snap| {
-            self.state.lenses.resolved(active_lens, snap)
-        });
+        let resolved_lens = if self.state.is_scrubbed() {
+            view.snapshot.map_or(active_lens, |snap| {
+                self.state.lenses.resolved(active_lens, snap)
+            })
+        } else {
+            self.state
+                .lenses
+                .resolved_live(active_lens, self.state.history())
+        };
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
             lens_col = lens_col.child(Self::render_rail_lens_row(
@@ -1750,8 +1767,7 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Div {
         let active_idx = self.state.active_host_index();
-        let retained_frames = self.state.history().len();
-        let capacity = self.state.history().capacity();
+        let retained_span = history_span(self.state.history());
 
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
@@ -1797,7 +1813,7 @@ impl BaroGuiView {
                                     .flex()
                                     .flex_col()
                                     .gap_1p5()
-                                    .child(section_heading("Hosts", pal))
+                                    .child(section_heading("Hosts · Latest readings", pal))
                                     .child(host_col),
                             )
                             .child(
@@ -1818,7 +1834,7 @@ impl BaroGuiView {
                             .flex_col()
                             .gap_1()
                             .child(mono_text(
-                                &format!("Ring {retained_frames}/{capacity} frames"),
+                                &format!("History {retained_span}"),
                                 pal.text_muted,
                             ))
                             .child(
@@ -1839,9 +1855,11 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let host_idx = peer.host_idx;
-        let watts_label = peer
-            .total_power_w
-            .map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value()));
+        let watts_label = if peer.power_label.is_empty() {
+            "--"
+        } else {
+            peer.power_label.as_str()
+        };
         let row_bg = if is_active {
             pal.bg_hover
         } else {
@@ -1901,7 +1919,7 @@ impl BaroGuiView {
                             ),
                     ),
             )
-            .child(mono_text(&watts_label, pal.text_secondary))
+            .child(fixed_mono_cell(watts_label, 100.0, pal.text_secondary))
     }
 
     fn render_rail_lens_row(
@@ -1993,32 +2011,39 @@ impl BaroGuiView {
             .opacity(style.opacity)
             .child(self.render_host_header(view, pal, pad_x, pad_y));
 
-        if let Some(err) = view.last_poll_error {
-            col = col.child(
-                div()
-                    .px(pad_x)
-                    .py_1p5()
-                    .bg(pal.pressure_bg)
-                    .border_b_1()
-                    .border_color(pal.border_hairline)
-                    .text_xs()
-                    .text_color(pal.pressure)
-                    .child(format!("Peer status: {err}")),
-            );
-        }
-
-        if let Some(ev) = &view.evaluated
-            && let Some(anomaly) = &ev.anomaly
-        {
-            col = col.child(Self::render_anomaly_banner(
-                anomaly.state,
-                &anomaly.title,
-                &anomaly.detail,
-                &view.ribbon.offset_label,
-                pal,
-                pad_x,
-            ));
-        }
+        let (status, title, detail) = if let Some(err) = view.last_poll_error {
+            view.evaluated
+                .as_ref()
+                .and_then(|ev| ev.anomaly.as_ref())
+                .map_or((HealthState::Notice, "Peer status", err), |last| {
+                    (last.state, last.title.as_str(), err)
+                })
+        } else if let Some(ev) = &view.evaluated {
+            ev.anomaly.as_ref().map_or(
+                (ev.health, "", "No resource constraints detected"),
+                |anomaly| {
+                    (
+                        anomaly.state,
+                        anomaly.title.as_str(),
+                        anomaly.detail.as_str(),
+                    )
+                },
+            )
+        } else {
+            (HealthState::Healthy, "Waiting", "Collecting telemetry")
+        };
+        col = col.child(Self::render_anomaly_banner(
+            status,
+            title,
+            detail,
+            if view.last_poll_error.is_some() {
+                "Stale"
+            } else {
+                &view.ribbon.offset_label
+            },
+            pal,
+            pad_x,
+        ));
 
         if view.evaluated.as_ref().is_none_or(|ev| {
             ev.ribbon
@@ -2036,7 +2061,13 @@ impl BaroGuiView {
 
         if let (Some(snap), Some(ev)) = (view.snapshot, view.evaluated.as_ref()) {
             col = col
-                .child(render_subsystems_section(snap, ev, pal, style.metrics))
+                .child(render_subsystems_section(
+                    snap,
+                    ev,
+                    pal,
+                    style.metrics,
+                    self.state.is_scrubbed(),
+                ))
                 .child(self.render_workloads_section(view, ev, pal, style.metrics, cx));
         } else {
             col = col.child(
@@ -2079,11 +2110,8 @@ impl BaroGuiView {
                 )
             },
         );
-        let watts = view
-            .evaluated
-            .as_ref()
-            .and_then(|ev| ev.total_power_w)
-            .map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value()));
+        let watts = view.snapshot.map_or_else(String::new, power_label);
+        let watts = if watts.is_empty() { "--".into() } else { watts };
         let lens_desc = view.evaluated.as_ref().map_or_else(
             || self.state.lenses.label(self.state.lens).to_string(),
             |ev| ev.label.clone(),
@@ -2125,7 +2153,13 @@ impl BaroGuiView {
                                     .child(hw),
                             ),
                     )
-                    .child(div().text_xs().text_color(pal.text_muted).child(lens_desc)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(lens_desc),
+                    ),
             )
             .child(
                 div()
@@ -2133,8 +2167,8 @@ impl BaroGuiView {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(mono_text(&uptime, pal.text_secondary))
-                    .child(mono_text(&watts, pal.text_primary)),
+                    .child(fixed_mono_cell(&uptime, 88.0, pal.text_secondary))
+                    .child(fixed_mono_cell(&watts, 132.0, pal.text_primary)),
             )
     }
 
@@ -2147,20 +2181,32 @@ impl BaroGuiView {
         pad_x: Pixels,
     ) -> Div {
         let accent = pal.status_color(state);
-        let bg = if state == HealthState::Stalled {
-            pal.stall_bg
+        let status_label = state.label();
+        let title = if title.is_empty() {
+            status_label.to_string()
+        } else if title == "Waiting" {
+            title.to_string()
         } else {
-            pal.pressure_bg
+            format!("{status_label} · {title}")
+        };
+        let bg = match state {
+            HealthState::Stalled => pal.stall_bg,
+            HealthState::Pressured => pal.pressure_bg,
+            _ => pal.bg_canvas,
         };
 
         div()
+            .debug_selector(|| String::from("baro-health-strip"))
+            .h(px(52.0))
+            .flex_shrink_0()
+            .overflow_hidden()
             .bg(bg)
             .border_b_1()
             .border_color(pal.border_hairline)
             .flex()
             .flex_row()
             .items_stretch()
-            .child(div().w(px(3.0)).bg(accent))
+            .child(div().w(px(3.0)).flex_shrink_0().bg(accent))
             .child(
                 div()
                     .flex_1()
@@ -2176,21 +2222,25 @@ impl BaroGuiView {
                             .flex()
                             .flex_col()
                             .gap_0p5()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(accent)
-                                    .child(title.to_string()),
+                                    .truncate()
+                                    .child(title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(pal.text_primary)
+                                    .truncate()
                                     .child(detail.to_string()),
                             ),
                     )
-                    .child(mono_text(offset_label, pal.text_secondary)),
+                    .child(fixed_mono_cell(offset_label, 64.0, pal.text_secondary)),
             )
     }
 
@@ -2316,12 +2366,14 @@ impl BaroGuiView {
                     .flex_row()
                     .items_baseline()
                     .gap_2()
-                    .child(section_heading("Pressure ribbon", pal))
+                    .min_w(px(0.0))
+                    .child(section_heading("Recent history", pal))
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.text_muted)
-                            .child("Drag timeline to scrub history"),
+                            .truncate()
+                            .child(ribbon.span_label.clone()),
                     ),
             )
             .child(
@@ -2332,37 +2384,22 @@ impl BaroGuiView {
                     .gap_1p5()
                     .child(
                         div()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(if ribbon.is_live {
-                                pal.bg_hover
-                            } else {
-                                pal.accent_soft
-                            })
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(if ribbon.is_live {
-                                pal.text_secondary
-                            } else {
-                                pal.accent_text
-                            })
-                            .child(ribbon.offset_label.clone()),
+                            .opacity(if has_spike { 1.0 } else { 0.45 })
+                            .child(toolbar_btn(
+                                "jump-spike-btn",
+                                "Peak spike",
+                                false,
+                                pal,
+                                control_radius_px,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.state.has_pressure_spike() {
+                                        this.state.jump_to_peak_spike();
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
                     )
-                    .when(has_spike, |el| {
-                        el.child(toolbar_btn(
-                            "jump-spike-btn",
-                            "Peak spike",
-                            false,
-                            pal,
-                            control_radius_px,
-                            cx.listener(|this, _, _, cx| {
-                                this.state.jump_to_peak_spike();
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(toolbar_btn(
+                    .child(div().w(px(60.0)).flex_shrink_0().child(toolbar_btn(
                         "pause-ribbon-btn",
                         if ribbon.is_live { "Pause" } else { "Live" },
                         false,
@@ -2372,7 +2409,7 @@ impl BaroGuiView {
                             this.state.toggle_pause();
                             cx.notify();
                         }),
-                    )),
+                    ))),
             )
     }
 
@@ -2393,17 +2430,6 @@ impl BaroGuiView {
         } else {
             None
         };
-        let state_color = if track.state == HealthState::Healthy {
-            pal.text_primary
-        } else {
-            pal.status_color(track.state)
-        };
-        let note_color = if track.state == HealthState::Healthy {
-            pal.text_muted
-        } else {
-            pal.status_color(track.state)
-        };
-
         div()
             .flex()
             .flex_row()
@@ -2415,7 +2441,7 @@ impl BaroGuiView {
                     .when(is_primary, |el| {
                         el.debug_selector(|| String::from("baro-ribbon-label"))
                     })
-                    .w(px(54.0))
+                    .w(px(68.0))
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .text_xs()
@@ -2452,19 +2478,11 @@ impl BaroGuiView {
                         .size_full(),
                     ),
             )
-            .child(
-                div()
-                    .w(px(152.0))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(mono_text(&track.readout, state_color))
-                    .child(mono_text(&track.note, note_color)),
-            )
+            .child(fixed_mono_cell(
+                &format!("Peak {}", track.peak),
+                108.0,
+                pal.text_secondary,
+            ))
     }
 
     fn render_workloads_section(
@@ -2584,7 +2602,7 @@ impl BaroGuiView {
                 > visible.idle.len().saturating_add(visible.expandable_idle)
             {
                 format!(
-                    "Show {} more idle ({} total)",
+                    "Show {} more background ({} total)",
                     visible.expandable_idle, visible.total_idle
                 )
             } else {
@@ -2593,7 +2611,7 @@ impl BaroGuiView {
                 } else {
                     "workloads"
                 };
-                format!("Show {} more idle {unit}", visible.expandable_idle)
+                format!("Show {} more background {unit}", visible.expandable_idle)
             };
             list = list.child(
                 div()
@@ -2632,7 +2650,7 @@ impl BaroGuiView {
                         this.state.apply_action(GuiAction::ToggleShowAllIdle);
                         cx.notify();
                     }))
-                    .child("Show fewer idle workloads"),
+                    .child("Show fewer background workloads"),
             );
             if visible.hidden_idle > 0 {
                 let unit = if visible.hidden_idle == 1 {
@@ -2669,7 +2687,15 @@ impl BaroGuiView {
             .flex_row()
             .items_baseline()
             .gap_2()
+            .min_w(px(0.0))
             .child(section_heading("Workloads", pal))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .truncate()
+                    .child("100% CPU = one core"),
+            )
             .child(
                 div()
                     .text_xs()
@@ -2678,6 +2704,7 @@ impl BaroGuiView {
                     } else {
                         pal.text_muted
                     })
+                    .truncate()
                     .child(if frozen {
                         "Order frozen"
                     } else {
@@ -2690,7 +2717,8 @@ impl BaroGuiView {
                     .debug_selector(|| String::from("baro-workloads-aged-partial"))
                     .text_xs()
                     .text_color(pal.text_muted)
-                    .child(format!("Aged: top {kept} procs ({omitted} omitted)")),
+                    .truncate()
+                    .child(format!("Partial · {kept} kept, {omitted} omitted")),
             );
         }
 
@@ -2712,7 +2740,7 @@ impl BaroGuiView {
                     .items_center()
                     .gap_3()
                     .child(fixed_mono_cell("Procs", 44.0, pal.text_muted))
-                    .child(fixed_mono_cell("CPU", 56.0, pal.text_muted))
+                    .child(fixed_mono_cell("CPU%", 64.0, pal.text_muted))
                     .child(fixed_mono_cell("Memory", 64.0, pal.text_muted))
                     .child(fixed_mono_cell(extra_header, 68.0, pal.text_muted)),
             )
@@ -2777,15 +2805,22 @@ impl BaroGuiView {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
+                            .w(px(140.0))
+                            .max_w(px(140.0))
                             .truncate()
-                            .child(item.group.label.clone()),
+                            .child(item.group.application_name().to_owned()),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.text_muted)
+                            .min_w(px(0.0))
                             .truncate()
-                            .child(item.group.directory.clone()),
+                            .child(
+                                item.group
+                                    .project_name()
+                                    .unwrap_or_else(|| short_directory(&item.group.directory, 38)),
+                            ),
                     ),
             )
             .child(
@@ -2801,7 +2836,7 @@ impl BaroGuiView {
                     ))
                     .child(fixed_mono_cell(
                         &format!("{:.0}%", item.group.cpu_pct.value()),
-                        56.0,
+                        64.0,
                         cpu_col,
                     ))
                     .child(fixed_mono_cell(
@@ -2924,7 +2959,7 @@ impl BaroGuiView {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .truncate()
-                            .child(selected.group.label.clone()),
+                            .child(selected.group.display_name()),
                     )
                     .child(
                         div()
@@ -2932,7 +2967,13 @@ impl BaroGuiView {
                             .text_color(pal.text_secondary)
                             .truncate()
                             .child(selected.group.directory.clone()),
-                    ),
+                    )
+                    .child(div().text_xs().text_color(pal.text_muted).truncate().child(
+                        selected.group.session_tag.as_ref().map_or_else(
+                            || String::from("Process tree"),
+                            |tag| format!("Session {tag}"),
+                        ),
+                    )),
             )
             .child(toolbar_btn(
                 "close-inspector-btn",
@@ -3219,6 +3260,7 @@ fn render_subsystems_section(
     ev: &EvaluatedView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
+    scrubbed: bool,
 ) -> Div {
     let pad_x = px(metrics.section_pad_x);
     let pad_y = px(metrics.section_pad_y);
@@ -3232,7 +3274,14 @@ fn render_subsystems_section(
         .flex()
         .flex_col()
         .gap_1()
-        .child(section_heading("Subsystems", pal));
+        .child(section_heading(
+            if scrubbed {
+                "Selected readings"
+            } else {
+                "Current readings"
+            },
+            pal,
+        ));
 
     for (idx, row) in rows.into_iter().enumerate() {
         let fill_color = if row.state == HealthState::Healthy {
@@ -3254,23 +3303,33 @@ fn render_subsystems_section(
                 .child(
                     div()
                         .w(px(76.0))
+                        .flex_shrink_0()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(pal.text_secondary)
                         .child(row.label),
                 )
-                .child(
-                    div().w(px(136.0)).h(px(8.0)).child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, _| {
-                                paint_bullet_bar(bounds, ratio, track_empty, fill_color, window);
-                            },
+                .child(div().w(px(136.0)).flex_shrink_0().h(px(8.0)).when(
+                    row.metric != Metric::Network && row.primary != "--",
+                    |gauge| {
+                        gauge.child(
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    paint_bullet_bar(
+                                        bounds,
+                                        ratio,
+                                        track_empty,
+                                        fill_color,
+                                        window,
+                                    );
+                                },
+                            )
+                            .size_full(),
                         )
-                        .size_full(),
-                    ),
-                )
-                .child(fixed_mono_cell(&row.primary, 58.0, pal.text_primary))
+                    },
+                ))
+                .child(fixed_mono_cell(&row.primary, 72.0, pal.text_primary))
                 .child(
                     div()
                         .flex_1()
@@ -3281,8 +3340,23 @@ fn render_subsystems_section(
                         } else {
                             fill_color
                         })
-                        .truncate()
-                        .child(row.context),
+                        .min_w(px(0.0))
+                        .h(px(16.0))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(
+                            row.context
+                                .split("  ")
+                                .filter(|field| !field.is_empty())
+                                .map(|field| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child(field.to_owned())
+                                }),
+                        ),
                 ),
         );
     }
@@ -3330,13 +3404,30 @@ pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Su
         pct: snap.memory.used_pct.value(),
         state: ev.subsystems.memory,
         context: format!(
-            "Avail {} / {}  press {:.0}%",
+            "Avail {} / {}  {}",
             snap.memory.available.format_compact(),
             snap.memory.total.format_compact(),
-            snap.memory.pressure_pct.value()
+            snap.memory.psi.map_or_else(
+                || format!("Pressure score {:.0}/100", snap.memory.pressure_pct.value()),
+                |p| format!(
+                    "{:.1}% wait · {:.1}% all stalled",
+                    p.primary_some().value(),
+                    p.full_avg10.value()
+                ),
+            )
         ),
     });
 
+    if snap.gpus.is_empty() {
+        rows.push(SubsystemRowView {
+            metric: Metric::Gpu,
+            label: String::from("GPU"),
+            primary: String::from("--"),
+            pct: 0.0,
+            state: HealthState::Healthy,
+            context: String::from("Telemetry unavailable"),
+        });
+    }
     for (idx, gpu) in snap.gpus.iter().enumerate() {
         rows.push(build_gpu_subsystem_row(
             idx,
@@ -3352,12 +3443,7 @@ pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Su
         primary: format!("{:.0}%", snap.storage.busy_pct.value()),
         pct: snap.storage.busy_pct.value(),
         state: ev.subsystems.storage,
-        context: format!(
-            "R {}  W {}  {:.1}ms wait",
-            format_rate(snap.storage.read_bytes_per_sec),
-            format_rate(snap.storage.write_bytes_per_sec),
-            snap.storage.await_ms.value()
-        ),
+        context: baro_core::presentation::storage_context(&snap.storage),
     });
 
     rows.push(build_network_subsystem_row(snap, ev.subsystems.network));
@@ -3371,7 +3457,10 @@ fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Subsyst
     if cores > 0 {
         parts.push(format!("{cores} logical cores"));
     }
-    parts.push(format!("q{}", snap.cpu.run_queue_len));
+    if let Some(psi) = snap.cpu.psi {
+        parts.push(format!("{:.1}% wait", psi.primary_some().value()));
+    }
+    parts.push(format!("Queue {}", snap.cpu.run_queue_len));
     if let Some(temp) = snap.cpu.temp_c {
         parts.push(format!("{:.0}C", temp.value()));
     }
@@ -3389,32 +3478,19 @@ fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Subsyst
 }
 
 fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
-    const ONE_GBPS_BYTES: f32 = 125_000_000.0;
-    let total_bps = snap
-        .network
-        .recv_bytes_per_sec
-        .saturating_add(snap.network.send_bytes_per_sec);
-    let pct = if total_bps == 0 {
-        0.0
-    } else {
-        ((total_bps as f32 / ONE_GBPS_BYTES) * 100.0).clamp(2.0, 100.0)
-    };
-    let mut context = format!(
-        "Rx {}  Tx {}  {} drops  (1 Gbit/s scale)",
-        format_rate(snap.network.recv_bytes_per_sec),
-        format_rate(snap.network.send_bytes_per_sec),
-        snap.network.drops_per_sec
-    );
-    if snap.network.errs_per_sec > 0 {
-        let _ = write!(context, "  {} errs", snap.network.errs_per_sec);
-    }
     SubsystemRowView {
         metric: Metric::Network,
         label: String::from("Network"),
-        primary: format_rate(snap.network.recv_bytes_per_sec),
-        pct,
+        primary: format_rate(network_rate(snap)),
+        pct: 0.0,
         state,
-        context,
+        context: format!(
+            "Rx {}  Tx {}  {} drops/s  {} errors/s",
+            format_rate(snap.network.recv_bytes_per_sec),
+            format_rate(snap.network.send_bytes_per_sec),
+            snap.network.drops_per_sec,
+            snap.network.errs_per_sec,
+        ),
     }
 }
 
@@ -3559,7 +3635,7 @@ pub(crate) fn paint_ribbon_series(
             path_builder.line_to(point(x2, y2));
         } else {
             flush_ribbon_path(window, builder.take(), active_color);
-            let mut next_builder = PathBuilder::stroke(px(1.5));
+            let mut next_builder = PathBuilder::stroke(px(1.0));
             next_builder.move_to(point(x1, y1));
             next_builder.line_to(point(x2, y2));
             active_color = Some(stroke_col);

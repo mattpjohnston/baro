@@ -56,6 +56,7 @@ pub enum PlaybackMode {
 pub struct PinnedBaseline {
     pub host_id: HostId,
     pub timestamp_ms: u64,
+    pub period: Option<comparison::BaselinePeriod>,
 }
 
 /// Reason a pinned or requested comparison cannot currently be produced.
@@ -82,7 +83,7 @@ pub enum ComparisonState {
     Ready {
         baseline_index: usize,
         target_index: usize,
-        comparison: Comparison,
+        comparison: Box<Comparison>,
     },
     Notice(ComparisonNotice),
 }
@@ -715,7 +716,7 @@ impl AppState {
                 } else {
                     slot.lens
                 };
-                let (health, total_power_w) = match latest.map(|s| self.lenses.evaluate(lens, s)) {
+                let (health, total_power_w) = match self.lenses.evaluate_live(lens, hist) {
                     Some(ev) => (ev.health, ev.total_power_w),
                     None => (HealthState::Healthy, None),
                 };
@@ -828,14 +829,23 @@ impl AppState {
             return None;
         }
         let snap = self.active_snapshot()?;
-        Some(self.lenses.auto_reason(snap))
+        Some(if self.is_scrubbed() || self.is_previewing_lens() {
+            self.lenses.auto_reason(snap)
+        } else {
+            self.lenses.auto_reason_live(&self.history)
+        })
     }
 
     /// Evaluated lens, subsystem health, and anomaly view for the active snapshot.
     #[must_use]
     pub fn evaluated(&self) -> Option<EvaluatedView> {
-        self.active_snapshot()
-            .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
+        if self.is_scrubbed() || self.is_previewing_lens() {
+            self.active_snapshot()
+                .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
+        } else {
+            self.lenses
+                .evaluate_live(self.active_lens_index(), &self.history)
+        }
     }
 
     /// Currently pinned baseline sample for the active host, if any.
@@ -896,7 +906,7 @@ impl AppState {
             |comparison| ComparisonState::Ready {
                 baseline_index,
                 target_index,
-                comparison,
+                comparison: Box::new(comparison.with_baseline_period(pin.period)),
             },
         )
     }
@@ -911,7 +921,7 @@ impl AppState {
     #[must_use]
     pub fn active_comparison(&self) -> Option<Comparison> {
         match self.comparison_state() {
-            ComparisonState::Ready { comparison, .. } => Some(comparison),
+            ComparisonState::Ready { comparison, .. } => Some(*comparison),
             ComparisonState::Inactive | ComparisonState::Notice(_) => None,
         }
     }
@@ -924,6 +934,7 @@ impl AppState {
         self.pinned_baseline = Some(PinnedBaseline {
             host_id: snap.host.id.clone(),
             timestamp_ms: snap.timestamp_ms,
+            period: None,
         });
         self.comparison_notice = None;
         true
@@ -951,11 +962,12 @@ impl AppState {
             return self.pin_preceding_healthy_for(at);
         }
         if let Some((healthy_idx, peak_idx)) = comparison::peak_pair(&self.history)
-            && let Some(baseline) = self.history.get(healthy_idx)
+            && let Some(baseline) = self.history.get(healthy_idx.index)
         {
             self.pinned_baseline = Some(PinnedBaseline {
                 host_id: baseline.host.id.clone(),
                 timestamp_ms: baseline.timestamp_ms,
+                period: Some(healthy_idx.period),
             });
             self.comparison_notice = None;
             self.set_scrub_index(Some(peak_idx));
@@ -973,11 +985,12 @@ impl AppState {
 
     fn pin_preceding_healthy_for(&mut self, spike_idx: usize) -> bool {
         if let Some(healthy_idx) = comparison::preceding_healthy(&self.history, spike_idx)
-            && let Some(baseline) = self.history.get(healthy_idx)
+            && let Some(baseline) = self.history.get(healthy_idx.index)
         {
             self.pinned_baseline = Some(PinnedBaseline {
                 host_id: baseline.host.id.clone(),
                 timestamp_ms: baseline.timestamp_ms,
+                period: Some(healthy_idx.period),
             });
             self.comparison_notice = None;
             return true;
@@ -1013,7 +1026,7 @@ impl AppState {
         if let Some(view) = self.evaluated()
             && let Some(peak_idx) = self
                 .history
-                .find_peak_spike_index_where(|snap| view.subsystems_for(snap).has_non_healthy())
+                .find_peak_spike_index_by(|snap| view.subsystems_for(snap).worst())
         {
             self.set_scrub_index(Some(peak_idx));
         }
@@ -1034,22 +1047,9 @@ impl AppState {
     /// Canonical display-ordered workload rows shared identically by renderer and selection.
     #[must_use]
     pub fn display_workloads(&self) -> Vec<&StabilizedWorkload> {
-        let needle = self.filter_text.trim().to_ascii_lowercase();
         self.cached_workloads
             .iter()
-            .filter(|w| {
-                needle.is_empty()
-                    || w.group.label.to_ascii_lowercase().contains(&needle)
-                    || w.group.directory.to_ascii_lowercase().contains(&needle)
-                    || w.group
-                        .session_tag
-                        .as_deref()
-                        .is_some_and(|tag| tag.to_ascii_lowercase().contains(&needle))
-                    || w.group
-                        .members
-                        .iter()
-                        .any(|m| m.name.to_ascii_lowercase().contains(&needle))
-            })
+            .filter(|w| w.group.matches_query(self.filter_text.trim()))
             .collect()
     }
 
@@ -1060,10 +1060,11 @@ impl AppState {
         if rows.is_empty() {
             return None;
         }
-        if let Some(sel_id) = &self.selected_workload_id
-            && let Some(pos) = rows.iter().position(|w| &w.group.id == sel_id)
-        {
-            return Some(pos);
+        if let Some(sel_id) = &self.selected_workload_id {
+            let position = rows.iter().position(|w| &w.group.id == sel_id);
+            if position.is_some() || self.inspector_open {
+                return position;
+            }
         }
         Some(0)
     }
@@ -1497,8 +1498,9 @@ impl AppState {
             self.selected_workload_id = None;
             return;
         }
-        let cur = self.selected_display_index().unwrap_or(0);
-        let next = cur.saturating_add_signed(delta).min(count - 1);
+        let next = self
+            .selected_display_index()
+            .map_or(0, |cur| cur.saturating_add_signed(delta).min(count - 1));
         self.selected_workload_id = rows.get(next).map(|w| w.group.id.clone());
     }
 
@@ -1523,7 +1525,13 @@ impl AppState {
             self.reconcile_selection();
             return;
         }
-        let eval = self.lenses.evaluate(active_lens, snap);
+        let eval = if historical || self.is_previewing_lens() {
+            self.lenses.evaluate(active_lens, snap)
+        } else {
+            self.lenses
+                .evaluate_live(active_lens, &self.history)
+                .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
+        };
         let groups = eval.groups(snap);
         self.cached_workloads = if historical {
             classify_historical_sorted(groups, eval.pressure_context, eval.sort)
@@ -1545,6 +1553,9 @@ impl AppState {
 
     fn reconcile_selection(&mut self) {
         let rows = self.display_workloads();
+        if self.inspector_open && self.selected_workload_id.is_some() {
+            return;
+        }
         if rows.is_empty() {
             self.selected_workload_id = None;
             return;

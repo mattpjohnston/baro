@@ -21,10 +21,12 @@ use ratatui::backend::CrosstermBackend;
 use baro_collectors::NativeCollector;
 use baro_core::collector::{Collector, HostSource, LocalHostSource};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
+use baro_core::lens::evaluate;
+use baro_core::presentation::{network_rate, power_label};
 use baro_core::profiles::LensBook;
 use baro_core::settings::DaemonSettings;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{HostId, SystemSnapshot};
+use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
@@ -685,16 +687,40 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
         serde_json::to_writer_pretty(&mut out, snapshot)?;
         writeln!(out)?;
     } else {
-        writeln!(
+        let view = evaluate(snapshot, Lens::General);
+        let mem = &snapshot.memory;
+        write!(
             out,
-            "baro {} ({}) CPU {:.0}% Mem used {:.0}% press {:.0}% GPUs {}",
+            "baro {} ({})  {}  CPU {:.0}%  Memory {:.0}% used  {} available  Pressure score {:.0}/100",
             snapshot.host.id.as_str(),
             snapshot.host.os_name,
+            view.health.label(),
             snapshot.cpu.total_pct.value(),
-            snapshot.memory.used_pct.value(),
-            snapshot.memory.pressure_pct.value(),
-            snapshot.gpus.len()
+            mem.used_pct.value(),
+            mem.available.format_compact(),
+            mem.pressure_pct.value(),
         )?;
+        if let Some(psi) = mem.psi {
+            write!(out, "  Memory wait (10s)")?;
+            if let Some(some) = psi.some_avg10 {
+                write!(out, " {:.1}% some", some.value())?;
+            }
+            write!(out, " {:.1}% full", psi.full_avg10.value())?;
+        }
+        write!(
+            out,
+            "  GPUs {}  Network {}",
+            snapshot.gpus.len(),
+            format_rate(network_rate(snapshot))
+        )?;
+        let power = power_label(snapshot);
+        if !power.is_empty() {
+            write!(out, "  {power}")?;
+        }
+        if let Some(alert) = view.anomaly {
+            write!(out, "  {}  {}", alert.title, alert.detail)?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

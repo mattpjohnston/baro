@@ -133,7 +133,7 @@ impl LensField {
             Self::Grouping => "Grouping",
             Self::Sort => "Sort by",
             Self::Filter => "Filter",
-            Self::MemoryWarning => "Memory warning %",
+            Self::MemoryWarning => "Memory score (1–81)",
             Self::CpuPsiWarning => "CPU PSI warning %",
         }
     }

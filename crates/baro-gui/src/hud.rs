@@ -147,8 +147,8 @@ impl FrameBound {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CpuBound => "CPU-bound",
-            Self::GpuBound => "GPU-bound",
+            Self::CpuBound => "Likely CPU-limited",
+            Self::GpuBound => "Likely GPU-limited",
         }
     }
 }

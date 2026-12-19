@@ -576,15 +576,16 @@ impl GuiPalette {
     pub const fn status_color(&self, state: HealthState) -> Hsla {
         match state {
             HealthState::Healthy => self.healthy,
+            HealthState::Notice => self.text_secondary,
             HealthState::Pressured => self.pressure,
             HealthState::Stalled => self.stall,
         }
     }
 
-    /// Returns workspace dimming opacity (`0.80`) only while unfocused and every host is healthy.
+    /// Returns workspace dimming opacity (`0.80`) while unfocused and no host is constrained.
     #[must_use]
     pub const fn inactive_opacity(window_active: bool, worst_health: HealthState) -> f32 {
-        if !window_active && matches!(worst_health, HealthState::Healthy) {
+        if !window_active && matches!(worst_health, HealthState::Healthy | HealthState::Notice) {
             0.80
         } else {
             1.0

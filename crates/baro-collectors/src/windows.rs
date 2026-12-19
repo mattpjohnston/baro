@@ -211,6 +211,7 @@ pub struct WindowsCollector {
     prev_cpu: Option<WindowsCpuSample>,
     prev_net: HashMap<u64, WindowsNetIfaceRaw>,
     prev_net_at: Option<Instant>,
+    network_tracker: baro_core::network::NetworkTracker,
     prev_procs: HashMap<ProcKey, PrevProcCounters>,
     proc_meta: HashMap<ProcKey, CachedWindowsProcMeta>,
     denied_meta: HashMap<ProcKey, u64>,
@@ -255,6 +256,7 @@ impl WindowsCollector {
             prev_cpu: None,
             prev_net: HashMap::new(),
             prev_net_at: None,
+            network_tracker: baro_core::network::NetworkTracker::default(),
             prev_procs: HashMap::new(),
             proc_meta: HashMap::new(),
             denied_meta: HashMap::new(),
@@ -388,12 +390,14 @@ impl WindowsCollector {
 
     fn collect_network(&mut self) -> NetworkMetrics {
         let Some(ifaces) = windows_sys::read_net_ifaces() else {
-            // Preserve the last known baseline through transient IP Helper enumeration failures.
+            // Preserve raw counter baseline; an evidence gap must break confirmation.
+            self.network_tracker = baro_core::network::NetworkTracker::default();
             return NetworkMetrics {
                 recv_bytes_per_sec: 0,
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             };
         };
         let sampled_at = Instant::now();
@@ -406,21 +410,43 @@ impl WindowsCollector {
         let mut drops_delta = 0_u64;
         let mut errs_delta = 0_u64;
         let mut seen = HashSet::with_capacity(ifaces.len());
+        let mut intervals = Vec::new();
 
         for iface in ifaces {
             seen.insert(iface.luid);
             if dt_secs > 0.001
                 && let Some(prev) = self.prev_net.get(&iface.luid)
             {
-                recv_delta =
-                    recv_delta.saturating_add(iface.recv_bytes.saturating_sub(prev.recv_bytes));
-                send_delta =
-                    send_delta.saturating_add(iface.send_bytes.saturating_sub(prev.send_bytes));
-                let cur_drops = iface.recv_drops.saturating_add(iface.send_drops);
-                let prev_drops = prev.recv_drops.saturating_add(prev.send_drops);
+                intervals.extend(crate::network::intervals(&iface.counters, &prev.counters));
+                recv_delta = recv_delta.saturating_add(
+                    iface
+                        .counters
+                        .recv_bytes
+                        .saturating_sub(prev.counters.recv_bytes),
+                );
+                send_delta = send_delta.saturating_add(
+                    iface
+                        .counters
+                        .send_bytes
+                        .saturating_sub(prev.counters.send_bytes),
+                );
+                let cur_drops = iface
+                    .counters
+                    .recv_drops
+                    .saturating_add(iface.counters.send_drops);
+                let prev_drops = prev
+                    .counters
+                    .recv_drops
+                    .saturating_add(prev.counters.send_drops);
                 drops_delta = drops_delta.saturating_add(cur_drops.saturating_sub(prev_drops));
-                let cur_errs = iface.recv_errs.saturating_add(iface.send_errs);
-                let prev_errs = prev.recv_errs.saturating_add(prev.send_errs);
+                let cur_errs = iface
+                    .counters
+                    .recv_errs
+                    .saturating_add(iface.counters.send_errs);
+                let prev_errs = prev
+                    .counters
+                    .recv_errs
+                    .saturating_add(prev.counters.send_errs);
                 errs_delta = errs_delta.saturating_add(cur_errs.saturating_sub(prev_errs));
             }
             self.prev_net.insert(iface.luid, iface);
@@ -434,13 +460,18 @@ impl WindowsCollector {
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             };
         }
+        let evidence = self
+            .network_tracker
+            .observe(intervals, (dt_secs * 1000.0) as u64);
         NetworkMetrics {
             recv_bytes_per_sec: scale_rate_u64(recv_delta, dt_secs),
             send_bytes_per_sec: scale_rate_u64(send_delta, dt_secs),
             drops_per_sec: scale_rate_preserve_nonzero(drops_delta, dt_secs),
             errs_per_sec: scale_rate_preserve_nonzero(errs_delta, dt_secs),
+            evidence,
         }
     }
 

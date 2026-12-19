@@ -20,7 +20,7 @@ pub(super) struct HistoryArgs {
     /// Later sample, in exact Unix milliseconds from the listing.
     #[arg(long, value_name = "MS", requires = "from")]
     to: Option<u64>,
-    /// Compare the highest pressure spike with the last healthy sample before it.
+    /// Compare the strongest incident with its preceding unconstrained baseline.
     #[arg(long, conflicts_with_all = ["from", "to"])]
     peak: bool,
     /// Explain which visible lens Auto would pick for each listed sample.
@@ -81,7 +81,7 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
     let first = history.get(0).ok_or("No retained history")?;
     let last = history.latest().ok_or("No retained history")?;
     let mut out = io::stdout().lock();
-    let (before, after) = if let Some((from, to)) = exact {
+    let (before, after, period) = if let Some((from, to)) = exact {
         let sample = |ms| {
             history.index_by_timestamp(ms).and_then(|i| history.get(i))
                 .filter(|s| s.timestamp_ms == ms)
@@ -90,29 +90,39 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
                     first.host.id.as_str(), first.timestamp_ms, last.timestamp_ms
                 ))
         };
-        (sample(from)?, sample(to)?)
+        (sample(from)?, sample(to)?, None)
     } else if args.peak {
         let (before, after) = peak_pair(&history).ok_or_else(|| {
             if history.find_peak_spike_index().is_some() {
-                "No healthy sample retained before the peak"
+                "No clear baseline retained before the peak"
             } else {
                 "No pressure spike in retained history"
             }
         })?;
         (
-            history.get(before).ok_or("Missing healthy sample")?,
+            history.get(before.index).ok_or("Missing baseline sample")?,
             history.get(after).ok_or("Missing peak sample")?,
+            Some(before.period),
         )
     } else {
         return Ok(list(&mut out, &history, first, last, args)?);
     };
 
-    let comparison = compare(before, after).ok_or("Expected increasing timestamps on one host")?;
+    let comparison = compare(before, after)
+        .ok_or("Expected increasing timestamps on one host")?
+        .with_baseline_period(period);
     if args.json {
         serde_json::to_writer(&mut out, &comparison)?;
         writeln!(out)?;
     } else {
         writeln!(out, "Host {}", comparison.host.as_str())?;
+        if let Some(period) = comparison.baseline_period {
+            writeln!(
+                out,
+                "Baseline period {} to {} ms",
+                period.first_ms, period.last_ms
+            )?;
+        }
         for line in comparison.lines(10) {
             writeln!(out, "{line}")?;
         }

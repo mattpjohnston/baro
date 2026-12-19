@@ -95,15 +95,34 @@ fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
     assert!(text.contains("1765320000000 to 1765320119000 ms"));
     assert!(text.contains("1765320080000  Stalled"));
 
-    let peak = cli.json(&["history", "--demo", "--peak", "--json"])?;
+    let mut peak = cli.json(&["history", "--demo", "--peak", "--json"])?;
+    let period = peak
+        .as_object_mut()
+        .expect("object")
+        .remove("baseline_period")
+        .expect("period");
+    assert_eq!(
+        period.get("short_history").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        period
+            .get("sample_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= 3)
+    );
+    let before = peak
+        .get("before_ms")
+        .and_then(Value::as_u64)
+        .expect("before")
+        .to_string();
+    let after = peak
+        .get("after_ms")
+        .and_then(Value::as_u64)
+        .expect("after")
+        .to_string();
     let exact = cli.json(&[
-        "history",
-        "--demo",
-        "--from",
-        "1765320077000",
-        "--to",
-        "1765320080000",
-        "--json",
+        "history", "--demo", "--from", &before, "--to", &after, "--json",
     ])?;
     assert_eq!(peak, exact);
     assert_eq!(
@@ -120,7 +139,8 @@ fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
     );
     assert!(!peak.to_string().contains("cmdline"));
     let summary = cli.success(&["history", "--demo", "--peak"])?;
-    assert!(summary.contains("1765320077000 -> 1765320080000 ms"));
+    assert!(summary.contains(&format!("{before} -> {after} ms")));
+    assert!(summary.contains("Baseline period"));
     assert!(summary.contains("train_eval.py"));
     assert!(summary.contains("I/O +"));
     let gaming = cli.json(&[
@@ -258,7 +278,7 @@ fn rejects_mixed_hosts_and_incomplete_peak_history() -> TestResult {
     other.host.id = baro_core::types::HostId::localhost();
     for (preseed, message) in [
         (vec![healthy.clone()], "No pressure spike"),
-        (vec![peak.clone()], "No healthy sample"),
+        (vec![peak.clone()], "No clear baseline"),
         (vec![other, healthy, peak], "different hosts"),
     ] {
         let server = DaemonServer::spawn(
@@ -291,5 +311,28 @@ fn history_explains_auto_against_the_current_lens_book() -> TestResult {
     let next = cli.success(&["history", "--demo", "--explain-auto"])?;
     assert!(!next.contains("Compute ·"));
     assert!(next.contains("Default · No visible rule matched"));
+    Ok(())
+}
+
+#[test]
+fn snapshot_separates_capacity_score_and_observed_wait() -> TestResult {
+    let cli = Cli::new("memory")?;
+    let text = cli.success(&["--demo", "--once"])?;
+    assert!(text.contains("Memory 66% used  22.0G available"), "{text}");
+    assert!(text.contains("Pressure score 8/100"), "{text}");
+    assert!(
+        text.contains("Memory wait (10s) 0.0% some 0.0% full"),
+        "{text}"
+    );
+    assert!(text.contains("CPU+GPU 284W"), "{text}");
+    let json = cli.json(&["--demo", "--once", "--json"])?;
+    assert_eq!(
+        json.pointer("/memory/used_pct").and_then(Value::as_f64),
+        Some(65.625)
+    );
+    assert_eq!(
+        json.pointer("/memory/pressure_pct").and_then(Value::as_f64),
+        Some(8.0)
+    );
     Ok(())
 }

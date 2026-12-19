@@ -26,7 +26,7 @@ use baro_gui::quick_glance::{
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::{COLLAPSED_IDLE_WORKLOAD_LIMIT, EXPANDED_IDLE_WORKLOAD_LIMIT, GuiState};
 use baro_gui::theme::{
-    Density, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
+    Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
     main_window_titlebar_options, wcag_contrast_ratio,
 };
 use baro_gui::tray::{
@@ -432,7 +432,7 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
         .find(|r| r.label == "Network")
         .expect("Network row");
     assert!(net_row.pct.abs() < 0.001);
-    assert!(net_row.context.contains("3 errs"));
+    assert!(net_row.context.contains("3 errors/s"));
 
     let cpu_row = rows.iter().find(|r| r.label == "CPU").expect("CPU row");
     assert!(cpu_row.context.contains("16 logical cores"));
@@ -2271,11 +2271,24 @@ fn auto_history_uses_the_lens_that_will_be_displayed_after_scrubbing() {
     snap.timestamp_ms += 1000;
     snap.memory.pressure_pct = Percent::new(10.0);
     state.push_local_snapshot(snap.clone());
-    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert_eq!(state.lens_label(), "Auto (Default)");
     assert!(!state.has_pressure_spike());
     snap.timestamp_ms += 1000;
     snap.memory.pressure_pct = Percent::new(30.0);
     state.push_local_snapshot(snap.clone());
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(state.has_pressure_spike());
+    let live = state.active_view();
+    let memory = live
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Memory)
+        .expect("memory");
+    assert_eq!(
+        memory.samples.last().expect("latest").state,
+        HealthState::Healthy
+    );
     snap.gpus.clear();
     snap.timestamp_ms += 1000;
     state.push_local_snapshot(snap);
@@ -2288,4 +2301,121 @@ fn auto_history_uses_the_lens_that_will_be_displayed_after_scrubbing() {
         state.active_view().evaluated.expect("scrub").health,
         HealthState::Pressured
     );
+}
+
+#[test]
+fn dashboard_readouts_distinguish_usage_from_pressure_and_unavailable_gpu() {
+    let mut snap = SimCollector::with_scenario(4, SimScenario::MlDataloader)
+        .preseed_history(5)
+        .remove(0);
+    snap.memory.used_pct = Percent::new(55.0);
+    snap.memory.pressure_pct = Percent::new(1.0);
+    snap.gpus.clear();
+    snap.network.recv_bytes_per_sec = 1000;
+    snap.network.send_bytes_per_sec = 2000;
+    snap.network.drops_per_sec = 5;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut earlier = snap.clone();
+    earlier.memory.used_pct = Percent::new(81.0);
+    earlier.network.drops_per_sec = 0;
+    state.push_local_snapshot(earlier);
+    snap.timestamp_ms += 1000;
+    state.push_local_snapshot(snap);
+    let view = state.active_view();
+    let rows = build_subsystem_rows(
+        view.snapshot.expect("snapshot"),
+        view.evaluated.as_ref().expect("evaluation"),
+    );
+    let mem = rows
+        .iter()
+        .find(|r| r.label == "Memory")
+        .expect("memory row");
+    assert_eq!(mem.primary, "55%");
+    assert!((mem.pct - 55.0).abs() < f32::EPSILON);
+    let gpu = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Gpu)
+        .expect("GPU track");
+    assert_eq!(gpu.peak, "--");
+    let glance = build_quick_glance_model(&state, false);
+    assert_eq!(
+        glance.vitals.iter().map(|v| v.label).collect::<Vec<_>>(),
+        ["CPU", "Mem", "Disk", "Net"]
+    );
+    assert_eq!(glance.vitals.last().expect("network").pct, None);
+    assert!(gpu.samples.iter().all(|s| s.norm.is_none()));
+    let net = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Network)
+        .expect("network track");
+    assert_eq!(net.peak, "5/s");
+    assert_eq!(net.samples.first().and_then(|s| s.norm), Some(0.0));
+    assert_eq!(net.samples.last().and_then(|s| s.norm), Some(1.0));
+    assert_eq!(
+        view.ribbon
+            .tracks
+            .iter()
+            .find(|t| t.metric == Metric::Memory)
+            .expect("memory")
+            .peak,
+        "81%"
+    );
+    let network_row = rows
+        .iter()
+        .find(|r| r.metric == Metric::Network)
+        .expect("network row");
+    assert_eq!(network_row.primary, baro_core::types::format_rate(3000));
+    assert!(network_row.context.contains("5 drops/s"));
+}
+
+#[test]
+fn network_notice_keeps_the_tray_quiet_and_identifies_the_observation() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sample = SimCollector::new(7).preseed_history(1).remove(0);
+    sample.network.drops_per_sec = 5;
+    state.push_local_snapshot(sample);
+    let tray = build_tray_snapshot(&state, false);
+    assert!(tray.tooltip.contains("Notice"), "{}", tray.tooltip);
+    assert_eq!(tray.badge, TrayHealthBadge::Healthy);
+    assert_eq!(
+        GuiPalette::inactive_opacity(false, HealthState::Healthy).to_bits(),
+        GuiPalette::inactive_opacity(false, HealthState::Notice).to_bits()
+    );
+}
+
+#[test]
+fn peak_search_skips_a_warning_that_only_applies_to_the_live_lens() {
+    let mut config = LensConfig::default();
+    config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute")
+        .memory_warning = 25;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("valid"));
+    state.set_lens(1);
+    let mut snap = SimCollector::new(7).collect().expect("sim");
+    snap.memory.psi = None;
+    snap.processes.clear();
+    snap.memory.pressure_pct = Percent::new(10.0);
+    for _ in 0..3 {
+        state.push_local_snapshot(snap.clone());
+        snap.timestamp_ms += 1000;
+    }
+    snap.gpus.clear();
+    snap.memory.pressure_pct = Percent::new(30.0);
+    state.push_local_snapshot(snap);
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert_eq!(
+        state.active_view().evaluated.expect("live").health,
+        HealthState::Pressured
+    );
+    assert!(!state.has_pressure_spike());
+    state.jump_to_peak_spike();
+    assert_eq!(state.lens_label(), "Auto (Compute)");
 }

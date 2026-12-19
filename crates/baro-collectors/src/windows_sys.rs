@@ -166,16 +166,11 @@ pub(crate) struct WindowsMemRaw {
     pub pagefile_used: u64,
 }
 
-/// Raw physical NIC counters keyed by stable Windows `NET_LUID` (`InterfaceLuid.Value`).
-#[derive(Debug, Clone, Copy)]
+/// Raw physical NIC counters keyed by stable Windows `NET_LUID`.
+#[derive(Debug, Clone)]
 pub(crate) struct WindowsNetIfaceRaw {
     pub luid: u64,
-    pub recv_bytes: u64,
-    pub send_bytes: u64,
-    pub recv_errs: u64,
-    pub send_errs: u64,
-    pub recv_drops: u64,
-    pub send_drops: u64,
+    pub counters: crate::parsers::NetIfaceRaw,
 }
 
 /// Snapshot of PDH scalar and WDDM GPU/disk wildcard counters from one `PdhCollectQueryData` pass.
@@ -877,12 +872,22 @@ pub(crate) fn read_net_ifaces() -> Option<Vec<WindowsNetIfaceRaw>> {
         let luid = unsafe { row.InterfaceLuid.Value };
         out.push(WindowsNetIfaceRaw {
             luid,
-            recv_bytes: row.InOctets,
-            send_bytes: row.OutOctets,
-            recv_errs: row.InErrors,
-            send_errs: row.OutErrors,
-            recv_drops: row.InDiscards,
-            send_drops: row.OutDiscards,
+            counters: crate::parsers::NetIfaceRaw {
+                name: format!("{} ({luid})", utf16_z_to_string(&row.Alias)),
+                kind: match row.Type {
+                    6 => baro_core::network::InterfaceKind::Ethernet,
+                    71 => baro_core::network::InterfaceKind::Wireless,
+                    _ => baro_core::network::InterfaceKind::Physical,
+                },
+                recv_packets: Some(row.InUcastPkts.saturating_add(row.InNUcastPkts)),
+                send_packets: Some(row.OutUcastPkts.saturating_add(row.OutNUcastPkts)),
+                recv_bytes: row.InOctets,
+                send_bytes: row.OutOctets,
+                recv_errs: row.InErrors,
+                send_errs: row.OutErrors,
+                recv_drops: row.InDiscards,
+                send_drops: row.OutDiscards,
+            },
         });
     }
     Some(out)

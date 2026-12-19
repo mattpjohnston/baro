@@ -67,7 +67,7 @@ pub(crate) struct Options {
     /// Allow Auto to select this lens on frames, compute, sessions, storage or never.
     #[arg(long,value_parser=parse_trigger)]
     when: Option<Trigger>,
-    /// Memory pressure warning percentage (1–81).
+    /// Memory pressure warning score (1–81).
     #[arg(long)]
     memory_warning: Option<u8>,
     /// CPU PSI some warning percentage (1–100).

@@ -6,16 +6,20 @@ use serde::Serialize;
 
 use crate::history::HistoryStore;
 use crate::lens::{evaluate, evaluate_subsystems};
-use crate::types::{Bytes, HealthState, HostId, Lens, Pid, SystemSnapshot, format_rate};
+use crate::types::{
+    Bytes, HealthState, HostId, Lens, NetworkMetrics, Pid, SystemSnapshot, format_rate,
+};
 use crate::workloads::{WorkloadGroup, group_workloads};
 
 const LINE_WIDTH: usize = 54;
-const LABEL_WIDTH: usize = 18;
+const MIN_LABEL_WIDTH: usize = 18;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Comparison {
     pub host: HostId,
     pub before_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_period: Option<BaselinePeriod>,
     pub after_ms: u64,
     pub before_health: HealthState,
     pub after_health: HealthState,
@@ -29,6 +33,8 @@ pub struct Comparison {
     pub storage_await_delta_ms: f32,
     pub max_gpu_busy_delta_pp: Option<f32>,
     pub frame_time_delta_ms: Option<f32>,
+    pub network_before: NetworkMetrics,
+    pub network_after: NetworkMetrics,
     pub workloads: Vec<WorkloadDelta>,
 }
 
@@ -36,6 +42,7 @@ pub struct Comparison {
 pub struct WorkloadDelta {
     pub id: String,
     pub label: String,
+    pub display_name: String,
     #[serde(flatten)]
     pub change: Change,
 }
@@ -73,18 +80,164 @@ impl From<&WorkloadGroup> for Usage {
     }
 }
 
-#[must_use]
-pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<usize> {
-    let target = history.get(at)?;
-    (0..at).rev().find(|&index| {
-        history.get(index).is_some_and(|sample| {
-            sample.host.id == target.host.id && !evaluate_subsystems(sample).has_non_healthy()
-        })
-    })
+const BASELINE_WINDOW_MS: u64 = 30_000;
+const BASELINE_MIN_SAMPLES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BaselinePeriod {
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub sample_count: usize,
+    pub short_history: bool,
+}
+
+impl BaselinePeriod {
+    #[must_use]
+    pub fn label(self) -> String {
+        let duration = self.last_ms.saturating_sub(self.first_ms) as f64 / 1_000.0;
+        if self.short_history {
+            format!(
+                "Short baseline · latest of {} samples / {duration:.1}s",
+                self.sample_count
+            )
+        } else {
+            format!(
+                "Baseline period · {} samples / {duration:.1}s",
+                self.sample_count
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineSelection {
+    pub index: usize,
+    pub period: BaselinePeriod,
 }
 
 #[must_use]
-pub fn peak_pair(history: &HistoryStore) -> Option<(usize, usize)> {
+pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSelection> {
+    let target = history.get(at)?;
+    let threshold = if evaluate_subsystems(target).worst() >= HealthState::Pressured {
+        HealthState::Notice
+    } else {
+        HealthState::Healthy
+    };
+    let eligible = |sample: &SystemSnapshot| {
+        sample.host.id == target.host.id && evaluate_subsystems(sample).worst() <= threshold
+    };
+    let last = (0..at)
+        .rev()
+        .find(|&index| history.get(index).is_some_and(eligible))?;
+    let last_ms = history.get(last)?.timestamp_ms;
+
+    // Use observed cadence to recognize gaps even when the sampling interval is configurable.
+    let mut intervals: Vec<_> = (1.max(last.saturating_sub(29))..=last)
+        .filter_map(|i| {
+            let a = history.get(i - 1)?;
+            let b = history.get(i)?;
+            (a.host.id == target.host.id && a.host.id == b.host.id)
+                .then_some(b.timestamp_ms.saturating_sub(a.timestamp_ms))
+        })
+        .collect();
+    intervals.sort_unstable();
+    let max_gap = intervals
+        .get(intervals.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(1_000)
+        .saturating_mul(3);
+    let mut first = last;
+    while first > 0 {
+        let Some((previous, next)) = history.get(first - 1).zip(history.get(first)) else {
+            break;
+        };
+        if !eligible(previous)
+            || last_ms.saturating_sub(previous.timestamp_ms) > BASELINE_WINDOW_MS
+            || next.timestamp_ms.saturating_sub(previous.timestamp_ms) > max_gap
+        {
+            break;
+        }
+        first -= 1;
+    }
+    let sample_count = last - first + 1;
+    let short_history = sample_count < BASELINE_MIN_SAMPLES;
+    let index = if short_history {
+        last
+    } else {
+        representative_sample(history, first, last)?
+    };
+    Some(BaselineSelection {
+        index,
+        period: BaselinePeriod {
+            first_ms: history.get(first)?.timestamp_ms,
+            last_ms,
+            sample_count,
+            short_history,
+        },
+    })
+}
+
+fn baseline_readings(sample: &SystemSnapshot) -> [Option<f32>; 7] {
+    [
+        Some(sample.cpu.total_pct.value() / 100.0),
+        Some(sample.memory.used_pct.value() / 100.0),
+        Some(sample.memory.pressure_pct.value() / 100.0),
+        Some(sample.storage.busy_pct.value() / 100.0),
+        Some((sample.storage.await_ms.value() / 20.0).min(1.0)),
+        sample
+            .gpus
+            .iter()
+            .map(|gpu| gpu.busy_pct.value() / 100.0)
+            .max_by(f32::total_cmp),
+        sample
+            .frame
+            .as_ref()
+            .map(|frame| (frame.frametime_ms.value() / 100.0).min(1.0)),
+    ]
+}
+
+fn representative_sample(history: &HistoryStore, first: usize, last: usize) -> Option<usize> {
+    let observations: Vec<_> = (first..=last)
+        .filter_map(|index| {
+            history
+                .get(index)
+                .map(|sample| (index, baseline_readings(sample)))
+        })
+        .collect();
+    // Choose a real frame nearest to per-resource medians, so replay preserves coherent counters.
+    let medians: [Option<f32>; 7] = std::array::from_fn(|metric| {
+        let mut values: Vec<_> = observations
+            .iter()
+            .filter_map(|(_, readings)| readings.get(metric).copied().flatten())
+            .collect();
+        values.sort_by(f32::total_cmp);
+        if values.len() * 2 < observations.len() {
+            return None;
+        }
+        let lower = values.get(values.len().saturating_sub(1) / 2)?;
+        let upper = values.get(values.len() / 2)?;
+        Some(f32::midpoint(*lower, *upper))
+    });
+    observations
+        .iter()
+        .map(|(index, readings)| {
+            let distance = readings
+                .iter()
+                .zip(medians)
+                .map(|(reading, median)| match (reading, median) {
+                    (Some(value), Some(median)) => (value - median).abs(),
+                    (None, None) => 0.0,
+                    _ => 1.0,
+                })
+                .sum::<f32>();
+            (*index, distance)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(index, _)| index)
+}
+
+#[must_use]
+pub fn peak_pair(history: &HistoryStore) -> Option<(BaselineSelection, usize)> {
     let peak = history.find_peak_spike_index()?;
     Some((preceding_healthy(history, peak)?, peak))
 }
@@ -112,6 +265,7 @@ pub fn compare(before: &SystemSnapshot, after: &SystemSnapshot) -> Option<Compar
     Some(Comparison {
         host: before.host.id.clone(),
         before_ms: before.timestamp_ms,
+        baseline_period: None,
         after_ms: after.timestamp_ms,
         before_health: start.health,
         after_health: end.health,
@@ -133,6 +287,8 @@ pub fn compare(before: &SystemSnapshot, after: &SystemSnapshot) -> Option<Compar
             .zip(after.frame.as_ref())
             .filter(|(a, b)| !a.target_name.is_empty() && a.target_name == b.target_name)
             .map(|(a, b)| b.frametime_ms.value() - a.frametime_ms.value()),
+        network_before: before.network.clone(),
+        network_after: after.network.clone(),
         workloads: workload_changes(before, after, partial),
     })
 }
@@ -168,6 +324,7 @@ fn workload_changes(
             Change::AfterOnly(Usage::from(&group))
         };
         changes.push(WorkloadDelta {
+            display_name: group.display_name(),
             id: group.id,
             label: group.label,
             change,
@@ -175,6 +332,7 @@ fn workload_changes(
     }
     if !partial {
         changes.extend(prior.into_values().map(|group| WorkloadDelta {
+            display_name: group.display_name(),
             id: group.id.clone(),
             label: group.label.clone(),
             change: Change::BeforeOnly(Usage::from(group)),
@@ -296,7 +454,7 @@ impl Change {
             }
             let field = reading.display(matches!(self, Self::Both { .. }));
             if !text.is_empty() {
-                if text.len() + 2 + field.len() > LINE_WIDTH - LABEL_WIDTH - 2 {
+                if text.len() + 2 + field.len() > LINE_WIDTH - MIN_LABEL_WIDTH - 2 {
                     break;
                 }
                 text.push_str("  ");
@@ -316,6 +474,16 @@ fn signed(value: f32) -> String {
 }
 
 impl Comparison {
+    #[must_use]
+    pub fn with_baseline_period(mut self, period: Option<BaselinePeriod>) -> Self {
+        self.baseline_period = period.filter(|period| {
+            period.first_ms <= self.before_ms
+                && self.before_ms <= period.last_ms
+                && period.last_ms < self.after_ms
+        });
+        self
+    }
+
     #[must_use]
     pub fn lines(&self, limit: usize) -> Vec<String> {
         let before = self.before_health.label();
@@ -340,7 +508,7 @@ impl Comparison {
             ),
             health,
             format!(
-                "CPU {:+.1} pp  RAM {:+.1} pp  Mem pressure {:+.1} pp",
+                "CPU {:+.1} pp  RAM {:+.1} pp  Mem score {:+.1} pts",
                 self.cpu_delta_pp, self.memory_delta_pp, self.memory_pressure_delta_pp
             ),
             format!(
@@ -351,6 +519,22 @@ impl Comparison {
                     .map_or_else(|| String::from("n/a"), |d| format!("{d:+.1} pp"))
             ),
         ];
+        if let Some(period) = self.baseline_period {
+            lines.insert(2, period.label());
+        }
+        if self.network_before.drops_per_sec != 0
+            || self.network_after.drops_per_sec != 0
+            || self.network_before.errs_per_sec != 0
+            || self.network_after.errs_per_sec != 0
+        {
+            lines.push(format!(
+                "Drops/s {} -> {}  Net errors/s {} -> {}",
+                self.network_before.drops_per_sec,
+                self.network_after.drops_per_sec,
+                self.network_before.errs_per_sec,
+                self.network_after.errs_per_sec,
+            ));
+        }
         if let Some(delta) = self.frame_time_delta_ms {
             lines.push(format!("Frame time {} ms", signed(delta)));
         }
@@ -360,11 +544,14 @@ impl Comparison {
             lines.push(String::from("No workload usage changes observed."));
         }
         for group in self.workloads.iter().take(limit) {
-            lines.push(format!(
-                "{}  {}",
-                compact(&group.label, LABEL_WIDTH),
-                group.change.summary()
-            ));
+            let summary = group.change.summary();
+            let available = LINE_WIDTH.saturating_sub(summary.len() + 2);
+            let mut name = compact(&group.display_name, available);
+            if name.len() < group.display_name.len() {
+                name = compact(&name, available.saturating_sub(2));
+                name.push('…');
+            }
+            lines.push(format!("{name}  {summary}"));
         }
         lines.into_iter().map(|s| compact(&s, LINE_WIDTH)).collect()
     }
