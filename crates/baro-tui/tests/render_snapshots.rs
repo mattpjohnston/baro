@@ -489,6 +489,26 @@ fn seed_labeled_peer_frames(
 }
 
 #[test]
+fn narrow_header_keeps_daemon_warning_visible_on_long_hostnames() {
+    let frames = seed_labeled_peer_frames(
+        11,
+        SimScenario::MlDataloader,
+        "build-machine-12345678-1234-5678-9012-123456789012",
+        1,
+    );
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_peer_status(
+        0,
+        PeerStatus::LocalFallback {
+            reason: "invalid daemon.json".into(),
+        },
+    );
+    let screen = render_to_string(&state, 58, 22);
+    assert!(screen.contains("build-machine"));
+    assert!(screen.contains("invalid daemon.json"), "{screen}");
+}
+
+#[test]
 fn multi_host_switcher_and_tab_cycle_preserve_buffers() {
     let hosts = vec![
         (HostId::new("ml-rig-01").expect("h0"), PeerStatus::Local),

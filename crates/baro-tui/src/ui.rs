@@ -629,20 +629,22 @@ fn render_header(
     } else {
         snap.host.id.as_str()
     };
-    let mut spans = vec![
-        Span::styled(
-            " baro  ",
-            Style::default()
-                .fg(palette.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(display_host, Style::default().fg(palette.accent)),
-    ];
+    let title = Span::styled(
+        " baro  ",
+        Style::default()
+            .fg(palette.text_primary)
+            .add_modifier(Modifier::BOLD),
+    );
+    let host_style = Style::default().fg(palette.accent);
+    let host_width = usize::from(area.width).saturating_sub(title.width());
+    let mut spans = vec![title];
     if let Some(PeerStatus::LocalFallback { reason }) = state.active_host_status() {
-        spans.push(Span::styled(
-            format!("  {reason}"),
-            Style::default().fg(palette.pressure),
-        ));
+        let warning = Span::styled(format!("  {reason}"), Style::default().fg(palette.pressure));
+        let budget = host_width.saturating_sub(warning.width());
+        spans.push(Span::styled(truncate(display_host, budget), host_style));
+        spans.push(warning);
+    } else {
+        spans.push(Span::styled(display_host, host_style));
     }
     if state.host_count() > 1 {
         spans.push(Span::styled(
