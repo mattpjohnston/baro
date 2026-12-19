@@ -1,0 +1,442 @@
+use super::{BaroGuiView, GuiAction, GuiPalette, MONO_FONT, tabular_features};
+use crate::state::Panel;
+use gpui::{
+    Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, SharedString, div,
+    img, prelude::*, px,
+};
+use std::sync::{Arc, LazyLock};
+
+static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../packaging/baro.svg").to_vec(),
+    ))
+});
+
+fn time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+        ms % 1000
+    )
+}
+
+impl BaroGuiView {
+    pub(super) fn show_information(&mut self, action: GuiAction, cx: &mut Context<Self>) {
+        if self.manager.open || self.settings.open {
+            return;
+        }
+        self.close_palette_view();
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
+        self.state.apply_action(action);
+        cx.notify();
+    }
+
+    pub(super) fn investigation_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = &self.state.panel else {
+            return false;
+        };
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt {
+            return true;
+        }
+        let key = event.keystroke.key.as_str();
+        if matches!(panel, Panel::Example(_)) && matches!(key, "escape" | "enter") {
+            self.state.apply_action(GuiAction::Guide);
+        } else if matches!(panel, Panel::Guide) && key == "e" && !event.is_held {
+            self.state.show_example();
+        } else if matches!(panel, Panel::Guide) && matches!(key, "x" | "p" | "c" | "v") {
+            if let super::WorkspaceKeyOutcome::Action(action) =
+                super::map_workspace_key(key, false, event.is_held)
+            {
+                self.state.dismiss_panel();
+                self.state.apply_action(action);
+            }
+        } else if key == "escape" {
+            self.state.dismiss_panel();
+        } else if matches!(panel, Panel::Lenses { .. }) {
+            let index = self.state.lens;
+            let last = self.state.lenses.visible().count().saturating_sub(1);
+            match key {
+                "down" | "j" => self.state.set_lens(index.saturating_add(1).min(last)),
+                "up" | "k" => self.state.set_lens(index.saturating_sub(1)),
+                "enter" => self.state.keep_preview(),
+                _ => {}
+            }
+        } else if key == "enter" {
+            self.state.dismiss_panel();
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn investigation_controls(
+        &self,
+        snapshot: Option<&baro_core::types::SystemSnapshot>,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .py_1()
+            .px_3()
+            .text_xs()
+            .text_color(pal.text_secondary);
+        let pinned = self.state.pinned_time();
+        if let Some(when) = pinned {
+            row = row.child(format!("Pinned {} UTC", time(when)));
+        }
+        for (id, label, action) in [
+            (
+                "pin",
+                if pinned.is_some() { "Unpin" } else { "Pin" },
+                GuiAction::PinSample,
+            ),
+            ("compare", "Compare", GuiAction::CompareSample),
+            ("investigate", "Investigate peak", GuiAction::ComparePeak),
+            ("preview", "Lenses", GuiAction::PreviewLenses),
+            ("start", "Getting started", GuiAction::Guide),
+        ] {
+            let hover = pal.bg_hover;
+            row = row.child(
+                div()
+                    .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.apply_action(action);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        if self.state.lenses.label(self.state.lens) == "Auto"
+            && let Some(snap) = snapshot
+        {
+            row = row.child(self.state.lenses.auto_reason(snap));
+        }
+        row
+    }
+
+    pub(super) fn investigation_panel(
+        &self,
+        panel: &Panel,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (title, hint) = match panel {
+            Panel::Guide => (
+                "Getting started",
+                "Right-click a trace to compare a moment, or choose a task below.",
+            ),
+            Panel::Example(_) => (
+                "Example stall",
+                "Simulated training run · No changes to your history or pins",
+            ),
+            Panel::About => ("Baro", "System and workload monitor"),
+            Panel::Lenses { .. } => (
+                "Preview lenses",
+                "Use ↑ and ↓ to preview. Enter keeps this view. Escape cancels.",
+            ),
+            Panel::Changes(_) => (
+                "What changed?",
+                "Default lens · Percentage point changes · Times in UTC",
+            ),
+            Panel::Notice(_) => ("Compare samples", "Press Escape to return to history."),
+        };
+        let body = div()
+            .id("investigation-content")
+            .overflow_y_scroll()
+            .min_h_0()
+            .child(match panel {
+                Panel::Guide => Self::guide(pal, cx),
+                Panel::Lenses { .. } => self.lens_choices(pal, cx),
+                Panel::Changes(report) => Self::report(report, pal),
+                Panel::Example(report) => Self::report(report, pal).child(
+                    div().text_color(pal.text_secondary).text_xs()
+                        .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")) ,
+                Panel::About => div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .items_center()
+                    .py_4()
+                    .child(img(Arc::clone(&MARK)).size(px(78.0)))
+                    .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .child(format!(
+                        "{} · {}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ))
+                    .child(env!("CARGO_PKG_REPOSITORY")),
+                Panel::Notice(message) => div().text_sm().py_2().child(*message),
+            });
+        let footer = Self::investigation_footer(panel, pal, cx);
+        div()
+            .id("investigation")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.dismiss_panel();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("investigation-sheet")
+                    .role(gpui::Role::Dialog)
+                    .aria_label(title)
+                    .aria_description(hint)
+                    .w_full()
+                    .max_w(px(518.))
+                    .max_h_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .bg(pal.bg_elevated)
+                    .shadow_lg()
+                    .text_color(pal.text_primary)
+                    .p_5()
+                    .rounded_xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_xs().text_color(pal.text_secondary).child(hint))
+                    .child(body)
+                    .child(footer),
+            )
+    }
+
+    fn investigation_footer(panel: &Panel, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
+        let close_label = match panel {
+            Panel::Lenses { .. } => "Cancel",
+            Panel::Example(_) => "Back to guide",
+            _ => "Done",
+        };
+        let mut footer = div().flex().items_center().justify_end().gap_3().text_sm();
+        footer = footer.child(
+            div()
+                .id("close-investigation")
+                .cursor_pointer()
+                .text_color(pal.text_secondary)
+                .role(gpui::Role::Button)
+                .aria_label(close_label)
+                .child(close_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if matches!(this.state.panel, Some(Panel::Example(_))) {
+                        this.state.apply_action(GuiAction::Guide);
+                    } else {
+                        this.state.dismiss_panel();
+                    }
+                    cx.notify();
+                })),
+        );
+        if matches!(panel, Panel::Lenses { .. }) {
+            footer = footer.child(
+                div()
+                    .id("apply-preview")
+                    .role(gpui::Role::Button)
+                    .aria_label("Use lens")
+                    .cursor_pointer()
+                    .text_color(pal.accent_text)
+                    .child("Use lens")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.keep_preview();
+                        cx.notify();
+                    })),
+            );
+        }
+        footer
+    }
+    fn guide(pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap_2().text_sm();
+        body = body.child(
+            div()
+                .id("show-example")
+                .role(gpui::Role::Button)
+                .aria_label("Show an example stall")
+                .aria_keyshortcuts("E")
+                .rounded_md()
+                .bg(pal.accent_soft)
+                .text_color(pal.accent_text)
+                .px_2()
+                .py_2()
+                .cursor_pointer()
+                .child("E    Show an example stall")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.show_example();
+                    cx.notify();
+                })),
+        );
+        for (key, caption, action) in [
+            (
+                "X",
+                "Investigate peak pressure against an earlier healthy sample",
+                GuiAction::ComparePeak,
+            ),
+            (
+                "P",
+                "Pin a baseline, then drag to a later point or use →",
+                GuiAction::PinSample,
+            ),
+            (
+                "C",
+                "Compare with the pin or an earlier healthy sample",
+                GuiAction::CompareSample,
+            ),
+            (
+                "V",
+                "Preview lenses and use U to undo a selection",
+                GuiAction::PreviewLenses,
+            ),
+            ("", "About Baro", GuiAction::About),
+        ] {
+            let hover = pal.bg_hover;
+            body = body.child(
+                div()
+                    .id(caption)
+                    .role(gpui::Role::Button)
+                    .aria_label(caption)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(div().w(px(22.)).text_color(pal.accent_text).child(key))
+                    .child(caption)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.dismiss_panel();
+                        this.state.apply_action(action);
+                        cx.notify();
+                    })),
+            );
+        }
+        body=body.child(div().text_xs().text_color(pal.text_secondary).child("Space pauses or resumes. Enter inspects a workload. Open the command palette with Cmd/Ctrl+K."));
+        body
+    }
+    fn lens_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap_2().text_sm();
+        let view = self.state.active_view();
+        for (idx, label) in self.state.lenses.visible().enumerate() {
+            let selected = self.state.lens == idx;
+            let hover = pal.bg_hover;
+            let preview = view.snapshot.map(|snap| {
+                let ev = self.state.lenses.evaluate(idx, snap);
+                let tracks = super::build_subsystem_rows(snap, &ev)
+                    .iter()
+                    .map(|t| format!("{} {}", t.label, t.primary))
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                if label == "Auto" {
+                    self.state.lenses.auto_reason(snap)
+                } else if tracks.is_empty() {
+                    String::from("No matching readings")
+                } else {
+                    format!("{} · {tracks}", ev.health.label())
+                }
+            });
+            body = body.child(
+                div()
+                    .id(("try-lens", idx))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(label.to_owned())
+                    .aria_toggled(selected.into())
+                    .flex()
+                    .flex_col()
+                    .py_2()
+                    .px_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |s| {
+                        s.bg(pal.accent_soft).text_color(pal.accent_text)
+                    })
+                    .hover(move |s| s.bg(hover))
+                    .child(SharedString::from(label.to_owned()))
+                    .when_some(preview, |row, info| {
+                        row.child(div().text_xs().text_color(pal.text_secondary).child(info))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_lens(idx);
+                        cx.notify();
+                    })),
+            );
+        }
+        body
+    }
+    fn report(report: &baro_core::comparison::Comparison, pal: &GuiPalette) -> Div {
+        let changes = report.workloads.len().min(12);
+        let lines = report.lines(changes);
+        let mut body = div().flex().flex_col().gap_2().text_sm().child(
+            div()
+                .id("changes-summary")
+                .role(gpui::Role::Group)
+                .aria_label(lines.join(". "))
+                .flex()
+                .justify_between()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(report.host.as_str().to_owned())
+                .child(format!(
+                    "{} → {}  ·  {:.3} s",
+                    time(report.before_ms),
+                    time(report.after_ms),
+                    (report.after_ms - report.before_ms) as f64 / 1000.0
+                )),
+        );
+
+        let first_workload = lines.len().saturating_sub(changes);
+        for (index, line) in lines.into_iter().enumerate().skip(1) {
+            if index == first_workload {
+                body = body.child(
+                    div()
+                        .border_t_1()
+                        .border_color(pal.border_hairline)
+                        .pt_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!(
+                            "Workload changes · {changes} of {}",
+                            report.workloads.len()
+                        )),
+                );
+            }
+            body = body.child(
+                div()
+                    .text_sm()
+                    .font_features(tabular_features())
+                    .when(index == 1, |row| {
+                        row.font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.status_color(report.after_health))
+                    })
+                    .when(index > 1, |row| row.font_family(MONO_FONT))
+                    .child(line),
+            );
+        }
+        body
+    }
+}

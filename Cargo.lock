@@ -643,6 +643,7 @@ dependencies = [
  "baro-core",
  "barod",
  "clap",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "objc2 0.6.5",

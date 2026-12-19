@@ -11,6 +11,19 @@ use crate::hud::{OverlayBackendKind, OverlayClickThrough, OverlayDisplayServer};
 static INHERITED_WAYLAND_SOCKET: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Return free pages retained by glibc after font and graphics pipeline setup.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+// REASON(2026-12-19): glibc exposes heap trimming only through its C allocator API.
+#[allow(unsafe_code)]
+pub fn release_startup_memory() {
+    // SAFETY: This is the glibc signature for malloc_trim(size_t).
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: malloc_trim is thread-safe and takes only a requested padding size.
+    unsafe { malloc_trim(0) };
+}
+
 /// Records startup display environment variables before GPUI consumes single-use sockets.
 pub(crate) fn record_startup_display_env() {
     #[cfg(target_os = "linux")]
@@ -658,7 +671,8 @@ fn probe_windows_overlay_support(window: &Window) -> OverlaySupportProbe {
         return OverlaySupportProbe::Unverified;
     };
     // GPUI's DirectComposition path sets `WS_EX_NOREDIRECTIONBITMAP`, which is incompatible with
-    // `SetLayeredWindowAttributes`; fail closed to in-window mode until live DX12 verification in M4.
+    // `SetLayeredWindowAttributes`; fall back to in-window mode pending live Windows
+    // DirectComposition verification in M4.
     if (cur & WS_EX_NOREDIRECTIONBITMAP.0) == 0 {
         OverlaySupportProbe::Supported
     } else {
@@ -909,4 +923,59 @@ pub(crate) fn sync_windows_caption_appearance(
     {
         let _ = (window, forced, system, background);
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prefers_reduced_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn prefers_reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = 1_i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to this live output buffer.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+    result.is_ok() && enabled == 0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prefers_reduced_motion() -> bool {
+    use zbus::blocking::connection::Builder;
+    use zbus::zvariant::OwnedValue;
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        return false;
+    }
+    let Ok(bus) = Builder::session().and_then(|builder| {
+        builder
+            .method_timeout(std::time::Duration::from_millis(50))
+            .build()
+    }) else {
+        return false;
+    };
+    bus.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.Settings"),
+        "ReadOne",
+        &("org.gnome.desktop.interface", "enable-animations"),
+    )
+    .ok()
+    .and_then(|msg| msg.body().deserialize::<OwnedValue>().ok())
+    .and_then(|value| bool::try_from(value).ok())
+        == Some(false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn prefers_reduced_motion() -> bool {
+    false
 }

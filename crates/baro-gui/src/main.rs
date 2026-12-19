@@ -15,6 +15,7 @@ use baro_gui::actions::{
     ToggleQuickGlance,
 };
 use baro_gui::hud::HudCorner;
+use baro_gui::personalize::{OpenPreferences, Personalization, system_reduce_motion};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
 use baro_gui::tray::{
@@ -26,9 +27,9 @@ use baro_gui::view::{
 };
 use barod::client::{
     MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
-    load_host_registry,
+    load_host_registry, load_lenses,
 };
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use gpui::{
     AppContext as _, Bounds, Entity, KeyBinding, Menu, MenuItem, Subscription, WindowBounds,
     WindowHandle, WindowOptions, px, size,
@@ -53,7 +54,11 @@ impl From<CliScenario> for SimScenario {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "baro-gui", about = "Native GPU system & workload monitor")]
+#[command(
+    version,
+    name = "baro-gui",
+    about = "Native GPU system & workload monitor"
+)]
 // REASON(2026-12-13): Clap CLI flags map directly to independent command-line switches.
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
@@ -364,20 +369,43 @@ fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mu
         KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
         KeyBinding::new("cmd-shift-g", ToggleQuickGlance, Some("MenuShortcutHint")),
     ]);
-    cx.set_menus(vec![Menu {
-        name: gpui::SharedString::from("Baro"),
-        items: vec![
-            MenuItem::action("Toggle Quick-Glance Popover", ToggleQuickGlance),
-            MenuItem::action("Toggle Gaming HUD Overlay", ToggleHudOverlay),
-            MenuItem::action("Move Gaming HUD Corner", CycleHudCorner),
-            MenuItem::action("Cycle Menu Bar Readout", CycleTrayReadout),
-            MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
-            MenuItem::separator(),
-            MenuItem::action("Quit Baro", QuitApp),
-        ],
-        disabled: false,
-    }]);
+    let settings = || {
+        [
+            MenuItem::action(
+                "Manage lenses and hosts…",
+                baro_gui::actions::ManagePreferences,
+            ),
+            MenuItem::action("Daemon settings…", baro_gui::actions::DaemonSettings),
+            MenuItem::action("Appearance and motion…", OpenPreferences),
+        ]
+    };
+    let about = MenuItem::action("About Baro", baro_gui::actions::AboutBaro);
+    let close = MenuItem::action("Close window", CloseWindow);
+    let quit = MenuItem::action("Quit Baro", QuitApp);
+    let mut help = Menu::new("Help").items([MenuItem::action(
+        "Getting started",
+        baro_gui::actions::GettingStarted,
+    )]);
+    let mut menus = Vec::new();
+    if cfg!(target_os = "macos") {
+        let mut app = Menu::new("Baro").items([about, MenuItem::separator()]);
+        app.items.extend(settings());
+        app.items.extend([MenuItem::separator(), quit]);
+        menus.push(app);
+        menus.push(Menu::new("File").items([close]));
+    } else {
+        menus.push(Menu::new("File").items([close, quit]));
+        menus.push(Menu::new("Settings").items(settings()));
+        help.items.push(about);
+    }
+    menus.push(Menu::new("View").items([
+        MenuItem::action("Toggle Quick-Glance", ToggleQuickGlance),
+        MenuItem::action("Toggle gaming HUD", ToggleHudOverlay),
+        MenuItem::action("Move gaming HUD", CycleHudCorner),
+        MenuItem::action("Change tray readout", CycleTrayReadout),
+    ]));
+    menus.push(help);
+    cx.set_menus(menus);
 }
 
 fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
@@ -665,6 +693,7 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
 fn open_initial_main_window(
     runtime: &Rc<RefCell<AppRuntime>>,
     plan: LaunchPlan,
+    prefs: Personalization,
     open_hud: bool,
     no_tray: bool,
     startup_err_handle: &Arc<Mutex<Option<String>>>,
@@ -691,7 +720,20 @@ fn open_initial_main_window(
         },
         move |window, cx| {
             let (init_state, init_source) = plan.into_state_and_source();
-            let view = cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx));
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            window.on_next_frame(|_, cx| {
+                cx.background_spawn(async { baro_gui::release_startup_memory() })
+                    .detach();
+            });
+            let view = cx.new(|cx| {
+                let mut gui = BaroGuiView::new(init_state, init_source, window, cx);
+                gui.set_personalization(
+                    prefs,
+                    Personalization::default_path(),
+                    system_reduce_motion(),
+                );
+                gui
+            });
             if open_hud {
                 view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
             }
@@ -728,10 +770,21 @@ fn open_initial_main_window(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let mut prefs = Personalization::default_path()
+        .as_deref()
+        .map_or_default(Personalization::load);
+    if matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine) {
+        prefs.choose_theme(cli.theme);
+    }
+    if matches.value_source("density") == Some(clap::parser::ValueSource::CommandLine) {
+        prefs.density = cli.density;
+    }
     let custom_tokens = load_custom_tokens(&cli)?;
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
-    let launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
+    let mut launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
+    launch_plan.state = launch_plan.state.with_lenses(load_lenses()?);
     #[cfg(all(
         any(target_os = "linux", target_os = "freebsd"),
         not(target_env = "ohos")
@@ -754,7 +807,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         configure_global_actions_and_menus(&runtime, cx);
         install_app_lifecycle_hooks(&runtime, cx);
         if let Some(plan) = plan_opt.take() {
-            open_initial_main_window(&runtime, plan, open_hud, no_tray, &startup_err_handle, cx);
+            open_initial_main_window(
+                &runtime,
+                plan,
+                prefs,
+                open_hud,
+                no_tray,
+                &startup_err_handle,
+                cx,
+            );
         }
         cx.activate(true);
     });

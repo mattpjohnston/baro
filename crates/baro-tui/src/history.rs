@@ -1,0 +1,191 @@
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
+
+use baro_core::comparison::{compare, partial_processes, peak_pair};
+use baro_core::history::HistoryStore;
+use baro_core::hosts::Endpoint;
+use baro_core::lens::evaluate;
+use baro_core::types::{Lens, SystemSnapshot};
+use barod::client::fetch_backfill_snapshots;
+use clap::{CommandFactory, Parser, error::ErrorKind};
+
+use crate::{CliScenario, demo_history};
+
+#[derive(Debug, Parser)]
+#[command(name = "baro history")]
+pub(super) struct HistoryArgs {
+    /// Earlier sample, in exact Unix milliseconds from the listing.
+    #[arg(long, value_name = "MS", requires = "to")]
+    from: Option<u64>,
+    /// Later sample, in exact Unix milliseconds from the listing.
+    #[arg(long, value_name = "MS", requires = "from")]
+    to: Option<u64>,
+    /// Compare the highest pressure spike with the last healthy sample before it.
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    peak: bool,
+    /// Explain which visible lens Auto would pick for each listed sample.
+    #[arg(long, conflicts_with_all = ["from", "to", "peak"])]
+    explain_auto: bool,
+    #[command(flatten)]
+    source: HistorySource,
+    /// Print structured JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct HistorySource {
+    /// Use deterministic simulated history without contacting the daemon.
+    #[arg(long)]
+    demo: bool,
+    /// Select the simulation scenario.
+    #[arg(long, value_enum, requires = "demo")]
+    demo_scenario: Option<CliScenario>,
+}
+
+pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let exact = args.from.zip(args.to);
+    if exact.is_some_and(|(from, to)| from >= to) {
+        HistoryArgs::command()
+            .error(
+                ErrorKind::ValueValidation,
+                "--from must be earlier than --to",
+            )
+            .exit();
+    }
+    let frames = if args.source.demo {
+        demo_history(args.source.demo_scenario.unwrap_or_default()).1
+    } else {
+        #[cfg(unix)]
+        let endpoint = Endpoint::Unix(barod::server::default_socket_path());
+        #[cfg(not(unix))]
+        let endpoint = Endpoint::parse(&format!("tcp://{}", barod::server::default_tcp_addr()))?;
+        fetch_backfill_snapshots(&[endpoint], None)
+            .map_err(|e| format!("Cannot read local history. Check 'baro server status'. {e}"))?
+    };
+    let capacity =
+        NonZeroUsize::new(frames.len()).ok_or("No samples retained by the local daemon")?;
+    let mut history = HistoryStore::new(capacity);
+    for sample in frames {
+        // The ring normally advances duplicate timestamps. An exact query must never invent one.
+        if let Some(previous) = history.latest() {
+            if previous.host.id != sample.host.id {
+                return Err("History contains samples from different hosts".into());
+            }
+            if previous.timestamp_ms >= sample.timestamp_ms {
+                return Err("History timestamps are duplicated or out of order".into());
+            }
+        }
+        history.push(sample);
+    }
+    let first = history.get(0).ok_or("No retained history")?;
+    let last = history.latest().ok_or("No retained history")?;
+    let mut out = io::stdout().lock();
+    let (before, after) = if let Some((from, to)) = exact {
+        let sample = |ms| {
+            history.index_by_timestamp(ms).and_then(|i| history.get(i))
+                .filter(|s| s.timestamp_ms == ms)
+                .ok_or_else(|| format!(
+                    "No sample at {ms} ms on {}. Retained range {} to {} ms. Omit --from and --to to list available samples.",
+                    first.host.id.as_str(), first.timestamp_ms, last.timestamp_ms
+                ))
+        };
+        (sample(from)?, sample(to)?)
+    } else if args.peak {
+        let (before, after) = peak_pair(&history).ok_or_else(|| {
+            if history.find_peak_spike_index().is_some() {
+                "No healthy sample retained before the peak"
+            } else {
+                "No pressure spike in retained history"
+            }
+        })?;
+        (
+            history.get(before).ok_or("Missing healthy sample")?,
+            history.get(after).ok_or("Missing peak sample")?,
+        )
+    } else {
+        return Ok(list(&mut out, &history, first, last, args)?);
+    };
+
+    let comparison = compare(before, after).ok_or("Expected increasing timestamps on one host")?;
+    if args.json {
+        serde_json::to_writer(&mut out, &comparison)?;
+        writeln!(out)?;
+    } else {
+        writeln!(out, "Host {}", comparison.host.as_str())?;
+        for line in comparison.lines(10) {
+            writeln!(out, "{line}")?;
+        }
+    }
+    Ok(())
+}
+
+fn list(
+    out: &mut impl Write,
+    history: &HistoryStore,
+    first: &SystemSnapshot,
+    last: &SystemSnapshot,
+    args: &HistoryArgs,
+) -> io::Result<()> {
+    let lenses = args
+        .explain_auto
+        .then(barod::client::load_lenses)
+        .transpose()?;
+    let samples = history.iter().map(|s| {
+        (
+            s.timestamp_ms,
+            evaluate(s, Lens::General).health,
+            partial_processes(s),
+            lenses.as_ref().map(|book| book.auto_reason(s)),
+        )
+    });
+    if args.json {
+        let samples: Vec<_> = samples
+            .map(|(timestamp_ms, health, partial, reason)| {
+                let mut row = serde_json::json!({
+                    "timestamp_ms": timestamp_ms, "health": health, "partial": partial
+                });
+                if let (Some(reason), Some(fields)) = (reason, row.as_object_mut()) {
+                    fields.insert("auto_reason".into(), reason.into());
+                }
+                row
+            })
+            .collect();
+        serde_json::to_writer(
+            &mut *out,
+            &serde_json::json!({
+                "host": first.host.id,
+                "first_ms": first.timestamp_ms,
+                "last_ms": last.timestamp_ms,
+                "sample_count": history.len(),
+                "samples": samples
+            }),
+        )?;
+        writeln!(out)
+    } else {
+        writeln!(
+            out,
+            "Host {}  {} samples",
+            first.host.id.as_str(),
+            history.len()
+        )?;
+        writeln!(
+            out,
+            "Retained {} to {} ms",
+            first.timestamp_ms, last.timestamp_ms
+        )?;
+        for (ms, health, partial, reason) in samples {
+            let warning = if partial {
+                "  Partial process data"
+            } else {
+                ""
+            };
+            write!(out, "{ms}  {}{warning}", health.label())?;
+            if let Some(reason) = reason {
+                write!(out, "  Auto: {reason}")?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}

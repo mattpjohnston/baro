@@ -245,11 +245,13 @@ fn peer_menu_status_suffix(status: &PeerStatus, health: HealthState) -> &'static
     match status {
         PeerStatus::Connecting => "Connecting",
         PeerStatus::Reconnecting { .. } => "Reconnecting",
-        PeerStatus::Local | PeerStatus::Connected { .. } => match health {
-            HealthState::Healthy => "Healthy",
-            HealthState::Pressured => "Pressured",
-            HealthState::Stalled => "Stalled",
-        },
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+            match health {
+                HealthState::Healthy => "Healthy",
+                HealthState::Pressured => "Pressured",
+                HealthState::Stalled => "Stalled",
+            }
+        }
     }
 }
 

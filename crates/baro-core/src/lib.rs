@@ -2,10 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod collector;
+pub mod comparison;
 pub mod history;
 pub mod hosts;
 pub mod lens;
+pub mod profiles;
 pub mod protocol;
+pub mod settings;
 pub mod sim;
 pub mod theme;
 pub mod types;

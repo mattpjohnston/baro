@@ -1,0 +1,852 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use baro_core::collector::Collector as _;
+use baro_core::comparison;
+use baro_core::history::HistoryStore;
+use baro_core::hosts::PeerStatus;
+use baro_core::lens::ExtraWorkloadColumn;
+use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::{
+    AttentionBucket, Bytes, HostId, Lens, NonNegF32, Percent, Pid, ProcessSample, PsiMetric,
+    SystemSnapshot,
+};
+use baro_tui::app::{AppState, ComparisonNotice, ComparisonState, InputMode, LoopAction};
+use baro_tui::theme::{ThemeKind, ThemePalette};
+use baro_tui::ui;
+use barod::client::PeerUpdate;
+
+fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(term) => term,
+        Err(never) => match never {},
+    };
+    if let Err(never) = terminal.draw(|frame| ui::render(frame, state)) {
+        match never {}
+    }
+    let buf = terminal.backend().buffer();
+
+    let mut out = String::new();
+    for y in 0..height {
+        let mut skip = 0_usize;
+        for x in 0..width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if let Some(cell) = buf.cell((x, y)) {
+                let sym = cell.symbol();
+                let w = sym.width();
+                if w > 1 {
+                    skip = w - 1;
+                }
+                out.push_str(sym);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn assert_no_box_corners(rendered: &str) {
+    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !rendered.contains(corner),
+            "found forbidden box corner '{corner}' in:\n{rendered}"
+        );
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn shift_key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
+}
+
+fn healthy_snapshot(host: &str, ts_ms: u64) -> Result<SystemSnapshot, Box<dyn std::error::Error>> {
+    let mut snap = SimCollector::new(11).collect()?;
+    snap.host.id = HostId::new(host)?;
+    snap.timestamp_ms = ts_ms;
+    snap.cpu.total_pct = Percent::new(18.0);
+    snap.cpu.psi = Some(PsiMetric::new(Percent::new(1.0), Percent::ZERO));
+    snap.cpu.irq_psi = None;
+    snap.memory.pressure_pct = Percent::new(20.0);
+    snap.memory.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.storage.busy_pct = Percent::new(8.0);
+    snap.storage.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.network.drops_per_sec = 0;
+    snap.network.errs_per_sec = 0;
+    snap.frame = None;
+    for gpu in &mut snap.gpus {
+        gpu.busy_pct = Percent::new(10.0);
+        gpu.throttled = false;
+    }
+    Ok(snap)
+}
+
+fn stalled_snapshot(
+    host: &str,
+    ts_ms: u64,
+    cpu_pct: f32,
+    cpu_psi_full: f32,
+) -> Result<SystemSnapshot, Box<dyn std::error::Error>> {
+    let mut snap = healthy_snapshot(host, ts_ms)?;
+    snap.cpu.total_pct = Percent::new(cpu_pct);
+    snap.cpu.psi = Some(PsiMetric::new(
+        Percent::new(55.0),
+        Percent::new(cpu_psi_full),
+    ));
+    if let Some(p) = snap.processes.first_mut() {
+        p.cpu_pct = NonNegF32::new(320.0);
+        p.rss = Bytes(p.rss.as_u64().saturating_add(512 * 1024 * 1024));
+    }
+    Ok(snap)
+}
+
+fn preview_test_state() -> Result<(AppState, String), Box<dyn std::error::Error>> {
+    let mut config = LensConfig::default();
+    let mut net_only = Profile::preset(Lens::General);
+    net_only.name = String::from("Net Focus");
+    net_only.ribbon = false;
+    net_only.metrics = vec![Metric::Network];
+    net_only.column = ExtraWorkloadColumn::Vram;
+    net_only.grouping = Grouping::Process;
+    net_only.sort = SortBy::Memory;
+    net_only.filter = String::from("preview-target");
+    config.profiles.insert(0, net_only);
+    let book = LensBook::try_from(config)?;
+
+    let mut snap = healthy_snapshot("ws", 1_000)?;
+    let mut target_a = snap.processes.first().ok_or("missing process")?.clone();
+    target_a.pid = Pid::new(9001).ok_or("bad pid")?;
+    target_a.name = Arc::from("preview-target-small");
+    target_a.cpu_pct = NonNegF32::new(25.0);
+    target_a.rss = Bytes(64 * 1024 * 1024);
+    let mut target_b = target_a.clone();
+    target_b.pid = Pid::new(9002).ok_or("bad pid")?;
+    target_b.name = Arc::from("preview-target-big");
+    target_b.rss = Bytes(512 * 1024 * 1024);
+    let mut other = target_a.clone();
+    other.pid = Pid::new(9003).ok_or("bad pid")?;
+    other.name = Arc::from("background-shell");
+    other.cpu_pct = NonNegF32::new(1.0);
+    other.rss = Bytes(16 * 1024 * 1024);
+    snap.processes = vec![target_a, target_b, other];
+
+    let mut state = AppState::with_history(vec![snap], ThemePalette::from_kind(ThemeKind::Dark))
+        .with_lenses(book);
+    state.handle_key(key(KeyCode::Char('j')));
+    let original_sel = state
+        .selected_workload()
+        .ok_or("missing selection")?
+        .group
+        .id
+        .clone();
+    Ok((state, original_sel))
+}
+
+#[test]
+fn keyboard_pin_compare_selected_against_pin_clear_and_58_col_layout() {
+    let mut sim = SimCollector::new(11);
+    let frames = sim.preseed_history(100);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+
+    state.set_scrub_index(Some(10));
+    state.handle_key(key(KeyCode::Char('j')));
+    let selected_id = state
+        .selected_workload()
+        .expect("selection")
+        .group
+        .id
+        .clone();
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('p'))),
+        LoopAction::Redraw
+    );
+    assert!(matches!(
+        state.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::SameSample { .. })
+    ));
+    assert_eq!(
+        state
+            .selected_workload()
+            .expect("stable selection")
+            .group
+            .id,
+        selected_id
+    );
+    let pinned_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&pinned_58);
+    assert!(pinned_58.contains("baseline pinned"), "{pinned_58}");
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('['))),
+        LoopAction::Redraw
+    );
+    assert!(matches!(
+        state.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::InvalidOrder { .. })
+    ));
+    assert!(state.active_comparison().is_none());
+    let invalid_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&invalid_58);
+    assert!(invalid_58.contains("before baseline"), "{invalid_58}");
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('s'))),
+        LoopAction::Redraw
+    );
+    let before = state.history.get(10).expect("baseline frame");
+    let after = state.active_snapshot().expect("spike frame");
+    let expected = comparison::compare(before, after).expect("valid comparison");
+    let actual = state.active_comparison().expect("ready comparison");
+    assert_eq!(actual.lines(3), expected.lines(3));
+
+    let full_110 = render_to_string(&state, 110, 32);
+    assert_no_box_corners(&full_110);
+    for line in expected.lines(2) {
+        assert!(
+            full_110.contains(&line),
+            "missing shared comparison line {line:?} in:\n{full_110}"
+        );
+    }
+
+    let narrow_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&narrow_58);
+    for line in expected.lines(1) {
+        assert!(
+            narrow_58.contains(&line),
+            "missing 58-col comparison line {line:?} in:\n{narrow_58}"
+        );
+    }
+    assert!(narrow_58.contains("[P] Clear"), "{narrow_58}");
+    assert!(narrow_58.contains("[q] Quit"), "{narrow_58}");
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('l'))),
+        LoopAction::Redraw
+    );
+    assert!(!state.is_scrubbed());
+    assert!(state.active_comparison().is_some());
+
+    state.inspector_open = true;
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), LoopAction::Redraw);
+    assert!(!state.inspector_open);
+    assert!(state.pinned_baseline().is_some());
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), LoopAction::Redraw);
+    assert!(state.pinned_baseline().is_none());
+    assert!(matches!(
+        state.comparison_state(),
+        ComparisonState::Inactive
+    ));
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('p'))),
+        LoopAction::Redraw
+    );
+    assert!(state.pinned_baseline().is_some());
+    assert_eq!(
+        state.handle_key(shift_key(KeyCode::Char('P'))),
+        LoopAction::Redraw
+    );
+    assert!(state.pinned_baseline().is_none());
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(
+        state.handle_key(shift_key(KeyCode::Char('P'))),
+        LoopAction::Ignore
+    );
+}
+
+#[test]
+fn spike_compare_shortcut_handles_peak_pair_scrubbed_spike_and_no_healthy_cases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let frames = vec![
+        healthy_snapshot("ws", 1_000)?,
+        healthy_snapshot("ws", 2_000)?,
+        stalled_snapshot("ws", 3_000, 82.0, 10.0)?,
+        healthy_snapshot("ws", 4_000)?,
+        stalled_snapshot("ws", 5_000, 99.0, 45.0)?,
+        healthy_snapshot("ws", 6_000)?,
+    ];
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    let expected_peak = comparison::peak_pair(&state.history).expect("peak pair");
+    assert_eq!(expected_peak, (3, 4));
+    assert_eq!(state.pinned_baseline_index(), Some(3));
+    assert_eq!(state.active_index(), Some(4));
+    assert!(state.active_comparison().is_some());
+
+    state.set_scrub_index(Some(2));
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.pinned_baseline_index(), Some(1));
+    assert_eq!(state.active_index(), Some(2));
+    let comp = state.active_comparison().expect("earlier spike comparison");
+    assert_eq!(comp.before_ms, 2_000);
+    assert_eq!(comp.after_ms, 3_000);
+
+    let no_prior = vec![
+        stalled_snapshot("ws", 1_000, 96.0, 30.0)?,
+        healthy_snapshot("ws", 2_000)?,
+    ];
+    let mut no_prior_state =
+        AppState::with_history(no_prior, ThemePalette::from_kind(ThemeKind::Dark));
+    assert_eq!(
+        no_prior_state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(no_prior_state.active_index(), Some(0));
+    assert!(no_prior_state.active_comparison().is_none());
+    assert!(matches!(
+        no_prior_state.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::NoPrecedingHealthy)
+    ));
+    let rendered_58 = render_to_string(&no_prior_state, 58, 20);
+    assert_no_box_corners(&rendered_58);
+    assert!(
+        rendered_58.contains("no preceding healthy sample"),
+        "{rendered_58}"
+    );
+
+    let all_healthy = vec![
+        healthy_snapshot("ws", 1_000)?,
+        healthy_snapshot("ws", 2_000)?,
+    ];
+    let mut healthy_state =
+        AppState::with_history(all_healthy, ThemePalette::from_kind(ThemeKind::Dark));
+    assert_eq!(
+        healthy_state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    assert!(matches!(
+        healthy_state.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::NoSpikeInHistory)
+    ));
+    let healthy_58 = render_to_string(&healthy_state, 58, 20);
+    assert!(
+        healthy_58.contains("no spike in retained history"),
+        "{healthy_58}"
+    );
+    Ok(())
+}
+
+#[test]
+fn comparisons_never_cross_hosts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut multi = AppState::with_peers(
+        vec![
+            (HostId::new("host-a")?, PeerStatus::Local),
+            (
+                HostId::new("host-b")?,
+                PeerStatus::Connected {
+                    rtt_ms: Some(2),
+                    transport: String::from("tcp"),
+                },
+            ),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    multi.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: vec![
+            healthy_snapshot("host-a", 1_000)?,
+            stalled_snapshot("host-a", 2_000, 95.0, 30.0)?,
+        ],
+        status: PeerStatus::Local,
+    });
+    multi.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: vec![
+            healthy_snapshot("host-b", 1_000)?,
+            healthy_snapshot("host-b", 3_000)?,
+        ],
+        status: PeerStatus::Connected {
+            rtt_ms: Some(2),
+            transport: String::from("tcp"),
+        },
+    });
+    multi.handle_key(key(KeyCode::Char('c')));
+    assert!(multi.active_comparison().is_some());
+
+    multi.handle_key(key(KeyCode::Tab));
+    assert_eq!(multi.active_host_index(), 1);
+    assert!(multi.pinned_baseline().is_none());
+    assert!(multi.active_comparison().is_none());
+    assert!(matches!(
+        multi.comparison_state(),
+        ComparisonState::Inactive
+    ));
+
+    multi.handle_key(key(KeyCode::Tab));
+    assert_eq!(multi.active_host_index(), 0);
+    assert!(multi.active_comparison().is_some());
+
+    let mut mixed = AppState::new(ThemeKind::Dark);
+    mixed.push_snapshot(healthy_snapshot("host-a", 1_000)?);
+    mixed.handle_key(key(KeyCode::Char('p')));
+    mixed.push_snapshot(stalled_snapshot("host-b", 2_000, 95.0, 25.0)?);
+    assert!(mixed.active_comparison().is_none());
+    assert!(matches!(
+        mixed.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::HostMismatch)
+    ));
+    let mismatch_58 = render_to_string(&mixed, 58, 20);
+    assert!(mismatch_58.contains("different hosts"), "{mismatch_58}");
+    Ok(())
+}
+
+#[test]
+fn comparison_handles_rollover_and_partial_compaction() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rollover = AppState::new(ThemeKind::Dark);
+    rollover.history = HistoryStore::new(NonZeroUsize::MIN.saturating_add(3));
+    rollover.push_snapshot(healthy_snapshot("ws", 1_000)?);
+    rollover.push_snapshot(healthy_snapshot("ws", 2_000)?);
+    rollover.set_scrub_index(Some(0));
+    rollover.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(rollover.pinned_baseline_index(), Some(0));
+    rollover.return_to_live();
+    rollover.push_snapshot(healthy_snapshot("ws", 3_000)?);
+    rollover.push_snapshot(healthy_snapshot("ws", 4_000)?);
+    rollover.push_snapshot(stalled_snapshot("ws", 5_000, 92.0, 20.0)?);
+    assert_eq!(rollover.pinned_baseline_index(), None);
+    assert!(rollover.active_comparison().is_none());
+    assert!(matches!(
+        rollover.comparison_state(),
+        ComparisonState::Notice(ComparisonNotice::BaselineEvicted { baseline_ms: 1_000 })
+    ));
+    let evicted_58 = render_to_string(&rollover, 58, 20);
+    assert_no_box_corners(&evicted_58);
+    assert!(evicted_58.contains("rolled out"), "{evicted_58}");
+
+    let mut base = healthy_snapshot("ws", 10_000)?;
+    base.processes.clear();
+    for i in 0_u32..80 {
+        base.processes.push(ProcessSample {
+            pid: Pid::new(7_000 + i).expect("pid"),
+            ppid: 1,
+            name: Arc::from(format!("worker-{i:02}")),
+            cmdline: Arc::from(format!("/bin/worker-{i:02}")),
+            cwd: None,
+            session_tag: None,
+            cpu_pct: NonNegF32::new(if i == 0 { 15.0 } else { 0.5 }),
+            rss: Bytes((8 + u64::from(i)) * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        });
+    }
+    let mut aged = AppState::new(ThemeKind::Dark);
+    for tick in 0_u64..40 {
+        let mut frame = base.clone();
+        frame.timestamp_ms = 10_000 + tick * 1_000;
+        if tick == 39 {
+            frame.cpu.total_pct = Percent::new(88.0);
+            frame.cpu.psi = Some(PsiMetric::new(Percent::new(45.0), Percent::new(10.0)));
+            if let Some(p0) = frame.processes.first_mut() {
+                p0.cpu_pct = NonNegF32::new(240.0);
+            }
+        }
+        aged.push_snapshot(frame);
+    }
+    aged.set_scrub_index(Some(0));
+    aged.handle_key(key(KeyCode::Char('p')));
+    aged.return_to_live();
+    let partial_comp = aged.active_comparison().expect("partial comparison");
+    assert!(partial_comp.partial);
+    let partial_58 = render_to_string(&aged, 58, 20);
+    assert_no_box_corners(&partial_58);
+    let expected_lines = partial_comp.lines(1);
+    assert!(
+        expected_lines.iter().any(|line| line.contains("Partial")),
+        "expected partial notice from shared Comparison::lines: {expected_lines:?}"
+    );
+    for line in expected_lines {
+        assert!(
+            partial_58.contains(&line),
+            "missing shared partial comparison line {line:?} in:\n{partial_58}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_reason_uses_shared_api_across_breakpoints_and_help_is_discoverable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let gaming_frames =
+        SimCollector::with_scenario(5, SimScenario::GamingStutter).preseed_history(90);
+    let mut state = AppState::with_history(gaming_frames, ThemePalette::from_kind(ThemeKind::Dark));
+
+    assert_eq!(state.auto_reason(), None);
+    let default_58 = render_to_string(&state, 58, 20);
+    assert!(!default_58.contains("Auto:"), "{default_58}");
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('2'))),
+        LoopAction::Redraw
+    );
+    let snap = state.active_snapshot().expect("active snapshot");
+    let expected_reason = state.lenses.auto_reason(snap);
+    assert_eq!(
+        state.auto_reason().as_deref(),
+        Some(expected_reason.as_str())
+    );
+    assert!(expected_reason.contains("Gaming"));
+
+    for (w, h) in [(110, 32), (80, 24), (58, 20)] {
+        let rendered = render_to_string(&state, w, h);
+        assert_no_box_corners(&rendered);
+        assert!(
+            rendered.contains(&expected_reason),
+            "missing Auto reason {expected_reason:?} at {w}x{h}:\n{rendered}"
+        );
+    }
+
+    // Auto reason and active spike comparison coexist cleanly at 58x20 without losing footer.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    let auto_comp_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&auto_comp_58);
+    assert!(auto_comp_58.contains(&expected_reason), "{auto_comp_58}");
+    assert!(auto_comp_58.contains("[q] Quit"), "{auto_comp_58}");
+
+    let mut quiet_snap = healthy_snapshot("ws", 1_000)?;
+    for gpu in &mut quiet_snap.gpus {
+        gpu.vram_used = Bytes(0);
+    }
+    for proc in &mut quiet_snap.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+    let mut quiet =
+        AppState::with_history(vec![quiet_snap], ThemePalette::from_kind(ThemeKind::Dark));
+    quiet.handle_key(key(KeyCode::Char('2')));
+    let quiet_reason = quiet
+        .lenses
+        .auto_reason(quiet.active_snapshot().expect("quiet snap"));
+    assert!(quiet_reason.contains("Default"), "{quiet_reason}");
+    let quiet_58 = render_to_string(&quiet, 58, 20);
+    assert!(quiet_58.contains(&quiet_reason), "{quiet_58}");
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('?'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Help);
+    let help_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&help_58);
+    assert!(help_58.contains("Pin baseline"), "{help_58}");
+    assert!(help_58.contains("Compare spike"), "{help_58}");
+    assert!(help_58.contains("Preview lenses"), "{help_58}");
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(state.input_mode, InputMode::Normal);
+    Ok(())
+}
+
+#[test]
+fn lens_switcher_live_previews_custom_layout_with_instant_undo_cancel_and_no_cli_handoff()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut state, original_sel) = preview_test_state()?;
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::LensSwitcher);
+
+    // Highlight Auto -> live preview displays shared Auto reason with zero CLI handoff.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.lens, 0);
+    assert!(state.is_previewing_lens());
+    let expected_auto = state
+        .lenses
+        .auto_reason(state.active_snapshot().expect("active snap"));
+    let auto_preview = render_to_string(&state, 110, 32);
+    assert_no_box_corners(&auto_preview);
+    assert!(!auto_preview.contains("baro lenses"), "{auto_preview}");
+    assert!(!auto_preview.contains("--help"), "{auto_preview}");
+    assert!(
+        auto_preview.contains(&expected_auto),
+        "missing shared Auto reason {expected_auto:?} in:\n{auto_preview}"
+    );
+
+    // Highlight custom `Net Focus` -> live preview updates ribbon, metrics, column, group, sort, filter.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.lens, 0);
+    assert!(state.is_previewing_lens());
+    let rows = state.display_workloads();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.first().expect("memory-sorted first").group.label,
+        "preview-target-big"
+    );
+
+    let custom_full = render_to_string(&state, 110, 32);
+    assert_no_box_corners(&custom_full);
+    assert!(!custom_full.contains("baro lenses"), "{custom_full}");
+    assert!(!custom_full.contains("Pressure ribbon"), "{custom_full}");
+    assert!(custom_full.contains("Network"), "{custom_full}");
+    assert!(!custom_full.contains("Storage"), "{custom_full}");
+    assert!(custom_full.contains("VRAM"), "{custom_full}");
+    assert!(custom_full.contains("preview-target-big"), "{custom_full}");
+
+    let custom_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&custom_58);
+    assert!(!custom_58.contains("baro lenses"), "{custom_58}");
+    assert!(custom_58.contains("Net Focus"), "{custom_58}");
+    assert!(custom_58.contains("Network"), "{custom_58}");
+    assert!(custom_58.contains("preview-target"), "{custom_58}");
+
+    // Instant undo (`u`) reverts preview and selection while staying in the picker.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('u'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::LensSwitcher);
+    assert!(!state.is_previewing_lens());
+    assert_eq!(state.display_workloads().len(), 3);
+    assert_eq!(
+        state.selected_workload().expect("restored sel").group.id,
+        original_sel
+    );
+
+    // Move back onto custom lens and cancel with Esc -> restores Default and original selection.
+    state.handle_key(key(KeyCode::Tab));
+    state.handle_key(key(KeyCode::Tab));
+    assert!(state.is_previewing_lens());
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.lens, 0);
+    assert_eq!(state.display_workloads().len(), 3);
+    assert_eq!(
+        state.selected_workload().expect("canceled sel").group.id,
+        original_sel
+    );
+    Ok(())
+}
+
+#[test]
+fn lens_switcher_preview_preserves_hysteresis_applies_on_enter_and_handles_tiny_viewports()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut state, _) = preview_test_state()?;
+
+    let mut stall_frame = stalled_snapshot("ws", 2_000, 96.0, 20.0)?;
+    stall_frame.processes = state.active_snapshot().expect("snap").processes.clone();
+    if let Some(p) = stall_frame.processes.first_mut() {
+        p.cpu_pct = NonNegF32::new(280.0);
+    }
+    state.push_snapshot(stall_frame);
+    let bucket_before = state.display_workloads().first().expect("first").bucket;
+
+    state.handle_key(key(KeyCode::Char('v')));
+    state.handle_key(key(KeyCode::Char('j')));
+    state.handle_key(key(KeyCode::Char('j')));
+    state.handle_key(shift_key(KeyCode::BackTab));
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .expect("first after")
+            .bucket,
+        bucket_before
+    );
+    assert_ne!(bucket_before, AttentionBucket::Pressured);
+
+    state.handle_key(key(KeyCode::Char('v')));
+    state.handle_key(key(KeyCode::Char('j')));
+    state.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(state.handle_key(key(KeyCode::Enter)), LoopAction::Redraw);
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.lenses.label(state.lens), "Net Focus");
+    assert_eq!(state.display_workloads().len(), 2);
+
+    state.handle_key(key(KeyCode::Char('v')));
+    let tiny = render_to_string(&state, 40, 12);
+    assert_no_box_corners(&tiny);
+    assert!(!tiny.contains("baro lenses"), "{tiny}");
+    Ok(())
+}
+
+#[cfg(unix)]
+struct DirCleanup(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+const PTY_COMPARE_PREVIEW_DRIVER: &str = r#"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+baro_bin = sys.argv[1]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
+
+cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+
+buf = bytearray()
+def drain(duration):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+
+def send(data, pause=0.25):
+    os.write(master, data)
+    drain(pause)
+
+deadline = time.monotonic() + 6
+while b"Quit" not in buf and time.monotonic() < deadline:
+    drain(0.1)
+
+# 1. Discoverable help at 58x20
+send(b"?", 0.25)
+send(b"\x1b", 0.2)
+# 2. Spike vs preceding healthy comparison shortcut, then clear
+send(b"c", 0.3)
+send(b"P", 0.2)
+# 3. Auto lens displays shared Auto reason
+send(b"2", 0.3)
+# 4. Open lens switcher, preview custom lens live, undo, cancel, quit
+send(b"v", 0.25)
+send(b"j", 0.25)
+send(b"u", 0.2)
+send(b"\x1b", 0.2)
+send(b"q", 0.25)
+
+rc = proc.wait(timeout=5)
+os.close(master)
+# Ratatui can skip unchanged blank cells with a cursor move between words.
+sys.stdout.buffer.write(re.sub(rb"\x1b\[[0-9;]*H", b" ", buf))
+sys.exit(rc)
+"#;
+
+#[cfg(unix)]
+// REASON(2026-12-19): Drives the real `baro` binary inside an isolated 58x20 PTY for black-box TUI E2E verification.
+#[expect(clippy::disallowed_types)]
+fn run_pty_58_demo(
+    sandbox: &std::path::Path,
+    lenses_path: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("python3")
+        .arg("-c")
+        .arg(PTY_COMPARE_PREVIEW_DRIVER)
+        .arg(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_CONFIG_HOME", sandbox.join("config"))
+        .env("XDG_RUNTIME_DIR", sandbox)
+        .env("BARO_HOSTS_PATH", sandbox.join("hosts.json"))
+        .env("BARO_LENSES_PATH", lenses_path)
+        .env("TERM", "xterm-256color")
+        .output()
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_58_column_compare_auto_reason_and_live_lens_preview()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let sandbox = std::env::temp_dir().join(format!(
+        "baro-pty-compare-preview-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&sandbox)?;
+    let _cleanup = DirCleanup(sandbox.clone());
+
+    let mut config = LensConfig::default();
+    let mut custom = Profile::preset(Lens::General);
+    custom.name = String::from("Net Preview");
+    custom.ribbon = false;
+    custom.metrics = vec![Metric::Network];
+    config.profiles.insert(0, custom);
+    let book = LensBook::try_from(config)?;
+    let lenses_path = sandbox.join("lenses.json");
+    fs::write(&lenses_path, serde_json::to_string_pretty(&book)?)?;
+
+    let out = run_pty_58_demo(&sandbox, &lenses_path)?;
+    assert!(
+        out.status.success(),
+        "58-col PTY demo failed ({:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let screen = String::from_utf8_lossy(&out.stdout);
+    assert!(screen.contains("Pin baseline"), "missing help in PTY");
+    assert!(
+        screen.contains("Compare spike"),
+        "missing compare help in PTY"
+    );
+    assert!(
+        screen.contains("Healthy ->"),
+        "missing shared spike comparison output in PTY"
+    );
+    assert!(screen.contains("Auto:"), "missing Auto reason in PTY");
+    assert!(
+        screen.contains("Net Preview"),
+        "missing custom lens live preview in PTY"
+    );
+    assert!(
+        !screen.contains("baro lenses"),
+        "unexpected CLI handoff in PTY output"
+    );
+    Ok(())
+}
+
+#[test]
+fn partial_process_warning_survives_frame_time_on_a_short_terminal() {
+    let mut state = AppState::new(ThemeKind::Dark);
+    let mut frames = SimCollector::with_scenario(7, SimScenario::GamingStutter).preseed_history(81);
+    let mut base = frames.remove(0);
+    base.processes.clear();
+    state.push_snapshot(base);
+    state.push_snapshot(frames.pop().unwrap());
+    state.set_scrub_index(Some(0));
+    state.handle_key(key(KeyCode::Char('p')));
+    state.set_scrub_index(Some(1));
+    state.handle_key(key(KeyCode::Char('c')));
+    let comparison = state.active_comparison().unwrap();
+    assert!(comparison.frame_time_delta_ms.is_some() && comparison.partial);
+    for height in 15..=20 {
+        let view = render_to_string(&state, 58, height);
+        assert!(view.contains("Partial"), "{view}");
+    }
+}

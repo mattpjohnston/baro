@@ -1,0 +1,20 @@
+Baro development build for Windows 11 x64
+
+Extract the whole ZIP before launching. Keep the three programs together.
+This build has no publisher signature. Windows may warn or block launch.
+The desktop requires Direct3D 11. The MSVC runtime is linked statically.
+NVML and PresentMon are optional. This ZIP includes neither.
+
+Desktop
+    Open baro-gui.exe in Explorer.
+
+Interactive terminal
+    Open PowerShell in the extracted folder and run .\baro.exe
+    Press q to quit.
+
+Scripted snapshot
+    Run .\baro.exe --once --json | ConvertFrom-Json in PowerShell.
+
+To replace or remove this build, close the clients. If the daemon is running,
+run .\baro.exe server stop before deleting the folder. Extract updates into
+a new folder. Removing the programs leaves user settings in place.

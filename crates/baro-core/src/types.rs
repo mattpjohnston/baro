@@ -413,10 +413,12 @@ impl<'de> Deserialize<'de> for HostId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Lens {
     #[default]
+    General,
     Auto,
     Agents,
     MlCompute,
     Gaming,
+    Server,
 }
 
 impl Lens {
@@ -424,22 +426,12 @@ impl Lens {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::General => "Default",
+            Self::Server => "Server",
             Self::Auto => "Auto",
-            Self::Agents => "Agents",
-            Self::MlCompute => "ML & Compute",
+            Self::Agents => "Development",
+            Self::MlCompute => "Compute",
             Self::Gaming => "Gaming",
-        }
-    }
-
-    /// Maps shortcut digit `'1'..='4'` to a lens.
-    #[must_use]
-    pub const fn from_key(key: char) -> Option<Self> {
-        match key {
-            '1' => Some(Self::Auto),
-            '2' => Some(Self::Agents),
-            '3' => Some(Self::MlCompute),
-            '4' => Some(Self::Gaming),
-            _ => None,
         }
     }
 }
@@ -629,6 +621,18 @@ pub struct SystemSnapshot {
     /// Number of low-priority processes omitted after client-side aged history compaction (not serialized on wire).
     #[serde(skip)]
     pub compacted_omitted_procs: u32,
+}
+
+impl SystemSnapshot {
+    /// Hosts can supply an aggregate CPU reading without individual processor counters.
+    #[must_use]
+    pub fn logical_core_count(&self) -> u32 {
+        if self.host.logical_cores > 0 {
+            self.host.logical_cores
+        } else {
+            u32::try_from(self.cpu.per_core_pct.len()).unwrap_or(0)
+        }
+    }
 }
 
 /// Formats bytes/sec throughput cleanly (`120M/s`, `8K/s`).

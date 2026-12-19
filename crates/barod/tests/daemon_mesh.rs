@@ -109,6 +109,7 @@ fn daemon_probe_failover_and_zero_gap_backfill_work_end_to_end() {
 
     let probe = probe_endpoints(&ordered).expect("probe endpoints");
     assert_eq!(probe.transport, "tcp");
+    assert_eq!(probe.tick_ms, 60);
     assert!(probe.history_len >= 8);
     assert_eq!(probe.history_capacity, 200);
 
@@ -722,7 +723,7 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     assert_eq!(parent_mode, 0o755);
     std::fs::remove_file(&sock_path).expect("rm regular file");
 
-    // M2: Reject pid 0 when a live listener accepts and closes without ShutdownAck (exercises parse_nonzero_pid).
+    // A stale PID file cannot authorize shutdown if the socket never acknowledges it.
     let pid_zero_sock = base_dir.join("pid_zero.sock");
     let pid_zero_file = pid_path_for_socket(&pid_zero_sock);
     std::fs::write(&pid_zero_file, "0\n").expect("write pid 0");
@@ -739,6 +740,10 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     assert_eq!(
         zero_err.kind(),
         std::io::Error::new(std::io::ErrorKind::InvalidData, "").kind()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pid_zero_file).expect("pid file remains"),
+        "0\n"
     );
     let _ = zero_accept.join();
     let _ = std::fs::remove_file(&pid_zero_sock);

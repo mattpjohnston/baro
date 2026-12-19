@@ -5,6 +5,7 @@ use baro_core::collector::Collector as _;
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::evaluate;
+use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
@@ -248,12 +249,12 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(
         filtered.first().expect("filtered command").action,
-        GuiAction::SetLens(Lens::Gaming)
+        GuiAction::SelectLens(4)
     );
 
     state.execute_selected_palette_command();
     assert!(!state.palette_open);
-    assert_eq!(state.lens, Lens::Gaming);
+    assert_eq!(state.lens, 4);
 
     state.apply_action(GuiAction::ToggleDensity);
     assert_eq!(state.density, Density::Compact);
@@ -416,6 +417,8 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
     snap.network.send_bytes_per_sec = 0;
     snap.network.drops_per_sec = 0;
     snap.network.errs_per_sec = 3;
+    snap.host.logical_cores = 16;
+    snap.cpu.per_core_pct.clear();
 
     let ev = evaluate(&snap, Lens::Auto);
     let rows = build_subsystem_rows(&snap, &ev);
@@ -432,7 +435,7 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
     assert!(net_row.context.contains("3 errs"));
 
     let cpu_row = rows.iter().find(|r| r.label == "CPU").expect("CPU row");
-    assert!(cpu_row.context.contains("cores"));
+    assert!(cpu_row.context.contains("16 logical cores"));
 }
 
 #[test]
@@ -2041,7 +2044,7 @@ fn paused_frame_skips_aged_compaction_until_released() {
             .compacted_omitted_procs,
         0
     );
-    state.set_lens(Lens::Agents);
+    state.set_lens(2);
     assert_eq!(
         state.selected_workload_id.as_deref(),
         Some(low_idle_id.as_str())
@@ -2083,4 +2086,206 @@ fn paused_frame_skips_aged_compaction_until_released() {
     state.select_host(1);
     assert_eq!(state.history().capacity(), 900);
     assert!(state.history().is_empty());
+}
+
+#[test]
+fn lens_configuration_projects_workloads_and_preserves_per_host_selection() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::General);
+    custom.name = String::from("Per-process memory");
+    custom.metrics = vec![Metric::Memory];
+    custom.ribbon = false;
+    custom.grouping = Grouping::Process;
+    custom.sort = SortBy::Memory;
+    config.hosts.insert(
+        slots.get(1).expect("peer").0.as_str().to_string(),
+        custom.name.clone(),
+    );
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("valid book");
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None)
+        .with_lenses(book);
+    preseed_demo_multi(&mut state, &mut sims, 12);
+
+    assert_eq!(state.lens_label(), "Default");
+    state.select_host(1);
+    assert_eq!(state.lens_label(), "Per-process memory");
+    let view = state.active_view();
+    assert_ne!(view.workloads, []);
+    assert!(view.workloads.iter().all(|row| row.group.proc_count == 1));
+    let ev = view.evaluated.expect("live evaluation");
+    let rows = build_subsystem_rows(view.snapshot.expect("live snapshot"), &ev);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().expect("visible metric").label, "Memory");
+
+    state.set_lens(0);
+    state.select_host(0);
+    state.set_lens(1);
+    state.select_host(1);
+    assert_eq!(state.lens_label(), "Default");
+    state.select_host(0);
+    assert_eq!(state.lens_label(), "Per-process memory");
+}
+
+#[test]
+fn custom_memory_warning_colors_history_and_controls_peak_navigation() {
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut profile = Profile::preset(Lens::General);
+    profile.name = String::from("Early pressure warning");
+    profile.memory_warning = 25;
+    config.profiles.push(profile);
+    let book = LensBook::try_from(config).expect("custom thresholds");
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    let mut base = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+        .collect()
+        .expect("simulated telemetry");
+    base.frame = None;
+    base.memory.psi = None;
+    base.memory.pressure_pct = Percent::new(30.0);
+    let mut next = base.clone();
+    next.timestamp_ms = next.timestamp_ms.saturating_add(1000);
+    next.memory.pressure_pct = Percent::new(10.0);
+    state.push_local_snapshot(base);
+    state.push_local_snapshot(next);
+    assert!(!state.has_pressure_spike());
+    state.set_lens(1);
+    assert!(state.has_pressure_spike());
+    let view = state.active_view();
+    let memory_track = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Memory)
+        .expect("memory track");
+    assert_eq!(
+        memory_track.samples.first().expect("custom warning").state,
+        HealthState::Pressured
+    );
+    assert_eq!(
+        memory_track.samples.last().expect("healthy").state,
+        HealthState::Healthy
+    );
+    state.jump_to_peak_spike();
+    assert_eq!(state.active_index(), Some(0));
+    assert!(state.is_scrubbed());
+}
+
+#[test]
+fn gaming_ribbon_leaves_gaps_where_frame_provider_has_no_sample() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.set_lens(4);
+    let mut snap = SimCollector::with_scenario(8, SimScenario::GamingStutter)
+        .collect()
+        .expect("simulated game");
+    let frame = snap.frame.take().expect("frame pacing");
+    state.push_local_snapshot(snap.clone());
+    snap.timestamp_ms = snap.timestamp_ms.saturating_add(1_000);
+    snap.frame = Some(frame);
+    state.push_local_snapshot(snap);
+    let view = state.active_view();
+    let frame_track = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Frame)
+        .expect("frame track");
+    assert_eq!(frame_track.samples.len(), 2);
+    assert_eq!(
+        frame_track.samples.first().expect("missing frame").norm,
+        None
+    );
+    assert!(
+        frame_track
+            .samples
+            .last()
+            .expect("present frame")
+            .norm
+            .is_some()
+    );
+}
+
+#[test]
+fn local_gaming_lens_keeps_stable_frames_healthy_during_gpu_throttling() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut snap = SimCollector::with_scenario(8, SimScenario::GamingStutter)
+        .collect()
+        .expect("game");
+    snap.gpus.first_mut().expect("gpu").throttled = true;
+    state.push_local_snapshot(snap);
+    let mut config = LensConfig::default();
+    config.hosts.insert("local".into(), "Gaming".into());
+    let state = state.with_lenses(LensBook::try_from(config).expect("config"));
+    let view = state.active_view();
+    let ev = view.evaluated.as_ref().expect("evaluation");
+    assert_eq!(ev.label, "Gaming");
+    assert_eq!(ev.subsystems.gpu, HealthState::Stalled);
+    let frame = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Frame)
+        .expect("track");
+    assert_eq!(frame.state, HealthState::Healthy);
+    assert_eq!(
+        frame.samples.first().expect("point").state,
+        HealthState::Healthy
+    );
+    let rows = baro_gui::view::build_subsystem_rows(view.snapshot.expect("snapshot"), ev);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.metric == Metric::Frame)
+            .expect("row")
+            .state,
+        HealthState::Healthy
+    );
+}
+
+#[test]
+fn auto_history_uses_the_lens_that_will_be_displayed_after_scrubbing() {
+    let mut config = LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute");
+    compute.memory_warning = 25;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("valid"));
+    state.set_lens(1);
+    let mut snap = SimCollector::new(7).collect().expect("sim");
+    snap.memory.psi = None;
+    snap.memory.pressure_pct = Percent::new(30.0);
+    snap.processes.clear();
+    let gpus = std::mem::take(&mut snap.gpus);
+    state.push_local_snapshot(snap.clone());
+    snap.gpus = gpus;
+    snap.timestamp_ms += 1000;
+    snap.memory.pressure_pct = Percent::new(10.0);
+    state.push_local_snapshot(snap.clone());
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert!(!state.has_pressure_spike());
+    snap.timestamp_ms += 1000;
+    snap.memory.pressure_pct = Percent::new(30.0);
+    state.push_local_snapshot(snap.clone());
+    snap.gpus.clear();
+    snap.timestamp_ms += 1000;
+    state.push_local_snapshot(snap);
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(state.has_pressure_spike());
+    state.jump_to_peak_spike();
+    assert_eq!(state.active_index(), Some(2));
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert_eq!(
+        state.active_view().evaluated.expect("scrub").health,
+        HealthState::Pressured
+    );
 }

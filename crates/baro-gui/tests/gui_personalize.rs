@@ -1,0 +1,220 @@
+//! Drives the appearance and motion panel through real clicks and keys.
+
+use baro_gui::personalize::{
+    AppearanceChoice, CursorEffect, LightTheme, MotionStyle, Personalization,
+};
+use baro_gui::state::GuiState;
+use baro_gui::theme::{Density, GuiThemeMode};
+use baro_gui::view::{
+    BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
+};
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 40);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: std::time::Instant::now(),
+    };
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(size(px(1280.0), px(1000.0)), |window, cx| {
+        BaroGuiView::new(state, source, window, cx)
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    Ok((view, vcx))
+}
+
+/// Clicks a rendered element; false when the selector is not on screen.
+fn click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
+    let Some(bounds) = vcx.debug_bounds(selector) else {
+        return false;
+    };
+    vcx.simulate_click(bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    true
+}
+
+#[test]
+fn toolbar_is_compact_and_appearance_panel_applies_and_saves_choices() {
+    let dir = std::env::temp_dir().join(format!("baro-gui-prefs-{}", std::process::id()));
+    let path = dir.join("gui-preferences");
+    let (view, mut vcx) = open_view().expect("demo view");
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| gui.set_preferences_path(Some(set_path), false));
+    });
+
+    for gone in ["toggle-density-btn", "toggle-theme-btn", "toggle-hud-btn"] {
+        assert!(vcx.debug_bounds(gone).is_none(), "{gone} left the toolbar");
+    }
+    assert!(vcx.debug_bounds("open-palette-btn").is_some());
+
+    assert!(click(&mut vcx, "open-prefs-btn"), "open-prefs-btn");
+    assert!(vcx.debug_bounds("baro-prefs-modal").is_some());
+
+    assert!(
+        click(&mut vcx, "prefs-density-compact"),
+        "prefs-density-compact"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.density),
+        Density::Compact
+    );
+
+    assert!(
+        click(&mut vcx, "prefs-appearance-light"),
+        "prefs-appearance-light"
+    );
+    assert!(
+        click(&mut vcx, "prefs-light-daylight"),
+        "prefs-light-daylight"
+    );
+    let (mode, prefs) = vcx.read_entity(&view, |v, _| (v.state.theme_mode, v.personalization()));
+    assert_eq!(mode, GuiThemeMode::Daylight);
+    assert_eq!(prefs.appearance, AppearanceChoice::Light);
+    assert_eq!(prefs.light_theme, LightTheme::Daylight);
+
+    assert!(click(&mut vcx, "prefs-glass"), "prefs-glass");
+    assert!(!vcx.read_entity(&view, |v, _| v.personalization().glass));
+
+    // Turning motion off disables the cursor effect choice.
+    assert!(click(&mut vcx, "prefs-motion-off"), "prefs-motion-off");
+    assert!(
+        click(&mut vcx, "prefs-effect-ripple"),
+        "prefs-effect-ripple"
+    );
+    let prefs = vcx.read_entity(&view, |v, _| v.personalization());
+    assert_eq!(prefs.motion, MotionStyle::Off);
+    assert_eq!(prefs.cursor_effect, CursorEffect::Wake);
+
+    assert_eq!(
+        Personalization::load(&path),
+        prefs,
+        "every change is saved locally"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    assert!(vcx.debug_bounds("baro-prefs-modal").is_none());
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn changing_motion_after_using_shortcuts_keeps_the_current_theme_and_density() {
+    let (view, mut vcx) = open_view().expect("open demo window");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), None, false);
+        });
+    });
+    vcx.simulate_keystrokes("d t");
+    vcx.run_until_parked();
+    let chosen = vcx.read_entity(&view, |gui, _| (gui.state.theme_mode, gui.state.density));
+    assert_ne!(chosen.0, GuiThemeMode::Native);
+    assert_eq!(chosen.1, Density::Compact);
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(click(&mut vcx, "prefs-motion-off"));
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| (gui.state.theme_mode, gui.state.density)),
+        chosen
+    );
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+}
+
+#[test]
+fn short_lens_lists_still_fill_the_sidebar_and_offer_an_in_place_preview() {
+    let (view, mut vcx) = open_view().expect("open demo");
+    let rail = vcx.debug_bounds("baro-left-rail").expect("sidebar");
+    assert!(rail.bottom() >= px(999.0), "{rail:?}");
+    assert!(click(&mut vcx, "rail-preview"));
+    assert!(vcx.read_entity(&view, |gui, _| matches!(
+        gui.state.panel,
+        Some(baro_gui::state::Panel::Lenses { .. })
+    )));
+    vcx.simulate_keystrokes("down escape");
+    assert!(vcx.read_entity(&view, |gui, _| gui.state.panel.is_none()));
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+}
+
+#[test]
+fn getting_started_exposes_accessible_commands_and_a_safe_example() -> gpui::Result<()> {
+    let (view, mut cx) = open_view()?;
+    cx.simulate_accessibility_activation();
+    cx.dispatch_action(baro_gui::actions::GettingStarted);
+    cx.run_until_parked();
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(
+        tree.contains("Getting started") && tree.contains("Show an example stall"),
+        "{tree}"
+    );
+    cx.simulate_keystrokes("e");
+    let example = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(
+        example.contains("Example stall") && example.contains("train_eval.py"),
+        "{example}"
+    );
+    view.read_with(&cx, |gui, _| {
+        assert!(!gui.state.is_scrubbed());
+        assert_eq!(gui.state.pinned_time(), None);
+        assert!(gui.state.changes().is_none());
+    });
+    cx.simulate_keystrokes("escape v");
+    let preview = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(preview.contains("Preview lenses"), "{preview}");
+    Ok(())
+}
+
+#[test]
+fn appearance_allows_keyboard_selection_and_returns_focus_to_workspace() -> gpui::Result<()> {
+    let (view, mut cx) = open_view()?;
+    cx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    cx.simulate_keystrokes("tab tab enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter")?,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&cx, |gui, _| gui.personalization().motion),
+        MotionStyle::Natural
+    );
+    cx.simulate_keystrokes("escape v down enter");
+    assert_eq!(view.read_with(&cx, |gui, _| gui.state.lens), 1);
+    Ok(())
+}
+
+#[test]
+fn manage_opens_from_toolbar_and_keeps_drafts_out_of_the_workspace() -> gpui::Result<()> {
+    let (view, mut cx) = open_view()?;
+    cx.simulate_accessibility_activation();
+    assert!(click(&mut cx, "manage-btn"));
+    assert!(click(&mut cx, "management-New"));
+    cx.simulate_keystrokes("z enter");
+    assert!(cx.debug_bounds("management-Save").is_some());
+    cx.simulate_keystrokes("escape escape tab");
+    assert!(click(&mut cx, "management-New"));
+    cx.simulate_keystrokes("a tab enter");
+    let tree = cx
+        .update(|w, _| w.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(tree.contains("Add host"), "{tree}");
+    cx.simulate_keystrokes("escape escape");
+    assert!(cx.debug_bounds("baro-management").is_none());
+    assert_eq!(cx.read_entity(&view, |gui, _| gui.state.lens), 0);
+    Ok(())
+}

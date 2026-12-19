@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Baro
+Comment=Inspect system and workload activity
+Exec=baro-gui
+Icon=baro
+Terminal=false
+Categories=System;Monitor;

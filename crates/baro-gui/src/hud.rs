@@ -194,7 +194,9 @@ pub struct HudReadout {
 #[must_use]
 pub fn build_hud_readout(view: &ActiveGuiView<'_>) -> HudReadout {
     let peer_state = match view.peer_status {
-        PeerStatus::Local | PeerStatus::Connected { .. } => HudPeerState::Live,
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+            HudPeerState::Live
+        }
         PeerStatus::Connecting => HudPeerState::Connecting,
         PeerStatus::Reconnecting { .. } => HudPeerState::Reconnecting,
     };
