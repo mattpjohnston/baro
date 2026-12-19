@@ -78,6 +78,7 @@ jobs:
           fi
           cargo build --workspace --release --locked
       - name: Package and smoke test
+        timeout-minutes: 5
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then

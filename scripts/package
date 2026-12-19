@@ -26,7 +26,7 @@ PROGRAMS = ("baro-gui", "baro", "barod")
 
 
 def output(*args: str | Path) -> str:
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=120).strip()
 
 
 def digest(path: Path) -> str:
@@ -64,15 +64,19 @@ def smoke(root: Path, runtime: Path) -> None:
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
 
-    def run(name: str, *args: str) -> str:
-        return subprocess.check_output(
+    def run(name: str, *args: str, capture: bool = True) -> str:
+        print("Checking", name, *args, flush=True)
+        result = subprocess.run(
             [tools / (name + SUFFIX), *args],
             cwd=runtime,
             env=env,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else None,
+            check=True,
             timeout=30,
             encoding="utf-8",
-        ).strip()
+        )
+        return result.stdout.strip() if capture else ""
 
     versions = {name: run(name, "--version") for name in PROGRAMS}
     version = versions["baro"].removeprefix("baro ")
@@ -86,7 +90,8 @@ def smoke(root: Path, runtime: Path) -> None:
         raise SystemExit("Missing snapshot host")
     pid_file = runtime / "baro/barod.pid"
     try:
-        print(run("baro", "server", "start"))
+        # A long-lived Windows child can keep a captured stdout pipe open.
+        run("baro", "server", "start", capture=False)
         # Windows shares a loopback port. Never stop a pre-existing daemon.
         if not pid_file.is_file():
             raise SystemExit("Expected a new bundled daemon")
@@ -106,7 +111,7 @@ def smoke(root: Path, runtime: Path) -> None:
         )
         if edited["active"]["tick_ms"] != 1000 or not edited["restart_required"]:
             raise SystemExit("Saving settings changed the live daemon")
-        run("baro", "server", "restart", "--json")
+        run("baro", "server", "restart", "--json", capture=False)
         report = json.loads(run("baro", "server", "config", "show", "--json"))
         active = report["active"]
         if active != report["saved"] or (
@@ -208,6 +213,7 @@ def main() -> None:
 
         unpacked = base / "test extraction"
         if MAC:
+            unpacked.mkdir()
             archive = stage.with_suffix(".dmg")
             # Older macOS runners lack the diskutil image subcommands.
             modern = (
