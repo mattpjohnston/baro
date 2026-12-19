@@ -24,6 +24,26 @@ pub fn release_startup_memory() {
     unsafe { malloc_trim(0) };
 }
 
+/// Explorer launches the desktop app without a console for startup diagnostics.
+#[cfg(windows)]
+pub fn show_startup_error(message: &str) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+
+    if std::io::stderr().as_raw_handle().is_null() {
+        // SAFETY: Both strings live through the synchronous call and no parent window exists yet.
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Baro could not start"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 /// Records startup display environment variables before GPUI consumes single-use sockets.
 pub(crate) fn record_startup_display_env() {
     #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -770,7 +771,22 @@ fn open_initial_main_window(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let matches = Cli::command().get_matches();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        baro_gui::show_startup_error(&error.to_string());
+    }
+    result
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| {
+        #[cfg(windows)]
+        if error.use_stderr() {
+            baro_gui::show_startup_error(&error.to_string());
+        }
+        error.exit()
+    });
     let cli = Cli::from_arg_matches(&matches)?;
     let mut prefs = Personalization::default_path()
         .as_deref()

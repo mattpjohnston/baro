@@ -21,3 +21,6 @@ pub fn init_overlay_platform_env() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use overlay_sys::release_startup_memory;
+
+#[cfg(windows)]
+pub use overlay_sys::show_startup_error;

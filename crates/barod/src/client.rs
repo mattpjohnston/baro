@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
@@ -264,7 +268,7 @@ fn connect_single(
 ) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
-        Endpoint::Tcp { host, port } => connect_tcp(host, *port),
+        Endpoint::Tcp { host, port } => connect_tcp(host, *port, CONNECT_TIMEOUT),
         Endpoint::Ssh {
             target,
             port,
@@ -273,7 +277,7 @@ fn connect_single(
     }
 }
 
-fn connect_tcp(host: &str, port: u16) -> io::Result<(BarodStream, String)> {
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStream, String)> {
     let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -283,7 +287,7 @@ fn connect_tcp(host: &str, port: u16) -> io::Result<(BarodStream, String)> {
     }
     let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => return Ok((BarodStream::Tcp(stream), String::from("tcp"))),
             Err(err) => last_err = err,
         }
@@ -366,6 +370,8 @@ fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
 #[allow(clippy::disallowed_types)]
 fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) -> io::Result<Child> {
     let mut cmd = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
@@ -390,7 +396,10 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
     // The detached child cannot report a malformed configuration to the caller.
     crate::settings::load(&crate::settings::default_path())?;
-    std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
         .arg("--socket")
         .arg(socket_path)
         .stdin(Stdio::null())
@@ -404,6 +413,7 @@ fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Chil
 #[expect(clippy::disallowed_types)]
 fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
     let status = std::process::Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/FI", "IMAGENAME eq barod.exe", "/PID"])
         .arg(pid.get().to_string())
         .arg("/F")
@@ -1460,66 +1470,44 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
     }
 }
 
-fn run_local_collector_worker(
-    host_idx: usize,
+fn collect_until_retry(
+    ctx: &StreamCtx<'_>,
+    collector: &mut Option<NativeCollector>,
+    last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
     status: &PeerStatus,
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
+    backoff_ms: u64,
 ) {
-    let mut native = NativeCollector::new();
-    if let Ok(first) = native.collect()
-        && tx
-            .send(PeerUpdate::Tick {
-                host_idx,
-                snapshot: Box::new(first),
-                status: status.clone(),
-            })
-            .is_err()
+    let mut first = collector.is_none();
+    let native = collector.get_or_insert_with(NativeCollector::new);
+    let start = Instant::now();
+    while !ctx.shutdown.load(Ordering::Acquire)
+        && start.elapsed() < Duration::from_millis(backoff_ms)
     {
-        return;
-    }
-
-    // Short first wait (150ms) gives TUI immediate live CPU/disk/net deltas on startup.
-    let mut first_wait = true;
-    while !shutdown.load(Ordering::Acquire) {
-        let dur = if first_wait {
-            first_wait = false;
-            Duration::from_millis(150)
-        } else {
-            Duration::from_millis(tick_ms.max(100))
+        let update = match native.collect() {
+            Ok(snapshot) => {
+                // The daemon may still be behind these samples. Subscribe live without replaying older history.
+                *last_seen_ts = Some(u64::MAX);
+                PeerUpdate::Tick {
+                    host_idx: ctx.host_idx,
+                    snapshot: Box::new(snapshot),
+                    status: status.clone(),
+                }
+            }
+            Err(err) => PeerUpdate::Status {
+                host_idx: ctx.host_idx,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(err.to_string()),
+                },
+            },
         };
-        sleep_with_stop(dur, shutdown);
-        if shutdown.load(Ordering::Acquire) {
-            break;
+        if ctx.tx.send(update).is_err() {
+            return;
         }
-        match native.collect() {
-            Ok(snap) => {
-                if tx
-                    .send(PeerUpdate::Tick {
-                        host_idx,
-                        snapshot: Box::new(snap),
-                        status: status.clone(),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(err) => {
-                if tx
-                    .send(PeerUpdate::Status {
-                        host_idx,
-                        status: PeerStatus::Reconnecting {
-                            last_error: Some(err.to_string()),
-                        },
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
+        // A short first interval gives CPU, disk and network counters a second sample.
+        let wait = if first { 150 } else { tick_ms.max(100) };
+        first = false;
+        sleep_with_stop(Duration::from_millis(wait), ctx.shutdown);
     }
 }
 
@@ -1547,6 +1535,7 @@ fn run_remote_worker(
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
     let mut ever_connected = false;
+    let mut collector = None;
     let ctx = StreamCtx {
         host_idx,
         tx,
@@ -1556,14 +1545,19 @@ fn run_remote_worker(
 
     while !shutdown.load(Ordering::Acquire) {
         let mut last_err = String::from("no endpoints configured");
-        let mut handshaked = false;
 
         for ep in endpoints {
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
             let t0 = Instant::now();
-            let (mut stream, transport) = match connect_single(ep, Some(children), Some(shutdown)) {
+            let connection = match ep {
+                Endpoint::Tcp { host, port } if collector.is_some() => {
+                    connect_tcp(host, *port, STREAM_READ_TIMEOUT)
+                }
+                _ => connect_single(ep, Some(children), Some(shutdown)),
+            };
+            let (mut stream, transport) = match connection {
                 Ok(pair) => pair,
                 Err(err) => {
                     last_err = format!("{ep}: {err}");
@@ -1580,14 +1574,14 @@ fn run_remote_worker(
                 t0,
                 &mut last_seen_ts,
                 &mut backoff_ms,
+                &mut collector,
             ) {
                 StreamOutcome::ChannelClosed => return,
                 StreamOutcome::HandshakeFailed(err) => {
                     last_err = format!("{ep}: {err}");
                 }
                 StreamOutcome::Disconnected(err) => {
-                    handshaked = true;
-                    ever_connected = true;
+                    ever_connected = collector.is_none();
                     last_err = format!("{ep}: {err}");
                     break;
                 }
@@ -1597,26 +1591,29 @@ fn run_remote_worker(
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        if !ever_connected
-            && !handshaked
-            && let Some((tick_ms, status)) = local_fallback
-        {
-            run_local_collector_worker(host_idx, tick_ms, status, tx, shutdown);
-            return;
+        if !ever_connected && let Some((tick_ms, status)) = local_fallback {
+            collect_until_retry(
+                &ctx,
+                &mut collector,
+                &mut last_seen_ts,
+                tick_ms,
+                status,
+                backoff_ms,
+            );
+        } else {
+            if tx
+                .send(PeerUpdate::Status {
+                    host_idx,
+                    status: PeerStatus::Reconnecting {
+                        last_error: Some(last_err),
+                    },
+                })
+                .is_err()
+            {
+                return;
+            }
+            sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
         }
-
-        if tx
-            .send(PeerUpdate::Status {
-                host_idx,
-                status: PeerStatus::Reconnecting {
-                    last_error: Some(last_err),
-                },
-            })
-            .is_err()
-        {
-            return;
-        }
-        sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
         backoff_ms = (backoff_ms * 2).min(5_000);
     }
 }
@@ -1628,6 +1625,7 @@ fn stream_endpoint(
     connect_started: Instant,
     last_seen_ts: &mut Option<u64>,
     backoff_ms: &mut u64,
+    collector: &mut Option<NativeCollector>,
 ) -> StreamOutcome {
     if let Err(err) = write_frame(
         stream,
@@ -1639,11 +1637,14 @@ fn stream_endpoint(
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
-    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown) {
+    // Bound retries between fallback samples. A live-only subscription has no history to download.
+    let retry_deadline = collector
+        .is_some()
+        .then(|| Instant::now() + STREAM_READ_TIMEOUT);
+    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown, retry_deadline) {
         Ok(ms) => ms,
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
-    *backoff_ms = 500;
 
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
     let status = if ctx.is_local {
@@ -1659,11 +1660,11 @@ fn stream_endpoint(
     let mut batch = Vec::new();
     let mut batch_last_ts = *last_seen_ts;
     loop {
-        let bf_deadline = Instant::now().checked_add(MID_FRAME_TIMEOUT);
+        let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
         match read_msg_with_deadline(stream, ctx.shutdown, bf_deadline) {
-            Err(err) => return StreamOutcome::Disconnected(err),
+            Err(err) => return StreamOutcome::HandshakeFailed(err),
             Ok(None) => {
-                return StreamOutcome::Disconnected(CollectError::Io(String::from(
+                return StreamOutcome::HandshakeFailed(CollectError::Io(String::from(
                     "peer disconnected during backfill",
                 )));
             }
@@ -1683,7 +1684,7 @@ fn stream_endpoint(
                             }
                         }
                         Err(err) => {
-                            return StreamOutcome::Disconnected(CollectError::Parse(
+                            return StreamOutcome::HandshakeFailed(CollectError::Parse(
                                 err.to_string(),
                             ));
                         }
@@ -1694,10 +1695,10 @@ fn stream_endpoint(
                 }
             }
             Ok(Some(ServerMessage::Error { message })) => {
-                return StreamOutcome::Disconnected(CollectError::Io(message));
+                return StreamOutcome::HandshakeFailed(CollectError::Io(message));
             }
             Ok(Some(_)) => {
-                return StreamOutcome::Disconnected(CollectError::Parse(String::from(
+                return StreamOutcome::HandshakeFailed(CollectError::Parse(String::from(
                     "expected backfill batch",
                 )));
             }
@@ -1715,9 +1716,18 @@ fn stream_endpoint(
     {
         return StreamOutcome::ChannelClosed;
     }
+    *backoff_ms = 500;
     *last_seen_ts = batch_last_ts;
 
-    stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts, tick_ms)
+    stream_live_ticks(
+        ctx,
+        stream,
+        &status,
+        &mut decoder,
+        last_seen_ts,
+        tick_ms,
+        collector,
+    )
 }
 
 fn live_idle_timeout_for(tick_ms: u64) -> Duration {
@@ -1735,6 +1745,7 @@ fn stream_live_ticks(
     decoder: &mut DeltaDecoder,
     last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
+    collector: &mut Option<NativeCollector>,
 ) -> StreamOutcome {
     let live_idle_timeout = live_idle_timeout_for(tick_ms);
     while !ctx.shutdown.load(Ordering::Acquire) {
@@ -1756,6 +1767,8 @@ fn stream_live_ticks(
                         return StreamOutcome::Disconnected(CollectError::Parse(e.to_string()));
                     }
                 };
+                // An empty backfill alone does not establish that the daemon is sampling.
+                *collector = None;
                 *last_seen_ts = Some(snap.timestamp_ms);
                 if ctx
                     .tx
@@ -1784,8 +1797,9 @@ fn stream_live_ticks(
 fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
+    retry_deadline: Option<Instant>,
 ) -> Result<u64, CollectError> {
-    let deadline = Instant::now().checked_add(HANDSHAKE_TIMEOUT);
+    let deadline = retry_deadline.or_else(|| Instant::now().checked_add(HANDSHAKE_TIMEOUT));
     let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };

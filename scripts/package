@@ -36,7 +36,10 @@ def digest(path: Path) -> str:
 
 def dependencies(binary: Path) -> str:
     if WINDOWS:
-        imports = output("llvm-readobj", "--coff-imports", binary)
+        imports = output("llvm-readobj", "--file-headers", "--coff-imports", binary)
+        subsystem = "GUI" if binary.name == "baro-gui.exe" else "CUI"
+        if f"Subsystem: IMAGE_SUBSYSTEM_WINDOWS_{subsystem} " not in imports:
+            raise SystemExit(f"Unexpected Windows subsystem for {binary}")
         libraries = re.findall(r"Name: (.+\.dll)", imports, re.IGNORECASE)
         if not libraries or any(
             name.lower().startswith(("vcruntime", "msvcp", "concrt"))

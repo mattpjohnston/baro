@@ -29,6 +29,92 @@ fn unique_sock_path(tag: &str) -> PathBuf {
         .join("b.sock")
 }
 
+#[test]
+fn local_collection_switches_to_a_late_daemon_without_restarting_the_client()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_late_daemon(false)
+}
+
+#[test]
+fn local_collection_resumes_if_a_late_daemon_leaves_before_its_first_tick()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_late_daemon(true)
+}
+
+fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let manager = MultiHostManager::start(vec![PeerSpec::LocalDaemonOrFallback {
+        label: HostId::localhost(),
+        socket_path: PathBuf::new(),
+        tcp_fallback: Some(format!("tcp://{address}")),
+        autostart: false,
+        tick_ms: 100,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let last_sample = loop {
+        if let Some(ts) = manager
+            .drain_updates()
+            .into_iter()
+            .find_map(|update| match update {
+                PeerUpdate::Tick { snapshot, .. } => Some(snapshot.timestamp_ms),
+                _ => None,
+            })
+        {
+            break ts;
+        }
+        assert!(Instant::now() < deadline, "missing local telemetry");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut collector = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut frame = collector.collect()?;
+    frame.timestamp_ms = last_sample;
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            preseed: vec![frame],
+            tick_ms: if disconnect_before_tick { 60_000 } else { 100 },
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (_, listener) = server.serve_tcp(&address.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut backfilled = false;
+    let mut live = false;
+    while Instant::now() < deadline && !live {
+        for update in manager.drain_updates() {
+            match update {
+                PeerUpdate::Backfill { frames, .. } => {
+                    assert!(
+                        frames.is_empty(),
+                        "replayed history from before the handover"
+                    );
+                    backfilled = true;
+                    if disconnect_before_tick {
+                        server.shutdown();
+                    }
+                }
+                PeerUpdate::Tick { snapshot, .. } if backfilled => {
+                    if disconnect_before_tick {
+                        assert!(snapshot.timestamp_ms > last_sample);
+                    } else {
+                        assert_eq!(snapshot.host.id.as_str(), "linux-ml");
+                    }
+                    live = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(manager);
+    server.shutdown();
+    listener.join().map_err(|_| "listener thread panicked")?;
+    assert!(backfilled, "client never subscribed to the daemon");
+    assert!(live, "missing live telemetry after handover");
+    Ok(())
+}
+
 fn spawn_sim_tcp_server_with_batch(
     scenario: SimScenario,
     seed: u64,
