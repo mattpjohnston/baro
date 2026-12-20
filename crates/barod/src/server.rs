@@ -623,7 +623,10 @@ fn send_hello_and_backfill<W: Write>(
     )?;
 
     let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
-    let encoded_frames = encoder.encode_batch(&backfill_snaps);
+    let encoded_frames = backfill_snaps
+        .into_iter()
+        .map(|snapshot| encoder.encode(&snapshot))
+        .collect();
     let batches = chunk_backfill_frames(encoded_frames, shared.max_backfill_batch_bytes)?;
     let last_idx = batches.len().saturating_sub(1);
     for (idx, frames) in batches.into_iter().enumerate() {
@@ -648,7 +651,7 @@ fn stream_subscription<W: Write>(
         send_hello_and_backfill(writer, shared, since_ts_ms, &mut encoder)?;
 
     while !shared.shutdown.load(Ordering::Acquire) {
-        let next_batch: Vec<SystemSnapshot> = {
+        let next_batch = {
             let mut guard = match shared.state.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),

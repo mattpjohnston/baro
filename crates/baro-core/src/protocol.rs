@@ -236,11 +236,6 @@ impl DeltaEncoder {
         }))
     }
 
-    /// Encodes a chronological batch of backfill snapshots sharing encoder state.
-    pub fn encode_batch(&mut self, snaps: &[SystemSnapshot]) -> Vec<StreamFrame> {
-        snaps.iter().map(|snap| self.encode(snap)).collect()
-    }
-
     fn reset_from_snapshot(&mut self, snap: &SystemSnapshot) {
         self.last_host_identity = Some((
             snap.host.id.clone(),

@@ -1023,7 +1023,10 @@ fn protocol_edge_errors_and_chunked_backfill() {
 
     // H2: chunk_backfill_frames splits large batches into multiple frames while preserving order.
     let mut batch_enc = DeltaEncoder::new();
-    let encoded_batch = batch_enc.encode_batch(&sim_frames);
+    let encoded_batch = sim_frames
+        .iter()
+        .map(|snap| batch_enc.encode(snap))
+        .collect();
     let empty_chunks = chunk_backfill_frames(Vec::new(), 1024).expect("empty chunk");
     assert_eq!(empty_chunks.len(), 1);
     let multi_chunks = chunk_backfill_frames(encoded_batch, 1024).expect("split chunks");
@@ -1265,6 +1268,61 @@ fn make_many_proc_snapshot() -> baro_core::types::SystemSnapshot {
         });
     }
     base
+}
+
+#[test]
+fn backfill_preserves_the_requested_samples_during_compaction_and_rollover() {
+    let mut store = HistoryStore::new(NonZeroUsize::new(2).expect("capacity"));
+    let mut first = make_many_proc_snapshot();
+    first.timestamp_ms = 1;
+    store.push(first.clone());
+    let mut second = first.clone();
+    second.timestamp_ms = 2;
+    store.push(second.clone());
+    let pending = store.backfill_since(None);
+
+    store.compact_aged_processes(1, AGED_COMPACT_MAX_PROCESSES, None);
+    assert!(store.get(0).expect("aged").compacted_omitted_procs > 0);
+    let mut last = second.clone();
+    last.timestamp_ms = u64::MAX;
+    store.push(last.clone());
+    let tail = store.backfill_since(Some(second.timestamp_ms));
+
+    let mut replacement = last.clone();
+    replacement.processes.clear();
+    store.push(replacement.clone());
+
+    assert_eq!(store.latest(), Some(&replacement));
+    assert_eq!(store.get(0), Some(&second));
+    assert_eq!(pending.len(), 2);
+    assert_eq!(**pending.first().expect("first sample"), first);
+    assert_eq!(**pending.last().expect("second sample"), second);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(**tail.first().expect("original last sample"), last);
+}
+
+#[test]
+fn compact_history_keeps_process_details_in_source_order_and_counts_each_omission_once() {
+    let mut snapshot = make_many_proc_snapshot();
+    snapshot.processes.reverse();
+    snapshot.compacted_omitted_procs = 7;
+    let original = snapshot.processes.clone();
+
+    compact_snapshot_processes(&mut snapshot, AGED_COMPACT_MAX_PROCESSES);
+
+    let kept = &snapshot.processes;
+    assert!(!kept.is_empty() && kept.len() < original.len());
+    let mut source = original.iter();
+    for process in kept {
+        assert_eq!(source.find(|row| row.pid == process.pid), Some(process));
+    }
+    assert_eq!(
+        snapshot.compacted_omitted_procs as usize,
+        7 + original.len() - kept.len()
+    );
+    let once = snapshot.clone();
+    compact_snapshot_processes(&mut snapshot, AGED_COMPACT_MAX_PROCESSES);
+    assert_eq!(snapshot, once);
 }
 
 #[test]
