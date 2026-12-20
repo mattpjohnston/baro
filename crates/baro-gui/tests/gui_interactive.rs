@@ -278,6 +278,39 @@ fn hover_freeze_locks_unfreezes_and_resets_when_switching_to_empty_host() {
 }
 
 #[test]
+fn text_size_shortcuts_scale_measurements_and_keep_settings_usable() -> gpui::Result<()> {
+    let (_, mut cx) = open_demo_view(size(px(1280.), px(820.)), 30)?;
+    let initial = cx.debug_bounds("baro-ribbon-label").expect("metric");
+    cx.simulate_keystrokes("ctrl-= ctrl-= ctrl-= ctrl-=");
+    cx.run_until_parked();
+    let large = cx.debug_bounds("baro-ribbon-label").expect("larger metric");
+    assert!(large.size.width > initial.size.width);
+    cx.simulate_keystrokes("ctrl-= ctrl-= ctrl-= ctrl-= ctrl-=");
+    cx.run_until_parked();
+    let maximum = cx
+        .debug_bounds("baro-ribbon-label")
+        .expect("largest metric");
+    assert!(maximum.size.width > large.size.width);
+    cx.simulate_keystrokes("ctrl--");
+    cx.run_until_parked();
+    let smaller = cx
+        .debug_bounds("baro-ribbon-label")
+        .expect("smaller metric");
+    assert!(smaller.size.width < maximum.size.width);
+    cx.simulate_keystrokes("ctrl-=");
+    cx.simulate_keystrokes("ctrl-, tab backspace");
+    cx.run_until_parked();
+    let field = cx.debug_bounds("settings-history-field").expect("history");
+    let dialog = cx.debug_bounds("baro-settings-dialog").expect("dialog");
+    assert!(dialog.contains(&field.center()));
+    cx.simulate_keystrokes("escape ctrl-0");
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("baro-ribbon-label"), Some(initial));
+    cleanup_window(cx);
+    Ok(())
+}
+
+#[test]
 fn keyboard_search_returns_to_its_button_after_about_and_settings() -> gpui::Result<()> {
     let (view, mut cx) = open_demo_view(size(px(1280.), px(820.)), 30)?;
     let activate = |cx: &mut VisualTestContext| -> gpui::Result<()> {

@@ -443,7 +443,7 @@ impl Render for QuickGlanceView {
         };
 
         let (pal, chrome, model) = main.read_with(cx, |gui, _| {
-            let pal = gui.state.resolved_palette();
+            let pal = gui.palette();
             let chrome = gui.state.platform_chrome();
             let model = build_quick_glance_model(&gui.state, gui.is_hud_active());
             (pal, chrome, model)

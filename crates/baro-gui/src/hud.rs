@@ -712,7 +712,7 @@ impl Render for HudOverlayView {
         };
 
         let (pal, readout, theme_tag, hud_radius) = main_entity.read_with(cx, |main, _| {
-            let pal = main.state.resolved_palette();
+            let pal = main.palette();
             let active = main.state.active_view();
             let theme_tag = main.state.effective_theme_tag();
             let hud_radius = px(main.state.platform_chrome().hud_radius_px);

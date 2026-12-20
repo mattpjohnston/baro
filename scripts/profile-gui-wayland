@@ -137,6 +137,33 @@ check_controls() {
 }
 exited() { ! kill -0 "$app" 2>/dev/null; }
 
+if $accessibility; then
+    index=0
+    for binary in "$@"; do
+        index=$((index+1))
+        # Relaunch on the same seat after closing with a second virtual
+        # keyboard. Sway can send modifiers before the new client's keymap.
+        wtype -s 120000 &
+        keyboard=$!
+        for launch in 1 2; do
+            prefix="keyboard-$index-$launch"
+            WAYLAND_DEBUG=client "$binary" --no-tray --demo-multi-host --host linux-ml --tick-ms 60000 \
+                >"$out/$prefix.log" 2>&1 &
+            app=$!
+            wait_until window_count 1
+            sleep .5
+            check_controls visible
+            wtype -s 150 -M ctrl -k w -m ctrl
+            wait_until exited
+            wait "$app"
+            app=
+        done
+        kill "$keyboard"
+        wait "$keyboard" || [[ $? == 143 ]]
+        keyboard=
+    done
+fi
+
 echo 'build/run state RSS_KiB PSS_KiB anonymous_KiB'
 for ((run=1; run<=runs; run++)); do
     index=0
@@ -219,18 +246,18 @@ for ((run=1; run<=runs; run++)); do
                 keyboard=$!
                 check_controls reopened
                 wtype -M ctrl -k comma -m ctrl
-                check_controls settings --settings --focus 'Sampling interval' --description 'Draft 1000 ms'
+                check_controls settings --settings --focus 'Sampling interval · 1000 ms'
                 wtype -k Tab
-                check_controls history-field --settings --focus 'History capacity' --description 'Draft 900 frames'
+                check_controls history-field --settings --focus 'History capacity · 900 frames'
                 wtype -k BackSpace
-                check_controls edited --settings --focus 'History capacity' --description 'Draft 90 frames'
+                check_controls edited --settings --focus 'History capacity · 90 frames' --description 'saved 900 · active 900'
                 wtype -k Escape -s 200 -k Tab -s 100 -k Tab -s 100 -k Tab
                 check_controls search --focus 'Search  Ctrl+K'
                 wtype -k Return -s 200 about
                 check_controls palette --dialog 'Command palette' --focus 'About Baro'
                 wtype -k Return
                 version=$("$binary" --version)
-                check_controls about --dialog 'About Baro' --focus 'About Baro' --description "Version ${version#baro-gui }"
+                check_controls about --dialog 'About Baro' --focus 'About Baro' --version "${version#baro-gui }"
                 wtype -k Escape
                 check_controls dismissed --focus 'Search  Ctrl+K'
                 kill "$keyboard"

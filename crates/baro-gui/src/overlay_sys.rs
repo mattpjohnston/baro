@@ -952,12 +952,12 @@ pub(crate) fn sync_windows_caption_appearance(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn prefers_reduced_motion() -> bool {
+pub(crate) fn prefers_reduced_motion(_previous: bool) -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn prefers_reduced_motion() -> bool {
+pub(crate) fn prefers_reduced_motion(previous: bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
@@ -971,37 +971,81 @@ pub(crate) fn prefers_reduced_motion() -> bool {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
         )
     };
-    result.is_ok() && enabled == 0
+    result.map_or(previous, |()| enabled == 0)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DisplayPreferences {
+    pub high_contrast: bool,
+    pub text_scale: f32,
+}
+
+impl Default for DisplayPreferences {
+    fn default() -> Self {
+        Self {
+            high_contrast: false,
+            text_scale: 1.,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn display_preferences(previous: DisplayPreferences) -> DisplayPreferences {
+    use windows::UI::ViewManagement::{AccessibilitySettings, UISettings};
+    DisplayPreferences {
+        high_contrast: AccessibilitySettings::new()
+            .and_then(|s| s.HighContrast())
+            .unwrap_or(previous.high_contrast),
+        text_scale: UISettings::new()
+            .and_then(|s| s.TextScaleFactor())
+            .unwrap_or(f64::from(previous.text_scale)) as f32,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn display_preferences(previous: DisplayPreferences) -> DisplayPreferences {
+    DisplayPreferences {
+        #[cfg(target_os = "macos")]
+        high_contrast: objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .accessibilityDisplayShouldIncreaseContrast(),
+        #[cfg(target_os = "linux")]
+        high_contrast: portal_setting::<u32>("org.freedesktop.appearance", "contrast")
+            .map_or(previous.high_contrast, |value| value == 1),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        high_contrast: false,
+        ..previous
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn prefers_reduced_motion() -> bool {
+pub(crate) fn prefers_reduced_motion(previous: bool) -> bool {
+    portal_setting::<bool>("org.gnome.desktop.interface", "enable-animations")
+        .map_or(previous, |enabled| !enabled)
+}
+
+#[cfg(target_os = "linux")]
+fn portal_setting<T: TryFrom<zbus::zvariant::OwnedValue>>(namespace: &str, key: &str) -> Option<T> {
     use zbus::blocking::connection::Builder;
     use zbus::zvariant::OwnedValue;
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        return false;
-    }
-    let Ok(bus) = Builder::session().and_then(|builder| {
-        builder
-            .method_timeout(std::time::Duration::from_millis(50))
-            .build()
-    }) else {
-        return false;
-    };
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+    let bus = Builder::session()
+        .ok()?
+        .method_timeout(std::time::Duration::from_millis(50))
+        .build()
+        .ok()?;
     bus.call_method(
         Some("org.freedesktop.portal.Desktop"),
         "/org/freedesktop/portal/desktop",
         Some("org.freedesktop.portal.Settings"),
         "ReadOne",
-        &("org.gnome.desktop.interface", "enable-animations"),
+        &(namespace, key),
     )
     .ok()
     .and_then(|msg| msg.body().deserialize::<OwnedValue>().ok())
-    .and_then(|value| bool::try_from(value).ok())
-        == Some(false)
+    .and_then(|value| T::try_from(value).ok())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub(crate) fn prefers_reduced_motion() -> bool {
+pub(crate) fn prefers_reduced_motion(_previous: bool) -> bool {
     false
 }

@@ -468,7 +468,8 @@ fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::A
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: init_bg,
             titlebar: Some(main_window_titlebar_options(target_os)),
-            focus: true,
+            show: !cfg!(target_os = "macos"),
+            focus: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
@@ -770,7 +771,8 @@ fn open_initial_main_window(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: init_bg,
             titlebar: Some(main_window_titlebar_options(target_os)),
-            focus: true,
+            show: !cfg!(target_os = "macos"),
+            focus: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
@@ -879,6 +881,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         open_or_focus_main_window(&rt_reopen, cx);
     });
     app.run(move |cx| {
+        cx.on_text_scale_factor_change(gpui::App::refresh_windows)
+            .detach();
         configure_global_actions_and_menus(&runtime, cx);
         install_app_lifecycle_hooks(&runtime, cx);
         if let Some(plan) = plan_opt.take() {

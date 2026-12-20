@@ -16,11 +16,15 @@ gpui::actions!(
     ]
 );
 
-/// Whether reduced motion is requested via `BARO_REDUCE_MOTION` (any value but `0`).
+/// Whether the desktop or `BARO_REDUCE_MOTION` requests reduced motion.
 #[must_use]
 pub fn system_reduce_motion() -> bool {
+    refresh_reduce_motion(false)
+}
+
+pub(crate) fn refresh_reduce_motion(previous: bool) -> bool {
     std::env::var_os("BARO_REDUCE_MOTION").is_some_and(|v| v != "0")
-        || crate::overlay_sys::prefers_reduced_motion()
+        || crate::overlay_sys::prefers_reduced_motion(previous)
 }
 
 /// How much the interface animates selection, rail, inspector and cursor feedback.

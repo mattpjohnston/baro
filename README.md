@@ -24,6 +24,10 @@ Baro is in development. The [first downloadable alpha](https://github.com/mattpj
 | Check the local daemon | Press Ctrl+, (Cmd+, on macOS). Compare saved and active values. Escape discards edits. | Press `,` for Settings and `g` to reload. | Run `baro server status`. If the daemon is stopped, run `baro server start`. |
 | Check a remote host | Open **Manage**, choose **Manage hosts** and select **Test connection**. | Press `h`, then `m` to check the saved connection. | Run `baro hosts check lab` with your host name. |
 
+In the main desktop window, use Ctrl+= to enlarge text, Ctrl+- to reduce it and Ctrl+0 to reset it. Use Cmd on macOS. The adjustment lasts for this session. The sidebar folds away when the enlarged readings need room. Tab and Shift+Tab move between controls. Escape returns to the previous control or cancels an edit.
+
+Baro checks the system contrast and motion preferences at launch and when the main window regains focus. Windows and Wayland also supply a text scale when available.
+
 If the local daemon is offline, the desktop and terminal can keep sampling locally. Reopen Baro with automatic startup enabled to start the daemon again. In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
 
 A dash or gap means Baro has no reading. Check that the host provides the sensor and that the account running the collector has access. For example, an empty `gpus` array in a JSON snapshot means Baro has no GPU measurements. A reported utilization of 0% means the device was idle at that sample.

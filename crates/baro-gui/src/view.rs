@@ -21,7 +21,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Render,
     ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowHandle, WindowId, canvas, div, point, prelude::*, px, quad,
-    size, transparent_black,
+    rems, size, transparent_black,
 };
 
 use crate::actions::{
@@ -310,6 +310,9 @@ pub struct BaroGuiView {
     last_preferences_check: Instant,
     refreshing_lenses: bool,
     os_appearance: SystemAppearance,
+    display: crate::overlay_sys::DisplayPreferences,
+    text_size_override: Option<f32>,
+    display_refresh: Option<Task<()>>,
     motion: MotionRuntime,
     focus_handle: FocusHandle,
     return_focus: Option<gpui::WeakFocusHandle>,
@@ -421,6 +424,11 @@ impl BaroGuiView {
             last_preferences_check: Instant::now(),
             refreshing_lenses: false,
             os_appearance: init_os_appearance,
+            display: crate::overlay_sys::display_preferences(
+                crate::overlay_sys::DisplayPreferences::default(),
+            ),
+            text_size_override: None,
+            display_refresh: None,
             motion: MotionRuntime::default(),
             focus_handle,
             return_focus: None,
@@ -478,6 +486,9 @@ impl BaroGuiView {
 
         let act_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.state.set_window_active(window.is_window_active());
+            if window.is_window_active() {
+                this.refresh_display(cx);
+            }
             cx.notify();
         });
         let app_sub = cx.observe_window_appearance(window, |this, window, cx| {
@@ -486,6 +497,9 @@ impl BaroGuiView {
         });
         self.window_subs.push(act_sub);
         self.window_subs.push(app_sub);
+        // AppKit must make the window key after GPUI installs its accessibility adapter.
+        #[cfg(target_os = "macos")]
+        window.activate_window();
     }
 
     /// Configures whether closing the main window leaves `BaroGuiView` active in the OS tray.
@@ -521,6 +535,34 @@ impl BaroGuiView {
         self.last_window_background
     }
 
+    fn refresh_display(&mut self, cx: &mut Context<Self>) {
+        let previous = self.display;
+        let motion = self.prefs_ui.reduce_motion;
+        self.display_refresh = Some(cx.spawn(async move |this, cx| {
+            let read = async move {
+                (
+                    crate::overlay_sys::display_preferences(previous),
+                    crate::personalize::refresh_reduce_motion(motion),
+                )
+            };
+            // Portal calls can block. AppKit preferences must stay on the main thread.
+            #[cfg(target_os = "linux")]
+            let read = cx.background_spawn(read);
+            let (display, reduce_motion) = read.await;
+            let _ = this.update(cx, |view, cx| {
+                view.display = display;
+                view.prefs_ui.reduce_motion = reduce_motion;
+                if reduce_motion {
+                    view.motion.trail.clear();
+                }
+                if view.prefs_ui.sync == AppearanceSync::Applied {
+                    view.prefs_ui.sync = AppearanceSync::Pending;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn sync_platform_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
         let live = SystemAppearance::from_window_appearance(cx.window_appearance());
         if self.prefs_ui.sync != AppearanceSync::Launch && live != self.os_appearance {
@@ -531,7 +573,7 @@ impl BaroGuiView {
         if self.prefs_ui.sync == AppearanceSync::Pending {
             self.prefs_ui.sync = AppearanceSync::Applied;
         }
-        let next_bg = if self.prefs_ui.prefs.glass {
+        let next_bg = if self.prefs_ui.prefs.glass && !self.display.high_contrast {
             self.state.platform_chrome().window_background
         } else {
             WindowBackgroundAppearance::Opaque
@@ -1310,6 +1352,24 @@ impl Focusable for BaroGuiView {
 }
 
 impl BaroGuiView {
+    pub(crate) fn palette(&self) -> GuiPalette {
+        let palette = self.state.resolved_palette();
+        if self.display.high_contrast {
+            palette.high_contrast()
+        } else {
+            palette
+        }
+    }
+
+    fn system_text_scale(&self, cx: &gpui::App) -> f32 {
+        self.display.text_scale.max(cx.text_scale_factor())
+    }
+
+    fn text_scale(&self, cx: &gpui::App) -> f32 {
+        self.text_size_override
+            .unwrap_or_else(|| self.system_text_scale(cx))
+    }
+
     fn frame_style(&self, peers: &[GuiPeerSummary], window: &Window) -> UiFrameStyle {
         let mut metrics = self.state.density.metrics();
         if window.viewport_size().height < px(740.0) {
@@ -1318,10 +1378,21 @@ impl BaroGuiView {
             metrics.ribbon_track_height_px = compact.ribbon_track_height_px;
             metrics.section_pad_y = 4.0;
         }
+        let scale = window.rem_size() / px(16.);
+        metrics.row_height_px *= scale;
+        metrics.ribbon_track_height_px *= scale;
+        metrics.rail_width_px *= scale;
+        metrics.inspector_width_px *= scale;
+        let mut chrome = self.state.platform_chrome();
+        chrome.toolbar_height_px *= scale;
         UiFrameStyle {
-            chrome: self.state.platform_chrome(),
+            chrome,
             metrics,
-            opacity: self.state.effective_opacity_for(peers),
+            opacity: if self.display.high_contrast {
+                1.0
+            } else {
+                self.state.effective_opacity_for(peers)
+            },
             is_fullscreen: window.is_fullscreen(),
             accessibility: window.is_a11y_active(),
         }
@@ -1338,11 +1409,16 @@ impl BaroGuiView {
         let peers = self.state.peer_summaries();
         let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
-        let rail_auto_collapsed = viewport_w < MONITOR_WIDTH_PX + style.metrics.rail_width_px;
+        let available = viewport_w - MONITOR_WIDTH_PX * self.text_scale(cx);
+        let rail_auto_collapsed = available < style.metrics.rail_width_px;
+        let rail_reflow = rail_auto_collapsed != self.state.is_rail_auto_collapsed();
         let filtered_palette = self
             .state
             .sync_rail_viewport_and_palette(rail_auto_collapsed, &peers);
         let hide_rail = self.state.rail_collapsed || rail_auto_collapsed;
+        if rail_reflow && !hide_rail {
+            self.motion.rail = Transition::settled(1.);
+        }
         let inspector_w = style
             .metrics
             .inspector_width_px
@@ -1368,12 +1444,8 @@ impl BaroGuiView {
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
         let workspace = self.render_workspace(&view, pal, style, cx);
-        let sidebar_w = if hide_rail {
-            0.0
-        } else {
-            style.metrics.rail_width_px
-        };
-        let inspector_overlay = viewport_w < MONITOR_WIDTH_PX + sidebar_w + inspector_w;
+        let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
+        let inspector_overlay = available < sidebar_w + inspector_w;
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
             Self::render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
@@ -1445,7 +1517,8 @@ impl Render for BaroGuiView {
         if self.prefs_ui.sync == AppearanceSync::Pending {
             self.sync_platform_appearance(window, cx);
         }
-        let pal = self.state.resolved_palette();
+        window.set_rem_size(px(16.0 * self.text_scale(cx)));
+        let pal = self.palette();
         if self.modal_open() {
             if self.return_focus.is_none() {
                 self.return_focus = Some(
@@ -1570,6 +1643,28 @@ impl BaroGuiView {
     fn route_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let modifiers = &ev.keystroke.modifiers;
+        if (modifiers.platform || modifiers.control)
+            && !modifiers.alt
+            && matches!(key, "=" | "+" | "-" | "_" | "0")
+        {
+            let system = self.system_text_scale(cx);
+            let scale = self.text_scale(cx);
+            self.text_size_override = match key {
+                "0" => None,
+                "=" | "+" if scale < system.max(2.) => Some((scale + 0.125).min(system.max(2.))),
+                "-" | "_" if scale > 1. => Some((scale - 0.125).max(1.)),
+                _ => self.text_size_override,
+            }
+            .filter(|new| {
+                // A step from a zoom limit can cross a fractional system scale.
+                let crossed =
+                    (scale < system && *new >= system) || (scale > system && *new <= system);
+                !crossed && (*new - system).abs() > f32::EPSILON
+            });
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
         if plain && (!self.modal_open() || self.prefs_ui.open) && key == "tab" {
             if ev.keystroke.modifiers.shift {
@@ -2253,7 +2348,7 @@ impl BaroGuiView {
 
         div()
             .debug_selector(|| String::from("baro-health-strip"))
-            .h(px(52.0))
+            .h(rems(3.25))
             .flex_shrink_0()
             .overflow_hidden()
             .bg(bg)
@@ -2459,7 +2554,7 @@ impl BaroGuiView {
                                 }),
                             )),
                     )
-                    .child(div().w(px(60.0)).flex_shrink_0().child(toolbar_btn(
+                    .child(div().w(rems(3.75)).flex_shrink_0().child(toolbar_btn(
                         "pause-ribbon-btn",
                         if ribbon.is_live { "Pause" } else { "Live" },
                         false,
@@ -2501,7 +2596,7 @@ impl BaroGuiView {
                     .when(is_primary, |el| {
                         el.debug_selector(|| String::from("baro-ribbon-label"))
                     })
-                    .w(px(68.0))
+                    .w(rems(4.25))
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .text_xs()
@@ -2897,8 +2992,8 @@ impl BaroGuiView {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .w(px(140.0))
-                            .max_w(px(140.0))
+                            .w(rems(8.75))
+                            .max_w(rems(8.75))
                             .truncate()
                             .child(item.group.application_name().to_owned()),
                     )
@@ -3223,7 +3318,7 @@ impl BaroGuiView {
                     .aria_label("Command palette")
                     .debug_selector(|| String::from("baro-palette-dialog"))
                     .w_full()
-                    .max_w(px(520.0))
+                    .max_w(rems(32.5))
                     .rounded(px(chrome.modal_radius_px))
                     .border_1()
                     .border_color(pal.border_strong)
@@ -3407,7 +3502,7 @@ fn render_subsystems_section(
                 .gap_3()
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(rems(4.75))
                         .flex_shrink_0()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -3446,7 +3541,7 @@ fn render_subsystems_section(
                             fill_color
                         })
                         .min_w(px(0.0))
-                        .h(px(16.0))
+                        .h(rems(1.0))
                         .overflow_hidden()
                         .flex()
                         .flex_wrap()
@@ -3907,7 +4002,7 @@ fn mono_text(text: &str, color: Hsla) -> Div {
 
 fn fixed_mono_cell(text: &str, width_px: f32, color: Hsla) -> Div {
     div()
-        .w(px(width_px))
+        .w(rems(width_px / 16.0))
         .flex_shrink_0()
         .whitespace_nowrap()
         .overflow_hidden()
@@ -4375,15 +4470,33 @@ impl BaroGuiView {
                         div()
                             .id(id)
                             .role(gpui::Role::TextInput)
-                            .aria_label(label)
                             .aria_value(value.clone())
-                            .aria_description(format!("Draft {value} {unit} · {meta}"))
+                            .when_else(
+                                cfg!(target_os = "linux"),
+                                |el| {
+                                    // Orca announces the entry name on numeric value changes.
+                                    let draft = if value.is_empty() {
+                                        format!("{label} · empty")
+                                    } else {
+                                        format!("{label} · {value} {unit}")
+                                    };
+                                    el.when_some(value.parse::<f64>().ok(), |el, n| {
+                                        el.aria_numeric_value(n)
+                                    })
+                                    .aria_label(draft)
+                                    .aria_description(meta.clone())
+                                },
+                                |el| {
+                                    el.aria_label(label)
+                                        .aria_description(format!("Draft {value} {unit} · {meta}"))
+                                },
+                            )
                             .when(
                                 focused,
                                 gpui::StatefulInteractiveElement::aria_active_descendant,
                             )
                             .debug_selector(move || id.to_string())
-                            .w(px(120.0))
+                            .w(rems(7.5))
                             .px_2()
                             .py(px(3.0))
                             .rounded(px(radius))
@@ -4589,12 +4702,10 @@ impl BaroGuiView {
         let ed = &self.settings;
         let simulated = matches!(self.settings_backend, SettingsBackend::Demo(_));
         let radius = chrome.control_radius_px;
-        let draft = ed.draft();
+        let fields = [SettingsField::Interval, SettingsField::History]
+            .map(|field| self.render_settings_field(field, pal, radius, cx));
 
-        let interval_row = self.render_settings_field(SettingsField::Interval, pal, radius, cx);
-        let history_row = self.render_settings_field(SettingsField::History, pal, radius, cx);
-
-        let summary = match (&draft, ed.saved) {
+        let summary = match (&ed.draft(), ed.saved) {
             (_, None) if ed.busy == SettingsBusy::Loading => {
                 (String::from("Loading saved settings..."), pal.text_muted)
             }
@@ -4608,8 +4719,6 @@ impl BaroGuiView {
             ),
             (Err(e), _) => (capitalize(e), pal.stall),
         };
-
-        let status = self.settings_status(pal);
 
         let actions = self.render_settings_actions(pal, radius, cx);
 
@@ -4636,12 +4745,14 @@ impl BaroGuiView {
             .child(
                 div()
                     .id("settings-dialog")
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .role(gpui::Role::Dialog)
                     .aria_label("Daemon settings")
                     .aria_description(target.clone())
                     .debug_selector(|| String::from("baro-settings-dialog"))
                     .w_full()
-                    .max_w(px(520.0))
+                    .max_w(rems(32.5))
                     .rounded(px(chrome.modal_radius_px))
                     .border_1()
                     .border_color(pal.border_strong)
@@ -4656,8 +4767,7 @@ impl BaroGuiView {
                             .py_2()
                             .flex()
                             .flex_col()
-                            .child(interval_row)
-                            .child(history_row)
+                            .children(fields)
                             .child(
                                 div()
                                     .pt_1()
@@ -4670,15 +4780,16 @@ impl BaroGuiView {
                             )
                             .child({
                                 // Reserve the status line so notices never move the buttons under the pointer.
-                                let (text, color) =
-                                    status.unwrap_or_else(|| (String::new(), pal.text_muted));
+                                let (text, color) = self
+                                    .settings_status(pal)
+                                    .unwrap_or_else(|| (String::new(), pal.text_muted));
                                 div()
                                     .id("settings-status")
                                     .role(gpui::Role::Status)
                                     .aria_value(text.clone())
                                     .debug_selector(|| String::from("baro-settings-status"))
                                     .pt_1()
-                                    .min_h(px(20.0))
+                                    .min_h(rems(1.25))
                                     .text_xs()
                                     .text_color(color)
                                     .child(text)
@@ -5198,7 +5309,7 @@ impl BaroGuiView {
                     .role(gpui::Role::Dialog)
                     .aria_label("Appearance and motion")
                     .debug_selector(|| String::from("baro-prefs-modal"))
-                    .w(px(560.0))
+                    .w(rems(35.0))
                     .max_w_full()
                     .max_h(gpui::relative(0.9))
                     .overflow_y_scroll()
@@ -5212,7 +5323,7 @@ impl BaroGuiView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(52.0))
+                            .h(rems(3.25))
                             .flex()
                             .flex_row()
                             .items_center()

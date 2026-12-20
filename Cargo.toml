@@ -6,7 +6,11 @@ members = [
   "crates/baro-gui",
   "crates/barod",
 ]
+exclude = ["vendor/gpui_platform_linux"]
 resolver = "3"
+
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [workspace.package]
 edition = "2024"

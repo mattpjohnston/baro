@@ -2,7 +2,7 @@ use super::{BaroGuiView, GuiAction, GuiPalette, MONO_FONT, tabular_features};
 use crate::state::Panel;
 use gpui::{
     Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, SharedString, div,
-    img, prelude::*, px,
+    img, prelude::*, px, rems,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -121,7 +121,7 @@ impl BaroGuiView {
                     .cursor_pointer()
                     .px_2()
                     .py_1()
-                    .when(id == "pin", |el| el.w(px(52.0)).text_center())
+                    .when(id == "pin", |el| el.w(rems(3.25)).text_center())
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .rounded_md()
@@ -148,7 +148,7 @@ impl BaroGuiView {
         );
         div().flex().flex_col().child(row).child(
             div()
-                .h(px(18.0))
+                .h(rems(1.125))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -157,7 +157,7 @@ impl BaroGuiView {
                 .text_color(pal.text_muted)
                 .child(
                     div()
-                        .w(px(176.0))
+                        .w(rems(11.0))
                         .flex_shrink_0()
                         .truncate()
                         .child(pin_label),
@@ -228,17 +228,18 @@ impl BaroGuiView {
                     .id("investigation-sheet")
                     .role(gpui::Role::Dialog)
                     .aria_label(title)
-                    .aria_description(match panel {
-                        Panel::About => build_description(),
-                        Panel::Notice(message) => (*message).to_owned(),
-                        _ => hint.to_owned(),
+                    .when(!matches!(panel, Panel::About), |el| {
+                        el.aria_description(match panel {
+                            Panel::Notice(message) => (*message).to_owned(),
+                            _ => hint.to_owned(),
+                        })
                     })
                     .when(
                         !matches!(panel, Panel::Lenses { .. }),
                         gpui::StatefulInteractiveElement::aria_active_descendant,
                     )
                     .w_full()
-                    .max_w(px(518.))
+                    .max_w(rems(32.375))
                     .max_h_full()
                     .flex()
                     .flex_col()
@@ -354,7 +355,7 @@ impl BaroGuiView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .child(div().w(px(22.)).text_color(pal.accent_text).child(key))
+                    .child(div().w(rems(1.375)).text_color(pal.accent_text).child(key))
                     .child(caption)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.dismiss_panel();
@@ -486,16 +487,13 @@ impl BaroGuiView {
     }
 }
 
-fn build_description() -> String {
-    format!(
+fn about() -> Div {
+    let version = format!(
         "Version {} · {} · {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH
-    )
-}
-
-fn about() -> Div {
+    );
     div()
         .flex()
         .flex_col()
@@ -504,6 +502,12 @@ fn about() -> Div {
         .items_center()
         .py_4()
         .child(img(Arc::clone(&MARK)).size(px(78.0)))
-        .child(build_description())
+        .child(
+            div()
+                .id("about-version")
+                .role(gpui::Role::Label)
+                .aria_value(version.clone())
+                .child(version),
+        )
         .child(env!("CARGO_PKG_REPOSITORY"))
 }

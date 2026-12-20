@@ -40,6 +40,7 @@ def main() -> int:
     parser.add_argument("--quick-glance", action="store_true")
     parser.add_argument("--focus")
     parser.add_argument("--description")
+    parser.add_argument("--version")
     parser.add_argument("--dialog")
     args = parser.parse_args()
     expected = {
@@ -56,8 +57,6 @@ def main() -> int:
     if args.settings:
         expected = {
             ("button", "Cancel  Esc"),
-            ("entry", "Sampling interval"),
-            ("entry", "History capacity"),
         }
     if dialog:
         expected.add(("dialog", dialog))
@@ -75,6 +74,14 @@ def main() -> int:
                     actual = list(controls(app))
                     names = {(c.role, c.name) for c in actual}
                     focused = [c for c in actual if c.focused]
+                    if args.settings and not all(
+                        any(
+                            role == "entry" and name.startswith(field)
+                            for role, name in names
+                        )
+                        for field in ("Sampling interval · ", "History capacity · ")
+                    ):
+                        continue
                     if args.quick_glance:
                         if not any(
                             c.role == "dialog"
@@ -96,6 +103,17 @@ def main() -> int:
                         args.description in c.description for c in focused
                     ):
                         continue
+                    if args.version:
+                        versions = [
+                            c
+                            for c in actual
+                            if c.role == "label"
+                            and c.name.startswith(f"Version {args.version} · ")
+                        ]
+                        if len(versions) != 1 or any(
+                            args.version in c.description for c in focused
+                        ):
+                            continue
                     for control in actual:
                         print(*control)
                     return 0
