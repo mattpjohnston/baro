@@ -14,6 +14,7 @@ default = ["runtime-shaders"]
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
+accesskit = "0.24.1"
 baro-core.workspace = true
 barod.workspace = true
 clap.workspace = true

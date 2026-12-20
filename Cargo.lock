@@ -640,6 +640,7 @@ dependencies = [
 name = "baro-gui"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "baro-core",
  "barod",
  "clap",

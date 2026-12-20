@@ -54,12 +54,11 @@ def main() -> int:
         ("button", "Compare"),
     }
     dialog = "Daemon settings" if args.settings else args.dialog
-    if args.settings:
-        expected = {
-            ("button", "Cancel  Esc"),
-        }
+    dashboard = expected
     if dialog:
-        expected.add(("dialog", dialog))
+        expected = {("dialog", dialog)}
+        if args.settings:
+            expected.add(("button", "Cancel  Esc"))
 
     Atspi.init()
     desktop = Atspi.get_desktop(0)
@@ -74,6 +73,8 @@ def main() -> int:
                     actual = list(controls(app))
                     names = {(c.role, c.name) for c in actual}
                     focused = [c for c in actual if c.focused]
+                    if dialog and names.intersection(dashboard):
+                        continue
                     if args.settings and not all(
                         any(
                             role == "entry" and name.startswith(field)

@@ -1,3 +1,4 @@
+mod dashboard;
 mod investigation;
 mod management;
 
@@ -1461,28 +1462,29 @@ impl BaroGuiView {
             .is_hud_in_window()
             .then(|| self.render_in_window_hud(&view, pal, style.chrome, window));
 
+        let dashboard = div().size_full().flex().flex_col().child(toolbar).child(
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .children(rail)
+                .child(workspace)
+                .children(inline_inspector)
+                .children(in_window_hud)
+                .children(overlay_inspector),
+        );
+
         let mut content = div()
             .relative()
             .flex_1()
             .size_full()
-            .flex()
-            .flex_col()
-            .child(toolbar)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .children(rail)
-                    .child(workspace)
-                    .children(inline_inspector)
-                    .children(in_window_hud)
-                    .children(overlay_inspector),
-            );
-
+            .child(dashboard::Dashboard {
+                content: dashboard,
+                covered: self.modal_open(),
+            });
         if self.state.palette_open {
             content = content.child(Self::render_palette_modal(
                 pal,
