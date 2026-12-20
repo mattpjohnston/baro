@@ -56,7 +56,7 @@ impl MotionStyle {
         }
         match self {
             Self::Snappy => Some(Duration::from_millis(155)),
-            Self::Natural => Some(Duration::from_millis(340)),
+            Self::Natural => Some(Duration::from_millis(300)),
             Self::Off => None,
         }
     }

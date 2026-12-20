@@ -122,6 +122,34 @@ pub struct RibbonSnapshot {
     pub is_live: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct RibbonViewport {
+    pub(crate) end_timestamp_ms: u64,
+    pub(crate) original_len: usize,
+    span_label: String,
+}
+
+impl RibbonViewport {
+    pub(crate) fn capture(history: &HistoryStore) -> Option<Self> {
+        Some(Self {
+            end_timestamp_ms: history.latest()?.timestamp_ms,
+            original_len: history.len(),
+            span_label: history_span(history),
+        })
+    }
+
+    pub(crate) fn retained_len(&self, history: &HistoryStore) -> usize {
+        history
+            .index_by_timestamp(self.end_timestamp_ms)
+            .filter(|&idx| {
+                history
+                    .get(idx)
+                    .is_some_and(|snap| snap.timestamp_ms == self.end_timestamp_ms)
+            })
+            .map_or(0, |idx| idx + 1)
+    }
+}
+
 /// Builds the five-track GPU Pressure Ribbon spanning the full retained [`HistoryStore`] window.
 #[must_use]
 pub fn build_ribbon(
@@ -131,8 +159,21 @@ pub fn build_ribbon(
     active_eval: Option<&EvaluatedView>,
     is_live: bool,
 ) -> RibbonSnapshot {
-    let total_len = history.len();
-    let Some(active_idx) = active_index.filter(|&idx| idx < total_len) else {
+    build_ribbon_in_viewport(history, summaries, active_index, active_eval, is_live, None)
+}
+
+pub(crate) fn build_ribbon_in_viewport(
+    history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
+    active_index: Option<usize>,
+    active_eval: Option<&EvaluatedView>,
+    is_live: bool,
+    viewport: Option<&RibbonViewport>,
+) -> RibbonSnapshot {
+    let retained_len = viewport.map_or(history.len(), |view| view.retained_len(history));
+    let total_len = viewport.map_or(retained_len, |view| view.original_len);
+    let expired = total_len.saturating_sub(retained_len);
+    let Some(active_idx) = active_index.filter(|&idx| idx < retained_len) else {
         return empty_ribbon(is_live);
     };
 
@@ -152,11 +193,12 @@ pub fn build_ribbon(
         history,
         summaries,
         total_len,
+        expired,
         frametime_mode,
         active_eval.filter(|ev| ev.has_custom_thresholds()),
     );
 
-    let peaks = HistoryPeaks::from_history(history);
+    let peaks = HistoryPeaks::from_samples(history.iter().take(retained_len));
     let graphics = if frametime_mode {
         Metric::Frame
     } else {
@@ -179,12 +221,17 @@ pub fn build_ribbon(
     let cursor_ratio = if total_len <= 1 {
         1.0
     } else {
-        (active_idx as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
+        ((active_idx + expired) as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
     };
     let offset_label = if is_live {
         String::from("Live")
     } else {
-        let secs = history.offset_secs(active_idx).unwrap_or(0);
+        let secs = history
+            .get(retained_len.saturating_sub(1))
+            .zip(active_snap)
+            .map_or(0, |(end, active)| {
+                end.timestamp_ms.saturating_sub(active.timestamp_ms) / 1_000
+            });
         format!("-{:02}:{:02}", secs / 60, secs % 60)
     };
 
@@ -226,7 +273,7 @@ pub fn build_ribbon(
                 samples: net_samples,
             },
         ],
-        span_label: history_span(history),
+        span_label: viewport.map_or_else(|| history_span(history), |view| view.span_label.clone()),
         cursor_ratio,
         offset_label,
         is_live,
@@ -237,6 +284,7 @@ fn collect_ribbon_series(
     history: &HistoryStore,
     summaries: &VecDeque<RibbonFrameSummary>,
     total_len: usize,
+    expired: usize,
     frametime_mode: bool,
     custom_thresholds: Option<&EvaluatedView>,
 ) -> [Vec<RibbonSample>; 5] {
@@ -247,29 +295,9 @@ fn collect_ribbon_series(
     let mut io_samples = Vec::with_capacity(point_count);
     let mut net_samples = Vec::with_capacity(point_count);
 
-    if total_len <= MAX_RIBBON_POINTS {
-        for idx in 0..total_len {
-            let Some(summary) = resolve_summary(history, summaries, idx, custom_thresholds) else {
-                continue;
-            };
-            cpu_samples.push(summary.cpu_sample());
-            mem_samples.push(summary.mem_sample());
-            gpu_samples.push(summary.gpu_sample(frametime_mode));
-            io_samples.push(summary.io_sample());
-            net_samples.push(summary.net_sample());
-        }
-        return [
-            cpu_samples,
-            mem_samples,
-            gpu_samples,
-            io_samples,
-            net_samples,
-        ];
-    }
-
-    for bucket in 0..MAX_RIBBON_POINTS {
-        let lo = (bucket * total_len) / MAX_RIBBON_POINTS;
-        let hi = (((bucket + 1) * total_len) / MAX_RIBBON_POINTS)
+    for bucket in 0..point_count {
+        let lo = (bucket * total_len) / point_count;
+        let hi = (((bucket + 1) * total_len) / point_count)
             .max(lo + 1)
             .min(total_len);
         let mut cpu = RibbonSample {
@@ -281,7 +309,7 @@ fn collect_ribbon_series(
         let mut io = cpu;
         let mut net = cpu;
 
-        for idx in lo..hi {
+        for idx in lo.saturating_sub(expired)..hi.saturating_sub(expired) {
             let Some(summary) = resolve_summary(history, summaries, idx, custom_thresholds) else {
                 continue;
             };

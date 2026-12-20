@@ -16,7 +16,10 @@ use barod::client::PeerUpdate;
 
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
 use crate::hud::HudCorner;
-use crate::ribbon::{RibbonFrameSummary, RibbonSnapshot, build_ribbon, scrub_index_from_ratio};
+use crate::ribbon::{
+    RibbonFrameSummary, RibbonSnapshot, RibbonViewport, build_ribbon_in_viewport,
+    scrub_index_from_ratio,
+};
 use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs};
 use crate::tray::TrayReadoutMode;
 
@@ -225,6 +228,7 @@ struct PeerSlot {
     chosen_lens: usize,
     history: HistoryStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
@@ -245,6 +249,7 @@ impl PeerSlot {
             chosen_lens: 0,
             history: HistoryStore::new_empty_lazy(cap),
             ribbon_frames: VecDeque::new(),
+            ribbon_viewport: None,
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
@@ -281,6 +286,7 @@ pub struct GuiState {
     undo_lens: Option<usize>,
     history: HistoryStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
     pub stabilizer: WorkloadStabilizer,
     pub lenses: LensBook,
@@ -354,6 +360,7 @@ impl GuiState {
             undo_lens: None,
             history: HistoryStore::default_fifteen_minutes(),
             ribbon_frames: VecDeque::new(),
+            ribbon_viewport: None,
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             lenses: LensBook::default(),
@@ -825,6 +832,7 @@ impl GuiState {
                 &mut ActiveMut {
                     history: &mut self.history,
                     ribbon_frames: &mut self.ribbon_frames,
+                    ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
@@ -844,6 +852,7 @@ impl GuiState {
                 &mut ActiveMut {
                     history: &mut self.history,
                     ribbon_frames: &mut self.ribbon_frames,
+                    ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
@@ -918,11 +927,21 @@ impl GuiState {
 
     /// Scrubs across the full retained history window without ending an active pointer drag.
     pub fn scrub_to_ratio(&mut self, ratio: f32) -> bool {
-        let total = self.history.len();
-        let Some(target_idx) = scrub_index_from_ratio(total, ratio) else {
+        let total = self
+            .ribbon_viewport
+            .as_ref()
+            .map_or(self.history.len(), |view| view.original_len);
+        let retained = self
+            .ribbon_viewport
+            .as_ref()
+            .map_or(total, |view| view.retained_len(&self.history));
+        let Some(position) = scrub_index_from_ratio(total, ratio) else {
             return false;
         };
-        let last_idx = total.saturating_sub(1);
+        let Some(target_idx) = position.checked_sub(total.saturating_sub(retained)) else {
+            return false;
+        };
+        let last_idx = retained.saturating_sub(1);
         if target_idx >= last_idx && self.pinned_time.is_none() {
             if !self.is_scrubbed() {
                 return false;
@@ -932,10 +951,9 @@ impl GuiState {
             self.recompute_workloads(false);
             return true;
         }
-        let Some(snap) = self.history.get(target_idx) else {
+        let Some(target_ts) = self.history.get(target_idx).map(|snap| snap.timestamp_ms) else {
             return false;
         };
-        let target_ts = snap.timestamp_ms;
         if self.playback
             == (PlaybackMode::Scrubbed {
                 timestamp_ms: target_ts,
@@ -1362,12 +1380,13 @@ impl GuiState {
         let snapshot = active_idx.and_then(|idx| self.history.get(idx));
         let evaluated = self.active_evaluation();
         let is_live = !self.is_scrubbed();
-        let ribbon = build_ribbon(
+        let ribbon = build_ribbon_in_viewport(
             &self.history,
             &self.ribbon_frames,
             active_idx,
             evaluated.as_ref(),
             is_live,
+            self.ribbon_viewport.as_ref(),
         );
         let selected_workload = self
             .selected_workload_id
@@ -1406,6 +1425,19 @@ impl GuiState {
     }
 
     fn recompute_workloads(&mut self, scrubbed: bool) {
+        if scrubbed {
+            let timestamp = self.active_snapshot().map(|snap| snap.timestamp_ms);
+            let expired = timestamp != self.playback.pinned_timestamp_ms();
+            let visible = self
+                .ribbon_viewport
+                .as_ref()
+                .is_some_and(|view| timestamp.is_some_and(|ts| ts <= view.end_timestamp_ms));
+            if expired || !visible {
+                self.ribbon_viewport = RibbonViewport::capture(&self.history);
+            }
+        } else {
+            self.ribbon_viewport = None;
+        }
         let Some(snap) = self.active_snapshot() else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
@@ -1497,6 +1529,7 @@ fn push_history_with_summary(
 struct ActiveMut<'a> {
     history: &'a mut HistoryStore,
     ribbon_frames: &'a mut VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: &'a mut Option<RibbonViewport>,
     spike_count: &'a mut usize,
     stabilizer: &'a mut WorkloadStabilizer,
     playback: &'a mut PlaybackMode,
@@ -1512,6 +1545,7 @@ struct ActiveMut<'a> {
 fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.history, &mut slot.history);
     mem::swap(active.ribbon_frames, &mut slot.ribbon_frames);
+    mem::swap(active.ribbon_viewport, &mut slot.ribbon_viewport);
     mem::swap(active.spike_count, &mut slot.spike_count);
     mem::swap(active.stabilizer, &mut slot.stabilizer);
     mem::swap(active.playback, &mut slot.playback);

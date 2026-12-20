@@ -2419,3 +2419,284 @@ fn peak_search_skips_a_warning_that_only_applies_to_the_live_lens() {
     state.jump_to_peak_spike();
     assert_eq!(state.lens_label(), "Auto (Compute)");
 }
+
+#[test]
+fn paused_ribbon_geometry_and_pointer_mapping_stay_fixed_while_collecting() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.processes.clear();
+    for tick in 0..10 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        sample.cpu.total_pct = Percent::new(tick as f32 * 10.0);
+        state.push_local_snapshot(sample.clone());
+    }
+    state.scrub_to_ratio(4.0 / 9.0);
+    state.apply_action(GuiAction::PinSample);
+    let before = state.active_view().ribbon;
+    let selected = state.active_view().snapshot.expect("selected").timestamp_ms;
+    for tick in 10..20 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    assert_eq!(state.history().len(), 20, "collection continues");
+    assert_eq!(
+        state.active_view().snapshot.expect("selected").timestamp_ms,
+        selected
+    );
+    assert_eq!(state.active_view().ribbon, before);
+    assert!(!state.scrub_to_ratio(before.cursor_ratio));
+    state.scrub_to_ratio(6.0 / 9.0);
+    assert_eq!(
+        state.active_view().snapshot.expect("clicked").timestamp_ms,
+        106_000
+    );
+    state.step_scrub(1);
+    assert_eq!(
+        state.active_view().snapshot.expect("stepped").timestamp_ms,
+        107_000
+    );
+    state.scrub_to_ratio(1.0);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("viewport end")
+            .timestamp_ms,
+        109_000
+    );
+    assert!(state.is_scrubbed(), "comparison pin keeps endpoint paused");
+    state.step_scrub(1);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("new sample")
+            .timestamp_ms,
+        110_000
+    );
+    assert_eq!(state.pinned_time(), Some(selected));
+    state.apply_action(GuiAction::CompareSample);
+    let report = state.changes().expect("exact comparison");
+    assert_eq!(report.before_ms, selected);
+    assert_eq!(report.after_ms, 110_000);
+    let advanced = state.active_view().ribbon;
+    sample.timestamp_ms = 120_000;
+    state.push_local_snapshot(sample);
+    assert_eq!(state.active_view().ribbon, advanced);
+    state.step_scrub(1_000);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("latest pinned sample")
+            .timestamp_ms,
+        120_000
+    );
+    assert!(state.is_scrubbed());
+    assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+    assert!(!state.scrub_to_ratio(1.0));
+    state.return_to_live();
+    assert_eq!(
+        state.active_view().snapshot.expect("live").timestamp_ms,
+        120_000
+    );
+    assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+    assert!(state.active_view().ribbon.is_live);
+}
+
+#[test]
+fn paused_ribbon_is_per_host_and_recovers_when_selected_history_is_evicted() {
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("h0").expect("host"), PeerStatus::Local),
+            (HostId::new("h1").expect("host"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.processes.clear();
+    for tick in 0..10 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    state.toggle_pause();
+    let paused = state.active_view().ribbon;
+    let paused_playback = state.playback;
+    state.select_host(1);
+    for tick in 10..20 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_peer_snapshot(0, sample.clone());
+    }
+    state.select_host(0);
+    assert_eq!(state.active_view().ribbon, paused);
+    state.apply_action(GuiAction::PinSample);
+    for tick in 20..920 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    assert_eq!(state.history().len(), 900);
+    let oldest = state.history().get(0).expect("oldest").timestamp_ms;
+    assert_eq!(
+        state.active_view().snapshot.expect("retained").timestamp_ms,
+        oldest
+    );
+    let ribbon = state.active_view().ribbon;
+    assert!(ribbon.cursor_ratio >= 0.0 && ribbon.cursor_ratio <= 1.0);
+    assert_eq!(
+        state.playback, paused_playback,
+        "eviction is not a user cursor move"
+    );
+    assert!(state.scrub_to_ratio(ribbon.cursor_ratio));
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("clicked retained sample")
+            .timestamp_ms,
+        oldest
+    );
+    state.apply_action(GuiAction::CompareSample);
+    assert!(
+        state.comparison_error().is_some(),
+        "evicted comparison pin is explicit"
+    );
+    state.return_to_live();
+    state.scrub_to_ratio(0.5);
+    state.scrub_to_ratio(1.0);
+    assert!(
+        state.active_view().is_live,
+        "unpinning restores endpoint live shortcut"
+    );
+}
+
+#[test]
+fn frozen_ribbon_re_evaluates_lens_thresholds_without_changing_the_visible_span() {
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut profile = Profile::preset(Lens::General);
+    profile.name = String::from("Early warning");
+    profile.memory_warning = 25;
+    config.profiles.push(profile);
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("lenses"));
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.memory.psi = None;
+    sample.memory.used_pct = Percent::new(55.0);
+    sample.memory.pressure_pct = Percent::new(30.0);
+    for tick in 0..3 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    state.scrub_to_ratio(0.5);
+    let original = state.active_view().ribbon;
+    sample.timestamp_ms = 103_000;
+    sample.memory.used_pct = Percent::new(99.0);
+    state.push_local_snapshot(sample);
+    state.set_lens(1);
+    let updated = state.active_view().ribbon;
+    assert_eq!(updated.span_label, original.span_label);
+    assert_eq!(updated.cursor_ratio, original.cursor_ratio);
+    assert_eq!(updated.offset_label, original.offset_label);
+    let memory = updated
+        .tracks
+        .iter()
+        .find(|track| track.metric == Metric::Memory)
+        .expect("memory");
+    assert_eq!(memory.peak, "55%", "peak belongs to visible history");
+    assert!(
+        memory
+            .samples
+            .iter()
+            .all(|sample| sample.state == HealthState::Pressured)
+    );
+    assert_eq!(
+        state.active_view().snapshot.expect("selected").timestamp_ms,
+        101_000
+    );
+}
+
+#[test]
+fn partially_evicted_ribbons_leave_gaps_and_reject_clicks_in_expired_history() {
+    for original_len in [9_usize, 900] {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        let mut sample = SimCollector::new(7).collect().expect("sample");
+        sample.processes.clear();
+        for tick in 0..original_len {
+            sample.timestamp_ms = 100_000 + u64::try_from(tick).expect("tick") * 1_000;
+            sample.cpu.total_pct = Percent::new(if tick == 0 { 99.0 } else { 20.0 });
+            state.push_local_snapshot(sample.clone());
+        }
+        state.scrub_to_ratio(0.75);
+        state.apply_action(GuiAction::PinSample);
+        let playback = state.playback;
+        let before = state.active_view().ribbon;
+        let selected = state.active_view().snapshot.expect("selected").timestamp_ms;
+        for tick in original_len..903 {
+            sample.timestamp_ms = 100_000 + u64::try_from(tick).expect("tick") * 1_000;
+            sample.cpu.total_pct = Percent::new(80.0);
+            state.push_local_snapshot(sample.clone());
+        }
+        assert_eq!(
+            state.history().get(0).expect("oldest").timestamp_ms,
+            103_000
+        );
+        let after = state.active_view().ribbon;
+        assert_eq!(state.playback, playback);
+        assert_eq!(
+            state.active_view().snapshot.expect("selected").timestamp_ms,
+            selected
+        );
+        assert_eq!(after.cursor_ratio, before.cursor_ratio);
+        assert_eq!(after.span_label, before.span_label);
+        assert_eq!(after.offset_label, before.offset_label);
+        let cpu = after
+            .tracks
+            .iter()
+            .find(|track| track.metric == Metric::Cpu)
+            .expect("CPU");
+        assert_eq!(
+            cpu.peak, "20%",
+            "expired and newer hidden readings do not affect peaks"
+        );
+        let gaps = if original_len > 300 { 1 } else { 3 };
+        assert!(after.tracks.iter().all(|track| {
+            track
+                .samples
+                .iter()
+                .take(gaps)
+                .all(|point| point.norm.is_none())
+        }));
+        assert_eq!(
+            cpu.samples.get(gaps).expect("first retained point").norm,
+            Some(0.2)
+        );
+        assert!(
+            !state.scrub_to_ratio(0.0),
+            "expired history has no reading to select"
+        );
+        assert_eq!(state.playback, playback);
+        assert!(!state.scrub_to_ratio(before.cursor_ratio));
+        assert!(state.scrub_to_ratio(3.0 / (original_len - 1) as f32));
+        assert_eq!(
+            state
+                .active_view()
+                .snapshot
+                .expect("oldest visible")
+                .timestamp_ms,
+            103_000
+        );
+        state.step_scrub(1_000);
+        assert_eq!(
+            state.active_view().snapshot.expect("latest").timestamp_ms,
+            1_002_000
+        );
+        assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+        assert_eq!(state.pinned_time(), Some(selected));
+    }
+}

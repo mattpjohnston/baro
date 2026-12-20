@@ -76,8 +76,13 @@ pub struct HistoryPeaks {
 impl HistoryPeaks {
     #[must_use]
     pub fn from_history(history: &HistoryStore) -> Self {
+        Self::from_samples(history.iter())
+    }
+
+    #[must_use]
+    pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a SystemSnapshot>) -> Self {
         let mut peaks = Self::default();
-        for sample in history.iter() {
+        for sample in samples {
             peaks.cpu = peaks.cpu.max(sample.cpu.total_pct.value());
             peaks.memory = peaks.memory.max(sample.memory.used_pct.value());
             for gpu in &sample.gpus {

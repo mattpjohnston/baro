@@ -255,12 +255,13 @@ impl MotionRuntime {
         window: &Window,
     ) {
         let now = Instant::now();
-        let first_frame = self.last_cursor_ratio.is_none() || !window.is_visible();
-        let duration = if first_frame {
-            None
-        } else {
-            prefs.prefs.transition(prefs.reduce_motion)
-        };
+        let duration =
+            if self.last_cursor_ratio.is_some() && window.is_visible() && window.is_window_active()
+            {
+                prefs.prefs.transition(prefs.reduce_motion)
+            } else {
+                None
+            };
         // Panels ease in and leave at once, so a closing panel never swallows clicks or focus.
         if hide_rail {
             self.rail.retarget(0.0, now, None);
@@ -273,27 +274,25 @@ impl MotionRuntime {
             self.inspector.retarget(0.0, now, None);
         }
 
-        if !window.is_visible() || self.host != state.active_host_index() || !state.is_scrubbed() {
+        if duration.is_none()
+            || !prefs.prefs.cursor_trail
+            || self.host != state.active_host_index()
+            || !state.is_scrubbed()
+        {
             self.trail.clear();
         } else if let Some(previous) = self.last_cursor_ratio
             && self.playback != state.playback
         {
-            self.trail.record(
-                previous,
-                cursor,
-                prefs.prefs.cursor_effect,
-                now,
-                prefs.prefs.trail(prefs.reduce_motion),
-            );
+            self.trail
+                .record(previous, cursor, prefs.prefs.cursor_effect, now, duration);
         }
         self.playback = state.playback;
         self.host = state.active_host_index();
         self.last_cursor_ratio = Some(cursor);
         self.trail_frame = self.trail.frame(now);
-        if window.is_visible()
-            && (self.rail.is_animating(now)
-                || self.inspector.is_animating(now)
-                || self.trail_frame.is_some())
+        if self.rail.is_animating(now)
+            || self.inspector.is_animating(now)
+            || self.trail_frame.is_some()
         {
             window.request_animation_frame();
         }
@@ -1440,7 +1439,7 @@ impl BaroGuiView {
                 .flex_shrink_0()
                 .h_full()
                 .overflow_hidden()
-                .w(px(style.metrics.rail_width_px * rail_amount))
+                .w(px(style.metrics.rail_width_px))
                 .opacity(rail_amount.clamp(0.0, 1.0))
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
@@ -3753,6 +3752,12 @@ fn paint_ribbon_canvas(
         pal.track_empty,
     );
 
+    if let Some(frame) = trail {
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            paint_cursor_trail(bounds, w, h, samples, frame, pal, window);
+        });
+    }
+
     if samples.len() == 1 {
         if let Some(only) = samples.first()
             && let Some(norm) = only.norm
@@ -3763,9 +3768,6 @@ fn paint_ribbon_canvas(
         paint_ribbon_series(bounds, w, h, samples, pal, window);
     }
 
-    if let Some(frame) = trail {
-        paint_cursor_trail(bounds, w, h, samples, frame, pal, window);
-    }
     let cursor_x = bounds.origin.x + px(cursor_ratio.clamp(0.0, 1.0) * (w - 1.5).max(0.0));
     paint_rect(
         window,

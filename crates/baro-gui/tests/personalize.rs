@@ -46,7 +46,7 @@ fn motion_styles_respect_reduced_motion_and_off() {
     );
     assert_eq!(
         MotionStyle::Natural.duration(false),
-        Some(Duration::from_millis(340))
+        Some(Duration::from_millis(300))
     );
     assert_eq!(MotionStyle::Off.duration(false), None);
     for style in MotionStyle::ALL {
