@@ -223,17 +223,7 @@ pub(crate) fn build_ribbon_in_viewport(
     } else {
         ((active_idx + expired) as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
     };
-    let offset_label = if is_live {
-        String::from("Live")
-    } else {
-        let secs = history
-            .get(retained_len.saturating_sub(1))
-            .zip(active_snap)
-            .map_or(0, |(end, active)| {
-                end.timestamp_ms.saturating_sub(active.timestamp_ms) / 1_000
-            });
-        format!("-{:02}:{:02}", secs / 60, secs % 60)
-    };
+    let end = history.get(retained_len.saturating_sub(1));
 
     RibbonSnapshot {
         tracks: [
@@ -275,9 +265,23 @@ pub(crate) fn build_ribbon_in_viewport(
         ],
         span_label: viewport.map_or_else(|| history_span(history), |view| view.span_label.clone()),
         cursor_ratio,
-        offset_label,
+        offset_label: offset_label(is_live, end, active_snap),
         is_live,
     }
+}
+
+fn offset_label(
+    is_live: bool,
+    end: Option<&SystemSnapshot>,
+    active: Option<&SystemSnapshot>,
+) -> String {
+    if is_live {
+        return String::from("Live");
+    }
+    let secs = end.zip(active).map_or(0, |(end, active)| {
+        end.timestamp_ms.saturating_sub(active.timestamp_ms) / 1_000
+    });
+    format!("-{:02}:{:02}", secs / 60, secs % 60)
 }
 
 fn collect_ribbon_series(
@@ -447,11 +451,7 @@ fn empty_ribbon(is_live: bool) -> RibbonSnapshot {
         ],
         span_label: "0s".into(),
         cursor_ratio: 1.0,
-        offset_label: if is_live {
-            String::from("Live")
-        } else {
-            String::from("-00:00")
-        },
+        offset_label: offset_label(is_live, None, None),
         is_live,
     }
 }
