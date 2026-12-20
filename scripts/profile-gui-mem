@@ -16,6 +16,30 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TypedDict
+
+GPU_MAPPING_NAMES = (
+    "dmabuf",
+    "radeon",
+    "amdgpu",
+    "nvidia",
+    "vulkan",
+    "mesa",
+    "libVkLayer_MESA_",
+    "LLVM",
+    "gallium",
+    "libEGL",
+    "libGL",
+    "libgbm",
+    "libdrm",
+)
+
+
+class Run(TypedDict):
+    ok: bool
+    error: str
+    unexpected_stderr: list[str]
+    metrics: dict[str, float]
 
 
 def parse_args() -> argparse.Namespace:
@@ -83,7 +107,7 @@ def sample_linux(pid: int) -> dict[str, float]:
     metrics: dict[str, float] = {}
     with open(f"/proc/{pid}/status", encoding="utf-8") as f:
         for line in f:
-            for key in ("VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "Threads"):
+            for key in ("VmHWM", "RssFile", "RssShmem", "Threads"):
                 if line.startswith(f"{key}:"):
                     metrics[key] = float(line.split()[1])
     with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as f:
@@ -91,48 +115,37 @@ def sample_linux(pid: int) -> dict[str, float]:
             for key in ("Rss", "Pss", "Private_Dirty", "Anonymous"):
                 if line.startswith(f"{key}:"):
                     metrics[f"rollup_{key}"] = float(line.split()[1])
-    if "VmRSS" not in metrics or "rollup_Pss" not in metrics:
+    if "rollup_Rss" not in metrics or "rollup_Pss" not in metrics:
         raise ValueError(f"incomplete /proc/{pid} memory metrics")
 
+    exe = os.readlink(f"/proc/{pid}/exe").replace("\n", r"\012")
     cats: dict[str, float] = collections.defaultdict(float)
     cur_cat: str | None = None
     with open(f"/proc/{pid}/smaps", encoding="utf-8") as f:
         for line in f:
-            if "-" in line and (":" not in line or line.split()[0].count("-") == 1):
+            if re.match(r"^[0-9a-f]+-[0-9a-f]+ ", line):
                 parts = line.split(None, 5)
-                name = parts[5].strip() if len(parts) >= 6 else "[anon]"
-                if any(
-                    tok in name
-                    for tok in (
-                        "/dev/dri",
-                        "dmabuf",
-                        "radeon",
-                        "amdgpu",
-                        "nvidia",
-                        "vulkan",
-                        "mesa",
-                        "LLVM",
-                        "gallium",
-                        "libEGL",
-                        "libGL",
-                        "libgbm",
-                        "libdrm",
-                    )
+                path = parts[5].rstrip("\n") if len(parts) == 6 else ""
+                name = os.path.basename(path)
+                if path == exe:
+                    cur_cat = "binary_rss"
+                elif (
+                    path.startswith("/dev/dri/")
+                    or re.search(r"/mesa_shader_cache(?:_db|_sf)?/", path)
+                    or any(token in name for token in GPU_MAPPING_NAMES)
                 ):
                     cur_cat = "gpu_driver_rss"
-                elif "baro-gui" in name:
-                    cur_cat = "binary_rss"
                 else:
                     cur_cat = None
             elif cur_cat is not None and line.startswith("Rss:"):
                 cats[cur_cat] += float(line.split()[1])
 
     return {
-        "rss_mb": metrics.get("VmRSS", 0.0) / 1024.0,
+        "rss_mb": metrics["rollup_Rss"] / 1024.0,
         "hwm_mb": metrics.get("VmHWM", 0.0) / 1024.0,
-        "pss_mb": metrics.get("rollup_Pss", 0.0) / 1024.0,
+        "pss_mb": metrics["rollup_Pss"] / 1024.0,
         "priv_dirty_mb": metrics.get("rollup_Private_Dirty", 0.0) / 1024.0,
-        "anon_mb": metrics.get("RssAnon", 0.0) / 1024.0,
+        "anon_mb": metrics.get("rollup_Anonymous", 0.0) / 1024.0,
         "file_mb": metrics.get("RssFile", 0.0) / 1024.0,
         "shmem_mb": metrics.get("RssShmem", 0.0) / 1024.0,
         "binary_rss_mb": cats["binary_rss"] / 1024.0,
@@ -162,7 +175,9 @@ def sample_macos(pid: int) -> dict[str, float]:
         if "phys_footprint:" in line:
             phys_mb = parse_size_to_kib(line.split("phys_footprint:", 1)[1]) / 1024.0
         elif "phys_footprint_peak:" in line:
-            peak_mb = parse_size_to_kib(line.split("phys_footprint_peak:", 1)[1]) / 1024.0
+            peak_mb = (
+                parse_size_to_kib(line.split("phys_footprint_peak:", 1)[1]) / 1024.0
+            )
         else:
             m = re.match(
                 r"^\s*([0-9.]+\s*[BKMGT]B?)\s+([0-9.]+\s*[BKMGT]B?)\s+([0-9.]+\s*[BKMGT]B?)\s+[0-9]+\s+(.+)$",
@@ -182,7 +197,9 @@ def sample_macos(pid: int) -> dict[str, float]:
                 unmapped_gfx_mb += dirty_mb
 
     if phys_mb is None or peak_mb is None:
-        raise ValueError("footprint output missing phys_footprint or phys_footprint_peak")
+        raise ValueError(
+            "footprint output missing phys_footprint or phys_footprint_peak"
+        )
 
     return {
         "rss_mb": rss_kb / 1024.0,
@@ -207,7 +224,7 @@ def unexpected_stderr_lines(stderr_text: str) -> list[str]:
     return bad
 
 
-def run_once(bin_path: Path, gui_args: list[str], warmup: float, os_name: str) -> dict[str, object]:
+def run_once(bin_path: Path, gui_args: list[str], warmup: float, os_name: str) -> Run:
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as err_f:
         proc = subprocess.Popen(
             [str(bin_path), *gui_args],
@@ -223,7 +240,9 @@ def run_once(bin_path: Path, gui_args: list[str], warmup: float, os_name: str) -
             if alive:
                 try:
                     sample = (
-                        sample_macos(proc.pid) if os_name == "Darwin" else sample_linux(proc.pid)
+                        sample_macos(proc.pid)
+                        if os_name == "Darwin"
+                        else sample_linux(proc.pid)
                     )
                 except Exception as exc:  # noqa: BLE001
                     error = f"sample failed: {exc}"
@@ -247,14 +266,13 @@ def run_once(bin_path: Path, gui_args: list[str], warmup: float, os_name: str) -
         }
 
 
-def summarize(runs: list[dict[str, object]]) -> dict[str, dict[str, float]]:
+def summarize(runs: list[Run]) -> dict[str, dict[str, float]]:
     ok_runs = [r for r in runs if r["ok"]]
     if not ok_runs:
         return {}
-    keys = list(ok_runs[0]["metrics"].keys())  # type: ignore[union-attr]
     out: dict[str, dict[str, float]] = {}
-    for k in keys:
-        vals = [float(r["metrics"][k]) for r in ok_runs]  # type: ignore[index]
+    for k in ok_runs[0]["metrics"]:
+        vals = [r["metrics"][k] for r in ok_runs]
         out[k] = {
             "median": round(statistics.median(vals), 2),
             "min": round(min(vals), 2),
@@ -275,11 +293,13 @@ def main() -> int:
     cpus = os.cpu_count() or 0
     bin_mb = round(bin_path.stat().st_size / (1024.0 * 1024.0), 2)
 
-    runs: list[dict[str, object]] = []
+    runs: list[Run] = []
     for idx in range(args.runs):
         res = run_once(bin_path, args.gui_args, args.warmup, os_name)
         runs.append(res)
-        status = "ok" if res["ok"] else f"ERR({res['error'] or res['unexpected_stderr']})"
+        status = (
+            "ok" if res["ok"] else f"ERR({res['error'] or res['unexpected_stderr']})"
+        )
         print(f"run {idx + 1}/{args.runs}: {status} {res['metrics']}", file=sys.stderr)
 
     summary = summarize(runs)

@@ -116,7 +116,7 @@ These are engineering targets. Measurements vary by platform, process count and 
 | Host switching | <8 ms | Requires end-to-end real-host measurement |
 | CLI snapshot and command cost | Establish a baseline | Measure elapsed time, peak memory and output size with no display or TTY |
 | TUI startup to first paint | <30 ms | Target |
-| GUI startup to first paint | <150 ms | Target |
+| GUI startup to first paint | <150 ms | Fedora Wayland exceeded this target with and without the tray. Repeat on each candidate. |
 | GUI animation frame rate | Up to 120 fps when the display supports it | Goal, requires measurement |
 
 The profiling pass [#4](https://github.com/mattpjohnston/baro/issues/4) measured macOS active-window physical footprint falling from 152 MB to 110 MB and Linux Wayland/RADV RSS falling from 170.60 MB to 160.82 MB. It also reduced macOS drawable memory from 49 MB to 25 MB and cut binary sizes. This establishes a measured baseline for further work. The target remains open for active-window mode. Live daemon ring RSS was previously observed at about 141 MB after 45 minutes with over 550 processes, tracked in [#7](https://github.com/mattpjohnston/baro/issues/7).
@@ -126,6 +126,91 @@ The profiling pass [#4](https://github.com/mattpjohnston/baro/issues/4) measured
 **Desktop effects budget.** Stop requesting animation frames when hidden, settled or motion is disabled. Allow at most one redraw per display refresh while an effect is active. Each gesture gets at most 350 ms after the final input to settle, covering the 340 ms Natural transition. A stationary pin must stay still when data arrives.
 
 For the visible 1 Hz demo, allow at most 0.5 percentage points of additional CPU on one core for the desktop changes, the same allowance as the collector target. Compare medians of three alternating 15-second settled runs at the same size and resolution. Record renderer, hardware and RSS. Qualify GPU cost separately with native tools on each OS before enabling any custom shader. Check hidden, reduced-motion and software-rendered sessions, including WARP if available.
+
+### Desktop memory verification
+
+For [#42](https://github.com/mattpjohnston/baro/issues/42), build the same revision with and without the change using `cargo build --release --workspace --locked`. Save the baseline `baro-gui` outside the build tree. Build the example on the updated revision and use it for both clients. Keep the host, driver, renderer and profile fixed. On Linux use Sway, jq, wtype and grim. The tray check also uses Waybar, dbus-daemon and busctl. The minimize check uses Labwc, wlr-randr and wlrctl. For the optional accessibility run install AT-SPI and the system Python GI bindings. Set `ATSPI_REGISTRY` if the registry executable lives outside `/usr/libexec`. Select the render node for the GPU under test.
+
+```sh
+cargo build --release --locked -p barod --example profile_history
+export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+scripts/profile-gui-wayland /path/to/baseline/baro-gui target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --tray target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --minimize /path/to/baseline/baro-gui target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --accessibility target/release/baro-gui
+```
+
+The first command after setup alternates the two builds five times without a tray. Each launch gets a fresh isolated daemon with 900 samples of 512 simulated processes. For daemon changes, build the example on both sides with the same fixture source, save each `examples/profile_history` next to its corresponding client and pass `--paired`. Record the daemon’s initial RSS and high-water mark through the visible sample separately from the window process. Their peaks can occur at different times. Check the screenshots for 14m 59s of history, the selected four-process workload and the comparison. Discard incomplete runs. Record the median and range by build and state. Startup samples the first mapped window. Visible measurements follow five seconds of settling and 15 seconds of idle CPU sampling. Use the saved `.smaps` files to attribute RSS. Report GPU memory separately and count each DRM client ID once.
+
+**Final comparison with `466e61b`.** Five alternating pairs used the same updated fixture on Fedora 44, Radeon RX 6800 XT, RADV and headless Sway at 1280 × 800. Values are medians with ranges. The terminal ran in a 116 × 40 PTY. The GUI memory comparison ran without a tray. The host was shared, so treat small differences cautiously.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| First mapped window RSS, MiB | 97.3 (93.7–107.7) | 90.4 (86.9–91.3) |
+| Settled visible RSS, MiB | 139.2 (139.1–146.9) | 98.4 (98.2–98.6) |
+| Visible anonymous memory, MiB | 69.1 (69.1–70.5) | 28.9 (28.9–28.9) |
+| Graphics and LLVM mappings, MiB | 48.2 (48.1–54.5) | 48.1 (48.1–48.2) |
+| Executable mappings, MiB | 18.4 (18.3–18.6) | 17.7 (17.7–18.1) |
+| Resident VRAM, MiB (separate from RSS) | 58.2 (58.2–58.2) | 58.2 (58.2–58.2) |
+| Inspector RSS, MiB | 140.2 (140.0–147.9) | 99.4 (99.2–99.8) |
+| History comparison RSS, MiB | 140.5 (140.2–148.0) | 99.6 (99.5–100.0) |
+| Idle CPU, % of one core | 0.40 (0.27–0.47) | 0.40 (0.33–0.47) |
+| TUI RSS, MiB | 50.8 (50.7–50.8) | 11.1 (11.0–11.1) |
+
+Both CLI builds returned identical JSON for the history listing and peak comparison. Both read live processes and resource counters without a display. With the tray enabled, median first paint across five pairs was 187 ms (184–262) before and 184 ms (179–188) after. The ranges overlap and the 150 ms target remains open.
+
+In a separate Sway run with the tray and AT-SPI enabled, the updated window used 108.8 MiB inactive and 108.8 MiB on a hidden workspace. Four quick reopens used 109.0–109.2 MiB. The fifth close settled at 90.2 MiB with no DRM client, then returned to 101.9 MiB when reopened. The same 21 accessibility entries were present initially, after reopening at normal scale and after dismissing Settings. Quick-Glance opened at 2× scale.
+
+In one Labwc pair, minimized and restored RSS were both 147.9 MiB before and 100.4 MiB after. Minimizing keeps the window allocated.
+
+**History compaction.** On Fedora with RADV at 1280 × 800 and comfortable density, packing the retained process rows reduced median visible RSS from 138.9 MiB (138.5–146.4) to 98.4 MiB (98.2–98.8). Anonymous memory fell from 69.1 to 28.8 MiB. Median idle CPU stayed at 0.4% of one core. Graphics and LLVM mappings accounted for about 48 MiB of RSS in both builds. The 40 MB target applies to the whole process. Graphics mappings alone exceed that on this driver, even before counting the executable and heap. Shared pages count towards RSS.
+
+**History transfer.** The daemon now shares snapshots while it encodes a new client's history. Previously each connection copied every process row. In five alternating desktop pairs on Fedora, median daemon peak RSS through the visible sample fell from 98.2 MiB (98.1–98.3) to 50.6 MiB (50.5–50.7). Median visible GUI RSS stayed at 98.5 MiB and median idle CPU stayed at 0.47% of one core. The daemon savings do not count towards the GUI budget.
+
+**Linux tray startup.** Registration runs in the background. Until a tray is available, closing the last window exits Baro. The Wayland tray check suspends its private Waybar process for a final launch and checks that the window can open and close while registration is pending. On Fedora, ten launches per build with a responsive panel took 186 ms at the median before this change and 182 ms after it. The startup budget remains open.
+
+**Tray behavior on Wayland.** After the last window closes, Baro keeps the display connection for three seconds for quick reopens. It then disconnects while the tray and history stay live. An inherited `WAYLAND_SOCKET` can only be used once, so Baro keeps that connection. The next window may take longer to open when Baro must reconnect.
+
+Across five alternating runs per build with the same packed history, settled tray RSS fell from 101.8 MiB (101.1–110.1) to 89.4 MiB (88.4–91.2). Before the change the driver reported 28.9 MiB of median resident VRAM per client. After disconnect Baro held no DRM client. Shared libraries including LLVM remained mapped.
+
+**Renderer experiment.** GPUI 0.3.0 initializes OpenGL alongside Vulkan on Linux. [GPUI #452](https://github.com/zed-industries/gpui/pull/452) tries Vulkan first and checks whether another backend could take priority. We applied only its renderer changes to a disposable copy of 0.3.0. Across five alternating launches per build on Fedora with the tray disabled, median RSS after three seconds fell from 98.6 MiB (98.4–106.2) to 79.1 MiB (78.7–79.3). LLVM still occupied 24.3 MiB. OpenGL fallback, software rendering and explicit device selection all produced usable windows.
+
+Baro still uses the published crate. Recheck the next stable GPUI release containing #452. Repeat the full idle sample and verify hybrid GPU selection, recovery, X11, Wayland and software fallback before adopting it. Keep release builds free of local patches and driver overrides.
+
+Measure launch to the first presented frame with Baro content separately from window mapping and history loading. On a private Sway output, capture the blank desktop before launch and use the compositor timestamp of the first frame with both the daylight background and text. Verify that the timestamps share the launch clock. Include the tray command in both quick and post-disconnect reopen measurements. Recheck on physical displays before judging the startup budget.
+
+**Accessibility.** Run `--accessibility` separately from the memory comparison. It enables AT-SPI on a private bus and exercises the full tray sequence. Check the saved roles and names at launch, after reconnect, in Settings (Ctrl+,) and after Escape. An accessible tree alone cannot verify spoken feedback or focus order. Those checks remain in [#21](https://github.com/mattpjohnston/baro/issues/21).
+
+**Apple Silicon sampling.** Build the same example on macOS and run this from the workspace root. On Linux use the Wayland script above so the isolated runtime directory contains a compositor socket.
+
+```sh
+(
+    set -eu
+    runtime=$(mktemp -d /tmp/baro-profile.XXXXXXXX)
+    export HOME="$runtime" XDG_RUNTIME_DIR="$runtime"
+    export XDG_CONFIG_HOME="$runtime/config" XDG_CACHE_HOME="$runtime/cache"
+    export BARO_GUI_PREFS_PATH="$runtime/gui" BARO_HOSTS_PATH="$runtime/hosts" BARO_LENSES_PATH="$runtime/lenses"
+    target/release/examples/profile_history "$runtime/baro/barod.sock" &
+    daemon=$!
+    cleanup() {
+        kill "$daemon" 2>/dev/null || true
+        wait "$daemon" 2>/dev/null || true
+        rm -rf -- "$runtime"
+    }
+    trap cleanup EXIT
+    for i in $(seq 1 100); do
+        test -S "$runtime/baro/barod.sock" && break
+        sleep .05
+    done
+    test -S "$runtime/baro/barod.sock"
+    scripts/profile-gui-mem --bin target/release/baro-gui --runs 5 --warmup 6 \
+        --json-out results.json -- --no-autostart --no-tray --density comfortable --theme daylight
+)
+```
+
+On Linux compare total RSS with `smaps_rollup`. Driver mappings are estimates and include shared pages. On Apple Silicon, five launches measured median RSS of 107.3 MiB (95.4–108.0) and median physical footprint of 107 MiB (65–108). Report these separately. Repeat with a fixed window size for comparisons between builds.
+
+For [candidate qualification](https://github.com/mattpjohnston/baro/issues/23), repeat with the downloaded executable. Check four quick reopens and a fifth after the grace period, then Quick-Glance, Enter to open the main window, and Quit from the tray. Compare `tray-5`, `tray-settled` and `reopened-5` against their DRM records. Check the selected workload and live readings after restore. Labwc exercises minimize and restore separately from Sway's hidden workspace. Verify first paint, keyboard focus and screen reader behavior on each supported desktop.
 
 ## 3. Release roadmap
 
@@ -140,9 +225,9 @@ The first development ZIP passed an Explorer, Windows Terminal, PowerShell and b
 | Order | Work | Evidence to move forward |
 | --- | --- | --- |
 | 0 | Trust and stability · [#39](https://github.com/mattpjohnston/baro/issues/39), [#40](https://github.com/mattpjohnston/baro/issues/40), [#41](https://github.com/mattpjohnston/baro/issues/41), [#27](https://github.com/mattpjohnston/baro/issues/27) | Replay the same incident across all three interfaces. Check sustained network evidence and recovery, history peaks versus selected values, workload identity, baseline provenance and [stable geometry](DESIGN.md#visual-stability). |
-| 1 | Reduce desktop memory · [#42](https://github.com/mattpjohnston/baro/issues/42) | Reproduce visible, hidden and tray costs on the same build and workload. Isolate allocations, change one cause at a time and repeat. Keep the broader multi-host budget in [#11](https://github.com/mattpjohnston/baro/issues/11). |
+| 1 | Initial desktop memory reduction verified · [#42](https://github.com/mattpjohnston/baro/issues/42) | [Five Fedora pairs](#desktop-memory-verification) showed a 29% reduction in visible RSS. Continue tracking the whole-process target and multi-host measurements in [#11](https://github.com/mattpjohnston/baro/issues/11). |
 | 2 | Native interaction and accessibility · [#21](https://github.com/mattpjohnston/baro/issues/21) | Exercise each OS with keyboard, pointer and assistive technology. Check window controls, menus, context actions, shortcut conventions, focus restoration, separate Settings, cancellation, reduced motion, Quick-Glance, About and first use. |
-| 3 | Motion and shaders · [#43](https://github.com/mattpjohnston/baro/issues/43) | Compare Off, Wake, Ripple and custom shaders against the [effects budget]([#2](https://github.com/mattpjohnston/baro/issues/2)-performance-and-resource-budgets). Include hidden, stationary and software rendering. Keep the fallback and require measured benefit before enabling an effect. |
+| 3 | Motion and shaders · [#43](https://github.com/mattpjohnston/baro/issues/43) | Compare Off, Wake, Ripple and custom shaders against the [effects budget](#2-performance-and-resource-budgets). Include hidden, stationary and software rendering. Keep the fallback and require measured benefit before enabling an effect. |
 | 4 | Qualify the exact candidate · [#28](https://github.com/mattpjohnston/baro/issues/28), [#22](https://github.com/mattpjohnston/baro/issues/22), [#23](https://github.com/mattpjohnston/baro/issues/23), [#8](https://github.com/mattpjohnston/baro/issues/8) | Freeze the revision and dependencies, build natively, verify checksums, then test the same downloads on clean machines. Restore the Windows disk, UEFI and TPM state together. Record the graphics adapter and any unavailable telemetry. |
 
 During native checks, save and reset [recording preferences](#local-daemon-configuration) in each client and verify the active and saved values in the others. Confirm restart and prove the selected remote peer stayed unchanged ([#19](https://github.com/mattpjohnston/baro/issues/19), [#29](https://github.com/mattpjohnston/baro/issues/29)). Exercise lens and host editing ([#10](https://github.com/mattpjohnston/baro/issues/10), [#20](https://github.com/mattpjohnston/baro/issues/20)), Auto explanations, conflict recovery, undo versus cancellation, connection probes, preferences and CLI replay. Retain the [approved desktop study](DESIGN.md#a-desktop-gui-gpui-native-window) and [shader comparison](REX_SPIKE.md#cursor-rendering-experiment) as references.

@@ -15,6 +15,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 echo "[4/5] cargo test"
 cargo test --workspace --locked
+if [[ $OSTYPE == linux* ]]; then
+    python3 test/integration/profile_gui_mem.py
+fi
 
 echo "[5/5] cargo build --release"
 cargo build --workspace --release --locked
