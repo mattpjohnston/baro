@@ -278,6 +278,46 @@ fn hover_freeze_locks_unfreezes_and_resets_when_switching_to_empty_host() {
 }
 
 #[test]
+fn keyboard_search_returns_to_its_button_after_about_and_settings() -> gpui::Result<()> {
+    let (view, mut cx) = open_demo_view(size(px(1280.), px(820.)), 30)?;
+    let activate = |cx: &mut VisualTestContext| -> gpui::Result<()> {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("enter")?,
+        });
+        cx.run_until_parked();
+        Ok(())
+    };
+    cx.simulate_keystrokes("tab tab tab");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    assert!(!view.read_with(&cx, |v, _| v.state.inspector_open));
+    cx.simulate_keystrokes("a b o u t enter");
+    assert!(view.read_with(&cx, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    cx.simulate_keystrokes("escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    cx.simulate_keystrokes("s e t t i n g s enter");
+    assert!(cx.debug_bounds("baro-settings-dialog").is_some());
+    cx.simulate_keystrokes("tab escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    cx.simulate_keystrokes("escape tab");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-prefs-modal").is_some());
+    cx.simulate_keystrokes("tab ctrl-,");
+    assert!(cx.debug_bounds("baro-settings-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-prefs-modal").is_some());
+    cleanup_window(cx);
+    Ok(())
+}
+
+#[test]
 fn command_palette_layout_backdrop_dismiss_and_keyboard_execution() {
     let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
 

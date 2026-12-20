@@ -29,7 +29,7 @@ export BARO_LENSES_PATH="$out/lenses.json" BARO_HOSTS_PATH="$out/hosts.json"
 export BARO_GUI_PREFS_PATH="$out/gui-preferences"
 cleanup() {
     if [[ -n ${panel:-} ]]; then kill -CONT "$panel" 2>/dev/null || true; fi
-    for pid in "${app:-}" "${panel:-}" "${daemon:-}" "${compositor:-}" "${registry:-}" "${bus:-}"; do
+    for pid in "${keyboard:-}" "${app:-}" "${panel:-}" "${daemon:-}" "${compositor:-}" "${registry:-}" "${bus:-}"; do
         if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
     done
     wait
@@ -214,11 +214,28 @@ for ((run=1; run<=runs; run++)); do
             done
             grim "$out/$prefix-reopened.png"
             if $accessibility; then
+                # Keep a keyboard attached between wtype commands so Wayland retains window focus.
+                wtype -s 120000 &
+                keyboard=$!
                 check_controls reopened
                 wtype -M ctrl -k comma -m ctrl
-                check_controls settings --settings
-                wtype -s 150 -k Escape -s 250
-                check_controls dismissed
+                check_controls settings --settings --focus 'Sampling interval' --description 'Draft 1000 ms'
+                wtype -k Tab
+                check_controls history-field --settings --focus 'History capacity' --description 'Draft 900 frames'
+                wtype -k BackSpace
+                check_controls edited --settings --focus 'History capacity' --description 'Draft 90 frames'
+                wtype -k Escape -s 200 -k Tab -s 100 -k Tab -s 100 -k Tab
+                check_controls search --focus 'Search  Ctrl+K'
+                wtype -k Return -s 200 about
+                check_controls palette --dialog 'Command palette' --focus 'About Baro'
+                wtype -k Return
+                version=$("$binary" --version)
+                check_controls about --dialog 'About Baro' --focus 'About Baro' --description "Version ${version#baro-gui }"
+                wtype -k Escape
+                check_controls dismissed --focus 'Search  Ctrl+K'
+                kill "$keyboard"
+                wait "$keyboard" || [[ $? == 143 ]]
+                keyboard=
             fi
             swaymsg output HEADLESS-1 mode 2560x1600 scale 2 >/dev/null
             sleep 1
@@ -228,7 +245,11 @@ for ((run=1; run<=runs; run++)); do
             wait_until window_count 0
             sleep 4
             tray_command 2
-            sleep 1
+            if $accessibility; then
+                check_controls quick-glance --quick-glance
+            else
+                sleep 1
+            fi
             grim -o HEADLESS-1 "$out/$prefix-quick-glance.png"
             wtype -s 100 -k Return
             wait_until window_count 1

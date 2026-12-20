@@ -818,14 +818,7 @@ fn lenses_path() -> PathBuf {
 /// # Errors
 /// Returns an error for unreadable, invalid or ambiguous profiles.
 pub fn load_lenses() -> io::Result<LensBook> {
-    let path = lenses_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| {
-            io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display()))
-        }),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(LensBook::default()),
-        Err(e) => Err(e),
-    }
+    load_config(&lenses_path())
 }
 
 /// Serializes concurrent CLI edits and validates before replacing the previous file.
@@ -858,12 +851,23 @@ pub(crate) fn update_lenses(
 /// # Errors
 /// Returns an `io::Error` if the file exists and cannot be read or parsed.
 pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
-    if !path.exists() {
-        return Ok(HostRegistry::default());
+    load_config(path)
+}
+
+pub(crate) fn load_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{}: {e}. Repair this file or move it aside to use defaults",
+                    path.display()
+                ),
+            )
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
-    let text = fs::read_to_string(path)?;
-    serde_json::from_str(&text)
-        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))
 }
 
 /// Atomically persists [`HostRegistry`] via process-unique temporary file rename.

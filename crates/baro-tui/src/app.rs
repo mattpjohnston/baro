@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::mem;
 use std::num::NonZeroUsize;
 
@@ -127,6 +128,13 @@ impl PeerSlot {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct HelpViewport {
+    scroll: usize,
+    max_scroll: usize,
+    page_rows: usize,
+}
+
 /// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
 #[derive(Debug)]
 pub struct AppState {
@@ -156,6 +164,7 @@ pub struct AppState {
     pub lens_manager: LensManagerState,
     pub host_manager: HostManagerState,
     pub lens_notice: Option<String>,
+    help_viewport: Cell<HelpViewport>,
 }
 
 impl AppState {
@@ -199,6 +208,7 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
+            help_viewport: Cell::new(HelpViewport::default()),
         }
     }
 
@@ -248,6 +258,7 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
+            help_viewport: Cell::new(HelpViewport::default()),
         }
     }
 
@@ -1077,6 +1088,16 @@ impl AppState {
         rows.get(idx).copied()
     }
 
+    pub(crate) fn clamp_help_viewport(&self, max_scroll: usize, page_rows: usize) -> usize {
+        let scroll = self.help_viewport.get().scroll.min(max_scroll);
+        self.help_viewport.set(HelpViewport {
+            scroll,
+            max_scroll,
+            page_rows,
+        });
+        scroll
+    }
+
     /// Processes one keyboard event while filtering release/duplicate repeats and invalid modifiers.
     pub fn handle_key(&mut self, key: KeyEvent) -> LoopAction {
         if key.kind == KeyEventKind::Release {
@@ -1127,6 +1148,7 @@ impl AppState {
                 return LoopAction::Redraw;
             }
             KeyCode::Char('?') => {
+                self.help_viewport.set(HelpViewport::default());
                 self.input_mode = InputMode::Help;
                 return LoopAction::Redraw;
             }
@@ -1421,34 +1443,31 @@ impl AppState {
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> LoopAction {
-        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
-        if !plain_mod || key.kind != KeyEventKind::Press {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
             return LoopAction::Ignore;
         }
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => {
+        let press = key.kind == KeyEventKind::Press;
+        let viewport = self.help_viewport.get_mut();
+        let step = viewport.page_rows.saturating_sub(1).max(1);
+        let offset = match key.code {
+            KeyCode::Down | KeyCode::Char('j') => viewport.scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => viewport.scroll.saturating_sub(1),
+            KeyCode::PageDown => viewport.scroll.saturating_add(step),
+            KeyCode::PageUp => viewport.scroll.saturating_sub(step),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => viewport.max_scroll,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') if press => {
                 self.input_mode = InputMode::Normal;
-                LoopAction::Redraw
+                return LoopAction::Redraw;
             }
-            KeyCode::Char(',') => {
-                self.settings.open();
-                self.input_mode = InputMode::Settings;
-                LoopAction::Redraw
+            KeyCode::Char(',' | 'v' | 'h' | 'H' | 'q') if press => {
+                self.input_mode = InputMode::Normal;
+                return self.handle_normal_key(key.code);
             }
-            KeyCode::Char('v') => {
-                self.lens_picker_idx = self.lens;
-                self.pre_preview_workload_id = self.selected_workload_id.clone();
-                self.input_mode = InputMode::LensSwitcher;
-                LoopAction::Redraw
-            }
-            KeyCode::Char('h' | 'H') => {
-                self.host_picker_idx = self.active_host;
-                self.input_mode = InputMode::HostSwitcher;
-                LoopAction::Redraw
-            }
-            KeyCode::Char('q') => LoopAction::Quit,
-            _ => LoopAction::Ignore,
-        }
+            _ => return LoopAction::Ignore,
+        };
+        viewport.scroll = offset.min(viewport.max_scroll);
+        LoopAction::Redraw
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> LoopAction {

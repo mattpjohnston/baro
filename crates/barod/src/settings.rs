@@ -19,19 +19,7 @@ pub fn default_path() -> PathBuf {
 /// # Errors
 /// Reports unreadable or malformed settings without substituting defaults.
 pub fn load(path: &Path) -> io::Result<DaemonSettings> {
-    match fs::read(path) {
-        Ok(json) => serde_json::from_slice(&json).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{}: {e}. Repair this file or move it aside to use defaults",
-                    path.display()
-                ),
-            )
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DaemonSettings::default()),
-        Err(e) => Err(e),
-    }
+    crate::client::load_config(path)
 }
 
 fn check_current(path: &Path, expected: DaemonSettings) -> io::Result<fs::File> {

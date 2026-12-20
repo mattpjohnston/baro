@@ -51,6 +51,8 @@ impl BaroGuiView {
         let key = event.keystroke.key.as_str();
         if matches!(panel, Panel::Example(_)) && matches!(key, "escape" | "enter") {
             self.state.apply_action(GuiAction::Guide);
+        } else if matches!(panel, Panel::Guide) && key == "a" && !event.is_held {
+            self.state.apply_action(GuiAction::About);
         } else if matches!(panel, Panel::Guide) && key == "e" && !event.is_held {
             self.state.show_example();
         } else if matches!(panel, Panel::Guide) && matches!(key, "x" | "p" | "c" | "v") {
@@ -113,6 +115,9 @@ impl BaroGuiView {
                     .id(id)
                     .role(gpui::Role::Button)
                     .aria_label(label)
+                    .tab_index(0)
+                    .tab_stop(!self.modal_open())
+                    .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
                     .cursor_pointer()
                     .px_2()
                     .py_1()
@@ -176,7 +181,7 @@ impl BaroGuiView {
                 "Example stall",
                 "Simulated training run · No changes to your history or pins",
             ),
-            Panel::About => ("Baro", "System and workload monitor"),
+            Panel::About => ("About Baro", "System and workload monitor"),
             Panel::Lenses { .. } => (
                 "Preview lenses",
                 "Use ↑ and ↓ to preview. Enter keeps this view. Escape cancels.",
@@ -198,21 +203,7 @@ impl BaroGuiView {
                 Panel::Example(report) => Self::report(report, pal).child(
                     div().text_color(pal.text_secondary).text_xs()
                         .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")) ,
-                Panel::About => div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_sm()
-                    .items_center()
-                    .py_4()
-                    .child(img(Arc::clone(&MARK)).size(px(78.0)))
-                    .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                    .child(format!(
-                        "{} · {}",
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
-                    ))
-                    .child(env!("CARGO_PKG_REPOSITORY")),
+                Panel::About => about(),
                 Panel::Notice(message) => div().text_sm().py_2().child(*message),
             });
         let footer = Self::investigation_footer(panel, pal, cx);
@@ -237,7 +228,15 @@ impl BaroGuiView {
                     .id("investigation-sheet")
                     .role(gpui::Role::Dialog)
                     .aria_label(title)
-                    .aria_description(hint)
+                    .aria_description(match panel {
+                        Panel::About => build_description(),
+                        Panel::Notice(message) => (*message).to_owned(),
+                        _ => hint.to_owned(),
+                    })
+                    .when(
+                        !matches!(panel, Panel::Lenses { .. }),
+                        gpui::StatefulInteractiveElement::aria_active_descendant,
+                    )
                     .w_full()
                     .max_w(px(518.))
                     .max_h_full()
@@ -339,7 +338,7 @@ impl BaroGuiView {
                 "Preview lenses and use U to undo a selection",
                 GuiAction::PreviewLenses,
             ),
-            ("", "About Baro", GuiAction::About),
+            ("A", "About Baro", GuiAction::About),
         ] {
             let hover = pal.bg_hover;
             body = body.child(
@@ -364,7 +363,7 @@ impl BaroGuiView {
                     })),
             );
         }
-        body=body.child(div().text_xs().text_color(pal.text_secondary).child("Space pauses or resumes. Enter inspects a workload. Open the command palette with Cmd/Ctrl+K."));
+        body=body.child(div().text_xs().text_color(pal.text_secondary).child("Space pauses or resumes. Enter inspects a workload. Use Cmd/Ctrl+K to search commands or Cmd/Ctrl+, for local daemon settings. A dash means no reading. Check sensor access or reconnect the host in Manage."));
         body
     }
     fn lens_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
@@ -394,6 +393,14 @@ impl BaroGuiView {
                     .role(gpui::Role::RadioButton)
                     .aria_label(label.to_owned())
                     .aria_toggled(selected.into())
+                    .when_some(
+                        preview.clone(),
+                        gpui::StatefulInteractiveElement::aria_description,
+                    )
+                    .when(
+                        selected,
+                        gpui::StatefulInteractiveElement::aria_active_descendant,
+                    )
                     .flex()
                     .flex_col()
                     .py_2()
@@ -477,4 +484,26 @@ impl BaroGuiView {
         }
         body
     }
+}
+
+fn build_description() -> String {
+    format!(
+        "Version {} · {} · {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn about() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_sm()
+        .items_center()
+        .py_4()
+        .child(img(Arc::clone(&MARK)).size(px(78.0)))
+        .child(build_description())
+        .child(env!("CARGO_PKG_REPOSITORY"))
 }

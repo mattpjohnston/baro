@@ -179,7 +179,7 @@ Baro still uses the published crate. Recheck the next stable GPUI release contai
 
 Measure launch to the first presented frame with Baro content separately from window mapping and history loading. On a private Sway output, capture the blank desktop before launch and use the compositor timestamp of the first frame with both the daylight background and text. Verify that the timestamps share the launch clock. Include the tray command in both quick and post-disconnect reopen measurements. Recheck on physical displays before judging the startup budget.
 
-**Accessibility.** Run `--accessibility` separately from the memory comparison. It enables AT-SPI on a private bus and exercises the full tray sequence. Check the saved roles and names at launch, after reconnect, in Settings (Ctrl+,) and after Escape. An accessible tree alone cannot verify spoken feedback or focus order. Those checks remain in [#21](https://github.com/mattpjohnston/baro/issues/21).
+**Accessibility.** Run `--accessibility` separately from the memory comparison. It enables AT-SPI on a private bus and exercises the full tray sequence. The script checks control names at launch and after reconnect. It follows focus through both daemon settings fields, checks a draft edit, then opens About through Search and verifies that Escape restores focus. Check the saved transcripts against spoken feedback, visible focus and interaction on each supported desktop in [#21](https://github.com/mattpjohnston/baro/issues/21).
 
 **Apple Silicon sampling.** Build the same example on macOS and run this from the workspace root. On Linux use the Wayland script above so the isolated runtime directory contains a compositor socket.
 

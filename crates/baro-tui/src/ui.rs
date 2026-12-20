@@ -1797,7 +1797,8 @@ fn render_workloads_rows(
         };
 
         let text = format!(
-            "  ▸ {} {} {:>5} {:>7.0}% {:>7} {:>7}",
+            "  {} {} {} {:>5} {:>7.0}% {:>7} {:>7}",
+            if is_sel { "▶" } else { " " },
             pad_right(wl.group.application_name(), name_w),
             pad_right(
                 &wl.group
@@ -1920,7 +1921,8 @@ fn render_workloads_narrow(
                 palette.text_primary
             };
             let text = format!(
-                " ▸ {} {:>5} {:>4.0}% {:>7}",
+                " {} {} {:>5} {:>4.0}% {:>7}",
+                if is_sel { "▶" } else { " " },
                 pad_right(&narrow_workload_identity(&wl.group, name_w), name_w),
                 wl.group.proc_count,
                 wl.group.cpu_pct.value(),
@@ -2583,7 +2585,13 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
         return;
     }
 
-    if state.host_count() > 1 {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let max_rows = usize::from(area.height);
+
+    let (header, recovery, footer) = if state.host_count() > 1 {
         let summaries = state.peer_summaries();
         let active_summary = summaries.get(state.active_host_index());
         let label = active_summary.map_or("peer", |s| s.label.as_str());
@@ -2591,51 +2599,49 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
             ("○", String::from("connecting"), palette.text_secondary),
             |s| peer_status_meta(&s.status, palette),
         );
-        let mut lines = vec![Line::from(vec![
+        let header = Line::from(vec![
             Span::styled(
                 " baro  ",
                 Style::default()
                     .fg(palette.text_primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(label, Style::default().fg(palette.accent)),
+            Span::styled(label.to_owned(), Style::default().fg(palette.accent)),
             Span::raw("  "),
             Span::styled(format!("● {status_str}"), Style::default().fg(status_color)),
-        ])];
-        if let Some(err) = &state.last_poll_error {
-            lines.push(Line::from(Span::styled(
-                truncate(
-                    &format!(" {err}"),
-                    usize::from(area.width).saturating_sub(1),
-                ),
-                Style::default().fg(palette.pressure),
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            truncate(
-                " [h] Hosts  [Tab] Next  [,] Settings  [?] Help  [q] Quit",
-                usize::from(area.width),
-            ),
-            Style::default().fg(palette.text_secondary),
-        )));
-        frame.render_widget(Paragraph::new(lines), area);
-        return;
-    }
-
-    let mut lines = vec![Line::from(Span::styled(
-        "Collecting initial telemetry...",
-        Style::default().fg(palette.text_secondary),
-    ))];
+        ]);
+        (
+            header,
+            "Press [h] then [m] to probe or edit hosts.",
+            " [h] Hosts  [?] Help  [q] Quit  [Tab] Next  [,] Settings",
+        )
+    } else {
+        (
+            Line::styled("Collecting initial telemetry...", palette.text_secondary),
+            "Press [,] to check the local daemon and [?] for help.",
+            " [,] Settings  [?] Help  [q] Quit",
+        )
+    };
+    let mut lines = vec![header];
     if let Some(err) = &state.last_poll_error {
-        lines.push(Line::from(Span::styled(
-            truncate(err, usize::from(area.width).saturating_sub(1)),
-            Style::default().fg(palette.pressure),
-        )));
+        for (message, color) in [
+            (err.as_str(), palette.pressure),
+            (recovery, palette.text_secondary),
+        ] {
+            lines.extend(
+                wrap_lines(" ", message, width)
+                    .into_iter()
+                    .map(|line| Line::styled(line, color)),
+            );
+        }
     }
-    lines.push(Line::from(Span::styled(
-        truncate(" [,] Settings  [?] Help  [q] Quit", usize::from(area.width)),
-        Style::default().fg(palette.text_secondary),
-    )));
+    if max_rows >= 2 {
+        lines.truncate(max_rows - 1);
+        lines.push(Line::styled(
+            truncate(footer, width),
+            palette.text_secondary,
+        ));
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -3051,108 +3057,146 @@ fn settings_field_line(
     ])
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect, _state: &AppState, palette: &ThemePalette) {
+fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let width = usize::from(area.width);
-    let narrow = area.width < 70;
     let show_chrome = area.height >= 6;
-    let (hdr_area, top_rule, body_area, bot_rule, ftr_area) = if show_chrome {
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        (
-            Some(chunks.first().copied().unwrap_or(area)),
-            Some(chunks.get(1).copied().unwrap_or(area)),
-            chunks.get(2).copied().unwrap_or(area),
-            Some(chunks.get(3).copied().unwrap_or(area)),
-            Some(chunks.get(4).copied().unwrap_or(area)),
-        )
+    let body = if show_chrome {
+        Rect::new(area.x, area.y + 2, area.width, area.height - 4)
     } else {
-        (None, None, area, None, None)
+        area
     };
-
-    if let Some(hdr) = hdr_area {
+    let lines = help_body_lines(width, palette);
+    let rows = usize::from(body.height);
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(rows);
+    let offset = state.clamp_help_viewport(max_scroll, rows);
+    if show_chrome {
+        let row = |y| Rect::new(area.x, y, area.width, 1);
+        let mut title = format!(" baro v{}  Keyboard controls", env!("CARGO_PKG_VERSION"));
+        if max_scroll > 0 {
+            let range = format!("  {}–{}/{total}", offset + 1, offset + rows);
+            if display_width(&title) + display_width(&range) <= width {
+                title.push_str(&range);
+            }
+        }
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " baro  ",
-                    Style::default()
-                        .fg(palette.text_primary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("Keyboard controls", Style::default().fg(palette.accent)),
-            ])),
-            hdr,
+            Line::styled(
+                truncate(&title, width),
+                Style::default()
+                    .fg(palette.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            row(area.y),
+        );
+        render_hairline(frame, row(area.y + 1), palette);
+        render_hairline(frame, row(area.bottom() - 2), palette);
+        let hint = if max_scroll > 0 {
+            " Esc Close  ↑↓ Scroll  PgUp/PgDn Page  Home/End Jump"
+        } else {
+            " Esc Close  v Lenses  h Hosts  , Settings  q Quit"
+        };
+        frame.render_widget(
+            Line::styled(truncate(hint, width), palette.text_secondary),
+            row(area.bottom() - 1),
         );
     }
-    if let Some(rule) = top_rule {
-        render_hairline(frame, rule, palette);
+    for (line, y) in lines.into_iter().skip(offset).zip(body.y..body.bottom()) {
+        frame.render_widget(line, Rect::new(body.x, y, body.width, 1));
     }
+}
 
-    let entries: [(&str, &str); 16] = [
+fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
+    let control_entries: [(&str, &str); 15] = [
         (",", "Local daemon settings (interval, history)"),
-        ("v / V / 1-9", "Preview lenses, cycle, jump ([m] manage)"),
+        ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
-        ("h / Tab", "Switch hosts ([m] manage) or next host"),
+        ("h / Tab", "Choose a host or cycle through hosts"),
         ("h -> m", "Add, edit, probe, remove saved hosts"),
-        ("Space / [/]", "Pause live view and step through history"),
+        ("Space / [/]", "Pause or resume, step through history"),
         ("p / P", "Pin baseline / clear pinned baseline"),
         ("c", "Compare spike vs earlier clear baseline"),
         ("s / l", "Jump to peak pressure spike / live"),
         ("/", "Filter workloads by name, dir, or proc"),
         ("f", "Freeze or unfreeze workload row order"),
-        ("j / k / Enter", "Move selection and toggle inspector"),
+        ("j/k / ↑/↓", "Move selection or scroll help"),
+        ("Enter / Esc", "Inspect a workload or go back"),
         ("?", "Toggle this keyboard help screen"),
         ("q / Ctrl+C", "Quit baro"),
-        ("CPU%", "Workload CPU: 100% = one logical core"),
-        ("Peer !", "A background host needs attention"),
     ];
-    let key_col = if narrow { 13 } else { 15 };
-    let mut lines: Vec<Line<'_>> = entries
-        .into_iter()
-        .map(|(keys, desc)| {
-            let key_part = format!(" {}", pad_right(keys, key_col));
-            let desc_budget = width.saturating_sub(display_width(&key_part) + 1);
-            Line::from(vec![
-                Span::styled(key_part, Style::default().fg(palette.accent)),
-                Span::raw(" "),
-                Span::styled(
-                    truncate(desc, desc_budget),
-                    Style::default().fg(palette.text_primary),
-                ),
-            ])
-        })
-        .collect();
+    let version_info = format!(
+        "baro {} ({} · {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let recovery_entries: [(&str, &str); 8] = [
+        ("CPU%", "100% per logical core for workloads"),
+        ("Peer !", "A background host needs attention"),
+        ("Missing --", "No reading. Check sensor support and access"),
+        ("Daemon", "[,] Settings, [g] reload, [r] restart"),
+        ("Fallback", "Local sampling continues without barod"),
+        ("Peer err", "[h] then [m] to check the connection"),
+        ("History", "[l] returns to live readings"),
+        ("Version", version_info.as_str()),
+    ];
 
-    let max_rows = usize::from(body_area.height);
-    if lines.len() > max_rows {
-        lines.truncate(max_rows);
+    let mut lines = Vec::with_capacity(control_entries.len() + recovery_entries.len() + 2);
+    for (keys, desc) in control_entries {
+        push_help_entry(&mut lines, keys, desc, width, palette);
     }
-    frame.render_widget(Paragraph::new(lines), body_area);
+    lines.push(Line::from(Span::styled(
+        truncate(" Reading & recovery", width),
+        Style::default()
+            .fg(palette.text_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for (label, desc) in recovery_entries {
+        push_help_entry(&mut lines, label, desc, width, palette);
+    }
+    lines
+}
 
-    if let Some(rule) = bot_rule {
-        render_hairline(frame, rule, palette);
+fn push_help_entry(
+    lines: &mut Vec<Line<'static>>,
+    keys: &str,
+    desc: &str,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    if width < 30 {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" {keys}"), width),
+            Style::default().fg(palette.accent),
+        )));
+        for wrapped in wrap_lines("  ", desc, width) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(palette.text_primary),
+            )));
+        }
+        return;
     }
-    if let Some(ftr) = ftr_area {
-        let hint = if width >= 66 {
-            " [v] Lenses  [h] Hosts  [,] Settings  [Esc/?] Close  [q] Quit"
+
+    let key_col = if width < 70 { 13 } else { 15 };
+    let key_part = format!(" {} ", pad_right(keys, key_col));
+    let prefix_w = display_width(&key_part);
+    let desc_budget = width.saturating_sub(prefix_w).max(1);
+    let wrapped = wrap_lines("", desc, desc_budget);
+    for (idx, segment) in wrapped.into_iter().enumerate() {
+        if idx == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(key_part.clone(), Style::default().fg(palette.accent)),
+                Span::styled(segment, Style::default().fg(palette.text_primary)),
+            ]));
         } else {
-            " [v]Lenses [h]Hosts [,]Settings [Esc/?]Close [q]Quit"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(hint, width),
-                Style::default().fg(palette.text_secondary),
-            ))),
-            ftr,
-        );
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(prefix_w)),
+                Span::styled(segment, Style::default().fg(palette.text_primary)),
+            ]));
+        }
     }
 }
 

@@ -4,6 +4,7 @@ import argparse
 import sys
 import time
 from collections.abc import Iterator
+from typing import NamedTuple
 
 import gi
 
@@ -11,8 +12,21 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
 
-def controls(node: Atspi.Accessible) -> Iterator[tuple[str, str]]:
-    yield node.get_role_name(), node.get_name()
+class Control(NamedTuple):
+    role: str
+    name: str
+    focused: bool
+    description: str
+
+
+def controls(node: Atspi.Accessible) -> Iterator[Control]:
+    focused = node.get_state_set().contains(Atspi.StateType.FOCUSED)
+    yield Control(
+        node.get_role_name(),
+        node.get_name(),
+        focused,
+        node.get_description() if focused else "",
+    )
     for index in range(node.get_child_count()):
         child = node.get_child_at_index(index)
         if child is not None:
@@ -23,8 +37,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pid", type=int)
     parser.add_argument("--settings", action="store_true")
+    parser.add_argument("--quick-glance", action="store_true")
+    parser.add_argument("--focus")
+    parser.add_argument("--description")
+    parser.add_argument("--dialog")
     args = parser.parse_args()
     expected = {
+        ("heading", "linux-ml"),
+        ("list box", "Workloads"),
         ("button", "Sidebar"),
         ("radio button", "Default"),
         ("radio button", "Auto"),
@@ -32,28 +52,53 @@ def main() -> int:
         ("button", "Investigate peak"),
         ("button", "Compare"),
     }
-    dialog = ("dialog", "Daemon settings")
+    dialog = "Daemon settings" if args.settings else args.dialog
     if args.settings:
-        expected = {dialog, ("button", "Cancel  Esc")}
+        expected = {
+            ("button", "Cancel  Esc"),
+            ("entry", "Sampling interval"),
+            ("entry", "History capacity"),
+        }
+    if dialog:
+        expected.add(("dialog", dialog))
 
     Atspi.init()
     desktop = Atspi.get_desktop(0)
     deadline = time.monotonic() + 5
     last_error = ""
-    actual: list[tuple[str, str]] = []
+    actual: list[Control] = []
     while time.monotonic() < deadline:
         for index in range(desktop.get_child_count()):
             try:
                 app = desktop.get_child_at_index(index)
                 if app is not None and app.get_process_id() == args.pid:
                     actual = list(controls(app))
-                    if (
-                        expected.issubset(actual)
-                        and (dialog in actual) == args.settings
+                    names = {(c.role, c.name) for c in actual}
+                    focused = [c for c in actual if c.focused]
+                    if args.quick_glance:
+                        if not any(
+                            c.role == "dialog"
+                            and c.name.startswith("Quick-Glance · linux-ml · ")
+                            for c in actual
+                        ):
+                            continue
+                    elif not expected.issubset(names):
+                        continue
+                    if not (dialog or args.quick_glance) and any(
+                        c.role == "dialog" for c in actual
                     ):
-                        for role, name in actual:
-                            print(role, name)
-                        return 0
+                        continue
+                    if args.focus and (
+                        len(focused) != 1 or focused[0].name != args.focus
+                    ):
+                        continue
+                    if args.description and not any(
+                        args.description in c.description for c in focused
+                    ):
+                        continue
+                    for control in actual:
+                        print(*control)
+                    return 0
             except GLib.Error as error:
                 last_error = str(error)
         while GLib.MainContext.default().iteration(False):

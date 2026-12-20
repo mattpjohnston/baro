@@ -16,6 +16,18 @@ Local and remote machines share the same workspace. Background telemetry and his
 
 Baro is in development. The [first downloadable alpha](https://github.com/mattpjohnston/baro/milestone/5) targets local monitoring on Linux, macOS and Windows. Each package should let someone use the desktop, terminal or command line independently. See the [release plan](PLAN.md#3-release-roadmap) for what still needs verification.
 
+## First run and recovery
+
+| Task | Desktop | Terminal | Command line |
+| --- | --- | --- | --- |
+| Check the version | Open **Search** with Ctrl+K (Cmd+K on macOS), type `about` and press Enter. | Press `?`. Use the arrow keys or Page Down to read the rest of the help. | Run `baro --version`, `baro-gui --version` and `barod --version`. |
+| Check the local daemon | Press Ctrl+, (Cmd+, on macOS). Compare saved and active values. Escape discards edits. | Press `,` for Settings and `g` to reload. | Run `baro server status`. If the daemon is stopped, run `baro server start`. |
+| Check a remote host | Open **Manage**, choose **Manage hosts** and select **Test connection**. | Press `h`, then `m` to check the saved connection. | Run `baro hosts check lab` with your host name. |
+
+If the local daemon is offline, the desktop and terminal can keep sampling locally. Reopen Baro with automatic startup enabled to start the daemon again. In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
+
+A dash or gap means Baro has no reading. Check that the host provides the sensor and that the account running the collector has access. For example, an empty `gpus` array in a JSON snapshot means Baro has no GPU measurements. A reported utilization of 0% means the device was idle at that sample.
+
 ## Investigate a stall
 
 Try the same simulated workload in all three interfaces. The example captures a storage stall during model training.

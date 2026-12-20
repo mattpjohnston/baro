@@ -336,3 +336,44 @@ fn snapshot_separates_capacity_score_and_observed_wait() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn first_run_preserves_stdout_for_scripts_and_names_recovery_steps() -> TestResult {
+    let cli = Cli::new("first-run")?;
+    assert_eq!(
+        cli.success(&["--version"])?.trim(),
+        concat!("baro ", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(cli.success(&["--help"])?.contains("baro --demo"));
+    for args in [&[][..], &["--demo"], &["--demo-multi-host"]] {
+        cli.rejected(args, 2, "--once")?;
+    }
+    cli.rejected(&["--json"], 2, "--once")?;
+    cli.rejected(&["--demo", "-S", "lab", "--once"], 2, "--demo")?;
+    let demo = cli.json(&["--demo", "--once", "--json"])?;
+    assert_eq!(demo, cli.json(&["--demo-multi-host", "--once", "--json"])?);
+    for host in ["mbp-m4", "win-gaming", "linux-ml"] {
+        let selected = cli.json(&["--demo-multi-host", "--once", "--json", "-S", host])?;
+        assert_eq!(
+            selected.pointer("/host/id").and_then(Value::as_str),
+            Some(host)
+        );
+    }
+    let args = ["--demo-multi-host", "--once", "--json", "-S", "mac-studio"];
+    assert_eq!(
+        cli.json(&args)?.pointer("/host/id").and_then(Value::as_str),
+        Some("mac-studio")
+    );
+    cli.rejected(
+        &["--demo-multi-host", "--once", "--json", "-S", "missing"],
+        1,
+        "unknown demo host",
+    )?;
+    for (file, command) in [("hosts.json", "hosts"), ("lenses.json", "lenses")] {
+        let path = cli.0.join(file);
+        fs::write(&path, "{broken")?;
+        cli.rejected(&[command, "list"], 1, "Repair this file")?;
+        assert_eq!(fs::read_to_string(path)?, "{broken");
+    }
+    Ok(())
+}

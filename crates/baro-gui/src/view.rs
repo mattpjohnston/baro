@@ -114,6 +114,7 @@ struct UiFrameStyle {
     metrics: DensityMetrics,
     opacity: f32,
     is_fullscreen: bool,
+    accessibility: bool,
 }
 pub(crate) const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
@@ -311,6 +312,7 @@ pub struct BaroGuiView {
     os_appearance: SystemAppearance,
     motion: MotionRuntime,
     focus_handle: FocusHandle,
+    return_focus: Option<gpui::WeakFocusHandle>,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     palette_scroll: ScrollHandle,
     hud_lifecycle: HudOverlayLifecycle,
@@ -421,6 +423,7 @@ impl BaroGuiView {
             os_appearance: init_os_appearance,
             motion: MotionRuntime::default(),
             focus_handle,
+            return_focus: None,
             ribbon_bounds: Rc::new(Cell::new(None)),
             palette_scroll: ScrollHandle::new(),
             hud_lifecycle: HudOverlayLifecycle::Closed,
@@ -1320,6 +1323,7 @@ impl BaroGuiView {
             metrics,
             opacity: self.state.effective_opacity_for(peers),
             is_fullscreen: window.is_fullscreen(),
+            accessibility: window.is_a11y_active(),
         }
     }
 }
@@ -1442,6 +1446,26 @@ impl Render for BaroGuiView {
             self.sync_platform_appearance(window, cx);
         }
         let pal = self.state.resolved_palette();
+        if self.modal_open() {
+            if self.return_focus.is_none() {
+                self.return_focus = Some(
+                    window
+                        .focused(cx)
+                        .as_ref()
+                        .unwrap_or(&self.focus_handle)
+                        .downgrade(),
+                );
+                self.focus_handle.focus(window, cx);
+            } else if !self.prefs_ui.open && !self.focus_handle.is_focused(window) {
+                self.focus_handle.focus(window, cx);
+            }
+        } else if let Some(previous) = self.return_focus.take() {
+            previous
+                .upgrade()
+                .as_ref()
+                .unwrap_or(&self.focus_handle)
+                .focus(window, cx);
+        }
         let content = self.render_workspace_shell(&pal, window, cx);
 
         div()
@@ -1496,26 +1520,7 @@ impl Render for BaroGuiView {
             .on_action::<CycleHudCorner>(cx.listener(|this, _, window, cx| {
                 this.dispatch_gui_action(GuiAction::CycleHudCorner, window, cx);
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.prefs_ui.open && ev.keystroke.key == "tab" {
-                    if ev.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.manager.open {
-                    this.manage_key(ev, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.investigation_key(ev, cx) {
-                    return;
-                }
-                this.handle_key_down(ev, window, cx);
-            }))
+            .on_key_down(cx.listener(Self::route_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.handle_scrub_mouse_move(ev, cx);
             }))
@@ -1562,6 +1567,63 @@ impl BaroGuiView {
         }
     }
 
+    fn route_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let modifiers = &ev.keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        if plain && (!self.modal_open() || self.prefs_ui.open) && key == "tab" {
+            if ev.keystroke.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if plain && !self.modal_open() && !self.focus_handle.is_focused(window) {
+            match key {
+                "enter" | "space" => return,
+                "escape" => {
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.manager.open {
+            self.manage_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.investigation_key(ev, cx) {
+            return;
+        }
+        self.handle_key_down(ev, window, cx);
+    }
+
+    fn modal_open(&self) -> bool {
+        self.manager.open
+            || self.settings.open
+            || self.prefs_ui.open
+            || self.state.palette_open
+            || self.state.panel.is_some()
+    }
+
+    fn workspace_button(
+        &self,
+        id: &'static str,
+        label: &str,
+        pal: &GuiPalette,
+        radius: f32,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> Stateful<Div> {
+        toolbar_btn(id, label, false, pal, radius, on_click)
+            .tab_index(0)
+            .tab_stop(!self.modal_open())
+            .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
+    }
+
     fn render_toolbar(
         &self,
         view: &ActiveGuiView<'_>,
@@ -1582,10 +1644,9 @@ impl BaroGuiView {
             .items_center()
             .gap_2();
         if !rail_auto_collapsed {
-            left = left.child(toolbar_btn(
+            left = left.child(self.workspace_button(
                 "toggle-rail-btn",
                 "Sidebar",
-                false,
                 pal,
                 chrome.control_radius_px,
                 cx.listener(|this, _, _, cx| {
@@ -1645,17 +1706,12 @@ impl BaroGuiView {
                     .items_center()
                     .justify_between()
                     .child(left.child(title_drag))
-                    .child(Self::render_toolbar_actions(
-                        self.source.is_demo(),
-                        pal,
-                        chrome.control_radius_px,
-                        cx,
-                    )),
+                    .child(self.render_toolbar_actions(pal, chrome.control_radius_px, cx)),
             )
     }
 
     fn render_toolbar_actions(
-        demo: bool,
+        &self,
         pal: &GuiPalette,
         control_radius_px: f32,
         cx: &mut Context<Self>,
@@ -1671,7 +1727,7 @@ impl BaroGuiView {
             .flex_row()
             .items_center()
             .gap_2()
-            .when(demo, |el| {
+            .when(self.source.is_demo(), |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
@@ -1681,18 +1737,16 @@ impl BaroGuiView {
                         .child("Sample data"),
                 )
             })
-            .child(toolbar_btn(
+            .child(self.workspace_button(
                 "manage-btn",
                 "Manage",
-                false,
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, _, cx| this.open_manager(cx)),
             ))
-            .child(toolbar_btn(
+            .child(self.workspace_button(
                 "open-palette-btn",
                 palette_shortcut,
-                false,
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, _, cx| {
@@ -1700,10 +1754,9 @@ impl BaroGuiView {
                     cx.notify();
                 }),
             ))
-            .child(toolbar_btn(
+            .child(self.workspace_button(
                 "open-prefs-btn",
                 "Appearance",
-                false,
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, _, cx| {
@@ -2068,7 +2121,7 @@ impl BaroGuiView {
                     style.metrics,
                     self.state.is_scrubbed(),
                 ))
-                .child(self.render_workloads_section(view, ev, pal, style.metrics, cx));
+                .child(self.render_workloads_section(view, ev, pal, style, cx));
         } else {
             col = col.child(
                 div()
@@ -2143,6 +2196,9 @@ impl BaroGuiView {
                                 div()
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .id("host-name")
+                                    .role(gpui::Role::Heading)
+                                    .aria_label(view.host_label.to_owned())
                                     .child(view.host_label.to_string()),
                             )
                             .child(
@@ -2230,6 +2286,10 @@ impl BaroGuiView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(accent)
                                     .truncate()
+                                    .id("health-reading")
+                                    .role(gpui::Role::Label)
+                                    .aria_value(title.clone())
+                                    .aria_description(detail.to_owned())
                                     .child(title),
                             )
                             .child(
@@ -2490,9 +2550,10 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         ev: &EvaluatedView,
         pal: &GuiPalette,
-        metrics: DensityMetrics,
+        style: UiFrameStyle,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = style.metrics;
         let pad_x = px(metrics.section_pad_x);
         let pad_y = px(metrics.section_pad_y);
         let frozen = self.state.stabilizer.is_hover_frozen();
@@ -2501,6 +2562,8 @@ impl BaroGuiView {
 
         let mut list = div()
             .id("workloads-hover-region")
+            .role(gpui::Role::ListBox)
+            .aria_label("Workloads")
             .debug_selector(|| String::from("baro-workloads-hover"))
             .flex()
             .flex_col()
@@ -2559,9 +2622,10 @@ impl BaroGuiView {
 
             for item in group_items {
                 let is_sel = selected_id == Some(item.group.id.as_str());
-                list = list.child(Self::render_workload_row(
-                    row_idx, item, is_sel, ev, pal, metrics, cx,
-                ));
+                let row = Self::render_workload_row(row_idx, item, is_sel, ev, pal, metrics, cx);
+                list = list.child(row.when(style.accessibility, |row| {
+                    self.describe_workload(row, item, is_sel)
+                }));
                 row_idx += 1;
             }
 
@@ -2743,6 +2807,34 @@ impl BaroGuiView {
                     .child(fixed_mono_cell("CPU%", 64.0, pal.text_muted))
                     .child(fixed_mono_cell("Memory", 64.0, pal.text_muted))
                     .child(fixed_mono_cell(extra_header, 68.0, pal.text_muted)),
+            )
+    }
+
+    fn describe_workload(
+        &self,
+        row: Stateful<Div>,
+        item: &StabilizedWorkload,
+        is_sel: bool,
+    ) -> Stateful<Div> {
+        let group = &item.group;
+        row.role(gpui::Role::ListBoxOption)
+            .aria_label(format!(
+                "{} {}",
+                group.application_name(),
+                group
+                    .project_name()
+                    .unwrap_or_else(|| short_directory(&group.directory, 38))
+            ))
+            .aria_description(format!(
+                "{} processes, {:.0}% CPU per core, {} memory",
+                group.proc_count,
+                group.cpu_pct.value(),
+                group.rss.format_compact()
+            ))
+            .aria_selected(is_sel)
+            .when(
+                is_sel && !self.modal_open(),
+                gpui::StatefulInteractiveElement::aria_active_descendant,
             )
     }
 
@@ -3086,6 +3178,10 @@ impl BaroGuiView {
                     .py_3()
                     .text_xs()
                     .text_color(pal.text_muted)
+                    .id("no-commands")
+                    .role(gpui::Role::Status)
+                    .aria_label("No matching commands")
+                    .aria_active_descendant()
                     .child("No matching commands"),
             );
         } else {
@@ -3100,15 +3196,6 @@ impl BaroGuiView {
                 ));
             }
         }
-
-        let (input_text, input_color) = if query.is_empty() {
-            (
-                String::from("Type to filter hosts, lenses, timeline, or appearance..."),
-                pal.text_muted,
-            )
-        } else {
-            (query.to_string(), pal.text_primary)
-        };
 
         div()
             .id("palette-backdrop")
@@ -3132,6 +3219,8 @@ impl BaroGuiView {
             .child(
                 div()
                     .id("palette-dialog")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Command palette")
                     .debug_selector(|| String::from("baro-palette-dialog"))
                     .w_full()
                     .max_w(px(520.0))
@@ -3146,8 +3235,7 @@ impl BaroGuiView {
                         cx.stop_propagation();
                     })
                     .child(Self::render_palette_header(
-                        &input_text,
-                        input_color,
+                        query,
                         pal,
                         chrome.control_radius_px,
                         cx,
@@ -3157,8 +3245,7 @@ impl BaroGuiView {
     }
 
     fn render_palette_header(
-        input_text: &str,
-        input_color: Hsla,
+        query: &str,
         pal: &GuiPalette,
         control_radius_px: f32,
         cx: &mut Context<Self>,
@@ -3179,8 +3266,16 @@ impl BaroGuiView {
                     .min_w(px(0.0))
                     .truncate()
                     .text_sm()
-                    .text_color(input_color)
-                    .child(input_text.to_string()),
+                    .id("palette-query")
+                    .role(gpui::Role::SearchInput)
+                    .aria_label("Search commands")
+                    .aria_value(query.to_owned())
+                    .aria_description(query.to_owned())
+                    .when(query.is_empty(), |el| {
+                        el.text_color(pal.text_muted)
+                            .child("Type to filter hosts, lenses, timeline, or appearance...")
+                    })
+                    .when(!query.is_empty(), |el| el.child(query.to_owned())),
             )
             .child(toolbar_btn(
                 "palette-close-btn",
@@ -3212,6 +3307,13 @@ impl BaroGuiView {
 
         div()
             .id(SharedString::from(format!("pal-item-{idx}")))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(cmd.label.clone())
+            .aria_selected(is_sel)
+            .when(
+                is_sel,
+                gpui::StatefulInteractiveElement::aria_active_descendant,
+            )
             .debug_selector(move || format!("baro-palette-item-{idx}"))
             .px_3()
             .py_1p5()
@@ -3295,6 +3397,9 @@ fn render_subsystems_section(
         container = container.child(
             div()
                 .id(SharedString::from(format!("subsys-row-{idx}")))
+                .role(gpui::Role::Label)
+                .aria_value(format!("{} {}", row.label, row.primary))
+                .aria_description(row.context.clone())
                 .h(px(metrics.row_height_px))
                 .flex()
                 .flex_row()
@@ -3722,7 +3827,7 @@ fn toolbar_btn(
     pal: &GuiPalette,
     radius_px: f32,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(gpui::Role::Button)
@@ -4071,37 +4176,21 @@ pub fn demo_multi_host_collectors() -> (
     use baro_core::hosts::PeerStatus;
     use baro_core::sim::SimScenario;
 
-    let specs = [
-        (
-            "mbp-m4",
-            PeerStatus::Local,
-            SimScenario::AgentsMemory,
-            11_u64,
-        ),
-        (
-            "linux-ml",
-            PeerStatus::Connected {
+    let mut slots = Vec::new();
+    let mut sims = Vec::new();
+    for (scenario, seed) in baro_core::sim::DEMO_HOSTS {
+        let status = match scenario {
+            SimScenario::AgentsMemory => PeerStatus::Local,
+            SimScenario::MlDataloader => PeerStatus::Connected {
                 transport: String::from("ts"),
                 rtt_ms: Some(4),
             },
-            SimScenario::MlDataloader,
-            22_u64,
-        ),
-        (
-            "win-gaming",
-            PeerStatus::Connected {
+            SimScenario::GamingStutter => PeerStatus::Connected {
                 transport: String::from("ssh"),
                 rtt_ms: Some(12),
             },
-            SimScenario::GamingStutter,
-            33_u64,
-        ),
-    ];
-
-    let mut slots = Vec::with_capacity(specs.len());
-    let mut sims = Vec::with_capacity(specs.len());
-    for (name, status, scenario, seed) in specs {
-        let label = HostId::new(name).unwrap_or_else(|_| HostId::localhost());
+        };
+        let label = HostId::new(scenario.host_name()).unwrap_or_else(|_| HostId::localhost());
         let sim = SimCollector::with_scenario(seed, scenario);
         slots.push((label, status));
         sims.push(sim);
@@ -4256,7 +4345,7 @@ impl BaroGuiView {
                 active.map(|a| format!("active {}", a.history_frames())),
             ),
         };
-        let focused = ed.focus == which;
+        let focused = ed.focus == which && !ed.confirm_restart;
         let meta = [saved, running]
             .into_iter()
             .flatten()
@@ -4285,6 +4374,14 @@ impl BaroGuiView {
                     .child(
                         div()
                             .id(id)
+                            .role(gpui::Role::TextInput)
+                            .aria_label(label)
+                            .aria_value(value.clone())
+                            .aria_description(format!("Draft {value} {unit} · {meta}"))
+                            .when(
+                                focused,
+                                gpui::StatefulInteractiveElement::aria_active_descendant,
+                            )
                             .debug_selector(move || id.to_string())
                             .w(px(120.0))
                             .px_2()
@@ -4386,46 +4483,52 @@ impl BaroGuiView {
     }
 
     fn render_settings_confirm(pal: &GuiPalette, radius: f32, cx: &mut Context<Self>) -> Div {
+        let warning = "Restarting clears the local daemon's in-memory history. Peer connections are not affected.";
         div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .debug_selector(|| String::from("baro-settings-restart-warning"))
-                        .text_xs()
-                        .text_color(pal.pressure)
-                        .child("Restarting clears the local daemon's in-memory history. Peer connections are not affected."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(toolbar_btn(
-                            "settings-keep-running-btn",
-                            "Keep running  Esc",
-                            false,
-                            pal,
-                            radius,
-                            cx.listener(|this, _, _, cx| {
-                                this.settings.cancel_restart();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(toolbar_btn(
-                            "settings-confirm-restart-btn",
-                            "Restart and clear history  Enter",
-                            true,
-                            pal,
-                            radius,
-                            cx.listener(|this, _, _, cx| {
-                                this.confirm_settings_restart(cx);
-                                cx.notify();
-                            }),
-                        )),
-                )
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id("restart-warning")
+                    .role(gpui::Role::AlertDialog)
+                    .aria_label("Restart local daemon?")
+                    .aria_description(warning)
+                    .aria_active_descendant()
+                    .debug_selector(|| String::from("baro-settings-restart-warning"))
+                    .text_xs()
+                    .text_color(pal.pressure)
+                    .child(warning),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(toolbar_btn(
+                        "settings-keep-running-btn",
+                        "Keep running  Esc",
+                        false,
+                        pal,
+                        radius,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.cancel_restart();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "settings-confirm-restart-btn",
+                        "Restart and clear history  Enter",
+                        true,
+                        pal,
+                        radius,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_settings_restart(cx);
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
 
     fn render_settings_header(target: &str, pal: &GuiPalette) -> Div {
@@ -4535,6 +4638,7 @@ impl BaroGuiView {
                     .id("settings-dialog")
                     .role(gpui::Role::Dialog)
                     .aria_label("Daemon settings")
+                    .aria_description(target.clone())
                     .debug_selector(|| String::from("baro-settings-dialog"))
                     .w_full()
                     .max_w(px(520.0))
@@ -4558,6 +4662,9 @@ impl BaroGuiView {
                                 div()
                                     .pt_1()
                                     .text_xs()
+                                    .id("settings-summary")
+                                    .role(gpui::Role::Label)
+                                    .aria_value(summary.0.clone())
                                     .text_color(summary.1)
                                     .child(summary.0),
                             )
@@ -4566,6 +4673,9 @@ impl BaroGuiView {
                                 let (text, color) =
                                     status.unwrap_or_else(|| (String::new(), pal.text_muted));
                                 div()
+                                    .id("settings-status")
+                                    .role(gpui::Role::Status)
+                                    .aria_value(text.clone())
                                     .debug_selector(|| String::from("baro-settings-status"))
                                     .pt_1()
                                     .min_h(px(20.0))

@@ -750,8 +750,8 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
 
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
+initial = termios.tcgetattr(slave)
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-os.close(slave)
 
 buf = bytearray()
 def drain(duration):
@@ -777,6 +777,10 @@ while b"Quit" not in buf and time.monotonic() < deadline:
 
 # 1. Discoverable help at 58x20
 send(b"?", 0.25)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 38, 0, 0))
+send(b"G")
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
+send(b"G")
 send(b"\x1b", 0.2)
 # 2. Spike vs preceding healthy comparison shortcut, then clear
 send(b"c", 0.3)
@@ -791,6 +795,11 @@ send(b"\x1b", 0.2)
 send(b"q", 0.25)
 
 rc = proc.wait(timeout=5)
+drain(.1)
+assert termios.tcgetattr(slave) == initial, "terminal settings changed"
+assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
+assert not re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf), "colour in NO_COLOR mode"
+os.close(slave)
 os.close(master)
 # Ratatui can skip unchanged blank cells with a cursor move between words.
 sys.stdout.buffer.write(re.sub(rb"\x1b\[[0-9;]*H", b" ", buf))
@@ -813,6 +822,7 @@ fn run_pty_58_demo(
         .env("BARO_HOSTS_PATH", sandbox.join("hosts.json"))
         .env("BARO_LENSES_PATH", lenses_path)
         .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
         .output()
 }
 
@@ -850,6 +860,9 @@ fn pty_58_column_compare_auto_reason_and_live_lens_preview()
         String::from_utf8_lossy(&out.stderr)
     );
     let screen = String::from_utf8_lossy(&out.stdout);
+    assert!(screen.contains("▶"), "no selection in monochrome mode");
+    assert!(screen.contains(env!("CARGO_PKG_VERSION")));
+    assert!(screen.contains("Version"), "could not reach end of help");
     assert!(screen.contains("Pin baseline"), "missing help in PTY");
     assert!(
         screen.contains("Compare spike"),

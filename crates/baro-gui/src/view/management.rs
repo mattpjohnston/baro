@@ -301,6 +301,11 @@ impl BaroGuiView {
                         control(format!("{value}{suffix}"), focused, Command::Lens(field))
                             .aria_label(field.label())
                             .aria_value(value.to_owned())
+                            .aria_description(value.to_owned())
+                            .when(
+                                focused,
+                                gpui::StatefulInteractiveElement::aria_active_descendant,
+                            )
                             .when(field.is_text(), |el| el.role(Role::TextInput)),
                     );
                 }
@@ -449,7 +454,12 @@ impl BaroGuiView {
                             )
                             .role(Role::TextInput)
                             .aria_label(field.label())
-                            .aria_value(text.to_owned()),
+                            .aria_value(text.to_owned())
+                            .aria_description(text.to_owned())
+                            .when(
+                                focused,
+                                gpui::StatefulInteractiveElement::aria_active_descendant,
+                            ),
                         ),
                 );
             }
@@ -473,6 +483,10 @@ impl BaroGuiView {
             .debug_selector(move || format!("management-{action:?}"))
             .role(Role::Button)
             .aria_label(id.clone())
+            .when(
+                active && matches!(action, Command::Select(_)),
+                gpui::StatefulInteractiveElement::aria_active_descendant,
+            )
             .when(
                 matches!(action, Command::Select(_) | Command::Metric(_)),
                 |el| el.aria_selected(active),

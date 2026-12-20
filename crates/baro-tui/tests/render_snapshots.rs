@@ -1254,3 +1254,38 @@ fn workload_names_expose_friendly_project_context_at_wide_and_narrow_widths() {
         "codex"
     );
 }
+
+#[test]
+fn help_keeps_recovery_reachable_when_resizing_and_restores_the_first_page() {
+    let mut state = AppState::new(ThemeKind::Inherit);
+    for (width, height) in [(38, 8), (58, 12), (82, 18), (116, 40)] {
+        state.handle_key(key_press(KeyCode::Char('?')));
+        let first = render_to_string(&state, width, height);
+        assert!(first.contains(env!("CARGO_PKG_VERSION")), "{first}");
+        assert!(first.contains("Local daemon"), "{first}");
+        assert_no_box_corners(&first);
+        state.handle_key(key_press(KeyCode::End));
+        let last = render_to_string(&state, width, height);
+        assert!(last.contains("Version"), "{last}");
+        let resized = render_to_string(&state, 80, 16);
+        if height < 40 {
+            assert!(resized.contains("Missing --"), "{resized}");
+        }
+        state.handle_key(key_press(KeyCode::Up));
+        let previous = render_to_string(&state, 80, 16);
+        if height < 40 {
+            assert_ne!(resized, previous);
+        }
+        state.handle_key(key_press(KeyCode::Esc));
+    }
+    for (shortcut, mode) in [
+        (',', InputMode::Settings),
+        ('h', InputMode::HostSwitcher),
+        ('v', InputMode::LensSwitcher),
+    ] {
+        state.handle_key(key_press(KeyCode::Char('?')));
+        state.handle_key(key_press(KeyCode::Char(shortcut)));
+        assert_eq!(state.input_mode, mode);
+        state.handle_key(key_press(KeyCode::Esc));
+    }
+}

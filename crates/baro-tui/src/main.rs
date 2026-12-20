@@ -3,13 +3,14 @@
 mod history;
 mod lenses;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -25,7 +26,7 @@ use baro_core::lens::evaluate;
 use baro_core::presentation::{network_rate, power_label};
 use baro_core::profiles::LensBook;
 use baro_core::settings::DaemonSettings;
-use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
@@ -94,11 +95,11 @@ struct Cli {
     no_autostart: bool,
 
     /// Use deterministic simulated telemetry instead of live OS counters.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["host", "peers"])]
     demo: bool,
 
-    /// Populate three simulated hosts (`ml-rig-01`, `mac-studio`, `gaming-pc`) in `--demo` mode.
-    #[arg(long)]
+    /// Populate three simulated hosts (`linux-ml`, `mbp-m4`, `win-gaming`).
+    #[arg(long, conflicts_with = "peers")]
     demo_multi_host: bool,
 
     /// Simulation scenario to preseed when `--demo` is enabled.
@@ -110,7 +111,7 @@ struct Cli {
     once: bool,
 
     /// Emit JSON snapshot to stdout (pair with --once).
-    #[arg(long)]
+    #[arg(long, requires = "once")]
     json: bool,
 
     /// Built-in color theme for the TUI.
@@ -246,11 +247,21 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "baro: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
 
     if let Some(cmd) = cli.command.take() {
@@ -262,6 +273,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if !cli.once
+        && (!io::stdin().is_terminal()
+            || !io::stdout().is_terminal()
+            || std::env::var_os("TERM").is_some_and(|term| term == "dumb"))
+    {
+        Cli::command().error(clap::error::ErrorKind::InvalidValue,
+            "interactive mode needs a terminal on stdin and stdout with cursor support. Use `baro --once` or `baro --once --json` for noninteractive output.").exit();
+    }
     let palette = load_palette(&cli)?;
 
     if cli.demo_multi_host {
@@ -465,7 +484,8 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
         }
         ServerAction::Stop { socket } => {
             let sock = socket.clone().unwrap_or_else(default_socket_path);
-            let pid = stop_local_daemon(&sock)?;
+            let pid = stop_local_daemon(&sock)
+                .map_err(|err| format!("cannot stop barod ({}): {err}", sock.display()))?;
             writeln!(out, "Stopped barod (pid {pid})")?;
             Ok(())
         }
@@ -615,23 +635,12 @@ fn handle_server_restart_cmd(
 
 fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::error::Error>> {
     let tick_ms = cli.tick_ms.max(100);
-    let specs_meta = [
-        ("ml-rig-01", 7_u64, SimScenario::MlDataloader),
-        ("mac-studio", 19_u64, SimScenario::AgentsMemory),
-        ("gaming-pc", 31_u64, SimScenario::GamingStutter),
-    ];
-    let active_idx = cli
-        .host
-        .as_deref()
-        .and_then(|target| specs_meta.iter().position(|(name, _, _)| *name == target))
-        .unwrap_or(0);
-
+    let active_idx = demo_host_index(cli.host.as_deref())?;
+    let Some(&(scenario, seed)) = DEMO_HOSTS.get(active_idx) else {
+        return Err("missing demo host".into());
+    };
+    let label = cli.host.as_deref().unwrap_or(scenario.host_name());
     if cli.once {
-        let (label, seed, scenario) = specs_meta.get(active_idx).copied().unwrap_or((
-            "ml-rig-01",
-            7_u64,
-            SimScenario::MlDataloader,
-        ));
         let mut sim = SimCollector::with_scenario(seed, scenario);
         let preseed = sim.preseed_history(120);
         if let Some(mut last) = preseed.into_iter().last() {
@@ -641,9 +650,14 @@ fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std
         return Ok(());
     }
 
-    let mut initial_slots = Vec::with_capacity(specs_meta.len());
-    let mut peer_specs = Vec::with_capacity(specs_meta.len());
-    for (name, seed, scenario) in specs_meta {
+    let mut initial_slots = Vec::with_capacity(DEMO_HOSTS.len());
+    let mut peer_specs = Vec::with_capacity(DEMO_HOSTS.len());
+    for (idx, (scenario, seed)) in DEMO_HOSTS.into_iter().enumerate() {
+        let name = if idx == active_idx {
+            label
+        } else {
+            scenario.host_name()
+        };
         let label = HostId::new(name)?;
         initial_slots.push((label.clone(), PeerStatus::Local));
         peer_specs.push(PeerSpec::DemoSimulated {

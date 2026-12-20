@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use baro_core::hosts::{HostRegistry, PeerStatus};
-use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::sim::{SimCollector, SimScenario, demo_host_index};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
 use baro_gui::actions::{
@@ -79,11 +79,11 @@ struct Cli {
     no_autostart: bool,
 
     /// Use deterministic simulated telemetry instead of live OS counters.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["host", "peers"])]
     demo: bool,
 
     /// Populate three simulated hosts (`mbp-m4`, `linux-ml`, `win-gaming`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "peers")]
     demo_multi_host: bool,
 
     /// Simulation scenario when `--demo` is enabled.
@@ -175,12 +175,13 @@ fn build_launch_plan(
 ) -> Result<LaunchPlan, Box<dyn std::error::Error>> {
     let tick_ms = cli.tick_ms.max(100);
     if cli.demo_multi_host {
-        let (slots, mut sims) = demo_multi_host_collectors();
-        let active_idx = cli
-            .host
-            .as_deref()
-            .and_then(|target| slots.iter().position(|(id, _)| id.as_str() == target))
-            .unwrap_or(0);
+        let active_idx = demo_host_index(cli.host.as_deref())?;
+        let (mut slots, mut sims) = demo_multi_host_collectors();
+        if let Some(target) = &cli.host
+            && let Some((label, _)) = slots.get_mut(active_idx)
+        {
+            *label = HostId::new(target.clone())?;
+        }
         let mut state =
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
         state.hud_corner = cli.hud_corner;
@@ -198,7 +199,7 @@ fn build_launch_plan(
     if cli.demo {
         let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
         let preseed = sim.preseed_history(120);
-        let label = HostId::new("demo-host")?;
+        let label = HostId::new(SimScenario::from(cli.demo_scenario).host_name())?;
         let mut state = GuiState::with_peers(
             vec![(label, PeerStatus::Local)],
             0,
