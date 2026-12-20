@@ -60,7 +60,7 @@ impl NativeTrayHandle {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -105,34 +105,32 @@ mod linux {
 
     impl LinuxTrayHandle {
         pub(super) fn start(initial: TraySnapshot, queue: TrayEventQueue) -> Option<Self> {
-            let probe_conn = Connection::session().ok()?;
-            if !has_status_notifier_watcher(&probe_conn) {
+            let conn = zbus::blocking::connection::Builder::session()
+                .ok()?
+                .method_timeout(Duration::from_secs(2))
+                .build()
+                .ok()?;
+            if !has_status_notifier_watcher(&conn) {
                 return None;
             }
-            drop(probe_conn);
-
-            let (cmd_tx, cmd_rx) = mpsc::channel();
-            let (ready_tx, ready_rx) = mpsc::channel();
             let shared = Arc::new(Mutex::new(LinuxTrayState {
                 snapshot: initial,
                 menu_revision: 1,
             }));
-
+            register_item(&conn, &shared, queue).ok()?;
+            let (tx, rx) = mpsc::channel();
             let thread = thread::Builder::new()
                 .name(String::from("baro-tray-sni"))
-                .spawn(move || run_sni_thread(&shared, &queue, &ready_tx, &cmd_rx))
-                .ok()?;
-
-            if let Ok(true) = ready_rx.recv_timeout(Duration::from_secs(2)) {
-                Some(Self {
-                    tx: cmd_tx,
-                    thread: Some(thread),
+                .spawn(move || {
+                    while let Ok(LinuxTrayCmd::Update(next)) = rx.recv() {
+                        apply_sni_update(&conn, &shared, next);
+                    }
                 })
-            } else {
-                let _ = cmd_tx.send(LinuxTrayCmd::Shutdown);
-                let _ = thread.join();
-                None
-            }
+                .ok()?;
+            Some(Self {
+                tx,
+                thread: Some(thread),
+            })
         }
 
         pub(super) fn update(&self, snapshot: TraySnapshot) {
@@ -162,30 +160,21 @@ mod linux {
         reply.body().deserialize::<bool>().unwrap_or(false)
     }
 
-    fn run_sni_thread(
+    fn register_item(
+        conn: &Connection,
         shared: &SharedLinuxState,
-        queue: &TrayEventQueue,
-        ready_tx: &Sender<bool>,
-        cmd_rx: &Receiver<LinuxTrayCmd>,
-    ) {
-        let Ok(conn) = Connection::session() else {
-            let _ = ready_tx.send(false);
-            return;
-        };
+        queue: TrayEventQueue,
+    ) -> zbus::Result<()> {
         let sni = BaroSniIface {
             state: Arc::clone(shared),
             queue: queue.clone(),
         };
         let menu = BaroDbusMenuIface {
             state: Arc::clone(shared),
-            queue: queue.clone(),
+            queue,
         };
-        if conn.object_server().at(SNI_PATH, sni).is_err()
-            || conn.object_server().at(MENU_PATH, menu).is_err()
-        {
-            let _ = ready_tx.send(false);
-            return;
-        }
+        conn.object_server().at(SNI_PATH, sni)?;
+        conn.object_server().at(MENU_PATH, menu)?;
 
         let unique_tag: String = conn.unique_name().map_or_else(
             || String::from("baro"),
@@ -203,31 +192,15 @@ mod linux {
             },
         );
         let bus_name = format!("org.kde.StatusNotifierItem-{unique_tag}-1");
-        if conn.request_name(bus_name.as_str()).is_err() {
-            let _ = ready_tx.send(false);
-            return;
-        }
-        if conn
-            .call_method(
-                Some(WATCHER_SERVICE),
-                WATCHER_PATH,
-                Some(WATCHER_SERVICE),
-                "RegisterStatusNotifierItem",
-                &bus_name,
-            )
-            .is_err()
-        {
-            let _ = ready_tx.send(false);
-            return;
-        }
-        let _ = ready_tx.send(true);
-
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                LinuxTrayCmd::Update(next) => apply_sni_update(&conn, shared, next),
-                LinuxTrayCmd::Shutdown => break,
-            }
-        }
+        conn.request_name(bus_name.as_str())?;
+        conn.call_method(
+            Some(WATCHER_SERVICE),
+            WATCHER_PATH,
+            Some(WATCHER_SERVICE),
+            "RegisterStatusNotifierItem",
+            &bus_name,
+        )?;
+        Ok(())
     }
 
     fn apply_sni_update(conn: &Connection, shared: &SharedLinuxState, next: TraySnapshot) {

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod tray_display;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -269,7 +272,10 @@ fn ensure_graphical_display() -> Result<(), Box<dyn std::error::Error>> {
     not(target_env = "ohos")
 ))]
 fn create_application() -> gpui::Application {
-    gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11)
+    let modes = gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11;
+    #[cfg(target_os = "linux")]
+    let modes = modes | gpui::WindowingModes::HEADLESS;
+    gpui_platform::linux(modes)
 }
 
 #[cfg(not(all(
@@ -303,6 +309,8 @@ struct AppRuntime {
     quitting: bool,
     open_in_flight: bool,
     view_obs: Option<Subscription>,
+    #[cfg(target_os = "linux")]
+    display: tray_display::TrayDisplay,
 }
 
 fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
@@ -614,10 +622,45 @@ fn install_tray_and_callbacks(
         build_tray_snapshot(&gui.state, gui.is_hud_active())
     });
     let queue = TrayEventQueue::new();
-    let Some(tray) = NativeTrayHandle::start(initial.clone(), queue.clone()) else {
-        return;
+    let register = {
+        let snapshot = initial.clone();
+        let events = queue.clone();
+        move || NativeTrayHandle::start(snapshot, events)
     };
+    #[cfg(target_os = "linux")]
+    {
+        let pending = cx.background_spawn(async move { register() });
+        let runtime = Rc::clone(runtime);
+        let view = view.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if let Some(tray) = pending.await {
+                cx.update(|cx| {
+                    if runtime.borrow().quitting || cx.windows().is_empty() {
+                        return;
+                    }
+                    attach_tray(&runtime, &view, tray, queue, initial, cx);
+                    sync_tray_from_view(&runtime, &view, cx);
+                });
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(tray) = register() {
+        attach_tray(runtime, view, tray, queue, initial, cx);
+    }
+}
 
+fn attach_tray(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    view: &Entity<BaroGuiView>,
+    tray: NativeTrayHandle,
+    queue: TrayEventQueue,
+    initial: TraySnapshot,
+    cx: &mut gpui::App,
+) {
+    // GPUI defaults to QuitMode::LastWindowClosed off macOS, which exits after on_window_closed.
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
     view.update(cx, |gui, _| gui.set_keep_alive_in_tray(true));
     let rt_obs = Rc::clone(runtime);
     let view_obs = cx.observe(view, move |view, cx| {
@@ -636,6 +679,10 @@ fn install_tray_and_callbacks(
     let queue_rx = queue;
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         while let Some(ev) = queue_rx.recv().await {
+            #[cfg(target_os = "linux")]
+            if !tray_display::prepare(&rt_events, ev, cx).await {
+                continue;
+            }
             let keep = cx.update(|cx| {
                 dispatch_tray_event(&rt_events, ev, cx);
                 !rt_events.borrow().quitting
@@ -684,7 +731,13 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             }
             rt.tray.is_some() && !rt.quitting
         };
-        if !keep_alive && cx.windows().is_empty() {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        if keep_alive {
+            #[cfg(target_os = "linux")]
+            tray_display::schedule_release(&rt_closed, cx);
+        } else {
             cx.quit();
         }
     })
@@ -817,6 +870,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
     app.on_reopen(move |cx| {
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = &rt_reopen.borrow().tray_queue {
+            queue.push(TrayEvent::MenuAction(TrayMenuCommand::OpenMainWindow));
+            return;
+        }
         open_or_focus_main_window(&rt_reopen, cx);
     });
     app.run(move |cx| {

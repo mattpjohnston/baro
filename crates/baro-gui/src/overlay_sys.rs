@@ -53,6 +53,13 @@ pub(crate) fn record_startup_display_env() {
     }
 }
 
+/// Whether GPUI started with a single-use `WAYLAND_SOCKET`, possibly connected to a different compositor.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn inherited_wayland_socket() -> bool {
+    INHERITED_WAYLAND_SOCKET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tri-state overlay support probe distinguishing confirmed incompatibility from inconclusive checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlaySupportProbe {
@@ -140,7 +147,7 @@ pub(crate) fn fallback_display_server_for_process() -> OverlayDisplayServer {
     }
     #[cfg(target_os = "linux")]
     {
-        let has_wayland = INHERITED_WAYLAND_SOCKET.load(std::sync::atomic::Ordering::Relaxed)
+        let has_wayland = inherited_wayland_socket()
             || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|val| !val.is_empty());
         if has_wayland {
@@ -294,7 +301,6 @@ pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixel
 
 #[cfg(target_os = "linux")]
 fn probe_wayland_overlay_support() -> OverlaySupportProbe {
-    use std::sync::atomic::Ordering;
     use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
 
     struct RegistryProbe {
@@ -323,7 +329,7 @@ fn probe_wayland_overlay_support() -> OverlaySupportProbe {
 
     // GPUI consumes single-use `WAYLAND_SOCKET` FDs during startup while `WAYLAND_DISPLAY` may differ;
     // let GPUI run the authoritative layer-shell check on its live connection instead of misprobing.
-    if INHERITED_WAYLAND_SOCKET.load(Ordering::Relaxed)
+    if inherited_wayland_socket()
         || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
     {
         return OverlaySupportProbe::Supported;
