@@ -28,7 +28,13 @@ In the main desktop window, use Ctrl+= to enlarge text, Ctrl+- to reduce it and 
 
 Baro checks the system contrast and motion preferences at launch and when the main window regains focus. Windows and Wayland also supply a text scale when available.
 
-If the local daemon is offline, the desktop and terminal can keep sampling locally. Reopen Baro with automatic startup enabled to start the daemon again. In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
+If Baro cannot connect at launch, it can sample locally. If a running daemon stops, the last readings can stay on screen while Baro reconnects. **Restart daemon** requires a running daemon. To start a stopped one, use any of these options.
+
+- On the desktop, choose **Quit Baro** from the tray or press Ctrl+Q (Cmd+Q on macOS). Launch Baro again with automatic startup enabled. Closing the window can leave the app running in the tray.
+- In the terminal, press `q` to quit and run `baro` again with automatic startup enabled.
+- In a script or shell, run `baro server start` and check `baro server status`.
+
+In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
 
 A dash or gap means Baro has no reading. Check that the host provides the sensor and that the account running the collector has access. For example, an empty `gpus` array in a JSON snapshot means Baro has no GPU measurements. A reported utilization of 0% means the device was idle at that sample.
 
