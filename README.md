@@ -28,11 +28,9 @@ In the main desktop window, use Ctrl+= to enlarge text, Ctrl+- to reduce it and 
 
 Baro checks the system contrast and motion preferences at launch and when the main window regains focus. Windows and Wayland also supply a text scale when available.
 
-If Baro cannot connect at launch, it can sample locally. If a running daemon stops, the last readings can stay on screen while Baro reconnects. **Restart daemon** requires a running daemon. To start a stopped one, use any of these options.
+If Baro cannot connect at launch, it can sample locally. If the daemon stops, the last readings can stay on screen while Baro reconnects. Open local daemon settings with Ctrl+, (Cmd+, on macOS) on the desktop or `,` in the TUI. In either interface, press `s` to start, `x` to review a stop, or `r` to review a restart. Enter confirms and Escape cancels. Stopping or restarting clears the local daemon’s buffered history, including when you are looking at another host.
 
-- On the desktop, choose **Quit Baro** from the tray or press Ctrl+Q (Cmd+Q on macOS). Launch Baro again with automatic startup enabled. Closing the window can leave the app running in the tray.
-- In the terminal, press `q` to quit and run `baro` again with automatic startup enabled.
-- In a script or shell, run `baro server start` and check `baro server status`.
+In a script, use `baro server start`, `baro server status`, `baro server stop` and `baro server restart`. Restart requires a running daemon.
 
 In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
 
@@ -50,7 +48,7 @@ Try the same simulated workload in all three interfaces. The example captures a 
 
 The peak comparison chooses a recorded sample representative of up to 30 seconds of preceding unconstrained activity. A Notice can be part of that period when investigating pressure. For a Notice alone, Baro looks for Healthy readings. With fewer than three eligible samples, it labels the fallback and uses the latest one. Check `baseline_period` for the range and count in automatic JSON comparisons. Manual pins and explicit timestamps always compare the exact pair.
 
-For real data, run `baro history` to list samples retained by the local daemon. Use the exact Unix millisecond timestamps from this listing. The comparison uses Default for a consistent baseline. A positive CPU delta means an increase in percentage points. A workload can span multiple cores. Changes show what coincided with the stall and cannot establish its cause. When process history is incomplete, only groups with matching retained members are compared.
+For real data, run `baro history` to list samples retained by the local daemon. For a saved host, run `baro history --host lab --json`. A failed remote query never falls back to this machine. Use exact Unix millisecond timestamps from the listing. An unavailable timestamp, an empty history or a failed connection returns exit 1. Invalid option combinations return exit 2. Errors go to stderr. The comparison uses Default for a consistent baseline. A positive CPU delta means an increase in percentage points. A workload can span multiple cores. Changes show what coincided with the stall and cannot establish its cause. When process history is incomplete, only groups with matching retained members are compared.
 
 Open **Getting started** in the desktop window and press `E` to explore an example stall without changing your history or pins. Press `?` in the terminal for keys or run `baro --help` for examples. **Appearance** controls light and dark palettes, density, glass and cursor feedback. Choose **Off** for instant transitions or launch with `BARO_REDUCE_MOTION=1`. Quick-Glance shows up to 60 readings ending at the selected sample.
 
@@ -94,7 +92,9 @@ At 500 ms per sample, 900 frames hold about 7 minutes and 30 seconds once the bu
 
 Direct `barod --tick-ms` and `--history-frames` arguments override the saved values for one run. The client’s `--tick-ms` does not change the daemon. If `daemon.json` is invalid, repair the file at the reported path or move it aside to restore defaults. Baro preserves the file on errors.
 
-**Remote hosts.** Use `baro -S lab --once --json` for a snapshot from a configured host named `lab`. Monitoring options such as `-S` and `--peer` cannot precede `server`, `hosts` or `lenses`. To check a saved host, use `baro hosts check lab`.
+**Remote hosts.** Use `baro -S lab --once --json` for a snapshot from a configured host named `lab`. Monitoring options such as `-S` and `--peer` cannot precede `server`, `hosts` or `lenses`. Use `baro hosts add lab tcp://lab:47621` to save an endpoint. To change an existing label, repeat the command with `--replace` and the full ordered list of endpoints. Use `baro hosts list` to inspect the registry and `baro hosts remove lab` to forget a connection.
+
+All four host commands accept `--json`. The registry listing and add response include the configured endpoints. Treat them as private. Run `baro hosts check lab --json` to see the responding host ID, transport, round-trip time and retained sample count. Omit the label to check all saved hosts. If a probe fails, the command still prints the results and returns exit 1. Invalid arguments return exit 2.
 
 [Alpha 2](PLAN.md#remote-daemon-administration) will let an authorized user configure and restart an already installed remote daemon from the GUI, TUI or CLI. The host owner controls access. Beta 1 adds remote installation and updates. Host lists and lenses are local by default.
 

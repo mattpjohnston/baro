@@ -12,6 +12,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -52,10 +53,25 @@ def dependencies(binary: Path) -> str:
     return re.sub(r" \(0x[0-9a-f]+\)", "", output("ldd", binary))
 
 
-def smoke(root: Path, runtime: Path) -> None:
+def smoke(root: Path, runtime: Path, version: str) -> None:
+    for filename in (
+        "README.txt",
+        "build.txt",
+        "RELEASE.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "THIRD-PARTY-NOTICES.txt",
+    ):
+        if not (root / filename).stat().st_size:
+            raise SystemExit(f"Empty file in package: {filename}")
     tools = root / TOOLS
     env = dict(
-        os.environ,
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("BARO_")
+        },
+        HOME=str(runtime),
         PATH=os.path.join(os.environ["SystemRoot"], "System32")
         if WINDOWS
         else "/usr/bin:/bin",
@@ -67,7 +83,12 @@ def smoke(root: Path, runtime: Path) -> None:
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
 
-    def run(name: str, *args: str, capture: bool = True) -> str:
+    def run(
+        name: str,
+        *args: str,
+        capture: bool = True,
+        failure: tuple[int, str] | None = None,
+    ) -> str:
         print("Checking", name, *args, flush=True)
         result = subprocess.run(
             [tools / (name + SUFFIX), *args],
@@ -75,14 +96,22 @@ def smoke(root: Path, runtime: Path) -> None:
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else None,
-            check=True,
+            stderr=subprocess.PIPE if failure else None,
+            check=failure is None,
             timeout=30,
             encoding="utf-8",
         )
+        if failure:
+            code, message = failure
+            if (
+                result.returncode != code
+                or result.stdout
+                or message not in result.stderr
+            ):
+                raise SystemExit(f"Unexpected rejection: {result}")
         return result.stdout.strip() if capture else ""
 
     versions = {name: run(name, "--version") for name in PROGRAMS}
-    version = versions["baro"].removeprefix("baro ")
     if not version or any(
         line != f"{name} {version}" for name, line in versions.items()
     ):
@@ -91,6 +120,32 @@ def smoke(root: Path, runtime: Path) -> None:
     snapshot = json.loads(run("baro", "--once", "--json"))
     if not snapshot["host"]["id"]:
         raise SystemExit("Missing snapshot host")
+    peak = json.loads(run("baro", "history", "--demo", "--peak", "--json"))
+    period = peak.pop("baseline_period")
+    before, after = str(peak["before_ms"]), str(peak["after_ms"])
+    replay = json.loads(
+        run("baro", "history", "--demo", "--from", before, "--to", after, "--json")
+    )
+    if not period or replay != peak or peak["after_health"] != "Stalled":
+        raise SystemExit("History replay differs from the recorded spike")
+    run(
+        "baro",
+        "history",
+        "--demo",
+        "--from",
+        "0",
+        "--to",
+        after,
+        "--json",
+        failure=(1, "No sample at 0 ms"),
+    )
+    endpoint = "tcp://127.0.0.1:47621"
+    run("baro", "hosts", "add", "example", endpoint, "--json")
+    run("baro", "hosts", "add", "example", endpoint, failure=(1, "--replace"))
+    listed = json.loads(run("baro", "hosts", "list", "--json"))
+    if listed["hosts"][0]["endpoints"] != [endpoint]:
+        raise SystemExit("Host registry did not preserve the endpoint")
+    run("baro", "hosts", "remove", "example", "--json")
     pid_file = runtime / "baro/barod.pid"
     try:
         # A long-lived Windows child can keep a captured stdout pipe open.
@@ -98,6 +153,10 @@ def smoke(root: Path, runtime: Path) -> None:
         # Windows shares a loopback port. Never stop a pre-existing daemon.
         if not pid_file.is_file():
             raise SystemExit("Expected a new bundled daemon")
+        pid = pid_file.read_bytes()
+        run("baro", "-S", "missing-example-host", "server", "stop", failure=(2, "host"))
+        if pid_file.read_bytes() != pid:
+            raise SystemExit("Unsupported target changed local daemon")
         print(run("baro", "server", "status"))
         edited = json.loads(
             run(
@@ -122,6 +181,9 @@ def smoke(root: Path, runtime: Path) -> None:
             active["history_frames"],
         ) != (500, 120):
             raise SystemExit(f"Restart did not apply the saved settings: {report}")
+        reset = json.loads(run("baro", "server", "config", "reset", "--json"))
+        if reset["active"] != active or reset["saved"]["tick_ms"] != 1000:
+            raise SystemExit("Reset must preserve the running daemon")
     finally:
         if pid_file.is_file():
             print(run("baro", "server", "stop"))
@@ -146,7 +208,17 @@ def main() -> None:
             raise SystemExit("CI checkout or native target mismatch")
         binaries = ROOT / "target" / target / "release"
 
+    version = output(binaries / ("baro" + SUFFIX), "--version").removeprefix("baro ")
     name = f"baro-dev-{target}-{revision}"
+    if os.getenv("GITHUB_REF_TYPE") == "tag":
+        tag = os.environ["GITHUB_REF_NAME"]
+        if (
+            args.bin_dir
+            or tag != f"v{version}"
+            or not re.fullmatch(r"v[0-9][0-9A-Za-z.-]*", tag)
+        ):
+            raise SystemExit("A release tag must match the native CI binary version")
+        name = f"baro-{tag}-{target}"
     dest = ROOT / "target/packages"
     dest.mkdir(parents=True, exist_ok=True)
     with (
@@ -161,10 +233,30 @@ def main() -> None:
         for program in programs:
             shutil.copy2(binaries / program.name, program)
 
+        subprocess.run(
+            [
+                sys.executable,
+                ROOT / "scripts/package-notices",
+                "--target",
+                target,
+                "--output",
+                stage,
+            ],
+            check=True,
+            timeout=360,
+        )
+        shutil.copyfile(ASSETS / "RELEASE.md", stage / "RELEASE.md")
         if MAC:
             resources = tools.parent / "Resources"
             resources.mkdir()
             shutil.copy2(ASSETS / "Baro.icns", resources)
+            for filename in (
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+                "RELEASE.md",
+            ):
+                shutil.copy2(stage / filename, resources)
             for helper in programs[1:]:
                 output("codesign", "--force", "--sign", "-", helper)
             with (tools.parent / "Info.plist").open("wb") as plist:
@@ -174,6 +266,8 @@ def main() -> None:
                         "CFBundleIconFile": "Baro.icns",
                         "CFBundleIdentifier": "com.github.mattpjohnston.baro",
                         "CFBundleName": "Baro",
+                        "CFBundleShortVersionString": version.split("-")[0],
+                        "CFBundleVersion": version.split("-")[0],
                         "CFBundlePackageType": "APPL",
                         "NSHighResolutionCapable": True,
                     },
@@ -181,9 +275,14 @@ def main() -> None:
                 )
             output("codesign", "--force", "--sign", "-", stage / "Baro.app")
             output("codesign", "--verify", "--deep", "--strict", stage / "Baro.app")
-            os_build = output("sw_vers")
+            os_build = (
+                output("sw_vers") + "\nSDK: " + output("xcrun", "--show-sdk-version")
+            )
         elif WINDOWS:
             os_build = f"{platform.platform()} {platform.version()}"
+            sdk_root = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/Include"
+            sdks = sorted(path.name for path in sdk_root.glob("10.*") if path.is_dir())
+            os_build += "\nInstalled Windows SDKs: " + (", ".join(sdks) or "unknown")
         else:
             shutil.copy2(ASSETS / "baro.desktop", stage)
             shutil.copy2(ASSETS / "baro.svg", stage)
@@ -195,6 +294,7 @@ def main() -> None:
             stage / "README.txt",
         )
         details = [
+            f"Baro: {version}",
             f"Revision: {revision}",
             f"Native target: {target}",
             os_build,
@@ -217,7 +317,7 @@ def main() -> None:
         unpacked = base / "test extraction"
         if MAC:
             unpacked.mkdir()
-            archive = stage.with_suffix(".dmg")
+            archive = stage.with_name(name + ".dmg")
             # Older macOS runners lack the diskutil image subcommands.
             modern = (
                 subprocess.run(
@@ -273,7 +373,7 @@ def main() -> None:
                     unpacked,
                 )
             try:
-                smoke(unpacked, Path(runtime))
+                smoke(unpacked, Path(runtime), version)
             finally:
                 output("diskutil", "eject", unpacked)
         else:
@@ -283,11 +383,16 @@ def main() -> None:
                 )
             )
             shutil.unpack_archive(archive, unpacked)
-            smoke(unpacked / name, Path(runtime))
+            smoke(unpacked / name, Path(runtime), version)
 
         checksum = f"{digest(archive)}  {archive.name}\n"
         archive.replace(dest / archive.name)
         (dest / (archive.name + ".sha256")).write_text(checksum, encoding="ascii")
+        if args.bin_dir is None and "GITHUB_OUTPUT" in os.environ:
+            with Path(os.environ["GITHUB_OUTPUT"]).open(
+                "a", encoding="utf-8"
+            ) as stream:
+                print(f"name={name}", file=stream)
         print(checksum, end="")
 
 

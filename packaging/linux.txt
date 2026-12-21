@@ -1,9 +1,11 @@
-Baro development build for x86-64 GNU/Linux
+Baro preview for x86-64 GNU/Linux
 
 Extract the whole archive. Keep the three programs together.
 This build is unsigned. It needs glibc and libgcc. See build.txt for linked
 libraries. The desktop needs X11 or Wayland, xkbcommon, xkbcommon-x11,
 XCB, fonts and a Vulkan or OpenGL driver.
+
+Verify the archive before extracting it with sha256sum -c <archive>.sha256.
 
 Desktop
     Open baro-gui in a file manager that allows executable files.

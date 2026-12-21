@@ -54,6 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "daemon listener failed")?;
     }
     #[cfg(not(unix))]
-    server.serve_stdio()?;
+    server
+        .serve_tcp(&barod::server::default_tcp_addr())?
+        .1
+        .join()
+        .map_err(|_| "daemon listener failed")?;
     Ok(())
 }

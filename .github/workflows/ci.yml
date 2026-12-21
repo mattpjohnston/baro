@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -77,8 +78,21 @@ jobs:
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
           fi
           cargo build --workspace --release --locked
+      - name: Build separate Windows profiling fixture
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --release -p barod --example profile_history
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: profile-history-windows-${{ github.sha }}
+          path: target/${{ matrix.target }}/release/examples/profile_history.exe
+          if-no-files-found: error
       - name: Package and smoke test
-        timeout-minutes: 5
+        id: package
+        timeout-minutes: 10
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -88,7 +102,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: baro-dev-${{ matrix.target }}-${{ github.sha }}
-          path: target/packages/baro-dev-${{ matrix.target }}-${{ github.sha }}.*
+          name: ${{ steps.package.outputs.name }}
+          path: target/packages/${{ steps.package.outputs.name }}.*
           if-no-files-found: error
           compression-level: 0

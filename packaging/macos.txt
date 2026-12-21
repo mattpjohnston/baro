@@ -1,7 +1,9 @@
-Baro development build for Apple Silicon Macs
+Baro preview for Apple Silicon Macs
 
 Copy Baro.app to Applications before use. This build has an ad hoc signature
 and no notarization. Gatekeeper may block launch. The desktop requires Metal.
+
+Run shasum -a 256 -c <image>.dmg.sha256 before opening the disk image.
 
 Desktop
     Open Baro in Finder.
@@ -15,4 +17,5 @@ Scripted snapshot
 
 To replace or remove this build, close the clients. If the daemon is running,
 run /Applications/Baro.app/Contents/MacOS/baro server stop before moving the
-app to Trash. Removing the app leaves user settings in place.
+app to Trash. Copy the new app to Applications to upgrade.
+Removing the app leaves user settings in place.
