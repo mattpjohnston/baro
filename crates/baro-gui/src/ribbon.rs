@@ -140,12 +140,7 @@ impl RibbonViewport {
 
     pub(crate) fn retained_len(&self, history: &HistoryStore) -> usize {
         history
-            .index_by_timestamp(self.end_timestamp_ms)
-            .filter(|&idx| {
-                history
-                    .get(idx)
-                    .is_some_and(|snap| snap.timestamp_ms == self.end_timestamp_ms)
-            })
+            .exact_index(self.end_timestamp_ms)
             .map_or(0, |idx| idx + 1)
     }
 }
@@ -451,7 +446,7 @@ fn empty_ribbon(is_live: bool) -> RibbonSnapshot {
         ],
         span_label: "0s".into(),
         cursor_ratio: 1.0,
-        offset_label: offset_label(is_live, None, None),
+        offset_label: String::from(if is_live { "Waiting" } else { "Expired" }),
         is_live,
     }
 }

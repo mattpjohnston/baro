@@ -4,6 +4,7 @@
 #[cfg(target_os = "linux")]
 mod tray_display;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -872,6 +873,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Rc::new(RefCell::new(AppRuntime::default()));
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
+    app.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Medium.ttf")),
+    ])?;
     app.on_reopen(move |cx| {
         #[cfg(target_os = "linux")]
         if let Some(queue) = &rt_reopen.borrow().tray_queue {

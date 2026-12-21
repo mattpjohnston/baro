@@ -903,3 +903,112 @@ fn partial_process_warning_survives_frame_time_on_a_short_terminal() {
         assert!(view.contains("Partial"), "{view}");
     }
 }
+
+#[test]
+fn training_pair_stays_on_its_host_while_reconnecting() -> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimCollector::new(7);
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("training")?, PeerStatus::Local),
+            (HostId::new("other")?, PeerStatus::Local),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_demo_mode(true);
+    state.push_peer_backfill(0, sim.preseed_history(120));
+    assert!(
+        render_to_string(&state, 58, 24)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("Demo")
+    );
+    state.handle_key(key(KeyCode::Char('c')));
+    let report = state.active_comparison().expect("training incident");
+    let comparison = render_to_string(&state, 58, 24);
+    assert!(comparison.lines().next().unwrap().contains("training"));
+    assert!(comparison.contains("Host linux-ml"), "{comparison}");
+    assert_eq!(
+        (report.before_ms, report.after_ms),
+        (1_765_320_066_000, 1_765_320_080_000)
+    );
+    assert_eq!(
+        report.workloads.first().expect("training workload").id,
+        "tree:1010:train_eval.py"
+    );
+    state.handle_key(key(KeyCode::Enter));
+    state.handle_key(key(KeyCode::Tab));
+    assert!(!state.inspector_open);
+    state.set_peer_status(0, PeerStatus::Reconnecting { last_error: None });
+    state.handle_key(key(KeyCode::Tab));
+    assert!(state.inspector_open);
+    assert_eq!(
+        state.selected_workload().unwrap().group.id,
+        report.workloads.first().expect("training workload").id
+    );
+    assert_eq!(
+        serde_json::to_value(state.active_comparison().unwrap())?,
+        serde_json::to_value(report)?
+    );
+    for width in [45, 58, 82, 116] {
+        let screen = render_to_string(&state, width, 24);
+        let header = screen.lines().next().unwrap();
+        assert!(
+            header.contains("Stale") && !header.contains("Live"),
+            "{header}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_reconnect_waits_for_data_before_marking_the_host_live() {
+    let mut sim = SimCollector::new(7);
+    let mut state = AppState::with_history(
+        sim.preseed_history(2),
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.set_peer_status(0, PeerStatus::Reconnecting { last_error: None });
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: Vec::new(),
+        status: PeerStatus::Local,
+    });
+    let cached = render_to_string(&state, 58, 24);
+    assert!(cached.lines().next().unwrap().contains("Stale"), "{cached}");
+    state.apply_peer_update(PeerUpdate::Tick {
+        host_idx: 0,
+        snapshot: Box::new(sim.collect().unwrap()),
+        status: PeerStatus::Local,
+    });
+    let fresh = render_to_string(&state, 58, 24);
+    assert!(fresh.lines().next().unwrap().contains("Live"), "{fresh}");
+}
+
+#[test]
+fn a_pinned_endpoint_stops_at_the_last_sample_and_expires_explicitly() {
+    let mut sim = SimCollector::new(7);
+    let mut state = AppState::new(ThemeKind::Dark);
+    state.history = HistoryStore::new(NonZeroUsize::new(3).unwrap());
+    for frame in sim.preseed_history(2) {
+        state.push_snapshot(frame);
+    }
+    for ch in ['[', 'p', ']'] {
+        state.handle_key(key(KeyCode::Char(ch)));
+    }
+    let pair = state.active_comparison().unwrap();
+    state.push_snapshot(sim.collect().unwrap());
+    assert_eq!(state.active_comparison().unwrap().after_ms, pair.after_ms);
+    for _ in 0..2 {
+        state.push_snapshot(sim.collect().unwrap());
+    }
+    let expired = render_to_string(&state, 58, 24);
+    assert!(
+        expired.contains("expired") && expired.contains("[l]"),
+        "{expired}"
+    );
+    assert!(state.active_snapshot().is_none());
+    state.handle_key(key(KeyCode::Char('l')));
+    assert!(state.active_snapshot().is_some());
+}

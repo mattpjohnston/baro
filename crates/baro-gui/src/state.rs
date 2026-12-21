@@ -232,6 +232,7 @@ struct PeerSlot {
     spike_count: usize,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
+    pinned_time: Option<investigation::ComparisonPin>,
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     inspector_open: bool,
@@ -253,6 +254,7 @@ impl PeerSlot {
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
+            pinned_time: None,
             last_poll_error: None,
             selected_workload_id: None,
             inspector_open: false,
@@ -666,6 +668,10 @@ impl GuiState {
                     frames,
                     status,
                 } => {
+                    // Reconnecting can complete the handshake before any new reading arrives.
+                    if frames.is_empty() {
+                        continue;
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_backfill(host_idx, frames) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -756,9 +762,6 @@ impl GuiState {
         host_idx: usize,
         frames: Vec<SystemSnapshot>,
     ) -> Option<bool> {
-        if frames.is_empty() {
-            return None;
-        }
         if host_idx == self.active_host {
             self.last_poll_error = None;
             let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
@@ -821,7 +824,6 @@ impl GuiState {
             return;
         }
         self.dismiss_panel();
-        self.pinned_time = None;
         self.undo_lens = None;
         // Release outgoing slot's hover-freeze flag so it never lingers off-screen.
         self.stabilizer.set_hover_frozen(false);
@@ -836,6 +838,7 @@ impl GuiState {
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
+                    pinned_time: &mut self.pinned_time,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
@@ -856,6 +859,7 @@ impl GuiState {
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
+                    pinned_time: &mut self.pinned_time,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
@@ -1370,6 +1374,15 @@ impl GuiState {
             .collect()
     }
 
+    #[must_use]
+    pub(crate) fn waiting_for_reading(&self) -> bool {
+        self.last_poll_error.is_some()
+            || self
+                .peers
+                .get(self.active_host)
+                .is_some_and(|slot| slot.status.is_waiting())
+    }
+
     /// Builds a clean borrowed view-model for rendering the active host.
     #[must_use]
     pub fn active_view(&self) -> ActiveGuiView<'_> {
@@ -1380,7 +1393,7 @@ impl GuiState {
         let snapshot = active_idx.and_then(|idx| self.history.get(idx));
         let evaluated = self.active_evaluation();
         let is_live = !self.is_scrubbed();
-        let ribbon = build_ribbon_in_viewport(
+        let mut ribbon = build_ribbon_in_viewport(
             &self.history,
             &self.ribbon_frames,
             active_idx,
@@ -1388,6 +1401,9 @@ impl GuiState {
             is_live,
             self.ribbon_viewport.as_ref(),
         );
+        if snapshot.is_some() && self.waiting_for_reading() {
+            ribbon.offset_label = String::from("Stale");
+        }
         let selected_workload = self
             .selected_workload_id
             .as_deref()
@@ -1414,9 +1430,7 @@ impl GuiState {
         }
         match self.playback {
             PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
-            PlaybackMode::Scrubbed { timestamp_ms } => {
-                self.history.index_by_timestamp(timestamp_ms)
-            }
+            PlaybackMode::Scrubbed { timestamp_ms } => self.history.exact_index(timestamp_ms),
         }
     }
 
@@ -1425,23 +1439,27 @@ impl GuiState {
     }
 
     fn recompute_workloads(&mut self, scrubbed: bool) {
-        if scrubbed {
-            let timestamp = self.active_snapshot().map(|snap| snap.timestamp_ms);
-            let expired = timestamp != self.playback.pinned_timestamp_ms();
-            let visible = self
+        if scrubbed && let Some(snapshot) = self.active_snapshot() {
+            if self
                 .ribbon_viewport
                 .as_ref()
-                .is_some_and(|view| timestamp.is_some_and(|ts| ts <= view.end_timestamp_ms));
-            if expired || !visible {
+                .is_none_or(|view| snapshot.timestamp_ms > view.end_timestamp_ms)
+            {
                 self.ribbon_viewport = RibbonViewport::capture(&self.history);
             }
         } else {
+            // Once the cursor expires, new clicks address the remaining history.
             self.ribbon_viewport = None;
         }
         let Some(snap) = self.active_snapshot() else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
             self.inspector_open = false;
+            if matches!(self.panel, Some(Panel::Changes(_))) {
+                self.panel = Some(Panel::Notice(
+                    "Selected sample expired. Return to live or select another sample.",
+                ));
+            }
             return;
         };
         let snap_ts = snap.timestamp_ms;
@@ -1466,13 +1484,13 @@ impl GuiState {
         }
 
         if let Some(selected_id) = &self.selected_workload_id {
-            if !self
-                .cached_workloads
-                .iter()
-                .any(|w| &w.group.id == selected_id)
+            if !self.inspector_open
+                && !self
+                    .cached_workloads
+                    .iter()
+                    .any(|w| &w.group.id == selected_id)
             {
                 self.selected_workload_id = None;
-                self.inspector_open = false;
             }
         } else {
             self.inspector_open = false;
@@ -1533,6 +1551,7 @@ struct ActiveMut<'a> {
     spike_count: &'a mut usize,
     stabilizer: &'a mut WorkloadStabilizer,
     playback: &'a mut PlaybackMode,
+    pinned_time: &'a mut Option<investigation::ComparisonPin>,
     last_poll_error: &'a mut Option<String>,
     selected_workload_id: &'a mut Option<String>,
     inspector_open: &'a mut bool,
@@ -1549,6 +1568,7 @@ fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.spike_count, &mut slot.spike_count);
     mem::swap(active.stabilizer, &mut slot.stabilizer);
     mem::swap(active.playback, &mut slot.playback);
+    mem::swap(active.pinned_time, &mut slot.pinned_time);
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);
     mem::swap(active.selected_workload_id, &mut slot.selected_workload_id);
     mem::swap(active.inspector_open, &mut slot.inspector_open);

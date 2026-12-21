@@ -641,6 +641,7 @@ impl QuickGlanceView {
                             .w(px(58.0))
                             .text_right()
                             .font_family(MONO_FONT)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .font_features(tabular_features())
                             .text_xs()
                             .text_color(pal.text_primary)

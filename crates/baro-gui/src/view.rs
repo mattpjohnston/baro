@@ -118,13 +118,8 @@ struct UiFrameStyle {
     is_fullscreen: bool,
     accessibility: bool,
 }
-pub(crate) const MONO_FONT: &str = if cfg!(target_os = "macos") {
-    "Menlo"
-} else if cfg!(target_os = "windows") {
-    "Consolas"
-} else {
-    "monospace"
-};
+
+pub(crate) const MONO_FONT: &str = "Paper Mono";
 
 /// Backing telemetry stream powering [`BaroGuiView`].
 pub enum TelemetrySource {
@@ -2128,7 +2123,6 @@ impl BaroGuiView {
                                 .rounded(px(3.0))
                                 .border_1()
                                 .border_color(pal.border_hairline)
-                                .font_family(MONO_FONT)
                                 .text_xs()
                                 .text_color(pal.text_secondary)
                                 .child(key_label),
@@ -2161,13 +2155,26 @@ impl BaroGuiView {
             .opacity(style.opacity)
             .child(self.render_host_header(view, pal, pad_x, pad_y));
 
-        let (status, title, detail) = if let Some(err) = view.last_poll_error {
+        let expired = view.snapshot.is_none() && self.state.is_scrubbed();
+        let (status, title, detail) = if expired {
+            (
+                HealthState::Notice,
+                "Selected sample expired",
+                "Return to live or select another sample.",
+            )
+        } else if let Some(err) = view.last_poll_error {
             view.evaluated
                 .as_ref()
                 .and_then(|ev| ev.anomaly.as_ref())
                 .map_or((HealthState::Notice, "Peer status", err), |last| {
                     (last.state, last.title.as_str(), err)
                 })
+        } else if view.peer_status.is_waiting() {
+            (
+                HealthState::Notice,
+                "Peer status",
+                "Waiting for a fresh sample.",
+            )
         } else if let Some(ev) = &view.evaluated {
             ev.anomaly.as_ref().map_or(
                 (ev.health, "", "No resource constraints detected"),
@@ -2186,11 +2193,7 @@ impl BaroGuiView {
             status,
             title,
             detail,
-            if view.last_poll_error.is_some() {
-                "Stale"
-            } else {
-                &view.ribbon.offset_label
-            },
+            &view.ribbon.offset_label,
             pal,
             pad_x,
         ));
@@ -2216,10 +2219,10 @@ impl BaroGuiView {
                     ev,
                     pal,
                     style.metrics,
-                    self.state.is_scrubbed(),
+                    self.state.is_scrubbed() || self.state.waiting_for_reading(),
                 ))
                 .child(self.render_workloads_section(view, ev, pal, style, cx));
-        } else {
+        } else if !expired {
             col = col.child(
                 div()
                     .px(pad_x)
@@ -2254,10 +2257,11 @@ impl BaroGuiView {
         let (hw, uptime) = view.snapshot.map_or_else(
             || (String::from("Collecting metadata"), String::from("--")),
             |s| {
-                (
-                    format!("{}  {}", s.host.os_name, s.host.hardware_summary),
-                    format_uptime(s.host.uptime_secs),
-                )
+                let mut details = format!("{}  {}", s.host.os_name, s.host.hardware_summary);
+                if view.host_label != s.host.id.as_str() {
+                    details = format!("{} · {details}", s.host.id.as_str());
+                }
+                (details, format_uptime(s.host.uptime_secs))
             },
         );
         let watts = view.snapshot.map_or_else(String::new, power_label);
@@ -3045,10 +3049,6 @@ impl BaroGuiView {
         style: UiFrameStyle,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(selected) = view.selected_workload else {
-            return div();
-        };
-
         let container = if overlay {
             div()
                 .absolute()
@@ -3071,55 +3071,73 @@ impl BaroGuiView {
             div().w(px(width_px)).flex_shrink_0()
         };
 
-        container
+        let container = container
             .debug_selector(|| String::from("baro-inspector"))
             .flex()
             .flex_col()
             .bg(pal.bg_rail)
             .border_l_1()
             .border_color(pal.border_hairline)
-            .p_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .opacity(style.opacity)
-                    .child(Self::render_inspector_header(
-                        selected,
-                        pal,
-                        style.chrome.control_radius_px,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(pal.border_hairline)
-                            .child(mono_text(
-                                &format!("{} procs", selected.group.proc_count),
-                                pal.text_secondary,
-                            ))
-                            .child(mono_text(
-                                &format!("{:.0}% CPU", selected.group.cpu_pct.value()),
-                                pal.text_primary,
-                            ))
-                            .child(mono_text(
-                                &selected.group.rss.format_compact(),
-                                pal.text_primary,
-                            )),
-                    )
-                    .child(section_heading("Process tree", pal))
-                    .child(Self::render_inspector_process_tree(
-                        &selected.group.members,
-                        pal,
-                    )),
-            )
+            .p_3();
+        let Some(selected) = view.selected_workload else {
+            return container
+                .gap_3()
+                .text_sm()
+                .text_color(pal.text_secondary)
+                .child("Selected workload unavailable at this sample.")
+                .child(toolbar_btn(
+                    "close-inspector-btn",
+                    "Close",
+                    false,
+                    pal,
+                    style.chrome.control_radius_px,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.apply_action(GuiAction::CloseInspector);
+                        cx.notify();
+                    }),
+                ));
+        };
+        container.child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .opacity(style.opacity)
+                .child(Self::render_inspector_header(
+                    selected,
+                    pal,
+                    style.chrome.control_radius_px,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(pal.border_hairline)
+                        .child(mono_text(
+                            &format!("{} procs", selected.group.proc_count),
+                            pal.text_secondary,
+                        ))
+                        .child(mono_text(
+                            &format!("{:.0}% CPU", selected.group.cpu_pct.value()),
+                            pal.text_primary,
+                        ))
+                        .child(mono_text(
+                            &selected.group.rss.format_compact(),
+                            pal.text_primary,
+                        )),
+                )
+                .child(section_heading("Process tree", pal))
+                .child(Self::render_inspector_process_tree(
+                    &selected.group.members,
+                    pal,
+                )),
+        )
     }
 
     fn render_inspector_header(
@@ -3435,7 +3453,7 @@ impl BaroGuiView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(mono_text(cmd.group, pal.text_muted))
+                    .child(div().text_xs().text_color(pal.text_muted).child(cmd.group))
                     .when(!cmd.shortcut.is_empty(), |el| {
                         el.child(mono_text(cmd.shortcut, pal.text_secondary))
                     }),
@@ -3461,13 +3479,11 @@ fn render_subsystems_section(
     metrics: DensityMetrics,
     scrubbed: bool,
 ) -> Div {
-    let pad_x = px(metrics.section_pad_x);
-    let pad_y = px(metrics.section_pad_y);
     let rows = build_subsystem_rows(snap, ev);
 
     let mut container = div()
-        .px(pad_x)
-        .py(pad_y)
+        .px(px(metrics.section_pad_x))
+        .py(px(metrics.section_pad_y))
         .border_b_1()
         .border_color(pal.border_hairline)
         .flex()
@@ -3531,7 +3547,10 @@ fn render_subsystems_section(
                         )
                     },
                 ))
-                .child(fixed_mono_cell(&row.primary, 72.0, pal.text_primary))
+                .child(
+                    fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
+                        .font_weight(gpui::FontWeight::MEDIUM),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -4793,7 +4812,12 @@ impl BaroGuiView {
                     .flex_row()
                     .justify_between()
                     .child(section_heading("Settings", pal))
-                    .child(mono_text("Local machine", pal.text_secondary)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child("Local machine"),
+                    ),
             )
             .child(
                 div()

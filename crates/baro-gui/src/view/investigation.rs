@@ -144,7 +144,13 @@ impl BaroGuiView {
         };
         let pin_label = pinned.map_or_else(
             || "No pinned sample".to_string(),
-            |when| format!("Pinned {} UTC", time(when)),
+            |when| {
+                if self.state.history().exact_index(when).is_some() {
+                    format!("Pinned {} UTC", time(when))
+                } else {
+                    String::from("Pinned sample expired")
+                }
+            },
         );
         div().flex().flex_col().child(row).child(
             div()
@@ -160,6 +166,7 @@ impl BaroGuiView {
                         .w(rems(11.0))
                         .flex_shrink_0()
                         .truncate()
+                        .font_family(MONO_FONT)
                         .child(pin_label),
                 )
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(auto_reason)),
@@ -186,6 +193,21 @@ impl BaroGuiView {
                 "Preview lenses",
                 "Use ↑ and ↓ to preview. Enter keeps this view. Escape cancels.",
             ),
+            Panel::Changes(report)
+                if self.state.history().exact_index(report.before_ms).is_none() =>
+            {
+                (
+                    "What changed?",
+                    "Comparison in memory · Pinned sample expired · Times in UTC",
+                )
+            }
+            Panel::Changes(_) if self.state.waiting_for_reading() => (
+                "What changed?",
+                "Stale readings · Waiting for a fresh sample · Times in UTC",
+            ),
+            Panel::Changes(_) if self.source.is_demo() => {
+                ("What changed?", "Sample data · Default lens · Times in UTC")
+            }
             Panel::Changes(_) => (
                 "What changed?",
                 "Default lens · Percentage point changes · Times in UTC",
@@ -436,12 +458,17 @@ impl BaroGuiView {
                 .justify_between()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(report.host.as_str().to_owned())
-                .child(format!(
-                    "{} → {}  ·  {:.3} s",
-                    time(report.before_ms),
-                    time(report.after_ms),
-                    (report.after_ms - report.before_ms) as f64 / 1000.0
-                )),
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .font_weight(FontWeight::NORMAL)
+                        .child(format!(
+                            "{} → {}  ·  {:.3} s",
+                            time(report.before_ms),
+                            time(report.after_ms),
+                            (report.after_ms - report.before_ms) as f64 / 1000.0
+                        )),
+                ),
         );
 
         if let Some(period) = report.baseline_period {
@@ -449,6 +476,7 @@ impl BaroGuiView {
                 div()
                     .text_color(pal.text_secondary)
                     .text_xs()
+                    .font_family(MONO_FONT)
                     .child(format!(
                         "Baseline period {} → {} UTC",
                         time(period.first_ms),
@@ -510,4 +538,9 @@ fn about() -> Div {
                 .child(version),
         )
         .child(env!("CARGO_PKG_REPOSITORY"))
+        .child(
+            div()
+                .text_xs()
+                .child("Paper Mono · SIL Open Font License 1.1"),
+        )
 }

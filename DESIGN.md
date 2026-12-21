@@ -4,7 +4,7 @@ This document describes the intended product and interaction design. [PLAN.md](P
 
 ## 1. Product thesis
 
-Baro helps people and software agents understand what their machines are doing, what changed and which workloads were involved. The signature interaction starts with a stutter and ends with a reproducible comparison to a preceding unconstrained period. A quiet overview should serve developers, gamers and server operators even when no agent is present.
+Baro helps people and software agents investigate a slowdown, identify which workloads changed and understand what the evidence supports. Start with the symptom, compare it with a representative earlier reading and keep that investigation intact through interruption. A quiet overview should serve developers, gamers and server operators even when no agent is present.
 
 ### Three first-class interfaces
 
@@ -33,7 +33,7 @@ A shared feature uses the same names, defaults, settings, units and failure sema
 
 When editing local recording settings, identify the local machine even if a remote host is selected. Show saved values alongside the active settings. Distinguish the estimated recording duration from the range currently available to inspect, including gaps. If the daemon is offline, say so. If applying a change requires a restart, explain the potential loss of buffered history and offer a separate restart action in the same interface.
 
-The design takes lessons from established terminal monitors such as `htop` and `btop`. Their tabular and graphical interfaces are familiar, but Baro emphasizes different default interactions.
+Prioritize these signals in the overview.
 
 - **Utilization alongside pressure.** A busy CPU or GPU can be healthy. Queue wait, reclaim, throttling and stalls help identify when a resource actually constrains work.
 - **Memory in context.** Show capacity, availability and relevant OS signals such as reclaimable cache, compressed memory and pageout velocity wherever those readings exist.
@@ -43,11 +43,9 @@ The design takes lessons from established terminal monitors such as `htop` and `
 
 ---
 
-## 2. Research Foundation
+## 2. Research foundation
 
-Baro's information architecture is built on four established engineering and visualization frameworks rather than aesthetic guesswork:
-
-### 1. Brendan Gregg's USE Method + OS Pressure Signals
+### 1. Utilization, saturation and errors
 For every primary hardware subsystem (**CPU**, **Memory**, **GPU/Compute**, **Storage I/O**, **Network**), Baro pairs three orthogonal signals:
 - **Utilization:** Fraction of capacity actively busy.
 - **Saturation / Pressure:** Time work spent *waiting* in a queue or stalled on a resource across every lens and platform:
@@ -55,27 +53,27 @@ For every primary hardware subsystem (**CPU**, **Memory**, **GPU/Compute**, **St
   - *Frame Pacing (`Frametime` and `GPU Busy`):* PresentMon on Windows and planned opt-in timing providers for Linux and macOS. Comparisons between frame duration and GPU work help diagnose possible constraints. Frame caps, VSync, pipeline delays and timing quality also influence these readings.
 - **Errors & Throttling:** Surface available evidence of thermal or power throttling, network drops/errors, memory pressure and frame-pacing anomalies. More granular error and throttle counters are future metrics.
 
-### 2. Edward Tufte & Stephen Few (Information Density Without Noise)
+### 2. Information density
 - **Zero nested boxes:** Replace ASCII cages with calm spacing, hairline horizontal dividers (`1px` in GUI, `─` in TUI), and crisp typographic contrast.
 - **Calm baseline, semantic color only:** Healthy readings stay neutral (slate ink and quiet instrument blue). Color appears **only on exception**: amber for rising saturation/pressure, matte coral-red for active stalls, throttling, or dropped frames.
-- **Bullet gauges + inline sparklines:** Compact horizontal bullet bars (actual utilization + headroom marker) paired with word-sized historical sparklines replace giant multi-row area plots.
-- **Single-screen overview fit:** Everything needed for a 1-second verdict fits above the fold without scrolling, grouped into 4–5 chunks aligned with working-memory limits (Cowan's ~4 chunks).
+- **Gauges and history.** Use compact horizontal gauges for utilization and headroom. Add inline trends only when the full history is hidden.
+- **Single-screen overview fit:** Keep the verdict, the affected resource and the leading workload visible together without scrolling.
 
-### 3. Shneiderman's Mantra & Endsley's Situation Awareness
+### 3. From overview to evidence
 - **Overview (1-second Perception):** Top Health Verdict + Signature Pressure Ribbon + 4–5 subsystem rows + top grouped Workloads.
 - **Lens & Filter (5-second Comprehension):** Default provides a stable overview. Optional Auto and user-configured workload lenses re-prioritize telemetry for a particular activity or machine. Digit shortcuts select the first nine visible lenses. The TUI offers a full lens picker (`v`) and cycling (`V`).
 - **Details on Demand (Deep Triage & Projection):** `Enter` opens the selected workload’s process details. Time-travel scrubbing helps explain recent spikes. Subsystem inspectors, open sockets/FDs and headroom projection are possible extensions.
 
 ---
 
-## 3. Design Inspiration from Superlogical & Rex
+## 3. Workspace and interaction
 
-Baro borrows core UX principles from Superlogical and Rex while retaining its own monitoring interface.
+Keep the selected host, interval and workload in view as the user moves from an overview to an explanation.
 
-1. **Make everything feel local (Unified Host Rail).** A collapsible left rail lists peer hosts, icons and ordered endpoints (Unix socket, TCP or SSH). Switching hosts transitions the entire workspace. The TUI offers direct host selection and a host switcher. Optional registry sync is planned for Beta 1.
+1. **Host selection.** A collapsible sidebar lists the hosts in this workspace and the freshness of their readings. Manage saved hosts and endpoint order in Settings. Switching hosts transitions the entire workspace. The TUI offers direct host selection and a host switcher. Optional registry sync is planned for Beta 1.
 2. **Always-on background recording (`barod`).** The daemon continues collecting even when the UI closes. A missing daemon starts automatically by default. Its default capacity is 900 samples, about 15 minutes at 1 Hz. Show the history range each client can actually inspect.
 3. **Native-first craft, tray and Quick-Glance.** GPUI renders with Metal (macOS), wgpu with Vulkan preferred and GL fallback (Linux), and Direct3D 11 (Windows). Native appearance, comfortable/compact density, inactive-window dimming and a calm tray indicator support ambient monitoring. Click the tray icon to open the Quick-Glance popover or use the context menu to switch hosts, toggle the HUD and quit. In-app shortcuts and tray entries provide access today. OS-wide shortcuts and updates are potential extensions.
-4. **Activity and attention grouping.** Baro places related workloads in calm attention buckets inspired by Rex’s Activity Mode.
+4. **Activity and attention grouping.** Baro places related workloads in stable groups by urgency.
    - **Pressured** — workloads associated with a detected system constraint.
    - **Active** — meaningful ongoing CPU, GPU or I/O activity.
    - **Background** — lighter activity that may still consume resources.
@@ -146,9 +144,10 @@ A lens controls presentation. Saved alerts follow the host even when the relevan
 - **Bundled Truecolor Themes:** Optional `dark` and `daylight` matching the exact hex tokens above for 24-bit terminals and GPUI.
 
 ### Typography
-- **UI Sans (GUI):** Native system UI sans (`SF Pro Text` on macOS, `Segoe UI Variable` on Windows, system sans/`Inter` on Linux) in **sentence case** everywhere (`Hosts`, `Lenses`, `Subsystems`, `Workloads`). Never use ALL-CAPS tracked labels.
-- **Numeric & TUI Monospace:** Strict tabular numerals (`tnum` OpenType feature in GUI) so columns never shift horizontally as numbers tick. Respects user monospace preference (such as **Iosevka** or **JetBrains Mono**).
-- **Hierarchy by weight and contrast, not box borders:** Metric values sit in crisp primary ink; units and context sit in smaller/muted secondary ink aligned cleanly to fixed columns.
+
+Keep desktop controls, workload names and explanations in the platform’s system sans. Use sentence case. The desktop embeds [Paper Mono](crates/baro-gui/fonts/PaperMono/OFL.txt) Regular for readings and timestamps and Medium for primary values. Packages include the licence in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
+
+Right-align readings and reserve space for signs, units and missing values. Check the widest readings at actual row height in both densities and at native display scales. Changing a value must leave its label, neighboring controls and the selected row in place.
 
 ---
 
@@ -173,7 +172,11 @@ Keep Healthy quiet. A Notice records an observation such as an isolated packet d
 
 **Comparison.** Drag in the GUI or pause with Space and step with `[` and `]` in the TUI. Move the cursor, rows, workloads and inspector together. Automatic comparison selects a representative recorded moment from the latest unconstrained period. Show duration and count, disclose short history, and preserve manual pins exactly. Show gaps and incomplete membership. A comparison cannot prove causality. [Replay the same pair in the CLI](README.md#investigate-a-stall).
 
+**Handoff (planned).** Give the reader one next action after a comparison. They can inspect the workload or preview exactly what another person will receive. A reopened [report](PLAN.md#portable-evidence-and-offline-replay) should show the same comparison, its source and any omitted evidence. Label it offline and keep live controls out of view.
+
 ### Visual stability
+
+Keep the selected sample, comparison baseline and inspected workload with their host. A refresh may add evidence. It must never move an investigation to a neighbouring sample or another workload. Label demo data and stale readings. If a sample expires, explain how to resume. If a workload is absent from a sample, keep its inspector distinct from whatever occupies its former row.
 
 > Live data should change constantly. The controls, reading positions and interaction targets should remain predictable.
 
@@ -195,13 +198,15 @@ Keep standalone services, games and scheduled jobs in the same workload list as 
 
 The [approved desktop study](desktop-study.html) is the visual reference for the native app. Open it locally, drag across a trace, then open Settings and try Motion, Interface and Lenses. The study uses sample data and resets on reload. [The lens guide](LENSES.md) defines the full set of metrics, presets and editing rules.
 
-**Workspace.** Keep the host and current lens in a quiet title bar. Use the platform’s window controls, menus, system font, focus indicators and shortcuts. Group hosts and lenses in a collapsible sidebar with a single selection per group. Keep Settings and Manage lenses reachable when the sidebar is hidden. Put density, appearance and HUD actions in View and the command palette.
+**Native workspace target.** The current app uses in-window panels. In the next layout, keep the primary workload and a single investigation action visible without scrolling at both 900 × 510 and 1120 × 510. Give the timeline, selected readings and workloads the available space before secondary detail. Show the comparison alongside the trace and keep the selected sample visible. Switching hosts and returning should restore the cursor, pin, workload, scroll position and keyboard focus. Quick-Glance should open that same host and moment or explain what is missing.
+
+**Navigation.** Keep the host and current lens in a quiet title bar. Use the platform’s window controls, menus, system font, focus indicators and shortcuts. Group hosts and lenses in a collapsible sidebar with a single selection per group. Keep Settings and Manage lenses reachable when the sidebar is hidden. Put density, appearance and HUD actions in View and the command palette.
 
 **History and detail.** Align the pressure tracks over the workload table. Keep the recording state, selected time and any constraint visible when the sidebar collapses. Drag on any track or step by keyboard to inspect one sample across the entire window. Keep the row under inspection stable. Open member processes in the inspector with Enter and return focus to the same workload on close. Keep subsystem details accessible and provide an explicit way back to live data.
 
-**Settings.** Use a separate window so the monitor stays visible. Group controls by task, align values and separate related rows with hairlines. Preview appearance choices with the same sample trace. Let people change density, show or hide lenses and try motion without altering the daemon. Recording changes retain the explicit target, save and restart steps described [above](#three-first-class-interfaces).
+**Settings target.** Use a separate, searchable native window so the monitor stays visible. Group controls by task, align values and separate related rows with hairlines. Keep saved hosts and connection details here. Preview appearance choices with the same trace, workload and reading. Let people change density, show or hide lenses and try motion without altering the daemon. Recording changes retain the explicit target, save and restart steps described [above](#three-first-class-interfaces).
 
-**Motion.** The vertical cursor and numeric values snap to the selected sample. Wake fades in the direction the cursor came from. Ripple marks the selected point with a ring. Provide an interactive preview with Snappy, Natural and Off. Honour system reduced motion, stop effects when hidden or settled and keep every reading available with motion off. The [study notes](REX_SPIKE.md#desktop-design-study--december-2026) describe timing experiments and when to consider shaders.
+**Motion.** The vertical cursor and numeric values snap to the selected sample. Wake fades in the direction the cursor came from. Ripple marks the selected point with a ring. Provide an interactive preview with Snappy, Natural and Off. Honour system reduced motion, stop effects when hidden or settled and keep every reading available with motion off. The [study notes](INTERACTION_STUDY.md#desktop-design-study--december-2026) describe timing experiments and when to consider shaders.
 
 **Investigating a stall.** Start with the active host, the later sample and a representative reading from the preceding unconstrained period. Show both times and the elapsed interval, the health change, the resource deltas and then the largest workload changes. Pinning an earlier moment replaces automatic baseline selection. Preserve gaps and incomplete-process warnings. If a pin expires, say so and let the person pick another. Never claim a workload caused a stall solely from two samples.
 
@@ -218,6 +223,7 @@ Keep the host and verdict above the history, with one reserved line for evidence
 - Keep storage and network separate. Show throughput and event counts without implying a known link capacity.
 
 #### 3. Narrow Split (`< 70 cols` inside terminal split panes)
+- At 58 × 24, verify by keyboard that the source, freshness and comparison action remain discoverable. Follow the spike through comparison and inspection, then return to live data. Keep complete values and units.
 - Drop sparklines and secondary columns first. Keep health, single-line resource readings and workload names aligned without wrapping.
 
 ---

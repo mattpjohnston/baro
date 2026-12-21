@@ -8,7 +8,7 @@
 | Interactive TUI | `baro` | Monitor from a terminal, filter workloads, inspect history and edit hosts and lenses with the keyboard |
 | Scriptable CLI | `baro --once --json` | Capture a snapshot without a display, manage hosts and lenses, and control the local daemon |
 
-Baro pairs Brendan Gregg's USE method and OS-native pressure signals with Tufte/Few visual discipline and Superlogical/Rex interaction craft. The result is calm typography, hairline hierarchy, grouped workloads, and semantic color reserved for real constraints.
+A busy machine can still be healthy. Baro shows utilization, waiting and errors alongside the workloads that were active at the time. Compare two samples to see what changed.
 
 Local and remote machines share the same workspace. Background telemetry and historical backfill let you switch hosts and investigate past spikes, subject to the available history on each peer.
 
@@ -110,9 +110,9 @@ Alpha 2 adds a fleet overview, remote diagnostics, portable settings backups, wo
 | macOS | Metal | Mach memory/CPU, libproc process trees and physical footprint, IOReport/SMC/IOKit for Apple Silicon power, thermals and GPU metrics | Opt-in Metal game frame timing |
 | Windows | Direct3D 11 | Win32/NT CPU, memory and processes, PDH, IP Helper, DXGI, optional NVIDIA NVML and PresentMon | Windows 11 VM for alpha workflows, physical desktop for beta graphics, GPU and PresentMon checks |
 
-The Windows collector has passed its native CI contract test, including process metadata collection on a real Windows runner. An earlier development ZIP passed Windows 11 VM smoke checks. The release candidate still needs clean-machine verification. Both alphas require working desktop, terminal and scripted workflows in a clean Windows 11 VM. Beta adds physical graphics and gaming tests. Stable requires both environments. Linux and macOS game frame providers are planned.
+The Windows collector has passed its native CI contract test, including process metadata collection on a real Windows runner. The unpublished alpha.4 ZIP passed the scoped Windows 11 VM checks. Changes since that build still need clean-machine verification. Both alphas require working desktop, terminal and scripted workflows in a clean Windows 11 VM. Beta adds physical graphics and gaming tests. Stable requires both environments. Linux and macOS game frame providers are planned.
 
-See the [technology and target policy](PLAN.md#technology-choices-and-release-targets) and [planned builds](PLAN.md#alpha-1-work-in-order) for the first release.
+See the [technology and target policy](PLAN.md#technology-choices-and-release-targets) and [planned builds](PLAN.md#native-regression-and-qualification) for the first release.
 
 ## Documents
 
@@ -120,7 +120,7 @@ See the [technology and target policy](PLAN.md#technology-choices-and-release-ta
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Workload identity, evidence, agent integration and privacy boundaries.
 - [PLAN.md](PLAN.md) — Architecture, implementation status, outstanding milestones and verification goals.
 - [LENSES.md](LENSES.md) — View configuration and management.
-- [REX_SPIKE.md](REX_SPIKE.md) — Research behind the Rex-inspired design.
+- [Interaction study](INTERACTION_STUDY.md) — Workspace decisions, settings previews and cursor experiments.
 - [desktop-study.html](desktop-study.html) — Approved desktop design. Open locally to try the history cursor, appearance and lens controls with sample data.
 - [mockup.html](mockup.html) — Earlier desktop, terminal and Gaming HUD exploration.
 
