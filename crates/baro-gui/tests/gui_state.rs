@@ -106,7 +106,7 @@ fn ribbon_builder_handles_empty_spike_coloring_and_ratio_clamping() {
         None,
         true,
     );
-    assert_eq!(empty_ribbon.offset_label, "Live");
+    assert_eq!(empty_ribbon.offset_label, "Waiting");
     assert_eq!(empty_ribbon.tracks[0].samples.len(), 0);
 
     assert_eq!(scrub_index_from_ratio(0, 0.5), None);
@@ -2539,17 +2539,18 @@ fn paused_ribbon_is_per_host_and_recovers_when_selected_history_is_evicted() {
     }
     assert_eq!(state.history().len(), 900);
     let oldest = state.history().get(0).expect("oldest").timestamp_ms;
-    assert_eq!(
-        state.active_view().snapshot.expect("retained").timestamp_ms,
-        oldest
-    );
+    assert!(state.active_view().snapshot.is_none());
+    assert_eq!(state.active_view().ribbon.offset_label, "Expired");
     let ribbon = state.active_view().ribbon;
     assert!(ribbon.cursor_ratio >= 0.0 && ribbon.cursor_ratio <= 1.0);
     assert_eq!(
         state.playback, paused_playback,
         "eviction is not a user cursor move"
     );
-    assert!(state.scrub_to_ratio(ribbon.cursor_ratio));
+    assert!(
+        state.scrub_to_ratio(0.0),
+        "explicitly select the oldest remaining sample"
+    );
     assert_eq!(
         state
             .active_view()

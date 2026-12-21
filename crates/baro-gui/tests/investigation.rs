@@ -196,3 +196,81 @@ fn opening_and_dismissing_the_picker_preserves_a_prior_undo() {
         assert_eq!(state.lens, 0);
     }
 }
+
+#[test]
+fn training_investigation_survives_a_host_switch_and_disconnection() {
+    use baro_core::collector::Collector as _;
+    use baro_core::hosts::PeerStatus;
+    use baro_gui::view::{demo_multi_host_collectors, preseed_demo_multi};
+    use barod::client::PeerUpdate;
+
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state = GuiState::with_peers(slots, 1, GuiThemeMode::Native, Density::Compact, None);
+    preseed_demo_multi(&mut state, &mut sims, 120);
+    state.apply_action(GuiAction::ComparePeak);
+    let report = state.changes().expect("training incident");
+    let period = report.baseline_period.expect("automatic baseline");
+    let workload = report
+        .workloads
+        .first()
+        .expect("training workload")
+        .id
+        .clone();
+    assert_eq!(workload, "tree:1010:train_eval.py");
+    state.dismiss_panel();
+    state.select_workload(workload.clone(), true);
+    state.select_host(2);
+    assert!(state.pinned_time().is_none());
+    assert!(!state.inspector_open);
+    state.apply_action(GuiAction::PinSample);
+    state.apply_peer_update(PeerUpdate::Status {
+        host_idx: 1,
+        status: PeerStatus::Reconnecting { last_error: None },
+    });
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: Vec::new(),
+        status: PeerStatus::Local,
+    });
+    state.select_host(1);
+    let view = state.active_view();
+    assert_eq!(view.host_label, "linux-ml");
+    assert_eq!(view.ribbon.offset_label, "Stale");
+    assert_eq!(view.selected_workload.unwrap().group.id, workload);
+    assert!(state.inspector_open);
+    state.apply_action(GuiAction::CompareSample);
+    let resumed = state.changes().expect("original comparison");
+    assert_eq!(
+        (resumed.before_ms, resumed.after_ms),
+        (1_765_320_066_000, 1_765_320_080_000)
+    );
+    assert_eq!(resumed.baseline_period, Some(period));
+    assert_eq!(
+        resumed.workloads.first().expect("training workload").id,
+        workload
+    );
+    state.dismiss_panel();
+    state.apply_peer_update(PeerUpdate::Tick {
+        host_idx: 1,
+        snapshot: Box::new(sims.get_mut(1).unwrap().collect().unwrap()),
+        status: PeerStatus::Local,
+    });
+    let fresh = state.active_view();
+    assert_ne!(fresh.ribbon.offset_label, "Stale");
+    assert_eq!(fresh.snapshot.unwrap().timestamp_ms, 1_765_320_080_000);
+    assert_eq!(fresh.selected_workload.unwrap().group.id, workload);
+}
+
+#[test]
+fn a_missing_inspected_workload_cannot_be_replaced_by_the_first_row() {
+    let mut state = demo();
+    state.toggle_inspector();
+    let selected = state.selected_workload_id.clone().expect("selected");
+    let mut next = state.history().latest().unwrap().clone();
+    next.timestamp_ms += 1000;
+    next.processes.clear();
+    state.push_local_snapshot(next);
+    assert!(state.inspector_open);
+    assert!(state.active_view().selected_workload.is_none());
+    assert_eq!(state.selected_workload_id.as_ref(), Some(&selected));
+}

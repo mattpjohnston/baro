@@ -66,6 +66,7 @@ impl Cli {
 fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
     let cli = Cli::new("demo")?;
     let listing = cli.json(&["history", "--demo", "--json"])?;
+    assert_eq!(listing.get("source").expect("source"), "demo");
     assert_eq!(
         listing.get("host").and_then(Value::as_str),
         Some("linux-ml")
@@ -94,6 +95,16 @@ fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
     assert!(text.contains("1765320080000  Stalled"));
 
     let mut peak = cli.json(&["history", "--demo", "--peak", "--json"])?;
+    assert_eq!(peak.get("source").expect("source"), "demo");
+    assert_eq!(
+        peak.get("before_ms").expect("before"),
+        1_765_320_066_000_u64
+    );
+    assert_eq!(peak.get("after_ms").expect("after"), 1_765_320_080_000_u64);
+    assert_eq!(
+        peak.pointer("/workloads/0/id").expect("id"),
+        "tree:1010:train_eval.py"
+    );
     let period = peak
         .as_object_mut()
         .expect("object")
@@ -109,18 +120,10 @@ fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
             .and_then(Value::as_u64)
             .is_some_and(|n| n >= 3)
     );
-    let before = peak
-        .get("before_ms")
-        .and_then(Value::as_u64)
-        .expect("before")
-        .to_string();
-    let after = peak
-        .get("after_ms")
-        .and_then(Value::as_u64)
-        .expect("after")
-        .to_string();
+    let before = "1765320066000";
+    let after = "1765320080000";
     let exact = cli.json(&[
-        "history", "--demo", "--from", &before, "--to", &after, "--json",
+        "history", "--demo", "--from", before, "--to", after, "--json",
     ])?;
     assert_eq!(peak, exact);
     assert_eq!(
@@ -137,6 +140,7 @@ fn demo_lists_actual_samples_and_exact_query_reproduces_peak() -> TestResult {
     );
     assert!(!peak.to_string().contains("cmdline"));
     let summary = cli.success(&["history", "--demo", "--peak"])?;
+    assert!(summary.contains("Sample data"));
     assert!(summary.contains(&format!("{before} -> {after} ms")));
     assert!(summary.contains("Baseline period"));
     assert!(summary.contains("train_eval.py"));
@@ -186,6 +190,11 @@ fn invalid_arguments_and_unavailable_samples_never_fall_back() -> TestResult {
     ] {
         cli.rejected(
             &["history", "--demo", "--json", "--from", from, "--to", to],
+            1,
+            &format!("No sample at {missing} ms"),
+        )?;
+        cli.rejected(
+            &["history", "--demo", "--from", from, "--to", to],
             1,
             &format!("No sample at {missing} ms"),
         )?;

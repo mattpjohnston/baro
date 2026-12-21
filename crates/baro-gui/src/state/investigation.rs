@@ -89,11 +89,7 @@ impl GuiState {
         };
         let (before, period) = if let Some(pin) = self.pinned_time {
             let time = pin.timestamp_ms;
-            let Some(index) = self.history.index_by_timestamp(time).filter(|&i| {
-                self.history
-                    .get(i)
-                    .is_some_and(|frame| frame.timestamp_ms == time)
-            }) else {
+            let Some(index) = self.history.exact_index(time) else {
                 self.pinned_time = None;
                 self.panel = Some(Panel::Notice(
                     "The pin left local history. Pin another sample.",

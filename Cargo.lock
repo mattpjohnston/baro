@@ -668,6 +668,7 @@ dependencies = [
  "clap",
  "crossterm",
  "ratatui",
+ "serde",
  "serde_json",
  "unicode-width",
 ]

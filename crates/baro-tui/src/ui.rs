@@ -60,6 +60,16 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     let Some(snap) = state.active_snapshot() else {
+        if state.is_scrubbed() && state.input_mode != InputMode::HostSwitcher {
+            let host = state.active_host_label().unwrap_or("local");
+            let lines = vec![
+                Line::styled(truncate(host, usize::from(area.width)), palette.accent),
+                Line::raw("Selected sample expired."),
+                Line::raw("[l] Return to live"),
+            ];
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
         render_empty_state(frame, area, state, palette);
         return;
     };
@@ -514,6 +524,12 @@ fn comparison_lines(
                 .min(3);
             let mut out = Vec::with_capacity(max_rows);
             if show_title {
+                let host = comparison.host.as_str();
+                let recorded_host = if state.active_host_label() == Some(host) {
+                    String::new()
+                } else {
+                    truncate(&format!("  Host {host}"), width.saturating_sub(22))
+                };
                 out.push(Line::from(vec![
                     Span::styled(
                         " Comparison",
@@ -522,6 +538,7 @@ fn comparison_lines(
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("  [P] Clear", Style::default().fg(palette.text_secondary)),
+                    Span::styled(recorded_host, Style::default().fg(palette.text_secondary)),
                 ]));
             }
             for (idx, raw) in comparison.lines(limit).into_iter().enumerate() {
@@ -664,7 +681,12 @@ fn render_header(
 ) {
     let status_color = health_color(eval.health, palette);
     let scrubbed = state.is_scrubbed();
+    let disconnected = state.last_poll_error.is_some()
+        || state
+            .active_host_status()
+            .is_some_and(PeerStatus::is_waiting);
     let offset_str = match (scrubbed, state.active_index()) {
+        _ if disconnected => String::from("Stale"),
         (true, Some(idx)) => {
             let secs = state.history.offset_secs(idx).unwrap_or(0);
             if area.width < 60 {
@@ -680,7 +702,11 @@ fn render_header(
     let width = usize::from(area.width);
     let host_style = Style::default().fg(palette.accent);
     let mut spans = vec![Span::styled(
-        " baro ",
+        if state.settings.demo_mode {
+            " Demo "
+        } else {
+            " baro "
+        },
         Style::default()
             .fg(palette.text_primary)
             .add_modifier(Modifier::BOLD),

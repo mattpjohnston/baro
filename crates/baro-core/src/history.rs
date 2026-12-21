@@ -168,7 +168,7 @@ impl HistoryStore {
         self.frames.get(index).map(Arc::as_ref)
     }
 
-    /// Resolves the index matching `timestamp_ms`, or the oldest retained frame if evicted.
+    /// Finds the first frame at or after the timestamp, clamped to the retained range.
     #[must_use]
     pub fn index_by_timestamp(&self, timestamp_ms: u64) -> Option<usize> {
         if self.frames.is_empty() {
@@ -178,6 +178,13 @@ impl HistoryStore {
             .frames
             .partition_point(|frame| frame.timestamp_ms < timestamp_ms);
         Some(pos.min(self.frames.len().saturating_sub(1)))
+    }
+
+    /// Pins and comparisons must never substitute a neighbour for a missing reading.
+    #[must_use]
+    pub fn exact_index(&self, timestamp_ms: u64) -> Option<usize> {
+        let idx = self.index_by_timestamp(timestamp_ms)?;
+        (self.get(idx)?.timestamp_ms == timestamp_ms).then_some(idx)
     }
 
     /// Number of stored frames.

@@ -110,8 +110,7 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 "No exact reading within this interval"
             };
-            history.index_by_timestamp(ms).and_then(|i| history.get(i))
-                .filter(|s| s.timestamp_ms == ms)
+            history.exact_index(ms).and_then(|i| history.get(i))
                 .ok_or_else(|| format!(
                     "No sample at {ms} ms on {}. {reason}. Retained range {} to {} ms. Omit --from and --to to list available samples.",
                     first.host.id.as_str(), first.timestamp_ms, last.timestamp_ms
@@ -139,9 +138,11 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
         .ok_or("Expected increasing timestamps on one host")?
         .with_baseline_period(period);
     if args.json {
-        serde_json::to_writer(&mut out, &comparison)?;
-        writeln!(out)?;
+        write_json(&mut out, &comparison, args.source.demo)?;
     } else {
+        if args.source.demo {
+            writeln!(out, "Sample data")?;
+        }
         writeln!(out, "Host {}", comparison.host.as_str())?;
         if let Some(period) = comparison.baseline_period {
             writeln!(
@@ -155,6 +156,25 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     Ok(())
+}
+
+fn write_json(out: &mut impl Write, data: &impl serde::Serialize, demo: bool) -> io::Result<()> {
+    // Serializing through a JSON value widens f32 readings and invents extra decimal places.
+    #[derive(serde::Serialize)]
+    struct HistoryOutput<'a, T> {
+        #[serde(flatten)]
+        data: &'a T,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<&'static str>,
+    }
+    serde_json::to_writer(
+        &mut *out,
+        &HistoryOutput {
+            data,
+            source: demo.then_some("demo"),
+        },
+    )?;
+    writeln!(out)
 }
 
 fn list(
@@ -188,18 +208,18 @@ fn list(
                 row
             })
             .collect();
-        serde_json::to_writer(
-            &mut *out,
-            &serde_json::json!({
-                "host": first.host.id,
-                "first_ms": first.timestamp_ms,
-                "last_ms": last.timestamp_ms,
-                "sample_count": history.len(),
-                "samples": samples
-            }),
-        )?;
-        writeln!(out)
+        let listing = serde_json::json!({
+            "host": first.host.id,
+            "first_ms": first.timestamp_ms,
+            "last_ms": last.timestamp_ms,
+            "sample_count": history.len(),
+            "samples": samples
+        });
+        write_json(out, &listing, args.source.demo)
     } else {
+        if args.source.demo {
+            writeln!(out, "Sample data")?;
+        }
         writeln!(
             out,
             "Host {}  {} samples",

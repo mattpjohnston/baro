@@ -101,6 +101,7 @@ struct PeerSlot {
     comparison_notice: Option<ComparisonNotice>,
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
+    inspector_open: bool,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
@@ -120,6 +121,7 @@ impl PeerSlot {
             comparison_notice: None,
             last_poll_error: None,
             selected_workload_id: None,
+            inspector_open: false,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -543,6 +545,7 @@ impl AppState {
             mem::swap(&mut self.history, &mut prev_slot.history);
             mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
             mem::swap(&mut self.playback, &mut prev_slot.playback);
+            mem::swap(&mut self.inspector_open, &mut prev_slot.inspector_open);
             mem::swap(&mut self.pinned_baseline, &mut prev_slot.pinned_baseline);
             mem::swap(
                 &mut self.comparison_notice,
@@ -567,6 +570,7 @@ impl AppState {
             mem::swap(&mut self.history, &mut next_slot.history);
             mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
             mem::swap(&mut self.playback, &mut next_slot.playback);
+            mem::swap(&mut self.inspector_open, &mut next_slot.inspector_open);
             mem::swap(&mut self.pinned_baseline, &mut next_slot.pinned_baseline);
             mem::swap(
                 &mut self.comparison_notice,
@@ -692,6 +696,10 @@ impl AppState {
                 frames,
                 status,
             } => {
+                // An empty handshake supplies no fresh evidence for the cached readings.
+                if frames.is_empty() {
+                    return;
+                }
                 self.set_peer_status(host_idx, status);
                 self.push_peer_backfill(host_idx, frames);
             }
@@ -788,7 +796,6 @@ impl AppState {
         match self.playback {
             PlaybackMode::Live => self.recompute_workloads(false),
             PlaybackMode::Scrubbed { .. } => {
-                // If the pinned frame was evicted off the left edge, re-evaluate the new oldest frame.
                 if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
                     self.recompute_workloads(true);
                 }
@@ -804,9 +811,7 @@ impl AppState {
         }
         match self.playback {
             PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
-            PlaybackMode::Scrubbed { timestamp_ms } => {
-                self.history.index_by_timestamp(timestamp_ms)
-            }
+            PlaybackMode::Scrubbed { timestamp_ms } => self.history.exact_index(timestamp_ms),
         }
     }
 
@@ -869,7 +874,7 @@ impl AppState {
     #[must_use]
     pub fn pinned_baseline_index(&self) -> Option<usize> {
         let pin = self.pinned_baseline.as_ref()?;
-        find_exact_timestamp(&self.history, pin.timestamp_ms)
+        self.history.exact_index(pin.timestamp_ms)
     }
 
     /// Resolves the active comparison strictly through `baro_core::comparison::compare`.
@@ -880,7 +885,7 @@ impl AppState {
                 .comparison_notice
                 .map_or(ComparisonState::Inactive, ComparisonState::Notice);
         };
-        let Some(baseline_index) = find_exact_timestamp(&self.history, pin.timestamp_ms) else {
+        let Some(baseline_index) = self.pinned_baseline_index() else {
             return ComparisonState::Notice(ComparisonNotice::BaselineEvicted {
                 baseline_ms: pin.timestamp_ms,
             });
@@ -961,7 +966,7 @@ impl AppState {
 
     /// Compares a scrubbed spike against its preceding healthy sample, or jumps to the peak pair.
     pub fn compare_spike_with_preceding_healthy(&mut self) -> bool {
-        if self.history.is_empty() {
+        if self.active_snapshot().is_none() {
             return false;
         }
         if let (true, Some(at)) = (self.is_scrubbed(), self.active_index())
@@ -1503,7 +1508,7 @@ impl AppState {
         self.comparison_notice = None;
         let last = self.history.len().saturating_sub(1);
         let next = cur.saturating_add_signed(delta).min(last);
-        if delta > 0 && next >= last {
+        if delta > 0 && next >= last && self.pinned_baseline.is_none() {
             self.return_to_live();
         } else {
             self.set_scrub_index(Some(next));
@@ -1531,6 +1536,7 @@ impl AppState {
         let Some(snap) = self.active_snapshot() else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
+            self.inspector_open = false;
             return;
         };
         let snap_ts = snap.timestamp_ms;
@@ -1587,12 +1593,4 @@ impl AppState {
             self.selected_workload_id = rows.first().map(|w| w.group.id.clone());
         }
     }
-}
-
-fn find_exact_timestamp(history: &HistoryStore, timestamp_ms: u64) -> Option<usize> {
-    let idx = history.index_by_timestamp(timestamp_ms)?;
-    history
-        .get(idx)
-        .filter(|snap| snap.timestamp_ms == timestamp_ms)
-        .map(|_| idx)
 }

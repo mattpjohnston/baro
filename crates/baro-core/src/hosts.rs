@@ -447,6 +447,13 @@ pub enum PeerStatus {
     },
 }
 
+impl PeerStatus {
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Reconnecting { .. })
+    }
+}
+
 /// Lightweight summary of a host's live health, transport state, and ring depth.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerSummary {
