@@ -397,8 +397,13 @@ fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Chil
     // The detached child cannot report a malformed configuration to the caller.
     crate::settings::load(&crate::settings::default_path())?;
     let mut command = std::process::Command::new(bin);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
+    {
+        baro_collectors::windows::prevent_stdio_pipe_inheritance()?;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .arg("--socket")
         .arg(socket_path)

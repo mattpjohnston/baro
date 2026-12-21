@@ -86,21 +86,32 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
     def run(
         name: str,
         *args: str,
-        capture: bool = True,
+        terminal: bool = False,
         failure: tuple[int, str] | None = None,
     ) -> str:
         print("Checking", name, *args, flush=True)
+        argv = [tools / (name + SUFFIX), *args]
+        if terminal:
+            argv = [
+                sys.executable,
+                "-c",
+                "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+                *argv,
+            ]
         result = subprocess.run(
-            [tools / (name + SUFFIX), *args],
+            argv,
             cwd=runtime,
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if failure else None,
-            check=failure is None,
+            capture_output=True,
+            check=False,
             timeout=30,
             encoding="utf-8",
         )
+        if failure is None and result.returncode:
+            raise RuntimeError(
+                f"{name} {args} exited {result.returncode}: {result.stderr or result.stdout}"
+            )
         if failure:
             code, message = failure
             if (
@@ -109,7 +120,7 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
                 or message not in result.stderr
             ):
                 raise SystemExit(f"Unexpected rejection: {result}")
-        return result.stdout.strip() if capture else ""
+        return result.stdout.strip()
 
     versions = {name: run(name, "--version") for name in PROGRAMS}
     if not version or any(
@@ -148,8 +159,9 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
     run("baro", "hosts", "remove", "example", "--json")
     pid_file = runtime / "baro/barod.pid"
     try:
-        # A long-lived Windows child can keep a captured stdout pipe open.
-        run("baro", "server", "start", capture=False)
+        # Unix terminal closure must leave the daemon alive. On Windows both
+        # redirected streams must reach EOF while the daemon is still running.
+        run("baro", "server", "start", terminal=not WINDOWS)
         # Windows shares a loopback port. Never stop a pre-existing daemon.
         if not pid_file.is_file():
             raise SystemExit("Expected a new bundled daemon")
@@ -173,7 +185,9 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
         )
         if edited["active"]["tick_ms"] != 1000 or not edited["restart_required"]:
             raise SystemExit("Saving settings changed the live daemon")
-        run("baro", "server", "restart", "--json", capture=False)
+        restarted = json.loads(run("baro", "server", "restart", "--json"))
+        if not restarted["restarted"] or not restarted["history_discarded"]:
+            raise SystemExit("Missing daemon restart confirmation")
         report = json.loads(run("baro", "server", "config", "show", "--json"))
         active = report["active"]
         if active != report["saved"] or (

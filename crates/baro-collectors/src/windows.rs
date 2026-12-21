@@ -20,6 +20,7 @@ use crate::parsers::{
     compute_windows_memory_breakdown, is_windows_shell_or_system_overlay_exe, merge_windows_gpus,
     merge_windows_process_vram,
 };
+pub use crate::windows_sys::prevent_stdio_pipe_inheritance;
 use crate::windows_sys::{
     self, CmdlineQuality, PdhSampler, PinnedNvml, PresentMonPollOutcome, PresentMonSampler,
     WindowsNetIfaceRaw, WindowsPdhSample, WindowsProcMetaOutcome, WindowsProcSnapshotRaw,
