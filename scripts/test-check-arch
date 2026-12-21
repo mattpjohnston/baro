@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CHECK_ARCH = os.path.join(SCRIPT_DIR, "check-arch")
+
+EMPTY_BASELINE = {"version": 1, "entries": []}
+
+SIX_LINE_HELPER = """fn helper_one(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+"""
+
+SIX_LINE_HELPER_RENAMED_REFORMATTED = """pub(crate) fn helper_two( x: u32 ) -> u32 {
+    // comment ignored during normalisation
+    let a = x.saturating_add( 1 );
+
+    let b = a.saturating_mul( 2 );
+    let c = b.saturating_sub( 3 );
+    /* block comment */
+    c ^ 0x55
+}
+"""
+
+FIVE_LINE_HELPER = """fn short_helper(x: u32) -> u32 {
+    let a = x + 1;
+    let b = a * 2;
+    b
+}
+"""
+
+IMPL_METHOD_FILE = """pub struct Widget;
+
+impl Widget {
+    fn compute(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+
+pub trait Runner {
+    fn run_default(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+"""
+
+
+def write_tree(root: str, files: dict[str, str]) -> None:
+    os.makedirs(os.path.join(root, "crates"), exist_ok=True)
+    for rel_path, content in files.items():
+        abs_path = os.path.join(root, rel_path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+
+def write_json(path: str, payload: object) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+
+def run_dup_check(root: str, baseline_path: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [CHECK_ARCH, "--check-duplicates", root, baseline_path],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def assert_pass(proc: subprocess.CompletedProcess[str], label: str) -> None:
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"{label}: expected exit 0, got {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+
+
+def assert_fail(
+    proc: subprocess.CompletedProcess[str], label: str, expected_substrings: list[str]
+) -> None:
+    if proc.returncode == 0:
+        raise AssertionError(
+            f"{label}: expected non-zero exit, got 0\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    for needle in expected_substrings:
+        if needle not in proc.stderr:
+            raise AssertionError(
+                f"{label}: expected {needle!r} in stderr, got:\n{proc.stderr}"
+            )
+
+
+def digest_of(tokens: list[str]) -> str:
+    return hashlib.sha256(" ".join(tokens).encode("utf-8")).hexdigest()
+
+
+HELPER_DIGEST = digest_of(
+    [
+        "fn", "_", "(", "x", ":", "u32", ")", "->", "u32", "{",
+        "let", "a", "=", "x", ".", "saturating_add", "(", "1", ")", ";",
+        "let", "b", "=", "a", ".", "saturating_mul", "(", "2", ")", ";",
+        "let", "c", "=", "b", ".", "saturating_sub", "(", "3", ")", ";",
+        "c", "^", "0x55", "}",
+    ]
+)
+
+
+def test_clean_tree_and_short_and_same_file_and_strings() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/alpha/tests/a.rs": (
+                    SIX_LINE_HELPER
+                    + "\n"
+                    + SIX_LINE_HELPER_RENAMED_REFORMATTED
+                    + "\n"
+                    + FIVE_LINE_HELPER
+                    + '\nfn label_a() -> &\'static str {\n    let a = "alpha";\n    let b = a;\n    let c = b;\n    let d = c;\n    d\n}\n'
+                    + "\nfn op_and(a: bool, b: bool) -> bool {\n    let r1 = a && b;\n    let r2 = r1;\n    let r3 = r2;\n    let r4 = r3;\n    r4\n}\n"
+                ),
+                "crates/alpha/tests/b.rs": (
+                    FIVE_LINE_HELPER
+                    + '\nfn label_b() -> &\'static str {\n    let a = "beta";\n    let b = a;\n    let c = b;\n    let d = c;\n    d\n}\n'
+                    + "\nfn op_bitand(a: bool, b: bool) -> bool {\n    let r1 = a & &b;\n    let r2 = r1;\n    let r3 = r2;\n    let r4 = r3;\n    r4\n}\n"
+                ),
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "clean tree, <6-line, same-file, distinct strings, and distinct operators",
+        )
+
+
+def test_same_crate_test_duplicate_fails() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/first.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/second.rs": "\n\n" + SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "same-crate test duplicate",
+            [
+                "crates/baro-tui/tests/second.rs:3 (fn helper_two)",
+                "crates/baro-tui/tests/first.rs:1 (fn helper_one)",
+                "crates/baro-tui/tests/common/mod.rs",
+            ],
+        )
+
+
+def test_cross_crate_test_duplicate_fails() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/baro-core/tests/a.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/b.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "cross-crate test duplicate",
+            [
+                "crates/baro-tui/tests/b.rs:1 (fn helper_one)",
+                "crates/baro-core/tests/a.rs:1 (fn helper_one)",
+                "shared test-support crate",
+            ],
+        )
+
+
+def test_production_and_test_duplicate_prefers_production_first() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/aaa-client/tests/copy.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+                "crates/zzz-core/src/owner.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "production + test duplicate",
+            [
+                "crates/aaa-client/tests/copy.rs:1 (fn helper_two)",
+                "crates/zzz-core/src/owner.rs:1 (fn helper_one)",
+                "owning module (crates/zzz-core/src/owner.rs)",
+            ],
+        )
+
+
+def test_indented_mod_fn_and_impl_trait_exclusions() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": IMPL_METHOD_FILE
+                + "\nfn returns_impl() -> impl Iterator<Item = u8> {\n    std::iter::empty()\n}\n",
+                "crates/a/src/two.rs": IMPL_METHOD_FILE,
+            },
+        )
+        assert_pass(run_dup_check(tmp, baseline), "impl and trait methods excluded")
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": IMPL_METHOD_FILE
+                + "\nfn returns_impl() -> impl Iterator<Item = u8> {\n    std::iter::empty()\n}\n\n"
+                + "#[cfg(test)]\nmod tests {\n"
+                + "\n".join("    " + ln for ln in SIX_LINE_HELPER.splitlines())
+                + "\n}\n",
+                "crates/a/src/two.rs": IMPL_METHOD_FILE
+                + "\n#[cfg(test)]\nmod tests {\n"
+                + "\n".join("    " + ln for ln in SIX_LINE_HELPER_RENAMED_REFORMATTED.splitlines())
+                + "\n}\n",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "indented fn inside mod tests after -> impl Trait",
+            [
+                "crates/a/src/two.rs:23 (fn helper_two)",
+                "crates/a/src/one.rs:27 (fn helper_one)",
+            ],
+        )
+
+
+def test_const_generics_macros_nested_expr_bom_unicode_and_glob_root() -> None:
+    with tempfile.TemporaryDirectory() as outer:
+        tmp = os.path.join(outer, "work[1]")
+        os.makedirs(tmp)
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        const_generic_impl = """pub struct Wrap<T, const N: usize>(T);
+
+impl<T: Tr> Wrap<<T as Tr>::X, { 2 }> {
+    fn method(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+
+ignore! {
+    fn inside_macro(x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+"""
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": const_generic_impl,
+                "crates/a/src/two.rs": const_generic_impl,
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "nested qualified const-generic impl methods and macro invocation contents excluded",
+        )
+
+        const_generic_fn = """#!/usr/bin/env rust-script
+fn make_wrap<T: Tr<Out<u8>=u8>>(x: u32) -> Wrap<<T as Tr>::X, { 2 }> {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    let _ = c ^ 0x55;
+    todo!()
+}
+
+fn macro_return_type(x: u32) -> ty!{} {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+"""
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": const_generic_fn,
+                "crates/a/tests/two.rs": const_generic_fn.replace(
+                    "#!/usr/bin/env rust-script", "#! /* comment */ [allow(dead_code)]"
+                ),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "shebang, associated-type >= binding, const-generic, and type-macro return fns inside bracketed root",
+            [
+                "crates/a/tests/two.rs:2 (fn make_wrap)",
+                "crates/a/tests/one.rs:2 (fn make_wrap)",
+                "crates/a/tests/two.rs:10 (fn macro_return_type)",
+                "crates/a/tests/one.rs:10 (fn macro_return_type)",
+            ],
+        )
+
+        nested_expr_fn = """fn caller(flag: bool) {
+    if !(flag) {
+        drop({
+            fn nested_helper(x: u32) -> u32 {
+                let a = x.saturating_add(1);
+                let b = a.saturating_mul(2);
+                let c = b.saturating_sub(3);
+                c ^ 0x55
+            }
+            nested_helper(1)
+        });
+    }
+}
+"""
+        decomposed_name = "r#e\u0301"
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": nested_expr_fn,
+                "crates/a/tests/two.rs": "\ufeff" + SIX_LINE_HELPER.replace("helper_one", decomposed_name),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested fn inside call expr block matched against BOM + decomposed unicode raw ident fn",
+            [
+                f"crates/a/tests/two.rs:1 (fn {decomposed_name})",
+                "crates/a/tests/one.rs:4 (fn nested_helper)",
+            ],
+        )
+
+
+def test_shrink_only_baseline_behaviour() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/b.rs",
+                            "crates/baro-tui/tests/c.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/b.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/c.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_pass(run_dup_check(tmp, baseline), "exact baselined pair passes")
+
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/a.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "lexicographically earlier third copy names baselined reference",
+            [
+                "crates/baro-tui/tests/a.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/b.rs:1 (fn helper_one)",
+            ],
+        )
+
+        os.remove(os.path.join(tmp, "crates/baro-tui/tests/a.rs"))
+        os.remove(os.path.join(tmp, "crates/baro-tui/tests/c.rs"))
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "stale baseline entry after full deduplication",
+            [HELPER_DIGEST, "delete this entry"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/a.rs",
+                            "crates/baro-tui/tests/b.rs",
+                            "crates/baro-tui/tests/c.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        write_tree(tmp, {"crates/baro-tui/tests/a.rs": SIX_LINE_HELPER})
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "stale file path inside multi-file baseline entry",
+            [HELPER_DIGEST, "crates/baro-tui/tests/c.rs", "delete"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/old_one.rs",
+                            "crates/baro-tui/tests/old_two.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        moved_proc = run_dup_check(tmp, baseline)
+        assert_fail(
+            moved_proc,
+            "all baselined paths moved never self-references first copy",
+            [
+                "crates/baro-tui/tests/b.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/a.rs:1 (fn helper_one)",
+                "crates/baro-tui/tests/old_one.rs",
+                "crates/baro-tui/tests/old_two.rs",
+            ],
+        )
+        if "crates/baro-tui/tests/a.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/a.rs:1" in moved_proc.stderr:
+            raise AssertionError(f"self-referential diagnostic emitted:\n{moved_proc.stderr}")
+
+
+def test_missing_and_malformed_baselines_fail_loudly() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        write_tree(tmp, {"crates/a/src/lib.rs": ""})
+
+        missing = os.path.join(tmp, "does-not-exist.json")
+        assert_fail(run_dup_check(tmp, missing), "missing baseline", ["does not exist"])
+
+        as_dir = os.path.join(tmp, "dir-baseline")
+        os.mkdir(as_dir)
+        assert_fail(run_dup_check(tmp, as_dir), "directory baseline", ["not a regular file"])
+
+        if os.geteuid() != 0:
+            unreadable = os.path.join(tmp, "unreadable.json")
+            write_json(unreadable, EMPTY_BASELINE)
+            os.chmod(unreadable, 0)
+            try:
+                assert_fail(run_dup_check(tmp, unreadable), "unreadable baseline", ["cannot read file"])
+            finally:
+                os.chmod(unreadable, 0o600)
+
+            unreadable_dir = os.path.join(tmp, "crates/a/locked")
+            os.makedirs(unreadable_dir)
+            valid_bl = os.path.join(tmp, "valid.json")
+            write_json(valid_bl, EMPTY_BASELINE)
+            os.chmod(unreadable_dir, 0)
+            try:
+                assert_fail(run_dup_check(tmp, valid_bl), "unreadable source directory", ["cannot traverse"])
+            finally:
+                os.chmod(unreadable_dir, 0o700)
+
+            broken_link = os.path.join(tmp, "crates/a/src/broken.rs")
+            os.symlink(os.path.join(tmp, "nonexistent.rs"), broken_link)
+            try:
+                assert_fail(run_dup_check(tmp, valid_bl), "broken source symlink", ["cannot stat"])
+            finally:
+                os.unlink(broken_link)
+
+        rel_proc = subprocess.run(
+            [CHECK_ARCH, "--check-duplicates", ".", "rel-baseline.json"],
+            cwd=tmp,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert_fail(rel_proc, "missing relative baseline from caller cwd", ["does not exist"])
+
+        bad_cases: list[tuple[str, str, str]] = [
+            ("invalid json", "{not json", "malformed JSON"),
+            ("duplicate json keys", '{"version": false, "version": 1, "entries": []}', "duplicate JSON key"),
+            ("wrong version", json.dumps({"version": 2, "entries": []}), "integer 1"),
+            ("bool version", json.dumps({"version": True, "entries": []}), "integer 1"),
+            ("extra top key", json.dumps({"version": 1, "entries": [], "extra": 1}), "top-level keys"),
+            (
+                "short hash",
+                json.dumps({"version": 1, "entries": [{"hash": "abcd", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                "64-character",
+            ),
+            (
+                "trailing newline hash",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST + "\n", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                "64-character",
+            ),
+            (
+                "single file",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs"]}]}),
+                "at least two",
+            ),
+            (
+                "unsorted files",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/b.rs", "crates/a/src/a.rs"]}]}),
+                "sorted lexicographically",
+            ),
+            (
+                "traversal path",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/../escape.rs", "crates/a/src/a.rs"]}]}),
+                "relative 'crates/.../*.rs'",
+            ),
+        ]
+
+        for idx, (name, raw, expected) in enumerate(bad_cases):
+            bad_path = os.path.join(tmp, f"bad-{idx}.json")
+            with open(bad_path, "w", encoding="utf-8") as f:
+                f.write(raw)
+            assert_fail(run_dup_check(tmp, bad_path), f"malformed baseline ({name})", [expected])
+
+
+def main() -> None:
+    tests = [
+        test_clean_tree_and_short_and_same_file_and_strings,
+        test_same_crate_test_duplicate_fails,
+        test_cross_crate_test_duplicate_fails,
+        test_production_and_test_duplicate_prefers_production_first,
+        test_indented_mod_fn_and_impl_trait_exclusions,
+        test_const_generics_macros_nested_expr_bom_unicode_and_glob_root,
+        test_shrink_only_baseline_behaviour,
+        test_missing_and_malformed_baselines_fail_loudly,
+    ]
+    for fn in tests:
+        fn()
+    print(f"test-check-arch: {len(tests)} fixture suites passed")
+
+
+if __name__ == "__main__":
+    main()

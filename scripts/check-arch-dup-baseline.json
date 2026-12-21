@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "hash": "1d7f6919c9d0c6c195a955922b0d9c65dd21ca1da148fad0c4c24e9aeacf5b12",
+      "files": [
+        "crates/baro-collectors/src/windows.rs",
+        "crates/baro-collectors/src/windows_sys.rs"
+      ],
+      "note": "safe_nonneg_f64_to_u64 / safe_f64_to_u64"
+    },
+    {
+      "hash": "7effe9db5ae367cee4fcf4a9f87d7dd55e7ea5b6afd842cacf21dd8869830a7e",
+      "files": [
+        "crates/barod/src/client.rs",
+        "crates/barod/src/server.rs"
+      ],
+      "note": "sleep_with_stop / sleep_interruptible"
+    },
+    {
+      "hash": "b7af8a21c45f3ca8b2b9d936114ad5a7068579ec88abbc737ef37d44325adbba",
+      "files": [
+        "crates/baro-gui/src/tray.rs",
+        "crates/baro-gui/tests/gui_state.rs"
+      ],
+      "note": "crc32_ieee / test_crc32"
+    }
+  ]
+}
