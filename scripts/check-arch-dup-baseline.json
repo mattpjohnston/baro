@@ -2,7 +2,15 @@
   "version": 1,
   "entries": [
     {
-      "hash": "1d7f6919c9d0c6c195a955922b0d9c65dd21ca1da148fad0c4c24e9aeacf5b12",
+      "hash": "698d134373dffbeac8a9207edf069f2088d735ff3705c1515cabd1fa9f7e1d8a",
+      "files": [
+        "crates/baro-gui/src/state.rs",
+        "crates/baro-tui/src/app.rs"
+      ],
+      "note": "active_index"
+    },
+    {
+      "hash": "9ec05fe701d7f8d29830a97e5cea982697dcc5cee9be5bb03ae3895f9d3c5e9b",
       "files": [
         "crates/baro-collectors/src/windows.rs",
         "crates/baro-collectors/src/windows_sys.rs"
@@ -10,20 +18,28 @@
       "note": "safe_nonneg_f64_to_u64 / safe_f64_to_u64"
     },
     {
-      "hash": "7effe9db5ae367cee4fcf4a9f87d7dd55e7ea5b6afd842cacf21dd8869830a7e",
-      "files": [
-        "crates/barod/src/client.rs",
-        "crates/barod/src/server.rs"
-      ],
-      "note": "sleep_with_stop / sleep_interruptible"
-    },
-    {
-      "hash": "b7af8a21c45f3ca8b2b9d936114ad5a7068579ec88abbc737ef37d44325adbba",
+      "hash": "c8ba0385784caeb5a9c4adb355be4ed89b6e1cb861473500025237777a020865",
       "files": [
         "crates/baro-gui/src/tray.rs",
         "crates/baro-gui/tests/gui_state.rs"
       ],
       "note": "crc32_ieee / test_crc32"
+    },
+    {
+      "hash": "dfa15bdc5f2243b2b0314011dad6c57813be29f62493ae0624411098304a895d",
+      "files": [
+        "crates/baro-collectors/src/parsers.rs",
+        "crates/baro-collectors/src/windows_sys.rs"
+      ],
+      "note": "read_u64_ne"
+    },
+    {
+      "hash": "f6d3cc143d083bcb53e44926fa791fcc31f5f1eb4c4d6e8256058cec199fc863",
+      "files": [
+        "crates/barod/src/client.rs",
+        "crates/barod/src/server.rs"
+      ],
+      "note": "sleep_with_stop / sleep_interruptible"
     }
   ]
 }
