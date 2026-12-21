@@ -33,6 +33,7 @@ use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::server::{default_socket_path, default_tcp_addr};
 
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -436,76 +437,48 @@ fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
 /// Returns an `io::Error` if connecting and starting the daemon both fail.
 pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        if UnixStream::connect(socket_path).is_ok() {
-            return Ok(());
-        }
-        if !autostart {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no daemon at {}", socket_path.display()),
-            ));
-        }
-        let bin_path = resolve_barod_binary();
-        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
-        for _ in 0..24 {
-            if UnixStream::connect(socket_path).is_ok() {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(format!(
-                    "barod exited prematurely during startup ({status})"
-                )));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "barod daemon did not open socket within 600ms",
-        ))
+    let listening = || UnixStream::connect(socket_path).is_ok();
+    #[cfg(not(unix))]
+    let address = default_tcp_addr()
+        .parse::<SocketAddr>()
+        .map_err(io::Error::other)?;
+    #[cfg(not(unix))]
+    let listening = || TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok();
+
+    if listening() {
+        return Ok(());
+    }
+    if !autostart {
+        #[cfg(unix)]
+        let address = socket_path.display();
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("no daemon at {address}"),
+        ));
     }
 
-    #[cfg(not(unix))]
-    {
-        let tcp_addr = crate::server::default_tcp_addr();
-        if TcpStream::connect_timeout(
-            &tcp_addr
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?,
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+    // The listener opens only after the first sample. A cold collector and
+    // Windows TCP connection attempts both contribute to the elapsed time.
+    let mut child = spawn_local_daemon_command(&resolve_barod_binary(), socket_path)?;
+    let started = Instant::now();
+    loop {
+        if listening() {
             return Ok(());
         }
-        if !autostart {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "barod exited prematurely during startup ({status})"
+            )));
+        }
+        if started.elapsed() >= DAEMON_START_TIMEOUT {
             return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no daemon listening on {tcp_addr}"),
+                ErrorKind::TimedOut,
+                format!(
+                    "barod has not started listening after {DAEMON_START_TIMEOUT:?}. Check its status before retrying."
+                ),
             ));
         }
-        let bin_path = resolve_barod_binary();
-        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
-        let sock_addr: SocketAddr = tcp_addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?;
-        for _ in 0..24 {
-            if TcpStream::connect_timeout(&sock_addr, Duration::from_millis(100)).is_ok() {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(format!(
-                    "barod exited prematurely during startup ({status})"
-                )));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "barod daemon did not bind TCP port within 600ms",
-        ))
+        thread::sleep(Duration::from_millis(25));
     }
 }
 

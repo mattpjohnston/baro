@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,6 +199,32 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
         reset = json.loads(run("baro", "server", "config", "reset", "--json"))
         if reset["active"] != active or reset["saved"]["tick_ms"] != 1000:
             raise SystemExit("Reset must preserve the running daemon")
+        if not WINDOWS:
+            # A cold collector can take a second to produce the first sample.
+            delayed = runtime / "delayed"
+            delayed.mkdir()
+            shutil.copy2(tools / "baro", delayed)
+            launcher = delayed / "barod"
+            launcher.write_text('#!/bin/sh\nsleep 1\nexec "$TEST_DAEMON" "$@"\n')
+            launcher.chmod(0o700)
+            env["TEST_DAEMON"] = str(tools / "barod")
+            previous = pid_file.read_bytes()
+            try:
+                run(str(delayed / "baro"), "server", "restart", "--json")
+            except (RuntimeError, subprocess.TimeoutExpired):
+                # A premature client exit can precede the new daemon's PID file.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        if pid_file.read_bytes() != previous:
+                            break
+                    except FileNotFoundError:
+                        pass
+                    time.sleep(0.05)
+                raise
+            restored = json.loads(run("baro", "server", "config", "show", "--json"))
+            if restored["active"] != reset["saved"]:
+                raise SystemExit("Delayed restart did not restore defaults")
     finally:
         if pid_file.is_file():
             print(run("baro", "server", "stop"))
