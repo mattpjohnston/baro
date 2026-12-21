@@ -30,7 +30,6 @@ def main() -> None:
                 args.target,
             ],
             cwd=ROOT,
-            text=True,
             timeout=300,
         )
     )
