@@ -19,7 +19,9 @@ use baro_core::types::{
 use baro_core::workloads::StabilizedWorkload;
 
 use crate::app::{AppState, ComparisonNotice, ComparisonState, InputMode};
-use crate::settings::{ActiveDaemonState, PendingSettingsOp, SettingsBannerKind, SettingsField};
+use crate::settings::{
+    ActiveDaemonState, ConfirmDaemonAction, PendingSettingsOp, SettingsBannerKind, SettingsField,
+};
 use crate::theme::ThemePalette;
 
 const SPARK_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -2682,6 +2684,17 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette:
     let mut lines = Vec::new();
     push_settings_field_lines(&mut lines, state, narrow, width, palette);
     push_settings_status_lines(&mut lines, state, body_area.height, width, palette);
+    if !state.settings.demo_mode && state.settings.confirm_action.is_none() {
+        let actions = if width >= 54 {
+            " Daemon: [s] Start  [x] Stop  [r] Restart  [g] Reload"
+        } else {
+            " Daemon: [s]Start [x]Stop [r]Restart [g]Reload"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(actions, width),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
     push_settings_notice_lines(&mut lines, state, body_area.height, width, palette);
     lines.truncate(usize::from(body_area.height));
     frame.render_widget(Paragraph::new(lines), body_area);
@@ -2725,6 +2738,8 @@ fn render_settings_header(
         let label = match op {
             PendingSettingsOp::Loading => "  loading…",
             PendingSettingsOp::Saving => "  saving…",
+            PendingSettingsOp::Starting => "  starting…",
+            PendingSettingsOp::Stopping => "  stopping…",
             PendingSettingsOp::Restarting => "  restarting…",
         };
         spans.push(Span::styled(label, Style::default().fg(palette.accent)));
@@ -2762,10 +2777,11 @@ fn push_settings_field_lines(
         Style::default().fg(palette.text_secondary),
     )));
 
-    let editable = !editor.demo_mode && editor.pending_op.is_none() && !editor.confirm_restart;
+    let confirming = editor.confirm_action.is_some();
+    let editable = !editor.demo_mode && editor.pending_op.is_none() && !confirming;
     lines.push(settings_field_line(
         &SettingsFieldRow {
-            focused: editor.focused == SettingsField::TickMs && !editor.confirm_restart,
+            focused: editor.focused == SettingsField::TickMs && !confirming,
             editable,
             label: if narrow {
                 "Interval (ms):"
@@ -2790,7 +2806,7 @@ fn push_settings_field_lines(
 
     lines.push(settings_field_line(
         &SettingsFieldRow {
-            focused: editor.focused == SettingsField::HistoryFrames && !editor.confirm_restart,
+            focused: editor.focused == SettingsField::HistoryFrames && !confirming,
             editable,
             label: if narrow {
                 "History (frames):"
@@ -2905,7 +2921,7 @@ fn push_settings_status_lines(
         )));
     }
 
-    if editor.restart_required() && !editor.confirm_restart {
+    if editor.restart_required() && editor.confirm_action.is_none() {
         lines.push(Line::from(Span::styled(
             truncate(
                 " Restart required to apply saved settings ([r] restart).",
@@ -2924,54 +2940,86 @@ fn push_settings_notice_lines(
     palette: &ThemePalette,
 ) {
     let editor = &state.settings;
-    if editor.confirm_restart {
-        if body_height >= 12 {
-            lines.push(Line::from(""));
+    match editor.confirm_action {
+        Some(ConfirmDaemonAction::Restart) => {
+            if body_height >= 12 {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                truncate(" Confirm local daemon restart", width),
+                Style::default()
+                    .fg(palette.pressure)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if let Some(saved) = editor.saved {
+                let summary = format!(
+                    "Applies {} ms interval and {} frames (est. {}) on this machine.",
+                    saved.tick_ms(),
+                    saved.history_frames(),
+                    saved.retention_label()
+                );
+                for wrapped in wrap_lines(" ", &summary, width) {
+                    lines.push(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(palette.text_primary),
+                    )));
+                }
+            }
+            for wrapped in wrap_lines(
+                " Warning: ",
+                "restarting clears buffered in-memory history.",
+                width,
+            ) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(palette.pressure),
+                )));
+            }
         }
-        lines.push(Line::from(Span::styled(
-            truncate(" Confirm local daemon restart", width),
-            Style::default()
-                .fg(palette.pressure)
-                .add_modifier(Modifier::BOLD),
-        )));
-        if let Some(saved) = editor.saved {
-            let summary = format!(
-                "Applies {} ms interval and {} frames (est. {}) on this machine.",
-                saved.tick_ms(),
-                saved.history_frames(),
-                saved.retention_label()
-            );
-            for wrapped in wrap_lines(" ", &summary, width) {
+        Some(ConfirmDaemonAction::Stop) => {
+            if body_height >= 12 {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                truncate(" Confirm local daemon stop", width),
+                Style::default()
+                    .fg(palette.pressure)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for wrapped in wrap_lines(" ", "Stops the local barod daemon on this machine.", width) {
                 lines.push(Line::from(Span::styled(
                     wrapped,
                     Style::default().fg(palette.text_primary),
                 )));
             }
+            for wrapped in wrap_lines(
+                " Warning: ",
+                "stopping clears buffered in-memory history.",
+                width,
+            ) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(palette.pressure),
+                )));
+            }
         }
-        for wrapped in wrap_lines(
-            " Warning: ",
-            "restarting clears buffered in-memory history.",
-            width,
-        ) {
-            lines.push(Line::from(Span::styled(
-                wrapped,
-                Style::default().fg(palette.pressure),
-            )));
-        }
-    } else if let Some(banner) = &editor.banner {
-        if body_height >= 13 {
-            lines.push(Line::from(""));
-        }
-        let color = match banner.kind {
-            SettingsBannerKind::Info => palette.accent,
-            SettingsBannerKind::Warning => palette.pressure,
-            SettingsBannerKind::Error => palette.stall,
-        };
-        for wrapped in wrap_lines(" ", &banner.text, width) {
-            lines.push(Line::from(Span::styled(
-                wrapped,
-                Style::default().fg(color),
-            )));
+        None => {
+            if let Some(banner) = &editor.banner {
+                if body_height >= 13 {
+                    lines.push(Line::from(""));
+                }
+                let color = match banner.kind {
+                    SettingsBannerKind::Info => palette.accent,
+                    SettingsBannerKind::Warning => palette.pressure,
+                    SettingsBannerKind::Error => palette.stall,
+                };
+                for wrapped in wrap_lines(" ", &banner.text, width) {
+                    lines.push(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(color),
+                    )));
+                }
+            }
         }
     }
 }
@@ -2984,16 +3032,20 @@ fn render_settings_footer(
     palette: &ThemePalette,
 ) {
     let editor = &state.settings;
-    let hint = if editor.confirm_restart {
-        " [y/Enter] Confirm restart  [n/Esc] Cancel"
-    } else if editor.demo_mode {
-        " Demo mode (read-only)  [Esc] Close"
-    } else if width >= 96 {
-        " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [r] Restart  [g] Reload  [Esc] Close"
-    } else if width >= 70 {
-        " [0-9] Edit  [Tab] Field  [Enter] Save  [d] Reset  [r] Restart  [Esc] Close"
-    } else {
-        " [0-9]Edit [Enter]Save [d]Reset [r]Restart [Esc]Back"
+    let hint = match editor.confirm_action {
+        Some(ConfirmDaemonAction::Restart) => " [y/Enter] Confirm restart  [n/Esc] Cancel",
+        Some(ConfirmDaemonAction::Stop) => " [y/Enter] Confirm stop  [n/Esc] Cancel",
+        None if editor.demo_mode => " Demo mode (read-only)  [Esc] Close",
+        None if width >= 116 => {
+            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [g] Reload  [Esc] Close"
+        }
+        None if width >= 96 => {
+            " [0-9] Edit  [Enter] Save  [d] Reset  [s] Start  [x] Stop  [r] Restart  [g] Reload  [Esc] Close"
+        }
+        None if width >= 70 => {
+            " [Enter]Save [d]Reset [s]Start [x]Stop [r]Restart [g]Reload [Esc]Close"
+        }
+        None => " [0-9]Edit [Enter]Save [d]Reset [s/x/r/g]Daemon [Esc]Back",
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -3136,7 +3188,10 @@ fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
         ("CPU%", "100% per logical core for workloads"),
         ("Peer !", "A background host needs attention"),
         ("Missing --", "No reading. Check sensor support and access"),
-        ("Daemon", "[,] Settings, [g] reload, [r] restart"),
+        (
+            "Daemon",
+            "[,] Settings, [s/x/r/g] start/stop/restart/reload",
+        ),
         ("Fallback", "Local sampling continues without barod"),
         ("Peer err", "[h] then [m] to check the connection"),
         ("History", "[l] returns to live readings"),

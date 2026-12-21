@@ -1946,6 +1946,7 @@ fn settings_of(
 #[test]
 fn settings_keyboard_save_then_confirmed_restart_stays_local_while_viewing_peer() {
     use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::SettingsConfirm;
     let (view, mut vcx, backend) = open_settings_demo().expect("settings demo");
     vcx.update(|_, cx| view.update(cx, |v, _| v.state.select_host(1)));
     let peers_before = vcx.read_entity(&view, |v, _| v.state.host_count());
@@ -1969,24 +1970,27 @@ fn settings_keyboard_save_then_confirmed_restart_stays_local_while_viewing_peer(
     let saved = DaemonSettings::new(500, 900).expect("valid");
     assert_eq!(ed.saved, Some(saved));
     assert!(ed.restart_pending(), "active stays 1000 ms until restart");
-    assert_eq!(backend.snapshot(), (saved, DaemonSettings::default()));
+    assert_eq!(backend.snapshot(), (saved, Some(DaemonSettings::default())));
 
     // Restart needs confirmation; Escape keeps the daemon running.
     vcx.simulate_keystrokes("r");
-    assert!(settings_of(&view, &mut vcx).confirm_restart);
+    assert_eq!(
+        settings_of(&view, &mut vcx).confirm,
+        Some(SettingsConfirm::Restart)
+    );
     assert!(vcx.debug_bounds("baro-settings-restart-warning").is_some());
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     let ed = settings_of(&view, &mut vcx);
-    assert!(ed.open && !ed.confirm_restart);
-    assert_eq!(backend.snapshot().1, DaemonSettings::default());
+    assert!(ed.open && ed.confirm.is_none());
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
 
     vcx.simulate_keystrokes("r enter");
     vcx.run_until_parked();
     let ed = settings_of(&view, &mut vcx);
     assert_eq!(ed.active, Some(Ok(saved)));
     assert!(!ed.restart_pending());
-    assert_eq!(backend.snapshot(), (saved, saved));
+    assert_eq!(backend.snapshot(), (saved, Some(saved)));
 
     vcx.simulate_keystrokes("r");
     let newer = DaemonSettings::new(300, 900).expect("valid settings");
@@ -1994,10 +1998,10 @@ fn settings_keyboard_save_then_confirmed_restart_stays_local_while_viewing_peer(
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     assert_eq!(settings_of(&view, &mut vcx).saved, Some(newer));
-    assert_eq!(backend.snapshot(), (newer, saved));
+    assert_eq!(backend.snapshot(), (newer, Some(saved)));
     vcx.simulate_keystrokes("r enter");
     vcx.run_until_parked();
-    assert_eq!(backend.snapshot(), (newer, newer));
+    assert_eq!(backend.snapshot(), (newer, Some(newer)));
 
     // The viewed peer and fleet are untouched by the local restart.
     let (host_idx, host_count) = vcx.read_entity(&view, |v, _| {
@@ -2042,7 +2046,7 @@ fn settings_pointer_validation_conflict_reset_and_cancel() {
         .debug_bounds("settings-restart-btn")
         .expect("restart btn");
     vcx.simulate_click(restart.center(), Modifiers::none());
-    assert!(!settings_of(&view, &mut vcx).confirm_restart);
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
 
     // Fix the draft and edit history via pointer focus.
     vcx.simulate_keystrokes("0");
@@ -2108,6 +2112,170 @@ fn settings_pointer_validation_conflict_reset_and_cancel() {
 }
 
 #[test]
+fn settings_keyboard_stop_and_start_preserve_focus_confirm_and_remote_isolation() {
+    use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::{SettingsConfirm, SettingsField, SettingsNotice};
+    let (view, mut vcx, backend) = open_settings_demo().expect("settings demo");
+    vcx.update(|_, cx| view.update(cx, |v, _| v.state.select_host(1)));
+    let peers_before = vcx.read_entity(&view, |v, _| v.state.host_count());
+
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-settings-daemon-status").is_some());
+
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+    assert!(matches!(
+        settings_of(&view, &mut vcx).notice,
+        Some(SettingsNotice::Info(_))
+    ));
+
+    vcx.simulate_keystrokes("tab x");
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.focus, SettingsField::History);
+    assert_eq!(ed.confirm, Some(SettingsConfirm::Stop));
+    assert!(vcx.debug_bounds("baro-settings-stop-warning").is_some());
+
+    vcx.simulate_keystrokes("tab escape");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.open && ed.confirm.is_none());
+    assert_eq!(ed.focus, SettingsField::History);
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    vcx.simulate_keystrokes("x enter");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(backend.snapshot().1, None);
+    assert!(matches!(ed.active, Some(Err(_))));
+
+    vcx.simulate_keystrokes("r");
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.confirm.is_none());
+    assert_eq!(backend.snapshot().1, None);
+    assert!(matches!(ed.notice, Some(SettingsNotice::Error(_))));
+
+    vcx.simulate_keystrokes("x");
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
+
+    vcx.simulate_keystrokes("backspace backspace backspace 6 0 0 s");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(backend.snapshot().1, None);
+    assert_eq!(ed.history_draft, "600");
+    assert!(matches!(ed.notice, Some(SettingsNotice::Error(_))));
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let saved = DaemonSettings::new(1000, 600).expect("valid");
+    assert_eq!(backend.snapshot(), (saved, None));
+
+    let newer = DaemonSettings::new(500, 600).expect("valid");
+    backend.set_saved(newer);
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    assert_eq!(settings_of(&view, &mut vcx).saved, Some(newer));
+    assert_eq!(backend.snapshot(), (newer, None));
+
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.active, Some(Ok(newer)));
+    assert!(!ed.restart_pending());
+    assert_eq!(backend.snapshot(), (newer, Some(newer)));
+
+    let (host_idx, host_count) = vcx.read_entity(&view, |v, _| {
+        (v.state.active_host_index(), v.state.host_count())
+    });
+    assert_eq!((host_idx, host_count), (1, peers_before));
+
+    vcx.simulate_keystrokes("escape");
+    assert!(!settings_of(&view, &mut vcx).open);
+    cleanup_window(vcx);
+}
+
+#[test]
+fn settings_pointer_start_stop_confirm_and_compact_layout_stability() {
+    use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::SettingsConfirm;
+    let (view, mut vcx) = open_demo_view(size(px(760.0), px(620.0)), 30).expect("compact demo");
+    let backend = vcx
+        .read_entity(&view, |v, _| v.demo_settings())
+        .expect("demo settings");
+
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+
+    let dialog = vcx.debug_bounds("baro-settings-dialog").expect("dialog");
+    let status = vcx
+        .debug_bounds("baro-settings-daemon-status")
+        .expect("daemon status");
+    let start_btn = vcx.debug_bounds("settings-start-btn").expect("start btn");
+    let stop_btn = vcx.debug_bounds("settings-stop-btn").expect("stop btn");
+    let restart_btn = vcx
+        .debug_bounds("settings-restart-btn")
+        .expect("restart btn");
+    let save_btn = vcx.debug_bounds("settings-save-btn").expect("save btn");
+
+    for bounds in [status, start_btn, stop_btn, restart_btn, save_btn] {
+        assert!(bounds.origin.x >= dialog.origin.x);
+        assert!(bounds.origin.x + bounds.size.width <= dialog.origin.x + dialog.size.width);
+        assert!(bounds.origin.y >= dialog.origin.y);
+        assert!(bounds.origin.y + bounds.size.height <= dialog.origin.y + dialog.size.height);
+    }
+    assert!(status.origin.x + status.size.width <= start_btn.origin.x);
+    assert!(start_btn.origin.x + start_btn.size.width <= stop_btn.origin.x);
+    assert!(stop_btn.origin.x + stop_btn.size.width <= restart_btn.origin.x);
+
+    vcx.simulate_click(stop_btn.center(), Modifiers::none());
+    assert_eq!(
+        settings_of(&view, &mut vcx).confirm,
+        Some(SettingsConfirm::Stop)
+    );
+    assert!(vcx.debug_bounds("baro-settings-stop-warning").is_some());
+    let keep = vcx
+        .debug_bounds("settings-keep-running-btn")
+        .expect("keep running btn");
+    vcx.simulate_click(keep.center(), Modifiers::none());
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    vcx.simulate_click(stop_btn.center(), Modifiers::none());
+    let confirm_stop = vcx
+        .debug_bounds("settings-confirm-stop-btn")
+        .expect("confirm stop btn");
+    vcx.simulate_click(confirm_stop.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, None);
+    assert_eq!(vcx.debug_bounds("settings-start-btn"), Some(start_btn));
+    assert_eq!(vcx.debug_bounds("settings-stop-btn"), Some(stop_btn));
+    assert_eq!(vcx.debug_bounds("settings-restart-btn"), Some(restart_btn));
+    assert_eq!(vcx.debug_bounds("settings-save-btn"), Some(save_btn));
+
+    vcx.simulate_click(start_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+    assert_eq!(vcx.debug_bounds("settings-start-btn"), Some(start_btn));
+    assert_eq!(vcx.debug_bounds("settings-stop-btn"), Some(stop_btn));
+    assert_eq!(vcx.debug_bounds("settings-restart-btn"), Some(restart_btn));
+    assert_eq!(vcx.debug_bounds("settings-save-btn"), Some(save_btn));
+
+    vcx.simulate_keystrokes("escape");
+    backend.set_active(None);
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(matches!(settings_of(&view, &mut vcx).active, Some(Err(_))));
+    let start_after = vcx.debug_bounds("settings-start-btn").expect("start btn");
+    assert_eq!(start_after, start_btn);
+    vcx.simulate_click(start_after.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    cleanup_window(vcx);
+}
+
+#[test]
 fn health_and_history_updates_keep_workspace_controls_and_table_in_place() {
     let mut sim = SimCollector::with_scenario(12, SimScenario::MlDataloader);
     let mut initial = sim.preseed_history(5).remove(0);
@@ -2169,4 +2337,29 @@ fn a_short_workspace_keeps_the_first_workload_in_view() {
         .expect("first workload");
     assert!(row.bottom() <= px(610.0), "first row offscreen: {row:?}");
     cleanup_window(vcx);
+}
+
+#[test]
+fn settings_unreadable_file_reports_actions_and_preserves_the_failed_operation() {
+    use baro_gui::settings::{SettingsEditor, SettingsNotice, SettingsReadout};
+    let mut editor = SettingsEditor::default();
+    assert!(editor.open());
+    editor.apply_loaded(Err("invalid daemon.json".into()));
+    assert!(editor.begin_start().is_none());
+    assert!(matches!(&editor.notice, Some(SettingsNotice::Error(e)) if e.contains("cannot start")));
+    assert!(!editor.request_restart());
+    assert!(
+        matches!(&editor.notice, Some(SettingsNotice::Error(e)) if e.contains("cannot restart"))
+    );
+    editor.close();
+    assert!(editor.open());
+    editor.apply_loaded(Ok(SettingsReadout {
+        saved: baro_core::settings::DaemonSettings::default(),
+        active: Err("offline".into()),
+    }));
+    assert!(editor.begin_start().is_some());
+    editor.finish_start(Err("could not open socket".into()));
+    editor.apply_loaded(Err("invalid daemon.json".into()));
+    assert!(matches!(editor.notice, Some(SettingsNotice::Error(e))
+        if e.contains("could not open socket") && e.contains("invalid daemon.json")));
 }

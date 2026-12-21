@@ -44,7 +44,8 @@ use crate::quick_glance::{
 };
 use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::settings::{
-    SettingsBackend, SettingsBusy, SettingsEditor, SettingsField, SettingsNotice, SimulatedBackend,
+    SettingsBackend, SettingsBusy, SettingsConfirm, SettingsEditor, SettingsField, SettingsNotice,
+    SimulatedBackend,
 };
 use crate::state::{
     ActiveGuiView, COLLAPSED_IDLE_WORKLOAD_LIMIT, GuiPeerSummary, GuiState,
@@ -4320,11 +4321,9 @@ impl BaroGuiView {
         if self.manager.open || self.settings.open {
             return;
         }
-        let idle = self.settings.busy == SettingsBusy::Idle;
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
-        self.settings.open();
-        if idle {
+        if self.settings.open() {
             self.reload_settings(cx);
         }
     }
@@ -4360,17 +4359,46 @@ impl BaroGuiView {
         .detach();
     }
 
-    fn confirm_settings_restart(&mut self, cx: &mut Context<Self>) {
-        let Some(expected) = self.settings.confirm_restart() else {
+    fn start_settings_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(expected) = self.settings.begin_start() else {
             return;
         };
+        self.run_lifecycle(
+            cx,
+            move |backend| backend.start(expected),
+            SettingsEditor::finish_start,
+        );
+    }
+
+    fn confirm_settings_stop(&mut self, cx: &mut Context<Self>) {
+        if self.settings.confirm_stop() {
+            self.run_lifecycle(cx, SettingsBackend::stop, SettingsEditor::finish_stop);
+        }
+    }
+
+    fn confirm_settings_restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(expected) = self.settings.confirm_restart() {
+            self.run_lifecycle(
+                cx,
+                move |backend| backend.restart(expected),
+                SettingsEditor::finish_restart,
+            );
+        }
+    }
+
+    fn run_lifecycle<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&SettingsBackend) -> Result<T, String> + Send + 'static,
+        finish: fn(&mut SettingsEditor, Result<T, String>),
+    ) {
         let backend = self.settings_backend.clone();
-        let restart = cx.background_spawn(async move { backend.restart(expected) });
+        let task = cx.background_spawn(async move { action(&backend) });
         cx.spawn(async move |this, cx| {
-            let result = restart.await;
+            let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 let failed = result.is_err();
-                view.settings.finish_restart(result);
+                finish(&mut view.settings, result);
                 if failed {
                     view.settings.busy = SettingsBusy::Loading;
                     view.reload_settings(cx);
@@ -4389,17 +4417,24 @@ impl BaroGuiView {
         }
         match ks.key.as_str() {
             "escape" => {
-                if self.settings.confirm_restart {
-                    self.settings.cancel_restart();
+                if self.settings.confirm.is_some() {
+                    self.settings.cancel_confirm();
                 } else {
                     self.settings.close();
                 }
             }
             "tab" => self.settings.focus_next(),
-            "enter" if self.settings.confirm_restart => self.confirm_settings_restart(cx),
-            "enter" => self.save_settings(cx),
+            "enter" => match self.settings.confirm {
+                Some(SettingsConfirm::Restart) => self.confirm_settings_restart(cx),
+                Some(SettingsConfirm::Stop) => self.confirm_settings_stop(cx),
+                None => self.save_settings(cx),
+            },
             "backspace" => {
                 self.settings.backspace();
+            }
+            "s" if plain => self.start_settings_daemon(cx),
+            "x" if plain => {
+                self.settings.request_stop();
             }
             "r" if plain => {
                 self.settings.request_restart();
@@ -4444,7 +4479,7 @@ impl BaroGuiView {
                 active.map(|a| format!("active {}", a.history_frames())),
             ),
         };
-        let focused = ed.focus == which && !ed.confirm_restart;
+        let focused = ed.focus == which && ed.confirm.is_none();
         let meta = [saved, running]
             .into_iter()
             .flatten()
@@ -4524,6 +4559,82 @@ impl BaroGuiView {
             )
     }
 
+    fn daemon_lifecycle_status(&self, pal: &GuiPalette) -> (&'static str, Hsla) {
+        let ed = &self.settings;
+        match ed.busy {
+            SettingsBusy::Loading => ("Local daemon · Checking...", pal.text_muted),
+            SettingsBusy::Starting => ("Local daemon · Starting...", pal.text_muted),
+            SettingsBusy::Stopping => ("Local daemon · Stopping...", pal.text_muted),
+            SettingsBusy::Restarting => ("Local daemon · Restarting...", pal.text_muted),
+            SettingsBusy::Idle | SettingsBusy::Saving => match &ed.active {
+                Some(Ok(_)) => ("Local daemon · Running", pal.text_secondary),
+                Some(Err(_)) => ("Local daemon · Unavailable", pal.text_secondary),
+                None => ("Local daemon · Unknown", pal.text_muted),
+            },
+        }
+    }
+
+    fn render_daemon_controls(&self, pal: &GuiPalette, radius: f32, cx: &mut Context<Self>) -> Div {
+        let (status_text, status_color) = self.daemon_lifecycle_status(pal);
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("settings-daemon-status")
+                    .role(gpui::Role::Status)
+                    .aria_value(status_text.to_owned())
+                    .debug_selector(|| String::from("baro-settings-daemon-status"))
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(status_color)
+                    .child(status_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(toolbar_btn(
+                        "settings-start-btn",
+                        "Start  S",
+                        false,
+                        pal,
+                        radius,
+                        cx.listener(|this, _, _, cx| {
+                            this.start_settings_daemon(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "settings-stop-btn",
+                        "Stop  X",
+                        false,
+                        pal,
+                        radius,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.request_stop();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "settings-restart-btn",
+                        "Restart  R",
+                        false,
+                        pal,
+                        radius,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.request_restart();
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
     fn render_settings_actions(
         &self,
         pal: &GuiPalette,
@@ -4531,19 +4642,24 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Div {
         let ed = &self.settings;
-        let draft = ed.draft();
-        if ed.confirm_restart {
-            Self::render_settings_confirm(pal, radius, cx)
+        if let Some(confirm) = ed.confirm {
+            Self::render_settings_confirm(confirm, pal, radius, cx)
         } else {
+            let draft = ed.draft();
             div()
                 .flex()
-                .flex_row()
-                .justify_between()
+                .flex_col()
                 .gap_2()
+                .child(self.render_daemon_controls(pal, radius, cx))
                 .child(
                     div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(pal.border_hairline)
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .justify_between()
                         .gap_2()
                         .child(toolbar_btn(
                             "settings-reset-btn",
@@ -4556,63 +4672,74 @@ impl BaroGuiView {
                                 cx.notify();
                             }),
                         ))
-                        .child(toolbar_btn(
-                            "settings-restart-btn",
-                            "Restart daemon  R",
-                            false,
-                            pal,
-                            radius,
-                            cx.listener(|this, _, _, cx| {
-                                this.settings.request_restart();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(toolbar_btn(
-                            "settings-cancel-btn",
-                            "Cancel  Esc",
-                            false,
-                            pal,
-                            radius,
-                            cx.listener(|this, _, _, cx| {
-                                this.settings.close();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(toolbar_btn(
-                            "settings-save-btn",
-                            "Save  Enter",
-                            ed.is_dirty() && draft.is_ok(),
-                            pal,
-                            radius,
-                            cx.listener(|this, _, _, cx| {
-                                this.save_settings(cx);
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(toolbar_btn(
+                                    "settings-cancel-btn",
+                                    "Cancel  Esc",
+                                    false,
+                                    pal,
+                                    radius,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.close();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_btn(
+                                    "settings-save-btn",
+                                    "Save  Enter",
+                                    ed.is_dirty() && draft.is_ok(),
+                                    pal,
+                                    radius,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.save_settings(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
                 )
         }
     }
 
-    fn render_settings_confirm(pal: &GuiPalette, radius: f32, cx: &mut Context<Self>) -> Div {
-        let warning = "Restarting clears the local daemon's in-memory history. Peer connections are not affected.";
+    fn render_settings_confirm(
+        confirm: SettingsConfirm,
+        pal: &GuiPalette,
+        radius: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (warning_id, selector, aria_label, warning, confirm_id, confirm_label) = match confirm {
+            SettingsConfirm::Stop => (
+                "stop-warning",
+                "baro-settings-stop-warning",
+                "Stop local daemon?",
+                "Stopping clears the local daemon's in-memory history and pauses local recording. Peer connections are not affected.",
+                "settings-confirm-stop-btn",
+                "Stop and clear history  Enter",
+            ),
+            SettingsConfirm::Restart => (
+                "restart-warning",
+                "baro-settings-restart-warning",
+                "Restart local daemon?",
+                "Restarting clears the local daemon's in-memory history. Peer connections are not affected.",
+                "settings-confirm-restart-btn",
+                "Restart and clear history  Enter",
+            ),
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
-                    .id("restart-warning")
+                    .id(warning_id)
                     .role(gpui::Role::AlertDialog)
-                    .aria_label("Restart local daemon?")
+                    .aria_label(aria_label)
                     .aria_description(warning)
                     .aria_active_descendant()
-                    .debug_selector(|| String::from("baro-settings-restart-warning"))
+                    .debug_selector(move || String::from(selector))
                     .text_xs()
                     .text_color(pal.pressure)
                     .child(warning),
@@ -4630,18 +4757,21 @@ impl BaroGuiView {
                         pal,
                         radius,
                         cx.listener(|this, _, _, cx| {
-                            this.settings.cancel_restart();
+                            this.settings.cancel_confirm();
                             cx.notify();
                         }),
                     ))
                     .child(toolbar_btn(
-                        "settings-confirm-restart-btn",
-                        "Restart and clear history  Enter",
+                        confirm_id,
+                        confirm_label,
                         true,
                         pal,
                         radius,
-                        cx.listener(|this, _, _, cx| {
-                            this.confirm_settings_restart(cx);
+                        cx.listener(move |this, _, _, cx| {
+                            match confirm {
+                                SettingsConfirm::Stop => this.confirm_settings_stop(cx),
+                                SettingsConfirm::Restart => this.confirm_settings_restart(cx),
+                            }
                             cx.notify();
                         }),
                     )),
@@ -4679,6 +4809,12 @@ impl BaroGuiView {
         match ed.busy {
             SettingsBusy::Loading => Some((String::from("Loading..."), pal.text_muted)),
             SettingsBusy::Saving => Some((String::from("Saving..."), pal.text_muted)),
+            SettingsBusy::Starting => {
+                Some((String::from("Starting the local daemon..."), pal.text_muted))
+            }
+            SettingsBusy::Stopping => {
+                Some((String::from("Stopping the local daemon..."), pal.text_muted))
+            }
             SettingsBusy::Restarting => Some((
                 String::from("Restarting the local daemon..."),
                 pal.text_muted,
@@ -4696,6 +4832,26 @@ impl BaroGuiView {
         }
     }
 
+    fn settings_summary(&self, pal: &GuiPalette) -> (String, Hsla) {
+        let ed = &self.settings;
+        match (&ed.draft(), ed.saved) {
+            (_, None) if ed.busy == SettingsBusy::Loading => {
+                (String::from("Loading saved settings..."), pal.text_muted)
+            }
+            (_, None) => (String::from("Saved settings unavailable"), pal.text_muted),
+            (Ok(d), _) => (
+                format!(
+                    "Daemon estimate {} · Current view {} of {} samples",
+                    d.retention_label(),
+                    self.state.history().len(),
+                    self.state.history().capacity()
+                ),
+                pal.text_secondary,
+            ),
+            (Err(e), _) => (capitalize(e), pal.stall),
+        }
+    }
+
     fn render_settings_modal(
         &self,
         pal: &GuiPalette,
@@ -4703,27 +4859,12 @@ impl BaroGuiView {
         viewing: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let ed = &self.settings;
         let simulated = matches!(self.settings_backend, SettingsBackend::Demo(_));
         let radius = chrome.control_radius_px;
         let fields = [SettingsField::Interval, SettingsField::History]
             .map(|field| self.render_settings_field(field, pal, radius, cx));
 
-        let summary = match (&ed.draft(), ed.saved) {
-            (_, None) if ed.busy == SettingsBusy::Loading => {
-                (String::from("Loading saved settings..."), pal.text_muted)
-            }
-            (_, None) => (String::from("Saved settings unavailable"), pal.text_muted),
-            (Ok(d), _) => (
-                format!(
-                    "Keeps about {} of history at this interval",
-                    d.retention_label()
-                ),
-                pal.text_secondary,
-            ),
-            (Err(e), _) => (capitalize(e), pal.stall),
-        };
-
+        let summary = self.settings_summary(pal);
         let actions = self.render_settings_actions(pal, radius, cx);
 
         let target = if simulated {

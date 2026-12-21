@@ -151,19 +151,39 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum HostsAction {
     /// List configured hosts and endpoint priority lists.
-    List,
-    /// Add or update a host entry.
+    List {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a host entry, or replace an existing one with `--replace`.
     Add {
         label: String,
         #[arg(required = true)]
         endpoints: Vec<String>,
         #[arg(long)]
         icon: Option<String>,
+        /// Replace an existing host entry with the same label.
+        #[arg(long)]
+        replace: bool,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a saved host entry by label.
-    Remove { label: String },
+    Remove {
+        label: String,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe reachability, transport, RTT, and buffered history depth.
-    Check { target: Option<String> },
+    Check {
+        target: Option<String>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -333,97 +353,138 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Error>> {
     let reg_path = default_hosts_registry_path();
     let mut out = io::stdout().lock();
-
-    match action {
-        HostsAction::List => {
+    let response = match action {
+        HostsAction::List { json } => {
             let registry = load_host_registry(&reg_path)?;
-            if registry.list().is_empty() {
-                writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
+            if *json {
+                let entries: Vec<_> = registry.list().iter().map(host_entry_json).collect();
+                serde_json::json!({"hosts": entries})
+            } else {
+                if registry.list().is_empty() {
+                    writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
+                }
+                for entry in registry.list() {
+                    let uris: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
+                    writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
+                }
                 return Ok(());
             }
-            for entry in registry.list() {
-                let uris: Vec<String> = entry.endpoints.iter().map(ToString::to_string).collect();
-                writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
-            }
-            Ok(())
         }
         HostsAction::Add {
             label,
             endpoints,
             icon,
+            replace,
+            json,
         } => {
             let host_id = HostId::new(label)?;
-            edit_hosts(|registry| {
+            let mut replaced = false;
+            let updated = edit_hosts(|registry| {
+                let existing = registry.get(host_id.as_str());
+                if existing.is_some() && !replace {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("host `{label}` already exists. Use --replace to overwrite it"),
+                    ));
+                }
+                replaced = existing.is_some();
                 Ok(HostEdit::Save {
-                    original: registry
-                        .get(host_id.as_str())
-                        .map(|HostEntry { label, .. }| label.as_str().to_owned()),
+                    original: existing.map(|entry| entry.label.as_str().to_owned()),
                     label: host_id.as_str().to_owned(),
                     endpoints: endpoints.clone(),
                     icon: icon.clone(),
                 })
             })?;
-            writeln!(
-                out,
-                "Saved host {} -> {}",
-                host_id.as_str(),
-                reg_path.display()
-            )?;
-            Ok(())
+            if !json {
+                writeln!(
+                    out,
+                    "Saved host {} -> {}",
+                    host_id.as_str(),
+                    reg_path.display()
+                )?;
+                return Ok(());
+            }
+            let entry = updated
+                .get(host_id.as_str())
+                .ok_or("Saved host missing from registry")?;
+            serde_json::json!({"host":host_entry_json(entry), "replaced":replaced})
         }
-        HostsAction::Remove { label } => {
+        HostsAction::Remove { label, json } => {
             edit_hosts(|_| Ok(HostEdit::Remove(label.clone())))?;
-            writeln!(out, "Removed host {label}")?;
-            Ok(())
+            if !json {
+                writeln!(out, "Removed host {label}")?;
+                return Ok(());
+            }
+            serde_json::json!({"removed":true, "label":label})
         }
-        HostsAction::Check { target } => {
-            check_hosts(target.as_deref(), &load_host_registry(&reg_path)?, &mut out)
+        HostsAction::Check { target, json } => {
+            return check_hosts(
+                target.as_deref(),
+                &load_host_registry(&reg_path)?,
+                *json,
+                &mut out,
+            );
         }
-    }
+    };
+    writeln!(out, "{response}")?;
+    Ok(())
+}
+
+fn host_entry_json(entry: &HostEntry) -> serde_json::Value {
+    let endpoints: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
+    serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon})
 }
 
 fn check_hosts(
     target: Option<&str>,
-    registry: &baro_core::hosts::HostRegistry,
+    registry: &HostRegistry,
+    json: bool,
     out: &mut io::StdoutLock<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(raw) = target {
+    let single;
+    let entries = if let Some(raw) = target {
         let (label, endpoints) = resolve_target_endpoints(raw, registry)?;
-        let probe = probe_endpoints(&endpoints)?;
-        writeln!(
-            out,
-            "OK  {}  via {} ({}ms)  history {}/{}",
-            label.as_str(),
-            probe.transport,
-            probe.rtt_ms,
-            probe.history_len,
-            probe.history_capacity
-        )?;
-        return Ok(());
-    }
-
-    if registry.list().is_empty() {
-        writeln!(out, "No remote hosts configured.")?;
-        return Ok(());
-    }
-
-    let mut failed = 0_usize;
-    for entry in registry.list() {
+        single = [HostEntry {
+            label,
+            endpoints,
+            icon: None,
+        }];
+        &single[..]
+    } else {
+        registry.list()
+    };
+    let mut failed = 0;
+    let mut results = Vec::new();
+    for entry in entries {
+        let label = entry.label.as_str();
         match probe_endpoints(&entry.endpoints) {
-            Ok(probe) => writeln!(
+            Ok(p) if json => results.push(serde_json::json!({
+                "ok":true, "label":label, "host_id":p.host_id, "transport":p.transport,
+                "rtt_ms":p.rtt_ms, "tick_ms":p.tick_ms, "history_len":p.history_len,
+                "history_capacity":p.history_capacity,
+            })),
+            Ok(p) => writeln!(
                 out,
-                "OK  {}  via {} ({}ms)  history {}/{}",
-                entry.label.as_str(),
-                probe.transport,
-                probe.rtt_ms,
-                probe.history_len,
-                probe.history_capacity
+                "OK  {label}  via {} ({}ms)  history {}/{}",
+                p.transport, p.rtt_ms, p.history_len, p.history_capacity
             )?,
-            Err(err) => {
+            Err(_) => {
                 failed += 1;
-                writeln!(out, "ERR {}  {}", entry.label.as_str(), err)?;
+                let error =
+                    "No endpoint replied successfully. Check connectivity and the daemon version.";
+                if json {
+                    results.push(serde_json::json!({"ok":false, "label":label, "error":error}));
+                } else {
+                    writeln!(out, "ERR {label}  {error}")?;
+                }
             }
         }
+    }
+    if json {
+        let report = serde_json::json!({"checked":entries.len(),"failed":failed,"results":results});
+        writeln!(out, "{report}")?;
+    } else if entries.is_empty() {
+        writeln!(out, "No remote hosts configured.")?;
     }
     if failed > 0 {
         return Err(format!("{failed} host probe(s) failed").into());
@@ -793,6 +854,25 @@ fn execute_settings_command(cmd: SettingsCommand) -> SettingsEvent {
                 Err(err) => SettingsEvent::SaveFailed(err.to_string()),
             }
         }
+        SettingsCommand::Start { expected } => match daemon_settings::start(expected) {
+            Ok(active) => SettingsEvent::Started { active },
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => SettingsEvent::StartConflict {
+                message: err.to_string(),
+                latest_saved: daemon_settings::load(&path).map_err(|e| e.to_string()),
+                active: probe_active_daemon(),
+            },
+            Err(err) => SettingsEvent::StartFailed {
+                message: err.to_string(),
+                active: probe_active_daemon(),
+            },
+        },
+        SettingsCommand::Stop => match daemon_settings::stop() {
+            Ok(()) => SettingsEvent::Stopped,
+            Err(err) => SettingsEvent::StopFailed {
+                message: err.to_string(),
+                active: probe_active_daemon(),
+            },
+        },
         SettingsCommand::Restart { expected } => match daemon_settings::restart(expected) {
             Ok(active) => SettingsEvent::Restarted { active },
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => SettingsEvent::RestartConflict {

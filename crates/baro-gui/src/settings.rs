@@ -28,20 +28,48 @@ pub(crate) enum SettingsBackend {
     Demo(SimulatedBackend),
 }
 
+#[derive(Debug, Clone)]
+struct SimulatedState {
+    saved: DaemonSettings,
+    active: Option<DaemonSettings>,
+}
+
+impl Default for SimulatedState {
+    fn default() -> Self {
+        let defaults = DaemonSettings::default();
+        Self {
+            saved: defaults,
+            active: Some(defaults),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimulatedBackend {
-    inner: Arc<Mutex<(DaemonSettings, DaemonSettings)>>,
+    inner: Arc<Mutex<SimulatedState>>,
 }
 
 impl SimulatedBackend {
     #[must_use]
-    pub fn snapshot(&self) -> (DaemonSettings, DaemonSettings) {
-        *self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn snapshot(&self) -> (DaemonSettings, Option<DaemonSettings>) {
+        let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.saved, state.active)
     }
 
     /// Simulates another client saving the file.
     pub fn set_saved(&self, saved: DaemonSettings) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).0 = saved;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .saved = saved;
+    }
+
+    /// Simulates the local daemon running with specific settings or being stopped.
+    pub fn set_active(&self, active: Option<DaemonSettings>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active = active;
     }
 }
 
@@ -51,7 +79,7 @@ impl SettingsBackend {
             let (saved, active) = demo.snapshot();
             return Ok(SettingsReadout {
                 saved,
-                active: Ok(active),
+                active: active.ok_or_else(|| String::from("local daemon is stopped")),
             });
         }
         let saved =
@@ -66,11 +94,11 @@ impl SettingsBackend {
         updated: DaemonSettings,
     ) -> Result<(), SaveError> {
         if let Self::Demo(demo) = self {
-            let mut pair = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if pair.0 != expected {
+            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.saved != expected {
                 return Err(SaveError::Conflict);
             }
-            pair.0 = updated;
+            state.saved = updated;
             return Ok(());
         }
         barod::settings::save(&barod::settings::default_path(), expected, updated).map_err(|e| {
@@ -82,16 +110,48 @@ impl SettingsBackend {
         })
     }
 
-    pub(crate) fn restart(&self, expected: DaemonSettings) -> Result<DaemonSettings, String> {
+    pub(crate) fn start(&self, expected: DaemonSettings) -> Result<DaemonSettings, String> {
         if let Self::Demo(demo) = self {
-            let mut pair = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if pair.0 != expected {
+            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.saved != expected {
                 return Err(String::from(
                     "settings changed in another client, reopen Settings",
                 ));
             }
-            pair.1 = pair.0;
-            return Ok(pair.1);
+            if state.active.is_some() {
+                return Err(String::from("local daemon is already running"));
+            }
+            state.active = Some(state.saved);
+            return Ok(state.saved);
+        }
+        barod::settings::start(expected).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        if let Self::Demo(demo) = self {
+            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active.is_none() {
+                return Err(String::from("local daemon is unavailable"));
+            }
+            state.active = None;
+            return Ok(());
+        }
+        barod::settings::stop().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn restart(&self, expected: DaemonSettings) -> Result<DaemonSettings, String> {
+        if let Self::Demo(demo) = self {
+            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.saved != expected {
+                return Err(String::from(
+                    "settings changed in another client, reopen Settings",
+                ));
+            }
+            if state.active.is_none() {
+                return Err(String::from("local daemon is unavailable, try Start"));
+            }
+            state.active = Some(state.saved);
+            return Ok(state.saved);
         }
         barod::settings::restart(expected).map_err(|e| e.to_string())
     }
@@ -110,7 +170,16 @@ pub enum SettingsBusy {
     Idle,
     Loading,
     Saving,
+    Starting,
+    Stopping,
     Restarting,
+}
+
+/// Destructive local daemon action waiting for explicit confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsConfirm {
+    Stop,
+    Restart,
 }
 
 /// Outcome message shown under the fields.
@@ -133,7 +202,7 @@ pub struct SettingsEditor {
     pub saved: Option<DaemonSettings>,
     pub active: Option<Result<DaemonSettings, String>>,
     pub busy: SettingsBusy,
-    pub confirm_restart: bool,
+    pub confirm: Option<SettingsConfirm>,
     pub notice: Option<SettingsNotice>,
 }
 
@@ -147,31 +216,32 @@ impl Default for SettingsEditor {
             saved: None,
             active: None,
             busy: SettingsBusy::Idle,
-            confirm_restart: false,
+            confirm: None,
             notice: None,
         }
     }
 }
 
 impl SettingsEditor {
-    /// Opens the dialog and asks for a fresh readout.
-    pub fn open(&mut self) {
+    /// Returns true when the dialog needs a fresh readout.
+    #[must_use]
+    pub fn open(&mut self) -> bool {
         if self.busy != SettingsBusy::Idle {
-            // A save or restart is still running; reopening must not start a racing load.
             self.open = true;
-            return;
+            return false;
         }
         *self = Self {
             open: true,
             busy: SettingsBusy::Loading,
             ..Self::default()
         };
+        true
     }
 
     /// Closes the dialog and drops the draft; an in-flight operation still reports back.
     pub fn close(&mut self) {
         self.open = false;
-        self.confirm_restart = false;
+        self.confirm = None;
     }
 
     /// Validated draft, or the first validation message.
@@ -220,7 +290,15 @@ impl SettingsEditor {
                     self.fill_from(readout.saved);
                 }
             }
-            Err(e) => self.notice = Some(SettingsNotice::Error(e)),
+            Err(e) => {
+                let message = match self.notice.take() {
+                    Some(SettingsNotice::Error(previous)) => {
+                        format!("{previous}. Reload failed: {e}")
+                    }
+                    _ => e,
+                };
+                self.notice = Some(SettingsNotice::Error(message));
+            }
         }
     }
 
@@ -228,14 +306,19 @@ impl SettingsEditor {
         self.open
             && self.busy == SettingsBusy::Idle
             && self.saved.is_some()
-            && !self.confirm_restart
+            && self.confirm.is_none()
     }
 
     pub fn focus_field(&mut self, field: SettingsField) {
-        self.focus = field;
+        if self.confirm.is_none() {
+            self.focus = field;
+        }
     }
 
     pub fn focus_next(&mut self) {
+        if self.confirm.is_some() {
+            return;
+        }
         self.focus = match self.focus {
             SettingsField::Interval => SettingsField::History,
             SettingsField::History => SettingsField::Interval,
@@ -315,6 +398,8 @@ impl SettingsEditor {
                 self.saved = Some(updated);
                 self.notice = Some(SettingsNotice::Info(if self.restart_pending() {
                     String::from("saved, restart the daemon to apply")
+                } else if matches!(self.active, Some(Err(_))) {
+                    String::from("saved, start the local daemon to apply")
                 } else {
                     String::from("saved")
                 }));
@@ -334,31 +419,126 @@ impl SettingsEditor {
         }
     }
 
-    /// Asks for restart confirmation; unsaved drafts must be saved or reverted first.
-    pub fn request_restart(&mut self) -> bool {
-        if !self.editable() {
+    fn ready_to_apply(&mut self, action: &str) -> bool {
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
             return false;
         }
-        if self.is_dirty() {
-            self.notice = Some(SettingsNotice::Error(String::from(
-                "save or cancel the draft before restarting",
+        let reason = if self.saved.is_none() {
+            "repair the daemon settings file and reopen Settings"
+        } else if self.is_dirty() {
+            "save or cancel the draft first"
+        } else {
+            return true;
+        };
+        self.notice = Some(SettingsNotice::Error(format!("cannot {action}: {reason}")));
+        false
+    }
+
+    /// Returns the saved settings for startup when the draft is clean and the daemon is offline.
+    pub fn begin_start(&mut self) -> Option<DaemonSettings> {
+        if !self.ready_to_apply("start") {
+            return None;
+        }
+        if matches!(self.active, Some(Ok(_))) {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "local daemon is already running",
+            )));
+            return None;
+        }
+        let saved = self.saved?;
+        self.busy = SettingsBusy::Starting;
+        self.notice = None;
+        Some(saved)
+    }
+
+    pub fn finish_start(&mut self, result: Result<DaemonSettings, String>) {
+        self.busy = SettingsBusy::Idle;
+        match result {
+            Ok(active) => {
+                self.active = Some(Ok(active));
+                self.notice = Some(SettingsNotice::Info(String::from(
+                    "local daemon is running",
+                )));
+            }
+            Err(e) => {
+                self.active = None;
+                self.notice = Some(SettingsNotice::Error(format!("start failed: {e}")));
+            }
+        }
+    }
+
+    /// An unavailable daemon cannot confirm shutdown.
+    pub fn request_stop(&mut self) -> bool {
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
+            return false;
+        }
+        if matches!(self.active, Some(Err(_))) {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "local daemon is unavailable",
             )));
             return false;
         }
-        self.confirm_restart = true;
+        self.confirm = Some(SettingsConfirm::Stop);
+        self.notice = None;
         true
     }
 
-    pub fn cancel_restart(&mut self) {
-        self.confirm_restart = false;
+    pub fn confirm_stop(&mut self) -> bool {
+        if !self.open
+            || self.confirm != Some(SettingsConfirm::Stop)
+            || self.busy != SettingsBusy::Idle
+        {
+            return false;
+        }
+        self.confirm = None;
+        self.busy = SettingsBusy::Stopping;
+        self.notice = None;
+        true
+    }
+
+    pub fn finish_stop(&mut self, result: Result<(), String>) {
+        self.busy = SettingsBusy::Idle;
+        match result {
+            Ok(()) => {
+                self.active = Some(Err(String::from("local daemon is stopped")));
+                self.notice = Some(SettingsNotice::Info(String::from("local daemon stopped")));
+            }
+            Err(e) => {
+                self.active = None;
+                self.notice = Some(SettingsNotice::Error(format!("stop failed: {e}")));
+            }
+        }
+    }
+
+    /// Restart requires a clean draft and a running daemon.
+    pub fn request_restart(&mut self) -> bool {
+        if !self.ready_to_apply("restart") {
+            return false;
+        }
+        if matches!(self.active, Some(Err(_))) {
+            self.notice = Some(SettingsNotice::Error(String::from(
+                "local daemon is unavailable, try Start",
+            )));
+            return false;
+        }
+        self.confirm = Some(SettingsConfirm::Restart);
+        self.notice = None;
+        true
+    }
+
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = None;
     }
 
     /// Confirms the restart, returning the saved values the daemon must come back with.
     pub fn confirm_restart(&mut self) -> Option<DaemonSettings> {
-        if !self.open || !self.confirm_restart || self.busy != SettingsBusy::Idle {
+        if !self.open
+            || self.confirm != Some(SettingsConfirm::Restart)
+            || self.busy != SettingsBusy::Idle
+        {
             return None;
         }
-        self.confirm_restart = false;
+        self.confirm = None;
         self.busy = SettingsBusy::Restarting;
         self.notice = None;
         self.saved

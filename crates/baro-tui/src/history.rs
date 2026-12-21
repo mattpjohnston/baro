@@ -6,7 +6,10 @@ use baro_core::history::HistoryStore;
 use baro_core::hosts::Endpoint;
 use baro_core::lens::evaluate;
 use baro_core::types::{Lens, SystemSnapshot};
-use barod::client::fetch_backfill_snapshots;
+use barod::client::{
+    default_hosts_registry_path, fetch_backfill_snapshots, load_host_registry,
+    resolve_target_endpoints,
+};
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{CliScenario, demo_history};
@@ -35,12 +38,38 @@ pub(super) struct HistoryArgs {
 
 #[derive(Debug, clap::Args)]
 struct HistorySource {
+    /// Target host label or endpoint URI (`unix://`, `tcp://`, `ssh://`).
+    #[arg(long, value_name = "HOST", conflicts_with_all = ["demo", "demo_scenario"])]
+    host: Option<String>,
     /// Use deterministic simulated history without contacting the daemon.
     #[arg(long)]
     demo: bool,
     /// Select the simulation scenario.
     #[arg(long, value_enum, requires = "demo")]
     demo_scenario: Option<CliScenario>,
+}
+
+fn load_frames(source: &HistorySource) -> Result<Vec<SystemSnapshot>, Box<dyn std::error::Error>> {
+    if source.demo {
+        return Ok(demo_history(source.demo_scenario.unwrap_or_default()).1);
+    }
+    if let Some(target) = &source.host {
+        let registry = load_host_registry(&default_hosts_registry_path())?;
+        let (label, endpoints) = resolve_target_endpoints(target, &registry)?;
+        return fetch_backfill_snapshots(&endpoints, None).map_err(|_| {
+            format!(
+                "Cannot read history for host {}. Check connectivity and daemon version with 'baro hosts check'.",
+                label.as_str()
+            )
+            .into()
+        });
+    }
+    #[cfg(unix)]
+    let endpoint = Endpoint::Unix(barod::server::default_socket_path());
+    #[cfg(not(unix))]
+    let endpoint = Endpoint::parse(&format!("tcp://{}", barod::server::default_tcp_addr()))?;
+    fetch_backfill_snapshots(&[endpoint], None)
+        .map_err(|e| format!("Cannot read local history. Check 'baro server status'. {e}").into())
 }
 
 pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -53,18 +82,9 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
             )
             .exit();
     }
-    let frames = if args.source.demo {
-        demo_history(args.source.demo_scenario.unwrap_or_default()).1
-    } else {
-        #[cfg(unix)]
-        let endpoint = Endpoint::Unix(barod::server::default_socket_path());
-        #[cfg(not(unix))]
-        let endpoint = Endpoint::parse(&format!("tcp://{}", barod::server::default_tcp_addr()))?;
-        fetch_backfill_snapshots(&[endpoint], None)
-            .map_err(|e| format!("Cannot read local history. Check 'baro server status'. {e}"))?
-    };
+    let frames = load_frames(&args.source)?;
     let capacity =
-        NonZeroUsize::new(frames.len()).ok_or("No samples retained by the local daemon")?;
+        NonZeroUsize::new(frames.len()).ok_or("No samples retained by the selected daemon")?;
     let mut history = HistoryStore::new(capacity);
     for sample in frames {
         // The ring normally advances duplicate timestamps. An exact query must never invent one.
@@ -83,10 +103,17 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
     let mut out = io::stdout().lock();
     let (before, after, period) = if let Some((from, to)) = exact {
         let sample = |ms| {
+            let reason = if ms < first.timestamp_ms {
+                "Requested time precedes retained history"
+            } else if ms > last.timestamp_ms {
+                "Requested time follows the latest sample"
+            } else {
+                "No exact reading within this interval"
+            };
             history.index_by_timestamp(ms).and_then(|i| history.get(i))
                 .filter(|s| s.timestamp_ms == ms)
                 .ok_or_else(|| format!(
-                    "No sample at {ms} ms on {}. Retained range {} to {} ms. Omit --from and --to to list available samples.",
+                    "No sample at {ms} ms on {}. {reason}. Retained range {} to {} ms. Omit --from and --to to list available samples.",
                     first.host.id.as_str(), first.timestamp_ms, last.timestamp_ms
                 ))
         };

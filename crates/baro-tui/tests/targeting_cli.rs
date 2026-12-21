@@ -92,3 +92,84 @@ fn selectors_cannot_redirect_local_commands() -> Result<(), Box<dyn std::error::
     local.join().expect("local listener");
     Ok(())
 }
+
+#[test]
+fn host_replacement_is_explicit_and_checks_identify_the_responding_daemon()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("baro-hosts-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let cli = Sandbox(dir);
+    let server = DaemonServer::spawn(SimCollector::new(7), DaemonConfig::default())?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let endpoint = format!("tcp://{addr}");
+    let unavailable = "unix:///private/probe-only.sock";
+    let json = |args: &[&str], code| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let out = cli.run(args)?;
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let added = json(&["hosts", "add", "lab", unavailable, "--json"], 0)?;
+    assert_eq!(
+        added.pointer("/replaced").ok_or("missing JSON field")?,
+        false
+    );
+    let registry = cli.0.join("hosts.json");
+    let saved = fs::read(&registry)?;
+    let collision = cli.run(&["hosts", "add", "lab", &endpoint])?;
+    assert_eq!(collision.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("--replace"));
+    assert_eq!(fs::read(&registry)?, saved);
+    let replaced = json(
+        &[
+            "hosts",
+            "add",
+            "lab",
+            unavailable,
+            &endpoint,
+            "--replace",
+            "--json",
+        ],
+        0,
+    )?;
+    assert_eq!(
+        replaced.pointer("/replaced").ok_or("missing JSON field")?,
+        true
+    );
+    let list = json(&["hosts", "list", "--json"], 0)?;
+    assert_eq!(
+        list.pointer("/hosts/0/endpoints")
+            .ok_or("missing JSON field")?,
+        &serde_json::json!([unavailable, endpoint])
+    );
+    let check = json(&["hosts", "check", "lab", "--json"], 0)?;
+    assert_eq!(
+        check
+            .pointer("/results/0/host_id")
+            .ok_or("missing JSON field")?,
+        server.host_id().as_str()
+    );
+    assert_eq!(
+        check
+            .pointer("/results/0/transport")
+            .ok_or("missing JSON field")?,
+        "tcp"
+    );
+    json(&["hosts", "add", "offline", unavailable, "--json"], 0)?;
+    let mixed = json(&["hosts", "check", "--json"], 1)?;
+    assert_eq!(mixed.pointer("/checked").ok_or("missing JSON field")?, 2);
+    assert_eq!(mixed.pointer("/failed").ok_or("missing JSON field")?, 1);
+    assert_eq!(
+        mixed.pointer("/results/1/ok").ok_or("missing JSON field")?,
+        false
+    );
+    assert!(!mixed.to_string().contains("probe-only"));
+    assert_eq!(
+        json(&["hosts", "remove", "lab", "--json"], 0)?
+            .pointer("/removed")
+            .ok_or("missing JSON field")?,
+        true
+    );
+    server.shutdown();
+    listener.join().expect("TCP listener");
+    Ok(())
+}

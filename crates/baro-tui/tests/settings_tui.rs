@@ -12,7 +12,10 @@ use baro_core::settings::DaemonSettings;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::HostId;
 use baro_tui::app::{AppState, InputMode, LoopAction};
-use baro_tui::settings::{ActiveDaemonState, SettingsCommand, SettingsEvent, SettingsField};
+use baro_tui::settings::{
+    ActiveDaemonState, ConfirmDaemonAction, PendingSettingsOp, SettingsCommand, SettingsEvent,
+    SettingsField,
+};
 use baro_tui::theme::{ThemeKind, ThemePalette};
 use baro_tui::ui;
 use barod::client::PeerUpdate;
@@ -173,6 +176,10 @@ fn settings_editor_58_col_peer_help_inline_validation_and_escape_cancel()
     assert!(loaded_58.contains("Active: 1000 ms"), "{loaded_58}");
     assert!(loaded_58.contains("15m 0s"), "{loaded_58}");
     assert!(loaded_58.contains("30 frames inspectable"), "{loaded_58}");
+    assert!(loaded_58.contains("[s] Start"), "{loaded_58}");
+    assert!(loaded_58.contains("[x] Stop"), "{loaded_58}");
+    assert!(loaded_58.contains("[r] Restart"), "{loaded_58}");
+    assert!(loaded_58.contains("[g] Reload"), "{loaded_58}");
 
     // Invalid drafts remain visible inline and refuse to save.
     replace_focused_digits(&mut state, "49");
@@ -211,7 +218,10 @@ fn settings_editor_58_col_save_reset_and_confirmed_restart()
 
     replace_focused_digits(&mut state, "01000");
     state.handle_key(key(KeyCode::Char('r')));
-    assert!(state.settings.confirm_restart);
+    assert_eq!(
+        state.settings.confirm_action,
+        Some(ConfirmDaemonAction::Restart)
+    );
     state.handle_key(key(KeyCode::Esc));
     replace_focused_digits(&mut state, "500");
     state.handle_key(key(KeyCode::Tab));
@@ -246,7 +256,10 @@ fn settings_editor_58_col_save_reset_and_confirmed_restart()
 
     // Pressing `r` requires confirmation with a buffered-history loss warning.
     state.handle_key(key(KeyCode::Char('r')));
-    assert!(state.settings.confirm_restart);
+    assert_eq!(
+        state.settings.confirm_action,
+        Some(ConfirmDaemonAction::Restart)
+    );
     assert_eq!(state.take_settings_command(), None);
     let confirm_58 = render_to_string(&state, 58, 20);
     assert_no_box_corners(&confirm_58);
@@ -265,7 +278,7 @@ fn settings_editor_58_col_save_reset_and_confirmed_restart()
     assert_eq!(state.settings.frames_draft, "120");
 
     state.handle_key(key(KeyCode::Char('n')));
-    assert!(!state.settings.confirm_restart);
+    assert_eq!(state.settings.confirm_action, None);
     assert_eq!(state.take_settings_command(), None);
 
     state.handle_key(key(KeyCode::Char('r')));
@@ -327,7 +340,7 @@ fn settings_editor_handles_save_and_restart_conflicts_preserving_draft()
     assert!(conflict_view.contains("250 ms"), "{conflict_view}");
 
     state.handle_key(key(KeyCode::Char('r')));
-    assert!(!state.settings.confirm_restart);
+    assert_eq!(state.settings.confirm_action, None);
 
     state.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -352,7 +365,7 @@ fn settings_editor_handles_save_and_restart_conflicts_preserving_draft()
         active: ActiveDaemonState::Running(defaults),
     });
     assert!(state.settings.conflict);
-    assert!(!state.settings.confirm_restart);
+    assert_eq!(state.settings.confirm_action, None);
     assert_eq!(state.settings.saved, Some(external));
 
     state.handle_key(key(KeyCode::Char('g')));
@@ -381,13 +394,15 @@ fn demo_mode_disallows_real_service_edits_and_restart() {
         key(KeyCode::Char('5')),
         key(KeyCode::Enter),
         key(KeyCode::Char('d')),
+        key(KeyCode::Char('s')),
+        key(KeyCode::Char('x')),
         key(KeyCode::Char('r')),
         key(KeyCode::Char('y')),
         key(KeyCode::Char('g')),
     ] {
         state.handle_key(ev);
         assert_eq!(state.take_settings_command(), None);
-        assert!(!state.settings.confirm_restart);
+        assert_eq!(state.settings.confirm_action, None);
     }
     assert_eq!(state.settings.tick_draft, "1000");
     assert_eq!(state.settings.frames_draft, "900");
@@ -544,6 +559,10 @@ fn pty_58_column_peer_edits_cancels_saves_and_guards_demo() -> Result<(), Box<dy
     );
     let live_screen = String::from_utf8_lossy(&live_out.stdout);
     assert!(
+        live_screen.contains("[s] Start") && live_screen.contains("[x] Stop"),
+        "missing local start/stop controls in 58-col PTY output"
+    );
+    assert!(
         live_screen.contains("Confirm local daemon restart"),
         "missing restart confirmation in 58-col PTY output"
     );
@@ -574,5 +593,172 @@ fn pty_58_column_peer_edits_cancels_saves_and_guards_demo() -> Result<(), Box<dy
     assert!(fallback.status.success());
     assert!(String::from_utf8_lossy(&fallback.stdout).contains("daemon.json"));
     assert_eq!(fs::read_to_string(path)?, "{broken");
+    Ok(())
+}
+
+#[test]
+fn settings_editor_stop_confirm_cancel_and_guards() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+    let defaults = DaemonSettings::default();
+    open_and_seed_settings(&mut state, defaults, ActiveDaemonState::Running(defaults));
+
+    replace_focused_digits(&mut state, "500");
+    state.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(
+        state.settings.confirm_action,
+        Some(ConfirmDaemonAction::Stop)
+    );
+    assert_eq!(state.take_settings_command(), None);
+    let stop_confirm_58 = render_to_string(&state, 58, 20);
+    assert_no_box_corners(&stop_confirm_58);
+    assert!(
+        stop_confirm_58.contains("Confirm local daemon stop"),
+        "{stop_confirm_58}"
+    );
+    assert!(
+        stop_confirm_58.contains("buffered in-memory history"),
+        "{stop_confirm_58}"
+    );
+    assert!(
+        stop_confirm_58.contains("this machine"),
+        "{stop_confirm_58}"
+    );
+
+    state.handle_key(key(KeyCode::Char('9')));
+    assert_eq!(state.settings.tick_draft, "500");
+
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(state.settings.confirm_action, None);
+    assert_eq!(state.settings.tick_draft, "500");
+    assert_eq!(state.take_settings_command(), None);
+
+    state.handle_key(key(KeyCode::Char('x')));
+    state.handle_key(key(KeyCode::Char('n')));
+    assert_eq!(state.settings.confirm_action, None);
+    assert_eq!(state.take_settings_command(), None);
+
+    state.handle_key(key(KeyCode::Char('x')));
+    state.handle_key(key(KeyCode::Char('y')));
+    assert_eq!(state.take_settings_command(), Some(SettingsCommand::Stop));
+    assert_eq!(state.settings.pending_op, Some(PendingSettingsOp::Stopping));
+
+    state.apply_settings_event(SettingsEvent::StopFailed {
+        message: String::from("permission denied"),
+        active: ActiveDaemonState::Running(defaults),
+    });
+    assert_eq!(state.settings.pending_op, None);
+    assert_eq!(state.settings.active, ActiveDaemonState::Running(defaults));
+
+    state.handle_key(key(KeyCode::Char('x')));
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.take_settings_command(), Some(SettingsCommand::Stop));
+    state.apply_settings_event(SettingsEvent::Stopped);
+    assert_eq!(state.settings.pending_op, None);
+    assert!(matches!(
+        state.settings.active,
+        ActiveDaemonState::Offline(_)
+    ));
+    assert_eq!(state.settings.tick_draft, "500");
+    assert_eq!(state.active_host_index(), 1);
+    assert_eq!(state.active_host_label(), Some("linux-ml"));
+
+    state.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(state.settings.confirm_action, None);
+    assert_eq!(state.take_settings_command(), None);
+    Ok(())
+}
+
+#[test]
+fn settings_editor_start_guards_conflicts_and_apply() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+    let defaults = DaemonSettings::default();
+    let edited = DaemonSettings::new(500, 120)?;
+    open_and_seed_settings(&mut state, defaults, ActiveDaemonState::Running(defaults));
+
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.take_settings_command(), None);
+    assert_eq!(state.settings.pending_op, None);
+
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(defaults),
+        active: ActiveDaemonState::Offline(String::from("stopped")),
+        overwrite_draft: true,
+    });
+    replace_focused_digits(&mut state, "500");
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.take_settings_command(), None);
+
+    state.handle_key(key(KeyCode::Tab));
+    replace_focused_digits(&mut state, "120");
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Save {
+            expected: defaults,
+            updated: edited,
+        })
+    );
+    state.apply_settings_event(SettingsEvent::Saved {
+        saved: edited,
+        active: ActiveDaemonState::Offline(String::from("stopped")),
+    });
+
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Start { expected: edited })
+    );
+    assert_eq!(state.settings.pending_op, Some(PendingSettingsOp::Starting));
+
+    state.apply_settings_event(SettingsEvent::StartConflict {
+        message: String::from("daemon settings changed in another client"),
+        latest_saved: Ok(defaults),
+        active: ActiveDaemonState::Offline(String::from("stopped")),
+    });
+    assert!(state.settings.conflict);
+    assert_eq!(state.settings.pending_op, None);
+    assert_eq!(state.settings.saved, Some(defaults));
+
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.take_settings_command(), None);
+    state.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(state.settings.confirm_action, None);
+    assert_eq!(state.take_settings_command(), None);
+
+    state.handle_key(key(KeyCode::Char('g')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Refresh {
+            overwrite_draft: true,
+        })
+    );
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(defaults),
+        active: ActiveDaemonState::Offline(String::from("stopped")),
+        overwrite_draft: true,
+    });
+
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Start { expected: defaults })
+    );
+    state.apply_settings_event(SettingsEvent::StartFailed {
+        message: String::from("socket unavailable"),
+        active: ActiveDaemonState::Offline(String::from("stopped")),
+    });
+    assert_eq!(state.settings.pending_op, None);
+
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(
+        state.take_settings_command(),
+        Some(SettingsCommand::Start { expected: defaults })
+    );
+    state.apply_settings_event(SettingsEvent::Started { active: defaults });
+    assert_eq!(state.settings.pending_op, None);
+    assert_eq!(state.settings.active, ActiveDaemonState::Running(defaults));
+    assert_eq!(state.active_host_index(), 1);
+    assert_eq!(state.active_host_label(), Some("linux-ml"));
     Ok(())
 }

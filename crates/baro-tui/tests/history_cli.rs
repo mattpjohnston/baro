@@ -3,9 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-#[cfg(unix)]
 use baro_core::sim::SimCollector;
-#[cfg(unix)]
 use barod::server::{DaemonConfig, DaemonServer};
 use serde_json::Value;
 
@@ -169,6 +167,9 @@ fn invalid_arguments_and_unavailable_samples_never_fall_back() -> TestResult {
         &["history", "--peak", "--from", "1", "--to", "2"],
         &["history", "--demo-scenario", "gaming"],
         &["history", "--demo", "--peer", "lab"],
+        &["history", "--host", "lab", "--demo"],
+        &["history", "--demo", "--host", "lab"],
+        &["history", "--host", "lab", "--demo-scenario", "gaming"],
         &["-S", "lab", "history"],
     ] {
         cli.rejected(args, 2, "Usage:")?;
@@ -264,6 +265,162 @@ fn local_backfill_preserves_gaps_partial_samples_and_older_history() -> TestResu
     );
     server.shutdown();
     listener.join().expect("local listener");
+    Ok(())
+}
+
+#[test]
+fn host_registry_tcp_loopback_queries_remote_and_preserves_exact_pairs() -> TestResult {
+    let cli = Cli::new("remote")?;
+    let mut sim = SimCollector::new(7);
+    let mut preseed = sim.preseed_history(120);
+    preseed.remove(1);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 60_000,
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let uri = format!("tcp://{addr}");
+    cli.success(&["hosts", "add", "lab", &uri])?;
+    let hosts_path = cli.0.join("hosts.json");
+    let hosts_before = fs::read_to_string(&hosts_path)?;
+
+    let listed = cli.json(&["history", "--host", "lab", "--json"])?;
+    assert_eq!(listed.get("host").and_then(Value::as_str), Some("linux-ml"));
+    assert_eq!(
+        listed.get("sample_count").and_then(Value::as_u64),
+        Some(119)
+    );
+    assert_eq!(
+        listed
+            .pointer("/samples/1/timestamp_ms")
+            .and_then(Value::as_u64),
+        Some(1_765_320_002_000)
+    );
+    assert_eq!(cli.json(&["history", "--host", &uri, "--json"])?, listed);
+    let text = cli.success(&["history", "--host", "lab"])?;
+    assert!(text.contains("Host linux-ml"), "{text}");
+    assert!(text.contains("119 samples"), "{text}");
+
+    let mut peak = cli.json(&["history", "--host", "lab", "--peak", "--json"])?;
+    peak.as_object_mut()
+        .expect("object")
+        .remove("baseline_period")
+        .expect("period");
+    let before = peak
+        .get("before_ms")
+        .and_then(Value::as_u64)
+        .expect("before")
+        .to_string();
+    let after = peak
+        .get("after_ms")
+        .and_then(Value::as_u64)
+        .expect("after")
+        .to_string();
+    let exact = cli.json(&[
+        "history", "--host", "lab", "--from", &before, "--to", &after, "--json",
+    ])?;
+    assert_eq!(peak, exact);
+    assert_eq!(
+        peak.get("before_health").and_then(Value::as_str),
+        Some("Healthy")
+    );
+    assert_eq!(
+        peak.get("after_health").and_then(Value::as_str),
+        Some("Stalled")
+    );
+    assert_eq!(
+        peak.pointer("/workloads/0/label").and_then(Value::as_str),
+        Some("train_eval.py")
+    );
+    cli.rejected(
+        &[
+            "history",
+            "--host",
+            "lab",
+            "--from",
+            "1765320001000",
+            "--to",
+            "1765320002000",
+            "--json",
+        ],
+        1,
+        "No sample at 1765320001000 ms",
+    )?;
+    assert_eq!(fs::read_to_string(&hosts_path)?, hosts_before);
+    assert!(!cli.0.join("lenses.json").exists());
+
+    server.shutdown();
+    listener.join().expect("tcp listener");
+    Ok(())
+}
+
+#[test]
+fn host_queries_fail_closed_without_local_fallback() -> TestResult {
+    let cli = Cli::new("remote-fail")?;
+    #[cfg(unix)]
+    let local = {
+        let mut sim = SimCollector::new(9);
+        let mut preseed = sim.preseed_history(2);
+        for snap in &mut preseed {
+            snap.host.id = baro_core::types::HostId::localhost();
+        }
+        let server = DaemonServer::spawn(
+            sim,
+            DaemonConfig {
+                tick_ms: 60_000,
+                preseed,
+                ..DaemonConfig::default()
+            },
+        )?;
+        let listener = server.serve_unix(&cli.0.join("baro/barod.sock"))?;
+        (server, listener)
+    };
+
+    cli.rejected(&["history", "--host", "lab", "--json"], 1, "unknown host")?;
+
+    let mut sim = SimCollector::new(7);
+    let preseed = sim.preseed_history(2);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 60_000,
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    cli.success(&["hosts", "add", "lab", &format!("tcp://{addr}")])?;
+    server.shutdown();
+    listener.join().expect("tcp listener");
+    cli.rejected(
+        &["history", "--host", "lab", "--json"],
+        1,
+        "Cannot read history for host lab",
+    )?;
+
+    let hosts_path = cli.0.join("hosts.json");
+    fs::write(&hosts_path, "{broken")?;
+    cli.rejected(
+        &["history", "--host", "lab", "--json"],
+        1,
+        "Repair this file",
+    )?;
+    cli.rejected(
+        &["history", "--host", &format!("tcp://{addr}"), "--json"],
+        1,
+        "Repair this file",
+    )?;
+    assert_eq!(fs::read_to_string(&hosts_path)?, "{broken");
+
+    #[cfg(unix)]
+    {
+        local.0.shutdown();
+        local.1.join().expect("local listener");
+    }
     Ok(())
 }
 

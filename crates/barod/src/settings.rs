@@ -55,6 +55,25 @@ pub fn active() -> io::Result<DaemonSettings> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Starts the local daemon if needed and reports its actual settings.
+///
+/// # Errors
+/// Reports a stale settings file, startup failure or an unavailable daemon.
+pub fn start(expected: DaemonSettings) -> io::Result<DaemonSettings> {
+    let _lock = check_current(&default_path(), expected)?;
+    ensure_local_daemon(&default_socket_path(), true)?;
+    active()
+}
+
+/// Stops only the default local daemon, discarding its in-memory history.
+///
+/// # Errors
+/// Reports a competing edit or a failure to confirm shutdown.
+pub fn stop() -> io::Result<()> {
+    let _lock = lock_config(&default_path(), "lock")?;
+    stop_local_daemon(&default_socket_path()).map(|_| ())
+}
+
 /// Restarts only the default local daemon, discarding its in-memory history.
 ///
 /// # Errors

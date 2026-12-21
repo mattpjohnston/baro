@@ -37,7 +37,16 @@ pub enum ActiveDaemonState {
 pub enum PendingSettingsOp {
     Loading,
     Saving,
+    Starting,
+    Stopping,
     Restarting,
+}
+
+/// Pending confirmation for a local daemon lifecycle action that clears history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmDaemonAction {
+    Restart,
+    Stop,
 }
 
 /// Severity of an inline settings status or conflict banner.
@@ -99,6 +108,10 @@ pub enum SettingsCommand {
         expected: DaemonSettings,
         updated: DaemonSettings,
     },
+    Start {
+        expected: DaemonSettings,
+    },
+    Stop,
     Restart {
         expected: DaemonSettings,
     },
@@ -122,6 +135,23 @@ pub enum SettingsEvent {
         active: ActiveDaemonState,
     },
     SaveFailed(String),
+    Started {
+        active: DaemonSettings,
+    },
+    StartConflict {
+        message: String,
+        latest_saved: Result<DaemonSettings, String>,
+        active: ActiveDaemonState,
+    },
+    StartFailed {
+        message: String,
+        active: ActiveDaemonState,
+    },
+    Stopped,
+    StopFailed {
+        message: String,
+        active: ActiveDaemonState,
+    },
     Restarted {
         active: DaemonSettings,
     },
@@ -155,7 +185,7 @@ pub struct DaemonSettingsEditor {
     pub load_error: Option<String>,
     pub active: ActiveDaemonState,
     pub pending_op: Option<PendingSettingsOp>,
-    pub confirm_restart: bool,
+    pub confirm_action: Option<ConfirmDaemonAction>,
     pub conflict: bool,
     pub banner: Option<SettingsBanner>,
     queued_command: Option<SettingsCommand>,
@@ -173,7 +203,7 @@ impl Default for DaemonSettingsEditor {
             load_error: None,
             active: ActiveDaemonState::Unknown,
             pending_op: None,
-            confirm_restart: false,
+            confirm_action: None,
             conflict: false,
             banner: None,
             queued_command: None,
@@ -185,7 +215,7 @@ impl DaemonSettingsEditor {
     /// Opens the settings view and queues an async refresh unless in demo mode.
     pub fn open(&mut self) {
         self.focused = SettingsField::TickMs;
-        self.confirm_restart = false;
+        self.confirm_action = None;
         self.conflict = false;
         self.banner = None;
 
@@ -199,7 +229,7 @@ impl DaemonSettingsEditor {
             self.pending_op = None;
             self.queued_command = None;
             self.banner = Some(SettingsBanner::info(
-                "Demo mode is read-only. Local daemon edits and restart are disabled.",
+                "Demo mode is read-only. Local daemon edits and controls are disabled.",
             ));
             return;
         }
@@ -216,7 +246,7 @@ impl DaemonSettingsEditor {
 
     /// Discards unsaved draft changes and closes confirmation state.
     pub fn cancel(&mut self) {
-        self.confirm_restart = false;
+        self.confirm_action = None;
         self.conflict = false;
         self.banner = None;
         let base = self.saved.unwrap_or_default();
@@ -284,21 +314,53 @@ impl DaemonSettingsEditor {
                 self.pending_op = None;
                 self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
             }
-            SettingsEvent::Restarted { active } => {
+            SettingsEvent::Started { active } => self.apply_daemon_running(
+                active,
+                format!(
+                    "Started local barod ({} ms, {} frames).",
+                    active.tick_ms(),
+                    active.history_frames()
+                ),
+            ),
+            SettingsEvent::StartConflict {
+                message,
+                latest_saved,
+                active,
+            } => self.apply_conflict(
+                "Start aborted",
+                "Press [g] to reload before starting.",
+                &message,
+                latest_saved,
+                active,
+            ),
+            SettingsEvent::StartFailed { message, active } => {
                 self.pending_op = None;
-                self.confirm_restart = false;
-                self.conflict = false;
-                self.saved = Some(active);
-                self.load_error = None;
-                self.active = ActiveDaemonState::Running(active);
-                self.tick_draft = active.tick_ms().to_string();
-                self.frames_draft = active.history_frames().to_string();
-                self.banner = Some(SettingsBanner::info(format!(
+                self.confirm_action = None;
+                self.active = active;
+                self.banner = Some(SettingsBanner::error(format!("Start failed: {message}")));
+            }
+            SettingsEvent::Stopped => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.active = ActiveDaemonState::Offline(String::from("stopped"));
+                self.banner = Some(SettingsBanner::info(
+                    "Stopped local barod. Buffered history was cleared.",
+                ));
+            }
+            SettingsEvent::StopFailed { message, active } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.active = active;
+                self.banner = Some(SettingsBanner::error(format!("Stop failed: {message}")));
+            }
+            SettingsEvent::Restarted { active } => self.apply_daemon_running(
+                active,
+                format!(
                     "Restarted local barod ({} ms, {} frames). Buffered history was cleared.",
                     active.tick_ms(),
                     active.history_frames()
-                )));
-            }
+                ),
+            ),
             SettingsEvent::RestartConflict {
                 message,
                 latest_saved,
@@ -312,11 +374,23 @@ impl DaemonSettingsEditor {
             ),
             SettingsEvent::RestartFailed { message, active } => {
                 self.pending_op = None;
-                self.confirm_restart = false;
+                self.confirm_action = None;
                 self.active = active;
                 self.banner = Some(SettingsBanner::error(format!("Restart failed: {message}")));
             }
         }
+    }
+
+    fn apply_daemon_running(&mut self, active: DaemonSettings, msg: String) {
+        self.pending_op = None;
+        self.confirm_action = None;
+        self.conflict = false;
+        self.saved = Some(active);
+        self.load_error = None;
+        self.active = ActiveDaemonState::Running(active);
+        self.tick_draft = active.tick_ms().to_string();
+        self.frames_draft = active.history_frames().to_string();
+        self.banner = Some(SettingsBanner::info(msg));
     }
 
     fn apply_refreshed(
@@ -359,7 +433,7 @@ impl DaemonSettingsEditor {
         let msg = if self.restart_required() {
             "Saved. Press [r] to restart local barod and apply changes."
         } else if matches!(self.active, ActiveDaemonState::Offline(_)) {
-            "Saved. Local daemon is offline; settings apply on next start."
+            "Saved. Local daemon is offline; press [s] to start and apply."
         } else {
             "Saved. Running local daemon already matches these settings."
         };
@@ -375,7 +449,7 @@ impl DaemonSettingsEditor {
         active: ActiveDaemonState,
     ) {
         self.pending_op = None;
-        self.confirm_restart = false;
+        self.confirm_action = None;
         self.active = active;
         self.conflict = true;
         match latest_saved {
@@ -403,8 +477,8 @@ impl DaemonSettingsEditor {
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         let is_press = key.kind == KeyEventKind::Press;
 
-        if self.confirm_restart {
-            return self.handle_confirm_restart_key(key.code, plain_mod, is_press);
+        if let Some(action) = self.confirm_action {
+            return self.handle_confirm_key(action, key.code, plain_mod, is_press);
         }
         if key.code == KeyCode::Esc && plain_mod && is_press {
             self.cancel();
@@ -475,6 +549,14 @@ impl DaemonSettingsEditor {
                 self.request_save();
                 SettingsKeyOutcome::Redraw
             }
+            KeyCode::Char('s' | 'S') if plain_mod && is_press => {
+                self.request_start();
+                SettingsKeyOutcome::Redraw
+            }
+            KeyCode::Char('x' | 'X') if plain_mod && is_press => {
+                self.request_stop();
+                SettingsKeyOutcome::Redraw
+            }
             KeyCode::Char('r' | 'R') if plain_mod && is_press => {
                 self.request_restart();
                 SettingsKeyOutcome::Redraw
@@ -483,8 +565,9 @@ impl DaemonSettingsEditor {
         }
     }
 
-    fn handle_confirm_restart_key(
+    fn handle_confirm_key(
         &mut self,
+        action: ConfirmDaemonAction,
         code: KeyCode,
         plain_mod: bool,
         is_press: bool,
@@ -494,23 +577,42 @@ impl DaemonSettingsEditor {
         }
         match code {
             KeyCode::Esc | KeyCode::Char('n' | 'N') => {
-                self.confirm_restart = false;
-                self.banner = Some(SettingsBanner::info("Local daemon restart cancelled."));
+                self.confirm_action = None;
+                let msg = match action {
+                    ConfirmDaemonAction::Restart => "Local daemon restart cancelled.",
+                    ConfirmDaemonAction::Stop => "Local daemon stop cancelled.",
+                };
+                self.banner = Some(SettingsBanner::info(msg));
                 SettingsKeyOutcome::Redraw
             }
             KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
-                self.confirm_restart = false;
+                self.confirm_action = None;
                 if self.demo_mode {
                     return SettingsKeyOutcome::Redraw;
                 }
-                if let Some(expected) = self.saved {
-                    self.pending_op = Some(PendingSettingsOp::Restarting);
-                    self.banner = Some(SettingsBanner::info("Restarting local barod..."));
-                    self.queued_command = Some(SettingsCommand::Restart { expected });
-                } else {
-                    self.banner = Some(SettingsBanner::error(
-                        "Cannot restart until saved settings load cleanly.",
-                    ));
+                match action {
+                    ConfirmDaemonAction::Restart => {
+                        if let Some(expected) = self.saved {
+                            self.pending_op = Some(PendingSettingsOp::Restarting);
+                            self.banner = Some(SettingsBanner::info("Restarting local barod..."));
+                            self.queued_command = Some(SettingsCommand::Restart { expected });
+                        } else {
+                            self.banner = Some(SettingsBanner::error(
+                                "Cannot restart until saved settings load cleanly.",
+                            ));
+                        }
+                    }
+                    ConfirmDaemonAction::Stop => {
+                        if self.conflict {
+                            self.banner = Some(SettingsBanner::warning(
+                                "Resolve the conflict ([g] reload or [Enter] save) before stopping.",
+                            ));
+                        } else {
+                            self.pending_op = Some(PendingSettingsOp::Stopping);
+                            self.banner = Some(SettingsBanner::info("Stopping local barod..."));
+                            self.queued_command = Some(SettingsCommand::Stop);
+                        }
+                    }
                 }
                 SettingsKeyOutcome::Redraw
             }
@@ -538,9 +640,11 @@ impl DaemonSettingsEditor {
             }
             KeyCode::Enter
             | KeyCode::Backspace
-            | KeyCode::Char('0'..='9' | 'd' | 'D' | 'r' | 'R' | 'g' | 'G') => {
+            | KeyCode::Char(
+                '0'..='9' | 'd' | 'D' | 's' | 'S' | 'x' | 'X' | 'r' | 'R' | 'g' | 'G',
+            ) => {
                 self.banner = Some(SettingsBanner::warning(
-                    "Demo mode is read-only. Local daemon edits and restart are disabled.",
+                    "Demo mode is read-only. Local daemon edits and controls are disabled.",
                 ));
                 SettingsKeyOutcome::Redraw
             }
@@ -580,6 +684,53 @@ impl DaemonSettingsEditor {
         self.queued_command = Some(SettingsCommand::Save { expected, updated });
     }
 
+    fn request_start(&mut self) {
+        let Some(expected) = self.saved else {
+            self.banner = Some(SettingsBanner::error(
+                "Cannot start until saved settings load cleanly.",
+            ));
+            return;
+        };
+        if self.conflict {
+            self.banner = Some(SettingsBanner::warning(
+                "Resolve the conflict ([g] reload or [Enter] save) before starting.",
+            ));
+            return;
+        }
+        if self.is_dirty() {
+            self.banner = Some(SettingsBanner::warning(
+                "Save ([Enter]) or reload ([g]) your draft before starting.",
+            ));
+            return;
+        }
+        if matches!(self.active, ActiveDaemonState::Running(_)) {
+            self.banner = Some(SettingsBanner::info(
+                "Local daemon is already running. Press [r] to restart or [x] to stop.",
+            ));
+            return;
+        }
+        self.pending_op = Some(PendingSettingsOp::Starting);
+        self.banner = Some(SettingsBanner::info("Starting local barod..."));
+        self.queued_command = Some(SettingsCommand::Start { expected });
+    }
+
+    fn request_stop(&mut self) {
+        if self.conflict {
+            self.banner = Some(SettingsBanner::warning(
+                "Resolve the conflict ([g] reload or [Enter] save) before stopping.",
+            ));
+            return;
+        }
+        if matches!(self.active, ActiveDaemonState::Offline(_)) {
+            self.banner = Some(SettingsBanner::warning(
+                "Local daemon is already offline. Press [s] to start or [g] to recheck.",
+            ));
+            return;
+        }
+        self.confirm_action = Some(ConfirmDaemonAction::Stop);
+        self.banner = None;
+    }
+
     fn request_restart(&mut self) {
         if self.saved.is_none() {
             self.banner = Some(SettingsBanner::error(
@@ -601,11 +752,11 @@ impl DaemonSettingsEditor {
         }
         if matches!(self.active, ActiveDaemonState::Offline(_)) {
             self.banner = Some(SettingsBanner::warning(
-                "Local daemon is offline. Press [g] to recheck or run `baro server start`.",
+                "Local daemon is offline. Press [s] to start or [g] to recheck.",
             ));
             return;
         }
-        self.confirm_restart = true;
+        self.confirm_action = Some(ConfirmDaemonAction::Restart);
         self.banner = None;
     }
 }
