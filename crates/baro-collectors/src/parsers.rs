@@ -1675,6 +1675,10 @@ pub fn merge_windows_gpus<S1: BuildHasher, S2: BuildHasher>(
 
     let mut gpus = Vec::with_capacity(dxgi_adapters.len().max(nvml_devices.len()));
     for (di, da) in dxgi_adapters.iter().enumerate() {
+        // DXGI can expose the Microsoft Basic Render Driver as a primary display without the software flag.
+        if (da.vendor_id, da.device_id) == (0x1414, 0x008c) {
+            continue;
+        }
         let pdh_busy = pdh_busy_by_luid
             .get(&da.luid)
             .copied()

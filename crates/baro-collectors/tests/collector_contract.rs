@@ -1112,6 +1112,42 @@ fn windows_nic_and_disk_parsers_handle_fixtures() {
 }
 
 #[test]
+fn windows_basic_render_driver_is_not_an_idle_hardware_gpu() {
+    let primary = WindowsDxgiAdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        vendor_id: 0x1414,
+        device_id: 0x008c,
+        subsys_id: 0,
+        luid: 0x6499,
+        vram_total_bytes: 0,
+    };
+    let engine = parse_windows_pdh_gpu_engine_instance(
+        "pid_1788_luid_0x00000000_0x00006544_phys_0_eng_3_engtype_3D",
+    )
+    .expect("Windows 11 software engine");
+    let mut busy = aggregate_windows_gpu_engine_busy(&[(engine, 5.777)]);
+    let (only_fallback, _) =
+        merge_windows_gpus(std::slice::from_ref(&primary), &[], &busy, &HashMap::new());
+    assert_eq!(only_fallback, []);
+
+    let integrated = WindowsDxgiAdapterInfo {
+        name: "Integrated GPU".into(),
+        vendor_id: 0x8086,
+        device_id: 0x9a49,
+        subsys_id: 0,
+        luid: 0x1234,
+        vram_total_bytes: 0,
+    };
+    busy.insert(integrated.luid, Percent::ZERO);
+    let (gpus, _) = merge_windows_gpus(&[primary, integrated], &[], &busy, &HashMap::new());
+    assert_eq!(gpus.len(), 1);
+    let gpu = gpus.first().expect("integrated GPU");
+    assert_eq!(gpu.index, 0);
+    assert_eq!(gpu.name, "Integrated GPU");
+    assert_eq!(gpu.busy_pct, Percent::ZERO);
+}
+
+#[test]
 fn windows_pdh_gpu_and_nvml_merge_handle_multi_gpu_fixtures() {
     let luid_nv0 = pack_windows_luid(0, 0x0001_0001);
     let luid_igpu = pack_windows_luid(-1, 0x0000_abcd);
