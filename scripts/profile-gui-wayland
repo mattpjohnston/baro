@@ -279,10 +279,10 @@ for ((run=1; run<=runs; run++)); do
             wait_until window_count 0
             sleep 4
             tray_command 2
+            wait_until glance_visible
             if $accessibility; then
                 check_controls quick-glance --quick-glance
             fi
-            wait_until glance_visible
             grim -o HEADLESS-1 "$out/$prefix-quick-glance.png"
             wtype -s 100 -k Return
             wait_until window_count 1
