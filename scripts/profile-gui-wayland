@@ -120,6 +120,13 @@ window_count() {
     swaymsg -t get_tree | jq -e --argjson pid "$app" --argjson count "$1" \
         '[..|objects|select(.pid==$pid and .visible)] | length==$count' >/dev/null
 }
+glance_visible() {
+    # The layer surface isn't part of Sway's window tree. Exclude Waybar.
+    grim -g '0,40 1280x760' -s 0.1 -t ppm - | python3 -c '
+import sys
+pixels = sys.stdin.buffer.read().split(b"\n", 3)[-1]
+sys.exit(not pixels or len(set(pixels)) < 2)'
+}
 sample() {
     grep -h '^drm-' /proc/"$app"/fdinfo/* >"$out/$prefix-$1.drm" || true
     awk -v label="$prefix" -v state="$1" '
@@ -274,9 +281,8 @@ for ((run=1; run<=runs; run++)); do
             tray_command 2
             if $accessibility; then
                 check_controls quick-glance --quick-glance
-            else
-                sleep 1
             fi
+            wait_until glance_visible
             grim -o HEADLESS-1 "$out/$prefix-quick-glance.png"
             wtype -s 100 -k Return
             wait_until window_count 1
