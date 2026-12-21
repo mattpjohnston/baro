@@ -762,3 +762,32 @@ fn settings_editor_start_guards_conflicts_and_apply() -> Result<(), Box<dyn std:
     assert_eq!(state.active_host_label(), Some("linux-ml"));
     Ok(())
 }
+
+#[test]
+fn narrow_settings_keep_protocol_mismatch_and_controls_visible()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = multi_peer_state_on_remote()?;
+    let saved = DaemonSettings::default();
+    let mismatch = "protocol version mismatch (server v2, client v3)";
+    open_and_seed_settings(
+        &mut state,
+        saved,
+        ActiveDaemonState::Offline(format!(
+            "collector I/O error: unix:///home/tester/runtime/baro/barod.sock: collector I/O error: {mismatch}"
+        )),
+    );
+    let offline = render_to_string(&state, 58, 20);
+    assert!(offline.contains(mismatch), "{offline}");
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(saved),
+        active: ActiveDaemonState::Running(saved),
+        overwrite_draft: true,
+    });
+    let running = render_to_string(&state, 58, 20);
+    for label in ["Active:", "Draft:", "[s] Start"] {
+        let row = |screen: &str| screen.lines().position(|line| line.contains(label));
+        assert!(row(&offline).is_some(), "{offline}");
+        assert_eq!(row(&offline), row(&running), "{label}");
+    }
+    Ok(())
+}

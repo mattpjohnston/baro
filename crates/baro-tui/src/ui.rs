@@ -2830,6 +2830,18 @@ fn push_settings_field_lines(
     }
 }
 
+fn unavailable_reading(reason: &str, width: usize) -> String {
+    let full = format!(" Active: offline ({reason})");
+    if display_width(&full) <= width {
+        return full;
+    }
+    let cause = reason
+        .rsplit(": ")
+        .find(|s| !s.is_empty())
+        .unwrap_or(reason);
+    format!(" Active: {cause}")
+}
+
 fn push_settings_status_lines(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -2877,10 +2889,9 @@ fn push_settings_status_lines(
             ),
             palette.text_primary,
         ),
-        ActiveDaemonState::Offline(reason) => (
-            format!(" Active: offline ({reason})"),
-            palette.text_secondary,
-        ),
+        ActiveDaemonState::Offline(reason) => {
+            (unavailable_reading(reason, width), palette.text_secondary)
+        }
     };
     lines.push(Line::from(Span::styled(
         truncate(&active_line, width),
