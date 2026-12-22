@@ -7,8 +7,9 @@ cd "$ROOT"
 echo "[1/5] cargo fmt --check"
 cargo fmt --all -- --check
 
-echo "[2/5] ./scripts/check-arch"
+echo "[2/5] Architecture checks and regression tests"
 ./scripts/check-arch
+python3 tests/test_check_arch.py
 
 echo "[3/5] cargo clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
