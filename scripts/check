@@ -4,20 +4,45 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "[1/5] cargo fmt --check"
+BUILD_RELEASE=0
+for arg in "$@"; do
+  case "$arg" in
+    --release)
+      BUILD_RELEASE=1
+      ;;
+    -h|--help)
+      echo "Usage: ./scripts/check [--release]"
+      echo "  --release  Also run 'cargo build --workspace --release --locked'"
+      exit 0
+      ;;
+    *)
+      echo "check: unknown option '$arg' (expected --release)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+TOTAL_STEPS=4
+if [ "$BUILD_RELEASE" -eq 1 ]; then
+  TOTAL_STEPS=5
+fi
+
+echo "[1/$TOTAL_STEPS] cargo fmt --check"
 cargo fmt --all -- --check
 
-echo "[2/5] Architecture checks and regression tests"
+echo "[2/$TOTAL_STEPS] Architecture checks and regression tests"
 ./scripts/check-arch
 python3 tests/test_check_arch.py
 
-echo "[3/5] cargo clippy"
+echo "[3/$TOTAL_STEPS] cargo clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-echo "[4/5] cargo test"
+echo "[4/$TOTAL_STEPS] cargo test"
 cargo test --workspace --locked
 
-echo "[5/5] cargo build --release"
-cargo build --workspace --release --locked
+if [ "$BUILD_RELEASE" -eq 1 ]; then
+  echo "[5/$TOTAL_STEPS] cargo build --release"
+  cargo build --workspace --release --locked
+fi
 
 echo "All baro checks passed."
