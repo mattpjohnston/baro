@@ -10,7 +10,7 @@ Deterministic guardrails (`Cargo.toml` workspace lints, `scripts/check-arch`, pr
 
 ## Engineering Rules
 
-- Run `./scripts/check` before concluding any change; it is the single source of truth (`fmt`, `check-arch`, `clippy -D warnings`, `test`, `build --release`).
+- Run `./scripts/check` before concluding any change; it is the single source of truth for the fast verification gate (`fmt`, `check-arch`, `clippy -D warnings`, `test`). Pass `./scripts/check --release` when verifying release binaries (`cargo build --release`, which CI runs on `main` pushes and `v*` tags).
 - Turn recurring bugs or regressions into types, lints, `scripts/check-arch` rules, or property/contract tests first rather than adding more prose here.
 - Production code must never panic (`unwrap`, `expect`, `panic!`, `todo!`, `dbg!`). Keep invalid states unrepresentable using validated newtypes in `baro-core`.
 - Any `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `cfg_attr` suppression inside `crates/**/*.rs` requires an adjacent `// REASON(YYYY-MM-DD): <why>` comment; `scripts/check-arch` rejects undated suppressions.
