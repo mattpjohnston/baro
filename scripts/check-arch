@@ -576,6 +576,13 @@ EXPR_KEYWORDS = frozenset({
 NON_BINDING_KEYWORDS = EXPR_KEYWORDS | frozenset({
     'async', 'auto', 'crate', 'default', 'dyn', 'false', 'self', 'Self', 'super', 'true', '_',
 })
+NON_STRUCT_LIT_PATH_PREV = frozenset({
+    '->', 'struct', 'enum', 'union', 'trait', 'impl', 'mod', 'fn', 'where',
+    'if', 'while', 'for', 'match', 'type', 'extern',
+})
+NON_STRUCT_LIT_TAIL_IDENTS = EXPR_KEYWORDS | frozenset({
+    'async', 'try', 'move', 'unsafe', 'const', 'true', 'false', 'crate', 'super', 'self',
+})
 CLOSURE_PREV_TOKENS = frozenset({
     '(', ',', '=', '{', ';', '->', '=>', 'return', 'move', '[', ':', '..', '..=',
     '?', '&', '!', 'in', 'if', 'while', 'match', 'else', 'async',
@@ -910,6 +917,152 @@ def normalise_pattern_tokens(
     return out, bindings
 
 
+def skip_back_generic_args(toks: list[tuple[str, str]], close_idx: int) -> int | None:
+    """Walks backward from a closing '>' over balanced '<...>', returning the index before '<'."""
+    depth = 0
+    i = close_idx
+    while i >= 0:
+        kind, text = toks[i]
+        if kind == 'punct':
+            if text == '>':
+                depth += 1
+            elif text == '>>':
+                depth += 2
+            elif text == '<':
+                depth -= 1
+                if depth == 0:
+                    return i - 1
+            elif text == '<<':
+                depth -= 2
+                if depth <= 0:
+                    return i - 1
+            elif text == ';':
+                return None
+        i -= 1
+    return None
+
+
+def is_struct_literal_brace(
+    body_toks: list[tuple[str, str]], open_idx: int, in_cond_header: bool
+) -> bool:
+    if open_idx == 0 or in_cond_header:
+        return False
+
+    cur = open_idx - 1
+    if body_toks[cur][0] == 'punct' and body_toks[cur][1] in ('>', '>>'):
+        before_gen = skip_back_generic_args(body_toks, cur)
+        if before_gen is None or before_gen < 0:
+            return False
+        cur = before_gen
+        if body_toks[cur] == ('punct', '::'):
+            cur -= 1
+    if cur < 0 or body_toks[cur][0] != 'ident' or body_toks[cur][1] in NON_STRUCT_LIT_TAIL_IDENTS:
+        return False
+
+    path_start = cur
+    while path_start >= 2 and body_toks[path_start - 1] == ('punct', '::'):
+        seg = path_start - 2
+        if body_toks[seg][0] == 'punct' and body_toks[seg][1] in ('>', '>>'):
+            before_gen = skip_back_generic_args(body_toks, seg)
+            if before_gen is None or before_gen < 0:
+                return False
+            seg = before_gen
+            if body_toks[seg] == ('punct', '::'):
+                seg -= 1
+        if seg < 0 or body_toks[seg][0] != 'ident':
+            break
+        path_start = seg
+    if path_start >= 1 and body_toks[path_start - 1] == ('punct', '::'):
+        path_start -= 1
+
+    if path_start > 0:
+        bk, bt = body_toks[path_start - 1]
+        if bt in NON_STRUCT_LIT_PATH_PREV or bk == 'lit':
+            return False
+
+    bn = len(body_toks)
+    i = open_idx + 1
+    if i >= bn:
+        return False
+    if body_toks[i] == ('punct', '}'):
+        return True
+
+    items: list[list[tuple[str, str]]] = []
+    cur_item: list[tuple[str, str]] = []
+    dp = db = dbr = 0
+    matched_close = False
+    while i < bn:
+        k, t = body_toks[i]
+        if k == 'punct':
+            if t == '(':
+                dp += 1
+            elif t == ')':
+                if dp == 0:
+                    return False
+                dp -= 1
+            elif t == '[':
+                db += 1
+            elif t == ']':
+                if db == 0:
+                    return False
+                db -= 1
+            elif t == '{':
+                dbr += 1
+            elif t == '}':
+                if dp == 0 and db == 0 and dbr == 0:
+                    matched_close = True
+                    break
+                if dbr == 0:
+                    return False
+                dbr -= 1
+            elif dp == 0 and db == 0 and dbr == 0:
+                if t == ';':
+                    return False
+                if t == ',':
+                    items.append(cur_item)
+                    cur_item = []
+                    i += 1
+                    continue
+        cur_item.append((k, t))
+        i += 1
+
+    if not matched_close:
+        return False
+    if cur_item:
+        items.append(cur_item)
+    if not items:
+        return False
+
+    for idx_item, item in enumerate(items):
+        pos = 0
+        # Skip optional #[...] field attributes.
+        while pos + 1 < len(item) and item[pos] == ('punct', '#') and item[pos + 1] == ('punct', '['):
+            pos += 2
+            ad = 1
+            while pos < len(item) and ad > 0:
+                if item[pos] == ('punct', '['):
+                    ad += 1
+                elif item[pos] == ('punct', ']'):
+                    ad -= 1
+                pos += 1
+        rest = item[pos:]
+        if not rest:
+            return False
+        if rest[0] == ('punct', '..'):
+            if idx_item != len(items) - 1:
+                return False
+            continue
+        if len(rest) >= 2 and rest[0][0] == 'ident' and rest[1] == ('punct', ':'):
+            if rest[0][1] in EXPR_KEYWORDS:
+                return False
+            continue
+        if len(rest) == 1 and rest[0][0] == 'ident' and rest[0][1] not in NON_BINDING_KEYWORDS:
+            continue
+        return False
+
+    return True
+
+
 def normalise_fn_tokens(
     qualifiers: list[str],
     fn_name: str,
@@ -1033,9 +1186,9 @@ def normalise_fn_tokens(
     frame_stack: list[tuple[str, bool]] = []
     pending_block_env: dict[str, str] = {}
     deferred_cond_env: dict[str, str] = {}
-    pending_let_stmt_env: dict[str, str] | None = None
-    pending_let_stmt_depth = 0
-    match_wait_depth: int | None = None
+    pending_let_stmts: list[tuple[int, dict[str, str]]] = []
+    match_wait_depths: list[int] = []
+    cond_header_depths: list[int] = []
     at_match_arm_start = False
 
     def lookup(name: str) -> str | None:
@@ -1112,7 +1265,13 @@ def normalise_fn_tokens(
                 continue
 
         if kind == 'ident' and text == 'match':
-            match_wait_depth = len(frame_stack)
+            match_wait_depths.append(len(frame_stack))
+            out.append(text)
+            bi += 1
+            continue
+
+        if kind == 'ident' and text in ('if', 'while'):
+            cond_header_depths.append(len(frame_stack))
             out.append(text)
             bi += 1
             continue
@@ -1178,8 +1337,7 @@ def normalise_fn_tokens(
             elif bi < bn and body_toks[bi] == ('punct', ';'):
                 env_stack[-1].update(pat_bind)
             else:
-                pending_let_stmt_env = pat_bind
-                pending_let_stmt_depth = len(frame_stack)
+                pending_let_stmts.append((len(frame_stack), pat_bind))
             continue
 
         if (
@@ -1212,6 +1370,7 @@ def normalise_fn_tokens(
             pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
             out.extend(pat_out)
             deferred_cond_env.update(pat_bind)
+            cond_header_depths.append(len(frame_stack))
             continue
 
         if kind == 'punct' and text == '|' and (prev_text is None or prev_text in CLOSURE_PREV_TOKENS):
@@ -1327,19 +1486,26 @@ def normalise_fn_tokens(
                 deferred_cond_env.clear()
                 out.append(text)
             elif text == '{':
-                if deferred_cond_env:
-                    pending_block_env.update(deferred_cond_env)
-                    deferred_cond_env.clear()
-                if match_wait_depth is not None and len(frame_stack) == match_wait_depth:
-                    match_wait_depth = None
+                cur_depth = len(frame_stack)
+                if match_wait_depths and match_wait_depths[-1] == cur_depth:
+                    match_wait_depths.pop()
                     env_stack.append(dict(pending_block_env))
                     pending_block_env.clear()
                     frame_stack.append(('match_block', True))
                     at_match_arm_start = True
                 else:
-                    env_stack.append(dict(pending_block_env))
-                    pending_block_env.clear()
-                    frame_stack.append(('block', True))
+                    in_cond_header = bool(cond_header_depths and cond_header_depths[-1] == cur_depth)
+                    if in_cond_header:
+                        cond_header_depths.pop()
+                    if is_struct_literal_brace(body_toks, bi, in_cond_header):
+                        frame_stack.append(('struct_lit', False))
+                    else:
+                        if deferred_cond_env:
+                            pending_block_env.update(deferred_cond_env)
+                            deferred_cond_env.clear()
+                        env_stack.append(dict(pending_block_env))
+                        pending_block_env.clear()
+                        frame_stack.append(('block', True))
                 out.append(text)
             elif text == '}':
                 pop_temp_expr_frames()
@@ -1347,14 +1513,25 @@ def normalise_fn_tokens(
                     popped_kind, pushed = frame_stack.pop()
                     if pushed and len(env_stack) > 1:
                         env_stack.pop()
-                    if frame_stack and frame_stack[-1][0] == 'match_arm':
-                        _fk, arm_pushed = frame_stack.pop()
-                        if arm_pushed and len(env_stack) > 1:
-                            env_stack.pop()
-                        if frame_stack and frame_stack[-1][0] == 'match_block':
+                    while pending_let_stmts and pending_let_stmts[-1][0] > len(frame_stack):
+                        pending_let_stmts.pop()
+                    while match_wait_depths and match_wait_depths[-1] > len(frame_stack):
+                        match_wait_depths.pop()
+                    while cond_header_depths and cond_header_depths[-1] > len(frame_stack):
+                        cond_header_depths.pop()
+                    if popped_kind in ('block', 'match_block'):
+                        if frame_stack and frame_stack[-1][0] == 'match_arm':
+                            _fk, arm_pushed = frame_stack.pop()
+                            if arm_pushed and len(env_stack) > 1:
+                                env_stack.pop()
+                            if frame_stack and frame_stack[-1][0] == 'match_block':
+                                at_match_arm_start = True
+                        elif popped_kind == 'block' and frame_stack and frame_stack[-1][0] == 'match_block':
                             at_match_arm_start = True
-                    elif popped_kind == 'block' and frame_stack and frame_stack[-1][0] == 'match_block':
-                        at_match_arm_start = True
+                out.append(text)
+            elif text == '=>':
+                while cond_header_depths and cond_header_depths[-1] >= len(frame_stack):
+                    cond_header_depths.pop()
                 out.append(text)
             elif text == '(':
                 frame_stack.append(('paren', False))
@@ -1379,13 +1556,15 @@ def normalise_fn_tokens(
                 out.append(text)
             elif text == ';':
                 pop_temp_expr_frames()
-                if match_wait_depth is not None and len(frame_stack) <= match_wait_depth:
-                    match_wait_depth = None
+                while match_wait_depths and match_wait_depths[-1] >= len(frame_stack):
+                    match_wait_depths.pop()
+                while cond_header_depths and cond_header_depths[-1] >= len(frame_stack):
+                    cond_header_depths.pop()
                 deferred_cond_env.clear()
                 pending_block_env.clear()
-                if pending_let_stmt_env is not None and len(frame_stack) <= pending_let_stmt_depth:
-                    env_stack[-1].update(pending_let_stmt_env)
-                    pending_let_stmt_env = None
+                while pending_let_stmts and len(frame_stack) <= pending_let_stmts[-1][0]:
+                    _depth, pat_bind = pending_let_stmts.pop()
+                    env_stack[-1].update(pat_bind)
                 out.append(text)
             else:
                 out.append(text)
@@ -1393,7 +1572,17 @@ def normalise_fn_tokens(
             continue
 
         if kind == 'ident':
-            out.append(rewrite_ident(bi))
+            next_text = body_toks[bi + 1][1] if bi + 1 < bn else None
+            if (
+                frame_stack
+                and frame_stack[-1][0] == 'struct_lit'
+                and text not in NON_BINDING_KEYWORDS
+                and prev_text in ('{', ',', ']')
+                and next_text in (',', '}')
+            ):
+                out.extend((text, ':', rewrite_ident(bi)))
+            else:
+                out.append(rewrite_ident(bi))
         else:
             out.append(text)
         bi += 1

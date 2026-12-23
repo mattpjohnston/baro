@@ -241,6 +241,121 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
+        # Nested `let` inside a block initialiser must preserve the outer `let` binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn nested_let_a(items: &[u32], delta: isize) -> Option<u32> {
+    let next_id = {
+        let len = items.len();
+        if len == 0 {
+            None
+        } else {
+            let idx = 0_usize.saturating_add_signed(delta).min(len.saturating_sub(1));
+            items.get(idx).copied()
+        }
+    };
+    next_id
+}
+""",
+                "crates/a/tests/two.rs": """fn nested_let_b(items: &[u32], delta: isize) -> Option<u32> {
+    let target_id = {
+        let len = items.len();
+        if len == 0 {
+            None
+        } else {
+            let idx = 0_usize.saturating_add_signed(delta).min(len.saturating_sub(1));
+            items.get(idx).copied()
+        }
+    };
+    target_id
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested let inside block initialiser keeps outer let alpha-normalised",
+            [
+                "crates/a/tests/two.rs:1 (fn nested_let_b) duplicates crates/a/tests/one.rs:1 (fn nested_let_a)",
+            ],
+        )
+
+        # Struct literal shorthand preserves semantic field identity (no false positive on r vs b).
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn make_red(r: u8) -> Rgb {
+    let r = r.saturating_add(10).saturating_mul(2);
+    Rgb { r, ..Rgb::new(0, 0, 0) }
+}
+""",
+                "crates/a/tests/two.rs": """fn make_blue(b: u8) -> Rgb {
+    let b = b.saturating_add(10).saturating_mul(2);
+    Rgb { b, ..Rgb::new(0, 0, 0) }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand preserves distinct field names (r vs b)",
+        )
+
+        # Struct literal shorthand normalises identically to explicit `field: value`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn make_red_short(r: u8) -> Rgb {
+    let r = r.saturating_add(10).saturating_mul(2);
+    Rgb { r, ..Rgb::new(0, 0, 0) }
+}
+""",
+                "crates/a/tests/two.rs": """fn make_red_long(val: u8) -> Rgb {
+    let scaled = val.saturating_add(10).saturating_mul(2);
+    Rgb { r: scaled, ..Rgb::new(0, 0, 0) }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand matches explicit field: value form",
+            [
+                "crates/a/tests/two.rs:1 (fn make_red_long) duplicates crates/a/tests/one.rs:1 (fn make_red_short)",
+            ],
+        )
+
+        # Condition header `if flag { x }` is a block (not a struct literal), and struct literal in match arm keeps arm binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn cond_and_match_a(flag: bool, opt: Option<u8>) -> Rgb {
+    let r = if flag { 10_u8.saturating_add(2) } else { 0 };
+    match opt {
+        Some(val) if val > 0 => Rgb { r: val.saturating_add(r), ..Rgb::new(0, 0, 0) },
+        _ => Rgb { r, ..Rgb::new(0, 0, 0) },
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn cond_and_match_b(enabled: bool, maybe: Option<u8>) -> Rgb {
+    let red = if enabled { 10_u8.saturating_add(2) } else { 0 };
+    match maybe {
+        Some(v) if v > 0 => Rgb { r: v.saturating_add(red), ..Rgb::new(0, 0, 0) },
+        _ => Rgb { r: red, ..Rgb::new(0, 0, 0) },
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "if-cond block and match-guard struct literal normalise cleanly",
+            [
+                "crates/a/tests/two.rs:1 (fn cond_and_match_b) duplicates crates/a/tests/one.rs:1 (fn cond_and_match_a)",
+            ],
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:
