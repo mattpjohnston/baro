@@ -2107,6 +2107,35 @@ fn desktop_reopen_replaces_stale_status_on_error_and_aligns_ribbon_markers() {
         (ratio - (1.0 / 3.0)).abs() < 0.02,
         "expected marker ratio ~0.333 aligned to frame index, got {ratio}"
     );
+
+    // Long-running span starting before retained history (10_000..=61_000 vs retained 20_000..=62_000)
+    // must draw ONLY the in-window Finish boundary at 61_000 and never a fabricated Start at frame 0.
+    let mut clipped_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    for ts in [20_000_u64, 40_000, 61_000, 62_000] {
+        let mut frame = base.clone();
+        frame.timestamp_ms = ts;
+        clipped_state.push_local_snapshot(frame);
+    }
+    let _ = clipped_state.ingest_task_marker(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("long-job").expect("s"),
+            TaskId::new("t-span").expect("id"),
+            MarkerKind::Start,
+            10_000,
+        )
+        .with_end_timestamp_ms(61_000)
+        .expect("end ts"),
+    );
+    let clipped_ticks = clipped_state.active_view().ribbon.marker_ticks;
+    assert_eq!(clipped_ticks.len(), 1);
+    let only = clipped_ticks.first().expect("end tick");
+    assert_eq!(only.kind, MarkerKind::Finish);
+    assert!(
+        (only.ratio - (2.0 / 3.0)).abs() < 0.02,
+        "expected in-window end tick at ~0.667, got {}",
+        only.ratio
+    );
 }
 
 #[test]

@@ -664,26 +664,21 @@ impl TaskMarkerStore {
     }
 
     fn record_private_tokens_from_malformed_line(&mut self, line: &str) {
-        self.scan_raw_private_fields(line);
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(line)
-        {
-            for key in ["task_id", "producer", "scope"] {
-                if let Some(val) = map.get(key) {
-                    self.record_malformed_field_value(key, val);
-                }
+        if let Some(fields) = parse_all_json_object_private_fields(line) {
+            for (key, val) in fields {
+                self.record_malformed_field_value(&key, &val);
             }
+            return;
         }
-    }
-
-    fn scan_raw_private_fields(&mut self, line: &str) {
-        for key in ["task_id", "producer", "scope"] {
-            let extracted = extract_all_raw_json_fields(line, key);
-            for raw in extracted.scalars {
-                self.record_malformed_scalar(key, &raw);
-            }
-            if extracted.incomplete_or_complex {
-                self.private_tokens_overflowed = true;
-            }
+        // Any corrupt, truncated, or concatenated JSON line mentioning braces or private marker keys
+        // fails closed so unparseable boundaries can never drop a private ID silently.
+        if line.contains('{')
+            || line.contains('}')
+            || line.contains("task_id")
+            || line.contains("producer")
+            || line.contains("scope")
+        {
+            self.private_tokens_overflowed = true;
         }
     }
 
@@ -846,13 +841,14 @@ impl TaskMarkerStore {
                 summary.push_warning(format!("line {}: invalid UTF-8", idx + 1));
                 continue;
             };
-            // Guard against duplicate private keys in valid JSON (e.g. `{"task_id":"a","task_id":"b",...}`),
-            // since serde keeps only the last value during deserialization.
+            // Guard against duplicate or unicode-escaped private keys in valid JSON
+            // (e.g. `{"task_id":"a","task_id":"b",...}`), since serde keeps only the last value.
             if line.matches("\"task_id\"").count() > 1
                 || line.matches("\"producer\"").count() > 1
                 || line.matches("\"scope\"").count() > 1
+                || line.contains("\\u")
             {
-                self.scan_raw_private_fields(line);
+                self.record_private_tokens_from_malformed_line(line);
             }
             match TaskMarker::parse_json_line(line) {
                 Ok(marker) => match self.ingest(marker) {
@@ -1093,81 +1089,37 @@ fn trim_ascii_line(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-#[derive(Default)]
-struct RawFieldScan {
-    scalars: Vec<String>,
-    incomplete_or_complex: bool,
+struct PrivateFieldVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PrivateFieldVisitor {
+    type Value = Vec<(String, serde_json::Value)>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut fields = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if matches!(key.as_str(), "task_id" | "producer" | "scope") {
+                let val = map.next_value::<serde_json::Value>()?;
+                fields.push((key, val));
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(fields)
+    }
 }
 
-fn extract_all_raw_json_fields(line: &str, key: &str) -> RawFieldScan {
-    let needle = format!("\"{key}\"");
-    let mut scan = RawFieldScan::default();
-    let mut search = line;
-    while let Some(pos) = search.find(&needle) {
-        let Some(after_needle) = search.get(pos + needle.len()..) else {
-            scan.incomplete_or_complex = true;
-            break;
-        };
-        let after_key = after_needle.trim_start();
-        let Some(after_colon) = after_key.strip_prefix(':') else {
-            search = after_needle;
-            continue;
-        };
-        let after_ws = after_colon.trim_start();
-        if after_ws.is_empty() {
-            scan.incomplete_or_complex = true;
-            break;
-        }
-        if after_ws.starts_with('"') {
-            let mut escaped = false;
-            let mut closed_at = None;
-            for (idx, ch) in after_ws.char_indices().skip(1) {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    closed_at = Some(idx);
-                    break;
-                }
-            }
-            if let Some(end_idx) = closed_at {
-                match after_ws
-                    .get(..=end_idx)
-                    .and_then(|raw_quoted| serde_json::from_str::<String>(raw_quoted).ok())
-                {
-                    Some(val) => scan.scalars.push(val),
-                    None => scan.incomplete_or_complex = true,
-                }
-                search = after_ws.get(end_idx + 1..).unwrap_or("");
-            } else {
-                scan.incomplete_or_complex = true;
-                break;
-            }
-            continue;
-        }
-        if let Some(rest) = after_ws.strip_prefix("null")
-            && (rest.is_empty() || rest.starts_with([',', '}', ' ', '\t', '\r', '\n']))
-        {
-            search = rest;
-            continue;
-        }
-        let num_end = after_ws
-            .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-            .unwrap_or(after_ws.len());
-        if num_end > 0
-            && let Some(num_tok) = after_ws.get(..num_end)
-            && let Some(delim) = after_ws.get(num_end..).and_then(|r| r.chars().next())
-            && matches!(delim, ',' | '}' | ' ' | '\t' | '\r' | '\n')
-        {
-            scan.scalars.push(num_tok.to_owned());
-            search = after_ws.get(num_end..).unwrap_or("");
-            continue;
-        }
-        scan.incomplete_or_complex = true;
-        search = after_ws.get(1..).unwrap_or("");
-    }
-    scan
+/// Parses a single complete JSON object visiting EVERY duplicate key in order without collapsing.
+/// Returns `None` if `line` is not a single valid JSON object (e.g. truncated, concatenated, or non-object).
+fn parse_all_json_object_private_fields(line: &str) -> Option<Vec<(String, serde_json::Value)>> {
+    let mut de = serde_json::Deserializer::from_str(line);
+    let fields = de.deserialize_map(PrivateFieldVisitor).ok()?;
+    de.end().ok()?;
+    Some(fields)
 }

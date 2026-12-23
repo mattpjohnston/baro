@@ -335,11 +335,21 @@ pub(crate) fn is_safe_scope_label(raw: &str, max_chars: usize) -> bool {
 }
 
 fn is_sensitive_keyword_or_id(lower_part: &str) -> bool {
-    if SENSITIVE_KEYWORDS.contains(&lower_part) || is_keyword_plus_digits(lower_part) {
+    let normalized = lower_part.replace('-', "_");
+    if SENSITIVE_KEYWORDS.contains(&normalized.as_str()) || is_keyword_plus_digits(&normalized) {
         return true;
     }
-    lower_part.split(['_', '-']).any(|seg| {
-        !seg.is_empty() && (SENSITIVE_KEYWORDS.contains(&seg) || is_keyword_plus_digits(seg))
+    let parts: Vec<&str> = normalized.split('_').filter(|s| !s.is_empty()).collect();
+    if parts
+        .iter()
+        .any(|&seg| SENSITIVE_KEYWORDS.contains(&seg) || is_keyword_plus_digits(seg))
+    {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        pair.first()
+            .zip(pair.get(1))
+            .is_some_and(|(&a, &b)| SENSITIVE_KEYWORDS.contains(&format!("{a}_{b}").as_str()))
     })
 }
 
@@ -390,31 +400,46 @@ fn has_windows_drive_path(text: &str) -> bool {
 }
 
 fn has_quoted_sensitive_key(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(open) = rest.find(['"', '\'']) {
-        let Some(quote) = rest.get(open..).and_then(|s| s.chars().next()) else {
-            break;
-        };
-        let Some(after_open) = rest.get(open + quote.len_utf8()..) else {
-            break;
-        };
-        let Some(close) = after_open.find(quote) else {
-            break;
-        };
-        if let Some(inner) = after_open.get(..close)
-            && let Some(after_close) = after_open.get(close + quote.len_utf8()..)
-            && after_close.trim_start().starts_with(':')
-        {
-            let key = inner.trim().to_ascii_lowercase();
-            if !key.is_empty()
-                && key
-                    .split(':')
-                    .any(|seg| !seg.is_empty() && is_sensitive_keyword_or_id(seg))
+    for quote in ['"', '\''] {
+        let mut offset = 0_usize;
+        while let Some(slice) = text.get(offset..) {
+            let Some(rel_open) = slice.find(quote) else {
+                break;
+            };
+            let abs_open = offset.saturating_add(rel_open);
+            // Ignore English contractions like `can't` or `it's` when scanning single-quoted keys.
+            if quote == '\''
+                && abs_open > 0
+                && text
+                    .get(..abs_open)
+                    .and_then(|before| before.chars().next_back())
+                    .is_some_and(|c| c.is_ascii_alphabetic())
             {
-                return true;
+                offset = abs_open.saturating_add(1);
+                continue;
             }
+            let after_open_idx = abs_open.saturating_add(quote.len_utf8());
+            let Some(after_open) = text.get(after_open_idx..) else {
+                break;
+            };
+            let Some(rel_close) = after_open.find(quote) else {
+                break;
+            };
+            if let Some(inner) = after_open.get(..rel_close)
+                && let Some(after_close) = after_open.get(rel_close + quote.len_utf8()..)
+                && after_close.trim_start().starts_with(':')
+            {
+                let key = inner.trim().to_ascii_lowercase();
+                if !key.is_empty()
+                    && key
+                        .split(':')
+                        .any(|seg| !seg.is_empty() && is_sensitive_keyword_or_id(seg))
+                {
+                    return true;
+                }
+            }
+            offset = after_open_idx.saturating_add(rel_close + quote.len_utf8());
         }
-        rest = after_open.get(close + quote.len_utf8()..).unwrap_or("");
     }
     false
 }

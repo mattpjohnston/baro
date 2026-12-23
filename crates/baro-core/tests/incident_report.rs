@@ -2240,10 +2240,11 @@ fn round10_numeric_or_truncated_task_id_and_one_sided_expired_refresh() {
 
 #[test]
 fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood() {
-    // 1. Concatenated, truncated-second, and duplicate-key JSON lines all protect `orchid-17`.
+    // 1. Concatenated, truncated-second, mid-quote concatenated, and duplicate-key JSON lines all protect `orchid-17`.
     for malformed in [
         "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17\"}",
         "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17",
+        "{\"task_id\":\"a{\"task_id\":\"orchid-17\"}",
         "{\"task_id\":\"orchid-17\",\"task_id\":\"b\"}",
         "{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"orchid-17\",\"task_id\":\"b\",\"kind\":\"start\",\"timestamp_ms\":10100}",
     ] {
@@ -2268,10 +2269,13 @@ fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood()
         );
     }
 
-    // 2. Common credential/CLI fragments blocked on build & tampered offline reopen.
+    // 2. Common credential/CLI fragments blocked on build & tampered offline reopen (valid JSON mutation).
     let creds = [
         "{\"password\":\"samplevalue\"}",
         "access_token: samplevalue",
+        "X-API-Key: samplevalue",
+        "{\"api-key\":\"samplevalue\"}",
+        "can't log in: {\"password\":\"samplevalue\"}",
         "mysql -psamplevalue",
         "curl -I",
     ];
@@ -2294,14 +2298,14 @@ fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood()
             MarkerScope::new("ok").expect("s"),
             TaskId::new("cid-ok").expect("id"),
             MarkerKind::Finish,
-            10_400,
+            10_900,
         )
         .with_summary(MarkerText::new("clean stage -3% delta").expect("ok"), true),
     );
     let crep = IncidentReport::from_snapshots(
         &[
             build_healthy_snap(10_000, 10.0, 20.0),
-            build_healthy_snap(10_500, 12.0, 22.0),
+            build_healthy_snap(11_000, 12.0, 22.0),
         ],
         Some(&cred_store),
         ReportBuildOptions::default(),
@@ -2313,10 +2317,22 @@ fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood()
     let cjson = crep.to_json_pretty().expect("cjson");
     assert!(cjson.contains("clean stage -3% delta"));
     for forbidden in creds {
-        let tampered = cjson.replace("clean stage -3% delta", forbidden);
+        let mut tampered: serde_json::Value = serde_json::from_str(&cjson).expect("valid json");
+        let last_idx = crep.task_markers.markers.len().saturating_sub(1);
+        let target_marker = tampered
+            .pointer_mut(&format!("/task_markers/markers/{last_idx}"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("ok marker obj");
+        let _ = target_marker.insert(
+            String::from("approved_summary"),
+            serde_json::Value::String(String::from(forbidden)),
+        );
+        let tampered_str = serde_json::to_string(&tampered).expect("serialize tampered");
+        let err = IncidentReport::from_json_str(&tampered_str)
+            .expect_err("tampered reopen must fail redaction validation");
         assert!(
-            IncidentReport::from_json_str(&tampered).is_err(),
-            "tampered reopen with `{forbidden}` must fail"
+            !matches!(err, baro_core::report::ReportError::Codec(_)),
+            "tampered reopen for `{forbidden}` must fail redaction validation, not JSON syntax: {err}"
         );
     }
 }
@@ -2336,32 +2352,43 @@ fn round11_producer_flood_eviction_tie_breaker_is_deterministic() {
                 10_000,
             ));
         }
-        // Trigger stale eviction at 20_000 (> 5s window), then re-submit prod-00 and prod-63 inside the new window.
+        // Advance strictly past MARKER_FLOOD_WINDOW_MS (10_000 ms -> 20_001 ms) so the tie-breaker
+        // deterministically evicts `prod-00`, then fill all 64 slots at 20_001 ms so a backdated
+        // `prod-00` marker is dropped while an active `prod-63` marker is still tracked.
         let _ = flood.ingest(TaskMarker::new(
             MarkerProducer::new("prod-64").expect("p"),
             MarkerScope::new("s").expect("s"),
             TaskId::new("t-64").expect("id"),
             MarkerKind::Start,
-            20_000,
+            20_001,
         ));
         let st00 = flood.ingest(TaskMarker::new(
             MarkerProducer::new("prod-00").expect("p"),
             MarkerScope::new("s").expect("s"),
             TaskId::new("t-00-late").expect("id"),
             MarkerKind::Fail,
-            20_100,
+            10_500,
         ));
         let st63 = flood.ingest(TaskMarker::new(
             MarkerProducer::new("prod-63").expect("p"),
             MarkerScope::new("s").expect("s"),
             TaskId::new("t-63-late").expect("id"),
             MarkerKind::Fail,
-            20_100,
+            10_500,
         ));
         observed_results.push((st00, st63, flood.dropped_flood_total()));
     }
     assert!(
         observed_results.windows(2).all(|w| w.first() == w.get(1)),
         "equal-timestamp producer flood eviction must be deterministic: {observed_results:?}"
+    );
+    assert_eq!(
+        observed_results.first().copied(),
+        Some((
+            MarkerIngestStatus::DroppedFloodLimit,
+            MarkerIngestStatus::Accepted,
+            1
+        )),
+        "expected deterministic eviction of prod-00 leaving prod-63 tracked"
     );
 }

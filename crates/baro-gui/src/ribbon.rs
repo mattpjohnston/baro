@@ -229,13 +229,35 @@ fn collect_marker_ticks(
         return Vec::new();
     }
 
-    let raw_ticks: Vec<RibbonMarkerTick> = in_range
-        .into_iter()
-        .map(|marker| RibbonMarkerTick {
-            ratio: frame_index_ratio_for_timestamp(history, marker.timestamp_ms),
-            kind: marker.kind,
-        })
-        .collect();
+    // Render only boundaries that actually occurred inside the retained ribbon window `[first_ts, last_ts]`
+    // so long-running tasks that started before retention never fabricate a Start tick at frame 0.
+    let mut raw_ticks: Vec<RibbonMarkerTick> = Vec::with_capacity(in_range.len());
+    for marker in in_range {
+        if marker.timestamp_ms >= first_ts && marker.timestamp_ms <= last_ts {
+            raw_ticks.push(RibbonMarkerTick {
+                ratio: frame_index_ratio_for_timestamp(history, marker.timestamp_ms),
+                kind: marker.kind,
+            });
+        }
+        if let Some(end_ts) = marker.end_timestamp_ms
+            && end_ts >= first_ts
+            && end_ts <= last_ts
+            && end_ts != marker.timestamp_ms
+        {
+            let end_kind = if marker.kind == MarkerKind::Start {
+                MarkerKind::Finish
+            } else {
+                marker.kind
+            };
+            raw_ticks.push(RibbonMarkerTick {
+                ratio: frame_index_ratio_for_timestamp(history, end_ts),
+                kind: end_kind,
+            });
+        }
+    }
+    if raw_ticks.is_empty() {
+        return Vec::new();
+    }
 
     if raw_ticks.len() <= MAX_RIBBON_MARKER_TICKS {
         return raw_ticks;
