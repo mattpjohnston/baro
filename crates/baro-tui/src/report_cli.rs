@@ -1,6 +1,6 @@
 //! Bounded CLI subcommand handlers for `baro report` (`export`, `inspect`, `marker`).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use baro_core::collector::Collector as _;
 use baro_core::hosts::Endpoint;
 use baro_core::markers::{
     MAX_MARKER_INPUT_BYTES, MAX_MARKER_INPUT_LINES, MarkerKind, MarkerProducer, MarkerScope,
-    MarkerText, TaskId, TaskMarker, TaskMarkerStore,
+    MarkerText, TaskId, TaskMarker, TaskMarkerStore, open_regular_file_for_append,
 };
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, load_incident_report_file,
@@ -19,8 +19,7 @@ use baro_core::report::{
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{Lens, SystemSnapshot};
 use barod::client::{
-    default_hosts_registry_path, fetch_backfill_snapshots, load_host_registry,
-    resolve_target_endpoints,
+    default_hosts_registry_path, fetch_backfill_batch, load_host_registry, resolve_target_endpoints,
 };
 use barod::server::{default_socket_path, default_tcp_addr};
 
@@ -72,6 +71,14 @@ pub fn run_report_export(
         Some(raw) => HostAlias::new(raw)?,
         None => HostAlias::default_alias(),
     };
+
+    if let (Some(markers_path), Some(output_path)) = (&args.markers, &args.output)
+        && paths_refer_to_same_file(markers_path, output_path)
+    {
+        return Err(
+            "refusing to overwrite --markers input file with --output incident report".into(),
+        );
+    }
 
     let marker_store = match &args.markers {
         Some(path) => {
@@ -174,47 +181,31 @@ pub fn run_report_marker(
 }
 
 fn append_bounded_marker_line(path: &Path, line: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to append task marker through a symlink".into());
-        }
-        if !meta.file_type().is_file() {
-            return Err("marker destination must be a regular file".into());
-        }
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut opts = OpenOptions::new();
-    let _ = opts.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|_| "unable to open task marker destination")?;
-
-    // Verify opened handle is a regular file and serialize concurrent appends via an OS file lock.
-    let open_meta = file
-        .metadata()
-        .map_err(|_| "unable to verify task marker destination")?;
-    if !open_meta.file_type().is_file() {
-        return Err("marker destination handle is not a regular file".into());
-    }
+    let mut file = open_regular_file_for_append(path)
+        .map_err(|_| "unable to open task marker destination safely")?;
     file.lock()
         .map_err(|_| "unable to lock task marker file for append")?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = file
+        let meta = file
             .metadata()
-            .map_or(0o600, |m| m.permissions().mode() & 0o777);
+            .map_err(|_| "unable to inspect task marker file permissions")?;
+        let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(
+                    |_| "refusing to append task marker: unable to enforce owner-only permissions",
+                )?;
+            let verified = file
+                .metadata()
+                .map_err(|_| "unable to verify hardened task marker permissions")?;
+            if (verified.permissions().mode() & 0o077) != 0 {
+                return Err(
+                    "refusing to append task marker to a file readable by other users".into(),
+                );
+            }
         }
     }
 
@@ -290,13 +281,12 @@ fn collect_report_snapshots(
             .map_err(|_| "unable to load host registry")?;
         let (_, endpoints) = resolve_target_endpoints(target, &registry)
             .map_err(|_| "unable to resolve requested host target; verify --host or use --demo")?;
-        let history = fetch_backfill_snapshots(&endpoints, None)
+        let batch = fetch_backfill_batch(&endpoints, None)
             .map_err(|_| "unable to fetch retained history from requested host target")?;
-        let count = history.len();
         return Ok(CollectedReportInput {
-            snapshots: history,
+            snapshots: batch.frames,
             source_kind: ReplaySourceKind::LiveDaemon,
-            capacity_hint: count,
+            capacity_hint: batch.history_capacity,
         });
     }
 
@@ -308,14 +298,13 @@ fn collect_report_snapshots(
         Endpoint::parse(&format!("tcp://{}", default_tcp_addr()))?
     };
 
-    if let Ok(history) = fetch_backfill_snapshots(&[local_endpoint], None)
-        && !history.is_empty()
+    if let Ok(batch) = fetch_backfill_batch(&[local_endpoint], None)
+        && !batch.frames.is_empty()
     {
-        let count = history.len();
         return Ok(CollectedReportInput {
-            snapshots: history,
+            snapshots: batch.frames,
             source_kind: ReplaySourceKind::LiveDaemon,
-            capacity_hint: count,
+            capacity_hint: batch.history_capacity,
         });
     }
 
@@ -323,14 +312,56 @@ fn collect_report_snapshots(
         return Err("could not read retained history from requested local barod socket".into());
     }
 
-    // Fallback when no local barod is running: capture two short live samples cleanly.
+    // Fallback when no local barod is running: discard the priming counter sample,
+    // then collect two genuine post-priming delta samples so baseline is never a manufactured 0%.
     let mut native = NativeCollector::new();
+    let _ = native.collect()?;
+    std::thread::sleep(Duration::from_millis(120));
     let first = native.collect()?;
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(120));
     let second = native.collect()?;
     Ok(CollectedReportInput {
         snapshots: vec![first, second],
         source_kind: ReplaySourceKind::LocalCollector,
         capacity_hint: 2,
     })
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    if let (Some(fa), Some(fb)) = (a.file_name(), b.file_name())
+        && fa == fb
+    {
+        let pa = a
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pb = b
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let (Ok(cpa), Ok(cpb)) = (fs::canonicalize(pa), fs::canonicalize(pb))
+            && cpa == cpb
+        {
+            return true;
+        }
+    }
+    false
 }

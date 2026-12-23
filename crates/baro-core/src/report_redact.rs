@@ -1,7 +1,12 @@
-//! Strict default redaction and full-schema validation shared by report generation and offline reopen.
+//! Strict default redaction, safe non-following file opens, and full-schema validation
+//! shared by report generation, marker parsing, and offline reopen.
 
 use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::net::IpAddr;
+use std::path::Path;
+
+use serde_json::error::Category;
 
 use crate::report::{
     IncidentMeasurements, IncidentReport, MAX_REPORT_GAPS, MAX_REPORT_MARKERS,
@@ -17,8 +22,37 @@ const MAX_TEXT_FIELD_CHARS: usize = 256;
 const MAX_PRODUCER_ALIAS_CHARS: usize = 48;
 const MAX_SCOPE_ALIAS_CHARS: usize = 64;
 
-const ALLOWED_UNITS: &[&str] = &[
-    "%", "ms", "MiB", "MiB/s", "W", "degC", "fps", "count", "count/s",
+const CANONICAL_UNAVAILABLE_SENSORS: &[&str] = &[
+    "all_telemetry",
+    "cpu.psi",
+    "cpu.irq_psi",
+    "cpu.temp_c",
+    "cpu.power_w",
+    "memory.psi",
+    "storage.psi",
+    "gpu",
+    "gpu.power_w",
+    "gpu.power_w_partial",
+    "gpu.temp_c",
+    "gpu.temp_c_partial",
+    "power.total_w_partial",
+    "frame_pacing",
+];
+
+const CANONICAL_DELTAS: &[(&str, &str)] = &[
+    ("cpu.total", "%"),
+    ("cpu.irq_psi_full10", "%"),
+    ("memory.used", "%"),
+    ("memory.pressure", "%"),
+    ("storage.busy", "%"),
+    ("storage.await", "ms"),
+    ("storage.read_rate", "MiB/s"),
+    ("storage.psi_some10", "%"),
+    ("network.drops_rate", "count/s"),
+    ("gpu.max_busy", "%"),
+    ("frame.frametime", "ms"),
+    ("power.total", "W"),
+    ("power.gpu_total", "W"),
 ];
 
 const SENSITIVE_KEYWORDS: &[&str] = &[
@@ -27,6 +61,8 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
     "uid",
     "gid",
     "tid",
+    "sid",
+    "ssn",
     "uuid",
     "token",
     "secret",
@@ -37,6 +73,11 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
     "bearer",
     "authorization",
     "session",
+    "user",
+    "account",
+    "acct",
+    "cookie",
+    "jwt",
 ];
 
 const SENSITIVE_DOT_SUFFIXES: &[&str] = &[
@@ -49,20 +90,184 @@ const SECRET_PREFIXES: &[&str] = &[
     "sk-", "ghp_", "gho_", "ghs_", "ghu_", "xoxb-", "xoxp-", "akia", "aws_",
 ];
 
-/// Conservative host alias check: ASCII `[A-Za-z0-9][A-Za-z0-9_-]{0,47}` only.
-/// Structurally excludes whitespace, IPv4/IPv6, FQDNs, file extensions, paths, URIs, and credentials.
+/// Converts untrusted `serde_json` decoder errors into sanitized category + location diagnostics
+/// so unknown field names, private paths, or secret enum values are never echoed to stderr/UI.
+pub(crate) fn sanitize_json_error(err: &serde_json::Error) -> String {
+    let line = err.line();
+    let col = err.column();
+    match err.classify() {
+        Category::Io => String::from("JSON input I/O error"),
+        Category::Syntax => format!("malformed JSON syntax at line {line}, column {col}"),
+        Category::Data => {
+            format!("invalid JSON schema or field value at line {line}, column {col}")
+        }
+        Category::Eof => format!("unexpected end of JSON input at line {line}, column {col}"),
+    }
+}
+
+/// Applies platform-safe no-follow and non-blocking open flags without `unsafe` or `libc`.
+pub(crate) fn apply_no_follow_nonblock_flags(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.custom_flags(unix_no_follow_nonblock_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents transparently following symlinks on open.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let _ = opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
+#[cfg(unix)]
+const fn unix_no_follow_nonblock_flags() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000 | 0x0800
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x20000 | 0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000 | 0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0x20000 | 0x0800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Opens an existing regular file read-only without following symlinks or blocking on FIFOs.
+pub(crate) fn open_regular_file_readonly(path: &Path) -> Result<(File, u64), &'static str> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|_| "unable to inspect file metadata")?;
+    if pre_meta.file_type().is_symlink() {
+        return Err("refusing to read through a symlink");
+    }
+    if !pre_meta.file_type().is_file() {
+        return Err("path must point to a regular file");
+    }
+
+    let mut opts = OpenOptions::new();
+    let _ = opts.read(true);
+    apply_no_follow_nonblock_flags(&mut opts);
+    let file = opts.open(path).map_err(|_| "unable to open regular file")?;
+
+    let handle_meta = file
+        .metadata()
+        .map_err(|_| "unable to verify file handle")?;
+    if handle_meta.file_type().is_symlink() || !handle_meta.file_type().is_file() {
+        return Err("opened handle is not a regular file");
+    }
+    Ok((file, handle_meta.len()))
+}
+
+/// Opens or creates a private (`0o600` on Unix) regular file read-write without following symlinks
+/// or blocking on FIFOs.
+pub(crate) fn open_regular_file_rw_create(path: &Path) -> Result<File, &'static str> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to open destination through a symlink");
+        }
+        if !meta.file_type().is_file() {
+            return Err("destination must be a regular file");
+        }
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|_| "unable to create parent directory")?;
+    }
+
+    let mut opts = OpenOptions::new();
+    let _ = opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.mode(0o600);
+    }
+    apply_no_follow_nonblock_flags(&mut opts);
+
+    let file = opts
+        .open(path)
+        .map_err(|_| "unable to open destination file safely")?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|_| "unable to verify destination handle")?;
+    if handle_meta.file_type().is_symlink() || !handle_meta.file_type().is_file() {
+        return Err("destination handle is not a regular file");
+    }
+    Ok(file)
+}
+
+/// Conservative host alias check: ASCII `[A-Za-z0-9][A-Za-z0-9_-]{0,47}` only, and never a UUID,
+/// credential prefix, opaque hex/token ID, bare 4+ digit number, or sensitive ID keyword (`pid424242`).
 pub(crate) fn is_safe_host_alias(trimmed: &str, max_chars: usize) -> bool {
     let mut chars = trimmed.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    if !first.is_ascii_alphanumeric() {
+    if !first.is_ascii_alphanumeric() || trimmed.len() > max_chars {
         return false;
     }
-    if trimmed.len() > max_chars {
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    let lower = trimmed.to_ascii_lowercase();
+    if has_secret_prefix(&lower) || is_opaque_id_token(trimmed) {
+        return false;
+    }
+    if trimmed.len() >= 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !lower.split(['-', '_']).any(is_sensitive_keyword_or_id)
 }
 
 /// Strict check for short unredacted identifier labels (producers, single scope tokens).
@@ -71,20 +276,7 @@ pub(crate) fn is_safe_identifier_label(raw: &str, max_chars: usize) -> bool {
     if trimmed.is_empty() || trimmed.len() > max_chars || trimmed != raw {
         return false;
     }
-    if !is_safe_host_alias(trimmed, max_chars) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if has_secret_prefix(&lower) || is_opaque_id_token(trimmed) {
-        return false;
-    }
-    // Reject tokens that look like bare private ID keywords or `pid1234` / `uid1000`.
-    for part in lower.split(['-', '_']) {
-        if SENSITIVE_KEYWORDS.contains(&part) {
-            return false;
-        }
-    }
-    !(trimmed.len() >= 4 && trimmed.bytes().all(|b| b.is_ascii_digit()))
+    is_safe_host_alias(trimmed, max_chars)
 }
 
 /// Strict check for unredacted scope labels (short ASCII words with spaces, `-`, `_`, zero paths/IDs/flags).
@@ -112,8 +304,23 @@ pub(crate) fn is_safe_scope_label(raw: &str, max_chars: usize) -> bool {
     saw_token
 }
 
+fn is_sensitive_keyword_or_id(lower_part: &str) -> bool {
+    if SENSITIVE_KEYWORDS.contains(&lower_part) {
+        return true;
+    }
+    for &kw in SENSITIVE_KEYWORDS {
+        if let Some(rest) = lower_part.strip_prefix(kw)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
-/// private IDs (`pid=`, UUIDs, secret tokens), and command-line flags (`--flag`, `-p val`).
+/// private IDs (`pid=`, `pid424242`, UUIDs, secret tokens), and command-line flags (`--flag`, `-p val`).
 pub(crate) fn contains_private_or_cmdline_token(text: &str) -> bool {
     if text.chars().any(char::is_control) {
         return true;
@@ -141,20 +348,7 @@ fn has_forbidden_substring(text: &str) -> bool {
         || lower.contains("\\\\")
         || text.contains('\\')
         || text.contains('@')
-        || contains_assignment_equals(text)
-}
-
-fn contains_assignment_equals(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b'=' {
-            continue;
-        }
-        // Reject every `=` in stored report strings (use `to` instead of `..=` in prose).
-        let _ = idx;
-        return true;
-    }
-    false
+        || text.contains('=')
 }
 
 fn has_windows_drive_path(text: &str) -> bool {
@@ -195,7 +389,7 @@ fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
         }
         let lower = trimmed.to_ascii_lowercase();
         if let Some((prefix, _rest)) = lower.split_once(':')
-            && SENSITIVE_KEYWORDS.contains(&prefix)
+            && is_sensitive_keyword_or_id(prefix)
         {
             return true;
         }
@@ -237,11 +431,23 @@ fn is_sensitive_token(tok: &str) -> bool {
     if has_secret_prefix(&lower) || is_opaque_id_token(tok) || is_ip_or_hostport(tok) {
         return true;
     }
+    if lower.split(['-', '_']).any(is_keyword_plus_digits) {
+        return true;
+    }
     if tok.contains('/') && !is_allowed_slash_token(tok) {
         return true;
     }
-    if is_hostname_or_filename_token(&lower) {
-        return true;
+    is_hostname_or_filename_token(&lower)
+}
+
+fn is_keyword_plus_digits(lower_part: &str) -> bool {
+    for &kw in SENSITIVE_KEYWORDS {
+        if let Some(rest) = lower_part.strip_prefix(kw)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
     }
     false
 }
@@ -273,7 +479,6 @@ fn is_allowed_slash_token(tok: &str) -> bool {
     {
         return true;
     }
-    // Allow simple numeric fractions like `12/900` or `0/16` (no letters/paths).
     if let Some((a, b)) = tok.split_once('/')
         && !b.contains('/')
         && !a.is_empty()
@@ -286,27 +491,23 @@ fn is_allowed_slash_token(tok: &str) -> bool {
     false
 }
 
+fn is_canonical_dotted_identifier(lower: &str) -> bool {
+    lower == REPORT_SCHEMA_ID
+        || CANONICAL_UNAVAILABLE_SENSORS.contains(&lower)
+        || CANONICAL_DELTAS.iter().any(|&(metric, _)| metric == lower)
+}
+
 fn is_hostname_or_filename_token(lower: &str) -> bool {
     if !lower.contains('.') {
         return false;
     }
-    // Ignore pure numbers/semvers like `12.5` or `0.1.0`.
     if lower
         .bytes()
         .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'%' | b'+' | b'-'))
     {
         return false;
     }
-    // Ignore canonical Baro schema ID and metric identifiers.
-    if lower == REPORT_SCHEMA_ID
-        || lower.starts_with("cpu.")
-        || lower.starts_with("memory.")
-        || lower.starts_with("gpu.")
-        || lower.starts_with("storage.")
-        || lower.starts_with("network.")
-        || lower.starts_with("frame.")
-        || lower.starts_with("power.")
-    {
+    if is_canonical_dotted_identifier(lower) {
         return false;
     }
     if let Some((head, tail)) = lower.rsplit_once('.')
@@ -315,7 +516,6 @@ fn is_hostname_or_filename_token(lower: &str) -> bool {
     {
         return true;
     }
-    // Reject multi-dot hostname-like labels (`a.b.c` with alphabetic segments).
     let dot_parts: Vec<&str> = lower.split('.').collect();
     dot_parts.len() >= 3
         && dot_parts.iter().all(|seg| {
@@ -333,7 +533,6 @@ fn has_secret_prefix(lower: &str) -> bool {
 }
 
 fn is_opaque_id_token(tok: &str) -> bool {
-    // Standard 36-char UUID (`8-4-4-4-12` hex).
     if tok.len() == 36 {
         let bytes = tok.as_bytes();
         let dashes = bytes.get(8) == Some(&b'-')
@@ -349,7 +548,6 @@ fn is_opaque_id_token(tok: &str) -> bool {
             return true;
         }
     }
-    // Long uninterrupted hex string (>= 16 hex chars) or mixed alnum secret token (>= 20 chars).
     if tok.len() >= 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
@@ -494,14 +692,9 @@ fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportErr
     )?;
 
     for sensor in &report.coverage.unavailable_sensors {
-        if sensor.is_empty()
-            || sensor.len() > 48
-            || !sensor
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
-        {
+        if !CANONICAL_UNAVAILABLE_SENSORS.contains(&sensor.as_str()) {
             return Err(ReportError::InvalidData(String::from(
-                "invalid unavailable_sensors entry",
+                "unavailable_sensors contains non-canonical entry",
             )));
         }
     }
@@ -524,19 +717,16 @@ fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportErr
 
 fn validate_measurements_and_deltas(report: &IncidentReport) -> Result<(), ReportError> {
     for delta in &report.deltas {
-        if delta.metric.is_empty()
-            || delta.metric.len() > 48
-            || !delta
-                .metric
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
-            || !ALLOWED_UNITS.contains(&delta.unit.as_str())
+        let canonical = CANONICAL_DELTAS
+            .iter()
+            .any(|&(metric, unit)| metric == delta.metric && unit == delta.unit);
+        if !canonical
             || !delta.target.is_finite()
             || delta.baseline.is_some_and(|v| !v.is_finite())
             || delta.delta.is_some_and(|v| !v.is_finite())
         {
             return Err(ReportError::InvalidData(String::from(
-                "invalid metric delta field",
+                "invalid metric delta field or unit",
             )));
         }
     }
@@ -570,61 +760,62 @@ fn validate_measurements(m: &IncidentMeasurements) -> Result<(), ReportError> {
     if let Some(detail) = &m.anomaly_detail {
         validate_safe_text(detail, 200, "measurements.anomaly_detail")?;
     }
-    let required: [&MeasuredValue; 15] = [
-        &m.cpu_total,
-        &m.cpu_run_queue,
-        &m.memory_used,
-        &m.memory_available,
-        &m.memory_total,
-        &m.memory_active_anon,
-        &m.memory_cache,
-        &m.memory_swap_used,
-        &m.memory_pressure,
-        &m.storage_read_rate,
-        &m.storage_write_rate,
-        &m.storage_busy,
-        &m.storage_await,
-        &m.network_recv_rate,
-        &m.network_send_rate,
+    let required: [(&MeasuredValue, &str); 17] = [
+        (&m.cpu_total, "%"),
+        (&m.cpu_run_queue, "count"),
+        (&m.memory_used, "%"),
+        (&m.memory_available, "MiB"),
+        (&m.memory_total, "MiB"),
+        (&m.memory_active_anon, "MiB"),
+        (&m.memory_cache, "MiB"),
+        (&m.memory_swap_used, "MiB"),
+        (&m.memory_pressure, "%"),
+        (&m.storage_read_rate, "MiB/s"),
+        (&m.storage_write_rate, "MiB/s"),
+        (&m.storage_busy, "%"),
+        (&m.storage_await, "ms"),
+        (&m.network_recv_rate, "MiB/s"),
+        (&m.network_send_rate, "MiB/s"),
+        (&m.network_drops_rate, "count/s"),
+        (&m.network_errs_rate, "count/s"),
     ];
-    for mv in required {
-        validate_measured_value(mv)?;
+    for (mv, expected_unit) in required {
+        validate_measured_unit(mv, expected_unit)?;
     }
-    validate_measured_value(&m.network_drops_rate)?;
-    validate_measured_value(&m.network_errs_rate)?;
 
-    let optional: [Option<&MeasuredValue>; 20] = [
-        m.cpu_psi_some10.as_ref(),
-        m.cpu_psi_full10.as_ref(),
-        m.cpu_irq_psi_some10.as_ref(),
-        m.cpu_irq_psi_full10.as_ref(),
-        m.cpu_temp.as_ref(),
-        m.cpu_power.as_ref(),
-        m.memory_psi_some10.as_ref(),
-        m.memory_psi_full10.as_ref(),
-        m.gpu_max_busy.as_ref(),
-        m.gpu_total_vram_used.as_ref(),
-        m.gpu_total_vram_total.as_ref(),
-        m.gpu_max_temp.as_ref(),
-        m.gpu_total_power.as_ref(),
-        m.storage_psi_some10.as_ref(),
-        m.storage_psi_full10.as_ref(),
-        m.frame_frametime.as_ref(),
-        m.frame_gpu_busy.as_ref(),
-        m.frame_one_pct_low.as_ref(),
-        m.total_power.as_ref(),
-        None,
+    let optional: [(Option<&MeasuredValue>, &str); 19] = [
+        (m.cpu_psi_some10.as_ref(), "%"),
+        (m.cpu_psi_full10.as_ref(), "%"),
+        (m.cpu_irq_psi_some10.as_ref(), "%"),
+        (m.cpu_irq_psi_full10.as_ref(), "%"),
+        (m.cpu_temp.as_ref(), "degC"),
+        (m.cpu_power.as_ref(), "W"),
+        (m.memory_psi_some10.as_ref(), "%"),
+        (m.memory_psi_full10.as_ref(), "%"),
+        (m.gpu_max_busy.as_ref(), "%"),
+        (m.gpu_total_vram_used.as_ref(), "MiB"),
+        (m.gpu_total_vram_total.as_ref(), "MiB"),
+        (m.gpu_max_temp.as_ref(), "degC"),
+        (m.gpu_total_power.as_ref(), "W"),
+        (m.storage_psi_some10.as_ref(), "%"),
+        (m.storage_psi_full10.as_ref(), "%"),
+        (m.frame_frametime.as_ref(), "ms"),
+        (m.frame_gpu_busy.as_ref(), "ms"),
+        (m.frame_one_pct_low.as_ref(), "fps"),
+        (m.total_power.as_ref(), "W"),
     ];
-    for mv in optional.into_iter().flatten() {
-        validate_measured_value(mv)?;
+    for (maybe_mv, expected_unit) in optional {
+        if let Some(mv) = maybe_mv {
+            validate_measured_unit(mv, expected_unit)?;
+        }
     }
     Ok(())
 }
 
-fn validate_measured_value(mv: &MeasuredValue) -> Result<(), ReportError> {
-    if !mv.value.is_finite() || !ALLOWED_UNITS.contains(&mv.unit.as_str()) {
+fn validate_measured_unit(mv: &MeasuredValue, expected_unit: &str) -> Result<(), ReportError> {
+    if !mv.value.is_finite() || mv.unit != expected_unit {
         return Err(ReportError::InvalidData(String::from(
-            "invalid measurement value or unit",
+            "invalid measurement value or mismatched unit",
         )));
     }
     Ok(())
@@ -653,10 +844,10 @@ fn validate_workloads_and_markers(report: &IncidentReport) -> Result<(), ReportE
             )));
         }
         validate_safe_text(&wl.note, MAX_TEXT_FIELD_CHARS, "workload.note")?;
-        validate_measured_value(&wl.cpu)?;
-        validate_measured_value(&wl.rss)?;
-        validate_measured_value(&wl.vram)?;
-        validate_measured_value(&wl.io_rate)?;
+        validate_measured_unit(&wl.cpu, "%")?;
+        validate_measured_unit(&wl.rss, "MiB")?;
+        validate_measured_unit(&wl.vram, "MiB")?;
+        validate_measured_unit(&wl.io_rate, "MiB/s")?;
         let deltas_finite = wl.cpu_delta_pp.is_none_or(f64::is_finite)
             && wl.rss_delta_mib.is_none_or(f64::is_finite)
             && wl.vram_delta_mib.is_none_or(f64::is_finite)
@@ -666,6 +857,11 @@ fn validate_workloads_and_markers(report: &IncidentReport) -> Result<(), ReportE
                 "non-finite workload delta",
             )));
         }
+    }
+    if !report.task_markers.markers.is_empty() && !report.task_markers.present {
+        return Err(ReportError::InvalidData(String::from(
+            "task_markers.present must be true when markers are non-empty",
+        )));
     }
     validate_task_markers(&report.task_markers.markers)
 }
@@ -679,9 +875,19 @@ fn validate_task_markers(markers: &[RedactedTaskMarker]) -> Result<(), ReportErr
                 "task marker end_timestamp_ms precedes timestamp_ms",
             )));
         }
+        if mk.producer_redacted && !is_prefixed_numeric_alias(&mk.producer, "producer-") {
+            return Err(ReportError::InvalidData(String::from(
+                "redacted producer must use producer-N alias",
+            )));
+        }
         if !is_safe_identifier_label(&mk.producer, MAX_PRODUCER_ALIAS_CHARS) {
             return Err(ReportError::InvalidData(String::from(
                 "task marker producer failed strict redaction check",
+            )));
+        }
+        if mk.scope_redacted && !is_prefixed_numeric_alias(&mk.scope, "scope-") {
+            return Err(ReportError::InvalidData(String::from(
+                "redacted scope must use scope-N alias",
             )));
         }
         if !is_safe_scope_label(&mk.scope, MAX_SCOPE_ALIAS_CHARS) {
@@ -692,6 +898,11 @@ fn validate_task_markers(markers: &[RedactedTaskMarker]) -> Result<(), ReportErr
         if !is_prefixed_numeric_alias(&mk.task_alias, "task-") {
             return Err(ReportError::InvalidData(String::from(
                 "task_alias must use redacted task-N format",
+            )));
+        }
+        if mk.text_redacted && mk.approved_summary.is_some() {
+            return Err(ReportError::InvalidData(String::from(
+                "task marker cannot retain approved_summary when text_redacted is true",
             )));
         }
         if let Some(summary) = &mk.approved_summary {

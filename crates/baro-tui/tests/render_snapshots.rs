@@ -959,4 +959,21 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
         empty_state.handle_key(key_press(KeyCode::Esc)),
         LoopAction::Quit
     );
+
+    // Failed TUI export (`x`) into an invalid/unwritable file-as-dir path sets a clear failure status.
+    let blocker =
+        std::env::temp_dir().join(format!("baro-tui-export-blocker-{}", std::process::id()));
+    let _ = std::fs::write(&blocker, "not-a-dir");
+    state.set_report_export_dir(blocker.clone());
+    let _ = state.handle_key(key_press(KeyCode::Char('r')));
+    let _ = state.handle_key(key_press(KeyCode::Char('x')));
+    assert!(
+        state
+            .report_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Export failed")),
+        "failed TUI export must update report_status, got {:?}",
+        state.report_status
+    );
+    let _ = std::fs::remove_file(&blocker);
 }

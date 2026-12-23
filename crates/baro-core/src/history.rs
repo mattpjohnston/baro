@@ -492,7 +492,7 @@ pub fn snapshot_pressure_score(s: &SystemSnapshot) -> f32 {
         p.primary_some().value() + p.full_avg10.value() * 2.0
     });
     let irq_psi = s.cpu.irq_psi.map_or(0.0, |p| {
-        p.primary_some().value() + p.full_avg10.value() * 2.0
+        p.some_avg10.map_or(0.0, crate::types::Percent::value) + p.full_avg10.value() * 2.0
     });
     let mem_psi = s.memory.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0

@@ -1064,9 +1064,8 @@ impl BaroGuiView {
     }
 
     fn toggle_palette_view(&mut self) {
-        if !self.state.palette_open {
-            self.state.close_report_preview();
-        }
+        // Preserve any open/reopened report document across Command Palette invocation
+        // so report actions (`Copy JSON`, `Export`) act on the exact displayed report.
         self.state.apply_action(GuiAction::TogglePalette);
         self.reset_palette_scroll();
     }
@@ -1335,7 +1334,7 @@ impl BaroGuiView {
             ));
         }
 
-        if self.state.is_report_modal_open() {
+        if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 self.state.report_preview(),
                 self.state.is_report_reopened(),
@@ -3063,6 +3062,17 @@ impl BaroGuiView {
             .gap_3()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.close_palette_view();
+                if !matches!(
+                    action,
+                    GuiAction::OpenReportPreview
+                        | GuiAction::CloseReportPreview
+                        | GuiAction::CopyReportJson
+                        | GuiAction::CopyReportSummary
+                        | GuiAction::ExportReport
+                        | GuiAction::ReopenReport
+                ) {
+                    this.state.close_report_preview();
+                }
                 this.dispatch_gui_action(action, window, cx);
                 cx.notify();
             }))

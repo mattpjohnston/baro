@@ -12,7 +12,7 @@ use baro_core::markers::TaskMarkerStore;
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
     default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
-    neutral_report_export_path, save_incident_report_file,
+    save_incident_report_unique_in_dir,
 };
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{
@@ -54,6 +54,8 @@ pub enum PlaybackMode {
 struct PeerSlot {
     label: HostId,
     status: PeerStatus,
+    source_kind: Option<ReplaySourceKind>,
+    reported_capacity: Option<usize>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
@@ -70,6 +72,8 @@ impl PeerSlot {
         Self {
             label,
             status,
+            source_kind: None,
+            reported_capacity: None,
             history: HistoryStore::new(cap),
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
@@ -371,11 +375,19 @@ impl AppState {
             .report_export_dir
             .clone()
             .unwrap_or_else(default_reports_dir);
-        let path = neutral_report_export_path(&dir, &report);
-        let bytes = save_incident_report_file(&path, &report)?;
-        self.last_exported_report_path = Some(path.clone());
-        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
-        Ok(path)
+        match save_incident_report_unique_in_dir(&dir, &report) {
+            Ok((path, bytes)) => {
+                self.last_exported_report_path = Some(path.clone());
+                self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
+                Ok(path)
+            }
+            Err(err) => {
+                self.report_status = Some(String::from(
+                    "Export failed — check local report directory permissions",
+                ));
+                Err(err)
+            }
+        }
     }
 
     /// Reopens the latest saved local incident report offline without mutating live buffers.
@@ -416,12 +428,19 @@ impl AppState {
     fn refresh_report_preview(&mut self) {
         let host_alias = HostAlias::new(format!("host-{}", self.active_host.saturating_add(1)))
             .unwrap_or_else(|_| HostAlias::default_alias());
+        let active_slot = self.peers.get(self.active_host);
+        let source_kind = active_slot
+            .and_then(|slot| slot.source_kind)
+            .unwrap_or(self.report_source_kind);
+        let history_capacity_frames = active_slot
+            .and_then(|slot| slot.reported_capacity)
+            .unwrap_or_else(|| self.history.capacity());
         let options = ReportBuildOptions {
             host_alias,
             requested_lens: self.lens,
             target_ms: self.scrub_timestamp_ms(),
-            source_kind: self.report_source_kind,
-            history_capacity_frames: self.history.capacity(),
+            source_kind,
+            history_capacity_frames,
             ..ReportBuildOptions::default()
         };
         if let Ok(report) =
@@ -545,6 +564,16 @@ impl AppState {
             }
             PeerUpdate::Status { host_idx, status } => {
                 self.set_peer_status(host_idx, status);
+            }
+            PeerUpdate::Provenance {
+                host_idx,
+                source_kind,
+                history_capacity,
+            } => {
+                if let Some(slot) = self.peers.get_mut(host_idx) {
+                    slot.source_kind = Some(source_kind);
+                    slot.reported_capacity = history_capacity;
+                }
             }
         }
     }

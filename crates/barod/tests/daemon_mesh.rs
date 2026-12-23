@@ -197,7 +197,7 @@ fn multi_host_manager_streams_backfill_and_live_ticks_from_multiple_daemons() {
                     let _ = got_tick.insert(host_idx);
                     seen_frames.push((host_idx, *snapshot));
                 }
-                PeerUpdate::Status { .. } => {}
+                PeerUpdate::Status { .. } | PeerUpdate::Provenance { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(20));

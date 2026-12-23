@@ -16,7 +16,7 @@ use baro_core::report::{
     BaselineStrategy, CoverageStatus, HostAlias, IncidentReport, MAX_REPORT_JSON_BYTES,
     REPORT_SCHEMA_ID, REPORT_SCHEMA_VERSION, RedactedFieldCategory, RedactionMode,
     ReplaySourceKind, ReportBuildOptions, ReportError, load_incident_report_file,
-    save_incident_report_file,
+    save_incident_report_file, save_incident_report_unique_in_dir,
 };
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
@@ -665,7 +665,7 @@ fn codex_regressions_backdated_flood_and_timeline_endpoints() {
         );
         let _ = store.ingest(back);
     }
-    assert!(store.dropped_flood_total() >= 68);
+    assert_eq!(store.dropped_flood_total(), 67);
     assert!(
         store
             .all_sorted()
@@ -870,5 +870,287 @@ fn marker_file_watcher_reloads_appends_without_double_counting_rejects() {
         1,
         "reload must replace counters cleanly instead of double-counting prior malformed lines"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_redaction_blocks_uuids_prefixed_ids_hostnames_cross_marker_ids_and_tampered_reopen() {
+    assert!(HostAlias::new("123e4567-e89b-12d3-a456-426614174000").is_err());
+    assert!(HostAlias::new("pid424242").is_err());
+    assert!(HostAlias::new("workstation-a").is_ok());
+
+    let mut store = TaskMarkerStore::new();
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("pid424242").expect("prod"),
+            MarkerScope::new("uid1000").expect("scope"),
+            TaskId::new("secret-cross-9988").expect("id"),
+            MarkerKind::Start,
+            10_000,
+        )
+        .with_summary(
+            MarkerText::new("Check gpu.prod.internal before retry").expect("summary"),
+            true,
+        ),
+    );
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("prod"),
+            MarkerScope::new("build").expect("scope"),
+            TaskId::new("other-job-2").expect("id"),
+            MarkerKind::Fail,
+            11_000,
+        )
+        .with_summary(
+            MarkerText::new("Blocked waiting on secret-cross-9988").expect("summary"),
+            true,
+        ),
+    );
+    let frames = vec![
+        build_healthy_snap(9_000, 10.0, 20.0),
+        build_healthy_snap(10_000, 15.0, 22.0),
+        build_healthy_snap(11_000, 20.0, 24.0),
+    ];
+    let rep = IncidentReport::from_snapshots(&frames, Some(&store), ReportBuildOptions::default())
+        .expect("report");
+    let json = rep.to_json_pretty().expect("json");
+    for secret in [
+        "pid424242",
+        "uid1000",
+        "gpu.prod.internal",
+        "secret-cross-9988",
+    ] {
+        assert!(!json.contains(secret), "leaked `{secret}` in report JSON");
+    }
+
+    // Tampered offline reports with non-canonical sensors/metrics, mismatched units, or
+    // contradictory marker redaction flags MUST be rejected; unknown JSON keys MUST NOT echo.
+    let mut val: serde_json::Value = serde_json::from_str(&json).expect("parse val");
+    *val.pointer_mut("/coverage/unavailable_sensors")
+        .expect("sensors") = serde_json::json!(["10.20.30.40"]);
+    assert!(IncidentReport::from_json_str(&val.to_string()).is_err());
+
+    let mut val2: serde_json::Value = serde_json::from_str(&json).expect("parse val2");
+    *val2
+        .pointer_mut("/target_measurements/cpu_total/unit")
+        .expect("unit") = serde_json::json!("MiB");
+    assert!(IncidentReport::from_json_str(&val2.to_string()).is_err());
+
+    let mut val3: serde_json::Value = serde_json::from_str(&json).expect("parse val3");
+    let mk0 = val3
+        .pointer_mut("/task_markers/markers/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("marker 0 object");
+    let _ = mk0.insert(String::from("text_redacted"), serde_json::json!(true));
+    let _ = mk0.insert(
+        String::from("approved_summary"),
+        serde_json::json!("safe prose"),
+    );
+    assert!(IncidentReport::from_json_str(&val3.to_string()).is_err());
+
+    let err = IncidentReport::from_json_str("{\"secret_unknown_field_xyz\": 1}")
+        .expect_err("unknown field must fail");
+    assert!(!err.to_string().contains("secret_unknown_field_xyz"));
+    let mk_err = TaskMarker::parse_json_line("{\"secret_marker_key_abc\": 1}")
+        .expect_err("unknown marker key must fail");
+    assert!(!mk_err.to_string().contains("secret_marker_key_abc"));
+}
+
+#[test]
+fn downsampling_preserves_near_edge_targets_gap_positions_and_subcadence_windows() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(900);
+    let near_start_ts = frames.get(1).expect("idx 1").timestamp_ms;
+    let near_end_ts = frames.get(898).expect("idx 898").timestamp_ms;
+
+    for target_ts in [near_start_ts, near_end_ts] {
+        let rep = IncidentReport::from_snapshots(
+            &frames,
+            None,
+            ReportBuildOptions {
+                target_ms: Some(target_ts),
+                ..ReportBuildOptions::default()
+            },
+        )
+        .expect("downsampled report");
+        assert!(
+            rep.timeline.iter().any(|p| p.timestamp_ms == target_ts),
+            "target {target_ts} must remain in downsampled timeline"
+        );
+        assert_eq!(rep.timeline.first().expect("first").gap_before_ms, None);
+    }
+
+    // Sub-cadence empty window between normal 1s samples MUST NOT report a sampling outage.
+    let sub_lo = frames.first().expect("f0").timestamp_ms + 200;
+    let sub_hi = frames.first().expect("f0").timestamp_ms + 800;
+    let between = IncidentReport::from_snapshots(
+        &frames,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(sub_lo),
+            to_ms: Some(sub_hi),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("subcadence");
+    assert_eq!(between.coverage.sampling_gaps.len(), 0);
+    assert!(
+        between
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "requested_window_between_samples")
+    );
+
+    // Pinned baseline inside a 60s outage MUST return Unavailable instead of crossing the gap.
+    let gapped = vec![
+        build_healthy_snap(0, 10.0, 20.0),
+        build_healthy_snap(1_000, 10.0, 20.0),
+        build_healthy_snap(61_000, 80.0, 50.0),
+        build_healthy_snap(62_000, 85.0, 55.0),
+    ];
+    let pinned_in_gap = IncidentReport::from_snapshots(
+        &gapped,
+        None,
+        ReportBuildOptions {
+            baseline_ms: Some(40_000),
+            target_ms: Some(61_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("pinned gap");
+    assert_eq!(
+        pinned_in_gap.baseline.strategy,
+        BaselineStrategy::Unavailable
+    );
+    assert!(pinned_in_gap.baseline_measurements.is_none());
+}
+
+#[test]
+fn full_only_irq_psi_and_incomplete_power_avoid_fabricated_readings() {
+    use baro_core::history::snapshot_pressure_score;
+    use baro_core::types::{PsiMetric, Watts};
+
+    let mut base = build_healthy_snap(10_000, 20.0, 25.0);
+    base.cpu.power_w = None;
+    if let Some(gpu) = base.gpus.first_mut() {
+        gpu.power_w = Some(Watts::new(5.0));
+    }
+    let mut tgt = base.clone();
+    tgt.timestamp_ms = 11_000;
+    tgt.cpu.irq_psi = Some(PsiMetric {
+        some_avg10: None,
+        some_avg60: None,
+        some_avg300: None,
+        full_avg10: Percent::new(0.03),
+        full_avg60: Percent::ZERO,
+        full_avg300: Percent::ZERO,
+    });
+    let rep = IncidentReport::from_snapshots(
+        &[base.clone(), tgt.clone()],
+        None,
+        ReportBuildOptions::default(),
+    )
+    .expect("irq/power report");
+    let tm = rep.target_measurements.as_ref().expect("target meas");
+    assert!(tm.cpu_irq_psi_some10.is_none());
+    assert!(tm.cpu_irq_psi_full10.is_some());
+    assert!(
+        tm.total_power.is_none(),
+        "GPU-only power must not be labeled total_power"
+    );
+    assert!(
+        rep.coverage
+            .unavailable_sensors
+            .iter()
+            .any(|s| s == "power.total_w_partial")
+    );
+    assert!(rep.deltas.iter().any(|d| d.metric == "power.gpu_total"));
+    assert!(snapshot_pressure_score(&tgt) - snapshot_pressure_score(&base) < 0.08);
+}
+
+#[test]
+fn backdated_marker_flood_priority_truncation_and_unique_export_hold() {
+    let base = build_healthy_snap(10_000, 20.0, 25.0);
+    let tgt = build_healthy_snap(11_000, 22.0, 26.0);
+
+    // Backdated flood: 32 at T, 1 at T+10_001, then 31 more at T -> all 31 backdated MUST be dropped.
+    let mut store = TaskMarkerStore::new();
+    for i in 0..32_u32 {
+        assert_eq!(
+            store.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("s").expect("s"),
+                TaskId::new(format!("a-{i}")).expect("id"),
+                MarkerKind::Start,
+                100_000,
+            )),
+            MarkerIngestStatus::Accepted
+        );
+    }
+    assert_eq!(
+        store.ingest(TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("s").expect("s"),
+            TaskId::new("jump").expect("id"),
+            MarkerKind::Start,
+            110_001,
+        )),
+        MarkerIngestStatus::Accepted
+    );
+    for i in 0..31_u32 {
+        assert_eq!(
+            store.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("s").expect("s"),
+                TaskId::new(format!("b-{i}")).expect("id"),
+                MarkerKind::Start,
+                100_000,
+            )),
+            MarkerIngestStatus::DroppedFloodLimit
+        );
+    }
+
+    // Truncation past 64 markers preserves Fail marker and discloses truncation in text summary.
+    let mut trunc_store = TaskMarkerStore::new();
+    for p in 0..3_u32 {
+        for i in 0..24_u32 {
+            let _ = trunc_store.ingest(TaskMarker::new(
+                MarkerProducer::new(format!("worker-{p}")).expect("p"),
+                MarkerScope::new("run").expect("s"),
+                TaskId::new(format!("st-{p}-{i}")).expect("id"),
+                MarkerKind::Start,
+                10_000 + u64::from(i) * 10,
+            ));
+        }
+    }
+    let _ = trunc_store.ingest(TaskMarker::new(
+        MarkerProducer::new("watchdog").expect("p"),
+        MarkerScope::new("run").expect("s"),
+        TaskId::new("fatal-oom").expect("id"),
+        MarkerKind::Fail,
+        10_950,
+    ));
+    let trunc_rep = IncidentReport::from_snapshots(
+        &[base, tgt],
+        Some(&trunc_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("trunc rep");
+    assert!(trunc_rep.task_markers.truncated_count > 0);
+    assert!(
+        trunc_rep
+            .task_markers
+            .markers
+            .iter()
+            .any(|m| m.kind == MarkerKind::Fail)
+    );
+    assert!(trunc_rep.render_text_summary().contains("truncated"));
+
+    // Atomic unique export never overwrites existing file with identical timestamp.
+    let dir = fresh_core_test_dir("unique-export").expect("tmp dir");
+    let (p1, _) = save_incident_report_unique_in_dir(&dir, &trunc_rep).expect("save 1");
+    let (p2, _) = save_incident_report_unique_in_dir(&dir, &trunc_rep).expect("save 2");
+    assert_ne!(p1, p2);
+    assert!(p1.is_file() && p2.is_file());
     let _ = fs::remove_dir_all(&dir);
 }

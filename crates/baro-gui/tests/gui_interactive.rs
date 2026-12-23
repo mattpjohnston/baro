@@ -2108,3 +2108,69 @@ fn desktop_reopen_replaces_stale_status_on_error_and_aligns_ribbon_markers() {
         "expected marker ratio ~0.333 aligned to frame index, got {ratio}"
     );
 }
+
+#[test]
+fn desktop_palette_preserves_reopened_report_for_copy_and_peer_provenance_updates_report() {
+    use baro_core::report::{
+        HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, save_incident_report_file,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-pal-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let saved_path = dir.join("baro-incident-offline.json");
+    let saved_report = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("offline-archived-box").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("saved report");
+    let _ = save_incident_report_file(&saved_path, &saved_report).expect("save");
+
+    let (view, mut vcx) = open_demo_view(size(px(1200.0), px(720.0)), 16).expect("demo view");
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state
+                .reopen_report_from_file(&saved_path)
+                .expect("reopen in live session");
+            gui.state.apply_peer_update(PeerUpdate::Provenance {
+                host_idx: 0,
+                source_kind: ReplaySourceKind::LiveDaemon,
+                history_capacity: Some(900),
+            });
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    // Opening Command Palette (`Ctrl+K`) while viewing a reopened report and running Copy JSON
+    // MUST copy the displayed reopened report (`offline-archived-box`), NOT live telemetry.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state
+                .set_palette_query(String::from("Copy redacted incident report JSON"));
+            let executed = gui.state.execute_selected_palette_command();
+            assert_eq!(executed, Some(baro_gui::actions::GuiAction::CopyReportJson));
+            let active = gui.state.active_or_built_report().expect("active report");
+            assert_eq!(active.host_alias.as_str(), "offline-archived-box");
+            let built_live = gui
+                .state
+                .build_active_incident_report()
+                .expect("live build");
+            assert_eq!(
+                built_live.provenance.source_kind,
+                ReplaySourceKind::LiveDaemon
+            );
+            assert_eq!(built_live.provenance.history_capacity_frames, 900);
+            cx.notify();
+        });
+    });
+
+    cleanup_window(vcx);
+    let _ = std::fs::remove_dir_all(&dir);
+}

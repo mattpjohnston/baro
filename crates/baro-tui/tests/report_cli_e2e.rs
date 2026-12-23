@@ -269,6 +269,11 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
     let report = IncidentReport::from_json_str(&stdout).expect("valid daemon report");
     assert_eq!(report.host_alias.as_str(), "tcp-peer-1");
     assert_eq!(report.provenance.source_kind, ReplaySourceKind::LiveDaemon);
+    assert_eq!(
+        report.provenance.history_capacity_frames,
+        DaemonConfig::default().history_capacity.get(),
+        "CLI daemon export must report daemon handshake capacity rather than retrieved sample count"
+    );
     assert!(report.coverage.sample_count >= 2);
     assert!(!report.redaction.automatic_upload);
 
@@ -336,6 +341,86 @@ fn cli_report_rejects_misplaced_flags_sanitizes_host_errors_and_preserves_newlin
     let loaded = verify_store.load_ndjson_file(&no_nl).expect("reload");
     assert_eq!(loaded.accepted, 2);
     assert_eq!(loaded.rejected_malformed, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_report_rejects_private_aliases_misplaced_demo_scenario_self_overwrite_and_error_echo() {
+    let dir = std::env::temp_dir().join(format!("baro-cli-guard2-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create guard2 dir");
+    let fake_hosts = dir.join("hosts.json");
+    let markers_file = dir.join("markers.ndjson");
+    fs::write(
+        &markers_file,
+        "{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"a\",\"kind\":\"start\",\"timestamp_ms\":1000}\n",
+    )
+    .expect("write markers");
+
+    for bad_alias in ["123e4567-e89b-12d3-a456-426614174000", "pid424242"] {
+        let out = run_baro(
+            &["report", "export", "--demo", "--alias", bad_alias, "--json"],
+            Some(&fake_hosts),
+        )
+        .expect("bad alias");
+        assert!(
+            !out.status.success(),
+            "alias `{bad_alias}` must be rejected"
+        );
+    }
+
+    let misplaced_scenario = run_baro(
+        &[
+            "--demo-scenario",
+            "gaming",
+            "report",
+            "export",
+            "--demo",
+            "--json",
+        ],
+        Some(&fake_hosts),
+    )
+    .expect("misplaced scenario");
+    assert!(!misplaced_scenario.status.success());
+
+    let scenario_without_demo = run_baro(
+        &["report", "export", "--demo-scenario", "gaming", "--json"],
+        Some(&fake_hosts),
+    )
+    .expect("scenario without demo");
+    assert!(!scenario_without_demo.status.success());
+
+    let markers_str = markers_file.to_str().expect("utf8");
+    let same_io = run_baro(
+        &[
+            "report",
+            "export",
+            "--demo",
+            "--markers",
+            markers_str,
+            "--output",
+            markers_str,
+        ],
+        Some(&fake_hosts),
+    )
+    .expect("same markers/output");
+    assert!(!same_io.status.success());
+    let preserved = fs::read_to_string(&markers_file).expect("markers preserved");
+    assert!(preserved.contains("\"producer\":\"ci\""));
+
+    let bad_report = dir.join("bad-report.json");
+    fs::write(&bad_report, "{\"secret_leak_field_999\": 1}").expect("write bad report");
+    let inspect_err = run_baro(
+        &["report", "inspect", bad_report.to_str().expect("utf8")],
+        Some(&fake_hosts),
+    )
+    .expect("inspect bad");
+    assert!(!inspect_err.status.success());
+    assert!(
+        !String::from_utf8_lossy(&inspect_err.stderr).contains("secret_leak_field_999"),
+        "report inspect stderr echoed untrusted JSON key"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

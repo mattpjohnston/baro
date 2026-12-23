@@ -118,8 +118,8 @@ struct Cli {
     demo_multi_host: bool,
 
     /// Simulation scenario to preseed when `--demo` is enabled.
-    #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
-    demo_scenario: CliScenario,
+    #[arg(long, value_enum)]
+    demo_scenario: Option<CliScenario>,
 
     /// Collect one snapshot and exit immediately.
     #[arg(long)]
@@ -177,11 +177,11 @@ enum ReportAction {
         #[arg(long, conflicts_with_all = ["host", "socket"])]
         demo: bool,
         /// Simulation scenario when `--demo` is enabled.
-        #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
-        demo_scenario: CliScenario,
+        #[arg(long, value_enum)]
+        demo_scenario: Option<CliScenario>,
         /// Number of deterministic frames to preseed in `--demo` mode (1..=900).
-        #[arg(long, default_value_t = 120)]
-        frames: usize,
+        #[arg(long)]
+        frames: Option<usize>,
         /// Saved peer label or endpoint URI (`unix://`, `tcp://`, `ssh://`).
         #[arg(short = 'S', long = "host", conflicts_with = "socket")]
         host: Option<String>,
@@ -342,8 +342,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if cli.demo_scenario.is_some() && !cli.demo && !cli.demo_multi_host {
+        return Err("--demo-scenario requires --demo".into());
+    }
+
     if cli.demo {
-        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
+        let mut sim =
+            SimCollector::with_scenario(7, cli.demo_scenario.unwrap_or(CliScenario::Ml).into());
         let preseed = sim.preseed_history(120);
         if cli.once {
             if let Some(last) = preseed.last() {
@@ -623,6 +628,7 @@ fn load_optional_tui_markers(
 fn reject_misplaced_top_level_flags(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let misplaced = cli.demo
         || cli.demo_multi_host
+        || cli.demo_scenario.is_some()
         || cli.host.is_some()
         || !cli.peers.is_empty()
         || cli.no_autostart
@@ -658,10 +664,13 @@ fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Er
             output,
             json,
         } => {
+            if !*demo && (demo_scenario.is_some() || frames.is_some()) {
+                return Err("--demo-scenario and --frames require --demo".into());
+            }
             let args = ReportExportArgs {
                 demo: *demo,
-                demo_scenario: (*demo_scenario).into(),
-                demo_frames: *frames,
+                demo_scenario: demo_scenario.unwrap_or(CliScenario::Ml).into(),
+                demo_frames: frames.unwrap_or(120),
                 host: host.clone(),
                 socket: socket.clone(),
                 from_ms: *from_ms,

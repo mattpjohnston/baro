@@ -12,7 +12,7 @@ use baro_core::markers::{
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
     default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
-    neutral_report_export_path, save_incident_report_file,
+    neutral_report_export_path, save_incident_report_file, save_incident_report_unique_in_dir,
 };
 use baro_core::theme::BaroThemeTokens;
 use baro_core::types::{
@@ -258,6 +258,8 @@ pub struct GuiPeerSummary {
 struct PeerSlot {
     label: HostId,
     status: PeerStatus,
+    source_kind: Option<ReplaySourceKind>,
+    reported_capacity: Option<usize>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
@@ -278,6 +280,8 @@ impl PeerSlot {
         Self {
             label,
             status,
+            source_kind: None,
+            reported_capacity: None,
             history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
@@ -643,20 +647,26 @@ impl GuiState {
     pub fn build_active_incident_report(&self) -> Result<IncidentReport, ReportError> {
         let alias = HostAlias::new(format!("host-{}", self.active_host.saturating_add(1)))
             .unwrap_or_else(|_| HostAlias::default_alias());
-        let source_kind = match self.peers.get(self.active_host).map(|slot| &slot.status) {
-            Some(PeerStatus::Connected { .. } | PeerStatus::Reconnecting { .. })
-                if self.report_source_kind == ReplaySourceKind::LocalCollector =>
-            {
-                ReplaySourceKind::LiveDaemon
-            }
-            _ => self.report_source_kind,
-        };
+        let active_slot = self.peers.get(self.active_host);
+        let source_kind = active_slot
+            .and_then(|slot| slot.source_kind)
+            .unwrap_or_else(|| match active_slot.map(|slot| &slot.status) {
+                Some(PeerStatus::Connected { .. } | PeerStatus::Reconnecting { .. })
+                    if self.report_source_kind == ReplaySourceKind::LocalCollector =>
+                {
+                    ReplaySourceKind::LiveDaemon
+                }
+                _ => self.report_source_kind,
+            });
+        let history_capacity_frames = active_slot
+            .and_then(|slot| slot.reported_capacity)
+            .unwrap_or_else(|| self.history.capacity());
         let options = ReportBuildOptions {
             host_alias: alias,
             requested_lens: self.lens,
             target_ms: self.playback.pinned_timestamp_ms(),
             source_kind,
-            history_capacity_frames: self.history.capacity(),
+            history_capacity_frames,
             ..ReportBuildOptions::default()
         };
         IncidentReport::from_history(&self.history, Some(&self.markers), options)
@@ -755,8 +765,14 @@ impl GuiState {
     /// Returns [`ReportError`] if generation or local file export fails.
     pub fn export_active_report_default(&mut self) -> Result<PathBuf, ReportError> {
         let report = self.active_or_built_report()?;
-        let path = self.default_report_export_path(&report);
-        let _ = self.export_active_report_to(&path)?;
+        let dir = self
+            .report_export_dir
+            .clone()
+            .unwrap_or_else(default_reports_dir);
+        let (path, bytes) = save_incident_report_unique_in_dir(&dir, &report)?;
+        self.last_exported_report_path = Some(path.clone());
+        self.ensure_report_modal_open();
+        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
         Ok(path)
     }
 
@@ -937,6 +953,16 @@ impl GuiState {
                 }
                 PeerUpdate::Status { host_idx, status } => {
                     self.set_peer_status(host_idx, status);
+                }
+                PeerUpdate::Provenance {
+                    host_idx,
+                    source_kind,
+                    history_capacity,
+                } => {
+                    if let Some(slot) = self.peers.get_mut(host_idx) {
+                        slot.source_kind = Some(source_kind);
+                        slot.reported_capacity = history_capacity;
+                    }
                 }
             }
         }
@@ -1412,6 +1438,17 @@ impl GuiState {
             return None;
         };
         self.close_palette();
+        if !matches!(
+            entry.action,
+            GuiAction::OpenReportPreview
+                | GuiAction::CloseReportPreview
+                | GuiAction::CopyReportJson
+                | GuiAction::CopyReportSummary
+                | GuiAction::ExportReport
+                | GuiAction::ReopenReport
+        ) {
+            self.close_report_preview();
+        }
         self.apply_action(entry.action);
         Some(entry.action)
     }

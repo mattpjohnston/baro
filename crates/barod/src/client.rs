@@ -23,6 +23,7 @@ use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
     read_frame_bounded, write_frame,
 };
+use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
@@ -671,6 +672,13 @@ pub fn fetch_latest_snapshot(endpoints: &[Endpoint]) -> Result<SystemSnapshot, C
         .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
 }
 
+/// Retained backfill snapshots paired with the daemon's advertised ring-buffer capacity.
+#[derive(Debug, Clone)]
+pub struct BackfillBatch {
+    pub frames: Vec<SystemSnapshot>,
+    pub history_capacity: usize,
+}
+
 /// Fetches all buffered snapshots newer than `since_ts_ms` via chunked `RequestBackfill`.
 ///
 /// # Errors
@@ -679,6 +687,17 @@ pub fn fetch_backfill_snapshots(
     endpoints: &[Endpoint],
     since_ts_ms: Option<u64>,
 ) -> Result<Vec<SystemSnapshot>, CollectError> {
+    fetch_backfill_batch(endpoints, since_ts_ms).map(|batch| batch.frames)
+}
+
+/// Fetches all buffered snapshots newer than `since_ts_ms` along with handshake capacity metadata.
+///
+/// # Errors
+/// Returns [`CollectError`] if transport, protocol handshake, or decoding fails.
+pub fn fetch_backfill_batch(
+    endpoints: &[Endpoint],
+    since_ts_ms: Option<u64>,
+) -> Result<BackfillBatch, CollectError> {
     try_endpoints_rpc(endpoints, |stream, _| {
         write_frame(
             stream,
@@ -689,7 +708,7 @@ pub fn fetch_backfill_snapshots(
         )
         .map_err(|e| CollectError::Io(e.to_string()))?;
 
-        let _hello = read_hello_rpc(stream)?;
+        let hello = read_hello_rpc(stream)?;
         let mut decoder = DeltaDecoder::new();
         let mut out = Vec::new();
         loop {
@@ -718,7 +737,10 @@ pub fn fetch_backfill_snapshots(
                 }
             }
         }
-        Ok(out)
+        Ok(BackfillBatch {
+            frames: out,
+            history_capacity: hello.history_capacity,
+        })
     })
 }
 
@@ -1206,6 +1228,11 @@ pub enum PeerUpdate {
         host_idx: usize,
         status: PeerStatus,
     },
+    Provenance {
+        host_idx: usize,
+        source_kind: ReplaySourceKind,
+        history_capacity: Option<usize>,
+    },
 }
 
 /// Timeout configuration for [`MultiHostManager`] peer streams.
@@ -1390,6 +1417,16 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
         frame.host.id = ctx.label.clone();
     }
     if tx
+        .send(PeerUpdate::Provenance {
+            host_idx: ctx.host_idx,
+            source_kind: ReplaySourceKind::DemoSimulation,
+            history_capacity: None,
+        })
+        .is_err()
+    {
+        return;
+    }
+    if tx
         .send(PeerUpdate::Backfill {
             host_idx: ctx.host_idx,
             frames: preseed,
@@ -1428,6 +1465,16 @@ fn run_local_collector_worker(
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
 ) {
+    if tx
+        .send(PeerUpdate::Provenance {
+            host_idx,
+            source_kind: ReplaySourceKind::LocalCollector,
+            history_capacity: None,
+        })
+        .is_err()
+    {
+        return;
+    }
     let mut native = NativeCollector::new();
     if let Ok(first) = native.collect()
         && tx
@@ -1615,11 +1662,23 @@ fn stream_endpoint(
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
-    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown, ctx.handshake_timeout) {
-        Ok(ms) => ms,
-        Err(err) => return StreamOutcome::HandshakeFailed(err),
-    };
+    let (tick_ms, history_capacity) =
+        match read_hello_with_timeout(stream, ctx.shutdown, ctx.handshake_timeout) {
+            Ok(info) => info,
+            Err(err) => return StreamOutcome::HandshakeFailed(err),
+        };
     *backoff_ms = 500;
+    if ctx
+        .tx
+        .send(PeerUpdate::Provenance {
+            host_idx: ctx.host_idx,
+            source_kind: ReplaySourceKind::LiveDaemon,
+            history_capacity: Some(history_capacity),
+        })
+        .is_err()
+    {
+        return StreamOutcome::ChannelClosed;
+    }
 
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
     let status = if ctx.is_local {
@@ -1761,7 +1820,7 @@ fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
     handshake_timeout: Duration,
-) -> Result<u64, CollectError> {
+) -> Result<(u64, usize), CollectError> {
     let deadline = Instant::now().checked_add(handshake_timeout);
     let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
@@ -1770,6 +1829,7 @@ fn read_hello_with_timeout(
         ServerMessage::Hello {
             protocol_version,
             tick_ms,
+            history_capacity,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -1777,7 +1837,7 @@ fn read_hello_with_timeout(
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
                 )));
             }
-            Ok(tick_ms)
+            Ok((tick_ms, history_capacity))
         }
         ServerMessage::Error { message } => Err(CollectError::Io(message)),
         _ => Err(CollectError::Parse(String::from("expected hello"))),

@@ -32,8 +32,8 @@ pub(crate) fn render_report_modal(
         .flex()
         .items_start()
         .justify_center()
-        .px_4()
-        .pt(px(56.0))
+        .p_4()
+        .overflow_hidden()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -47,6 +47,9 @@ pub(crate) fn render_report_modal(
                 .debug_selector(|| String::from("baro-report-dialog"))
                 .w_full()
                 .max_w(px(720.0))
+                .max_h_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
                 .rounded(px(chrome.modal_radius_px))
                 .border_1()
                 .border_color(pal.border_strong)
@@ -138,6 +141,7 @@ fn render_report_actions(
         .border_color(pal.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -145,6 +149,7 @@ fn render_report_actions(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_1p5()
                 .child(toolbar_btn(
@@ -245,6 +250,8 @@ fn render_report_body(
         .id("report-body-scroll")
         .debug_selector(|| String::from("baro-report-body"))
         .track_scroll(scroll_handle)
+        .flex_1()
+        .min_h(px(0.0))
         .max_h(px(400.0))
         .overflow_y_scroll()
         .px_3()

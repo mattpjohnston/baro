@@ -9,6 +9,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::report_redact::{
+    open_regular_file_readonly, open_regular_file_rw_create, sanitize_json_error,
+};
 use crate::types::DomainError;
 
 /// Maximum retained task markers stored per host/session to bound memory.
@@ -31,6 +34,16 @@ const MAX_SUMMARY_CHARS: usize = 160;
 const MAX_INGEST_WARNINGS: usize = 16;
 const MAX_TRACKED_PRODUCERS: usize = 64;
 const MAX_RETAINED_PER_PRODUCER: usize = 64;
+const MAX_TRACKED_TIMESTAMPS_PER_PRODUCER: usize = 128;
+
+/// Opens or creates a local regular task-marker file read-write (`0o600` on Unix) without
+/// following symlinks or blocking on named pipes/FIFOs.
+///
+/// # Errors
+/// Returns [`MarkerError::Io`] if the path is a symlink, special file, or cannot be opened safely.
+pub fn open_regular_file_for_append(path: &Path) -> Result<File, MarkerError> {
+    open_regular_file_rw_create(path).map_err(|msg| MarkerError::Io(String::from(msg)))
+}
 
 /// Error constructing, parsing, or loading scoped task markers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +350,8 @@ impl TaskMarker {
                 limit: MAX_MARKER_LINE_BYTES,
             });
         }
-        serde_json::from_str::<Self>(line).map_err(|err| MarkerError::Parse(err.to_string()))
+        serde_json::from_str::<Self>(line)
+            .map_err(|err| MarkerError::Parse(sanitize_json_error(&err)))
     }
 
     /// Inclusive end timestamp (`end_timestamp_ms` if provided, else `timestamp_ms`).
@@ -390,53 +404,83 @@ impl MarkerIngestSummary {
 #[derive(Debug, Clone)]
 struct ProducerRateState {
     high_water_ms: u64,
-    window_timestamps: VecDeque<u64>,
-    backdated_in_epoch: usize,
+    recent_accepted: VecDeque<u64>,
+    evicted_history: bool,
 }
 
 impl ProducerRateState {
     fn new(first_ts: u64) -> Self {
         Self {
             high_water_ms: first_ts,
-            window_timestamps: VecDeque::new(),
-            backdated_in_epoch: 0,
+            recent_accepted: VecDeque::new(),
+            evicted_history: false,
         }
     }
 
-    fn try_admit(&mut self, ts: u64, max_per_window: usize, flood_window_ms: u64) -> bool {
-        if ts > self.high_water_ms {
-            let prev_hw = self.high_water_ms;
-            self.high_water_ms = ts;
-            let min_ts = self.high_water_ms.saturating_sub(flood_window_ms);
-            while self
-                .window_timestamps
-                .front()
-                .is_some_and(|&old| old < min_ts)
-            {
-                let _ = self.window_timestamps.pop_front();
-            }
-            if self.high_water_ms.saturating_sub(prev_hw) >= flood_window_ms {
-                self.backdated_in_epoch = 0;
-            }
-        }
-        let min_ts = self.high_water_ms.saturating_sub(flood_window_ms);
-        let active_count = self
-            .window_timestamps
-            .len()
-            .saturating_add(self.backdated_in_epoch);
-        if active_count >= max_per_window {
+    fn try_admit(
+        &mut self,
+        ts: u64,
+        retained_ts: &[u64],
+        max_per_window: usize,
+        flood_window_ms: u64,
+    ) -> bool {
+        let min_active = self.high_water_ms.saturating_sub(flood_window_ms);
+        if self.evicted_history && ts < min_active {
             return false;
         }
-        if ts < min_ts {
-            // Backdated markers outside the active high-water window consume the producer's
-            // epoch budget without being pruned away by subsequent arrivals.
-            self.backdated_in_epoch = self.backdated_in_epoch.saturating_add(1);
-        } else {
-            let insert_pos = self.window_timestamps.partition_point(|&old| old <= ts);
-            self.window_timestamps.insert(insert_pos, ts);
+        if would_exceed_sliding_window(
+            retained_ts.iter().copied(),
+            ts,
+            max_per_window,
+            flood_window_ms,
+        ) || would_exceed_sliding_window(
+            self.recent_accepted.iter().copied(),
+            ts,
+            max_per_window,
+            flood_window_ms,
+        ) {
+            return false;
         }
+        if ts > self.high_water_ms {
+            self.high_water_ms = ts;
+        }
+        let history_cap = MAX_TRACKED_TIMESTAMPS_PER_PRODUCER
+            .max(max_per_window.saturating_mul(4))
+            .min(512);
+        if self.recent_accepted.len() >= history_cap {
+            let _ = self.recent_accepted.pop_front();
+            self.evicted_history = true;
+        }
+        self.recent_accepted.push_back(ts);
         true
     }
+}
+
+fn would_exceed_sliding_window(
+    timestamps: impl IntoIterator<Item = u64>,
+    candidate: u64,
+    max_per_window: usize,
+    window_ms: u64,
+) -> bool {
+    let lo = candidate.saturating_sub(window_ms);
+    let hi = candidate.saturating_add(window_ms);
+    let mut nearby: Vec<u64> = timestamps
+        .into_iter()
+        .filter(|&t| t >= lo && t <= hi)
+        .collect();
+    nearby.push(candidate);
+    nearby.sort_unstable();
+    let mut left = 0_usize;
+    for right in 0..nearby.len() {
+        let right_val = nearby.get(right).copied().unwrap_or(0);
+        while right_val.saturating_sub(nearby.get(left).copied().unwrap_or(0)) > window_ms {
+            left = left.saturating_add(1);
+        }
+        if right.saturating_sub(left).saturating_add(1) > max_per_window {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bounded, flood-protected storage for optional scoped task markers.
@@ -547,12 +591,19 @@ impl TaskMarkerStore {
                 return MarkerIngestStatus::DroppedFloodLimit;
             }
         }
+        let retained_for_producer: Vec<u64> = self
+            .markers
+            .iter()
+            .filter(|existing| existing.producer == marker.producer)
+            .map(|existing| existing.timestamp_ms)
+            .collect();
         let rate_state = self
             .producer_windows
             .entry(key)
             .or_insert_with(|| ProducerRateState::new(marker.timestamp_ms));
         if !rate_state.try_admit(
             marker.timestamp_ms,
+            &retained_for_producer,
             self.max_per_producer_window,
             self.flood_window_ms,
         ) {
@@ -668,33 +719,13 @@ impl TaskMarkerStore {
     /// # Errors
     /// Returns [`MarkerError::Io`] or [`MarkerError::InputTooLarge`] if the file is unsafe, unreadable, or exceeds 256 KiB.
     pub fn load_ndjson_file(&mut self, path: &Path) -> Result<MarkerIngestSummary, MarkerError> {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|_| MarkerError::Io(String::from("unable to inspect marker file metadata")))?;
-        if meta.file_type().is_symlink() {
-            return Err(MarkerError::Io(String::from(
-                "refusing to read task markers through a symlink",
-            )));
-        }
-        if !meta.file_type().is_file() {
-            return Err(MarkerError::Io(String::from(
-                "task marker input must be a regular file",
-            )));
-        }
-        if meta.len() > MAX_MARKER_INPUT_BYTES as u64 {
+        let (file, file_len) =
+            open_regular_file_readonly(path).map_err(|msg| MarkerError::Io(String::from(msg)))?;
+        if file_len > MAX_MARKER_INPUT_BYTES as u64 {
             return Err(MarkerError::InputTooLarge {
-                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
                 limit: MAX_MARKER_INPUT_BYTES,
             });
-        }
-        let file = File::open(path)
-            .map_err(|_| MarkerError::Io(String::from("unable to open task marker file")))?;
-        let handle_meta = file
-            .metadata()
-            .map_err(|_| MarkerError::Io(String::from("unable to verify task marker handle")))?;
-        if !handle_meta.file_type().is_file() {
-            return Err(MarkerError::Io(String::from(
-                "task marker handle is not a regular file",
-            )));
         }
         let mut buf = Vec::new();
         file.take((MAX_MARKER_INPUT_BYTES + 1) as u64)
