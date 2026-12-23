@@ -473,6 +473,32 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
 }
 
 fn is_sensitive_token(tok: &str) -> bool {
+    if is_sensitive_atom(tok) {
+        return true;
+    }
+    // Check colon-delimited suffixes and segments (e.g. `upstream:redis.default:6379`,
+    // `upstream:2001:db8::1`, `job:QmXrTaYp_ZkJdHiVB-wyT`).
+    if tok.contains(':') {
+        for (idx, ch) in tok.char_indices() {
+            if ch == ':'
+                && let Some(suffix) = tok.get(idx + 1..)
+                && !suffix.is_empty()
+                && is_sensitive_atom(suffix)
+            {
+                return true;
+            }
+        }
+        if tok
+            .split(':')
+            .any(|part| !part.is_empty() && is_sensitive_atom(part))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sensitive_atom(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
     if has_secret_prefix(&lower) || is_opaque_id_token(tok) || is_ip_or_hostport(tok) {
         return true;
@@ -617,6 +643,12 @@ fn is_opaque_id_token(tok: &str) -> bool {
     if contains_embedded_uuid(tok) || has_long_hex_run(tok) || is_single_opaque_segment(tok) {
         return true;
     }
+    if tok
+        .split(':')
+        .any(|part| !part.is_empty() && (has_long_hex_run(part) || is_single_opaque_segment(part)))
+    {
+        return true;
+    }
     tok.split(['-', '_', ':']).any(|seg| {
         let lower = seg.to_ascii_lowercase();
         has_secret_prefix(&lower) || has_long_hex_run(seg) || is_single_opaque_segment(seg)
@@ -649,15 +681,13 @@ fn is_single_opaque_segment(seg: &str) -> bool {
             return true;
         }
     }
-    // Preserve whole-token URL-safe mixed-case opaque IDs (including digitless NanoIDs like `QmXrTaYp_ZkJdHiVB-wyT`).
-    let upper = seg.bytes().filter(u8::is_ascii_uppercase).count();
-    let lower = seg.bytes().filter(u8::is_ascii_lowercase).count();
+    // Preserve whole-token URL-safe mixed-case opaque IDs (e.g. NanoIDs with >=1 upper and >=1 lower).
     seg.len() >= 20
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && upper >= 3
-        && lower >= 3
+        && seg.bytes().any(|b| b.is_ascii_uppercase())
+        && seg.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 fn contains_embedded_uuid(tok: &str) -> bool {

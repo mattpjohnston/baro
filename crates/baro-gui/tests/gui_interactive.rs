@@ -2175,3 +2175,90 @@ fn desktop_palette_preserves_reopened_report_for_copy_and_peer_provenance_update
     cleanup_window(vcx);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gui_live_preview_copy_and_export_fail_closed_when_marker_file_overflows() {
+    use baro_core::markers::MAX_MARKER_INPUT_BYTES;
+    use baro_core::report::load_incident_report_file;
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-live-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let markers_path = dir.join("markers.ndjson");
+
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(8);
+    let ts = frames.last().expect("frame").timestamp_ms;
+    let line = format!(
+        "{{\"producer\":\"bench-runner\",\"scope\":\"epoch-1\",\"task_id\":\"run-1\",\"kind\":\"start\",\"timestamp_ms\":{ts},\"summary\":\"clean approved phase\",\"approved_for_export\":true}}\n"
+    );
+    std::fs::write(&markers_path, &line).expect("write marker");
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    for frame in frames {
+        state.push_peer_snapshot(0, frame);
+    }
+    state.set_report_export_dir(dir.clone());
+    let _ = state
+        .attach_markers_file(markers_path.clone())
+        .expect("attach");
+    state.open_report_preview();
+    assert_eq!(
+        state
+            .report_preview()
+            .and_then(|r| r.task_markers.markers.first())
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+
+    // Export an offline copy before overflow so we can verify reopened offline reports stay immutable.
+    let offline_path = state
+        .export_active_report_default()
+        .expect("export clean report");
+
+    // Grow the watched marker file past 256 KiB while the live preview modal remains open.
+    let oversized = format!("{line}{}\n", "y".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    std::fs::write(&markers_path, oversized).expect("write oversized");
+
+    // Copy/export from the open live preview must rebuild and fail closed instead of returning stale preview.
+    let active_for_copy = state.active_or_built_report().expect("active copy report");
+    assert!(active_for_copy.task_markers.stale_source);
+    assert!(
+        active_for_copy
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none()),
+        "copied live preview must fail closed on marker file overflow"
+    );
+    let exported_path = state
+        .export_active_report_default()
+        .expect("export fail-closed report");
+    let exported = load_incident_report_file(&exported_path).expect("reload exported");
+    assert!(exported.task_markers.stale_source);
+    assert!(
+        exported
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+
+    // Reopening the previously exported clean offline report must stay unaffected by the watched file.
+    state
+        .reopen_report_from_file(&offline_path)
+        .expect("reopen clean offline report");
+    let active_offline = state
+        .active_or_built_report()
+        .expect("active offline report");
+    assert!(!active_offline.task_markers.stale_source);
+    assert_eq!(
+        active_offline
+            .task_markers
+            .markers
+            .first()
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

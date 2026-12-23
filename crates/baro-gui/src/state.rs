@@ -346,6 +346,7 @@ pub struct GuiState {
     session_mode: GuiSessionMode,
     offline_document: Option<IncidentReport>,
     report_preview: Option<IncidentReport>,
+    preview_marker_revision: Option<u64>,
     pub report_scroll: usize,
     pub report_status: Option<String>,
     report_export_dir: Option<PathBuf>,
@@ -427,6 +428,7 @@ impl GuiState {
             session_mode: GuiSessionMode::Live,
             offline_document: None,
             report_preview: None,
+            preview_marker_revision: None,
             report_scroll: 0,
             report_status: None,
             report_export_dir: None,
@@ -596,7 +598,13 @@ impl GuiState {
 
     /// Reloads the attached NDJSON markers file when its length or modification time changed.
     pub fn refresh_markers_file(&mut self) -> bool {
-        self.markers.refresh_attached_file()
+        let before_rev = self.markers.revision();
+        let reloaded = self.markers.refresh_attached_file();
+        let changed = reloaded || self.markers.revision() != before_rev;
+        if changed && self.report_modal == ReportModalState::PreviewLive {
+            self.refresh_live_report_preview();
+        }
+        changed
     }
 
     /// Overrides the local directory used by default desktop report export & reopen.
@@ -677,7 +685,7 @@ impl GuiState {
 
     /// Opens the desktop redacted incident report preview modal without mutating live buffers.
     pub fn open_report_preview(&mut self) {
-        let _ = self.refresh_markers_file();
+        let _ = self.markers.refresh_attached_file();
         self.end_scrubbing();
         self.close_palette();
         self.report_scroll = 0;
@@ -685,6 +693,7 @@ impl GuiState {
             && let Some(doc) = &self.offline_document
         {
             self.report_preview = Some(doc.clone());
+            self.preview_marker_revision = None;
             self.report_modal = ReportModalState::ReopenedOffline;
             self.report_status = Some(String::from(
                 "Offline report (read-only · original host not required)",
@@ -692,15 +701,21 @@ impl GuiState {
             return;
         }
         self.report_modal = ReportModalState::PreviewLive;
+        self.refresh_live_report_preview();
+    }
+
+    fn refresh_live_report_preview(&mut self) {
         match self.build_active_incident_report() {
             Ok(report) => {
                 self.report_preview = Some(report);
+                self.preview_marker_revision = Some(self.markers.revision());
                 self.report_status = Some(String::from(
                     "Strict redaction active · local only · zero automatic upload",
                 ));
             }
             Err(err) => {
                 self.report_preview = None;
+                self.preview_marker_revision = None;
                 self.report_status = Some(format!("Unable to build report: {err}"));
             }
         }
@@ -711,6 +726,7 @@ impl GuiState {
         self.report_modal = ReportModalState::Closed;
         if self.session_mode != GuiSessionMode::OfflineReportOnly {
             self.report_preview = None;
+            self.preview_marker_revision = None;
         }
         self.report_scroll = 0;
         self.report_status = None;
@@ -718,23 +734,49 @@ impl GuiState {
 
     /// Returns the currently previewed or offline-loaded report, or builds a fresh redacted one.
     ///
+    /// Live previews are refreshed automatically before copy or export whenever the attached
+    /// marker file changed or overflowed so fail-closed redaction is never bypassed by a cached preview.
+    ///
     /// # Errors
     /// Returns [`ReportError`] if no report is loaded and fresh generation fails.
     pub fn active_or_built_report(&mut self) -> Result<IncidentReport, ReportError> {
-        if self.report_modal.is_open()
+        if self.report_modal == ReportModalState::ReopenedOffline
             && let Some(existing) = &self.report_preview
         {
             return Ok(existing.clone());
+        }
+        if self.report_modal == ReportModalState::PreviewLive {
+            let _ = self.markers.refresh_attached_file();
+            if self.preview_marker_revision == Some(self.markers.revision())
+                && let Some(existing) = &self.report_preview
+            {
+                return Ok(existing.clone());
+            }
+            let rebuilt = match self.build_active_incident_report() {
+                Ok(report) => report,
+                Err(err) => {
+                    self.report_preview = None;
+                    self.preview_marker_revision = None;
+                    self.report_status = Some(format!("Unable to build report: {err}"));
+                    return Err(err);
+                }
+            };
+            self.report_preview = Some(rebuilt.clone());
+            self.preview_marker_revision = Some(self.markers.revision());
+            return Ok(rebuilt);
         }
         if self.session_mode == GuiSessionMode::OfflineReportOnly
             && let Some(doc) = &self.offline_document
         {
             self.report_preview = Some(doc.clone());
+            self.preview_marker_revision = None;
             self.report_modal = ReportModalState::ReopenedOffline;
             return Ok(doc.clone());
         }
+        let _ = self.markers.refresh_attached_file();
         let report = self.build_active_incident_report()?;
         self.report_preview = Some(report.clone());
+        self.preview_marker_revision = Some(self.markers.revision());
         self.report_modal = ReportModalState::PreviewLive;
         Ok(report)
     }
@@ -799,6 +841,7 @@ impl GuiState {
         self.close_palette();
         self.offline_document = Some(report.clone());
         self.report_preview = Some(report);
+        self.preview_marker_revision = None;
         self.report_modal = ReportModalState::ReopenedOffline;
         self.report_scroll = 0;
         self.last_exported_report_path = Some(path.to_path_buf());
@@ -1148,6 +1191,9 @@ impl GuiState {
         }
         self.active_host = next_idx;
         self.scrub_state = ScrubState::Idle;
+        if self.report_modal == ReportModalState::PreviewLive {
+            self.refresh_live_report_preview();
+        }
         if self.history.is_empty() {
             // Connecting/empty hosts unmount the workloads hover region, so reset hover cleanly.
             self.workloads_hover = WorkloadsHoverState::Away;

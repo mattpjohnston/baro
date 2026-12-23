@@ -1312,7 +1312,9 @@ fn build_empty_report(
     append_marker_uncertainties(&task_markers, &mut uncertainties);
     let empty_cadence = options.advertised_cadence_ms.filter(|&ms| ms > 0);
     let expected_sample_count = match (options.from_ms, options.to_ms) {
-        (Some(from), Some(to)) => expected_empty_window_samples((from, to), empty_cadence, true),
+        (Some(from), Some(to)) => {
+            expected_empty_window_samples((from, to), empty_cadence, None, true)
+        }
         _ => 0,
     };
     IncidentReport {
@@ -1419,9 +1421,14 @@ fn build_expired_window_report(
 
     let host_context = ordered.last().map(|snap| redacted_host_context(snap));
 
+    let sim_anchor_ms = ordered
+        .first()
+        .filter(|s| s.host.hardware_summary.ends_with("(simulated)"))
+        .map(|s| s.timestamp_ms);
     let expected_sample_count = expected_empty_window_samples(
         (req_from, req_to),
         cadence_ms,
+        sim_anchor_ms,
         !sampling_gaps.is_empty() || purely_before || purely_after,
     );
 
@@ -1487,9 +1494,26 @@ fn build_expired_window_report(
     }
 }
 
+fn count_aligned_ticks_in_range(start_ms: u64, end_ms: u64, anchor_ms: u64, step_ms: u64) -> usize {
+    if step_ms == 0 || end_ms < start_ms {
+        return 0;
+    }
+    let phase = anchor_ms % step_ms;
+    let rem = start_ms % step_ms;
+    let offset = (phase + step_ms - rem) % step_ms;
+    let first_tick = start_ms.saturating_add(offset);
+    if first_tick > end_ms {
+        return 0;
+    }
+    usize::try_from((end_ms - first_tick) / step_ms)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+}
+
 fn expected_empty_window_samples(
     req_bounds: (u64, u64),
     cadence_ms: Option<u64>,
+    phase_anchor_ms: Option<u64>,
     has_missing_or_gap: bool,
 ) -> usize {
     let Some(step) = cadence_ms.filter(|&s| s > 0) else {
@@ -1498,6 +1522,9 @@ fn expected_empty_window_samples(
     let (req_from, req_to) = req_bounds;
     if req_to < req_from {
         return 0;
+    }
+    if let Some(anchor) = phase_anchor_ms {
+        return count_aligned_ticks_in_range(req_from, req_to, anchor, step);
     }
     let span = req_to.saturating_sub(req_from);
     if span >= step {
@@ -2556,17 +2583,13 @@ fn compute_expected_sample_count(
     if first.host.hardware_summary.ends_with("(simulated)") {
         // Align simulated tick count to the simulator's actual sample phase so mid-interval
         // requested bounds (e.g. `0.5s..=5.5s`) count the exact scheduled ticks (`1s..=5s` = 5).
-        let phase = first.timestamp_ms % step;
-        let rem = effective_start % step;
-        let offset = (phase + step - rem) % step;
-        let first_tick = effective_start.saturating_add(offset);
-        if first_tick > effective_end {
-            return window_indices.len();
-        }
-        return usize::try_from((effective_end - first_tick) / step)
-            .unwrap_or(window_indices.len())
-            .saturating_add(1)
-            .max(window_indices.len());
+        return count_aligned_ticks_in_range(
+            effective_start,
+            effective_end,
+            first.timestamp_ms,
+            step,
+        )
+        .max(window_indices.len());
     }
     let span = effective_end.saturating_sub(effective_start);
     usize::try_from(span / step)

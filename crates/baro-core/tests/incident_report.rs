@@ -1883,3 +1883,94 @@ fn round7_digitless_nanoid_k8s_endpoint_oversized_refresh_and_mid_interval_sim_w
     assert_eq!(mid.coverage.expected_sample_count, 5);
     assert_eq!(mid.coverage.status, CoverageStatus::Complete);
 }
+
+#[test]
+fn round8_nanoid_colon_prefix_and_empty_simulated_window_alignment() {
+    // 1. Mixed-case NanoIDs with only 1-2 uppercase characters must still be rejected/redacted.
+    for nanoid in ["Qmxrtayp_zkjdhiVb-wyt", "V1stgxr8_z5jdhi6B-myt"] {
+        assert!(
+            HostAlias::new(nanoid).is_err(),
+            "mixed-case NanoID {nanoid} must be rejected as host alias"
+        );
+    }
+
+    // 2. Colon-prefixed endpoints, IPv6, and opaque IDs must be redacted on build AND rejected on reopen,
+    //    while benign colon tokens like `epoch:42` remain preserved.
+    let mut store = TaskMarkerStore::new();
+    for (idx, summary) in [
+        "retry upstream:redis.default:6379",
+        "track job:QmXrTaYp_ZkJdHiVB-wyT",
+        "trace peer:2001:db8::1",
+        "track id Qmxrtayp_zkjdhiVb-wyt",
+        "benign phase:eval step 42",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = TaskMarker::new(
+            MarkerProducer::new("bench").expect("producer"),
+            MarkerScope::new(format!("stage-{idx}")).expect("scope"),
+            TaskId::new(format!("task-{idx}")).expect("task_id"),
+            MarkerKind::Start,
+            10_000 + u64::try_from(idx).unwrap_or(0) * 100,
+        )
+        .with_summary(MarkerText::new(summary).expect("summary"), true);
+        let _ = store.ingest(marker);
+    }
+    let rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 15.0, 25.0),
+            build_healthy_snap(10_500, 15.0, 25.0),
+        ],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("build report");
+    assert_eq!(rep.task_markers.markers.len(), 5);
+    for m in rep.task_markers.markers.iter().take(4) {
+        assert!(
+            m.approved_summary.is_none(),
+            "expected sensitive colon/NanoID summary redacted, got {:?}",
+            m.approved_summary
+        );
+    }
+    assert_eq!(
+        rep.task_markers
+            .markers
+            .get(4)
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("benign phase:eval step 42")
+    );
+    let clean_json = rep.to_json_pretty().expect("json");
+    for forbidden in [
+        "upstream:redis.default:6379",
+        "job:QmXrTaYp_ZkJdHiVB-wyT",
+        "peer:2001:db8::1",
+        "Qmxrtayp_zkjdhiVb-wyt",
+        "V1stgxr8_z5jdhi6B-myt",
+    ] {
+        let tampered = clean_json.replace("benign phase:eval step 42", forbidden);
+        assert!(
+            IncidentReport::from_json_str(&tampered).is_err(),
+            "tampered offline report with `{forbidden}` must fail reopen validation"
+        );
+    }
+
+    // 3. Empty mid-interval simulated window (`--frames 1`, `t0+500..=t0+5500`) expects 5 scheduled ticks, not 6.
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let one = sim.preseed_history(1);
+    let t0 = one.first().expect("frame 0").timestamp_ms;
+    let empty_mid = IncidentReport::from_snapshots(
+        &one,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(t0 + 500),
+            to_ms: Some(t0 + 5_500),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("empty mid sim window");
+    assert_eq!(empty_mid.coverage.sample_count, 0);
+    assert_eq!(empty_mid.coverage.expected_sample_count, 5);
+    assert_eq!(empty_mid.coverage.status, CoverageStatus::Unavailable);
+}

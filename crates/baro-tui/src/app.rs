@@ -95,6 +95,7 @@ pub struct AppState {
     pub history: HistoryStore,
     pub markers: TaskMarkerStore,
     pub report_preview: Option<IncidentReport>,
+    preview_marker_revision: Option<u64>,
     pub report_scroll: usize,
     pub report_status: Option<String>,
     report_max_scroll: Cell<usize>,
@@ -134,6 +135,7 @@ impl AppState {
             history: HistoryStore::default_five_minutes(),
             markers: TaskMarkerStore::new(),
             report_preview: None,
+            preview_marker_revision: None,
             report_scroll: 0,
             report_status: None,
             report_max_scroll: Cell::new(0),
@@ -187,6 +189,7 @@ impl AppState {
             history: HistoryStore::default_fifteen_minutes(),
             markers: TaskMarkerStore::new(),
             report_preview: None,
+            preview_marker_revision: None,
             report_scroll: 0,
             report_status: None,
             report_max_scroll: Cell::new(0),
@@ -283,10 +286,24 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
-        if self.input_mode == InputMode::ReportPreview {
+        if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
             self.refresh_report_preview();
         }
         self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Polls any attached task-marker file and refreshes an open live report preview on state change.
+    pub fn refresh_markers_file(&mut self) -> bool {
+        let before_rev = self.markers.revision();
+        let reloaded = self.markers.refresh_attached_file();
+        let changed = reloaded || self.markers.revision() != before_rev;
+        if changed
+            && self.input_mode == InputMode::ReportPreview
+            && self.preview_marker_revision.is_some()
+        {
+            self.refresh_report_preview();
+        }
+        changed
     }
 
     /// Sets the telemetry source provenance stamped onto TUI-generated incident reports.
@@ -317,6 +334,7 @@ impl AppState {
             && let Some(doc) = &self.offline_report
         {
             self.report_preview = Some(doc.clone());
+            self.preview_marker_revision = None;
             self.report_scroll = 0;
             self.report_status = Some(String::from(
                 "Offline report (read-only · original host not required)",
@@ -333,6 +351,7 @@ impl AppState {
     pub fn open_reopened_report(&mut self, report: IncidentReport) {
         self.offline_report = Some(report.clone());
         self.report_preview = Some(report);
+        self.preview_marker_revision = None;
         self.report_scroll = 0;
         self.report_status = Some(String::from(
             "Reopened offline report (read-only · original host not required)",
@@ -351,15 +370,25 @@ impl AppState {
     pub fn close_report_preview(&mut self) {
         self.input_mode = InputMode::Normal;
         self.report_preview = None;
+        self.preview_marker_revision = None;
         self.report_scroll = 0;
         self.report_status = None;
     }
 
     /// Exports the currently displayed frozen report preview atomically to a local neutral filename (never uploads).
     ///
+    /// Live previews are refreshed automatically before export whenever the attached marker file
+    /// changed or overflowed so fail-closed redaction is never bypassed by a cached preview.
+    ///
     /// # Errors
     /// Returns [`ReportError`] if no report is currently displayed or writing fails.
     pub fn export_frozen_report_local(&mut self) -> Result<PathBuf, ReportError> {
+        if self.preview_marker_revision.is_some() {
+            let _ = self.markers.refresh_attached_file();
+            if self.preview_marker_revision != Some(self.markers.revision()) {
+                self.refresh_report_preview();
+            }
+        }
         let Some(report) = self.report_preview.clone() else {
             self.report_status = Some(String::from("Export failed: no incident report loaded"));
             return Err(ReportError::InvalidData(String::from(
@@ -440,12 +469,14 @@ impl AppState {
         match IncidentReport::from_history(&self.history, Some(&self.markers), options) {
             Ok(report) => {
                 self.report_preview = Some(report);
+                self.preview_marker_revision = Some(self.markers.revision());
                 self.report_status = Some(String::from(
                     "Strict redaction active · local only · zero automatic upload",
                 ));
             }
             Err(err) => {
                 self.report_preview = None;
+                self.preview_marker_revision = None;
                 self.report_status = Some(format!("Unable to build report: {err}"));
             }
         }

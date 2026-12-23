@@ -504,6 +504,7 @@ pub struct TaskMarkerStore {
     private_tokens_overflowed: bool,
     attached_file: Option<MarkerFileWatcher>,
     attached_file_stale: bool,
+    revision: u64,
 }
 
 impl Default for TaskMarkerStore {
@@ -545,6 +546,7 @@ impl TaskMarkerStore {
             private_tokens_overflowed: false,
             attached_file: None,
             attached_file_stale: false,
+            revision: 0,
         }
     }
 
@@ -588,6 +590,12 @@ impl TaskMarkerStore {
     #[must_use]
     pub const fn is_attached_file_stale(&self) -> bool {
         self.attached_file_stale
+    }
+
+    /// Monotonic revision incremented whenever retained markers, stale state, or overflow state change.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Returns bounded private marker tokens observed across retention and eviction, plus whether the index overflowed.
@@ -660,6 +668,7 @@ impl TaskMarkerStore {
                 let _ = self.producer_windows.remove(&evict);
             } else {
                 self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
+                self.revision = self.revision.saturating_add(1);
                 return MarkerIngestStatus::DroppedFloodLimit;
             }
         }
@@ -680,6 +689,7 @@ impl TaskMarkerStore {
             self.flood_window_ms,
         ) {
             self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
+            self.revision = self.revision.saturating_add(1);
             return MarkerIngestStatus::DroppedFloodLimit;
         }
 
@@ -706,6 +716,7 @@ impl TaskMarkerStore {
                     // Never allow an incoming lower-priority marker to displace higher-priority retained boundaries.
                     self.dropped_lower_priority_total =
                         self.dropped_lower_priority_total.saturating_add(1);
+                    self.revision = self.revision.saturating_add(1);
                     return MarkerIngestStatus::DroppedLowerPriority;
                 }
                 let _ = self.markers.remove(pos);
@@ -720,6 +731,7 @@ impl TaskMarkerStore {
             self.evicted_total = self.evicted_total.saturating_add(1);
         }
         self.markers.push_back(marker);
+        self.revision = self.revision.saturating_add(1);
         if evicted {
             MarkerIngestStatus::AcceptedEvictedOldest
         } else {
@@ -738,6 +750,7 @@ impl TaskMarkerStore {
         if raw.len() > MAX_MARKER_INPUT_BYTES {
             self.private_tokens_overflowed = true;
             self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
+            self.revision = self.revision.saturating_add(1);
             summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
             summary.push_warning(format!(
                 "marker input exceeds maximum size ({} > {} bytes); ignored",
@@ -758,6 +771,7 @@ impl TaskMarkerStore {
                 self.private_tokens_overflowed = true;
                 summary.truncated_input_lines = summary.truncated_input_lines.saturating_add(1);
                 self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
+                self.revision = self.revision.saturating_add(1);
                 summary.dropped_flood = summary.dropped_flood.saturating_add(1);
                 if summary.truncated_input_lines == 1 {
                     summary.push_warning(format!(
@@ -770,6 +784,7 @@ impl TaskMarkerStore {
 
             let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
                 self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
+                self.revision = self.revision.saturating_add(1);
                 summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
                 summary.push_warning(format!("line {}: invalid UTF-8", idx + 1));
                 continue;
@@ -801,6 +816,7 @@ impl TaskMarkerStore {
                 },
                 Err(err) => {
                     self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
+                    self.revision = self.revision.saturating_add(1);
                     summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
                     summary.push_warning(format!("line {}: {err}", idx + 1));
                 }
@@ -818,6 +834,7 @@ impl TaskMarkerStore {
             open_regular_file_readonly(path).map_err(|msg| MarkerError::Io(String::from(msg)))?;
         if file_len > MAX_MARKER_INPUT_BYTES as u64 {
             self.private_tokens_overflowed = true;
+            self.revision = self.revision.saturating_add(1);
             return Err(MarkerError::InputTooLarge {
                 bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
                 limit: MAX_MARKER_INPUT_BYTES,
@@ -829,6 +846,7 @@ impl TaskMarkerStore {
             .map_err(|_| MarkerError::Io(String::from("unable to read task marker file")))?;
         if buf.len() > MAX_MARKER_INPUT_BYTES {
             self.private_tokens_overflowed = true;
+            self.revision = self.revision.saturating_add(1);
             return Err(MarkerError::InputTooLarge {
                 bytes: buf.len(),
                 limit: MAX_MARKER_INPUT_BYTES,
@@ -887,12 +905,16 @@ impl TaskMarkerStore {
             return false;
         };
         let Some(next_stamp) = regular_file_stamp(&attached.path) else {
-            self.attached_file_stale = true;
+            if !self.attached_file_stale {
+                self.attached_file_stale = true;
+                self.revision = self.revision.saturating_add(1);
+            }
             return false;
         };
         if attached.last_stamp == Some(next_stamp) && !self.attached_file_stale {
             return false;
         }
+        let next_rev = self.revision.saturating_add(1);
         let mut reloaded = self.fresh_with_same_limits();
         match reloaded.load_ndjson_file(&attached.path) {
             Ok(_) => {
@@ -901,17 +923,25 @@ impl TaskMarkerStore {
                     last_stamp: Some(next_stamp),
                 });
                 reloaded.attached_file_stale = false;
+                reloaded.revision = next_rev;
                 *self = reloaded;
                 true
             }
             Err(MarkerError::InputTooLarge { .. }) => {
                 // An oversized append could introduce unindexed private IDs; fail closed until reloaded cleanly.
+                let changed = !self.attached_file_stale || !self.private_tokens_overflowed;
                 self.attached_file_stale = true;
                 self.private_tokens_overflowed = true;
+                if changed {
+                    self.revision = next_rev;
+                }
                 false
             }
             Err(_) => {
-                self.attached_file_stale = true;
+                if !self.attached_file_stale {
+                    self.attached_file_stale = true;
+                    self.revision = next_rev;
+                }
                 false
             }
         }
@@ -929,6 +959,7 @@ impl TaskMarkerStore {
         self.seen_private_token_set.clear();
         self.private_tokens_overflowed = false;
         self.attached_file_stale = false;
+        self.revision = self.revision.saturating_add(1);
     }
 
     #[must_use]

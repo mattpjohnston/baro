@@ -813,7 +813,7 @@ fn run_tui(
                 Ok(snap) => state.push_snapshot(snap),
                 Err(err) => state.last_poll_error = Some(err.to_string()),
             }
-            let _ = state.markers.refresh_attached_file();
+            let _ = state.refresh_markers_file();
             needs_redraw = true;
             next_tick = Instant::now() + tick_rate;
         }
@@ -837,7 +837,7 @@ fn run_tui_multi(
             for upd in updates {
                 state.apply_peer_update(upd);
             }
-            let _ = state.markers.refresh_attached_file();
+            let _ = state.refresh_markers_file();
             needs_redraw = true;
         }
 

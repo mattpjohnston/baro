@@ -1036,3 +1036,93 @@ fn tui_offline_reopen_keeps_displayed_report_when_explicit_file_missing() {
     );
     let _ = std::fs::remove_dir_all(&reload_dir);
 }
+
+#[test]
+fn tui_live_preview_export_refreshes_when_marker_file_exceeds_size_limit() {
+    use baro_core::markers::{
+        MAX_MARKER_INPUT_BYTES, MarkerKind, MarkerProducer, MarkerScope, MarkerText, TaskId,
+        TaskMarker,
+    };
+    use baro_core::report::{load_incident_report_file, save_incident_report_file};
+
+    let dir = std::env::temp_dir().join(format!("baro-tui-live-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let markers_path = dir.join("markers.ndjson");
+
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(8);
+    let ts = frames.last().expect("frame").timestamp_ms;
+    let marker = TaskMarker::new(
+        MarkerProducer::new("bench-runner").expect("prod"),
+        MarkerScope::new("epoch-1").expect("scope"),
+        TaskId::new("run-1").expect("id"),
+        MarkerKind::Start,
+        ts,
+    )
+    .with_summary(MarkerText::new("clean approved phase").expect("sum"), true);
+    let line = format!("{}\n", serde_json::to_string(&marker).expect("line"));
+    std::fs::write(&markers_path, &line).expect("write marker");
+
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_report_export_dir(dir.clone());
+    let _ = state
+        .markers
+        .attach_file(markers_path.clone())
+        .expect("attach");
+    state.open_report_preview();
+    assert_eq!(
+        state
+            .report_preview
+            .as_ref()
+            .and_then(|r| r.task_markers.markers.first())
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+
+    // Save an independent offline report before overflow to ensure reopened offline docs stay untouched.
+    let offline_path = dir.join("saved-offline.json");
+    let saved_before = state.report_preview.clone().expect("before");
+    let _ = save_incident_report_file(&offline_path, &saved_before).expect("save offline");
+
+    // Grow the watched marker file past 256 KiB while the live preview stays open.
+    let oversized = format!("{line}{}\n", "x".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    std::fs::write(&markers_path, oversized).expect("write oversized");
+
+    let exported_path = state
+        .export_frozen_report_local()
+        .expect("export rebuilt fail-closed report");
+    let exported = load_incident_report_file(&exported_path).expect("reload exported");
+    assert!(exported.task_markers.stale_source);
+    assert!(
+        exported
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none()),
+        "exported live preview must fail closed when marker file overflows"
+    );
+    assert!(
+        state
+            .report_preview
+            .as_ref()
+            .is_some_and(|r| r.task_markers.stale_source),
+        "displayed live preview must also refresh to fail-closed state"
+    );
+
+    // Reopening the previously saved offline file must stay read-only and unaffected by the watched file.
+    let reopened = load_incident_report_file(&offline_path).expect("reopen offline");
+    state.open_reopened_report(reopened);
+    let reexported = state.export_frozen_report_local().expect("export offline");
+    let reexported_doc = load_incident_report_file(&reexported).expect("reload reexported");
+    assert!(!reexported_doc.task_markers.stale_source);
+    assert_eq!(
+        reexported_doc
+            .task_markers
+            .markers
+            .first()
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
