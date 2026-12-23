@@ -2240,11 +2240,12 @@ fn round10_numeric_or_truncated_task_id_and_one_sided_expired_refresh() {
 
 #[test]
 fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood() {
-    // 1. Concatenated, truncated-second, mid-quote concatenated, and duplicate-key JSON lines all protect `orchid-17`.
+    // 1. Concatenated, truncated-second, mid-quote concatenated, nested-object, and duplicate-key JSON lines all protect `orchid-17`.
     for malformed in [
         "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17\"}",
         "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17",
         "{\"task_id\":\"a{\"task_id\":\"orchid-17\"}",
+        "{\"marker\":{\"task_id\":\"orchid-17\"}}",
         "{\"task_id\":\"orchid-17\",\"task_id\":\"b\"}",
         "{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"orchid-17\",\"task_id\":\"b\",\"kind\":\"start\",\"timestamp_ms\":10100}",
     ] {
@@ -2268,12 +2269,45 @@ fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood()
             "leaked orchid-17 for malformed input `{malformed}`"
         );
     }
+}
+
+#[test]
+fn round13_bad_utf8_and_spaced_or_camel_credentials() {
+    // Invalid UTF-8 inside a JSON-like marker line must fail closed rather than lossily corrupting task_id.
+    let mut utf8_bytes = Vec::new();
+    utf8_bytes.extend_from_slice(b"{\"task_id\":\"orchid-17");
+    utf8_bytes.push(0xff);
+    utf8_bytes.extend_from_slice(b"\"}\n");
+    utf8_bytes.extend_from_slice(
+        b"{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"v2\",\"kind\":\"start\",\"timestamp_ms\":10200,\"summary\":\"ref orchid-17\",\"approved_for_export\":true}\n",
+    );
+    let mut bad_utf8_store = TaskMarkerStore::new();
+    let _ = bad_utf8_store.ingest_ndjson_bytes(&utf8_bytes);
+    let bad_utf8_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(10_500, 12.0, 22.0),
+        ],
+        Some(&bad_utf8_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("bad utf8 rep");
+    assert!(
+        !bad_utf8_rep
+            .to_json_pretty()
+            .expect("json")
+            .contains("orchid-17"),
+        "invalid UTF-8 JSON line must fail closed and never leak orchid-17"
+    );
 
     // 2. Common credential/CLI fragments blocked on build & tampered offline reopen (valid JSON mutation).
     let creds = [
         "{\"password\":\"samplevalue\"}",
+        "{\"clientSecret\":\"samplevalue\"}",
         "access_token: samplevalue",
         "X-API-Key: samplevalue",
+        "X-API-Key : samplevalue",
+        "password : samplevalue",
         "{\"api-key\":\"samplevalue\"}",
         "can't log in: {\"password\":\"samplevalue\"}",
         "mysql -psamplevalue",
@@ -2298,14 +2332,14 @@ fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood()
             MarkerScope::new("ok").expect("s"),
             TaskId::new("cid-ok").expect("id"),
             MarkerKind::Finish,
-            10_900,
+            11_500,
         )
         .with_summary(MarkerText::new("clean stage -3% delta").expect("ok"), true),
     );
     let crep = IncidentReport::from_snapshots(
         &[
             build_healthy_snap(10_000, 10.0, 20.0),
-            build_healthy_snap(11_000, 12.0, 22.0),
+            build_healthy_snap(12_000, 12.0, 22.0),
         ],
         Some(&cred_store),
         ReportBuildOptions::default(),

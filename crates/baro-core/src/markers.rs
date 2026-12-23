@@ -833,8 +833,15 @@ impl TaskMarkerStore {
             non_empty_lines = non_empty_lines.saturating_add(1);
 
             let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
-                let lossy = String::from_utf8_lossy(trimmed_bytes);
-                self.record_private_tokens_from_malformed_line(&lossy);
+                // Fail closed before any lossy UTF-8 conversion if raw bytes look like JSON or marker fields.
+                if trimmed_bytes.contains(&b'{')
+                    || trimmed_bytes.contains(&b'}')
+                    || trimmed_bytes.windows(7).any(|w| w == b"task_id")
+                    || trimmed_bytes.windows(8).any(|w| w == b"producer")
+                    || trimmed_bytes.windows(5).any(|w| w == b"scope")
+                {
+                    self.private_tokens_overflowed = true;
+                }
                 self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
                 self.revision = self.revision.saturating_add(1);
                 summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
@@ -1108,7 +1115,13 @@ impl<'de> serde::de::Visitor<'de> for PrivateFieldVisitor {
                 let val = map.next_value::<serde_json::Value>()?;
                 fields.push((key, val));
             } else {
-                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                // Fail closed if an unknown field carries a nested object or array that could hide private IDs.
+                let val = map.next_value::<serde_json::Value>()?;
+                if val.is_object() || val.is_array() {
+                    return Err(serde::de::Error::custom(
+                        "nested structured value in malformed marker",
+                    ));
+                }
             }
         }
         Ok(fields)

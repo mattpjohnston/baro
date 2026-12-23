@@ -334,8 +334,28 @@ pub(crate) fn is_safe_scope_label(raw: &str, max_chars: usize) -> bool {
     saw_token
 }
 
-fn is_sensitive_keyword_or_id(lower_part: &str) -> bool {
-    let normalized = lower_part.replace('-', "_");
+fn camel_to_snake_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(4));
+    let mut prev: Option<char> = None;
+    for ch in raw.chars() {
+        if ch == '-' {
+            out.push('_');
+            prev = Some('_');
+            continue;
+        }
+        if ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+        {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev = Some(ch);
+    }
+    out
+}
+
+fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
+    let normalized = camel_to_snake_lower(raw_part);
     if SENSITIVE_KEYWORDS.contains(&normalized.as_str()) || is_keyword_plus_digits(&normalized) {
         return true;
     }
@@ -429,7 +449,7 @@ fn has_quoted_sensitive_key(text: &str) -> bool {
                 && let Some(after_close) = after_open.get(rel_close + quote.len_utf8()..)
                 && after_close.trim_start().starts_with(':')
             {
-                let key = inner.trim().to_ascii_lowercase();
+                let key = inner.trim();
                 if !key.is_empty()
                     && key
                         .split(':')
@@ -466,12 +486,22 @@ fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
         {
             return true;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some((prefix, _rest)) = lower.split_once(':')
+        if let Some((prefix, _rest)) = trimmed.split_once(':')
             && is_sensitive_keyword_or_id(prefix)
         {
             return true;
         }
+        // Catch credential keys separated from `:` by whitespace (e.g. `X-API-Key : samplevalue`, `password : val`).
+        if words.get(idx + 1).is_some_and(|next| next.starts_with(':'))
+            && trimmed
+                .trim_end_matches(':')
+                .rsplit(':')
+                .next()
+                .is_some_and(|seg| !seg.is_empty() && is_sensitive_keyword_or_id(seg))
+        {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
         if SENSITIVE_KEYWORDS.contains(&lower.as_str())
             && words.get(idx + 1).is_some_and(|next| {
                 next.trim_matches(|c: char| !c.is_ascii_alphanumeric())
@@ -506,7 +536,7 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
             && !bare.contains("::")
             && let Some(last_seg) = bare.trim_end_matches(':').rsplit(':').next()
             && !last_seg.is_empty()
-            && is_sensitive_keyword_or_id(&last_seg.to_ascii_lowercase())
+            && is_sensitive_keyword_or_id(last_seg)
         {
             return true;
         }
@@ -593,7 +623,7 @@ fn has_sensitive_colon_structure(tok: &str) -> bool {
         if left.is_empty() || right.is_empty() {
             continue;
         }
-        if is_sensitive_keyword_or_id(&left.to_ascii_lowercase()) {
+        if is_sensitive_keyword_or_id(left) {
             return true;
         }
         if is_sensitive_atom(&format!("{left}:{right}")) {
