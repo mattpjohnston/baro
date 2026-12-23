@@ -769,11 +769,13 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             {
                 "crates/a/tests/one.rs": """fn check_tag_a(actual: &str, label: &str) {
     let trimmed = actual.trim();
+    assert!(!trimmed.is_empty(), "empty value for {label}");
     assert_ne!(trimmed, "{label}", "unexpected placeholder for {label}");
 }
 """,
                 "crates/a/tests/two.rs": """fn check_tag_b(actual: &str, name: &str) {
     let trimmed = actual.trim();
+    assert!(!trimmed.is_empty(), "empty value for {name}");
     assert_ne!(trimmed, "{name}", "unexpected placeholder for {name}");
 }
 """,
@@ -784,7 +786,7 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             "assert_ne! comparison literal is not rewritten as a format capture",
         )
 
-        # Local `impl Trait for Type` inside a function body must not be treated as a `for ... in` loop.
+        # Local `impl Trait for Type` inside a function body must not swallow following let bindings.
         write_tree(
             tmp,
             {
@@ -794,6 +796,7 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
         fn wake(self: Arc<Self>) {}
     }
     let deadline = limit.saturating_add(10);
+    assert!(deadline > 0, "expired {deadline}");
     deadline.saturating_mul(2)
 }
 """,
@@ -803,6 +806,7 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
         fn wake(self: Arc<Self>) {}
     }
     let timeout = limit.saturating_add(10);
+    assert!(timeout > 0, "expired {timeout}");
     timeout.saturating_mul(2)
 }
 """,
@@ -813,6 +817,36 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             "local impl Trait for Type does not swallow following let bindings",
             [
                 "crates/a/tests/two.rs:1 (fn local_impl_b) duplicates crates/a/tests/one.rs:1 (fn local_impl_a)",
+            ],
+        )
+
+        # Struct-destructuring `for` loops normalise shorthand and explicit bindings identically.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn sum_io_a(samples: &[ProcessSample]) -> u64 {
+    let mut total = 0_u64;
+    for ProcessSample { io_bytes_per_sec, .. } in samples {
+        total = total.saturating_add(*io_bytes_per_sec);
+    }
+    total
+}
+""",
+                "crates/a/tests/two.rs": """fn sum_io_b(samples: &[ProcessSample]) -> u64 {
+    let mut acc = 0_u64;
+    for ProcessSample { io_bytes_per_sec: rate, .. } in samples {
+        acc = acc.saturating_add(*rate);
+    }
+    acc
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "struct-destructuring for loop normalises shorthand and explicit bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn sum_io_b) duplicates crates/a/tests/one.rs:1 (fn sum_io_a)",
             ],
         )
 

@@ -1489,6 +1489,33 @@ def normalise_fn_tokens(
                         db = max(0, db - 1)
                     elif pt == '{':
                         if dp == 0 and db == 0 and dbr == 0:
+                            # Allow struct-destructuring patterns (`for Foo { x, .. } in iter`)
+                            # while rejecting item bodies (`impl Trait for Type { ... }`).
+                            close_brace = fj + 1
+                            inner_depth = 1
+                            has_stmt_tok = False
+                            while close_brace < bn and inner_depth > 0:
+                                ck, ct = body_toks[close_brace]
+                                if ck == 'punct':
+                                    if ct == '{':
+                                        inner_depth += 1
+                                    elif ct == '}':
+                                        inner_depth -= 1
+                                    elif ct == ';':
+                                        has_stmt_tok = True
+                                elif ck == 'ident' and ct in (
+                                    'fn', 'let', 'impl', 'struct', 'enum', 'trait', 'type', 'use', 'mod',
+                                ):
+                                    has_stmt_tok = True
+                                close_brace += 1
+                            after_tok = body_toks[close_brace] if close_brace < bn else None
+                            if (
+                                inner_depth == 0
+                                and not has_stmt_tok
+                                and after_tok in (('ident', 'in'), ('punct', '|'), ('punct', ','))
+                            ):
+                                fj = close_brace
+                                continue
                             break
                         dbr += 1
                     elif pt == '}':
