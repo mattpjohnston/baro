@@ -1,6 +1,6 @@
 //! Optional scoped task boundary markers with malformed-input and flood protection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read as _;
@@ -10,7 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::report_redact::{
-    open_regular_file_readonly, open_regular_file_rw_create, sanitize_json_error,
+    is_safe_identifier_label, is_safe_scope_label, open_regular_file_readonly,
+    open_regular_file_rw_create, sanitize_json_error,
 };
 use crate::types::DomainError;
 
@@ -35,6 +36,7 @@ const MAX_INGEST_WARNINGS: usize = 16;
 const MAX_TRACKED_PRODUCERS: usize = 64;
 const MAX_RETAINED_PER_PRODUCER: usize = 64;
 const MAX_TRACKED_TIMESTAMPS_PER_PRODUCER: usize = 128;
+const MAX_TRACKED_PRIVATE_TOKENS: usize = 1_024;
 
 /// Opens or creates a local regular task-marker file read-write (`0o600` on Unix) without
 /// following symlinks or blocking on named pipes/FIFOs.
@@ -379,6 +381,7 @@ pub enum MarkerIngestStatus {
     AcceptedEvictedOldest,
     DuplicateIgnored,
     DroppedFloodLimit,
+    DroppedLowerPriority,
 }
 
 /// Summary of parsing and ingesting an optional NDJSON stream of task markers.
@@ -494,6 +497,9 @@ pub struct TaskMarkerStore {
     rejected_malformed_total: usize,
     dropped_flood_total: usize,
     evicted_total: usize,
+    seen_private_tokens: Vec<String>,
+    seen_private_token_set: HashSet<String>,
+    private_tokens_overflowed: bool,
     attached_file: Option<MarkerFileWatcher>,
     attached_file_stale: bool,
 }
@@ -531,6 +537,9 @@ impl TaskMarkerStore {
             rejected_malformed_total: 0,
             dropped_flood_total: 0,
             evicted_total: 0,
+            seen_private_tokens: Vec::new(),
+            seen_private_token_set: HashSet::new(),
+            private_tokens_overflowed: false,
             attached_file: None,
             attached_file_stale: false,
         }
@@ -570,6 +579,40 @@ impl TaskMarkerStore {
     #[must_use]
     pub const fn is_attached_file_stale(&self) -> bool {
         self.attached_file_stale
+    }
+
+    /// Returns bounded private marker tokens observed across retention and eviction, plus whether the index overflowed.
+    #[must_use]
+    pub(crate) fn private_token_history(&self) -> (&[String], bool) {
+        (&self.seen_private_tokens, self.private_tokens_overflowed)
+    }
+
+    fn record_private_tokens_for(&mut self, marker: &TaskMarker) {
+        self.record_private_token(marker.task_id.as_str());
+        let prod = marker.producer.as_str();
+        if !is_safe_identifier_label(prod, 48) {
+            self.record_private_token(prod);
+        }
+        let scope = marker.scope.as_str();
+        if !is_safe_scope_label(scope, 64) {
+            self.record_private_token(scope);
+        }
+    }
+
+    fn record_private_token(&mut self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let key = token.to_ascii_lowercase();
+        if self.seen_private_token_set.contains(&key) {
+            return;
+        }
+        if self.seen_private_tokens.len() >= MAX_TRACKED_PRIVATE_TOKENS {
+            self.private_tokens_overflowed = true;
+            return;
+        }
+        let _ = self.seen_private_token_set.insert(key);
+        self.seen_private_tokens.push(token.to_owned());
     }
 
     /// Records a single validated marker with duplicate filtering, per-producer flood limiting, and bounded eviction.
@@ -627,21 +670,32 @@ impl TaskMarkerStore {
             return MarkerIngestStatus::DroppedFloodLimit;
         }
 
+        self.record_private_tokens_for(&marker);
+
         let per_producer_cap = MAX_RETAINED_PER_PRODUCER.min(self.capacity);
         let producer_owned = self
             .markers
             .iter()
             .filter(|existing| existing.producer == marker.producer)
             .count();
-        let evicted = if producer_owned >= per_producer_cap {
-            if let Some(pos) = select_eviction_index(&self.markers, Some(&marker.producer)) {
-                let _ = self.markers.remove(pos);
-                true
-            } else {
-                false
-            }
+        let eviction_scope = if producer_owned >= per_producer_cap {
+            Some(Some(&marker.producer))
         } else if self.markers.len() >= self.capacity {
-            if let Some(pos) = select_eviction_index(&self.markers, None) {
+            Some(None)
+        } else {
+            None
+        };
+        let evicted = if let Some(filter) = eviction_scope {
+            if let Some(pos) = select_eviction_index(&self.markers, filter) {
+                let victim_rank = self
+                    .markers
+                    .get(pos)
+                    .map_or(0, |existing| marker_kind_rank(existing.kind));
+                if marker_kind_rank(marker.kind) < victim_rank {
+                    // Never allow an incoming lower-priority marker to displace higher-priority retained failures.
+                    self.evicted_total = self.evicted_total.saturating_add(1);
+                    return MarkerIngestStatus::DroppedLowerPriority;
+                }
                 let _ = self.markers.remove(pos);
                 true
             } else {
@@ -724,6 +778,9 @@ impl TaskMarkerStore {
                                 "producer exceeded marker flood rate limit; excess markers dropped",
                             ));
                         }
+                    }
+                    MarkerIngestStatus::DroppedLowerPriority => {
+                        summary.evicted_oldest = summary.evicted_oldest.saturating_add(1);
                     }
                 },
                 Err(err) => {
@@ -840,6 +897,9 @@ impl TaskMarkerStore {
         self.rejected_malformed_total = 0;
         self.dropped_flood_total = 0;
         self.evicted_total = 0;
+        self.seen_private_tokens.clear();
+        self.seen_private_token_set.clear();
+        self.private_tokens_overflowed = false;
         self.attached_file_stale = false;
     }
 
@@ -853,24 +913,25 @@ impl TaskMarkerStore {
     }
 }
 
+const fn marker_kind_rank(kind: MarkerKind) -> u8 {
+    match kind {
+        MarkerKind::Start => 0,
+        MarkerKind::Finish => 1,
+        MarkerKind::Fail => 2,
+    }
+}
+
 /// Evicts the oldest lowest-priority marker (`Start` before `Finish` before `Fail`)
 /// so bounded retention preserves failure evidence instead of dropping it silently.
 fn select_eviction_index(
     markers: &VecDeque<TaskMarker>,
     producer_filter: Option<&MarkerProducer>,
 ) -> Option<usize> {
-    let rank = |kind: MarkerKind| -> u8 {
-        match kind {
-            MarkerKind::Start => 0,
-            MarkerKind::Finish => 1,
-            MarkerKind::Fail => 2,
-        }
-    };
     markers
         .iter()
         .enumerate()
         .filter(|(_, m)| producer_filter.is_none_or(|p| &m.producer == p))
-        .min_by_key(|(idx, m)| (rank(m.kind), *idx))
+        .min_by_key(|(idx, m)| (marker_kind_rank(m.kind), *idx))
         .map(|(idx, _)| idx)
 }
 

@@ -75,6 +75,7 @@ fn build_adversarial_snapshots(count: usize) -> Result<Vec<SystemSnapshot>, Stri
 fn build_healthy_snap(ts_ms: u64, cpu: f32, mem: f32) -> SystemSnapshot {
     let mut sim = SimCollector::with_scenario(1, SimScenario::AgentsMemory);
     let mut snap = sim.preseed_history(1).remove(0);
+    snap.host.hardware_summary = String::from("Apple M4 Max (16C / 40G)");
     snap.timestamp_ms = ts_ms;
     snap.cpu.total_pct = Percent::new(cpu);
     snap.cpu.run_queue_len = 1;
@@ -1350,4 +1351,134 @@ fn round3_boundary_gaps_tail_missing_slow_cadence_and_separate_source_capacity()
     assert_eq!(slow_rep.provenance.history_capacity_frames, 900);
     assert_eq!(slow_rep.provenance.source_history_capacity_frames, Some(30));
     assert!(slow_rep.render_text_summary().contains("source_cap=30"));
+}
+
+#[test]
+fn round4_opaque_aliases_hostports_evicted_ids_priority_and_requested_expected_coverage() {
+    // Embedded hex runs and lowercase ULIDs in prefixed aliases are rejected.
+    assert!(HostAlias::new("runner550e8400e29b41d4a716446655440000").is_err());
+    assert!(HostAlias::new("ci-01arz3ndektsv4rrffq69g5fav").is_err());
+
+    // Network identifiers (`fd12:3456:789a::`, `gpu.prod.internal:8443`, `build-node:8443`) survive
+    // as retained markers while their approved summaries are strictly redacted.
+    let mut net_store = TaskMarkerStore::new();
+    for (idx, text) in [
+        "Peer fd12:3456:789a:: stalled",
+        "Target gpu.prod.internal:8443 timed out",
+        "Connecting to build-node:8443 failed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = net_store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("net").expect("s"),
+                TaskId::new(format!("net-{idx}")).expect("id"),
+                MarkerKind::Fail,
+                10_000 + idx as u64 * 100,
+            )
+            .with_summary(MarkerText::new(text).expect("sum"), true),
+        );
+    }
+    let net_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(11_000, 12.0, 22.0),
+        ],
+        Some(&net_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("net rep");
+    assert_eq!(net_rep.task_markers.markers.len(), 3);
+    assert!(
+        net_rep
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.text_redacted && m.approved_summary.is_none())
+    );
+}
+
+#[test]
+fn round4_evicted_ids_priority_and_requested_expected_coverage_hold() {
+    // Evicted private task ID (`orchid-17`) still blocks later approved summary referencing it,
+    // AND incoming Start cannot displace 64 retained Fail markers.
+    let mut prio_store = TaskMarkerStore::new();
+    let _ = prio_store.ingest(TaskMarker::new(
+        MarkerProducer::new("ci").expect("p"),
+        MarkerScope::new("run").expect("s"),
+        TaskId::new("orchid-17").expect("id"),
+        MarkerKind::Start,
+        10_000,
+    ));
+    for batch in 1..=3_u64 {
+        for i in 0..24_u64 {
+            let _ = prio_store.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("run").expect("s"),
+                TaskId::new(format!("fail-{batch}-{i}")).expect("id"),
+                MarkerKind::Fail,
+                10_000 + batch * 15_000 + i * 10,
+            ));
+        }
+    }
+    assert_eq!(
+        prio_store.ingest(TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new("late-start").expect("id"),
+            MarkerKind::Start,
+            80_000,
+        )),
+        MarkerIngestStatus::DroppedLowerPriority
+    );
+    let _ = prio_store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("other").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new("check-1").expect("id"),
+            MarkerKind::Fail,
+            80_500,
+        )
+        .with_summary(
+            MarkerText::new("Blocked behind orchid-17").expect("sum"),
+            true,
+        ),
+    );
+    let prio_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(81_000, 15.0, 25.0),
+        ],
+        Some(&prio_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("prio rep");
+    assert!(
+        !prio_rep
+            .to_json_pretty()
+            .expect("json")
+            .contains("orchid-17")
+    );
+
+    // Expected sample count covers full requested 0..=60s range (61 expected for 11 retained 1s demo frames),
+    // and simulated snapshots ignore mismatched transport tick_ms (10_000 ms) in favor of 1s sim timestamps.
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let eleven = sim.preseed_history(11);
+    let start_ts = eleven.first().expect("f0").timestamp_ms;
+    let tail = IncidentReport::from_snapshots(
+        &eleven,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(start_ts),
+            to_ms: Some(start_ts + 60_000),
+            advertised_cadence_ms: Some(10_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("tail rep");
+    assert_eq!(tail.provenance.cadence_ms, Some(1_000));
+    assert_eq!(tail.coverage.sample_count, 11);
+    assert_eq!(tail.coverage.expected_sample_count, 61);
 }

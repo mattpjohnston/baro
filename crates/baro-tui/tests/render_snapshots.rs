@@ -981,5 +981,58 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
         narrow_err.contains("Export failed"),
         "expected visible failure status in 40-col pane:\n{narrow_err}"
     );
+    // Even at 40x10 short pane height, report preview reclaims subsystem rows so body text scrolls visibly.
+    let short_pane = render_to_string(&state, 40, 10);
+    assert!(
+        short_pane.contains("Baro redacted") || short_pane.contains("Host alias"),
+        "expected visible report body rows in 40x10 pane:\n{short_pane}"
+    );
     let _ = std::fs::remove_file(&blocker);
+}
+
+#[test]
+fn tui_offline_reopen_keeps_displayed_report_when_explicit_file_missing() {
+    use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions};
+
+    // Explicitly opened offline report whose file is later deleted MUST NOT silently switch to another report.
+    let reload_dir =
+        std::env::temp_dir().join(format!("baro-tui-reload-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&reload_dir);
+    std::fs::create_dir_all(&reload_dir).expect("reload dir");
+    let other_rep = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("unrelated-other").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("other");
+    let _ = baro_core::report::save_incident_report_file(
+        &reload_dir.join("baro-incident-999.json"),
+        &other_rep,
+    )
+    .expect("save other");
+    let missing_explicit = reload_dir.join("deleted-custom.json");
+    let original_rep = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("original-custom").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("orig");
+    let mut reload_state = AppState::new(ThemeKind::Dark);
+    reload_state.set_report_export_dir(reload_dir.clone());
+    reload_state.open_offline_viewer(original_rep, Some(missing_explicit));
+    assert!(reload_state.reopen_saved_report_local().is_err());
+    assert_eq!(
+        reload_state
+            .report_preview
+            .as_ref()
+            .map(|r| r.host_alias.as_str()),
+        Some("original-custom")
+    );
+    let _ = std::fs::remove_dir_all(&reload_dir);
 }

@@ -481,12 +481,26 @@ fn is_sensitive_token(tok: &str) -> bool {
     if let Some((host, port)) = lower.rsplit_once(':')
         && !host.is_empty()
         && !port.is_empty()
+        && port.len() <= 5
         && port.bytes().all(|b| b.is_ascii_digit())
-        && (is_ip_or_hostport(host) || is_hostname_or_filename_token(host))
+        && port.parse::<u16>().is_ok()
+        && (is_ip_or_hostport(host)
+            || is_hostname_or_filename_token(host)
+            || is_single_label_hostname(host))
     {
         return true;
     }
     is_hostname_or_filename_token(&lower)
+}
+
+fn is_single_label_hostname(lower_host: &str) -> bool {
+    let bytes = lower_host.as_bytes();
+    bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn is_keyword_plus_digits(lower_part: &str) -> bool {
@@ -582,18 +596,45 @@ fn has_secret_prefix(lower: &str) -> bool {
 }
 
 fn is_opaque_id_token(tok: &str) -> bool {
-    if contains_embedded_uuid(tok) || is_single_opaque_segment(tok) {
+    if contains_embedded_uuid(tok) || has_long_hex_run(tok) || is_single_opaque_segment(tok) {
         return true;
     }
     tok.split(['-', '_', ':']).any(|seg| {
         let lower = seg.to_ascii_lowercase();
-        has_secret_prefix(&lower) || is_single_opaque_segment(seg)
+        has_secret_prefix(&lower) || has_long_hex_run(seg) || is_single_opaque_segment(seg)
     })
+}
+
+fn has_long_hex_run(tok: &str) -> bool {
+    let mut run_len = 0_usize;
+    let mut run_has_digit = false;
+    for &b in tok.as_bytes() {
+        if b.is_ascii_hexdigit() {
+            run_len = run_len.saturating_add(1);
+            if b.is_ascii_digit() {
+                run_has_digit = true;
+            }
+            if run_len >= 16 && run_has_digit {
+                return true;
+            }
+        } else {
+            run_len = 0;
+            run_has_digit = false;
+        }
+    }
+    false
 }
 
 fn is_single_opaque_segment(seg: &str) -> bool {
     if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
+    }
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let digits = seg.bytes().filter(u8::is_ascii_digit).count();
+        let letters = seg.bytes().filter(u8::is_ascii_alphabetic).count();
+        if digits >= 2 && letters >= 4 {
+            return true;
+        }
     }
     seg.len() >= 20
         && seg

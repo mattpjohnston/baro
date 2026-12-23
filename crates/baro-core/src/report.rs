@@ -645,21 +645,26 @@ impl IncidentReport {
         let mut ordered: Vec<&SystemSnapshot> = snapshots.iter().collect();
         ordered.sort_by_key(|s| s.timestamp_ms);
 
-        // Simulated snapshots (including `barod --demo`) always disclose demo provenance.
+        // Simulated snapshots (including `barod --demo`) always disclose demo provenance
+        // and use their simulated timestamp spacing rather than transport polling interval.
         let mut options = options;
-        if ordered
+        let is_simulated = ordered
             .iter()
-            .any(|s| s.host.hardware_summary.ends_with("(simulated)"))
-        {
+            .any(|s| s.host.hardware_summary.ends_with("(simulated)"));
+        if is_simulated {
             options.source_kind = ReplaySourceKind::DemoSimulation;
         }
 
         let retained_earliest_ms = ordered.first().map(|s| s.timestamp_ms);
         let retained_latest_ms = ordered.last().map(|s| s.timestamp_ms);
-        let cadence_ms = options
-            .advertised_cadence_ms
-            .filter(|&ms| ms > 0)
-            .or_else(|| estimate_cadence_ms(&ordered));
+        let cadence_ms = if is_simulated {
+            estimate_cadence_ms(&ordered).or(Some(1_000))
+        } else {
+            options
+                .advertised_cadence_ms
+                .filter(|&ms| ms > 0)
+                .or_else(|| estimate_cadence_ms(&ordered))
+        };
         let history_capacity = if options.history_capacity_frames > 0 {
             options.history_capacity_frames
         } else {
@@ -1398,6 +1403,12 @@ fn build_expired_window_report(
 
     let host_context = ordered.last().map(|snap| redacted_host_context(snap));
 
+    let expected_sample_count = expected_empty_window_samples(
+        (req_from, req_to),
+        cadence_ms,
+        !sampling_gaps.is_empty() || purely_before || purely_after,
+    );
+
     IncidentReport {
         schema: String::from(REPORT_SCHEMA_ID),
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1416,7 +1427,7 @@ fn build_expired_window_report(
         coverage: HistoryCoverage {
             status,
             sample_count: 0,
-            expected_sample_count: 0,
+            expected_sample_count,
             compacted_frame_count: 0,
             total_omitted_processes: 0,
             expired_before_retention: purely_before || expired_before_retention,
@@ -1457,6 +1468,28 @@ fn build_expired_window_report(
         },
         timeline: Vec::new(),
         task_markers,
+    }
+}
+
+fn expected_empty_window_samples(
+    req_bounds: (u64, u64),
+    cadence_ms: Option<u64>,
+    has_missing_or_gap: bool,
+) -> usize {
+    let Some(step) = cadence_ms.filter(|&s| s > 0) else {
+        return 0;
+    };
+    let (req_from, req_to) = req_bounds;
+    if req_to < req_from {
+        return 0;
+    }
+    let span = req_to.saturating_sub(req_from);
+    if span >= step {
+        usize::try_from(span / step)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    } else {
+        usize::from(has_missing_or_gap)
     }
 }
 
@@ -2490,12 +2523,8 @@ fn compute_expected_sample_count(
     ) else {
         return window_indices.len();
     };
-    let earliest = ordered
-        .first()
-        .map_or(first.timestamp_ms, |s| s.timestamp_ms);
-    let latest = ordered.last().map_or(last.timestamp_ms, |s| s.timestamp_ms);
-    let effective_start = req_bounds.0.max(earliest).min(first.timestamp_ms);
-    let effective_end = req_bounds.1.min(latest).max(last.timestamp_ms);
+    let effective_start = req_bounds.0.min(first.timestamp_ms);
+    let effective_end = req_bounds.1.max(last.timestamp_ms);
     let span = effective_end.saturating_sub(effective_start);
     usize::try_from(span / step)
         .unwrap_or(window_indices.len())
@@ -2728,8 +2757,10 @@ fn build_redacted_markers(
     let Some(store) = store else {
         return TaskMarkersSection::default();
     };
+    let (history_tokens, token_index_overflowed) = store.private_token_history();
     let all_store_markers = store.all_sorted();
-    let forbidden_tokens = collect_all_private_marker_tokens(&all_store_markers);
+    let mut forbidden_tokens: Vec<&str> = history_tokens.iter().map(String::as_str).collect();
+    forbidden_tokens.extend(collect_all_private_marker_tokens(&all_store_markers));
     let in_range = store.markers_in_range(start_ms, end_ms);
     let truncated_count = in_range.len().saturating_sub(MAX_REPORT_MARKERS);
     let selected = select_priority_report_markers(in_range, target_ts_ms);
@@ -2765,6 +2796,7 @@ fn build_redacted_markers(
         let (approved_summary, text_redacted) = redact_marker_text(
             marker,
             &forbidden_tokens,
+            token_index_overflowed,
             producer_redacted.then_some(raw_producer),
             scope_redacted.then_some(raw_scope),
         );
@@ -2936,13 +2968,14 @@ fn redact_marker_scope(
 fn redact_marker_text(
     marker: &TaskMarker,
     forbidden_tokens: &[&str],
+    token_index_overflowed: bool,
     redacted_producer: Option<&str>,
     redacted_scope: Option<&str>,
 ) -> (Option<String>, bool) {
     let Some(summary) = &marker.summary else {
         return (None, false);
     };
-    if !marker.approved_for_export {
+    if !marker.approved_for_export || token_index_overflowed {
         return (None, true);
     }
     let text = summary.as_str();

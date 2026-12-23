@@ -237,8 +237,25 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
+    if state.input_mode == InputMode::ReportPreview {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let [hdr, preview_area, ftr] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+        ];
+        render_header(frame, hdr, state, snap, eval, palette, true);
+        render_report_preview(frame, preview_area, state, palette);
+        render_footer(frame, ftr, state, palette, true);
+        return;
+    }
+
     let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.input_mode != InputMode::ReportPreview
         && state.inspector_open
         && state.selected_workload().is_some();
     let inline_insp_h = if show_inspector && area.height >= 13 {

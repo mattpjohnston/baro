@@ -813,17 +813,15 @@ impl GuiState {
     /// # Errors
     /// Returns [`ReportError`] if no saved report exists or validation fails.
     pub fn reopen_last_exported_report(&mut self) -> Result<PathBuf, ReportError> {
-        let target = self
-            .last_exported_report_path
-            .clone()
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                let dir = self
-                    .report_export_dir
-                    .clone()
-                    .unwrap_or_else(default_reports_dir);
-                find_latest_report_in_dir(&dir)
-            });
+        let target = if let Some(explicit) = self.last_exported_report_path.clone() {
+            Some(explicit)
+        } else {
+            let dir = self
+                .report_export_dir
+                .clone()
+                .unwrap_or_else(default_reports_dir);
+            find_latest_report_in_dir(&dir)
+        };
         let Some(path) = target else {
             self.ensure_report_modal_open();
             self.report_status = Some(String::from(
