@@ -395,26 +395,24 @@ fn is_normalized_sensitive_key(normalized: &str) -> bool {
 
 const UNAMBIGUOUS_SECRET_SUFFIXES: &[&str] = &[
     "password",
+    "passwords",
     "passwd",
     "secret",
+    "secrets",
     "token",
-    "apikey",
-    "authkey",
-    "signingkey",
-    "privatekey",
-    "masterkey",
-    "encryptionkey",
     "bearer",
     "cookie",
+    "cookies",
     "authorization",
     "credential",
+    "credentials",
 ];
 
 fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
     // Check plain case-insensitive normalization (`PassWord` -> `password`),
     // camelCase/acronym normalization (`DBPassword` -> `db_password`, `signingKey` -> `signing_key`),
-    // and compact alphanumeric secret suffixes (`DBPassWord` -> `dbpassword`) without matching
-    // benign ML terms like `tokenizer`, `tokenization`, or `tokens`.
+    // and compact alphanumeric secret/key suffixes (`DBPassWord`, `secretkey`, `accesskey`, `credentials`)
+    // without matching benign ML terms like `tokenizer`, `tokenization`, or `tokens`.
     let plain: String = raw_part
         .chars()
         .map(|c| {
@@ -438,9 +436,20 @@ fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let compact_alpha = compact.trim_end_matches(|c: char| c.is_ascii_digit());
-    UNAMBIGUOUS_SECRET_SUFFIXES
+    if UNAMBIGUOUS_SECRET_SUFFIXES
         .iter()
         .any(|suffix| compact_alpha.ends_with(suffix))
+    {
+        return true;
+    }
+    compact_alpha
+        .strip_suffix("key")
+        .or_else(|| compact_alpha.strip_suffix("keys"))
+        .is_some_and(|head| {
+            SENSITIVE_KEY_PREFIXES
+                .iter()
+                .any(|prefix| head.ends_with(prefix))
+        })
 }
 
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
@@ -489,22 +498,64 @@ fn has_windows_drive_path(text: &str) -> bool {
     false
 }
 
-fn strip_trailing_qualifier(prefix: &str) -> &str {
-    let mut cur = prefix.trim_end();
-    if let Some(without_close) = cur.strip_suffix(')')
-        && let Some(open_idx) = without_close.rfind('(')
-        && let Some(before_paren) = without_close.get(..open_idx)
-        && !before_paren.trim().is_empty()
-    {
-        cur = before_paren.trim_end();
+fn is_label_wrapper_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '*'
+                | '~'
+                | '_'
+                | ']'
+                | '}'
+                | '\u{201c}'
+                | '\u{201d}'
+                | '\u{2018}'
+                | '\u{2019}'
+        )
+}
+
+fn strip_balanced_trailing_paren(s: &str) -> Option<&str> {
+    if !s.ends_with(')') {
+        return None;
     }
-    cur
+    let mut depth = 0_usize;
+    let mut matched_open = None;
+    for (idx, ch) in s.char_indices().rev() {
+        match ch {
+            ')' => depth = depth.saturating_add(1),
+            '(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    matched_open = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open_idx = matched_open?;
+    let before = s.get(..open_idx)?.trim_end();
+    (!before.is_empty()).then_some(before)
+}
+
+fn clean_colon_key_prefix(prefix: &str) -> &str {
+    let mut cur = prefix;
+    loop {
+        let trimmed = cur.trim_end_matches(is_label_wrapper_char);
+        if let Some(without_qual) = strip_balanced_trailing_paren(trimmed) {
+            cur = without_qual;
+            continue;
+        }
+        return trimmed.trim_end_matches(')');
+    }
 }
 
 /// Scans every `:` in `text` and inspects the immediately preceding 1- or 2-word key label
-/// across JSON/YAML quotes, Markdown emphasis/backticks, parenthesized qualifiers, dotted/hyphenated
-/// keys, and spaces (e.g. `{"DBPassWord":"..."}`, `{"API Key":"..."}`, `Password (prod): ...`,
-/// `**Password**: ...`, `` `auth.token`: ... ``, `db.password : ...`).
+/// across JSON/YAML quotes, Markdown emphasis/backticks, balanced parenthesized qualifiers,
+/// dotted/hyphenated keys, and spaces (e.g. `{"DBPassWord":"..."}`, `{"API key (prod)":"..."}`,
+/// `**Password (prod)**: ...`, `Password (prod (EU)): ...`, `Secret value: ...`).
 fn has_sensitive_key_before_colon(text: &str) -> bool {
     for (colon_idx, ch) in text.char_indices() {
         if ch != ':' {
@@ -513,25 +564,7 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
         let Some(prefix) = text.get(..colon_idx) else {
             continue;
         };
-        let without_qual = strip_trailing_qualifier(prefix);
-        let trimmed = without_qual.trim_end_matches(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\''
-                        | '`'
-                        | '*'
-                        | '~'
-                        | '_'
-                        | ')'
-                        | ']'
-                        | '}'
-                        | '\u{201c}'
-                        | '\u{201d}'
-                        | '\u{2018}'
-                        | '\u{2019}'
-                )
-        });
+        let trimmed = clean_colon_key_prefix(prefix);
         if trimmed.is_empty() {
             continue;
         }
@@ -566,11 +599,10 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
             return true;
         }
         if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
-            let last_lower = last.trim_matches('_').to_ascii_lowercase();
-            let prev_lower = prev.trim_matches('_').to_ascii_lowercase();
-            let sensitive_pair = is_sensitive_key_pair(&prev_lower, &last_lower)
-                || (last_lower == "id" && is_sensitive_keyword_or_id(prev));
-            if sensitive_pair {
+            let last_clean = last.trim_matches('_').to_ascii_lowercase();
+            let prev_clean = prev.trim_matches('_').to_ascii_lowercase();
+            let pair_joined = format!("{prev_clean}_{last_clean}");
+            if is_normalized_sensitive_key(&pair_joined) || is_sensitive_keyword_or_id(prev) {
                 return true;
             }
         }

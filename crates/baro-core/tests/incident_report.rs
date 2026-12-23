@@ -2301,42 +2301,53 @@ fn round13_bad_utf8_and_spaced_or_camel_credentials() {
     );
 }
 
+const ROUND15_CRED_CASES: &[&str] = &[
+    "{\"password\":\"samplevalue\"}",
+    "{\"PassWord\":\"samplevalue\"}",
+    "{\"DBPassword\":\"samplevalue\"}",
+    "{\"DBPassWord\":\"samplevalue\"}",
+    "{\"APISecret\":\"samplevalue\"}",
+    "{\"clientSecret\":\"samplevalue\"}",
+    "{\"signingKey\":\"samplevalue\"}",
+    "{\"signing_key\":\"samplevalue\"}",
+    "X-Auth-Key: samplevalue",
+    "secretkey: samplevalue",
+    "accesskey: samplevalue",
+    "sessionkey: samplevalue",
+    "clientkey: samplevalue",
+    "credentials: samplevalue",
+    "Password (prod): samplevalue",
+    "**Password (prod)**: samplevalue",
+    "Password (prod (EU)): samplevalue",
+    "{\"API key (prod)\":\"samplevalue\"}",
+    "API key (prod): samplevalue",
+    "Secret value: samplevalue",
+    "Password value: samplevalue",
+    "{\"API Key\":\"samplevalue\"}",
+    "API key: demo-1234",
+    "**Password**: samplevalue",
+    "**db.password**: samplevalue",
+    "`auth.token`: samplevalue",
+    "{\"auth.token\":\"samplevalue\"}",
+    "db.password : samplevalue",
+    "access_token: samplevalue",
+    "X-API-Key: samplevalue",
+    "X-API-Key : samplevalue",
+    "password : samplevalue",
+    "{\"api-key\":\"samplevalue\"}",
+    "can't log in: {\"password\":\"samplevalue\"}",
+    "mysql -psamplevalue",
+    "curl -I",
+];
+
 #[test]
 fn round15_credential_label_variants_blocked_on_build_and_reopen() {
-    // Common credential/CLI fragments blocked on build & tampered offline reopen (valid JSON mutation).
-    let creds = [
-        "{\"password\":\"samplevalue\"}",
-        "{\"PassWord\":\"samplevalue\"}",
-        "{\"DBPassword\":\"samplevalue\"}",
-        "{\"DBPassWord\":\"samplevalue\"}",
-        "{\"APISecret\":\"samplevalue\"}",
-        "{\"clientSecret\":\"samplevalue\"}",
-        "{\"signingKey\":\"samplevalue\"}",
-        "{\"signing_key\":\"samplevalue\"}",
-        "X-Auth-Key: samplevalue",
-        "Password (prod): samplevalue",
-        "API key (prod): samplevalue",
-        "{\"API Key\":\"samplevalue\"}",
-        "API key: demo-1234",
-        "**Password**: samplevalue",
-        "**db.password**: samplevalue",
-        "`auth.token`: samplevalue",
-        "{\"auth.token\":\"samplevalue\"}",
-        "db.password : samplevalue",
-        "access_token: samplevalue",
-        "X-API-Key: samplevalue",
-        "X-API-Key : samplevalue",
-        "password : samplevalue",
-        "{\"api-key\":\"samplevalue\"}",
-        "can't log in: {\"password\":\"samplevalue\"}",
-        "mysql -psamplevalue",
-        "curl -I",
-    ];
+    let creds = ROUND15_CRED_CASES;
     let mut cred_store = TaskMarkerStore::new();
     for (idx, sum) in creds.iter().enumerate() {
         let _ = cred_store.ingest(
             TaskMarker::new(
-                MarkerProducer::new("bench").expect("p"),
+                MarkerProducer::new(format!("bench-{}", idx / 16)).expect("p"),
                 MarkerScope::new(format!("c-{idx}")).expect("s"),
                 TaskId::new(format!("cid-{idx}")).expect("id"),
                 MarkerKind::Start,
@@ -2350,23 +2361,27 @@ fn round15_credential_label_variants_blocked_on_build_and_reopen() {
         "tokenizer: ready",
         "tokenization: done",
         "tokens: 1024",
+        "Note (v2): steady phase",
+        "cache key: warm",
+        "user reported slow phase: ok",
     ];
     for (idx, ok_sum) in benign_ml.iter().enumerate() {
         let _ = cred_store.ingest(
             TaskMarker::new(
-                MarkerProducer::new("bench").expect("p"),
+                MarkerProducer::new("bench-ok").expect("p"),
                 MarkerScope::new(format!("ok-{idx}")).expect("s"),
                 TaskId::new(format!("cid-ok-{idx}")).expect("id"),
                 MarkerKind::Finish,
-                14_000 + u64::try_from(idx).unwrap_or(0) * 100,
+                16_000 + u64::try_from(idx).unwrap_or(0) * 100,
             )
             .with_summary(MarkerText::new(*ok_sum).expect("ok"), true),
         );
     }
+    assert_eq!(cred_store.dropped_flood_total(), 0);
     let crep = IncidentReport::from_snapshots(
         &[
             build_healthy_snap(10_000, 10.0, 20.0),
-            build_healthy_snap(15_000, 12.0, 22.0),
+            build_healthy_snap(18_000, 12.0, 22.0),
         ],
         Some(&cred_store),
         ReportBuildOptions {
@@ -2394,7 +2409,7 @@ fn round15_credential_label_variants_blocked_on_build_and_reopen() {
             .expect("ok marker obj");
         let _ = target_marker.insert(
             String::from("approved_summary"),
-            serde_json::Value::String(String::from(forbidden)),
+            serde_json::Value::String(String::from(*forbidden)),
         );
         let tampered_str = serde_json::to_string(&tampered).expect("serialize tampered");
         let err = IncidentReport::from_json_str(&tampered_str)
