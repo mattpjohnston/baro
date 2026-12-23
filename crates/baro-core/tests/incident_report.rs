@@ -2299,14 +2299,23 @@ fn round13_bad_utf8_and_spaced_or_camel_credentials() {
             .contains("orchid-17"),
         "invalid UTF-8 JSON line must fail closed and never leak orchid-17"
     );
+}
 
-    // 2. Common credential/CLI fragments blocked on build & tampered offline reopen (valid JSON mutation).
+#[test]
+fn round15_credential_label_variants_blocked_on_build_and_reopen() {
+    // Common credential/CLI fragments blocked on build & tampered offline reopen (valid JSON mutation).
     let creds = [
         "{\"password\":\"samplevalue\"}",
         "{\"PassWord\":\"samplevalue\"}",
         "{\"DBPassword\":\"samplevalue\"}",
+        "{\"DBPassWord\":\"samplevalue\"}",
         "{\"APISecret\":\"samplevalue\"}",
         "{\"clientSecret\":\"samplevalue\"}",
+        "{\"API Key\":\"samplevalue\"}",
+        "API key: demo-1234",
+        "**Password**: samplevalue",
+        "**db.password**: samplevalue",
+        "`auth.token`: samplevalue",
         "{\"auth.token\":\"samplevalue\"}",
         "db.password : samplevalue",
         "access_token: samplevalue",
@@ -2337,14 +2346,14 @@ fn round13_bad_utf8_and_spaced_or_camel_credentials() {
             MarkerScope::new("ok").expect("s"),
             TaskId::new("cid-ok").expect("id"),
             MarkerKind::Finish,
-            12_000,
+            13_000,
         )
         .with_summary(MarkerText::new("clean stage -3% delta").expect("ok"), true),
     );
     let crep = IncidentReport::from_snapshots(
         &[
             build_healthy_snap(10_000, 10.0, 20.0),
-            build_healthy_snap(12_500, 12.0, 22.0),
+            build_healthy_snap(13_500, 12.0, 22.0),
         ],
         Some(&cred_store),
         ReportBuildOptions::default(),

@@ -375,9 +375,23 @@ fn is_normalized_sensitive_key(normalized: &str) -> bool {
     })
 }
 
+const UNAMBIGUOUS_SECRET_STEMS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "bearer",
+    "cookie",
+    "authorization",
+    "credential",
+    "privatekey",
+];
+
 fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
-    // Check both plain case-insensitive normalization (preserving `PassWord` -> `password`)
-    // and camelCase/acronym normalization (`DBPassword` -> `db_password`, `APISecret` -> `api_secret`).
+    // Check plain case-insensitive normalization (preserving `PassWord` -> `password`),
+    // camelCase/acronym normalization (`DBPassword` -> `db_password`, `APISecret` -> `api_secret`),
+    // and compact alphanumeric secret stems (`DBPassWord` -> `dbpassword`).
     let plain: String = raw_part
         .chars()
         .map(|c| {
@@ -392,7 +406,17 @@ fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
         return true;
     }
     let camel = camel_to_snake_lower(raw_part);
-    camel != plain && is_normalized_sensitive_key(&camel)
+    if camel != plain && is_normalized_sensitive_key(&camel) {
+        return true;
+    }
+    let compact: String = raw_part
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    UNAMBIGUOUS_SECRET_STEMS
+        .iter()
+        .any(|stem| compact.contains(stem))
 }
 
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
@@ -404,7 +428,7 @@ pub(crate) fn contains_private_or_cmdline_token(text: &str) -> bool {
     if has_forbidden_substring(text) {
         return true;
     }
-    if has_windows_drive_path(text) || has_quoted_sensitive_key(text) {
+    if has_windows_drive_path(text) || has_sensitive_key_before_colon(text) {
         return true;
     }
     let raw_words: Vec<&str> = text.split_whitespace().collect();
@@ -441,46 +465,92 @@ fn has_windows_drive_path(text: &str) -> bool {
     false
 }
 
-fn has_quoted_sensitive_key(text: &str) -> bool {
-    for quote in ['"', '\''] {
-        let mut offset = 0_usize;
-        while let Some(slice) = text.get(offset..) {
-            let Some(rel_open) = slice.find(quote) else {
-                break;
-            };
-            let abs_open = offset.saturating_add(rel_open);
-            // Ignore English contractions like `can't` or `it's` when scanning single-quoted keys.
-            if quote == '\''
-                && abs_open > 0
-                && text
-                    .get(..abs_open)
-                    .and_then(|before| before.chars().next_back())
-                    .is_some_and(|c| c.is_ascii_alphabetic())
-            {
-                offset = abs_open.saturating_add(1);
-                continue;
+/// Scans every `:` in `text` and inspects the immediately preceding 1- or 2-word key label
+/// across JSON/YAML quotes, Markdown emphasis/backticks, dotted/hyphenated keys, and spaces
+/// (e.g. `{"DBPassWord":"..."}`, `{"API Key":"..."}`, `API key: ...`, `**Password**: ...`,
+/// `` `auth.token`: ... ``, `db.password : ...`).
+fn has_sensitive_key_before_colon(text: &str) -> bool {
+    for (colon_idx, ch) in text.char_indices() {
+        if ch != ':' {
+            continue;
+        }
+        let Some(prefix) = text.get(..colon_idx) else {
+            continue;
+        };
+        let trimmed = prefix.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '`'
+                        | '*'
+                        | '~'
+                        | '_'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '\u{201c}'
+                        | '\u{201d}'
+                        | '\u{2018}'
+                        | '\u{2019}'
+                )
+        });
+        if trimmed.is_empty() {
+            continue;
+        }
+        let span = trimmed
+            .rsplit(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';'
+                        | '{'
+                        | '}'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | ':'
+                        | '|'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '*'
+                        | '\n'
+                )
+            })
+            .next()
+            .unwrap_or(trimmed)
+            .trim();
+        let words: Vec<&str> = span.split_whitespace().collect();
+        let Some(&last) = words.last() else {
+            continue;
+        };
+        if is_sensitive_keyword_or_id(last) {
+            return true;
+        }
+        if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
+            let pair_joined = format!("{prev}_{last}");
+            let last_lower = last.to_ascii_lowercase();
+            let prev_lower = prev.to_ascii_lowercase();
+            let sensitive_pair = is_normalized_sensitive_key(&pair_joined.to_ascii_lowercase())
+                || (last_lower == "key"
+                    && matches!(
+                        prev_lower.as_str(),
+                        "api"
+                            | "auth"
+                            | "secret"
+                            | "private"
+                            | "access"
+                            | "session"
+                            | "client"
+                            | "signing"
+                            | "master"
+                            | "encryption"
+                    ))
+                || (last_lower == "id" && is_sensitive_keyword_or_id(prev));
+            if sensitive_pair {
+                return true;
             }
-            let after_open_idx = abs_open.saturating_add(quote.len_utf8());
-            let Some(after_open) = text.get(after_open_idx..) else {
-                break;
-            };
-            let Some(rel_close) = after_open.find(quote) else {
-                break;
-            };
-            if let Some(inner) = after_open.get(..rel_close)
-                && let Some(after_close) = after_open.get(rel_close + quote.len_utf8()..)
-                && after_close.trim_start().starts_with(':')
-            {
-                let key = inner.trim();
-                if !key.is_empty()
-                    && key
-                        .split(':')
-                        .any(|seg| !seg.is_empty() && is_sensitive_keyword_or_id(seg))
-                {
-                    return true;
-                }
-            }
-            offset = after_open_idx.saturating_add(rel_close + quote.len_utf8());
         }
     }
     false
