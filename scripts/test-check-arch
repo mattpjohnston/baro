@@ -709,6 +709,66 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
+        # Guarded `matches!(..., Pat if ...)` inside an `if let` condition must not leak its `if` past `)`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """pub fn select_pid_a(candidate: Option<u32>, fallback: u32, current: Option<u32>) -> u32 {
+    if let Some(pid) = candidate.filter(|v| matches!(current, Some(active) if active == *v)) {
+        return pid.saturating_add(1);
+    }
+    fallback
+}
+""",
+                "crates/a/tests/two.rs": """pub fn select_pid_b(candidate: Option<u32>, fallback: u32, current: Option<u32>) -> u32 {
+    if let Some(chosen) = candidate.filter(|v| matches!(current, Some(active) if active == *v)) {
+        return chosen.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "guarded matches! inside if-let condition preserves outer if-let bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn select_pid_b) duplicates crates/a/tests/one.rs:1 (fn select_pid_a)",
+            ],
+        )
+
+        # Implicit format captures (`{rendered}` vs `{screen}`) in format/assert macros normalise identically.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn assert_no_box_corners(rendered: &str) {
+    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !rendered.contains(corner),
+            "unexpected border box corner '{corner}' in:\\n{rendered}"
+        );
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn assert_borderless(screen: &str) {
+    for ch in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !screen.contains(ch),
+            "unexpected border box corner '{ch}' in:\\n{screen}"
+        );
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "implicit format captures inside assert! normalise with renamed variables",
+            [
+                "crates/a/tests/two.rs:1 (fn assert_borderless) duplicates crates/a/tests/one.rs:1 (fn assert_no_box_corners)",
+            ],
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:

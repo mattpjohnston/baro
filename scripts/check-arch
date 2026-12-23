@@ -584,6 +584,14 @@ NON_STRUCT_LIT_TAIL_IDENTS = EXPR_KEYWORDS | frozenset({
     'async', 'try', 'move', 'unsafe', 'const', 'true', 'false', 'crate', 'super', 'self',
 })
 EXPR_BLOCK_MODIFIERS = frozenset({'unsafe', 'const', 'async', 'move', 'try'})
+FORMAT_MACRO_NAMES = frozenset({
+    'format', 'format_args', 'write', 'writeln',
+    'print', 'println', 'eprint', 'eprintln',
+    'panic', 'todo', 'unimplemented', 'unreachable',
+    'assert', 'assert_eq', 'assert_ne',
+    'debug_assert', 'debug_assert_eq', 'debug_assert_ne',
+})
+FMT_CAPTURE_RE = re.compile(r'\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)(?=[}:])')
 CLOSURE_PREV_TOKENS = frozenset({
     '(', ',', '=', '{', ';', '->', '=>', 'return', 'move', '[', ':', '..', '..=',
     '?', '&', '!', 'in', 'if', 'while', 'match', 'else', 'async',
@@ -996,7 +1004,7 @@ def is_struct_literal_brace(
 
     if path_start > 0:
         bk, bt = body_toks[path_start - 1]
-        if bt in NON_STRUCT_LIT_PATH_PREV or bk == 'lit':
+        if bt in NON_STRUCT_LIT_PATH_PREV or bk in ('str', 'char', 'num'):
             return False
 
     bn = len(body_toks)
@@ -1265,6 +1273,37 @@ def normalise_fn_tokens(
         if cond_id is not None:
             merged.update(take_cond_env(cond_id))
         return merged
+
+    def trim_scopes_above(cur_depth: int) -> None:
+        while pending_let_stmts and pending_let_stmts[-1][0] > cur_depth:
+            pending_let_stmts.pop()
+        while match_wait_depths and match_wait_depths[-1] > cur_depth:
+            match_wait_depths.pop()
+        while cond_header_stack and cond_header_stack[-1][0] > cur_depth:
+            cond_header_stack.pop()
+        deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
+        cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] <= cur_depth]
+
+    def is_format_macro_open(idx: int) -> bool:
+        return (
+            idx >= 2
+            and body_toks[idx - 1] == ('punct', '!')
+            and body_toks[idx - 2][0] == 'ident'
+            and body_toks[idx - 2][1] in FORMAT_MACRO_NAMES
+        )
+
+    def rewrite_format_string(lit: str) -> str:
+        if not (lit.startswith('"') or lit.startswith('r"') or lit.startswith('r#')):
+            return lit
+
+        def repl(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name is None:
+                return match.group(0)
+            mapped = lookup(name)
+            return f'{{{mapped}' if mapped is not None else match.group(0)
+
+        return FMT_CAPTURE_RE.sub(repl, lit)
 
     def rewrite_ident(idx: int) -> str:
         text = body_toks[idx][1]
@@ -1611,15 +1650,7 @@ def normalise_fn_tokens(
                     popped_kind, pushed = frame_stack.pop()
                     if pushed and len(env_stack) > 1:
                         env_stack.pop()
-                    cur_depth = len(frame_stack)
-                    while pending_let_stmts and pending_let_stmts[-1][0] > cur_depth:
-                        pending_let_stmts.pop()
-                    while match_wait_depths and match_wait_depths[-1] > cur_depth:
-                        match_wait_depths.pop()
-                    while cond_header_stack and cond_header_stack[-1][0] > cur_depth:
-                        cond_header_stack.pop()
-                    deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
-                    cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] <= cur_depth]
+                    trim_scopes_above(len(frame_stack))
                     if popped_kind in ('block', 'match_block'):
                         if frame_stack and frame_stack[-1][0] == 'match_arm':
                             _fk, arm_pushed = frame_stack.pop()
@@ -1641,20 +1672,24 @@ def normalise_fn_tokens(
                     frame_stack[-1] = ('match_arm', frame_stack[-1][1])
                 out.append(text)
             elif text == '(':
-                frame_stack.append(('paren', False))
+                frame_kind = 'fmt_paren' if is_format_macro_open(bi) else 'paren'
+                frame_stack.append((frame_kind, False))
                 out.append(text)
             elif text == ')':
                 pop_temp_expr_frames()
-                if frame_stack and frame_stack[-1][0] == 'paren':
+                if frame_stack and frame_stack[-1][0] in ('paren', 'fmt_paren'):
                     frame_stack.pop()
+                trim_scopes_above(len(frame_stack))
                 out.append(text)
             elif text == '[':
-                frame_stack.append(('bracket', False))
+                frame_kind = 'fmt_bracket' if is_format_macro_open(bi) else 'bracket'
+                frame_stack.append((frame_kind, False))
                 out.append(text)
             elif text == ']':
                 pop_temp_expr_frames()
-                if frame_stack and frame_stack[-1][0] == 'bracket':
+                if frame_stack and frame_stack[-1][0] in ('bracket', 'fmt_bracket'):
                     frame_stack.pop()
+                trim_scopes_above(len(frame_stack))
                 out.append(text)
             elif text == ',':
                 pop_temp_expr_frames()
@@ -1694,6 +1729,8 @@ def normalise_fn_tokens(
                 out.extend((text, ':', rewrite_ident(bi)))
             else:
                 out.append(rewrite_ident(bi))
+        elif kind == 'str' and frame_stack and frame_stack[-1][0] in ('fmt_paren', 'fmt_bracket'):
+            out.append(rewrite_format_string(text))
         else:
             out.append(text)
         bi += 1
