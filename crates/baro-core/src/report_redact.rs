@@ -335,18 +335,12 @@ pub(crate) fn is_safe_scope_label(raw: &str, max_chars: usize) -> bool {
 }
 
 fn is_sensitive_keyword_or_id(lower_part: &str) -> bool {
-    if SENSITIVE_KEYWORDS.contains(&lower_part) {
+    if SENSITIVE_KEYWORDS.contains(&lower_part) || is_keyword_plus_digits(lower_part) {
         return true;
     }
-    for &kw in SENSITIVE_KEYWORDS {
-        if let Some(rest) = lower_part.strip_prefix(kw)
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
+    lower_part.split(['_', '-']).any(|seg| {
+        !seg.is_empty() && (SENSITIVE_KEYWORDS.contains(&seg) || is_keyword_plus_digits(seg))
+    })
 }
 
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
@@ -358,7 +352,7 @@ pub(crate) fn contains_private_or_cmdline_token(text: &str) -> bool {
     if has_forbidden_substring(text) {
         return true;
     }
-    if has_windows_drive_path(text) {
+    if has_windows_drive_path(text) || has_quoted_sensitive_key(text) {
         return true;
     }
     let raw_words: Vec<&str> = text.split_whitespace().collect();
@@ -395,6 +389,36 @@ fn has_windows_drive_path(text: &str) -> bool {
     false
 }
 
+fn has_quoted_sensitive_key(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find(['"', '\'']) {
+        let Some(quote) = rest.get(open..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        let Some(after_open) = rest.get(open + quote.len_utf8()..) else {
+            break;
+        };
+        let Some(close) = after_open.find(quote) else {
+            break;
+        };
+        if let Some(inner) = after_open.get(..close)
+            && let Some(after_close) = after_open.get(close + quote.len_utf8()..)
+            && after_close.trim_start().starts_with(':')
+        {
+            let key = inner.trim().to_ascii_lowercase();
+            if !key.is_empty()
+                && key
+                    .split(':')
+                    .any(|seg| !seg.is_empty() && is_sensitive_keyword_or_id(seg))
+            {
+                return true;
+            }
+        }
+        rest = after_open.get(close + quote.len_utf8()..).unwrap_or("");
+    }
+    false
+}
+
 fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
     for (idx, &word) in words.iter().enumerate() {
         let trimmed = word.trim_matches(|c: char| {
@@ -408,13 +432,12 @@ fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
         {
             return true;
         }
-        if trimmed.len() == 2
-            && trimmed.starts_with('-')
+        if trimmed.starts_with('-')
+            && trimmed.len() >= 2
             && trimmed
                 .as_bytes()
                 .get(1)
                 .is_some_and(u8::is_ascii_alphabetic)
-            && words.get(idx + 1).is_some()
         {
             return true;
         }

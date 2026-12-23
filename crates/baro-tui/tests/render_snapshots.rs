@@ -1228,11 +1228,20 @@ fn tui_report_preview_heading_row_never_jumps_during_live_anomalies() {
     state.open_report_preview();
 
     for (w, h) in [(80_u16, 24_u16), (110, 30), (64, 14)] {
+        let mut empty_state = AppState::new(ThemeKind::Dark);
+        empty_state.open_report_preview();
+        let empty_render = render_to_string(&empty_state, w, h);
+        assert_no_box_corners(&empty_render);
+        let row_empty = empty_render
+            .lines()
+            .position(|line| line.contains("Redacted incident report ·"))
+            .expect("heading empty");
+
         let before = render_to_string(&state, w, h);
         assert_no_box_corners(&before);
         let row_before = before
             .lines()
-            .position(|line| line.contains("Redacted incident report"))
+            .position(|line| line.contains("Redacted incident report ·"))
             .expect("heading before");
 
         let mut anomaly_state = AppState::with_history(
@@ -1244,9 +1253,13 @@ fn tui_report_preview_heading_row_never_jumps_during_live_anomalies() {
         assert_no_box_corners(&during);
         let row_during = during
             .lines()
-            .position(|line| line.contains("Redacted incident report"))
+            .position(|line| line.contains("Redacted incident report ·"))
             .expect("heading during");
 
+        assert_eq!(
+            row_empty, row_before,
+            "report preview heading jumped empty->populated at {w}x{h}: row {row_empty} -> {row_before}"
+        );
         assert_eq!(
             row_before, row_during,
             "report preview heading jumped at {w}x{h}: row {row_before} -> {row_during}"

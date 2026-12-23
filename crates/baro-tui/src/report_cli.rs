@@ -188,30 +188,6 @@ fn append_bounded_marker_line(path: &Path, line: &str) -> Result<(), Box<dyn std
     file.lock()
         .map_err(|_| "unable to lock task marker file for append")?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = file
-            .metadata()
-            .map_err(|_| "unable to inspect task marker file permissions")?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(
-                    |_| "refusing to append task marker: unable to enforce exact 0600 permissions",
-                )?;
-            let verified = file
-                .metadata()
-                .map_err(|_| "unable to verify hardened task marker permissions")?;
-            if (verified.permissions().mode() & 0o777) != 0o600 {
-                return Err(
-                    "refusing to append task marker unless file permissions are exactly 0600"
-                        .into(),
-                );
-            }
-        }
-    }
-
     let mut existing = Vec::new();
     let _ = file.seek(SeekFrom::Start(0))?;
     io::Read::by_ref(&mut file)
@@ -251,6 +227,32 @@ fn append_bounded_marker_line(path: &Path, line: &str) -> Result<(), Box<dyn std
             "marker file would exceed maximum bounded size ({MAX_MARKER_INPUT_BYTES} bytes)"
         )
         .into());
+    }
+
+    // Enforce 0600 permissions ONLY after all size and line bounds pass so rejected appends
+    // never alter an existing file's permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = file
+            .metadata()
+            .map_err(|_| "unable to inspect task marker file permissions")?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(
+                    |_| "refusing to append task marker: unable to enforce exact 0600 permissions",
+                )?;
+            let verified = file
+                .metadata()
+                .map_err(|_| "unable to verify hardened task marker permissions")?;
+            if (verified.permissions().mode() & 0o777) != 0o600 {
+                return Err(
+                    "refusing to append task marker unless file permissions are exactly 0600"
+                        .into(),
+                );
+            }
+        }
     }
 
     let _ = file.seek(SeekFrom::End(0))?;

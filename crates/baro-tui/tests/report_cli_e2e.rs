@@ -450,3 +450,50 @@ fn cli_report_rejects_private_aliases_misplaced_demo_scenario_self_overwrite_and
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_report_marker_rejected_append_preserves_existing_file_permissions() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("baro-cli-perm-guard-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create perm dir");
+        let fake_hosts = dir.join("hosts.json");
+        let oversized = dir.join("oversized-0644.ndjson");
+        fs::write(
+            &oversized,
+            "x".repeat(baro_core::markers::MAX_MARKER_INPUT_BYTES + 64),
+        )
+        .expect("write oversized");
+        fs::set_permissions(&oversized, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        let rejected = run_baro(
+            &[
+                "report",
+                "marker",
+                "--producer",
+                "ci",
+                "--scope",
+                "s",
+                "--task-id",
+                "t1",
+                "--kind",
+                "start",
+                "--timestamp-ms",
+                "1000",
+                "--append",
+                oversized.to_str().expect("utf8"),
+            ],
+            Some(&fake_hosts),
+        )
+        .expect("rejected append");
+        assert!(!rejected.status.success());
+        let mode_after = fs::metadata(&oversized).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o644,
+            "rejected append must not modify permissions of an existing file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

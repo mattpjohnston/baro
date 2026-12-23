@@ -51,7 +51,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
             snap,
             &eval,
             palette,
-            !(is_full || is_compact),
+            is_narrow_layout(area),
         );
         return;
     }
@@ -1644,6 +1644,10 @@ fn normal_footer_candidates(host_count: usize, narrow: bool) -> &'static [&'stat
     }
 }
 
+const fn is_narrow_layout(area: Rect) -> bool {
+    area.width < 70 || area.height < 16
+}
+
 fn render_empty_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1652,14 +1656,40 @@ fn render_empty_overlay(
     subtitle: &str,
     render_body: impl FnOnce(&mut Frame<'_>, Rect, &AppState, &ThemePalette),
 ) {
-    if area.height < 6 {
+    if area.height < 5 {
         render_body(frame, area, state, palette);
+        return;
+    }
+    let title = Line::from(vec![
+        Span::styled(
+            " baro  ",
+            Style::default()
+                .fg(palette.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(subtitle.to_owned(), Style::default().fg(palette.accent)),
+    ]);
+    if is_narrow_layout(area) {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let [hdr, body, ftr] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+        ];
+        frame.render_widget(Paragraph::new(title), hdr);
+        render_body(frame, body, state, palette);
+        render_footer(frame, ftr, state, palette, true);
         return;
     }
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Min(2),
+        Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -1671,20 +1701,11 @@ fn render_empty_overlay(
         chunks.get(3).copied().unwrap_or(area),
         chunks.get(4).copied().unwrap_or(area),
     ];
-    let title = Line::from(vec![
-        Span::styled(
-            " baro  ",
-            Style::default()
-                .fg(palette.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(subtitle.to_owned(), Style::default().fg(palette.accent)),
-    ]);
     frame.render_widget(Paragraph::new(title), hdr);
     render_hairline(frame, r1, palette);
     render_body(frame, body, state, palette);
     render_hairline(frame, r2, palette);
-    render_footer(frame, ftr, state, palette, area.width < 70);
+    render_footer(frame, ftr, state, palette, false);
 }
 
 fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {

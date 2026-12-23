@@ -2237,3 +2237,131 @@ fn round10_numeric_or_truncated_task_id_and_one_sided_expired_refresh() {
         .collect();
     assert_eq!(refreshed_ts, vec![2_000]);
 }
+
+#[test]
+fn round11_duplicate_concat_malformed_ids_common_creds_and_deterministic_flood() {
+    // 1. Concatenated, truncated-second, and duplicate-key JSON lines all protect `orchid-17`.
+    for malformed in [
+        "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17\"}",
+        "{\"task_id\":\"a\"}{\"task_id\":\"orchid-17",
+        "{\"task_id\":\"orchid-17\",\"task_id\":\"b\"}",
+        "{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"orchid-17\",\"task_id\":\"b\",\"kind\":\"start\",\"timestamp_ms\":10100}",
+    ] {
+        let mut s = TaskMarkerStore::new();
+        let input = format!(
+            "{malformed}\n\
+             {{\"producer\":\"ci\",\"scope\":\"orchid-17\",\"task_id\":\"v1\",\"kind\":\"start\",\"timestamp_ms\":10200,\"summary\":\"ref orchid-17\",\"approved_for_export\":true}}\n"
+        );
+        let _ = s.ingest_ndjson(&input);
+        let rep = IncidentReport::from_snapshots(
+            &[
+                build_healthy_snap(10_000, 10.0, 20.0),
+                build_healthy_snap(10_500, 12.0, 22.0),
+            ],
+            Some(&s),
+            ReportBuildOptions::default(),
+        )
+        .expect("dup/concat rep");
+        assert!(
+            !rep.to_json_pretty().expect("json").contains("orchid-17"),
+            "leaked orchid-17 for malformed input `{malformed}`"
+        );
+    }
+
+    // 2. Common credential/CLI fragments blocked on build & tampered offline reopen.
+    let creds = [
+        "{\"password\":\"samplevalue\"}",
+        "access_token: samplevalue",
+        "mysql -psamplevalue",
+        "curl -I",
+    ];
+    let mut cred_store = TaskMarkerStore::new();
+    for (idx, sum) in creds.iter().enumerate() {
+        let _ = cred_store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new("bench").expect("p"),
+                MarkerScope::new(format!("c-{idx}")).expect("s"),
+                TaskId::new(format!("cid-{idx}")).expect("id"),
+                MarkerKind::Start,
+                10_000 + u64::try_from(idx).unwrap_or(0) * 100,
+            )
+            .with_summary(MarkerText::new(*sum).expect("sum"), true),
+        );
+    }
+    let _ = cred_store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("bench").expect("p"),
+            MarkerScope::new("ok").expect("s"),
+            TaskId::new("cid-ok").expect("id"),
+            MarkerKind::Finish,
+            10_400,
+        )
+        .with_summary(MarkerText::new("clean stage -3% delta").expect("ok"), true),
+    );
+    let crep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(10_500, 12.0, 22.0),
+        ],
+        Some(&cred_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("cred rep");
+    for m in crep.task_markers.markers.iter().take(creds.len()) {
+        assert!(m.approved_summary.is_none(), "expected redacted: {m:?}");
+    }
+    let cjson = crep.to_json_pretty().expect("cjson");
+    assert!(cjson.contains("clean stage -3% delta"));
+    for forbidden in creds {
+        let tampered = cjson.replace("clean stage -3% delta", forbidden);
+        assert!(
+            IncidentReport::from_json_str(&tampered).is_err(),
+            "tampered reopen with `{forbidden}` must fail"
+        );
+    }
+}
+
+#[test]
+fn round11_producer_flood_eviction_tie_breaker_is_deterministic() {
+    // Equal-timestamp producer eviction under MAX_TRACKED_PRODUCERS is deterministic across runs.
+    let mut observed_results = Vec::new();
+    for _ in 0..8 {
+        let mut flood = TaskMarkerStore::new();
+        for idx in 0..64_usize {
+            let _ = flood.ingest(TaskMarker::new(
+                MarkerProducer::new(format!("prod-{idx:02}")).expect("p"),
+                MarkerScope::new("s").expect("s"),
+                TaskId::new(format!("t-{idx}")).expect("id"),
+                MarkerKind::Start,
+                10_000,
+            ));
+        }
+        // Trigger stale eviction at 20_000 (> 5s window), then re-submit prod-00 and prod-63 inside the new window.
+        let _ = flood.ingest(TaskMarker::new(
+            MarkerProducer::new("prod-64").expect("p"),
+            MarkerScope::new("s").expect("s"),
+            TaskId::new("t-64").expect("id"),
+            MarkerKind::Start,
+            20_000,
+        ));
+        let st00 = flood.ingest(TaskMarker::new(
+            MarkerProducer::new("prod-00").expect("p"),
+            MarkerScope::new("s").expect("s"),
+            TaskId::new("t-00-late").expect("id"),
+            MarkerKind::Fail,
+            20_100,
+        ));
+        let st63 = flood.ingest(TaskMarker::new(
+            MarkerProducer::new("prod-63").expect("p"),
+            MarkerScope::new("s").expect("s"),
+            TaskId::new("t-63-late").expect("id"),
+            MarkerKind::Fail,
+            20_100,
+        ));
+        observed_results.push((st00, st63, flood.dropped_flood_total()));
+    }
+    assert!(
+        observed_results.windows(2).all(|w| w.first() == w.get(1)),
+        "equal-timestamp producer flood eviction must be deterministic: {observed_results:?}"
+    );
+}

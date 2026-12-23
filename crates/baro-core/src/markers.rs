@@ -664,6 +664,7 @@ impl TaskMarkerStore {
     }
 
     fn record_private_tokens_from_malformed_line(&mut self, line: &str) {
+        self.scan_raw_private_fields(line);
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(line)
         {
             for key in ["task_id", "producer", "scope"] {
@@ -671,15 +672,17 @@ impl TaskMarkerStore {
                     self.record_malformed_field_value(key, val);
                 }
             }
-            return;
         }
+    }
+
+    fn scan_raw_private_fields(&mut self, line: &str) {
         for key in ["task_id", "producer", "scope"] {
-            match extract_raw_json_field(line, key) {
-                RawFieldExtract::Absent => {}
-                RawFieldExtract::Scalar(raw) => self.record_malformed_scalar(key, &raw),
-                RawFieldExtract::IncompleteOrComplex => {
-                    self.private_tokens_overflowed = true;
-                }
+            let extracted = extract_all_raw_json_fields(line, key);
+            for raw in extracted.scalars {
+                self.record_malformed_scalar(key, &raw);
+            }
+            if extracted.incomplete_or_complex {
+                self.private_tokens_overflowed = true;
             }
         }
     }
@@ -714,7 +717,7 @@ impl TaskMarkerStore {
                     (marker.timestamp_ms.saturating_sub(state.high_water_ms) > self.flood_window_ms)
                         .then_some((state.high_water_ms, prod.clone()))
                 })
-                .min_by_key(|(ts, _)| *ts)
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
                 .map(|(_, prod)| prod);
             if let Some(evict) = stale_key {
                 let _ = self.producer_windows.remove(&evict);
@@ -843,6 +846,14 @@ impl TaskMarkerStore {
                 summary.push_warning(format!("line {}: invalid UTF-8", idx + 1));
                 continue;
             };
+            // Guard against duplicate private keys in valid JSON (e.g. `{"task_id":"a","task_id":"b",...}`),
+            // since serde keeps only the last value during deserialization.
+            if line.matches("\"task_id\"").count() > 1
+                || line.matches("\"producer\"").count() > 1
+                || line.matches("\"scope\"").count() > 1
+            {
+                self.scan_raw_private_fields(line);
+            }
             match TaskMarker::parse_json_line(line) {
                 Ok(marker) => match self.ingest(marker) {
                     MarkerIngestStatus::Accepted => {
@@ -1082,29 +1093,34 @@ fn trim_ascii_line(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-enum RawFieldExtract {
-    Absent,
-    Scalar(String),
-    IncompleteOrComplex,
+#[derive(Default)]
+struct RawFieldScan {
+    scalars: Vec<String>,
+    incomplete_or_complex: bool,
 }
 
-fn extract_raw_json_field(line: &str, key: &str) -> RawFieldExtract {
+fn extract_all_raw_json_fields(line: &str, key: &str) -> RawFieldScan {
     let needle = format!("\"{key}\"");
+    let mut scan = RawFieldScan::default();
     let mut search = line;
     while let Some(pos) = search.find(&needle) {
-        let Some(after_key) = search.get(pos + needle.len()..).map(str::trim_start) else {
-            return RawFieldExtract::IncompleteOrComplex;
+        let Some(after_needle) = search.get(pos + needle.len()..) else {
+            scan.incomplete_or_complex = true;
+            break;
         };
+        let after_key = after_needle.trim_start();
         let Some(after_colon) = after_key.strip_prefix(':') else {
-            search = search.get(pos + needle.len()..).unwrap_or("");
+            search = after_needle;
             continue;
         };
         let after_ws = after_colon.trim_start();
         if after_ws.is_empty() {
-            return RawFieldExtract::IncompleteOrComplex;
+            scan.incomplete_or_complex = true;
+            break;
         }
         if after_ws.starts_with('"') {
             let mut escaped = false;
+            let mut closed_at = None;
             for (idx, ch) in after_ws.char_indices().skip(1) {
                 if escaped {
                     escaped = false;
@@ -1113,22 +1129,30 @@ fn extract_raw_json_field(line: &str, key: &str) -> RawFieldExtract {
                 if ch == '\\' {
                     escaped = true;
                 } else if ch == '"' {
-                    return after_ws
-                        .get(..=idx)
-                        .and_then(|raw_quoted| serde_json::from_str::<String>(raw_quoted).ok())
-                        .map_or(
-                            RawFieldExtract::IncompleteOrComplex,
-                            RawFieldExtract::Scalar,
-                        );
+                    closed_at = Some(idx);
+                    break;
                 }
             }
-            return RawFieldExtract::IncompleteOrComplex;
+            if let Some(end_idx) = closed_at {
+                match after_ws
+                    .get(..=end_idx)
+                    .and_then(|raw_quoted| serde_json::from_str::<String>(raw_quoted).ok())
+                {
+                    Some(val) => scan.scalars.push(val),
+                    None => scan.incomplete_or_complex = true,
+                }
+                search = after_ws.get(end_idx + 1..).unwrap_or("");
+            } else {
+                scan.incomplete_or_complex = true;
+                break;
+            }
+            continue;
         }
-        if after_ws
-            .strip_prefix("null")
-            .is_some_and(|r| r.is_empty() || r.starts_with([',', '}', ' ', '\t', '\r', '\n']))
+        if let Some(rest) = after_ws.strip_prefix("null")
+            && (rest.is_empty() || rest.starts_with([',', '}', ' ', '\t', '\r', '\n']))
         {
-            return RawFieldExtract::Absent;
+            search = rest;
+            continue;
         }
         let num_end = after_ws
             .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
@@ -1138,9 +1162,12 @@ fn extract_raw_json_field(line: &str, key: &str) -> RawFieldExtract {
             && let Some(delim) = after_ws.get(num_end..).and_then(|r| r.chars().next())
             && matches!(delim, ',' | '}' | ' ' | '\t' | '\r' | '\n')
         {
-            return RawFieldExtract::Scalar(num_tok.to_owned());
+            scan.scalars.push(num_tok.to_owned());
+            search = after_ws.get(num_end..).unwrap_or("");
+            continue;
         }
-        return RawFieldExtract::IncompleteOrComplex;
+        scan.incomplete_or_complex = true;
+        search = after_ws.get(1..).unwrap_or("");
     }
-    RawFieldExtract::Absent
+    scan
 }
