@@ -609,6 +609,106 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             "match guard shadowing outer param stays distinct from outer param return",
         )
 
+        # Nested `if` expression inside chained `if let` must not consume outer `if let` bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn nested_if_chain_inner(preferred: Option<u32>, flag: bool, id: u32) -> u32 {
+    if let Some(id) = preferred && if flag { id > 0 } else { true } {
+        return id.saturating_add(1);
+    }
+    id
+}
+""",
+                "crates/a/tests/two.rs": """fn nested_if_chain_outer(preferred: Option<u32>, flag: bool, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && if flag { candidate > 0 } else { true } {
+        return fallback.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "nested if inside chained if-let preserves outer binding identity",
+        )
+
+        # `if let` inside a match arm guard promotes its binding into the match arm body on `=>`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn if_let_guard_inner(opt: Option<u32>, id: u32) -> u32 {
+    match opt {
+        Some(value) if let Some(id) = value.checked_add(1) => id.saturating_mul(2),
+        _ => id,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn if_let_guard_outer(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(value) if let Some(candidate) = value.checked_add(1) => fallback.saturating_mul(2),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "if-let match guard promotes binding at => and stays distinct from shadowed param",
+        )
+
+        # Legal contextual identifier `default` alpha-normalises like any other parameter name.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn read_timeout(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(1, 60)
+}
+""",
+                "crates/a/tests/two.rs": """fn timeout_from_str(raw: Option<&str>, fallback: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(fallback)
+        .clamp(1, 60)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "contextual keyword parameter `default` normalises identically to `fallback`",
+            [
+                "crates/a/tests/two.rs:1 (fn timeout_from_str) duplicates crates/a/tests/one.rs:1 (fn read_timeout)",
+            ],
+        )
+
+        # Token threshold applies after struct-shorthand normalisation so short and long forms match across the 28-token boundary.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn build_rgba_short(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    let r = r.saturating_add(1);
+    Rgba { r, g, b, a }
+}
+""",
+                "crates/a/tests/two.rs": """fn build_rgba_long(red: u8, green: u8, blue: u8, alpha: u8) -> Rgba {
+    let red = red.saturating_add(1);
+    Rgba { r: red, g: green, b: blue, a: alpha }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "post-normalisation cutoff catches struct shorthand matching explicit fields",
+            [
+                "crates/a/tests/two.rs:1 (fn build_rgba_long) duplicates crates/a/tests/one.rs:1 (fn build_rgba_short)",
+            ],
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:
