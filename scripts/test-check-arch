@@ -503,6 +503,112 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
+        # Chained `if let ... && unsafe { ... } { ... }` keeps bindings into the body, distinguishing shadowed outer params.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn chain_unsafe_a(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(id) = preferred && unsafe { is_active(id) } {
+        return id.saturating_add(1);
+    }
+    fallback
+}
+""",
+                "crates/a/tests/two.rs": """fn chain_unsafe_b(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && unsafe { is_active(candidate) } {
+        return candidate.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "chained if-let with unsafe expr preserves binding into if body",
+            [
+                "crates/a/tests/two.rs:1 (fn chain_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn chain_unsafe_a)",
+            ],
+        )
+
+        # Shadowing an outer parameter in `if let ... && unsafe { ... }` stays distinct from returning the outer parameter.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn chain_shadow_inner(preferred: Option<u32>, id: u32) -> u32 {
+    if let Some(id) = preferred && unsafe { is_active(id) } {
+        return id.saturating_add(1);
+    }
+    id
+}
+""",
+                "crates/a/tests/two.rs": """fn chain_shadow_outer(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && unsafe { is_active(candidate) } {
+        return fallback.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "chained if-let shadowing outer param does not collide with returning outer param",
+        )
+
+        # Unsafe block inside a match guard keeps the arm binding alive across `=>`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn guard_unsafe_a(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(id) if unsafe { is_active(id) } => id.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn guard_unsafe_b(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(candidate) if unsafe { is_active(candidate) } => candidate.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm guard with unsafe block keeps arm binding across =>",
+            [
+                "crates/a/tests/two.rs:1 (fn guard_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn guard_unsafe_a)",
+            ],
+        )
+
+        # Match guard shadowing outer param stays distinct from returning the outer param.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn guard_shadow_inner(preferred: Option<u32>, id: u32) -> u32 {
+    match preferred {
+        Some(id) if unsafe { is_active(id) } => id.saturating_add(1),
+        _ => id,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn guard_shadow_outer(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(candidate) if unsafe { is_active(candidate) } => fallback.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "match guard shadowing outer param stays distinct from outer param return",
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:

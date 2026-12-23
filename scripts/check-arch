@@ -1212,7 +1212,8 @@ def normalise_fn_tokens(
 
     env_stack: list[dict[str, str]] = [param_env]
     frame_stack: list[tuple[str, bool]] = []
-    pending_block_envs: list[tuple[int, int, dict[str, str]]] = []
+    pending_closure_env: dict[str, str] = {}
+    cond_chain_envs: list[tuple[int, int, dict[str, str]]] = []
     deferred_cond_envs: list[tuple[int, dict[str, str]]] = []
     pending_let_stmts: list[tuple[int, dict[str, str]]] = []
     match_wait_depths: list[int] = []
@@ -1220,24 +1221,27 @@ def normalise_fn_tokens(
     at_match_arm_start = False
 
     def lookup(name: str) -> str | None:
+        if name in pending_closure_env:
+            return pending_closure_env[name]
         for idx in range(len(env_stack) - 1, -1, -1):
-            for p_env_depth, _p_frame_depth, p_env in reversed(pending_block_envs):
+            for p_env_depth, _p_frame_depth, p_env in reversed(cond_chain_envs):
                 if p_env_depth == idx + 1 and name in p_env:
                     return p_env[name]
             if name in env_stack[idx]:
                 return env_stack[idx][name]
         return None
 
-    def take_block_env_for_depth(target_depth: int, include_deferred: bool) -> dict[str, str]:
-        merged: dict[str, str] = {}
-        remaining_pending: list[tuple[int, int, dict[str, str]]] = []
-        for entry in pending_block_envs:
-            if entry[1] == target_depth:
-                merged.update(entry[2])
-            else:
-                remaining_pending.append(entry)
-        pending_block_envs[:] = remaining_pending
-        if include_deferred:
+    def take_block_env_for_depth(target_depth: int, include_cond: bool) -> dict[str, str]:
+        merged: dict[str, str] = dict(pending_closure_env)
+        pending_closure_env.clear()
+        if include_cond:
+            remaining_chain: list[tuple[int, int, dict[str, str]]] = []
+            for entry in cond_chain_envs:
+                if entry[1] == target_depth:
+                    merged.update(entry[2])
+                else:
+                    remaining_chain.append(entry)
+            cond_chain_envs[:] = remaining_chain
             remaining_deferred: list[tuple[int, dict[str, str]]] = []
             for depth, env in deferred_cond_envs:
                 if depth == target_depth:
@@ -1308,7 +1312,8 @@ def normalise_fn_tokens(
                 pat_out, pat_bind = normalise_pattern_tokens(body_toks[bi:pat_end], alloc_var)
                 out.extend(pat_out)
                 env_stack.append(dict(pat_bind))
-                frame_stack.append(('match_arm', True))
+                arm_kind = 'match_arm_guard' if guard_if_pos is not None else 'match_arm'
+                frame_stack.append((arm_kind, True))
                 bi = pat_end
                 continue
 
@@ -1522,7 +1527,7 @@ def normalise_fn_tokens(
                 out.append('|')
                 bi = close_bar + 1
                 if bi < bn and body_toks[bi] == ('punct', '{'):
-                    pending_block_envs.append((len(env_stack), len(frame_stack), closure_env))
+                    pending_closure_env.update(closure_env)
                 else:
                     env_stack.append(closure_env)
                     frame_stack.append(('closure_expr', True))
@@ -1534,7 +1539,7 @@ def normalise_fn_tokens(
                 remaining_deferred: list[tuple[int, dict[str, str]]] = []
                 for depth, env in deferred_cond_envs:
                     if depth == cur_depth:
-                        pending_block_envs.append((len(env_stack), cur_depth, env))
+                        cond_chain_envs.append((len(env_stack), cur_depth, env))
                     else:
                         remaining_deferred.append((depth, env))
                 deferred_cond_envs[:] = remaining_deferred
@@ -1564,7 +1569,7 @@ def normalise_fn_tokens(
                     and prev_text != 'match'
                 ):
                     match_wait_depths.pop()
-                    env_stack.append(take_block_env_for_depth(cur_depth, include_deferred=False))
+                    env_stack.append(take_block_env_for_depth(cur_depth, include_cond=False))
                     frame_stack.append(('match_block', True))
                     at_match_arm_start = True
                 else:
@@ -1580,7 +1585,7 @@ def normalise_fn_tokens(
                         frame_stack.append(('struct_lit', False))
                     else:
                         env_stack.append(
-                            take_block_env_for_depth(cur_depth, include_deferred=in_cond_header)
+                            take_block_env_for_depth(cur_depth, include_cond=in_cond_header)
                         )
                         frame_stack.append(('block', True))
                 out.append(text)
@@ -1598,7 +1603,7 @@ def normalise_fn_tokens(
                     while cond_header_depths and cond_header_depths[-1] > cur_depth:
                         cond_header_depths.pop()
                     deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
-                    pending_block_envs[:] = [e for e in pending_block_envs if e[1] <= cur_depth]
+                    cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] <= cur_depth]
                     if popped_kind in ('block', 'match_block'):
                         if frame_stack and frame_stack[-1][0] == 'match_arm':
                             _fk, arm_pushed = frame_stack.pop()
@@ -1612,6 +1617,8 @@ def normalise_fn_tokens(
             elif text == '=>':
                 while cond_header_depths and cond_header_depths[-1] >= len(frame_stack):
                     cond_header_depths.pop()
+                if frame_stack and frame_stack[-1][0] == 'match_arm_guard':
+                    frame_stack[-1] = ('match_arm', frame_stack[-1][1])
                 out.append(text)
             elif text == '(':
                 frame_stack.append(('paren', False))
@@ -1643,8 +1650,9 @@ def normalise_fn_tokens(
                     match_wait_depths.pop()
                 while cond_header_depths and cond_header_depths[-1] >= cur_depth:
                     cond_header_depths.pop()
+                pending_closure_env.clear()
                 deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] < cur_depth]
-                pending_block_envs[:] = [e for e in pending_block_envs if e[1] < cur_depth]
+                cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] < cur_depth]
                 while pending_let_stmts and cur_depth <= pending_let_stmts[-1][0]:
                     _depth, pat_bind = pending_let_stmts.pop()
                     env_stack[-1].update(pat_bind)
