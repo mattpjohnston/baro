@@ -546,7 +546,17 @@ fn label_span_is_sensitive(span: &str) -> bool {
     if words.last().is_some_and(|w| {
         matches!(
             w.trim_matches('_').to_ascii_lowercase().as_str(),
-            "value" | "values" | "val"
+            "value"
+                | "values"
+                | "val"
+                | "header"
+                | "headers"
+                | "confirmation"
+                | "name"
+                | "number"
+                | "field"
+                | "hash"
+                | "string"
         )
     }) && words.len() >= 2
     {
