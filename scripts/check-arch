@@ -584,13 +584,26 @@ NON_STRUCT_LIT_TAIL_IDENTS = EXPR_KEYWORDS | frozenset({
     'async', 'try', 'move', 'unsafe', 'const', 'true', 'false', 'crate', 'super', 'self',
 })
 EXPR_BLOCK_MODIFIERS = frozenset({'unsafe', 'const', 'async', 'move', 'try'})
-FORMAT_MACRO_NAMES = frozenset({
-    'format', 'format_args', 'write', 'writeln',
-    'print', 'println', 'eprint', 'eprintln',
-    'panic', 'todo', 'unimplemented', 'unreachable',
-    'assert', 'assert_eq', 'assert_ne',
-    'debug_assert', 'debug_assert_eq', 'debug_assert_ne',
-})
+FORMAT_MACRO_ARG_INDEX: dict[str, int] = {
+    'format': 0,
+    'format_args': 0,
+    'print': 0,
+    'println': 0,
+    'eprint': 0,
+    'eprintln': 0,
+    'panic': 0,
+    'todo': 0,
+    'unimplemented': 0,
+    'unreachable': 0,
+    'write': 1,
+    'writeln': 1,
+    'assert': 1,
+    'debug_assert': 1,
+    'assert_eq': 2,
+    'assert_ne': 2,
+    'debug_assert_eq': 2,
+    'debug_assert_ne': 2,
+}
 FMT_CAPTURE_RE = re.compile(r'\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)(?=[}:])')
 CLOSURE_PREV_TOKENS = frozenset({
     '(', ',', '=', '{', ';', '->', '=>', 'return', 'move', '[', ':', '..', '..=',
@@ -1218,6 +1231,8 @@ def normalise_fn_tokens(
     out_body_start = len(out)
     env_stack: list[dict[str, str]] = [param_env]
     frame_stack: list[tuple[str, bool]] = []
+    fmt_arg_state: dict[int, list[int]] = {}
+    matches_frames: dict[int, bool] = {}
     pending_closure_env: dict[str, str] = {}
     cond_chain_envs: list[tuple[int, int, int, dict[str, str]]] = []
     deferred_cond_envs: list[tuple[int, int, dict[str, str]]] = []
@@ -1284,12 +1299,16 @@ def normalise_fn_tokens(
         deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
         cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] <= cur_depth]
 
-    def is_format_macro_open(idx: int) -> bool:
+    def format_macro_target_arg(idx: int) -> int | None:
+        if idx >= 2 and body_toks[idx - 1] == ('punct', '!') and body_toks[idx - 2][0] == 'ident':
+            return FORMAT_MACRO_ARG_INDEX.get(body_toks[idx - 2][1])
+        return None
+
+    def is_matches_macro_open(idx: int) -> bool:
         return (
             idx >= 2
             and body_toks[idx - 1] == ('punct', '!')
-            and body_toks[idx - 2][0] == 'ident'
-            and body_toks[idx - 2][1] in FORMAT_MACRO_NAMES
+            and body_toks[idx - 2] == ('ident', 'matches')
         )
 
     def rewrite_format_string(lit: str) -> str:
@@ -1453,12 +1472,12 @@ def normalise_fn_tokens(
             and text == 'for'
             and not (bi + 1 < bn and body_toks[bi + 1] == ('punct', '<'))
         ):
-            out.append('for')
-            bi += 1
-            pat_start = bi
+            pat_start = bi + 1
+            fj = pat_start
             dp = db = dbr = 0
-            while bi < bn:
-                pk, pt = body_toks[bi]
+            found_in = False
+            while fj < bn:
+                pk, pt = body_toks[fj]
                 if pk == 'punct':
                     if pt == '(':
                         dp += 1
@@ -1469,18 +1488,28 @@ def normalise_fn_tokens(
                     elif pt == ']':
                         db = max(0, db - 1)
                     elif pt == '{':
+                        if dp == 0 and db == 0 and dbr == 0:
+                            break
                         dbr += 1
                     elif pt == '}':
                         dbr = max(0, dbr - 1)
+                    elif pt == ';' and dp == 0 and db == 0 and dbr == 0:
+                        break
                 elif pk == 'ident' and pt == 'in' and dp == 0 and db == 0 and dbr == 0:
+                    found_in = True
                     break
+                fj += 1
+            out.append('for')
+            if found_in:
+                pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:fj], alloc_var)
+                out.extend(pat_out)
+                cur_depth = len(frame_stack)
+                cid = alloc_cond_id()
+                cond_header_stack.append((cur_depth, cid))
+                deferred_cond_envs.append((cur_depth, cid, pat_bind))
+                bi = fj
+            else:
                 bi += 1
-            pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
-            out.extend(pat_out)
-            cur_depth = len(frame_stack)
-            cid = alloc_cond_id()
-            cond_header_stack.append((cur_depth, cid))
-            deferred_cond_envs.append((cur_depth, cid, pat_bind))
             continue
 
         if kind == 'punct' and text == '|' and (prev_text is None or prev_text in CLOSURE_PREV_TOKENS):
@@ -1672,27 +1701,87 @@ def normalise_fn_tokens(
                     frame_stack[-1] = ('match_arm', frame_stack[-1][1])
                 out.append(text)
             elif text == '(':
-                frame_kind = 'fmt_paren' if is_format_macro_open(bi) else 'paren'
+                target_arg = format_macro_target_arg(bi)
+                is_matches = is_matches_macro_open(bi)
+                frame_kind = 'fmt_paren' if target_arg is not None else 'paren'
                 frame_stack.append((frame_kind, False))
+                if target_arg is not None:
+                    fmt_arg_state[len(frame_stack) - 1] = [target_arg, 0]
+                elif is_matches:
+                    matches_frames[len(frame_stack) - 1] = False
                 out.append(text)
             elif text == ')':
                 pop_temp_expr_frames()
                 if frame_stack and frame_stack[-1][0] in ('paren', 'fmt_paren'):
-                    frame_stack.pop()
+                    popped_idx = len(frame_stack) - 1
+                    _fk, pushed = frame_stack.pop()
+                    fmt_arg_state.pop(popped_idx, None)
+                    matches_frames.pop(popped_idx, None)
+                    if pushed and len(env_stack) > 1:
+                        env_stack.pop()
                 trim_scopes_above(len(frame_stack))
                 out.append(text)
             elif text == '[':
-                frame_kind = 'fmt_bracket' if is_format_macro_open(bi) else 'bracket'
+                target_arg = format_macro_target_arg(bi)
+                is_matches = is_matches_macro_open(bi)
+                frame_kind = 'fmt_bracket' if target_arg is not None else 'bracket'
                 frame_stack.append((frame_kind, False))
+                if target_arg is not None:
+                    fmt_arg_state[len(frame_stack) - 1] = [target_arg, 0]
+                elif is_matches:
+                    matches_frames[len(frame_stack) - 1] = False
                 out.append(text)
             elif text == ']':
                 pop_temp_expr_frames()
                 if frame_stack and frame_stack[-1][0] in ('bracket', 'fmt_bracket'):
-                    frame_stack.pop()
+                    popped_idx = len(frame_stack) - 1
+                    _fk, pushed = frame_stack.pop()
+                    fmt_arg_state.pop(popped_idx, None)
+                    matches_frames.pop(popped_idx, None)
+                    if pushed and len(env_stack) > 1:
+                        env_stack.pop()
                 trim_scopes_above(len(frame_stack))
                 out.append(text)
             elif text == ',':
                 pop_temp_expr_frames()
+                top_idx = len(frame_stack) - 1
+                if top_idx in fmt_arg_state:
+                    fmt_arg_state[top_idx][1] += 1
+                if top_idx in matches_frames and not matches_frames[top_idx]:
+                    matches_frames[top_idx] = True
+                    out.append(text)
+                    bi += 1
+                    pat_start = bi
+                    dp = db = dbr = 0
+                    close_char = ')' if frame_stack[top_idx][0] == 'paren' else ']'
+                    while bi < bn:
+                        pk, pt = body_toks[bi]
+                        if pk == 'punct':
+                            if pt == '(':
+                                dp += 1
+                            elif pt == ')':
+                                if dp == 0 and db == 0 and dbr == 0 and close_char == ')':
+                                    break
+                                dp = max(0, dp - 1)
+                            elif pt == '[':
+                                db += 1
+                            elif pt == ']':
+                                if dp == 0 and db == 0 and dbr == 0 and close_char == ']':
+                                    break
+                                db = max(0, db - 1)
+                            elif pt == '{':
+                                dbr += 1
+                            elif pt == '}':
+                                dbr = max(0, dbr - 1)
+                        elif pk == 'ident' and pt == 'if' and dp == 0 and db == 0 and dbr == 0:
+                            break
+                        bi += 1
+                    pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
+                    out.extend(pat_out)
+                    if pat_bind:
+                        env_stack.append(dict(pat_bind))
+                        frame_stack[top_idx] = (frame_stack[top_idx][0], True)
+                    continue
                 if frame_stack and frame_stack[-1][0] == 'match_block':
                     at_match_arm_start = True
                 out.append(text)
@@ -1729,8 +1818,19 @@ def normalise_fn_tokens(
                 out.extend((text, ':', rewrite_ident(bi)))
             else:
                 out.append(rewrite_ident(bi))
-        elif kind == 'str' and frame_stack and frame_stack[-1][0] in ('fmt_paren', 'fmt_bracket'):
-            out.append(rewrite_format_string(text))
+        elif kind == 'str' and frame_stack:
+            top_idx = len(frame_stack) - 1
+            fmt_state = fmt_arg_state.get(top_idx)
+            next_text = body_toks[bi + 1][1] if bi + 1 < bn else None
+            if (
+                fmt_state is not None
+                and fmt_state[1] == fmt_state[0]
+                and prev_text in ('(', '[', ',')
+                and next_text in (',', ')', ']')
+            ):
+                out.append(rewrite_format_string(text))
+            else:
+                out.append(text)
         else:
             out.append(text)
         bi += 1

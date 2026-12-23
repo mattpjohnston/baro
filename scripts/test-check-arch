@@ -709,7 +709,7 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
-        # Guarded `matches!(..., Pat if ...)` inside an `if let` condition must not leak its `if` past `)`.
+        # Guarded `matches!(..., Pat if ...)` inside an `if let` condition must normalise both outer and inner bindings.
         write_tree(
             tmp,
             {
@@ -721,7 +721,7 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
 }
 """,
                 "crates/a/tests/two.rs": """pub fn select_pid_b(candidate: Option<u32>, fallback: u32, current: Option<u32>) -> u32 {
-    if let Some(chosen) = candidate.filter(|v| matches!(current, Some(active) if active == *v)) {
+    if let Some(chosen) = candidate.filter(|v| matches!(current, Some(running) if running == *v)) {
         return chosen.saturating_add(1);
     }
     fallback
@@ -731,9 +731,88 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
         )
         assert_fail(
             run_dup_check(tmp, baseline),
-            "guarded matches! inside if-let condition preserves outer if-let bindings",
+            "guarded matches! inside if-let condition preserves outer and inner bindings",
             [
                 "crates/a/tests/two.rs:1 (fn select_pid_b) duplicates crates/a/tests/one.rs:1 (fn select_pid_a)",
+            ],
+        )
+
+        # `matches!` struct pattern shorthand matches explicit field binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """pub fn find_remote_a(specs: &[PeerSpec], want: &[Endpoint]) -> Option<usize> {
+    specs.iter().position(|spec| {
+        matches!(spec, PeerSpec::Remote { endpoints, .. } if endpoints.as_slice() == want)
+    })
+}
+""",
+                "crates/a/tests/two.rs": """pub fn find_remote_b(specs: &[PeerSpec], target: &[Endpoint]) -> Option<usize> {
+    specs.iter().position(|entry| {
+        matches!(entry, PeerSpec::Remote { endpoints: eps, .. } if eps.as_slice() == target)
+    })
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "matches! struct pattern shorthand normalises identically to explicit binding",
+            [
+                "crates/a/tests/two.rs:1 (fn find_remote_b) duplicates crates/a/tests/one.rs:1 (fn find_remote_a)",
+            ],
+        )
+
+        # Non-format string arguments in `assert_ne!` must not be rewritten as format captures.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn check_tag_a(actual: &str, label: &str) {
+    let trimmed = actual.trim();
+    assert_ne!(trimmed, "{label}", "unexpected placeholder for {label}");
+}
+""",
+                "crates/a/tests/two.rs": """fn check_tag_b(actual: &str, name: &str) {
+    let trimmed = actual.trim();
+    assert_ne!(trimmed, "{name}", "unexpected placeholder for {name}");
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "assert_ne! comparison literal is not rewritten as a format capture",
+        )
+
+        # Local `impl Trait for Type` inside a function body must not be treated as a `for ... in` loop.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn local_impl_a(limit: u64) -> u64 {
+    struct LocalWaker;
+    impl Wake for LocalWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+    let deadline = limit.saturating_add(10);
+    deadline.saturating_mul(2)
+}
+""",
+                "crates/a/tests/two.rs": """fn local_impl_b(limit: u64) -> u64 {
+    struct LocalWaker;
+    impl Wake for LocalWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+    let timeout = limit.saturating_add(10);
+    timeout.saturating_mul(2)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "local impl Trait for Type does not swallow following let bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn local_impl_b) duplicates crates/a/tests/one.rs:1 (fn local_impl_a)",
             ],
         )
 
