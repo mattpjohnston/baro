@@ -352,42 +352,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          should_update="$(python3 - "$TAG" tap-repo/Casks/baro.rb <<'PY'
-          import re, sys
-          from pathlib import Path
-
-          tag = sys.argv[1].removeprefix("v")
-          cask = Path(sys.argv[2])
-          if not cask.is_file():
-              print("true")
-              sys.exit(0)
-          match = re.search(r'^\s*version\s+"([^"]+)"', cask.read_text(encoding="utf-8"), re.M)
-          if not match:
-              print("true")
-              sys.exit(0)
-          current = match.group(1)
-
-          def parse(v: str):
-              core, _, pre = v.partition("-")
-              nums = tuple(int(p) for p in core.split("."))
-              # Stable sorts above any prerelease of the same core version.
-              pre_key = (1, ()) if not pre else (0, tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split(".")))
-              return (nums, pre_key)
-
-          cur_is_stable = "-" not in current
-          new_is_stable = "-" not in tag
-          if cur_is_stable and not new_is_stable:
-              print("false")
-          elif parse(tag) < parse(current):
-              print("false")
-          else:
-              print("true")
-          PY
-          )"
-          if [ "$should_update" != "true" ]; then
-            echo "Skipping homebrew-tap update for ${TAG} (existing tap version is newer or stable)"
-            exit 0
-          fi
           mkdir -p tap-stage/out
           gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS.txt --dir tap-stage
           python3 packaging/homebrew/render-tap.py \
@@ -395,16 +359,8 @@ jobs:
             --tag "$TAG" \
             --checksums tap-stage/SHA256SUMS.txt \
             --tap-out-dir tap-stage/out
-          mkdir -p tap-repo/Casks tap-repo/Formula
-          cp tap-stage/out/Casks/baro.rb tap-repo/Casks/baro.rb
-          cp tap-stage/out/Formula/baro.rb tap-repo/Formula/baro.rb
-          cd tap-repo
-          if [ -n "$(git status --porcelain)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add Casks/baro.rb Formula/baro.rb
-            git commit -m "Update baro to ${TAG}"
-            git push -u origin HEAD
-          else
-            echo "homebrew-tap already up to date for ${TAG}"
-          fi
+          python3 tap-repo/scripts/update-tap.py \
+            --package baro \
+            --tag "$TAG" \
+            --staged-dir tap-stage/out \
+            --tap-repo tap-repo
