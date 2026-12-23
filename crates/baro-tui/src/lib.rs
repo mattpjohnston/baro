@@ -2,5 +2,6 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod report_cli;
 pub mod theme;
 pub mod ui;

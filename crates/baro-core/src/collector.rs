@@ -32,6 +32,12 @@ pub trait Collector {
     /// # Errors
     /// Returns [`CollectError`] if reading or parsing core OS counters fails.
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError>;
+
+    /// Whether the very first `collect()` call only primes OS delta counters (CPU/disk/net)
+    /// and should be discarded before retaining baseline telemetry.
+    fn needs_priming(&self) -> bool {
+        false
+    }
 }
 
 /// Uniform peer/local host telemetry source enabling local and remote hosts to share one UI path.

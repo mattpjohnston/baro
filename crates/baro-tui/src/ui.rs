@@ -43,6 +43,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     let is_full = area.width >= 100 && area.height >= 26;
     let is_compact = !is_full && area.width >= 70 && area.height >= 16;
 
+    if state.input_mode == InputMode::ReportPreview {
+        render_report_preview_screen(
+            frame,
+            area,
+            state,
+            snap,
+            &eval,
+            palette,
+            is_narrow_layout(area),
+        );
+        return;
+    }
+
     if is_full {
         render_full(frame, area, state, snap, &eval, palette);
     } else if is_compact {
@@ -50,6 +63,56 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     } else {
         render_narrow(frame, area, state, snap, &eval, palette);
     }
+}
+
+/// Fixed-geometry borderless report preview layout anchored to constant rows so live telemetry
+/// stalls, anomalies, or auto-lens switches never shift the open preview vertically.
+fn render_report_preview_screen(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    palette: &ThemePalette,
+    narrow: bool,
+) {
+    if narrow {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let [hdr, preview_area, ftr] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+        ];
+        render_header(frame, hdr, state, snap, eval, palette, true);
+        render_report_preview(frame, preview_area, state, palette);
+        render_footer(frame, ftr, state, palette, true);
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let [hdr, r1, preview_area, r2, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+    ];
+    render_header(frame, hdr, state, snap, eval, palette, false);
+    render_hairline(frame, r1, palette);
+    render_report_preview(frame, preview_area, state, palette);
+    render_hairline(frame, r2, palette);
+    render_footer(frame, ftr, state, palette, false);
 }
 
 fn render_full(
@@ -1490,6 +1553,17 @@ fn render_footer(
                 Style::default().fg(palette.text_secondary),
             ),
         ])
+    } else if state.input_mode == InputMode::ReportPreview {
+        Line::from(vec![
+            Span::styled(" Report: ", Style::default().fg(palette.accent)),
+            Span::styled(
+                truncate(
+                    "[j/k] Scroll  [PgUp/Dn] Page  [x] Export local  [o] Reopen  [Esc] Close  [q] Quit",
+                    width.saturating_sub(9),
+                ),
+                Style::default().fg(palette.text_secondary),
+            ),
+        ])
     } else {
         let err_suffix = if state.last_poll_error.is_some() {
             "  Poll err"
@@ -1570,48 +1644,90 @@ fn normal_footer_candidates(host_count: usize, narrow: bool) -> &'static [&'stat
     }
 }
 
-fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
-    if state.input_mode == InputMode::HostSwitcher {
-        if area.height < 6 {
-            render_host_switcher(frame, area, state, palette);
-            return;
-        }
+const fn is_narrow_layout(area: Rect) -> bool {
+    area.width < 70 || area.height < 16
+}
+
+fn render_empty_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+    subtitle: &str,
+    render_body: impl FnOnce(&mut Frame<'_>, Rect, &AppState, &ThemePalette),
+) {
+    if area.height < 5 {
+        render_body(frame, area, state, palette);
+        return;
+    }
+    let title = Line::from(vec![
+        Span::styled(
+            " baro  ",
+            Style::default()
+                .fg(palette.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(subtitle.to_owned(), Style::default().fg(palette.accent)),
+    ]);
+    if is_narrow_layout(area) {
         let chunks = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(1),
+            Constraint::Min(3),
             Constraint::Length(1),
         ])
         .split(area);
-        let [hdr, r1, body, r2, ftr] = [
+        let [hdr, body, ftr] = [
             chunks.first().copied().unwrap_or(area),
             chunks.get(1).copied().unwrap_or(area),
             chunks.get(2).copied().unwrap_or(area),
-            chunks.get(3).copied().unwrap_or(area),
-            chunks.get(4).copied().unwrap_or(area),
         ];
-        let title = Line::from(vec![
-            Span::styled(
-                " baro  ",
-                Style::default()
-                    .fg(palette.text_primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "Hosts ({}/{})",
-                    state.active_host_index() + 1,
-                    state.host_count()
-                ),
-                Style::default().fg(palette.accent),
-            ),
-        ]);
         frame.render_widget(Paragraph::new(title), hdr);
-        render_hairline(frame, r1, palette);
-        render_host_switcher(frame, body, state, palette);
-        render_hairline(frame, r2, palette);
-        render_footer(frame, ftr, state, palette, area.width < 70);
+        render_body(frame, body, state, palette);
+        render_footer(frame, ftr, state, palette, true);
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let [hdr, r1, body, r2, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+    ];
+    frame.render_widget(Paragraph::new(title), hdr);
+    render_hairline(frame, r1, palette);
+    render_body(frame, body, state, palette);
+    render_hairline(frame, r2, palette);
+    render_footer(frame, ftr, state, palette, false);
+}
+
+fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    if state.input_mode == InputMode::ReportPreview {
+        render_empty_overlay(
+            frame,
+            area,
+            state,
+            palette,
+            "Redacted incident report",
+            render_report_preview,
+        );
+        return;
+    }
+
+    if state.input_mode == InputMode::HostSwitcher {
+        let subtitle = format!(
+            "Hosts ({}/{})",
+            state.active_host_index() + 1,
+            state.host_count()
+        );
+        render_empty_overlay(frame, area, state, palette, &subtitle, render_host_switcher);
         return;
     }
 
@@ -1662,6 +1778,106 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
         )));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_report_preview(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let width = usize::from(area.width).saturating_sub(2).max(1);
+    let visible = usize::from(area.height);
+    if visible == 0 {
+        return;
+    }
+    let status_note = state
+        .report_status
+        .as_deref()
+        .unwrap_or("local only · zero upload");
+    let status_is_error = status_note.starts_with("Export failed")
+        || status_note.starts_with("Reopen failed")
+        || status_note.starts_with("Unable to");
+    let status_style = if status_is_error {
+        Style::default().fg(palette.pressure)
+    } else {
+        Style::default().fg(palette.text_secondary)
+    };
+
+    let Some(report) = &state.report_preview else {
+        state.set_report_max_scroll(0);
+        let mut empty_lines = vec![Line::from(Span::styled(
+            truncate(" No incident report available.", width.saturating_add(1)),
+            Style::default().fg(palette.text_secondary),
+        ))];
+        if visible >= 2 {
+            empty_lines.push(Line::from(Span::styled(
+                format!(" {}", truncate(status_note, width)),
+                status_style,
+            )));
+        }
+        frame.render_widget(Paragraph::new(empty_lines), area);
+        return;
+    };
+
+    let summary = report.render_text_summary();
+    let wrapped: Vec<(String, bool)> = wrap_report_summary_lines(&summary, width);
+    let header_rows = usize::from(visible >= 2).saturating_add(1);
+    let body_rows = visible.saturating_sub(header_rows);
+    let max_start = wrapped.len().saturating_sub(body_rows);
+    state.set_report_max_scroll(max_start);
+    let start = state.report_scroll.min(max_start);
+
+    let mut lines = Vec::with_capacity(visible);
+    let header_text = format!("Redacted incident report · {}", report.host_alias.as_str());
+    lines.push(Line::from(Span::styled(
+        format!(" {}", truncate(&header_text, width)),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if visible >= 2 {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate(status_note, width)),
+            status_style,
+        )));
+    }
+    for (text_line, is_heading) in wrapped.into_iter().skip(start).take(body_rows) {
+        let style = if is_heading {
+            Style::default()
+                .fg(palette.text_primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.text_secondary)
+        };
+        lines.push(Line::from(Span::styled(format!(" {text_line}"), style)));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn wrap_report_summary_lines(summary: &str, max_width: usize) -> Vec<(String, bool)> {
+    let cap = max_width.max(1);
+    let mut out = Vec::new();
+    for raw in summary.lines() {
+        let is_heading = !raw.starts_with(' ') && raw.ends_with(':');
+        if raw.is_empty() {
+            out.push((String::new(), false));
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0_usize;
+        for ch in raw.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+            if current_w + cw > cap && !current.is_empty() {
+                out.push((std::mem::take(&mut current), is_heading));
+                current_w = 0;
+            }
+            current.push(ch);
+            current_w = current_w.saturating_add(cw);
+        }
+        out.push((current, is_heading));
+    }
+    out
 }
 
 fn render_host_switcher(

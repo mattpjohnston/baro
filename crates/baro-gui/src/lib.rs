@@ -4,6 +4,7 @@ pub mod actions;
 pub mod hud;
 mod overlay_sys;
 pub mod quick_glance;
+mod report_modal;
 pub mod ribbon;
 pub mod state;
 pub mod theme;

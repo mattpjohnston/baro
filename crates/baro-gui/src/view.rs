@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use baro_core::collector::Collector as _;
 use baro_core::lens::{EvaluatedView, evaluate_gpu_health};
+use baro_core::markers::MarkerKind;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
     AttentionBucket, GpuMetrics, HealthState, HostId, Lens, SystemSnapshot, format_rate,
@@ -14,11 +15,11 @@ use baro_core::types::{
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
 use barod::client::MultiHostManager;
 use gpui::{
-    BorderStyle, Bounds, Context, Corners, Div, Edges, FocusHandle, Focusable, FontFeatures, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Render,
-    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowHandle, WindowId, canvas, div, point, prelude::*, px, quad,
-    size, transparent_black,
+    BorderStyle, Bounds, ClipboardItem, Context, Corners, Div, Edges, FocusHandle, Focusable,
+    FontFeatures, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Pixels, Render, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    WindowAppearance, WindowBackgroundAppearance, WindowHandle, WindowId, canvas, div, point,
+    prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::actions::{
@@ -34,7 +35,8 @@ use crate::hud::{
 use crate::quick_glance::{
     QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan, build_quick_glance_window_plan,
 };
-use crate::ribbon::{RibbonSample, RibbonSnapshot, RibbonTrackData};
+use crate::report_modal::render_report_modal;
+use crate::ribbon::{RibbonMarkerTick, RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::state::{
     ActiveGuiView, COLLAPSED_IDLE_WORKLOAD_LIMIT, GuiPeerSummary, GuiState,
     INSPECTOR_PROCESS_TREE_LIMIT, VisibleWorkloads, select_visible_workloads,
@@ -128,6 +130,8 @@ pub enum TelemetrySource {
         tick_ms: u64,
         last_tick: Instant,
     },
+    /// Offline reopened incident report with zero live telemetry polling or network access.
+    OfflineReport,
 }
 
 impl std::fmt::Debug for TelemetrySource {
@@ -143,6 +147,7 @@ impl std::fmt::Debug for TelemetrySource {
                 .debug_struct("DemoSingle")
                 .field("tick_ms", tick_ms)
                 .finish(),
+            Self::OfflineReport => f.debug_tuple("OfflineReport").finish(),
         }
     }
 }
@@ -194,6 +199,7 @@ pub struct BaroGuiView {
     focus_handle: FocusHandle,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     palette_scroll: ScrollHandle,
+    report_scroll: ScrollHandle,
     hud_lifecycle: HudOverlayLifecycle,
     hud_generation: u64,
     quick_glance_lifecycle: QuickGlanceLifecycle,
@@ -272,40 +278,30 @@ impl BaroGuiView {
         })
         .detach();
 
-        let initial_delay = match &source {
-            TelemetrySource::LiveMulti(_) => compute_live_poll_delay(
-                state.history().is_empty(),
-                if window.is_window_active() {
-                    LiveWindowVisibility::Active
-                } else {
-                    LiveWindowVisibility::Inactive
-                },
-                false,
-            ),
+        let poll_task = match &source {
+            TelemetrySource::OfflineReport => cx.spawn(async move |_, _| {}),
+            TelemetrySource::LiveMulti(_) => {
+                let initial_delay = compute_live_poll_delay(
+                    state.history().is_empty(),
+                    if window.is_window_active() {
+                        LiveWindowVisibility::Active
+                    } else {
+                        LiveWindowVisibility::Inactive
+                    },
+                    false,
+                );
+                spawn_poll_loop(cx, initial_delay)
+            }
             TelemetrySource::DemoMulti {
                 tick_ms, last_tick, ..
             }
             | TelemetrySource::DemoSingle {
                 tick_ms, last_tick, ..
-            } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
-        };
-
-        let poll_task = cx.spawn(async move |this, cx| {
-            let mut next_delay = initial_delay;
-            loop {
-                cx.background_executor().timer(next_delay).await;
-                let next = this.update(cx, |view, cx| {
-                    if view.poll_sources() {
-                        cx.notify();
-                    }
-                    view.next_poll_delay()
-                });
-                match next {
-                    Ok(delay) => next_delay = delay,
-                    Err(_) => break,
-                }
+            } => {
+                let initial_delay = compute_demo_poll_delay(*tick_ms, last_tick.elapsed());
+                spawn_poll_loop(cx, initial_delay)
             }
-        });
+        };
 
         let mut view = Self {
             state,
@@ -313,6 +309,7 @@ impl BaroGuiView {
             focus_handle,
             ribbon_bounds: Rc::new(Cell::new(None)),
             palette_scroll: ScrollHandle::new(),
+            report_scroll: ScrollHandle::new(),
             hud_lifecycle: HudOverlayLifecycle::Closed,
             hud_generation: 0,
             quick_glance_lifecycle: QuickGlanceLifecycle::Closed,
@@ -858,11 +855,102 @@ impl BaroGuiView {
                 self.sync_platform_appearance(window, cx);
                 cx.notify();
             }
+            GuiAction::OpenReportPreview => {
+                self.open_report_modal();
+                cx.notify();
+            }
+            GuiAction::CloseReportPreview => {
+                self.close_report_modal();
+                cx.notify();
+            }
+            GuiAction::CopyReportJson => {
+                self.copy_report_json(cx);
+                cx.notify();
+            }
+            GuiAction::CopyReportSummary => {
+                self.copy_report_summary(cx);
+                cx.notify();
+            }
+            GuiAction::ExportReport => {
+                self.export_report_local();
+                cx.notify();
+            }
+            GuiAction::ReopenReport => {
+                self.reopen_saved_report();
+                cx.notify();
+            }
             other => {
                 self.state.apply_action(other);
                 cx.notify();
             }
         }
+    }
+
+    pub(crate) fn open_report_modal(&mut self) {
+        self.state.open_report_preview();
+        self.report_scroll = ScrollHandle::new();
+    }
+
+    pub(crate) fn close_report_modal(&mut self) {
+        self.state.close_report_preview();
+        self.report_scroll = ScrollHandle::new();
+    }
+
+    pub(crate) fn copy_report_json(&mut self, cx: &mut Context<Self>) {
+        let result = self
+            .state
+            .active_or_built_report()
+            .and_then(|rep| rep.to_json_pretty());
+        self.state.ensure_report_modal_open();
+        match result {
+            Ok(json) => {
+                let bytes = json.len();
+                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                self.state.report_status =
+                    Some(format!("Copied redacted JSON ({bytes} bytes) to clipboard"));
+            }
+            Err(err) => {
+                self.state.report_status = Some(format!("Copy JSON failed: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn copy_report_summary(&mut self, cx: &mut Context<Self>) {
+        let result = self.state.active_or_built_report();
+        self.state.ensure_report_modal_open();
+        match result {
+            Ok(rep) => {
+                let summary = rep.render_text_summary();
+                let bytes = summary.len();
+                cx.write_to_clipboard(ClipboardItem::new_string(summary));
+                self.state.report_status = Some(format!(
+                    "Copied redacted summary ({bytes} bytes) to clipboard"
+                ));
+            }
+            Err(err) => {
+                self.state.report_status = Some(format!("Copy summary failed: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn export_report_local(&mut self) {
+        self.state.apply_action(GuiAction::ExportReport);
+    }
+
+    pub(crate) fn reopen_saved_report(&mut self) {
+        self.state.apply_action(GuiAction::ReopenReport);
+        self.report_scroll = ScrollHandle::new();
+    }
+
+    fn scroll_report(&mut self, delta: isize) {
+        const LINE_STEP_PX: f32 = 18.0;
+        self.state.move_report_scroll(delta);
+        let cur = self.report_scroll.offset();
+        let max = self.report_scroll.max_offset();
+        let max_scroll_y = (max.y / px(1.0)).max(0.0);
+        let cur_y = cur.y / px(1.0);
+        let next_y = (cur_y - (delta as f32) * LINE_STEP_PX).clamp(-max_scroll_y, 0.0);
+        self.report_scroll.set_offset(point(cur.x, px(next_y)));
     }
 
     /// Next adaptive poll timer delay matching telemetry cadence and window visibility.
@@ -891,6 +979,7 @@ impl BaroGuiView {
             | TelemetrySource::DemoSingle {
                 tick_ms, last_tick, ..
             } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
+            TelemetrySource::OfflineReport => Duration::from_secs(3_600),
         }
     }
 
@@ -934,6 +1023,10 @@ impl BaroGuiView {
                     }
                 }
             }
+            TelemetrySource::OfflineReport => {}
+        }
+        if self.state.refresh_markers_file() {
+            changed = true;
         }
         changed
     }
@@ -971,6 +1064,8 @@ impl BaroGuiView {
     }
 
     fn toggle_palette_view(&mut self) {
+        // Preserve any open/reopened report document across Command Palette invocation
+        // so report actions (`Copy JSON`, `Export`) act on the exact displayed report.
         self.state.apply_action(GuiAction::TogglePalette);
         self.reset_palette_scroll();
     }
@@ -1031,6 +1126,11 @@ impl BaroGuiView {
             return;
         }
 
+        if self.state.is_report_modal_open() {
+            self.handle_report_modal_key(event, cx);
+            return;
+        }
+
         let has_shortcut_modifier =
             ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
         match map_workspace_key(ks.key.as_str(), has_shortcut_modifier, event.is_held) {
@@ -1086,6 +1186,11 @@ impl BaroGuiView {
                     Some(GuiAction::ToggleTheme | GuiAction::SetTheme(_)) => {
                         self.sync_platform_appearance(window, cx);
                     }
+                    Some(GuiAction::CopyReportJson) => self.copy_report_json(cx),
+                    Some(GuiAction::CopyReportSummary) => self.copy_report_summary(cx),
+                    Some(GuiAction::OpenReportPreview | GuiAction::ReopenReport) => {
+                        self.report_scroll = ScrollHandle::new();
+                    }
                     _ => {}
                 }
             }
@@ -1111,6 +1216,29 @@ impl BaroGuiView {
                 }
             }
         }
+        cx.notify();
+    }
+
+    fn handle_report_modal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let has_shortcut_modifier =
+            ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+        if has_shortcut_modifier && ks.key.as_str() != "escape" {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" | "r" if !event.is_held => self.close_report_modal(),
+            "c" if !event.is_held => self.copy_report_json(cx),
+            "m" if !event.is_held => self.copy_report_summary(cx),
+            "x" if !event.is_held => self.export_report_local(),
+            "o" if !event.is_held => self.reopen_saved_report(),
+            "j" | "down" => self.scroll_report(1),
+            "k" | "up" => self.scroll_report(-1),
+            "pagedown" => self.scroll_report(12),
+            "pageup" => self.scroll_report(-12),
+            _ => return,
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 }
@@ -1202,6 +1330,18 @@ impl BaroGuiView {
                 self.state.palette_selected,
                 &filtered_palette,
                 &self.palette_scroll,
+                cx,
+            ));
+        }
+
+        if self.state.is_report_modal_open() && !self.state.palette_open {
+            content = content.child(render_report_modal(
+                self.state.report_preview(),
+                self.state.is_report_reopened(),
+                self.state.report_status.as_deref(),
+                pal,
+                style.chrome,
+                &self.report_scroll,
                 cx,
             ));
         }
@@ -1388,6 +1528,7 @@ impl BaroGuiView {
                         chrome.control_radius_px,
                         (density_label, theme_label),
                         hud_active,
+                        self.state.is_report_modal_open(),
                         cx,
                     )),
             )
@@ -1399,6 +1540,7 @@ impl BaroGuiView {
         control_radius_px: f32,
         labels: (&'static str, &'static str),
         hud_active: bool,
+        report_open: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let (density_label, theme_label) = labels;
@@ -1461,6 +1603,21 @@ impl BaroGuiView {
                 control_radius_px,
                 cx.listener(|this, _, window, cx| {
                     this.toggle_hud_overlay(window, cx);
+                }),
+            ))
+            .child(toolbar_btn(
+                "open-report-btn",
+                "Report",
+                report_open,
+                pal,
+                control_radius_px,
+                cx.listener(|this, _, _, cx| {
+                    if this.state.is_report_modal_open() {
+                        this.close_report_modal();
+                    } else {
+                        this.open_report_modal();
+                    }
+                    cx.notify();
                 }),
             ))
             .child(toolbar_btn(
@@ -1579,7 +1736,7 @@ impl BaroGuiView {
                                 div()
                                     .text_xs()
                                     .text_color(pal.text_muted)
-                                    .child("Space pause  Enter inspect"),
+                                    .child("Space pause  Enter inspect  r report"),
                             ),
                     ),
             )
@@ -1984,10 +2141,12 @@ impl BaroGuiView {
                 }),
             );
 
+        let marker_ticks = Arc::new(ribbon.marker_ticks.clone());
         for (idx, track) in ribbon.tracks.iter().enumerate() {
             tracks_box = tracks_box.child(self.render_ribbon_track(
                 idx,
                 track,
+                Arc::clone(&marker_ticks),
                 ribbon.cursor_ratio,
                 pal,
                 style.metrics.ribbon_track_height_px,
@@ -2095,6 +2254,7 @@ impl BaroGuiView {
         &self,
         track_idx: usize,
         track: &RibbonTrackData,
+        marker_ticks: Arc<Vec<RibbonMarkerTick>>,
         cursor_ratio: f32,
         pal: &GuiPalette,
         height_px: f32,
@@ -2156,6 +2316,7 @@ impl BaroGuiView {
                                 paint_ribbon_canvas(
                                     bounds,
                                     &samples,
+                                    &marker_ticks,
                                     cursor_ratio,
                                     &pal_copy,
                                     window,
@@ -2901,6 +3062,17 @@ impl BaroGuiView {
             .gap_3()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.close_palette_view();
+                if !matches!(
+                    action,
+                    GuiAction::OpenReportPreview
+                        | GuiAction::CloseReportPreview
+                        | GuiAction::CopyReportJson
+                        | GuiAction::CopyReportSummary
+                        | GuiAction::ExportReport
+                        | GuiAction::ReopenReport
+                ) {
+                    this.state.close_report_preview();
+                }
                 this.dispatch_gui_action(action, window, cx);
                 cx.notify();
             }))
@@ -3151,6 +3323,7 @@ fn build_gpu_subsystem_row(
 fn paint_ribbon_canvas(
     bounds: Bounds<Pixels>,
     samples: &[RibbonSample],
+    marker_ticks: &[RibbonMarkerTick],
     cursor_ratio: f32,
     pal: &GuiPalette,
     window: &mut Window,
@@ -3170,6 +3343,43 @@ fn paint_ribbon_canvas(
         },
         pal.track_empty,
     );
+
+    // Optional scoped task boundary markers render inside the existing track canvas with
+    // distinct non-color geometry (Start: top half, Finish: bottom half, Fail: full-height + cap)
+    // so enabling or disabling markers never moves any workspace controls.
+    for tick in marker_ticks {
+        let tick_x = bounds.origin.x + px(tick.ratio.clamp(0.0, 1.0) * (w - 2.0).max(0.0));
+        let (mut tick_col, tick_y, tick_h, tick_w) = match tick.kind {
+            MarkerKind::Start => (pal.border_strong, bounds.origin.y, px(h * 0.55), px(1.0)),
+            MarkerKind::Finish => (
+                pal.accent,
+                bounds.origin.y + px(h * 0.45),
+                px(h * 0.55),
+                px(1.0),
+            ),
+            MarkerKind::Fail => (pal.stall, bounds.origin.y, bounds.size.height, px(2.0)),
+        };
+        tick_col.a *= 0.72;
+        paint_rect(
+            window,
+            Bounds {
+                origin: point(tick_x, tick_y),
+                size: gpui::size(tick_w, tick_h),
+            },
+            tick_col,
+        );
+        if tick.kind == MarkerKind::Fail {
+            let cap_x = (tick_x - px(1.0)).max(bounds.origin.x);
+            paint_rect(
+                window,
+                Bounds {
+                    origin: point(cap_x, bounds.origin.y),
+                    size: gpui::size(px(4.0), px(2.0)),
+                },
+                tick_col,
+            );
+        }
+    }
 
     if let Some(only) = samples.first().filter(|_| samples.len() == 1) {
         let dot_col = if only.state == HealthState::Healthy {
@@ -3292,7 +3502,7 @@ fn paint_rect(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
     ));
 }
 
-fn toolbar_btn(
+pub(crate) fn toolbar_btn(
     id: &'static str,
     label: &str,
     active: bool,
@@ -3365,7 +3575,7 @@ fn fluent_active_pill(color: Hsla, selector: &'static str) -> Div {
         )
 }
 
-fn mono_text(text: &str, color: Hsla) -> Div {
+pub(crate) fn mono_text(text: &str, color: Hsla) -> Div {
     div()
         .whitespace_nowrap()
         .font_family(MONO_FONT)
@@ -3671,6 +3881,25 @@ pub fn demo_multi_host_collectors() -> (
         sims.push(sim);
     }
     (slots, sims)
+}
+
+fn spawn_poll_loop(cx: &mut Context<BaroGuiView>, initial_delay: Duration) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let mut next_delay = initial_delay;
+        loop {
+            cx.background_executor().timer(next_delay).await;
+            let next = this.update(cx, |view, cx| {
+                if view.poll_sources() {
+                    cx.notify();
+                }
+                view.next_poll_delay()
+            });
+            match next {
+                Ok(delay) => next_delay = delay,
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 /// Pre-seeds a multi-host [`GuiState`] from [`SimCollector`]s cleanly for immediate first paint.

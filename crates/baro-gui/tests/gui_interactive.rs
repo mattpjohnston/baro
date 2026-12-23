@@ -1766,3 +1766,615 @@ fn live_view_next_poll_delay_adapts_across_connecting_active_inactive_overlay_an
     });
     app_cx.run_until_parked();
 }
+
+type ReportLayoutBounds = (
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+);
+
+fn inject_sensitive_gui_snapshot_and_markers(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+    export_dir: &std::path::Path,
+) -> Result<ReportLayoutBounds, String> {
+    use std::fmt::Write as _;
+
+    use baro_core::markers::{
+        MarkerKind, MarkerProducer, MarkerScope, MarkerText, TaskId, TaskMarker,
+    };
+
+    let (first_ts, last_ts) = vcx.update(|_, app| {
+        view.update(app, |gui, cx| -> Result<(u64, u64), String> {
+            gui.state.set_report_export_dir(export_dir.to_path_buf());
+            let mut latest = gui
+                .state
+                .history()
+                .latest()
+                .ok_or_else(|| String::from("missing latest snapshot"))?
+                .clone();
+            latest.timestamp_ms = latest.timestamp_ms.saturating_add(1_000);
+            latest.host.id =
+                HostId::new("secret-gui-10.99.88.77").map_err(|err| err.to_string())?;
+            if let Some(proc0) = latest.processes.first_mut() {
+                proc0.pid = Pid::new(987_654).ok_or_else(|| String::from("invalid pid"))?;
+                proc0.cmdline =
+                    Arc::from("python3 --secret=gui-token-XYZ /home/matt/private-gui/run.py");
+                proc0.cwd = Some(Arc::from("/home/matt/private-gui/repo"));
+                proc0.session_tag = Some(Arc::from("gui-private-session-444"));
+            }
+            gui.state.push_local_snapshot(latest);
+            cx.notify();
+            let first = gui
+                .state
+                .history()
+                .get(0)
+                .ok_or_else(|| String::from("missing first snapshot"))?
+                .timestamp_ms;
+            let last = gui
+                .state
+                .history()
+                .latest()
+                .ok_or_else(|| String::from("missing last snapshot"))?
+                .timestamp_ms;
+            Ok((first, last))
+        })
+    })?;
+    vcx.refresh().map_err(|err| err.to_string())?;
+    vcx.run_until_parked();
+
+    let before = (
+        vcx.debug_bounds("baro-left-rail")
+            .ok_or_else(|| String::from("missing rail bounds"))?,
+        vcx.debug_bounds("baro-ribbon-canvas")
+            .ok_or_else(|| String::from("missing ribbon bounds"))?,
+        vcx.debug_bounds("baro-workloads-hover")
+            .ok_or_else(|| String::from("missing workloads bounds"))?,
+        vcx.debug_bounds("open-report-btn")
+            .ok_or_else(|| String::from("missing report btn bounds"))?,
+    );
+
+    let mid_ts = first_ts + (last_ts.saturating_sub(first_ts)) / 2;
+    let mut ndjson = String::from("malformed-marker-json\n");
+    for i in 0..40_u64 {
+        let _ = writeln!(
+            ndjson,
+            "{{\"producer\":\"flooder\",\"scope\":\"batch\",\"task_id\":\"f-{i}\",\"kind\":\"start\",\"timestamp_ms\":{}}}",
+            mid_ts.saturating_sub(1_000) + i * 25
+        );
+    }
+    let unapproved = TaskMarker::new(
+        MarkerProducer::new("agent").map_err(|err| err.to_string())?,
+        MarkerScope::new("/home/matt/private-scope").map_err(|err| err.to_string())?,
+        TaskId::new("private-ticket-888").map_err(|err| err.to_string())?,
+        MarkerKind::Fail,
+        mid_ts,
+    )
+    .with_summary(
+        MarkerText::new("unapproved secret=gui-password-999").map_err(|err| err.to_string())?,
+        false,
+    );
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            let _ = gui.state.ingest_task_marker(unapproved);
+            let _ = gui.state.ingest_task_markers_ndjson(&ndjson);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| err.to_string())?;
+    vcx.run_until_parked();
+    Ok(before)
+}
+
+#[test]
+fn desktop_report_keyboard_copy_export_reopen_and_non_moving_markers() {
+    use baro_core::markers::MAX_MARKERS_PER_PRODUCER_WINDOW;
+    use baro_core::report::{IncidentReport, REPORT_SCHEMA_ID, RedactedFieldCategory};
+
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-kb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 90).expect("demo view");
+    let (before_rail, before_ribbon, before_workloads, before_report_btn) =
+        inject_sensitive_gui_snapshot_and_markers(&view, &mut vcx, &export_dir)
+            .expect("inject sensitive fixture");
+
+    // Optional task markers MUST NOT move any toolbar, rail, ribbon, or workload controls.
+    assert_eq!(vcx.debug_bounds("baro-left-rail"), Some(before_rail));
+    assert_eq!(vcx.debug_bounds("baro-ribbon-canvas"), Some(before_ribbon));
+    assert_eq!(
+        vcx.debug_bounds("baro-workloads-hover"),
+        Some(before_workloads)
+    );
+    assert_eq!(vcx.debug_bounds("open-report-btn"), Some(before_report_btn));
+    assert!(!vcx.read_entity(&view, |v, _| {
+        v.state.active_view().ribbon.marker_ticks.is_empty()
+    }));
+
+    // Keyboard flow: `r` opens overlay modal without shifting workspace bounds; `c` copies redacted JSON.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    assert_eq!(vcx.debug_bounds("baro-ribbon-canvas"), Some(before_ribbon));
+
+    vcx.simulate_keystrokes("c");
+    vcx.run_until_parked();
+    let copied_json = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard JSON");
+    let parsed_clip = IncidentReport::from_json_str(&copied_json).expect("valid clipboard report");
+    assert_eq!(parsed_clip.schema, REPORT_SCHEMA_ID);
+    assert!(!parsed_clip.redaction.automatic_upload);
+    assert!(
+        parsed_clip
+            .redaction
+            .omits(RedactedFieldCategory::CommandLines)
+    );
+    assert_eq!(parsed_clip.task_markers.rejected_malformed_count, 1);
+    assert_eq!(
+        parsed_clip.task_markers.dropped_flood_count,
+        40 - MAX_MARKERS_PER_PRODUCER_WINDOW
+    );
+    for secret in [
+        "secret-gui",
+        "10.99.88.77",
+        "gui-token-XYZ",
+        "private-gui",
+        "gui-private-session-444",
+        "987654",
+        "private-scope",
+        "private-ticket-888",
+        "gui-password-999",
+    ] {
+        assert!(
+            !copied_json.contains(secret),
+            "desktop clipboard JSON leaked `{secret}`"
+        );
+    }
+
+    // `m` copies summary, `j`/`k` scroll, `x` exports locally, `o` reopens offline without mutating live buffers.
+    vcx.simulate_keystrokes("m j k x");
+    vcx.run_until_parked();
+    let exported_path = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .last_exported_report_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("exported report path");
+    assert!(exported_path.is_file());
+    let live_frames_before = vcx.read_entity(&view, |v, _| v.state.history().len());
+
+    vcx.simulate_keystrokes("o");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.is_report_reopened(),
+            v.state.history().len()
+        )),
+        (true, live_frames_before)
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    cleanup_window(vcx);
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn desktop_report_mouse_palette_and_offline_window_parity() {
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-mouse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 60).expect("demo view");
+    let (_, _, _, report_btn) =
+        inject_sensitive_gui_snapshot_and_markers(&view, &mut vcx, &export_dir)
+            .expect("inject sensitive fixture");
+
+    // Mouse parity: toolbar button opens, modal buttons copy summary / export / close cleanly.
+    vcx.simulate_click(report_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    let copy_summary_btn = vcx
+        .debug_bounds("report-copy-summary-btn")
+        .expect("copy summary btn");
+    vcx.simulate_click(copy_summary_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let copied_summary = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard summary");
+    assert!(copied_summary.contains("Baro redacted incident report (v1, baro.incident_report.v1)"));
+    assert!(!copied_summary.contains("gui-password-999"));
+
+    let export_btn = vcx.debug_bounds("report-export-btn").expect("export btn");
+    vcx.simulate_click(export_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let exported_path = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .last_exported_report_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("exported path");
+
+    let close_btn = vcx.debug_bounds("report-close-btn").expect("close btn");
+    vcx.simulate_click(close_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    // Command Palette also opens redacted report preview via keyboard search.
+    vcx.simulate_keystrokes("ctrl-k p r e v i e w space r e d a c t e d enter");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    cleanup_window(vcx);
+
+    // Reopen saved file in a completely offline `TelemetrySource::OfflineReport` window (zero live host access).
+    let mut offline_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    offline_state
+        .open_offline_report_session(&exported_path)
+        .expect("reopen offline");
+    let (offline_view, mut offline_vcx) = open_window_with_state(
+        offline_state,
+        TelemetrySource::OfflineReport,
+        size(px(1120.0), px(700.0)),
+    )
+    .expect("offline window");
+    assert!(offline_vcx.read_entity(&offline_view, |v, _| {
+        v.state.is_report_modal_open() && v.state.is_report_reopened()
+    }));
+    assert!(offline_vcx.debug_bounds("baro-report-dialog").is_some());
+    // Closing and re-opening (`Esc` then `r`) in offline mode preserves the loaded offline document!
+    offline_vcx.simulate_keystrokes("escape r");
+    offline_vcx.run_until_parked();
+    assert!(offline_vcx.read_entity(&offline_view, |v, _| {
+        v.state.is_report_modal_open()
+            && v.state.is_report_reopened()
+            && v.state
+                .report_preview()
+                .is_some_and(|r| r.coverage.sample_count > 0)
+    }));
+    cleanup_window(offline_vcx);
+
+    // Exported desktop filename is neutral (no host alias embedded).
+    let fname = exported_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("fname");
+    assert!(fname.starts_with("baro-incident-"));
+    assert!(!fname.contains("host-"));
+
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn desktop_reopen_replaces_stale_status_on_error_and_aligns_ribbon_markers() {
+    use baro_core::markers::{MarkerKind, MarkerProducer, MarkerScope, TaskId, TaskMarker};
+
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create err dir");
+
+    let mut err_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    err_state.set_report_export_dir(export_dir.clone());
+    err_state.open_report_preview();
+    let exported_path = err_state
+        .export_active_report_default()
+        .expect("export baseline");
+    std::fs::write(&exported_path, "{broken json").expect("corrupt file");
+    assert!(err_state.reopen_last_exported_report().is_err());
+    assert!(
+        err_state
+            .report_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Reopen failed:"))
+    );
+    let _ = std::fs::remove_dir_all(&export_dir);
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sim = SimCollector::with_scenario(3, SimScenario::AgentsMemory);
+    let base = sim.preseed_history(1).remove(0);
+    for ts in [0_u64, 1_000, 61_000, 62_000] {
+        let mut frame = base.clone();
+        frame.timestamp_ms = ts;
+        state.push_local_snapshot(frame);
+    }
+    let _ = state.ingest_task_marker(TaskMarker::new(
+        MarkerProducer::new("ci").expect("p"),
+        MarkerScope::new("build").expect("s"),
+        TaskId::new("t1").expect("id"),
+        MarkerKind::Fail,
+        1_000,
+    ));
+    let ticks = state.active_view().ribbon.marker_ticks;
+    assert_eq!(ticks.len(), 1);
+    let ratio = ticks.first().expect("tick").ratio;
+    // Frame index 1 of 4 maps to 1/3 (~0.333), matching the ribbon sample & scrub cursor (not 1/62 = 0.016).
+    assert!(
+        (ratio - (1.0 / 3.0)).abs() < 0.02,
+        "expected marker ratio ~0.333 aligned to frame index, got {ratio}"
+    );
+
+    // Long-running span starting before retained history (10_000..=61_000 vs retained 20_000..=62_000)
+    // must draw ONLY the in-window Finish boundary at 61_000 and never a fabricated Start at frame 0.
+    let mut clipped_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    for ts in [20_000_u64, 40_000, 61_000, 62_000] {
+        let mut frame = base.clone();
+        frame.timestamp_ms = ts;
+        clipped_state.push_local_snapshot(frame);
+    }
+    let _ = clipped_state.ingest_task_marker(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("long-job").expect("s"),
+            TaskId::new("t-span").expect("id"),
+            MarkerKind::Start,
+            10_000,
+        )
+        .with_end_timestamp_ms(61_000)
+        .expect("end ts"),
+    );
+    let clipped_ticks = clipped_state.active_view().ribbon.marker_ticks;
+    assert_eq!(clipped_ticks.len(), 1);
+    let only = clipped_ticks.first().expect("end tick");
+    assert_eq!(only.kind, MarkerKind::Finish);
+    assert!(
+        (only.ratio - (2.0 / 3.0)).abs() < 0.02,
+        "expected in-window end tick at ~0.667, got {}",
+        only.ratio
+    );
+}
+
+#[test]
+fn desktop_palette_preserves_reopened_report_for_copy_and_peer_provenance_updates_report() {
+    use baro_core::report::{
+        HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, save_incident_report_file,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-pal-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let saved_path = dir.join("baro-incident-offline.json");
+    let saved_report = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("offline-archived-box").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("saved report");
+    let _ = save_incident_report_file(&saved_path, &saved_report).expect("save");
+
+    let (view, mut vcx) = open_demo_view(size(px(1200.0), px(720.0)), 16).expect("demo view");
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state
+                .reopen_report_from_file(&saved_path)
+                .expect("reopen in live session");
+            gui.state.apply_peer_update(PeerUpdate::Provenance {
+                host_idx: 0,
+                source_kind: ReplaySourceKind::LiveDaemon,
+                history_capacity: Some(30),
+                tick_ms: Some(1_000),
+            });
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    // Opening Command Palette (`Ctrl+K`) while viewing a reopened report and running Copy JSON
+    // MUST copy the displayed reopened report (`offline-archived-box`), NOT live telemetry.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state
+                .set_palette_query(String::from("Copy redacted incident report JSON"));
+            let executed = gui.state.execute_selected_palette_command();
+            assert_eq!(executed, Some(baro_gui::actions::GuiAction::CopyReportJson));
+            let active = gui.state.active_or_built_report().expect("active report");
+            assert_eq!(active.host_alias.as_str(), "offline-archived-box");
+            let built_live = gui
+                .state
+                .build_active_incident_report()
+                .expect("live build");
+            assert_eq!(
+                built_live.provenance.source_history_capacity_frames,
+                Some(30)
+            );
+            assert_eq!(built_live.provenance.cadence_ms, Some(1_000));
+            cx.notify();
+        });
+    });
+
+    cleanup_window(vcx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gui_live_preview_copy_and_export_fail_closed_when_marker_file_overflows() {
+    use baro_core::markers::MAX_MARKER_INPUT_BYTES;
+    use baro_core::report::load_incident_report_file;
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-live-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let markers_path = dir.join("markers.ndjson");
+
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(8);
+    let ts = frames.last().expect("frame").timestamp_ms;
+    let line = format!(
+        "{{\"producer\":\"bench-runner\",\"scope\":\"epoch-1\",\"task_id\":\"run-1\",\"kind\":\"start\",\"timestamp_ms\":{ts},\"summary\":\"clean approved phase\",\"approved_for_export\":true}}\n"
+    );
+    std::fs::write(&markers_path, &line).expect("write marker");
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    for frame in frames {
+        state.push_peer_snapshot(0, frame);
+    }
+    state.set_report_export_dir(dir.clone());
+    let _ = state
+        .attach_markers_file(markers_path.clone())
+        .expect("attach");
+    state.open_report_preview();
+    assert_eq!(
+        state
+            .report_preview()
+            .and_then(|r| r.task_markers.markers.first())
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+
+    // Export an offline copy before overflow so we can verify reopened offline reports stay immutable.
+    let offline_path = state
+        .export_active_report_default()
+        .expect("export clean report");
+
+    // Grow the watched marker file past 256 KiB while the live preview modal remains open.
+    let oversized = format!("{line}{}\n", "y".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    std::fs::write(&markers_path, oversized).expect("write oversized");
+
+    // Copy/export from the open live preview must rebuild and fail closed instead of returning stale preview.
+    let active_for_copy = state.active_or_built_report().expect("active copy report");
+    assert!(active_for_copy.task_markers.stale_source);
+    assert!(
+        active_for_copy
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none()),
+        "copied live preview must fail closed on marker file overflow"
+    );
+    let exported_path = state
+        .export_active_report_default()
+        .expect("export fail-closed report");
+    let exported = load_incident_report_file(&exported_path).expect("reload exported");
+    assert!(exported.task_markers.stale_source);
+    assert!(
+        exported
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+
+    // Reopening the previously exported clean offline report must stay unaffected by the watched file.
+    state
+        .reopen_report_from_file(&offline_path)
+        .expect("reopen clean offline report");
+    let active_offline = state
+        .active_or_built_report()
+        .expect("active offline report");
+    assert!(!active_offline.task_markers.stale_source);
+    assert_eq!(
+        active_offline
+            .task_markers
+            .markers
+            .first()
+            .and_then(|m| m.approved_summary.as_deref()),
+        Some("clean approved phase")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gui_offline_session_survives_close_and_failed_reopen_and_live_refresh_keeps_ts() {
+    use baro_core::markers::MAX_MARKER_INPUT_BYTES;
+    use baro_core::report::{
+        HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-r9-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    // 1. Offline-only session: close modal -> delete source file -> failed reopen must stay ReopenedOffline.
+    let saved_path = dir.join("archived.json");
+    let archived = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("offline-keep-me").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("archived report");
+    let _ = save_incident_report_file(&saved_path, &archived).expect("save archived");
+
+    let mut offline_state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    offline_state.set_report_export_dir(dir.clone());
+    offline_state
+        .open_offline_report_session(&saved_path)
+        .expect("open offline session");
+    offline_state.close_report_preview();
+    std::fs::remove_file(&saved_path).expect("remove archived source");
+    assert!(offline_state.reopen_last_exported_report().is_err());
+    assert!(offline_state.is_report_modal_open());
+    assert!(
+        offline_state.is_report_reopened(),
+        "failed reopen in offline session must remain ReopenedOffline, not enter PreviewLive"
+    );
+    let active = offline_state
+        .active_or_built_report()
+        .expect("active offline report");
+    assert_eq!(active.host_alias.as_str(), "offline-keep-me");
+
+    // 2. Live preview: advancing telemetry + marker overflow must preserve the frozen telemetry timestamp.
+    let markers_path = dir.join("markers.ndjson");
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let mut initial = sim.preseed_history(28);
+    let later = initial.split_off(8);
+    let frozen_ts = initial.last().expect("frame").timestamp_ms;
+    let line = format!(
+        "{{\"producer\":\"bench-runner\",\"scope\":\"epoch-1\",\"task_id\":\"run-1\",\"kind\":\"start\",\"timestamp_ms\":{frozen_ts},\"summary\":\"initial phase\",\"approved_for_export\":true}}\n"
+    );
+    std::fs::write(&markers_path, &line).expect("write marker");
+
+    let mut live_state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    for frame in initial {
+        live_state.push_peer_snapshot(0, frame);
+    }
+    let _ = live_state
+        .attach_markers_file(markers_path.clone())
+        .expect("attach");
+    live_state.open_report_preview();
+    for frame in later {
+        live_state.push_peer_snapshot(0, frame);
+    }
+    let oversized = format!("{line}{}\n", "z".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    std::fs::write(&markers_path, oversized).expect("write oversized");
+
+    let refreshed = live_state.active_or_built_report().expect("refreshed copy");
+    assert_eq!(
+        refreshed
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(frozen_ts),
+        "GUI live marker refresh must preserve frozen preview telemetry timestamp"
+    );
+    assert!(refreshed.task_markers.stale_source);
+    assert!(
+        refreshed
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

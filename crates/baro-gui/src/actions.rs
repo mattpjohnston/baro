@@ -34,6 +34,12 @@ pub enum GuiAction {
     ToggleQuickGlance,
     CycleTrayReadout,
     ToggleShowAllIdle,
+    OpenReportPreview,
+    CloseReportPreview,
+    CopyReportJson,
+    CopyReportSummary,
+    ExportReport,
+    ReopenReport,
 }
 
 /// Pure key-dispatch outcome separating modifier/repeat guards from live view mutation.
@@ -74,6 +80,7 @@ pub fn map_workspace_key(
         "d" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleDensity),
         "t" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleTheme),
         "i" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleShowAllIdle),
+        "r" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::OpenReportPreview),
         "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
         "escape" if !is_held => WorkspaceKeyOutcome::Escape,
         _ => WorkspaceKeyOutcome::Ignore,
@@ -96,7 +103,7 @@ pub fn build_palette_commands(
     active_spike_available: bool,
     is_live: bool,
 ) -> Vec<CommandEntry> {
-    let mut entries = Vec::with_capacity(peers.len() + 15);
+    let mut entries = Vec::with_capacity(peers.len() + 20);
     for peer in peers {
         entries.push(CommandEntry {
             group: "Host",
@@ -144,8 +151,42 @@ pub fn build_palette_commands(
         });
     }
 
+    push_report_palette_commands(&mut entries);
     push_static_palette_commands(&mut entries);
     entries
+}
+
+fn push_report_palette_commands(entries: &mut Vec<CommandEntry>) {
+    for (label, shortcut, action) in [
+        (
+            "Preview redacted incident report",
+            "r",
+            GuiAction::OpenReportPreview,
+        ),
+        (
+            "Copy redacted incident report JSON",
+            "",
+            GuiAction::CopyReportJson,
+        ),
+        (
+            "Copy redacted incident report summary",
+            "",
+            GuiAction::CopyReportSummary,
+        ),
+        (
+            "Export redacted incident report",
+            "",
+            GuiAction::ExportReport,
+        ),
+        ("Reopen saved incident report", "", GuiAction::ReopenReport),
+    ] {
+        entries.push(CommandEntry {
+            group: "Report",
+            label: String::from(label),
+            shortcut,
+            action,
+        });
+    }
 }
 
 fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
