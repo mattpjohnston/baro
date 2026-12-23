@@ -1,0 +1,283 @@
+#![forbid(unsafe_code)]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Output;
+
+use baro_core::markers::{MAX_MARKERS_PER_PRODUCER_WINDOW, MarkerKind};
+use baro_core::report::{
+    IncidentReport, MAX_REPORT_JSON_BYTES, REPORT_SCHEMA_ID, REPORT_SCHEMA_VERSION,
+    RedactedFieldCategory, ReplaySourceKind,
+};
+use baro_core::sim::{SimCollector, SimScenario};
+use barod::server::{DaemonConfig, DaemonServer};
+
+fn run_baro(args: &[&str], hosts_path: Option<&Path>) -> std::io::Result<Output> {
+    // REASON(2026-12-23): Integration E2E test executes the built `baro` CLI binary directly.
+    #[allow(clippy::disallowed_types)]
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_baro"));
+    if let Some(path) = hosts_path {
+        let _ = cmd.env("BARO_HOSTS_PATH", path);
+    }
+    cmd.args(args).output()
+}
+
+fn seed_markers_and_flood(markers_file: &Path, mid_ts: u64) -> std::io::Result<()> {
+    let start_ts = mid_ts.saturating_sub(4_000).to_string();
+    let mid_str = mid_ts.to_string();
+    let markers_str = markers_file.to_string_lossy().into_owned();
+
+    let m1 = run_baro(
+        &[
+            "report",
+            "marker",
+            "--producer",
+            "agent-cli",
+            "--scope",
+            "/home/matt/private-client/secret-job",
+            "--task-id",
+            "ticket-SECRET-777",
+            "--kind",
+            "start",
+            "--timestamp-ms",
+            &start_ts,
+            "--summary",
+            "secret password=hunter2",
+            "--append",
+            &markers_str,
+        ],
+        None,
+    )?;
+    if !m1.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&m1.stderr).into_owned(),
+        ));
+    }
+
+    let m2 = run_baro(
+        &[
+            "report",
+            "marker",
+            "--producer",
+            "agent-cli",
+            "--scope",
+            "eval-run",
+            "--task-id",
+            "ticket-SECRET-777",
+            "--kind",
+            "fail",
+            "--timestamp-ms",
+            &mid_str,
+            "--summary",
+            "dataloader timed out",
+            "--approve-export",
+            "--append",
+            &markers_str,
+        ],
+        None,
+    )?;
+    if !m2.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&m2.stderr).into_owned(),
+        ));
+    }
+
+    let mut file = OpenOptions::new().append(true).open(markers_file)?;
+    writeln!(file, "broken-json-line")?;
+    writeln!(
+        file,
+        "{{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"x\",\"kind\":\"start\",\"timestamp_ms\":{mid_ts},\"unexpected\":1}}"
+    )?;
+    for i in 0..45_u64 {
+        let ts = mid_ts.saturating_sub(2_000) + i * 20;
+        writeln!(
+            file,
+            "{{\"producer\":\"flood-bot\",\"scope\":\"loop\",\"task_id\":\"f-{i}\",\"kind\":\"start\",\"timestamp_ms\":{ts}}}"
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_report_marker_export_and_offline_inspect_enforce_redaction_and_flood_bounds() {
+    let dir = std::env::temp_dir().join(format!("baro-cli-report-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create e2e dir");
+    let markers_file = dir.join("markers.ndjson");
+    let report_file = dir.join("incident-report.json");
+    let fake_hosts = dir.join("nonexistent-hosts.json");
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let demo_frames = sim.preseed_history(90);
+    let mid_ts = demo_frames.get(45).expect("mid frame").timestamp_ms;
+    seed_markers_and_flood(&markers_file, mid_ts).expect("seed markers and flood");
+
+    let export_out = run_baro(
+        &[
+            "report",
+            "export",
+            "--demo",
+            "--demo-scenario",
+            "ml",
+            "--frames",
+            "90",
+            "--alias",
+            "ml-box-e2e",
+            "--markers",
+            markers_file.to_str().expect("markers utf8"),
+            "--output",
+            report_file.to_str().expect("report utf8"),
+            "--json",
+        ],
+        Some(&fake_hosts),
+    )
+    .expect("run export");
+    assert!(
+        export_out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+
+    let exported_stdout = String::from_utf8(export_out.stdout).expect("utf8 stdout");
+    assert!(exported_stdout.len() <= MAX_REPORT_JSON_BYTES);
+    let report = IncidentReport::from_json_str(&exported_stdout).expect("parse exported report");
+    assert_exported_demo_report(&report, &exported_stdout);
+
+    let report_str = report_file.to_str().expect("report utf8");
+    let inspect_json = run_baro(
+        &["report", "inspect", report_str, "--json"],
+        Some(&fake_hosts),
+    )
+    .expect("run inspect json");
+    assert!(inspect_json.status.success());
+    assert_eq!(
+        String::from_utf8(inspect_json.stdout).expect("utf8 inspect"),
+        exported_stdout
+    );
+
+    let inspect_text =
+        run_baro(&["report", "inspect", report_str], Some(&fake_hosts)).expect("run inspect text");
+    assert!(inspect_text.status.success());
+    let text_out = String::from_utf8(inspect_text.stdout).expect("utf8 text");
+    assert!(text_out.contains("Baro redacted incident report (v1, baro.incident_report.v1)"));
+    assert!(text_out.contains("ml-box-e2e"));
+    assert!(!text_out.contains("hunter2"));
+    assert!(!text_out.contains("ticket-SECRET-777"));
+
+    let bad_range = run_baro(
+        &[
+            "report",
+            "export",
+            "--demo",
+            "--from-ms",
+            "2000",
+            "--to-ms",
+            "1000",
+        ],
+        None,
+    )
+    .expect("run bad range");
+    assert!(!bad_range.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_exported_demo_report(report: &IncidentReport, exported_stdout: &str) {
+    assert_eq!(report.schema, REPORT_SCHEMA_ID);
+    assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(report.host_alias.as_str(), "ml-box-e2e");
+    assert!(!report.redaction.automatic_upload);
+    assert!(report.redaction.omits(RedactedFieldCategory::CommandLines));
+    assert!(report.redaction.omits(RedactedFieldCategory::AbsolutePaths));
+    assert!(report.redaction.omits(RedactedFieldCategory::PrivateIds));
+    assert!(
+        report
+            .redaction
+            .omits(RedactedFieldCategory::UnapprovedTaskText)
+    );
+    assert_eq!(report.task_markers.rejected_malformed_count, 2);
+    assert_eq!(
+        report.task_markers.dropped_flood_count,
+        45 - MAX_MARKERS_PER_PRODUCER_WINDOW
+    );
+    assert!(report.task_markers.markers.iter().any(|m| {
+        m.kind == MarkerKind::Fail && m.approved_summary.as_deref() == Some("dataloader timed out")
+    }));
+    for secret in [
+        "private-client",
+        "secret-job",
+        "ticket-SECRET-777",
+        "hunter2",
+        "/home/",
+    ] {
+        assert!(
+            !exported_stdout.contains(secret),
+            "CLI exported JSON leaked `{secret}`"
+        );
+    }
+}
+
+#[test]
+fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
+    let dir = std::env::temp_dir().join(format!("baro-cli-daemon-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create daemon test dir");
+    let fake_hosts = dir.join("hosts.json");
+    let report_file = dir.join("daemon-report.json");
+
+    let mut sim = SimCollector::with_scenario(9, SimScenario::AgentsMemory);
+    let preseed = sim.preseed_history(12);
+    let daemon = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn daemon");
+    let (addr, server_handle) = daemon.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    assert!(daemon.snapshot_count() >= 12);
+
+    let host_uri = format!("tcp://{addr}");
+    let report_str = report_file.to_str().expect("report path");
+    let out = run_baro(
+        &[
+            "report",
+            "export",
+            "--host",
+            &host_uri,
+            "--alias",
+            "tcp-peer-1",
+            "--output",
+            report_str,
+            "--json",
+        ],
+        Some(&fake_hosts),
+    )
+    .expect("run tcp export");
+
+    daemon.shutdown();
+    let _ = server_handle.join();
+
+    assert!(
+        out.status.success(),
+        "live tcp export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    let report = IncidentReport::from_json_str(&stdout).expect("valid daemon report");
+    assert_eq!(report.host_alias.as_str(), "tcp-peer-1");
+    assert_eq!(report.provenance.source_kind, ReplaySourceKind::LiveDaemon);
+    assert!(report.coverage.sample_count >= 2);
+    assert!(!report.redaction.automatic_upload);
+
+    let inspect = run_baro(
+        &["report", "inspect", report_str, "--json"],
+        Some(&fake_hosts),
+    )
+    .expect("offline inspect after daemon shutdown");
+    assert!(inspect.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}

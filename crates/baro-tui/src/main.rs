@@ -16,9 +16,14 @@ use ratatui::backend::CrosstermBackend;
 use baro_collectors::NativeCollector;
 use baro_core::collector::{Collector, HostSource, LocalHostSource};
 use baro_core::hosts::{Endpoint, HostEntry, PeerStatus};
+use baro_core::markers::MarkerKind;
+use baro_core::report::load_incident_report_file;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{HostId, SystemSnapshot};
+use baro_core::types::{HostId, Lens, SystemSnapshot};
 use baro_tui::app::{AppState, LoopAction};
+use baro_tui::report_cli::{
+    ReportExportArgs, ReportMarkerArgs, run_report_export, run_report_inspect, run_report_marker,
+};
 use baro_tui::theme::{ThemeKind, ThemePalette, load_ghostty_theme_file};
 use baro_tui::ui;
 use barod::client::{
@@ -42,6 +47,43 @@ impl From<CliScenario> for SimScenario {
             CliScenario::Ml => Self::MlDataloader,
             CliScenario::Agents => Self::AgentsMemory,
             CliScenario::Gaming => Self::GamingStutter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum CliLens {
+    #[default]
+    Auto,
+    Agents,
+    Ml,
+    Gaming,
+}
+
+impl From<CliLens> for Lens {
+    fn from(val: CliLens) -> Self {
+        match val {
+            CliLens::Auto => Self::Auto,
+            CliLens::Agents => Self::Agents,
+            CliLens::Ml => Self::MlCompute,
+            CliLens::Gaming => Self::Gaming,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliMarkerKind {
+    Start,
+    Finish,
+    Fail,
+}
+
+impl From<CliMarkerKind> for MarkerKind {
+    fn from(val: CliMarkerKind) -> Self {
+        match val {
+            CliMarkerKind::Start => Self::Start,
+            CliMarkerKind::Finish => Self::Finish,
+            CliMarkerKind::Fail => Self::Fail,
         }
     }
 }
@@ -98,6 +140,14 @@ struct Cli {
     /// Polling interval in milliseconds.
     #[arg(long, default_value_t = 1000)]
     tick_ms: u64,
+
+    /// Optional NDJSON file of scoped task boundary markers for TUI inspection.
+    #[arg(long)]
+    markers_file: Option<PathBuf>,
+
+    /// Open a saved redacted incident report offline in the TUI without connecting to a host.
+    #[arg(long)]
+    open_report: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -111,6 +161,91 @@ enum Command {
     Server {
         #[command(subcommand)]
         action: ServerAction,
+    },
+    /// Export or inspect reproducible redacted incident reports and task markers.
+    Report {
+        #[command(subcommand)]
+        action: ReportAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReportAction {
+    /// Export a versioned, strictly redacted incident report locally (never uploads automatically).
+    Export {
+        /// Use deterministic simulated telemetry instead of live counters or a daemon.
+        #[arg(long)]
+        demo: bool,
+        /// Simulation scenario when `--demo` is enabled.
+        #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
+        demo_scenario: CliScenario,
+        /// Number of deterministic frames to preseed in `--demo` mode (1..=900).
+        #[arg(long, default_value_t = 120)]
+        frames: usize,
+        /// Saved peer label or endpoint URI (`unix://`, `tcp://`, `ssh://`).
+        #[arg(short = 'S', long = "host")]
+        host: Option<String>,
+        /// Explicit local `barod` Unix socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Inclusive window start timestamp in milliseconds.
+        #[arg(long)]
+        from_ms: Option<u64>,
+        /// Inclusive window end timestamp in milliseconds.
+        #[arg(long)]
+        to_ms: Option<u64>,
+        /// Target incident timestamp in milliseconds (defaults to peak spike or latest).
+        #[arg(long)]
+        at_ms: Option<u64>,
+        /// Optional explicitly pinned baseline timestamp in milliseconds.
+        #[arg(long)]
+        baseline_ms: Option<u64>,
+        /// Telemetry lens used for health and workload evaluation.
+        #[arg(long, value_enum, default_value_t = CliLens::Auto)]
+        lens: CliLens,
+        /// Optional privacy-safe host alias (defaults to `host-1`).
+        #[arg(long)]
+        alias: Option<String>,
+        /// Optional NDJSON file of scoped task boundary markers.
+        #[arg(long)]
+        markers: Option<PathBuf>,
+        /// Write redacted JSON report atomically to a local file (`0o600` on Unix).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        /// Print canonical redacted JSON report to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and inspect an offline redacted incident report file without original host access.
+    Inspect {
+        /// Path to the saved redacted incident report JSON file.
+        path: PathBuf,
+        /// Emit validated canonical JSON instead of readable summary text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and emit one scoped task boundary marker JSON line (optional).
+    Marker {
+        #[arg(long)]
+        producer: String,
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_enum)]
+        kind: CliMarkerKind,
+        #[arg(long)]
+        timestamp_ms: u64,
+        #[arg(long)]
+        end_timestamp_ms: Option<u64>,
+        #[arg(long)]
+        summary: Option<String>,
+        /// Explicitly mark summary text as approved for redacted report export.
+        #[arg(long)]
+        approve_export: bool,
+        /// Safely append the validated JSON line to a local NDJSON markers file.
+        #[arg(long)]
+        append: Option<PathBuf>,
     },
 }
 
@@ -179,10 +314,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match cmd {
             Command::Hosts { action } => return handle_hosts_cmd(action),
             Command::Server { action } => return handle_server_cmd(action),
+            Command::Report { action } => return handle_report_cmd(action),
         }
     }
 
     let palette = load_palette(&cli)?;
+
+    if let Some(report_path) = &cli.open_report {
+        let report = load_incident_report_file(report_path)?;
+        let mut state = AppState::with_palette(palette);
+        state.open_reopened_report(report);
+        return run_tui_offline_report(state);
+    }
 
     if cli.demo_multi_host {
         return handle_demo_multi(&cli, palette);
@@ -210,7 +353,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let host_id = preseed
             .last()
             .map_or_else(HostId::localhost, |s| s.host.id.clone());
-        let state = AppState::with_history(preseed, palette);
+        let mut state = AppState::with_history(preseed, palette);
+        load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
         return run_tui(
             LocalHostSource::new(host_id, sim),
             state,
@@ -450,9 +594,116 @@ fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::e
         cli.tick_ms,
         &registry,
     )?;
-    let state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette);
+    let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette);
+    load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(plan.specs);
     run_tui_multi(&manager, state)
+}
+
+fn load_optional_tui_markers(
+    state: &mut AppState,
+    path: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(p) = path {
+        let _ = state.markers.load_ndjson_file(p)?;
+    }
+    Ok(())
+}
+
+fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = io::stdout().lock();
+    match action {
+        ReportAction::Export {
+            demo,
+            demo_scenario,
+            frames,
+            host,
+            socket,
+            from_ms,
+            to_ms,
+            at_ms,
+            baseline_ms,
+            lens,
+            alias,
+            markers,
+            output,
+            json,
+        } => {
+            let args = ReportExportArgs {
+                demo: *demo,
+                demo_scenario: (*demo_scenario).into(),
+                demo_frames: *frames,
+                host: host.clone(),
+                socket: socket.clone(),
+                from_ms: *from_ms,
+                to_ms: *to_ms,
+                at_ms: *at_ms,
+                baseline_ms: *baseline_ms,
+                lens: (*lens).into(),
+                alias: alias.clone(),
+                markers: markers.clone(),
+                output: output.clone(),
+                json: *json,
+            };
+            let _ = run_report_export(&args, &mut out)?;
+            Ok(())
+        }
+        ReportAction::Inspect { path, json } => {
+            let _ = run_report_inspect(path, *json, &mut out)?;
+            Ok(())
+        }
+        ReportAction::Marker {
+            producer,
+            scope,
+            task_id,
+            kind,
+            timestamp_ms,
+            end_timestamp_ms,
+            summary,
+            approve_export,
+            append,
+        } => {
+            let args = ReportMarkerArgs {
+                producer: producer.clone(),
+                scope: scope.clone(),
+                task_id: task_id.clone(),
+                kind: (*kind).into(),
+                timestamp_ms: *timestamp_ms,
+                end_timestamp_ms: *end_timestamp_ms,
+                summary: summary.clone(),
+                approve_export: *approve_export,
+                append: append.clone(),
+            };
+            let _ = run_report_marker(&args, &mut out)?;
+            Ok(())
+        }
+    }
+}
+
+fn run_tui_offline_report(mut state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    let mut needs_redraw = true;
+
+    loop {
+        if needs_redraw {
+            terminal.draw(|frame| ui::render(frame, &state))?;
+            needs_redraw = false;
+        }
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) => match state.handle_key(key) {
+                    LoopAction::Quit => break,
+                    LoopAction::Redraw => needs_redraw = true,
+                    LoopAction::Ignore => {}
+                },
+                Event::Resize(_, _) => needs_redraw = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_palette(cli: &Cli) -> Result<ThemePalette, Box<dyn std::error::Error>> {

@@ -6,6 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate};
+use baro_core::markers::TaskMarkerStore;
+use baro_core::report::{HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions};
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{
     StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
@@ -29,6 +31,7 @@ pub enum InputMode {
     Normal,
     Filtering,
     HostSwitcher,
+    ReportPreview,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -46,6 +49,7 @@ struct PeerSlot {
     label: HostId,
     status: PeerStatus,
     history: HistoryStore,
+    markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
     last_poll_error: Option<String>,
@@ -61,6 +65,7 @@ impl PeerSlot {
             label,
             status,
             history: HistoryStore::new(cap),
+            markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
             last_poll_error: None,
@@ -76,6 +81,9 @@ impl PeerSlot {
 #[derive(Debug)]
 pub struct AppState {
     pub history: HistoryStore,
+    pub markers: TaskMarkerStore,
+    pub report_preview: Option<IncidentReport>,
+    pub report_scroll: usize,
     pub stabilizer: WorkloadStabilizer,
     pub lens: Lens,
     pub playback: PlaybackMode,
@@ -105,6 +113,9 @@ impl AppState {
     pub fn with_palette(palette: ThemePalette) -> Self {
         Self {
             history: HistoryStore::default_five_minutes(),
+            markers: TaskMarkerStore::new(),
+            report_preview: None,
+            report_scroll: 0,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
@@ -148,6 +159,9 @@ impl AppState {
         }
         Self {
             history: HistoryStore::default_fifteen_minutes(),
+            markers: TaskMarkerStore::new(),
+            report_preview: None,
+            report_scroll: 0,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
@@ -202,6 +216,7 @@ impl AppState {
         let prev_idx = self.active_host;
         if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
             mem::swap(&mut self.history, &mut prev_slot.history);
+            mem::swap(&mut self.markers, &mut prev_slot.markers);
             mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
             mem::swap(&mut self.playback, &mut prev_slot.playback);
             mem::swap(&mut self.last_poll_error, &mut prev_slot.last_poll_error);
@@ -218,6 +233,7 @@ impl AppState {
         }
         if let Some(next_slot) = self.peers.get_mut(next_idx) {
             mem::swap(&mut self.history, &mut next_slot.history);
+            mem::swap(&mut self.markers, &mut next_slot.markers);
             mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
             mem::swap(&mut self.playback, &mut next_slot.playback);
             mem::swap(&mut self.last_poll_error, &mut next_slot.last_poll_error);
@@ -234,7 +250,49 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
+        if self.input_mode == InputMode::ReportPreview {
+            self.refresh_report_preview();
+        }
         self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Opens the redacted incident report preview for the currently active host.
+    pub fn open_report_preview(&mut self) {
+        self.refresh_report_preview();
+        self.report_scroll = 0;
+        self.input_mode = InputMode::ReportPreview;
+    }
+
+    /// Opens a previously exported offline redacted incident report without altering live buffers.
+    pub fn open_reopened_report(&mut self, report: IncidentReport) {
+        self.report_preview = Some(report);
+        self.report_scroll = 0;
+        self.input_mode = InputMode::ReportPreview;
+    }
+
+    /// Closes the incident report preview and returns to the normal dashboard.
+    pub fn close_report_preview(&mut self) {
+        self.input_mode = InputMode::Normal;
+        self.report_preview = None;
+        self.report_scroll = 0;
+    }
+
+    fn refresh_report_preview(&mut self) {
+        let host_alias = HostAlias::new(format!("host-{}", self.active_host.saturating_add(1)))
+            .unwrap_or_else(|_| HostAlias::default_alias());
+        let options = ReportBuildOptions {
+            host_alias,
+            requested_lens: self.lens,
+            target_ms: self.scrub_timestamp_ms(),
+            source_kind: ReplaySourceKind::LiveDaemon,
+            history_capacity_frames: self.history.capacity(),
+            ..ReportBuildOptions::default()
+        };
+        if let Ok(report) =
+            IncidentReport::from_history(&self.history, Some(&self.markers), options)
+        {
+            self.report_preview = Some(report);
+        }
     }
 
     /// Updates transport status for peer `host_idx`.
@@ -559,6 +617,7 @@ impl AppState {
         match self.input_mode {
             InputMode::Filtering => return self.handle_filter_key(key),
             InputMode::HostSwitcher => return self.handle_host_switcher_key(key),
+            InputMode::ReportPreview => return self.handle_report_preview_key(key),
             InputMode::Normal => {}
         }
 
@@ -569,27 +628,33 @@ impl AppState {
             }
             return self.handle_repeat_key(key.code);
         }
+        if !plain_mod {
+            return LoopAction::Ignore;
+        }
+        self.handle_normal_key(key.code)
+    }
 
-        match key.code {
-            KeyCode::Char('q') if plain_mod => return LoopAction::Quit,
-            KeyCode::Char('h' | 'H') if plain_mod => {
+    fn handle_normal_key(&mut self, code: KeyCode) -> LoopAction {
+        match code {
+            KeyCode::Char('q') => return LoopAction::Quit,
+            KeyCode::Char('h' | 'H') => {
                 self.host_picker_idx = self.active_host;
                 self.input_mode = InputMode::HostSwitcher;
                 return LoopAction::Redraw;
             }
-            KeyCode::Tab if plain_mod && self.peers.len() > 1 => {
+            KeyCode::Tab if self.peers.len() > 1 => {
                 let next = (self.active_host + 1) % self.peers.len();
                 self.switch_host(next);
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(ch @ ('1' | '2' | '3' | '4')) if plain_mod => {
+            KeyCode::Char(ch @ ('1' | '2' | '3' | '4')) => {
                 if let Some(lens) = Lens::from_key(ch) {
                     self.lens = lens;
                     return LoopAction::Redraw;
                 }
                 return LoopAction::Ignore;
             }
-            KeyCode::Char(' ') if plain_mod => {
+            KeyCode::Char(' ') => {
                 if self.is_scrubbed() {
                     self.return_to_live();
                 } else {
@@ -597,46 +662,50 @@ impl AppState {
                 }
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('[') if plain_mod => {
+            KeyCode::Char('[') => {
                 self.step_scrub(-1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(']') if plain_mod => {
+            KeyCode::Char(']') => {
                 self.step_scrub(1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('s') if plain_mod => {
+            KeyCode::Char('s') => {
                 self.jump_to_peak_spike();
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('l' | 'L') if plain_mod => {
+            KeyCode::Char('l' | 'L') => {
                 self.return_to_live();
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('/') if plain_mod && self.active_snapshot().is_some() => {
+            KeyCode::Char('/') if self.active_snapshot().is_some() => {
                 self.input_mode = InputMode::Filtering;
                 return LoopAction::Redraw;
             }
-            KeyCode::Char('f') if plain_mod => {
+            KeyCode::Char('f') => {
                 let frozen = !self.stabilizer.is_hover_frozen();
                 self.stabilizer.set_hover_frozen(frozen);
                 return LoopAction::Redraw;
             }
-            KeyCode::Down | KeyCode::Char('j') if plain_mod => {
+            KeyCode::Char('r') => {
+                self.open_report_preview();
+                return LoopAction::Redraw;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
                 self.move_selection(1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Up | KeyCode::Char('k') if plain_mod => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Enter if plain_mod => {
+            KeyCode::Enter => {
                 if self.selected_workload().is_some() {
                     self.inspector_open = !self.inspector_open;
                     return LoopAction::Redraw;
                 }
             }
-            KeyCode::Esc if plain_mod => {
+            KeyCode::Esc => {
                 if self.inspector_open {
                     self.inspector_open = false;
                     return LoopAction::Redraw;
@@ -668,6 +737,30 @@ impl AppState {
             }
             KeyCode::Char(']') => {
                 self.step_scrub(1);
+                LoopAction::Redraw
+            }
+            _ => LoopAction::Ignore,
+        }
+    }
+
+    fn handle_report_preview_key(&mut self, key: KeyEvent) -> LoopAction {
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        let is_press = key.kind == KeyEventKind::Press;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('r' | 'R') if plain_mod && is_press => {
+                self.close_report_preview();
+                LoopAction::Redraw
+            }
+            KeyCode::Char('q') if plain_mod && is_press => LoopAction::Quit,
+            KeyCode::Down | KeyCode::Char('j') if plain_mod => {
+                let max_scroll = self.report_preview.as_ref().map_or(0, |r| {
+                    r.render_text_summary().lines().count().saturating_sub(1)
+                });
+                self.report_scroll = self.report_scroll.saturating_add(1).min(max_scroll);
+                LoopAction::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') if plain_mod => {
+                self.report_scroll = self.report_scroll.saturating_sub(1);
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,

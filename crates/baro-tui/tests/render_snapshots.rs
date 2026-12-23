@@ -894,3 +894,64 @@ fn tui_compacts_aged_live_frames_consistently_and_labels_partial_scrubbed_frames
         "expected aged partial-frame indicator in narrow TUI:\n{rendered_narrow}"
     );
 }
+
+#[test]
+fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reopen() {
+    use baro_core::markers::{MarkerKind, MarkerProducer, MarkerScope, TaskId, TaskMarker};
+    use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions};
+
+    let mut sim = SimCollector::with_scenario(11, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(85);
+    let mid_ts = frames.get(40).expect("mid").timestamp_ms;
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+
+    let before_markers = render_to_string(&state, 110, 30);
+    let _ = state.markers.ingest(TaskMarker::new(
+        MarkerProducer::new("ci").expect("prod"),
+        MarkerScope::new("train").expect("scope"),
+        TaskId::new("secret-job-1").expect("id"),
+        MarkerKind::Start,
+        mid_ts,
+    ));
+    let after_markers = render_to_string(&state, 110, 30);
+    // Optional task markers never move TUI rows or controls.
+    assert_eq!(before_markers, after_markers);
+
+    // Pressing `r` opens borderless redacted report preview; `j`/`k` scroll; `Esc` closes.
+    assert_eq!(
+        state.handle_key(key_press(KeyCode::Char('r'))),
+        LoopAction::Redraw
+    );
+    let preview_full = render_to_string(&state, 110, 30);
+    assert_no_box_corners(&preview_full);
+    assert!(preview_full.contains("Redacted incident report"));
+    assert!(preview_full.contains("baro.incident_report.v1"));
+    assert!(!preview_full.contains("secret-job-1"));
+
+    let preview_narrow = render_to_string(&state, 68, 22);
+    assert_no_box_corners(&preview_narrow);
+    assert!(preview_narrow.contains("Redacted incident report"));
+
+    let _ = state.handle_key(key_press(KeyCode::Char('j')));
+    assert_eq!(state.report_scroll, 1);
+    let _ = state.handle_key(key_press(KeyCode::Char('k')));
+    assert_eq!(state.report_scroll, 0);
+    let _ = state.handle_key(key_press(KeyCode::Esc));
+    assert!(state.report_preview.is_none());
+
+    // Offline reopened report renders cleanly even on an empty TUI state.
+    let offline_report = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("offline-box").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("offline report");
+    let mut empty_state = AppState::new(ThemeKind::Dark);
+    empty_state.open_reopened_report(offline_report);
+    let reopened = render_to_string(&empty_state, 96, 26);
+    assert_no_box_corners(&reopened);
+    assert!(reopened.contains("offline-box"));
+}
