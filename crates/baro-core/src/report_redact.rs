@@ -541,24 +541,33 @@ fn split_balanced_trailing_paren(s: &str) -> Option<(&str, &str)> {
     (!before.is_empty()).then_some((before, inside))
 }
 
+fn strip_inline_label_markup(word: &str) -> &str {
+    word.trim_matches(|c: char| matches!(c, '`' | '*' | '~' | '_' | '"' | '\''))
+}
+
 fn label_span_is_sensitive(span: &str) -> bool {
-    let mut words: Vec<&str> = span.split_whitespace().collect();
-    if words.last().is_some_and(|w| {
-        matches!(
-            w.trim_matches('_').to_ascii_lowercase().as_str(),
-            "value"
-                | "values"
-                | "val"
-                | "header"
-                | "headers"
-                | "confirmation"
-                | "name"
-                | "number"
-                | "field"
-                | "hash"
-                | "string"
-        )
-    }) && words.len() >= 2
+    let mut words: Vec<&str> = span
+        .split_whitespace()
+        .map(strip_inline_label_markup)
+        .filter(|w| !w.is_empty())
+        .collect();
+    while words.len() >= 2
+        && words.last().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "value"
+                    | "values"
+                    | "val"
+                    | "header"
+                    | "headers"
+                    | "confirmation"
+                    | "name"
+                    | "number"
+                    | "field"
+                    | "hash"
+                    | "string"
+            )
+        })
     {
         let _ = words.pop();
     }
@@ -569,8 +578,8 @@ fn label_span_is_sensitive(span: &str) -> bool {
         return true;
     }
     if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
-        let last_clean = last.trim_matches('_').to_ascii_lowercase();
-        let prev_clean = prev.trim_matches('_').to_ascii_lowercase();
+        let last_clean = last.to_ascii_lowercase();
+        let prev_clean = prev.to_ascii_lowercase();
         if is_sensitive_key_pair(&prev_clean, &last_clean)
             || (last_clean == "id" && is_sensitive_keyword_or_id(prev))
         {
@@ -582,7 +591,7 @@ fn label_span_is_sensitive(span: &str) -> bool {
 
 /// Scans every `:` in `text` and inspects the immediately preceding label (and any stripped
 /// parenthesized qualifiers) across JSON/YAML quotes, Markdown emphasis/backticks, dotted/hyphenated
-/// keys, plural keys, and value-qualified labels while preserving telemetry prose like
+/// keys, plural keys, and chained value/header qualifiers while preserving telemetry prose like
 /// `Token count: 1024`, `User CPU: 30%`, and `Session duration: 20s`.
 fn has_sensitive_key_before_colon(text: &str) -> bool {
     for (colon_idx, ch) in text.char_indices() {
@@ -612,20 +621,7 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
             .rsplit(|c: char| {
                 matches!(
                     c,
-                    ',' | ';'
-                        | '{'
-                        | '}'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | ':'
-                        | '|'
-                        | '"'
-                        | '\''
-                        | '`'
-                        | '*'
-                        | '\n'
+                    ',' | ';' | '{' | '}' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\'' | '\n'
                 )
             })
             .next()
