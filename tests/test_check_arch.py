@@ -32,6 +32,10 @@ class ArchitectureGate(unittest.TestCase):
         self.root = Path(directory.name)
         (self.root / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/check-arch", self.root / "scripts")
+        shutil.copy(ROOT / "scripts/test-check-arch", self.root / "scripts")
+        (self.root / "scripts/check-arch-dup-baseline.json").write_text(
+            '{"version": 1, "entries": []}\n'
+        )
         (self.root / "Cargo.toml").write_text(
             '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n[workspace.lints]\n'
         )
@@ -89,6 +93,21 @@ class ArchitectureGate(unittest.TestCase):
     def test_source_violation_reported_even_without_lockfile(self):
         (self.root / CORE).write_text(SOURCE + "#[allow(dead_code)]\nfn unused() {}\n")
         self.check_gate(f"{CORE}:10:")
+
+    def test_duplicate_body_reported_even_without_lockfile(self):
+        dup = (
+            "pub fn helper(x: u32) -> u32 {\n"
+            "    let a = x.saturating_add(1);\n"
+            "    let b = a.saturating_mul(2);\n"
+            "    let c = b.saturating_sub(3);\n"
+            "    c ^ 0x55\n"
+            "}\n"
+        )
+        (self.root / CORE).write_text(SOURCE + dup)
+        (self.root / "crates/baro-tui/src/lib.rs").write_text(
+            "#![forbid(unsafe_code)]\n" + dup
+        )
+        self.check_gate("duplicate Rust function bodies")
 
     def test_forbidden_dependency_with_clean_sources(self):
         with (self.root / "crates/baro-gui/Cargo.toml").open("a") as manifest:

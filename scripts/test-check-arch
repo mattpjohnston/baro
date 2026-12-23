@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CHECK_ARCH = os.path.join(SCRIPT_DIR, "check-arch")
+
+EMPTY_BASELINE = {"version": 1, "entries": []}
+
+SIX_LINE_HELPER = """fn helper_one(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+"""
+
+SIX_LINE_HELPER_RENAMED_REFORMATTED = """pub(crate) fn helper_two( input: u32 ) -> u32 {
+    // comment ignored during normalisation
+    let step1 = input.saturating_add( 1 );
+
+    let step2 = step1.saturating_mul( 2 );
+    let step3 = step2.saturating_sub( 3 );
+    /* block comment */
+    step3 ^ 0x55
+}
+"""
+
+FIVE_LINE_HELPER = """fn short_helper(x: u32) -> u32 {
+    let a = x + 1;
+    let b = a * 2;
+    b
+}
+"""
+
+TRAIT_METHOD_FILE = """pub struct Widget;
+
+pub trait Runner {
+    fn run_default(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+
+impl Runner for Widget {
+    fn run_default(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+"""
+
+
+def write_tree(root: str, files: dict[str, str]) -> None:
+    for rel_path, content in files.items():
+        abs_path = os.path.join(root, rel_path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+
+def write_json(path: str, payload: object) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+
+def run_dup_check(root: str, baseline_path: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [CHECK_ARCH, "--check-duplicates", root, baseline_path],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def assert_pass(proc: subprocess.CompletedProcess[str], label: str) -> None:
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"{label}: expected exit 0, got {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+
+
+def assert_fail(
+    proc: subprocess.CompletedProcess[str],
+    label: str,
+    expected_substrings: list[str],
+    forbidden_substrings: list[str] | None = None,
+) -> None:
+    if proc.returncode == 0:
+        raise AssertionError(
+            f"{label}: expected non-zero exit, got 0\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    for needle in expected_substrings:
+        if needle not in proc.stderr:
+            raise AssertionError(
+                f"{label}: expected {needle!r} in stderr, got:\n{proc.stderr}"
+            )
+    for needle in forbidden_substrings or ():
+        if needle in proc.stderr:
+            raise AssertionError(
+                f"{label}: did not expect {needle!r} in stderr, got:\n{proc.stderr}"
+            )
+
+
+def digest_of(tokens: list[str]) -> str:
+    return hashlib.sha256(" ".join(tokens).encode("utf-8")).hexdigest()
+
+
+HELPER_DIGEST = digest_of(
+    [
+        "fn", "$fn", "(", "$v0", ":", "u32", ")", "->", "u32", "{",
+        "let", "$v1", "=", "$v0", ".", "saturating_add", "(", "1", ")", ";",
+        "let", "$v2", "=", "$v1", ".", "saturating_mul", "(", "2", ")", ";",
+        "let", "$v3", "=", "$v2", ".", "saturating_sub", "(", "3", ")", ";",
+        "$v3", "^", "0x55", "}",
+    ]
+)
+
+
+def test_clean_tree_short_same_file_strings_operators_and_padding() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        padded_trivial = """fn tiny_padded(x: u32) -> u32 {
+    // comment line 1
+    // comment line 2
+    // comment line 3
+
+    x + 1
+}
+"""
+        write_tree(
+            tmp,
+            {
+                "crates/alpha/tests/a.rs": (
+                    SIX_LINE_HELPER
+                    + "\n"
+                    + SIX_LINE_HELPER_RENAMED_REFORMATTED
+                    + "\n"
+                    + FIVE_LINE_HELPER
+                    + "\n"
+                    + padded_trivial
+                    + '\nfn label_a() -> &\'static str {\n    let a = "alpha";\n    let b = a.trim();\n    let c = b.trim();\n    let d = c.trim();\n    d\n}\n'
+                    + "\nfn op_and(a: bool, b: bool) -> bool {\n    let r1 = a && b;\n    let r2 = r1 && a;\n    let r3 = r2 && b;\n    let r4 = r3 && r1;\n    r4\n}\n"
+                    + "\nfn field_and_path_a(s: &S) -> u32 {\n    let v1 = s.alpha.saturating_add(1);\n    let v2 = mod_a::step(v1);\n    let v3 = v2.saturating_mul(2);\n    v3 ^ 0x55\n}\n"
+                ),
+                "crates/alpha/tests/b.rs": (
+                    FIVE_LINE_HELPER
+                    + "\n"
+                    + padded_trivial
+                    + '\nfn label_b() -> &\'static str {\n    let a = "beta";\n    let b = a.trim();\n    let c = b.trim();\n    let d = c.trim();\n    d\n}\n'
+                    + "\nfn op_bitand(a: bool, b: bool) -> bool {\n    let r1 = a & &b;\n    let r2 = r1 && a;\n    let r3 = r2 && b;\n    let r4 = r3 && r1;\n    r4\n}\n"
+                    + "\nfn field_and_path_b(s: &S) -> u32 {\n    let v1 = s.beta.saturating_add(1);\n    let v2 = mod_b::step(v1);\n    let v3 = v2.saturating_mul(2);\n    v3 ^ 0x55\n}\n"
+                ),
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "clean tree, short/padded helpers, same-file, distinct strings, operators, fields, and paths",
+        )
+
+
+def test_alpha_normalisation_and_recursive_self_calls() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn walk_a(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let next = n - 1;
+    let partial = walk_a(next);
+    partial + n
+}
+""",
+                "crates/a/tests/two.rs": """fn walk_b(count: u32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let prev = count - 1;
+    let acc = walk_b(prev);
+    acc + count
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "alpha-normalised params, let bindings, and recursive self-calls",
+            [
+                "crates/a/tests/two.rs:1 (fn walk_b) duplicates crates/a/tests/one.rs:1 (fn walk_a)",
+                "crates/a/tests/common/mod.rs",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn match_and_closure_a(items: &[Option<u32>]) -> u32 {
+    let mut total = 0;
+    for item in items {
+        let step = match item {
+            Some(val) => (|x| x.saturating_add(1))(*val),
+            None => 0,
+        };
+        total += step;
+    }
+    total
+}
+""",
+                "crates/a/tests/two.rs": """fn match_and_closure_b(xs: &[Option<u32>]) -> u32 {
+    let mut sum = 0;
+    for elem in xs {
+        let delta = match elem {
+            Some(v) => (|y| y.saturating_add(1))(*v),
+            None => 0,
+        };
+        sum += delta;
+    }
+    sum
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "alpha-normalised for, match arm, and closure bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn match_and_closure_b) duplicates crates/a/tests/one.rs:1 (fn match_and_closure_a)",
+            ],
+        )
+
+        # Nested `let` inside a block initialiser must preserve the outer `let` binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn nested_let_a(items: &[u32], delta: isize) -> Option<u32> {
+    let next_id = {
+        let len = items.len();
+        if len == 0 {
+            None
+        } else {
+            let idx = 0_usize.saturating_add_signed(delta).min(len.saturating_sub(1));
+            items.get(idx).copied()
+        }
+    };
+    next_id
+}
+""",
+                "crates/a/tests/two.rs": """fn nested_let_b(items: &[u32], delta: isize) -> Option<u32> {
+    let target_id = {
+        let len = items.len();
+        if len == 0 {
+            None
+        } else {
+            let idx = 0_usize.saturating_add_signed(delta).min(len.saturating_sub(1));
+            items.get(idx).copied()
+        }
+    };
+    target_id
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested let inside block initialiser keeps outer let alpha-normalised",
+            [
+                "crates/a/tests/two.rs:1 (fn nested_let_b) duplicates crates/a/tests/one.rs:1 (fn nested_let_a)",
+            ],
+        )
+
+        # Struct literal shorthand preserves semantic field identity (no false positive on r vs b).
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn make_red(r: u8) -> Rgb {
+    let r = r.saturating_add(10).saturating_mul(2);
+    Rgb { r, ..Rgb::new(0, 0, 0) }
+}
+""",
+                "crates/a/tests/two.rs": """fn make_blue(b: u8) -> Rgb {
+    let b = b.saturating_add(10).saturating_mul(2);
+    Rgb { b, ..Rgb::new(0, 0, 0) }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand preserves distinct field names (r vs b)",
+        )
+
+        # Struct literal shorthand normalises identically to explicit `field: value`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn make_red_short(r: u8) -> Rgb {
+    let r = r.saturating_add(10).saturating_mul(2);
+    Rgb { r, ..Rgb::new(0, 0, 0) }
+}
+""",
+                "crates/a/tests/two.rs": """fn make_red_long(val: u8) -> Rgb {
+    let scaled = val.saturating_add(10).saturating_mul(2);
+    Rgb { r: scaled, ..Rgb::new(0, 0, 0) }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand matches explicit field: value form",
+            [
+                "crates/a/tests/two.rs:1 (fn make_red_long) duplicates crates/a/tests/one.rs:1 (fn make_red_short)",
+            ],
+        )
+
+        # Condition header `if flag { x }` is a block (not a struct literal), and struct literal in match arm keeps arm binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn cond_and_match_a(flag: bool, opt: Option<u8>) -> Rgb {
+    let r = if flag { 10_u8.saturating_add(2) } else { 0 };
+    match opt {
+        Some(val) if val > 0 => Rgb { r: val.saturating_add(r), ..Rgb::new(0, 0, 0) },
+        _ => Rgb { r, ..Rgb::new(0, 0, 0) },
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn cond_and_match_b(enabled: bool, maybe: Option<u8>) -> Rgb {
+    let red = if enabled { 10_u8.saturating_add(2) } else { 0 };
+    match maybe {
+        Some(v) if v > 0 => Rgb { r: v.saturating_add(red), ..Rgb::new(0, 0, 0) },
+        _ => Rgb { r: red, ..Rgb::new(0, 0, 0) },
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "if-cond block and match-guard struct literal normalise cleanly",
+            [
+                "crates/a/tests/two.rs:1 (fn cond_and_match_b) duplicates crates/a/tests/one.rs:1 (fn cond_and_match_a)",
+            ],
+        )
+
+        # Turbofish generics inside struct literals must not break shorthand field preservation.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn stats_sent(sent: u32, items: Vec<(u32, u32)>) -> Stats {
+    Stats {
+        sent,
+        counts: items.into_iter().collect::<HashMap<_, _>>(),
+        ..Stats::default()
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn stats_received(received: u32, items: Vec<(u32, u32)>) -> Stats {
+    Stats {
+        received,
+        counts: items.into_iter().collect::<HashMap<_, _>>(),
+        ..Stats::default()
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal with turbofish generic comma preserves distinct shorthand field names",
+        )
+
+        # Turbofish generic commas inside a match arm must not prematurely end the match arm scope.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn tally(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(n) => convert::<u32, u32>(n.saturating_sub(fallback)),
+        None => 0,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn more(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(n) => convert::<u32, u32>(fallback.saturating_sub(n)),
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "turbofish commas inside match arm keep arm bindings distinct from outer params",
+        )
+
+        # Modified struct pattern destructuring (`mut`, `ref`, `ref mut`) preserves field identity.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn read_sent(stats: Stats) -> u32 {
+    let Stats { mut sent, .. } = stats;
+    sent = sent.saturating_add(10);
+    sent.saturating_mul(2)
+}
+""",
+                "crates/a/tests/two.rs": """fn read_received(stats: Stats) -> u32 {
+    let Stats { mut received, .. } = stats;
+    received = received.saturating_add(10);
+    received.saturating_mul(2)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct pattern shorthand with mut/ref preserves distinct field identity",
+        )
+
+        # Nested closures inside an `if let` condition must not consume the outer `if let` bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn find_first_a(items: &[u32]) -> Option<u32> {
+    if let Some(&x) = items.iter().find(|&&v| {
+        let small = v < 10;
+        small && v > 0
+    }) {
+        return Some(x);
+    }
+    None
+}
+""",
+                "crates/a/tests/two.rs": """fn find_first_b(values: &[u32]) -> Option<u32> {
+    if let Some(&picked) = values.iter().find(|&&elem| {
+        let small = elem < 10;
+        small && elem > 0
+    }) {
+        return Some(picked);
+    }
+    None
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested closure inside if-let condition preserves outer if-let bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn find_first_b) duplicates crates/a/tests/one.rs:1 (fn find_first_a)",
+            ],
+        )
+
+        # `match unsafe { ... } { ... }` and `if let Some(x) = unsafe { ... } { ... }` must not treat the unsafe block as the match/if body.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn match_unsafe_a(ptr: *const u32) -> u32 {
+    let val = match unsafe { read_slot(ptr) } {
+        Ok(a) => a,
+        Err(err) if err.code() == 0 => return 0,
+        Err(_) => return 1,
+    };
+    if let Some(x) = unsafe { check_slot(val) } {
+        return x.saturating_add(1);
+    }
+    0
+}
+""",
+                "crates/a/tests/two.rs": """fn match_unsafe_b(raw: *const u32) -> u32 {
+    let item = match unsafe { read_slot(raw) } {
+        Ok(found) => found,
+        Err(e) if e.code() == 0 => return 0,
+        Err(_) => return 1,
+    };
+    if let Some(out) = unsafe { check_slot(item) } {
+        return out.saturating_add(1);
+    }
+    0
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match unsafe and if-let unsafe preserve arm and condition bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn match_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn match_unsafe_a)",
+            ],
+        )
+
+        # Chained `if let ... && unsafe { ... } { ... }` keeps bindings into the body, distinguishing shadowed outer params.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn chain_unsafe_a(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(id) = preferred && unsafe { is_active(id) } {
+        return id.saturating_add(1);
+    }
+    fallback
+}
+""",
+                "crates/a/tests/two.rs": """fn chain_unsafe_b(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && unsafe { is_active(candidate) } {
+        return candidate.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "chained if-let with unsafe expr preserves binding into if body",
+            [
+                "crates/a/tests/two.rs:1 (fn chain_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn chain_unsafe_a)",
+            ],
+        )
+
+        # Shadowing an outer parameter in `if let ... && unsafe { ... }` stays distinct from returning the outer parameter.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn chain_shadow_inner(preferred: Option<u32>, id: u32) -> u32 {
+    if let Some(id) = preferred && unsafe { is_active(id) } {
+        return id.saturating_add(1);
+    }
+    id
+}
+""",
+                "crates/a/tests/two.rs": """fn chain_shadow_outer(preferred: Option<u32>, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && unsafe { is_active(candidate) } {
+        return fallback.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "chained if-let shadowing outer param does not collide with returning outer param",
+        )
+
+        # Unsafe block inside a match guard keeps the arm binding alive across `=>`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn guard_unsafe_a(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(id) if unsafe { is_active(id) } => id.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn guard_unsafe_b(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(candidate) if unsafe { is_active(candidate) } => candidate.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm guard with unsafe block keeps arm binding across =>",
+            [
+                "crates/a/tests/two.rs:1 (fn guard_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn guard_unsafe_a)",
+            ],
+        )
+
+        # Match guard shadowing outer param stays distinct from returning the outer param.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn guard_shadow_inner(preferred: Option<u32>, id: u32) -> u32 {
+    match preferred {
+        Some(id) if unsafe { is_active(id) } => id.saturating_add(1),
+        _ => id,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn guard_shadow_outer(preferred: Option<u32>, fallback: u32) -> u32 {
+    match preferred {
+        Some(candidate) if unsafe { is_active(candidate) } => fallback.saturating_add(1),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "match guard shadowing outer param stays distinct from outer param return",
+        )
+
+        # Nested `if` expression inside chained `if let` must not consume outer `if let` bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn nested_if_chain_inner(preferred: Option<u32>, flag: bool, id: u32) -> u32 {
+    if let Some(id) = preferred && if flag { id > 0 } else { true } {
+        return id.saturating_add(1);
+    }
+    id
+}
+""",
+                "crates/a/tests/two.rs": """fn nested_if_chain_outer(preferred: Option<u32>, flag: bool, fallback: u32) -> u32 {
+    if let Some(candidate) = preferred && if flag { candidate > 0 } else { true } {
+        return fallback.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "nested if inside chained if-let preserves outer binding identity",
+        )
+
+        # `if let` inside a match arm guard promotes its binding into the match arm body on `=>`.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn if_let_guard_inner(opt: Option<u32>, id: u32) -> u32 {
+    match opt {
+        Some(value) if let Some(id) = value.checked_add(1) => id.saturating_mul(2),
+        _ => id,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn if_let_guard_outer(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(value) if let Some(candidate) = value.checked_add(1) => fallback.saturating_mul(2),
+        _ => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "if-let match guard promotes binding at => and stays distinct from shadowed param",
+        )
+
+        # Legal contextual identifier `default` alpha-normalises like any other parameter name.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn read_timeout(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(1, 60)
+}
+""",
+                "crates/a/tests/two.rs": """fn timeout_from_str(raw: Option<&str>, fallback: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(fallback)
+        .clamp(1, 60)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "contextual keyword parameter `default` normalises identically to `fallback`",
+            [
+                "crates/a/tests/two.rs:1 (fn timeout_from_str) duplicates crates/a/tests/one.rs:1 (fn read_timeout)",
+            ],
+        )
+
+        # Token threshold applies after struct-shorthand normalisation so short and long forms match across the 28-token boundary.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn build_rgba_short(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    let r = r.saturating_add(1);
+    Rgba { r, g, b, a }
+}
+""",
+                "crates/a/tests/two.rs": """fn build_rgba_long(red: u8, green: u8, blue: u8, alpha: u8) -> Rgba {
+    let red = red.saturating_add(1);
+    Rgba { r: red, g: green, b: blue, a: alpha }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "post-normalisation cutoff catches struct shorthand matching explicit fields",
+            [
+                "crates/a/tests/two.rs:1 (fn build_rgba_long) duplicates crates/a/tests/one.rs:1 (fn build_rgba_short)",
+            ],
+        )
+
+        # Guarded `matches!(..., Pat if ...)` inside an `if let` condition must normalise both outer and inner bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """pub fn select_pid_a(candidate: Option<u32>, fallback: u32, current: Option<u32>) -> u32 {
+    if let Some(pid) = candidate.filter(|v| matches!(current, Some(active) if active == *v)) {
+        return pid.saturating_add(1);
+    }
+    fallback
+}
+""",
+                "crates/a/tests/two.rs": """pub fn select_pid_b(candidate: Option<u32>, fallback: u32, current: Option<u32>) -> u32 {
+    if let Some(chosen) = candidate.filter(|v| matches!(current, Some(running) if running == *v)) {
+        return chosen.saturating_add(1);
+    }
+    fallback
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "guarded matches! inside if-let condition preserves outer and inner bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn select_pid_b) duplicates crates/a/tests/one.rs:1 (fn select_pid_a)",
+            ],
+        )
+
+        # `matches!` struct pattern shorthand matches explicit field binding.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """pub fn find_remote_a(specs: &[PeerSpec], want: &[Endpoint]) -> Option<usize> {
+    specs.iter().position(|spec| {
+        matches!(spec, PeerSpec::Remote { endpoints, .. } if endpoints.as_slice() == want)
+    })
+}
+""",
+                "crates/a/tests/two.rs": """pub fn find_remote_b(specs: &[PeerSpec], target: &[Endpoint]) -> Option<usize> {
+    specs.iter().position(|entry| {
+        matches!(entry, PeerSpec::Remote { endpoints: eps, .. } if eps.as_slice() == target)
+    })
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "matches! struct pattern shorthand normalises identically to explicit binding",
+            [
+                "crates/a/tests/two.rs:1 (fn find_remote_b) duplicates crates/a/tests/one.rs:1 (fn find_remote_a)",
+            ],
+        )
+
+        # Non-format string arguments in `assert_ne!` must not be rewritten as format captures.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn check_tag_a(actual: &str, label: &str) {
+    let trimmed = actual.trim();
+    assert!(!trimmed.is_empty(), "empty value for {label}");
+    assert_ne!(trimmed, "{label}", "unexpected placeholder for {label}");
+}
+""",
+                "crates/a/tests/two.rs": """fn check_tag_b(actual: &str, name: &str) {
+    let trimmed = actual.trim();
+    assert!(!trimmed.is_empty(), "empty value for {name}");
+    assert_ne!(trimmed, "{name}", "unexpected placeholder for {name}");
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "assert_ne! comparison literal is not rewritten as a format capture",
+        )
+
+        # Local `impl Trait for Type` inside a function body must not swallow following let bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn local_impl_a(limit: u64) -> u64 {
+    struct LocalWaker;
+    impl Wake for LocalWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+    let deadline = limit.saturating_add(10);
+    assert!(deadline > 0, "expired {deadline}");
+    deadline.saturating_mul(2)
+}
+""",
+                "crates/a/tests/two.rs": """fn local_impl_b(limit: u64) -> u64 {
+    struct LocalWaker;
+    impl Wake for LocalWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+    let timeout = limit.saturating_add(10);
+    assert!(timeout > 0, "expired {timeout}");
+    timeout.saturating_mul(2)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "local impl Trait for Type does not swallow following let bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn local_impl_b) duplicates crates/a/tests/one.rs:1 (fn local_impl_a)",
+            ],
+        )
+
+        # Struct-destructuring `for` loops normalise shorthand and explicit bindings identically.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn sum_io_a(samples: &[ProcessSample]) -> u64 {
+    let mut total = 0_u64;
+    for ProcessSample { io_bytes_per_sec, .. } in samples {
+        total = total.saturating_add(*io_bytes_per_sec);
+    }
+    total
+}
+""",
+                "crates/a/tests/two.rs": """fn sum_io_b(samples: &[ProcessSample]) -> u64 {
+    let mut acc = 0_u64;
+    for ProcessSample { io_bytes_per_sec: rate, .. } in samples {
+        acc = acc.saturating_add(*rate);
+    }
+    acc
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "struct-destructuring for loop normalises shorthand and explicit bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn sum_io_b) duplicates crates/a/tests/one.rs:1 (fn sum_io_a)",
+            ],
+        )
+
+        # Implicit format captures (`{rendered}` vs `{screen}`) in format/assert macros normalise identically.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn assert_no_box_corners(rendered: &str) {
+    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !rendered.contains(corner),
+            "unexpected border box corner '{corner}' in:\\n{rendered}"
+        );
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn assert_borderless(screen: &str) {
+    for ch in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(
+            !screen.contains(ch),
+            "unexpected border box corner '{ch}' in:\\n{screen}"
+        );
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "implicit format captures inside assert! normalise with renamed variables",
+            [
+                "crates/a/tests/two.rs:1 (fn assert_borderless) duplicates crates/a/tests/one.rs:1 (fn assert_no_box_corners)",
+            ],
+        )
+
+
+def test_formatting_and_trailing_comma_invariance() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/first.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/second.rs": (
+                    "fn one_line(v: u32) -> u32 { "
+                    "let p = v.saturating_add(1); let q = p.saturating_mul(2); "
+                    "let r = q.saturating_sub(3); r ^ 0x55 }\n"
+                ),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "single-line squashed copy matches multi-line original",
+            [
+                "crates/baro-tui/tests/second.rs:1 (fn one_line)",
+                "crates/baro-tui/tests/first.rs:1 (fn helper_one)",
+                "crates/baro-tui/tests/common/mod.rs",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/first.rs": """fn fmt_a(x: u32, y: u32) -> u32 {
+    let arr = [x, y];
+    let a = arr[0].saturating_add(1);
+    let b = a.saturating_mul(arr[1]);
+    b.saturating_sub(3)
+}
+""",
+                "crates/baro-tui/tests/second.rs": """fn fmt_b(
+    x: u32,
+    y: u32,
+) -> u32 {
+    let arr = [
+        x,
+        y,
+    ];
+    let a = arr[0].saturating_add(
+        1,
+    );
+    let b = a.saturating_mul(arr[1]);
+    b.saturating_sub(3)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "rustfmt trailing commas before ) ] } normalise identically",
+            [
+                "crates/baro-tui/tests/second.rs:1 (fn fmt_b)",
+                "crates/baro-tui/tests/first.rs:1 (fn fmt_a)",
+            ],
+        )
+
+
+def test_qualifiers_distinguished_and_visibility_normalised() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/sync_fn.rs": SIX_LINE_HELPER,
+                "crates/a/src/async_fn.rs": "async " + SIX_LINE_HELPER,
+                "crates/a/src/const_fn.rs": "const " + SIX_LINE_HELPER,
+                "crates/a/src/unsafe_fn.rs": "unsafe " + SIX_LINE_HELPER,
+                "crates/a/src/extern_fn.rs": 'extern "C" ' + SIX_LINE_HELPER,
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "async, const, unsafe, extern, and plain fns do not collide",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/pub_copy.rs": "pub(crate) " + SIX_LINE_HELPER_RENAMED_REFORMATTED.removeprefix("pub(crate) "),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "visibility differences still match identical qualifiers",
+            [
+                "crates/a/src/sync_fn.rs:1 (fn helper_one) duplicates crates/a/src/pub_copy.rs:1 (fn helper_two)",
+            ],
+        )
+
+
+def test_same_crate_cross_crate_production_and_cross_file_only_reporting() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/first.rs": SIX_LINE_HELPER + "\n" + SIX_LINE_HELPER.replace("helper_one", "same_file_copy"),
+                "crates/baro-tui/tests/second.rs": "\n\n" + SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "same-crate test duplicate omits same-file copy from report",
+            [
+                "crates/baro-tui/tests/second.rs:3 (fn helper_two)",
+                "crates/baro-tui/tests/first.rs:1 (fn helper_one)",
+                "crates/baro-tui/tests/common/mod.rs",
+            ],
+            forbidden_substrings=["same_file_copy"],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/baro-core/tests/a.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/b.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "cross-crate test duplicate",
+            [
+                "crates/baro-tui/tests/b.rs:1 (fn helper_one)",
+                "crates/baro-core/tests/a.rs:1 (fn helper_one)",
+                "shared test-support crate",
+            ],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/aaa-client/tests/copy.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+                "crates/zzz-core/src/owner.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "production + test duplicate prefers production first",
+            [
+                "crates/aaa-client/tests/copy.rs:1 (fn helper_two)",
+                "crates/zzz-core/src/owner.rs:1 (fn helper_one)",
+                "owning module (crates/zzz-core/src/owner.rs)",
+            ],
+        )
+
+
+def test_inherent_impl_scanned_and_trait_impl_excluded() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": TRAIT_METHOD_FILE
+                + "\nfn returns_impl() -> impl Iterator<Item = u8> {\n    std::iter::empty()\n}\n",
+                "crates/a/src/two.rs": TRAIT_METHOD_FILE,
+            },
+        )
+        assert_pass(run_dup_check(tmp, baseline), "trait definitions and trait impls excluded")
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": "struct H1;\nimpl H1 {\n" + SIX_LINE_HELPER + "}\n",
+                "crates/a/tests/two.rs": "struct H2;\nimpl H2 {\n" + SIX_LINE_HELPER_RENAMED_REFORMATTED + "}\n",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "inherent impl helper caught across files",
+            [
+                "crates/a/tests/two.rs:3 (fn helper_two) duplicates crates/a/tests/one.rs:3 (fn helper_one)",
+            ],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": TRAIT_METHOD_FILE
+                + "\nfn returns_impl() -> impl Iterator<Item = u8> {\n    std::iter::empty()\n}\n\n"
+                + "#[cfg(test)]\nmod tests {\n"
+                + "\n".join("    " + ln for ln in SIX_LINE_HELPER.splitlines())
+                + "\n}\n",
+                "crates/a/src/two.rs": TRAIT_METHOD_FILE
+                + "\n#[cfg(test)]\nmod tests {\n"
+                + "\n".join("    " + ln for ln in SIX_LINE_HELPER_RENAMED_REFORMATTED.splitlines())
+                + "\n}\n",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "indented fn inside mod tests after -> impl Trait",
+            [
+                "crates/a/src/two.rs:23 (fn helper_two)",
+                "crates/a/src/one.rs:27 (fn helper_one)",
+            ],
+        )
+
+
+def test_const_generics_macros_labelled_blocks_nested_expr_bom_unicode_and_glob_root() -> None:
+    with tempfile.TemporaryDirectory() as outer:
+        tmp = os.path.join(outer, "work[1]")
+        os.makedirs(tmp)
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        const_generic_trait_impl = """pub struct Wrap<T, const N: usize>(T);
+
+impl<T: Tr> Runner for Wrap<<T as Tr>::X, { 2 }> {
+    fn method(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+
+ignore! {
+    fn inside_macro(x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        let c = b.saturating_sub(3);
+        c ^ 0x55
+    }
+}
+"""
+        write_tree(
+            tmp,
+            {
+                "crates/a/src/one.rs": const_generic_trait_impl,
+                "crates/a/src/two.rs": const_generic_trait_impl,
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "nested qualified const-generic trait impl methods and macro invocation contents excluded",
+        )
+
+        const_generic_fn = """#!/usr/bin/env rust-script
+fn make_wrap<T: Tr<Out<u8>=u8>>(x: u32) -> Wrap<<T as Tr>::X, { 2 }> {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    let _ = c ^ 0x55;
+    todo!()
+}
+
+fn macro_return_type(x: u32) -> ty!{} {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+"""
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": const_generic_fn,
+                "crates/a/tests/two.rs": const_generic_fn.replace(
+                    "#!/usr/bin/env rust-script", "#! /* comment */ [allow(dead_code)]"
+                ),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "shebang, associated-type >= binding, const-generic, and type-macro return fns inside bracketed root",
+            [
+                "crates/a/tests/two.rs:2 (fn make_wrap)",
+                "crates/a/tests/one.rs:2 (fn make_wrap)",
+                "crates/a/tests/two.rs:10 (fn macro_return_type)",
+                "crates/a/tests/one.rs:10 (fn macro_return_type)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": "fn holder() -> Wrap<{\n" + SIX_LINE_HELPER + "    2\n}> { Wrap }\n",
+                "crates/a/tests/two.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested fn inside const-generic expression block visible",
+            [
+                "crates/a/tests/two.rs:1 (fn helper_one) duplicates crates/a/tests/one.rs:2 (fn helper_one)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": (
+                    "fn labelled() -> u32 {\n    'lbl: {\n        break 'lbl !{\n"
+                    + SIX_LINE_HELPER
+                    + "            helper_one(1)\n        };\n    }\n}\n"
+                ),
+                "crates/a/tests/two.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested fn inside break 'lbl !{ ... } block visible",
+            [
+                "crates/a/tests/two.rs:1 (fn helper_one) duplicates crates/a/tests/one.rs:4 (fn helper_one)",
+            ],
+        )
+
+        nested_expr_fn = """fn caller(flag: bool) {
+    if !(flag) {
+        drop({
+            fn nested_helper(x: u32) -> u32 {
+                let a = x.saturating_add(1);
+                let b = a.saturating_mul(2);
+                let c = b.saturating_sub(3);
+                c ^ 0x55
+            }
+            nested_helper(1)
+        });
+    }
+}
+"""
+        decomposed_name = "r#e\u0301"
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": nested_expr_fn,
+                "crates/a/tests/two.rs": "\ufeff" + SIX_LINE_HELPER.replace("helper_one", decomposed_name),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested fn inside call expr block matched against BOM + decomposed unicode raw ident fn",
+            [
+                f"crates/a/tests/two.rs:1 (fn {decomposed_name})",
+                "crates/a/tests/one.rs:4 (fn nested_helper)",
+            ],
+        )
+
+
+def test_workspace_scanning_and_target_pruning() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "xtask/src/a.rs": SIX_LINE_HELPER,
+                "xtask/src/b.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "non-crates workspace sources scanned",
+            [
+                "xtask/src/b.rs:1 (fn helper_one) duplicates xtask/src/a.rs:1 (fn helper_one)",
+            ],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor/third_party"]\n',
+                "crates/a/src/a.rs": SIX_LINE_HELPER,
+                "crates/a/target/debug/gen.rs": SIX_LINE_HELPER,
+                "target/debug/gen.rs": SIX_LINE_HELPER,
+                ".hidden/gen.rs": SIX_LINE_HELPER,
+                "node_modules/pkg/gen.rs": SIX_LINE_HELPER,
+                "vendor/third_party/src/x.rs": SIX_LINE_HELPER,
+                "vendor/third_party/src/y.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "nested target, root target, hidden dirs, node_modules, and workspace exclude pruned",
+        )
+
+
+def test_baseline_stale_and_new_copy_behaviour() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/b.rs",
+                            "crates/baro-tui/tests/c.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/b.rs": SIX_LINE_HELPER,
+                "crates/baro-tui/tests/c.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_pass(run_dup_check(tmp, baseline), "exact baselined pair passes")
+
+        write_tree(
+            tmp,
+            {
+                "crates/baro-tui/tests/a.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "lexicographically earlier third copy names baselined reference",
+            [
+                "crates/baro-tui/tests/a.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/b.rs:1 (fn helper_one)",
+            ],
+        )
+
+        os.remove(os.path.join(tmp, "crates/baro-tui/tests/a.rs"))
+        os.remove(os.path.join(tmp, "crates/baro-tui/tests/c.rs"))
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "stale baseline entry after full deduplication without shrink-only claim",
+            [HELPER_DIGEST, "delete this entry", "delete resolved entries"],
+            forbidden_substrings=["shrink-only"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/a.rs",
+                            "crates/baro-tui/tests/b.rs",
+                            "crates/baro-tui/tests/c.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        write_tree(tmp, {"crates/baro-tui/tests/a.rs": SIX_LINE_HELPER})
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "stale file path inside multi-file baseline entry",
+            [HELPER_DIGEST, "crates/baro-tui/tests/c.rs", "delete"],
+            forbidden_substrings=["shrink-only"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": [
+                            "crates/baro-tui/tests/old_one.rs",
+                            "crates/baro-tui/tests/old_two.rs",
+                        ],
+                    }
+                ],
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "all baselined paths moved never self-references first copy",
+            [
+                "crates/baro-tui/tests/b.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/a.rs:1 (fn helper_one)",
+                "crates/baro-tui/tests/old_one.rs",
+                "crates/baro-tui/tests/old_two.rs",
+            ],
+            forbidden_substrings=[
+                "crates/baro-tui/tests/a.rs:1 (fn helper_one) duplicates crates/baro-tui/tests/a.rs:1",
+                "shrink-only",
+            ],
+        )
+
+
+def test_missing_and_malformed_baselines_fail_loudly() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        write_tree(tmp, {"crates/a/src/lib.rs": ""})
+
+        missing = os.path.join(tmp, "does-not-exist.json")
+        assert_fail(run_dup_check(tmp, missing), "missing baseline", ["does not exist"])
+
+        as_dir = os.path.join(tmp, "dir-baseline")
+        os.mkdir(as_dir)
+        assert_fail(run_dup_check(tmp, as_dir), "directory baseline", ["not a regular file"])
+
+        if os.geteuid() != 0:
+            unreadable = os.path.join(tmp, "unreadable.json")
+            write_json(unreadable, EMPTY_BASELINE)
+            os.chmod(unreadable, 0)
+            try:
+                assert_fail(run_dup_check(tmp, unreadable), "unreadable baseline", ["cannot read file"])
+            finally:
+                os.chmod(unreadable, 0o600)
+
+            unreadable_dir = os.path.join(tmp, "crates/a/locked")
+            os.makedirs(unreadable_dir)
+            valid_bl = os.path.join(tmp, "valid.json")
+            write_json(valid_bl, EMPTY_BASELINE)
+            os.chmod(unreadable_dir, 0)
+            try:
+                assert_fail(run_dup_check(tmp, valid_bl), "unreadable source directory", ["cannot traverse"])
+            finally:
+                os.chmod(unreadable_dir, 0o700)
+
+            broken_link = os.path.join(tmp, "crates/a/src/broken.rs")
+            os.symlink(os.path.join(tmp, "nonexistent.rs"), broken_link)
+            try:
+                assert_fail(run_dup_check(tmp, valid_bl), "broken source symlink", ["cannot stat"])
+            finally:
+                os.unlink(broken_link)
+
+        rel_proc = subprocess.run(
+            [CHECK_ARCH, "--check-duplicates", ".", "rel-baseline.json"],
+            cwd=tmp,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert_fail(rel_proc, "missing relative baseline from caller cwd", ["does not exist"])
+
+        bad_cases: list[tuple[str, str, str]] = [
+            ("invalid json", "{not json", "malformed JSON"),
+            ("duplicate json keys", '{"version": false, "version": 1, "entries": []}', "duplicate JSON key"),
+            ("wrong version", json.dumps({"version": 2, "entries": []}), "integer 1"),
+            ("bool version", json.dumps({"version": True, "entries": []}), "integer 1"),
+            ("extra top key", json.dumps({"version": 1, "entries": [], "extra": 1}), "top-level keys"),
+            (
+                "short hash",
+                json.dumps({"version": 1, "entries": [{"hash": "abcd", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                "64-character",
+            ),
+            (
+                "trailing newline hash",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST + "\n", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                "64-character",
+            ),
+            (
+                "single file",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs"]}]}),
+                "at least two",
+            ),
+            (
+                "unsorted files",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/b.rs", "crates/a/src/a.rs"]}]}),
+                "sorted lexicographically",
+            ),
+            (
+                "traversal path",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/../escape.rs", "crates/a/src/a.rs"]}]}),
+                "relative '*.rs'",
+            ),
+            (
+                "pruned target path",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs", "crates/a/target/gen.rs"]}]}),
+                "outside pruned directories",
+            ),
+        ]
+
+        for idx, (name, raw, expected) in enumerate(bad_cases):
+            bad_path = os.path.join(tmp, f"bad-{idx}.json")
+            with open(bad_path, "w", encoding="utf-8") as f:
+                f.write(raw)
+            assert_fail(run_dup_check(tmp, bad_path), f"malformed baseline ({name})", [expected])
+
+
+def main() -> None:
+    tests = [
+        test_clean_tree_short_same_file_strings_operators_and_padding,
+        test_alpha_normalisation_and_recursive_self_calls,
+        test_formatting_and_trailing_comma_invariance,
+        test_qualifiers_distinguished_and_visibility_normalised,
+        test_same_crate_cross_crate_production_and_cross_file_only_reporting,
+        test_inherent_impl_scanned_and_trait_impl_excluded,
+        test_const_generics_macros_labelled_blocks_nested_expr_bom_unicode_and_glob_root,
+        test_workspace_scanning_and_target_pruning,
+        test_baseline_stale_and_new_copy_behaviour,
+        test_missing_and_malformed_baselines_fail_loudly,
+    ]
+    for fn in tests:
+        fn()
+    print(f"test-check-arch: {len(tests)} fixture suites passed")
+
+
+if __name__ == "__main__":
+    main()
