@@ -487,6 +487,7 @@ def main() -> None:
                 )
             output("codesign", "--force", "--sign", "-", stage / "Baro.app")
             output("codesign", "--verify", "--deep", "--strict", stage / "Baro.app")
+            (stage / "Applications").symlink_to("/Applications")
             os_build = (
                 output("sw_vers") + "\nSDK: " + output("xcrun", "--show-sdk-version")
             )
