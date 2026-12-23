@@ -2553,6 +2553,21 @@ fn compute_expected_sample_count(
     };
     let effective_start = req_bounds.0.min(first.timestamp_ms);
     let effective_end = req_bounds.1.max(last.timestamp_ms);
+    if first.host.hardware_summary.ends_with("(simulated)") {
+        // Align simulated tick count to the simulator's actual sample phase so mid-interval
+        // requested bounds (e.g. `0.5s..=5.5s`) count the exact scheduled ticks (`1s..=5s` = 5).
+        let phase = first.timestamp_ms % step;
+        let rem = effective_start % step;
+        let offset = (phase + step - rem) % step;
+        let first_tick = effective_start.saturating_add(offset);
+        if first_tick > effective_end {
+            return window_indices.len();
+        }
+        return usize::try_from((effective_end - first_tick) / step)
+            .unwrap_or(window_indices.len())
+            .saturating_add(1)
+            .max(window_indices.len());
+    }
     let span = effective_end.saturating_sub(effective_start);
     usize::try_from(span / step)
         .unwrap_or(window_indices.len())

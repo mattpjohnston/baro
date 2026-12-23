@@ -491,22 +491,34 @@ fn is_sensitive_token(tok: &str) -> bool {
         && port.parse::<u16>().is_ok()
         && (is_ip_or_hostport(host)
             || is_hostname_or_filename_token(host)
-            || is_single_label_hostname(host))
+            || is_valid_hostname_with_port(host))
     {
         return true;
     }
     is_hostname_or_filename_token(&lower)
 }
 
-fn is_single_label_hostname(lower_host: &str) -> bool {
-    let bytes = lower_host.as_bytes();
-    bytes.len() >= 2
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.iter().any(u8::is_ascii_alphabetic)
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+fn is_valid_hostname_with_port(lower_host: &str) -> bool {
+    if !lower_host.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut labels = 0_usize;
+    for label in lower_host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        labels = labels.saturating_add(1);
+    }
+    labels >= 1 && (labels >= 2 || lower_host.len() >= 2)
 }
 
 fn is_keyword_plus_digits(lower_part: &str) -> bool {
@@ -637,14 +649,15 @@ fn is_single_opaque_segment(seg: &str) -> bool {
             return true;
         }
     }
-    // Preserve whole-token URL-safe opaque IDs (e.g. NanoID `V1StGXR8_Z5jdHi6B-myT`).
+    // Preserve whole-token URL-safe mixed-case opaque IDs (including digitless NanoIDs like `QmXrTaYp_ZkJdHiVB-wyT`).
+    let upper = seg.bytes().filter(u8::is_ascii_uppercase).count();
+    let lower = seg.bytes().filter(u8::is_ascii_lowercase).count();
     seg.len() >= 20
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && seg.bytes().any(|b| b.is_ascii_digit())
-        && seg.bytes().any(|b| b.is_ascii_uppercase())
-        && seg.bytes().any(|b| b.is_ascii_lowercase())
+        && upper >= 3
+        && lower >= 3
 }
 
 fn contains_embedded_uuid(tok: &str) -> bool {

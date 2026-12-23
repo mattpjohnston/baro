@@ -817,6 +817,7 @@ impl TaskMarkerStore {
         let (file, file_len) =
             open_regular_file_readonly(path).map_err(|msg| MarkerError::Io(String::from(msg)))?;
         if file_len > MAX_MARKER_INPUT_BYTES as u64 {
+            self.private_tokens_overflowed = true;
             return Err(MarkerError::InputTooLarge {
                 bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
                 limit: MAX_MARKER_INPUT_BYTES,
@@ -827,6 +828,7 @@ impl TaskMarkerStore {
             .read_to_end(&mut buf)
             .map_err(|_| MarkerError::Io(String::from("unable to read task marker file")))?;
         if buf.len() > MAX_MARKER_INPUT_BYTES {
+            self.private_tokens_overflowed = true;
             return Err(MarkerError::InputTooLarge {
                 bytes: buf.len(),
                 limit: MAX_MARKER_INPUT_BYTES,
@@ -892,17 +894,26 @@ impl TaskMarkerStore {
             return false;
         }
         let mut reloaded = self.fresh_with_same_limits();
-        if reloaded.load_ndjson_file(&attached.path).is_ok() {
-            reloaded.attached_file = Some(MarkerFileWatcher {
-                path: attached.path.clone(),
-                last_stamp: Some(next_stamp),
-            });
-            reloaded.attached_file_stale = false;
-            *self = reloaded;
-            true
-        } else {
-            self.attached_file_stale = true;
-            false
+        match reloaded.load_ndjson_file(&attached.path) {
+            Ok(_) => {
+                reloaded.attached_file = Some(MarkerFileWatcher {
+                    path: attached.path.clone(),
+                    last_stamp: Some(next_stamp),
+                });
+                reloaded.attached_file_stale = false;
+                *self = reloaded;
+                true
+            }
+            Err(MarkerError::InputTooLarge { .. }) => {
+                // An oversized append could introduce unindexed private IDs; fail closed until reloaded cleanly.
+                self.attached_file_stale = true;
+                self.private_tokens_overflowed = true;
+                false
+            }
+            Err(_) => {
+                self.attached_file_stale = true;
+                false
+            }
         }
     }
 

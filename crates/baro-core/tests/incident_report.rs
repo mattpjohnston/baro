@@ -1797,3 +1797,89 @@ fn round6_sparse_sim_coverage_and_neutral_lower_priority_drop_wording() {
     assert!(!drop_note.summary.to_ascii_lowercase().contains("failure"));
     assert!(!drop_note.detail.to_ascii_lowercase().contains("failure"));
 }
+
+#[test]
+fn round7_digitless_nanoid_k8s_endpoint_oversized_refresh_and_mid_interval_sim_window() {
+    // Digitless mixed-case NanoID rejected.
+    assert!(HostAlias::new("QmXrTaYp_ZkJdHiVB-wyT").is_err());
+
+    // Two-label K8s service endpoint with port (`redis.default:6379`) redacted on build and rejected on reopen.
+    let mut store = TaskMarkerStore::new();
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new("k8s-1").expect("id"),
+            MarkerKind::Fail,
+            10_000,
+        )
+        .with_summary(
+            MarkerText::new("Timeout reaching `redis.default:6379`").expect("sum"),
+            true,
+        ),
+    );
+    let rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("k8s rep");
+    let json = rep.to_json_pretty().expect("json");
+    assert!(!json.contains("redis.default:6379"));
+    let mut tampered: serde_json::Value = serde_json::from_str(&json).expect("val");
+    let mk0 = tampered
+        .pointer_mut("/task_markers/markers/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("mk0");
+    let _ = mk0.insert(String::from("text_redacted"), serde_json::json!(false));
+    let _ = mk0.insert(
+        String::from("approved_summary"),
+        serde_json::json!("Timeout reaching `redis.default:6379`"),
+    );
+    assert!(IncidentReport::from_json_str(&tampered.to_string()).is_err());
+
+    // Oversized watched marker file refresh fails closed (producer/scope/summary all redacted) until restored.
+    let dir = fresh_core_test_dir("oversized-refresh").expect("dir");
+    let mf = dir.join("markers.ndjson");
+    let valid_line = "{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"init-1\",\"kind\":\"start\",\"timestamp_ms\":10000,\"summary\":\"clean note\",\"approved_for_export\":true}\n";
+    fs::write(&mf, valid_line).expect("write initial");
+    let mut watched = TaskMarkerStore::new();
+    let _ = watched.attach_file(mf.clone()).expect("attach");
+    let mut huge = String::from(valid_line);
+    huge.push_str(&" ".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    fs::write(&mf, huge).expect("write oversized");
+    assert!(!watched.refresh_attached_file());
+    let fail_closed = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&watched),
+        ReportBuildOptions::default(),
+    )
+    .expect("fail closed rep");
+    assert!(fail_closed.task_markers.stale_source);
+    assert!(
+        fail_closed
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // Continuous mid-interval simulated window (`0.5s..=5.5s`) expects 5 scheduled ticks and stays Complete.
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let seven = sim.preseed_history(7);
+    let t0 = seven.first().expect("0").timestamp_ms;
+    let mid = IncidentReport::from_snapshots(
+        &seven,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(t0 + 500),
+            to_ms: Some(t0 + 5_500),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("mid sim window");
+    assert_eq!(mid.coverage.sample_count, 5);
+    assert_eq!(mid.coverage.expected_sample_count, 5);
+    assert_eq!(mid.coverage.status, CoverageStatus::Complete);
+}
