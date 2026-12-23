@@ -693,6 +693,7 @@ impl GuiState {
 
     /// Ensures the report modal is visible (preserving `ReopenedOffline` in offline sessions or when already viewing a file).
     pub fn ensure_report_modal_open(&mut self) {
+        self.dismiss_panel();
         if !self.report_modal.is_open() {
             if self.session_mode == GuiSessionMode::OfflineReportOnly
                 && let Some(doc) = &self.offline_document
@@ -748,14 +749,21 @@ impl GuiState {
             });
         let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
         let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
+        let baseline_ms = self.pinned_time();
+        let target_ms = self
+            .playback
+            .pinned_timestamp_ms()
+            .or_else(|| baseline_ms.and_then(|_| self.active_snapshot().map(|s| s.timestamp_ms)));
         let options = ReportBuildOptions {
             host_alias: alias,
             requested_lens: self.lenses.base_lens(self.lens),
-            target_ms: self.playback.pinned_timestamp_ms(),
+            target_ms,
+            baseline_ms,
             source_kind,
             history_capacity_frames: self.history.capacity(),
             source_history_capacity_frames,
             advertised_cadence_ms,
+            custom_thresholds_active: self.lenses.uses_custom_thresholds(self.lens),
             ..ReportBuildOptions::default()
         };
         IncidentReport::from_history(&self.history, Some(&self.markers), options)
@@ -766,6 +774,7 @@ impl GuiState {
         let _ = self.markers.refresh_attached_file();
         self.end_scrubbing();
         self.close_palette();
+        self.dismiss_panel();
         self.report_scroll = 0;
         if self.session_mode == GuiSessionMode::OfflineReportOnly
             && let Some(doc) = &self.offline_document
@@ -1674,8 +1683,14 @@ impl GuiState {
     pub fn apply_action(&mut self, action: GuiAction) {
         match action {
             GuiAction::PinSample => self.pin_sample(),
-            GuiAction::CompareSample => self.compare_selected(),
-            GuiAction::ComparePeak => self.compare_peak(),
+            GuiAction::CompareSample => {
+                self.close_report_preview();
+                self.compare_selected();
+            }
+            GuiAction::ComparePeak => {
+                self.close_report_preview();
+                self.compare_peak();
+            }
             GuiAction::UndoLens => {
                 if let Some(index) = self.undo_lens.take() {
                     self.set_lens(index);
@@ -1683,13 +1698,20 @@ impl GuiState {
                 }
             }
             GuiAction::PreviewLenses => {
+                self.close_report_preview();
                 self.panel = Some(Panel::Lenses {
                     original: self.lens,
                     undo: self.undo_lens,
                 });
             }
-            GuiAction::About => self.panel = Some(Panel::About),
-            GuiAction::Guide => self.panel = Some(Panel::Guide),
+            GuiAction::About => {
+                self.close_report_preview();
+                self.panel = Some(Panel::About);
+            }
+            GuiAction::Guide => {
+                self.close_report_preview();
+                self.panel = Some(Panel::Guide);
+            }
             GuiAction::SelectHost(idx) => self.select_host(idx),
             GuiAction::SelectLens(lens) => self.set_lens(lens),
             GuiAction::ToggleRail => {

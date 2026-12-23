@@ -572,6 +572,7 @@ pub struct ReportBuildOptions {
     pub source_history_capacity_frames: Option<usize>,
     pub advertised_cadence_ms: Option<u64>,
     pub replay_hint: Option<String>,
+    pub custom_thresholds_active: bool,
 }
 
 impl Default for ReportBuildOptions {
@@ -588,6 +589,7 @@ impl Default for ReportBuildOptions {
             source_history_capacity_frames: None,
             advertised_cadence_ms: None,
             replay_hint: None,
+            custom_thresholds_active: false,
         }
     }
 }
@@ -1361,6 +1363,7 @@ fn build_empty_report(
         ),
     }];
     append_marker_uncertainties(&task_markers, &mut uncertainties);
+    append_custom_threshold_uncertainty(options.custom_thresholds_active, &mut uncertainties);
     let empty_cadence = options.advertised_cadence_ms.filter(|&ms| ms > 0);
     let expected_sample_count = match (options.from_ms, options.to_ms) {
         (Some(from), Some(to)) => {
@@ -1471,6 +1474,7 @@ fn build_expired_window_report(
     );
     let mut uncertainties = vec![primary_uncertainty];
     append_marker_uncertainties(&task_markers, &mut uncertainties);
+    append_custom_threshold_uncertainty(options.custom_thresholds_active, &mut uncertainties);
 
     let host_context = ordered.last().map(|snap| redacted_host_context(snap));
 
@@ -1728,7 +1732,7 @@ fn select_baseline(
     cadence_ms: Option<u64>,
 ) -> (BaselineSelection, Option<usize>) {
     if let Some(pin_ts) = pinned_baseline_ms {
-        return select_pinned_baseline(ordered, pin_ts, requested_lens, cadence_ms);
+        return select_pinned_baseline(ordered, target_idx, pin_ts, requested_lens, cadence_ms);
     }
     if target_idx == 0 {
         return (
@@ -1787,8 +1791,24 @@ fn select_baseline(
     )
 }
 
+fn unavailable_baseline(rationale: String) -> (BaselineSelection, Option<usize>) {
+    (
+        BaselineSelection {
+            strategy: BaselineStrategy::Unavailable,
+            period_start_ms: None,
+            period_end_ms: None,
+            candidate_sample_count: 0,
+            selected_timestamp_ms: None,
+            selected_health: None,
+            rationale,
+        },
+        None,
+    )
+}
+
 fn select_pinned_baseline(
     ordered: &[&SystemSnapshot],
+    target_idx: usize,
     pin_ts: u64,
     requested_lens: Lens,
     cadence_ms: Option<u64>,
@@ -1796,20 +1816,17 @@ fn select_pinned_baseline(
     let earliest = ordered.first().map_or(0, |s| s.timestamp_ms);
     let latest = ordered.last().map_or(0, |s| s.timestamp_ms);
     if pin_ts < earliest || pin_ts > latest {
-        return (
-            BaselineSelection {
-                strategy: BaselineStrategy::Unavailable,
-                period_start_ms: None,
-                period_end_ms: None,
-                candidate_sample_count: 0,
-                selected_timestamp_ms: None,
-                selected_health: None,
-                rationale: format!(
-                    "Pinned baseline {pin_ts} ms falls outside retained history ({earliest} to {latest} ms)."
-                ),
-            },
-            None,
-        );
+        return unavailable_baseline(format!(
+            "Pinned baseline {pin_ts} ms falls outside retained history ({earliest} to {latest} ms)."
+        ));
+    }
+    let target_ts = ordered.get(target_idx).map(|s| s.timestamp_ms);
+    if let Some(t_ts) = target_ts
+        && pin_ts >= t_ts
+    {
+        return unavailable_baseline(format!(
+            "Pinned baseline {pin_ts} ms does not precede the selected target ({t_ts} ms)."
+        ));
     }
     let tolerance = cadence_ms.unwrap_or(1_000).saturating_mul(2).max(2_500);
     let chosen = ordered
@@ -1820,22 +1837,19 @@ fn select_pinned_baseline(
     if let Some(idx) = chosen
         && let Some(snap) = ordered.get(idx)
     {
+        if let Some(t_ts) = target_ts
+            && snap.timestamp_ms >= t_ts
+        {
+            return unavailable_baseline(format!(
+                "Nearest retained baseline sample ({} ms) does not precede the selected target ({t_ts} ms).",
+                snap.timestamp_ms
+            ));
+        }
         let dist = snap.timestamp_ms.abs_diff(pin_ts);
         if dist > tolerance {
-            return (
-                BaselineSelection {
-                    strategy: BaselineStrategy::Unavailable,
-                    period_start_ms: None,
-                    period_end_ms: None,
-                    candidate_sample_count: 0,
-                    selected_timestamp_ms: None,
-                    selected_health: None,
-                    rationale: format!(
-                        "Pinned baseline {pin_ts} ms fell inside a sampling outage ({dist} ms from nearest retained sample)."
-                    ),
-                },
-                None,
-            );
+            return unavailable_baseline(format!(
+                "Pinned baseline {pin_ts} ms fell inside a sampling outage ({dist} ms from nearest retained sample)."
+            ));
         }
         let health = evaluate(snap, requested_lens).health;
         return (
@@ -1854,18 +1868,9 @@ fn select_pinned_baseline(
             Some(idx),
         );
     }
-    (
-        BaselineSelection {
-            strategy: BaselineStrategy::Unavailable,
-            period_start_ms: None,
-            period_end_ms: None,
-            candidate_sample_count: 0,
-            selected_timestamp_ms: None,
-            selected_health: None,
-            rationale: String::from("Pinned baseline reading could not be resolved."),
-        },
-        None,
-    )
+    unavailable_baseline(String::from(
+        "Pinned baseline reading could not be resolved.",
+    ))
 }
 
 fn select_preceding_healthy_baseline(
@@ -2121,6 +2126,28 @@ fn complete_host_total_power(
     }
 }
 
+fn redacted_anomaly_detail(snap: &SystemSnapshot, anomaly: &crate::lens::Anomaly) -> String {
+    if anomaly.title.starts_with("Network") {
+        // Omit OS interface names (such as Linux MAC-derived `enx...`) from exported reports.
+        let detail = snap
+            .network
+            .evidence
+            .as_ref()
+            .filter(|e| e.health != HealthState::Healthy)
+            .map_or_else(
+                || {
+                    format!(
+                        "{}/s drops, {}/s errors (packet denominator unavailable)",
+                        snap.network.drops_per_sec, snap.network.errs_per_sec
+                    )
+                },
+                crate::network::NetworkEvidence::redacted_detail,
+            );
+        return sanitize_inline_text(&detail, 180);
+    }
+    sanitize_inline_text(&anomaly.detail, 180)
+}
+
 fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> IncidentMeasurements {
     let gpu = extract_gpu_summary(snap);
     let complete_total_power = complete_host_total_power(snap, &gpu);
@@ -2137,7 +2164,7 @@ fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> Incident
         anomaly_detail: eval
             .anomaly
             .as_ref()
-            .map(|a| sanitize_inline_text(&a.detail, 180)),
+            .map(|a| redacted_anomaly_detail(snap, a)),
         cpu_total: MeasuredValue::new(f64::from(snap.cpu.total_pct.value()), "%"),
         cpu_run_queue: MeasuredValue::new(f64::from(snap.cpu.run_queue_len), "count"),
         cpu_psi_some10: psi_some_pct(snap.cpu.psi),
@@ -3210,6 +3237,22 @@ fn detect_contradictions(
     out
 }
 
+fn append_custom_threshold_uncertainty(
+    custom_thresholds_active: bool,
+    out: &mut Vec<UncertaintyNote>,
+) {
+    if !custom_thresholds_active {
+        return;
+    }
+    out.push(UncertaintyNote {
+        code: String::from("custom_lens_preset_thresholds"),
+        summary: String::from("Health evaluated with built-in preset thresholds"),
+        detail: String::from(
+            "The active client lens had custom warning thresholds; this report recalculated health using built-in preset thresholds for reproducibility and privacy.",
+        ),
+    });
+}
+
 fn collect_uncertainties(
     coverage: &HistoryCoverage,
     baseline: &BaselineSelection,
@@ -3459,6 +3502,7 @@ fn assemble_populated_report(
     if let Some(note) = missing_target_note {
         uncertainties.push(note);
     }
+    append_custom_threshold_uncertainty(options.custom_thresholds_active, &mut uncertainties);
     let provenance = build_provenance(&options, cadence_ms, history_capacity, ordered.len());
 
     IncidentReport {

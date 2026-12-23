@@ -1077,6 +1077,11 @@ impl BaroGuiView {
     }
 
     pub(crate) fn open_report_modal(&mut self) {
+        if self.settings.open || self.manager.open {
+            return;
+        }
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
         self.state.open_report_preview();
         self.report_scroll = ScrollHandle::new();
     }
@@ -4585,6 +4590,8 @@ impl BaroGuiView {
         if self.manager.open || self.settings.open {
             return;
         }
+        self.close_palette_view();
+        self.close_report_modal();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         if self.settings.open() {
@@ -5275,6 +5282,7 @@ impl BaroGuiView {
         if self.manager.open || self.settings.open {
             return;
         }
+        self.close_report_modal();
         self.state.dismiss_panel();
         self.close_palette_view();
         self.prefs_ui.open = true;

@@ -106,6 +106,7 @@ pub fn run_report_export(
             source_history_capacity_frames: collected.source_capacity_hint,
             advertised_cadence_ms: collected.cadence_hint,
             replay_hint: None,
+            custom_thresholds_active: false,
         },
     )?;
 

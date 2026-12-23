@@ -247,6 +247,23 @@ impl LensBook {
         }
     }
 
+    /// Whether evaluating the visible lens slot can apply non-default warning thresholds.
+    #[must_use]
+    pub fn uses_custom_thresholds(&self, index: usize) -> bool {
+        if index == 0 {
+            false
+        } else if index == 1 && !self.0.hide_auto {
+            self.auto_candidates().any(|(_, p)| {
+                p.memory_warning != MEMORY_WARNING || p.cpu_psi_warning != CPU_PSI_WARNING
+            })
+        } else {
+            self.profiles().any(|(i, p)| {
+                i == index
+                    && (p.memory_warning != MEMORY_WARNING || p.cpu_psi_warning != CPU_PSI_WARNING)
+            })
+        }
+    }
+
     #[must_use]
     pub fn preferred(&self, host: &str) -> usize {
         self.0

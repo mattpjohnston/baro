@@ -35,6 +35,7 @@ impl BaroGuiView {
             return;
         }
         self.close_palette_view();
+        self.close_report_modal();
         self.state.dismiss_panel();
         self.prefs_ui.open = false;
         self.manager.open();

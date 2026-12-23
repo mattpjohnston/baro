@@ -83,6 +83,7 @@ const CANONICAL_UNCERTAINTY_CODES: &[&str] = &[
     "task_markers_evicted",
     "task_markers_lower_priority_dropped",
     "task_markers_stale_source",
+    "custom_lens_preset_thresholds",
 ];
 
 const SENSITIVE_KEYWORDS: &[&str] = &[

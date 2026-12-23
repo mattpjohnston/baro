@@ -2537,3 +2537,104 @@ fn prerelease_baro_versions_validate_while_tampered_headers_fail_closed() {
         );
     }
 }
+
+#[test]
+fn network_incident_report_redacts_mac_derived_interface_names_and_rejects_non_preceding_pins() {
+    use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkEvidence};
+    use baro_core::report::BaselineStrategy;
+    use baro_core::types::{HealthState, Millis};
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut frames = sim.preseed_history(12);
+    let last = frames.last_mut().expect("last frame");
+    let target_ts = last.timestamp_ms;
+    last.network.drops_per_sec = 42;
+    last.network.errs_per_sec = 5;
+    last.network.evidence = Some(NetworkEvidence {
+        interval: InterfaceInterval {
+            interface: String::from("enx001122aabbcc"),
+            kind: InterfaceKind::Ethernet,
+            direction: Direction::Receive,
+            drops: 42,
+            errors: 5,
+            packets: 400,
+        },
+        interval_ms: 1_000,
+        age_ms: 0,
+        sustained_ms: 5_000,
+        health: HealthState::Pressured,
+        recovering: false,
+    });
+    // Force network anomaly to win over other subsystems.
+    last.cpu.total_pct = Percent::new(10.0);
+    last.cpu.psi = None;
+    last.cpu.irq_psi = None;
+    last.memory.used_pct = Percent::new(25.0);
+    last.memory.pressure_pct = Percent::new(5.0);
+    last.memory.psi = None;
+    last.storage.busy_pct = Percent::new(5.0);
+    last.storage.await_ms = Millis::new(1.0);
+    last.storage.psi = None;
+    last.gpus.clear();
+
+    let report = IncidentReport::from_snapshots(
+        &frames,
+        None,
+        ReportBuildOptions {
+            target_ms: Some(target_ts),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("network report");
+    let json = report.to_json_pretty().expect("json");
+    let summary = report.render_text_summary();
+    assert!(
+        !json.contains("enx001122aabbcc"),
+        "MAC-derived interface name leaked into JSON:\n{json}"
+    );
+    assert!(
+        !summary.contains("enx001122aabbcc"),
+        "MAC-derived interface name leaked into summary:\n{summary}"
+    );
+    assert!(
+        report
+            .target_measurements
+            .as_ref()
+            .and_then(|m| m.anomaly_detail.as_deref())
+            .is_some_and(|d| d.starts_with("Network Rx")),
+        "expected redacted network diagnostic detail: {:?}",
+        report.target_measurements
+    );
+    assert_eq!(
+        IncidentReport::from_json_str(&json).expect("reopen network report"),
+        report
+    );
+
+    // Non-preceding explicit pins (pin > target and pin == target) must yield Unavailable + no deltas.
+    let earlier_ts = frames.get(5).expect("earlier").timestamp_ms;
+    let later_ts = frames.get(9).expect("later").timestamp_ms;
+    for (pin_ts, tgt_ts) in [(later_ts, earlier_ts), (earlier_ts, earlier_ts)] {
+        let non_preceding = IncidentReport::from_snapshots(
+            &frames,
+            None,
+            ReportBuildOptions {
+                baseline_ms: Some(pin_ts),
+                target_ms: Some(tgt_ts),
+                ..ReportBuildOptions::default()
+            },
+        )
+        .expect("non-preceding pin report");
+        assert_eq!(
+            non_preceding.baseline.strategy,
+            BaselineStrategy::Unavailable
+        );
+        assert_eq!(non_preceding.baseline.selected_timestamp_ms, None);
+        assert!(non_preceding.baseline_measurements.is_none());
+        assert!(
+            non_preceding
+                .deltas
+                .iter()
+                .all(|d| d.baseline.is_none() && d.delta.is_none())
+        );
+    }
+}

@@ -830,14 +830,20 @@ impl AppState {
             .unwrap_or(self.report_source_kind);
         let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
         let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
+        let baseline_ms = self.pinned_baseline().map(|pin| pin.timestamp_ms);
+        let target_ms = self
+            .scrub_timestamp_ms()
+            .or_else(|| baseline_ms.and_then(|_| self.active_snapshot().map(|s| s.timestamp_ms)));
         let options = ReportBuildOptions {
             host_alias,
             requested_lens: self.lenses.base_lens(self.lens),
-            target_ms: self.scrub_timestamp_ms(),
+            target_ms,
+            baseline_ms,
             source_kind,
             history_capacity_frames: self.history.capacity(),
             source_history_capacity_frames,
             advertised_cadence_ms,
+            custom_thresholds_active: self.lenses.uses_custom_thresholds(self.lens),
             ..ReportBuildOptions::default()
         };
         match IncidentReport::from_history(&self.history, Some(&self.markers), options) {

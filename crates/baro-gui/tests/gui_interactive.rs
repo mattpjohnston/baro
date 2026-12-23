@@ -2975,3 +2975,116 @@ fn gui_offline_session_survives_close_and_failed_reopen_and_live_refresh_keeps_t
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn report_modal_closes_before_settings_manage_and_information_panels() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+
+    // Ctrl+, must close the report modal so Settings is visibly on top (never hidden underneath).
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.debug_bounds("baro-settings-dialog").is_some());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Ctrl+Shift+M must also close the report modal before opening Manage.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.simulate_keystrokes("ctrl-shift-m");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Native Help menu action (AboutBaro) must also close the report modal cleanly.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.dispatch_action(baro_gui::actions::AboutBaro);
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.read_entity(&view, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Command Palette About action must also close the report modal cleanly.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.simulate_keystrokes("ctrl-k a b o u t enter");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.read_entity(&view, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    cleanup_window(vcx);
+}
+
+#[test]
+fn gui_report_preserves_pinned_baseline_in_scrubbed_and_live_modes_and_custom_thresholds() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::Agents);
+    custom.name = String::from("Strict memory");
+    custom.memory_warning = 5;
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("custom lens book");
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None)
+        .with_lenses(book);
+    preseed_demo_multi(&mut state, &mut sims, 40);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: Instant::now(),
+    };
+    let (view, mut vcx) = open_window_with_state(state, source, size(px(1280.0), px(820.0)))
+        .expect("custom lens report view");
+
+    // Select custom lens slot 1 ("Strict memory"), scrub back, pin baseline, advance target, and open Report.
+    vcx.simulate_keystrokes("2 [ [ [ p ] r");
+    vcx.run_until_parked();
+    let (pinned_ts, report) = vcx.read_entity(&view, |v, _| {
+        (v.state.pinned_time(), v.state.report_preview().cloned())
+    });
+    let report = report.expect("report preview open");
+    assert_eq!(report.requested_range.pinned_baseline_ms, pinned_ts);
+    assert_eq!(report.baseline.selected_timestamp_ms, pinned_ts);
+    assert!(
+        report
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "custom_lens_preset_thresholds"),
+        "expected custom threshold disclosure in GUI report: {:?}",
+        report.uncertainties
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Returning to live clears the pinned baseline so the next report returns to default live targeting.
+    vcx.simulate_keystrokes("space r");
+    vcx.run_until_parked();
+    let live_report = vcx
+        .read_entity(&view, |v, _| v.state.report_preview().cloned())
+        .expect("live gui report");
+    assert_eq!(live_report.requested_range.pinned_baseline_ms, None);
+    assert_eq!(live_report.requested_range.target_ms, None);
+    cleanup_window(vcx);
+}

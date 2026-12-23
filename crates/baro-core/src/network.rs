@@ -88,6 +88,16 @@ pub struct NetworkEvidence {
 impl NetworkEvidence {
     #[must_use]
     pub fn detail(&self) -> String {
+        self.format_detail(&self.interval.interface)
+    }
+
+    /// Privacy-safe network diagnostic text omitting the raw OS interface name (which can embed a MAC address).
+    #[must_use]
+    pub fn redacted_detail(&self) -> String {
+        self.format_detail("Network")
+    }
+
+    fn format_detail(&self, subject: &str) -> String {
         let interval = &self.interval;
         let pct = interval.affected_pct().map_or_else(
             || String::from("ratio unavailable"),
@@ -95,7 +105,7 @@ impl NetworkEvidence {
         );
         format!(
             "{} {} {} {}{}, {} link, {} drops, {} errors / {} packets in {:.1}s",
-            interval.interface,
+            subject,
             interval.direction.label(),
             pct,
             if self.recovering {

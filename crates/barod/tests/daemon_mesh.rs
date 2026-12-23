@@ -52,20 +52,31 @@ fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::er
         tick_ms: 100,
     }]);
     let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last_provenance = None;
     let last_sample = loop {
-        if let Some(ts) = manager
-            .drain_updates()
-            .into_iter()
-            .find_map(|update| match update {
-                PeerUpdate::Tick { snapshot, .. } => Some(snapshot.timestamp_ms),
-                _ => None,
-            })
-        {
+        let mut found = None;
+        for update in manager.drain_updates() {
+            match update {
+                PeerUpdate::Provenance { source_kind, .. } => {
+                    last_provenance = Some(source_kind);
+                }
+                PeerUpdate::Tick { snapshot, .. } => {
+                    found = Some(snapshot.timestamp_ms);
+                }
+                _ => {}
+            }
+        }
+        if let Some(ts) = found {
             break ts;
         }
         assert!(Instant::now() < deadline, "missing local telemetry");
         std::thread::sleep(Duration::from_millis(20));
     };
+    assert_eq!(
+        last_provenance,
+        Some(baro_core::report::ReplaySourceKind::LocalCollector),
+        "fallback collection must establish LocalCollector provenance"
+    );
 
     let mut collector = SimCollector::with_scenario(7, SimScenario::MlDataloader);
     let mut frame = collector.collect()?;
@@ -85,6 +96,9 @@ fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::er
     while Instant::now() < deadline && !live {
         for update in manager.drain_updates() {
             match update {
+                PeerUpdate::Provenance { source_kind, .. } => {
+                    last_provenance = Some(source_kind);
+                }
                 PeerUpdate::Backfill { frames, .. } => {
                     assert!(
                         frames.is_empty(),
@@ -113,6 +127,19 @@ fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::er
     listener.join().map_err(|_| "listener thread panicked")?;
     assert!(backfilled, "client never subscribed to the daemon");
     assert!(live, "missing live telemetry after handover");
+    if disconnect_before_tick {
+        assert_eq!(
+            last_provenance,
+            Some(baro_core::report::ReplaySourceKind::LocalCollector),
+            "aborted handover before first daemon tick must keep LocalCollector provenance"
+        );
+    } else {
+        assert_eq!(
+            last_provenance,
+            Some(baro_core::report::ReplaySourceKind::LiveDaemon),
+            "completed daemon handover must switch provenance to LiveDaemon"
+        );
+    }
     Ok(())
 }
 
@@ -988,11 +1015,9 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     std::fs::write(&pid_zero_file, "0\n").expect("write pid 0");
     let zero_listener = UnixListener::bind(&pid_zero_sock).expect("bind silent listener");
     let zero_accept = std::thread::spawn(move || {
-        use std::io::Read;
-
         if let Ok((mut peer, _addr)) = zero_listener.accept() {
-            let mut buf = [0_u8; 64];
-            let _ = peer.read(&mut buf);
+            // Drain the complete shutdown frame before closing so the client never hits a mid-write EPIPE.
+            let _ = read_frame_bounded::<_, ClientRequest>(&mut peer, Duration::from_secs(2), None);
         }
     });
     let zero_err = stop_local_daemon(&pid_zero_sock).expect_err("pid 0 rejected");

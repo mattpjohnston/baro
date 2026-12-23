@@ -1767,18 +1767,25 @@ fn stream_endpoint(
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
 
-    if ctx
-        .tx
-        .send(PeerUpdate::Provenance {
-            host_idx: ctx.host_idx,
-            source_kind: ReplaySourceKind::LiveDaemon,
-            history_capacity: Some(history_capacity),
-            tick_ms: Some(tick_ms),
-        })
-        .is_err()
-    {
-        return StreamOutcome::ChannelClosed;
-    }
+    let pending_provenance = if collector.is_some() && batch.is_empty() {
+        // Defer LiveDaemon provenance during fallback handover until the daemon delivers a live tick,
+        // so a daemon that disconnects before sampling leaves LocalCollector provenance intact.
+        Some((history_capacity, tick_ms))
+    } else {
+        if ctx
+            .tx
+            .send(PeerUpdate::Provenance {
+                host_idx: ctx.host_idx,
+                source_kind: ReplaySourceKind::LiveDaemon,
+                history_capacity: Some(history_capacity),
+                tick_ms: Some(tick_ms),
+            })
+            .is_err()
+        {
+            return StreamOutcome::ChannelClosed;
+        }
+        None
+    };
     if ctx
         .tx
         .send(PeerUpdate::Backfill {
@@ -1801,6 +1808,7 @@ fn stream_endpoint(
         last_seen_ts,
         tick_ms,
         collector,
+        pending_provenance,
     )
 }
 
@@ -1856,6 +1864,8 @@ fn live_idle_timeout_for(tick_ms: u64) -> Duration {
     )
 }
 
+// REASON(2026-12-23): Live streaming keeps handover state explicit without introducing an extra wrapper struct.
+#[allow(clippy::too_many_arguments)]
 fn stream_live_ticks(
     ctx: &StreamCtx<'_>,
     stream: &mut BarodStream,
@@ -1864,6 +1874,7 @@ fn stream_live_ticks(
     last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
     collector: &mut Option<NativeCollector>,
+    mut pending_provenance: Option<(usize, u64)>,
 ) -> StreamOutcome {
     let live_idle_timeout = live_idle_timeout_for(tick_ms);
     while !ctx.shutdown.load(Ordering::Acquire) {
@@ -1888,6 +1899,19 @@ fn stream_live_ticks(
                 // An empty backfill alone does not establish that the daemon is sampling.
                 *collector = None;
                 *last_seen_ts = Some(snap.timestamp_ms);
+                if let Some((history_capacity, daemon_tick_ms)) = pending_provenance.take()
+                    && ctx
+                        .tx
+                        .send(PeerUpdate::Provenance {
+                            host_idx: ctx.host_idx,
+                            source_kind: ReplaySourceKind::LiveDaemon,
+                            history_capacity: Some(history_capacity),
+                            tick_ms: Some(daemon_tick_ms),
+                        })
+                        .is_err()
+                {
+                    return StreamOutcome::ChannelClosed;
+                }
                 if ctx
                     .tx
                     .send(PeerUpdate::Tick {

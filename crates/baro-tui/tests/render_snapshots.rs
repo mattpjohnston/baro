@@ -1617,3 +1617,80 @@ fn tui_report_preview_heading_row_never_jumps_during_live_anomalies() {
         );
     }
 }
+
+#[test]
+fn tui_report_preserves_pinned_baseline_and_discloses_custom_lens_thresholds() {
+    use baro_core::collector::Collector as _;
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(40);
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::Agents);
+    custom.name = String::from("Strict memory");
+    custom.memory_warning = 5;
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("custom lens book");
+    let mut state =
+        AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark)).with_lenses(book);
+
+    // Select custom lens slot 1 ("Strict memory"), scrub back, pin baseline, step forward, and open Report.
+    state.handle_key(key_press(KeyCode::Char('2')));
+    state.handle_key(key_press(KeyCode::Char('[')));
+    state.handle_key(key_press(KeyCode::Char('[')));
+    state.handle_key(key_press(KeyCode::Char('p')));
+    let pinned_ts = state
+        .pinned_baseline()
+        .map(|pin| pin.timestamp_ms)
+        .expect("pinned baseline");
+    state.handle_key(key_press(KeyCode::Char(']')));
+    state.handle_key(key_press(KeyCode::Char('r')));
+
+    assert_eq!(state.input_mode, InputMode::ReportPreview);
+    let report = state.report_preview.as_ref().expect("report preview");
+    assert_eq!(report.requested_range.pinned_baseline_ms, Some(pinned_ts));
+    assert_eq!(report.baseline.selected_timestamp_ms, Some(pinned_ts));
+    assert!(
+        report
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "custom_lens_preset_thresholds"),
+        "expected custom threshold disclosure in TUI report: {:?}",
+        report.uncertainties
+    );
+
+    // Live playback with a pinned baseline must target the active live sample (never an earlier historical spike).
+    state.handle_key(key_press(KeyCode::Esc));
+    state.handle_key(key_press(KeyCode::Char('l')));
+    state.handle_key(key_press(KeyCode::Char('p')));
+    let live_pin_ts = state
+        .pinned_baseline()
+        .map(|pin| pin.timestamp_ms)
+        .expect("live pinned baseline");
+    let next_live = sim.collect().expect("next live sample");
+    let next_live_ts = next_live.timestamp_ms;
+    assert!(next_live_ts > live_pin_ts);
+    state.push_snapshot(next_live);
+    state.handle_key(key_press(KeyCode::Char('r')));
+    let live_report = state.report_preview.as_ref().expect("live report preview");
+    assert_eq!(live_report.requested_range.target_ms, Some(next_live_ts));
+    assert_eq!(
+        live_report.requested_range.pinned_baseline_ms,
+        Some(live_pin_ts)
+    );
+    assert_eq!(
+        live_report.baseline.selected_timestamp_ms,
+        Some(live_pin_ts)
+    );
+    assert_eq!(
+        live_report
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(next_live_ts)
+    );
+}
