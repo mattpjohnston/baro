@@ -88,7 +88,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              packaging/*|scripts/package|scripts/package-notices|tests/test_package.py)
+              install.sh|install.ps1|packaging/*|scripts/package|scripts/package-notices|tests/test_package.py|tests/test_render_tap.py)
                 package=true
                 ;;
               *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
@@ -201,7 +201,7 @@ jobs:
       matrix:
         include:
           - label: Linux
-            os: ubuntu-latest
+            os: ubuntu-24.04
             arch: X64
             target: x86_64-unknown-linux-gnu
           - label: macOS
@@ -272,3 +272,139 @@ jobs:
           path: target/packages/${{ steps.package.outputs.name }}.*
           if-no-files-found: error
           compression-level: 0
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, cross-platform-check, native-packages]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: baro-v*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify checksums, build manifest, and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c ./*.sha256
+          LC_ALL=C sha256sum -- *.tar.gz *.dmg *.zip | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+          python3 ../packaging/homebrew/render-tap.py \
+            --version "${TAG#v}" \
+            --tag "$TAG" \
+            --checksums SHA256SUMS.txt \
+            --manifest-out release-manifest.json
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber ./*
+          else
+            prerelease_flag=()
+            if [[ "$TAG" == *-* ]]; then
+              prerelease_flag=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --verify-tag \
+              --title "Baro ${TAG#v}" \
+              --notes-file ../packaging/RELEASE.md \
+              "${prerelease_flag[@]}" \
+              ./*
+          fi
+
+  homebrew-tap:
+    name: Update Homebrew Tap
+    needs: [publish-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: baro-homebrew-tap-update
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Homebrew tap token availability
+        id: check_token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping homebrew-tap update (HOMEBREW_TAP_TOKEN not set)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout homebrew-tap
+        if: steps.check_token.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: mattpjohnston/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap-repo
+      - name: Render and push Cask and Formula to homebrew-tap
+        if: steps.check_token.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          should_update="$(python3 - "$TAG" tap-repo/Casks/baro.rb <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          tag = sys.argv[1].removeprefix("v")
+          cask = Path(sys.argv[2])
+          if not cask.is_file():
+              print("true")
+              sys.exit(0)
+          match = re.search(r'^\s*version\s+"([^"]+)"', cask.read_text(encoding="utf-8"), re.M)
+          if not match:
+              print("true")
+              sys.exit(0)
+          current = match.group(1)
+
+          def parse(v: str):
+              core, _, pre = v.partition("-")
+              nums = tuple(int(p) for p in core.split("."))
+              # Stable sorts above any prerelease of the same core version.
+              pre_key = (1, ()) if not pre else (0, tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split(".")))
+              return (nums, pre_key)
+
+          cur_is_stable = "-" not in current
+          new_is_stable = "-" not in tag
+          if cur_is_stable and not new_is_stable:
+              print("false")
+          elif parse(tag) < parse(current):
+              print("false")
+          else:
+              print("true")
+          PY
+          )"
+          if [ "$should_update" != "true" ]; then
+            echo "Skipping homebrew-tap update for ${TAG} (existing tap version is newer or stable)"
+            exit 0
+          fi
+          mkdir -p tap-stage/out
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS.txt --dir tap-stage
+          python3 packaging/homebrew/render-tap.py \
+            --version "${TAG#v}" \
+            --tag "$TAG" \
+            --checksums tap-stage/SHA256SUMS.txt \
+            --tap-out-dir tap-stage/out
+          mkdir -p tap-repo/Casks tap-repo/Formula
+          cp tap-stage/out/Casks/baro.rb tap-repo/Casks/baro.rb
+          cp tap-stage/out/Formula/baro.rb tap-repo/Formula/baro.rb
+          cd tap-repo
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Casks/baro.rb Formula/baro.rb
+            git commit -m "Update baro to ${TAG}"
+            git push -u origin HEAD
+          else
+            echo "homebrew-tap already up to date for ${TAG}"
+          fi

@@ -296,7 +296,9 @@ Baro records machine and workload evidence. A workload can stand alone. Optional
 
 ### Distribution and upgrade design
 
-For the beta, evaluate RPM, DEB and AppImage, Homebrew Cask and WinGet. Provide repeatable `install.sh` and `install.ps1` installers. Test service integration with systemd, launchd and Windows services, including local and SSH daemon installation and updates from the GUI, TUI and CLI.
+All native projects share one distribution contract. Tagged releases run `publish-release` in CI after all platform checks pass, emit sorted `SHA256SUMS.txt` and `release-manifest.json`, and update `mattpjohnston/homebrew-tap` automatically when `HOMEBREW_TAP_TOKEN` is configured. Linux release builds target `ubuntu-24.04` (`GLIBC_2.39` ceiling) instead of `ubuntu-latest` so binaries run on Ubuntu 24.04+, Debian 13+, Fedora 40+, and Arch without relying on the deprecated `ubuntu-22.04` runner.
+
+`install.sh` (Linux and macOS) and `install.ps1` (Windows) verify SHA-256 digests before installing. The macOS DMG includes an `/Applications` drag-and-drop symlink. For Beta 1, add native Linux desktop bundles (AppImage, DEB, RPM), Apple Developer ID signing and notarization for `Baro.app` and the DMG, and Microsoft Trusted Signing plus an MSI installer and WinGet manifest on Windows. Test service integration with systemd, launchd, and Windows services, including local and SSH daemon installation and updates from the GUI, TUI, and CLI.
 
 For stable distribution, verify Ed25519 manifests and SHA-256 artifact digests before installation. Evaluate Sparkle on macOS and atomic replacement on Linux and Windows. Recheck remote permissions and supported operations after reconnecting to a different daemon version. Test compatible `Hello` protocol ranges, private history checkpoints (0600 on Unix) and a rolling upgrade with an older daemon. Exercise the snapshot → preview → stable path in staging from the GUI, TUI and CLI. Include a remote daemon update, interrupted transfer and rollback. Confirm the administering machine and unrelated peers stay unchanged.
 

@@ -34,6 +34,7 @@ echo "[2/$TOTAL_STEPS] Architecture checks and regression tests"
 ./scripts/check-arch
 python3 -B tests/test_check_arch.py
 python3 -B tests/test_package.py
+python3 -B tests/test_render_tap.py
 
 echo "[3/$TOTAL_STEPS] cargo clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings

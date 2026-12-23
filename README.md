@@ -12,6 +12,42 @@ A busy machine can still be healthy. Baro shows utilization, waiting and errors 
 
 Local and remote machines share the same workspace. Background telemetry and historical backfill let you switch hosts and investigate past spikes, subject to the available history on each peer.
 
+## Install
+
+Choose Homebrew, a checksum-verified installer script, or a manual archive from [GitHub Releases](https://github.com/mattpjohnston/baro/releases).
+
+### Homebrew (macOS Apple Silicon and Linux x86-64)
+
+```sh
+brew tap mattpjohnston/tap
+brew install --cask mattpjohnston/tap/baro   # macOS desktop app plus baro and barod
+brew install mattpjohnston/tap/baro          # Linux x86-64 binaries
+```
+
+Until Apple Developer ID signing lands, clear quarantine once on macOS before opening Baro from Finder.
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Baro.app
+```
+
+### Installer scripts
+
+Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `barod`, and the desktop app):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh | sh
+```
+
+Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon.
+
+Windows 11 x64 (verifies SHA-256, installs to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut):
+
+```powershell
+irm https://raw.githubusercontent.com/mattpjohnston/baro/main/install.ps1 | iex
+```
+
+Windows builds are currently unsigned, so SmartScreen may warn on first run.
+
 ## Release status
 
 Baro is in development. The [first downloadable alpha](https://github.com/mattpjohnston/baro/milestone/5) targets local monitoring on Linux, macOS and Windows. Each package should let someone use the desktop, terminal or command line independently. See the [release plan](PLAN.md#3-release-roadmap) for what still needs verification.
