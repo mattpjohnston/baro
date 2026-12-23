@@ -2311,6 +2311,11 @@ fn round15_credential_label_variants_blocked_on_build_and_reopen() {
         "{\"DBPassWord\":\"samplevalue\"}",
         "{\"APISecret\":\"samplevalue\"}",
         "{\"clientSecret\":\"samplevalue\"}",
+        "{\"signingKey\":\"samplevalue\"}",
+        "{\"signing_key\":\"samplevalue\"}",
+        "X-Auth-Key: samplevalue",
+        "Password (prod): samplevalue",
+        "API key (prod): samplevalue",
         "{\"API Key\":\"samplevalue\"}",
         "API key: demo-1234",
         "**Password**: samplevalue",
@@ -2340,30 +2345,46 @@ fn round15_credential_label_variants_blocked_on_build_and_reopen() {
             .with_summary(MarkerText::new(*sum).expect("sum"), true),
         );
     }
-    let _ = cred_store.ingest(
-        TaskMarker::new(
-            MarkerProducer::new("bench").expect("p"),
-            MarkerScope::new("ok").expect("s"),
-            TaskId::new("cid-ok").expect("id"),
-            MarkerKind::Finish,
-            13_000,
-        )
-        .with_summary(MarkerText::new("clean stage -3% delta").expect("ok"), true),
-    );
+    let benign_ml = [
+        "clean stage -3% delta",
+        "tokenizer: ready",
+        "tokenization: done",
+        "tokens: 1024",
+    ];
+    for (idx, ok_sum) in benign_ml.iter().enumerate() {
+        let _ = cred_store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new("bench").expect("p"),
+                MarkerScope::new(format!("ok-{idx}")).expect("s"),
+                TaskId::new(format!("cid-ok-{idx}")).expect("id"),
+                MarkerKind::Finish,
+                14_000 + u64::try_from(idx).unwrap_or(0) * 100,
+            )
+            .with_summary(MarkerText::new(*ok_sum).expect("ok"), true),
+        );
+    }
     let crep = IncidentReport::from_snapshots(
         &[
             build_healthy_snap(10_000, 10.0, 20.0),
-            build_healthy_snap(13_500, 12.0, 22.0),
+            build_healthy_snap(15_000, 12.0, 22.0),
         ],
         Some(&cred_store),
-        ReportBuildOptions::default(),
+        ReportBuildOptions {
+            host_alias: HostAlias::new("tokenizer-1").expect("benign ML host alias"),
+            ..ReportBuildOptions::default()
+        },
     )
     .expect("cred rep");
     for m in crep.task_markers.markers.iter().take(creds.len()) {
         assert!(m.approved_summary.is_none(), "expected redacted: {m:?}");
     }
     let cjson = crep.to_json_pretty().expect("cjson");
-    assert!(cjson.contains("clean stage -3% delta"));
+    for ok_sum in benign_ml {
+        assert!(cjson.contains(ok_sum), "benign ML summary `{ok_sum}` lost");
+    }
+    // Clean report with benign ML host alias & summaries must round-trip offline cleanly.
+    let reopened_ok = IncidentReport::from_json_str(&cjson).expect("benign ML report must reopen");
+    assert_eq!(reopened_ok.host_alias.as_str(), "tokenizer-1");
     for forbidden in creds {
         let mut tampered: serde_json::Value = serde_json::from_str(&cjson).expect("valid json");
         let last_idx = crep.task_markers.markers.len().saturating_sub(1);

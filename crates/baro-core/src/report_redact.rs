@@ -357,6 +357,24 @@ fn camel_to_snake_lower(raw: &str) -> String {
     out
 }
 
+const SENSITIVE_KEY_PREFIXES: &[&str] = &[
+    "api",
+    "auth",
+    "secret",
+    "private",
+    "access",
+    "session",
+    "client",
+    "signing",
+    "master",
+    "encryption",
+];
+
+fn is_sensitive_key_pair(left_lower: &str, right_lower: &str) -> bool {
+    (right_lower == "key" && SENSITIVE_KEY_PREFIXES.contains(&left_lower))
+        || SENSITIVE_KEYWORDS.contains(&format!("{left_lower}_{right_lower}").as_str())
+}
+
 fn is_normalized_sensitive_key(normalized: &str) -> bool {
     if SENSITIVE_KEYWORDS.contains(&normalized) || is_keyword_plus_digits(normalized) {
         return true;
@@ -371,27 +389,32 @@ fn is_normalized_sensitive_key(normalized: &str) -> bool {
     parts.windows(2).any(|pair| {
         pair.first()
             .zip(pair.get(1))
-            .is_some_and(|(&a, &b)| SENSITIVE_KEYWORDS.contains(&format!("{a}_{b}").as_str()))
+            .is_some_and(|(&a, &b)| is_sensitive_key_pair(a, b))
     })
 }
 
-const UNAMBIGUOUS_SECRET_STEMS: &[&str] = &[
+const UNAMBIGUOUS_SECRET_SUFFIXES: &[&str] = &[
     "password",
     "passwd",
     "secret",
     "token",
     "apikey",
+    "authkey",
+    "signingkey",
+    "privatekey",
+    "masterkey",
+    "encryptionkey",
     "bearer",
     "cookie",
     "authorization",
     "credential",
-    "privatekey",
 ];
 
 fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
-    // Check plain case-insensitive normalization (preserving `PassWord` -> `password`),
-    // camelCase/acronym normalization (`DBPassword` -> `db_password`, `APISecret` -> `api_secret`),
-    // and compact alphanumeric secret stems (`DBPassWord` -> `dbpassword`).
+    // Check plain case-insensitive normalization (`PassWord` -> `password`),
+    // camelCase/acronym normalization (`DBPassword` -> `db_password`, `signingKey` -> `signing_key`),
+    // and compact alphanumeric secret suffixes (`DBPassWord` -> `dbpassword`) without matching
+    // benign ML terms like `tokenizer`, `tokenization`, or `tokens`.
     let plain: String = raw_part
         .chars()
         .map(|c| {
@@ -414,9 +437,10 @@ fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    UNAMBIGUOUS_SECRET_STEMS
+    let compact_alpha = compact.trim_end_matches(|c: char| c.is_ascii_digit());
+    UNAMBIGUOUS_SECRET_SUFFIXES
         .iter()
-        .any(|stem| compact.contains(stem))
+        .any(|suffix| compact_alpha.ends_with(suffix))
 }
 
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
@@ -465,10 +489,22 @@ fn has_windows_drive_path(text: &str) -> bool {
     false
 }
 
+fn strip_trailing_qualifier(prefix: &str) -> &str {
+    let mut cur = prefix.trim_end();
+    if let Some(without_close) = cur.strip_suffix(')')
+        && let Some(open_idx) = without_close.rfind('(')
+        && let Some(before_paren) = without_close.get(..open_idx)
+        && !before_paren.trim().is_empty()
+    {
+        cur = before_paren.trim_end();
+    }
+    cur
+}
+
 /// Scans every `:` in `text` and inspects the immediately preceding 1- or 2-word key label
-/// across JSON/YAML quotes, Markdown emphasis/backticks, dotted/hyphenated keys, and spaces
-/// (e.g. `{"DBPassWord":"..."}`, `{"API Key":"..."}`, `API key: ...`, `**Password**: ...`,
-/// `` `auth.token`: ... ``, `db.password : ...`).
+/// across JSON/YAML quotes, Markdown emphasis/backticks, parenthesized qualifiers, dotted/hyphenated
+/// keys, and spaces (e.g. `{"DBPassWord":"..."}`, `{"API Key":"..."}`, `Password (prod): ...`,
+/// `**Password**: ...`, `` `auth.token`: ... ``, `db.password : ...`).
 fn has_sensitive_key_before_colon(text: &str) -> bool {
     for (colon_idx, ch) in text.char_indices() {
         if ch != ':' {
@@ -477,7 +513,8 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
         let Some(prefix) = text.get(..colon_idx) else {
             continue;
         };
-        let trimmed = prefix.trim_end_matches(|c: char| {
+        let without_qual = strip_trailing_qualifier(prefix);
+        let trimmed = without_qual.trim_end_matches(|c: char| {
             c.is_whitespace()
                 || matches!(
                     c,
@@ -529,24 +566,9 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
             return true;
         }
         if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
-            let pair_joined = format!("{prev}_{last}");
-            let last_lower = last.to_ascii_lowercase();
-            let prev_lower = prev.to_ascii_lowercase();
-            let sensitive_pair = is_normalized_sensitive_key(&pair_joined.to_ascii_lowercase())
-                || (last_lower == "key"
-                    && matches!(
-                        prev_lower.as_str(),
-                        "api"
-                            | "auth"
-                            | "secret"
-                            | "private"
-                            | "access"
-                            | "session"
-                            | "client"
-                            | "signing"
-                            | "master"
-                            | "encryption"
-                    ))
+            let last_lower = last.trim_matches('_').to_ascii_lowercase();
+            let prev_lower = prev.trim_matches('_').to_ascii_lowercase();
+            let sensitive_pair = is_sensitive_key_pair(&prev_lower, &last_lower)
                 || (last_lower == "id" && is_sensitive_keyword_or_id(prev));
             if sensitive_pair {
                 return true;
