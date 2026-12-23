@@ -583,6 +583,7 @@ NON_STRUCT_LIT_PATH_PREV = frozenset({
 NON_STRUCT_LIT_TAIL_IDENTS = EXPR_KEYWORDS | frozenset({
     'async', 'try', 'move', 'unsafe', 'const', 'true', 'false', 'crate', 'super', 'self',
 })
+EXPR_BLOCK_MODIFIERS = frozenset({'unsafe', 'const', 'async', 'move', 'try'})
 CLOSURE_PREV_TOKENS = frozenset({
     '(', ',', '=', '{', ';', '->', '=>', 'return', 'move', '[', ':', '..', '..=',
     '?', '&', '!', 'in', 'if', 'while', 'match', 'else', 'async',
@@ -1555,13 +1556,24 @@ def normalise_fn_tokens(
                 out.append(text)
             elif text == '{':
                 cur_depth = len(frame_stack)
-                if match_wait_depths and match_wait_depths[-1] == cur_depth:
+                is_expr_block_prefix = prev_text in EXPR_BLOCK_MODIFIERS
+                if (
+                    match_wait_depths
+                    and match_wait_depths[-1] == cur_depth
+                    and not is_expr_block_prefix
+                    and prev_text != 'match'
+                ):
                     match_wait_depths.pop()
                     env_stack.append(take_block_env_for_depth(cur_depth, include_deferred=False))
                     frame_stack.append(('match_block', True))
                     at_match_arm_start = True
                 else:
-                    in_cond_header = bool(cond_header_depths and cond_header_depths[-1] == cur_depth)
+                    in_cond_header = bool(
+                        cond_header_depths
+                        and cond_header_depths[-1] == cur_depth
+                        and not is_expr_block_prefix
+                        and prev_text not in ('if', 'while', 'in', '&&', '||', '=')
+                    )
                     if in_cond_header:
                         cond_header_depths.pop()
                     if is_struct_literal_brace(body_toks, bi, in_cond_header):

@@ -465,6 +465,44 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
+        # `match unsafe { ... } { ... }` and `if let Some(x) = unsafe { ... } { ... }` must not treat the unsafe block as the match/if body.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn match_unsafe_a(ptr: *const u32) -> u32 {
+    let val = match unsafe { read_slot(ptr) } {
+        Ok(a) => a,
+        Err(err) if err.code() == 0 => return 0,
+        Err(_) => return 1,
+    };
+    if let Some(x) = unsafe { check_slot(val) } {
+        return x.saturating_add(1);
+    }
+    0
+}
+""",
+                "crates/a/tests/two.rs": """fn match_unsafe_b(raw: *const u32) -> u32 {
+    let item = match unsafe { read_slot(raw) } {
+        Ok(found) => found,
+        Err(e) if e.code() == 0 => return 0,
+        Err(_) => return 1,
+    };
+    if let Some(out) = unsafe { check_slot(item) } {
+        return out.saturating_add(1);
+    }
+    0
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match unsafe and if-let unsafe preserve arm and condition bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn match_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn match_unsafe_a)",
+            ],
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:
