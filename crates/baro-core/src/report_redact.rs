@@ -371,7 +371,7 @@ const SENSITIVE_KEY_PREFIXES: &[&str] = &[
 ];
 
 fn is_sensitive_key_pair(left_lower: &str, right_lower: &str) -> bool {
-    (right_lower == "key" && SENSITIVE_KEY_PREFIXES.contains(&left_lower))
+    (matches!(right_lower, "key" | "keys") && SENSITIVE_KEY_PREFIXES.contains(&left_lower))
         || SENSITIVE_KEYWORDS.contains(&format!("{left_lower}_{right_lower}").as_str())
 }
 
@@ -516,7 +516,7 @@ fn is_label_wrapper_char(c: char) -> bool {
         )
 }
 
-fn strip_balanced_trailing_paren(s: &str) -> Option<&str> {
+fn split_balanced_trailing_paren(s: &str) -> Option<(&str, &str)> {
     if !s.ends_with(')') {
         return None;
     }
@@ -537,25 +537,43 @@ fn strip_balanced_trailing_paren(s: &str) -> Option<&str> {
     }
     let open_idx = matched_open?;
     let before = s.get(..open_idx)?.trim_end();
-    (!before.is_empty()).then_some(before)
+    let inside = s.get(open_idx + 1..s.len().saturating_sub(1))?.trim();
+    (!before.is_empty()).then_some((before, inside))
 }
 
-fn clean_colon_key_prefix(prefix: &str) -> &str {
-    let mut cur = prefix;
-    loop {
-        let trimmed = cur.trim_end_matches(is_label_wrapper_char);
-        if let Some(without_qual) = strip_balanced_trailing_paren(trimmed) {
-            cur = without_qual;
-            continue;
-        }
-        return trimmed.trim_end_matches(')');
+fn label_span_is_sensitive(span: &str) -> bool {
+    let mut words: Vec<&str> = span.split_whitespace().collect();
+    if words.last().is_some_and(|w| {
+        matches!(
+            w.trim_matches('_').to_ascii_lowercase().as_str(),
+            "value" | "values" | "val"
+        )
+    }) && words.len() >= 2
+    {
+        let _ = words.pop();
     }
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    if is_sensitive_keyword_or_id(last) {
+        return true;
+    }
+    if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
+        let last_clean = last.trim_matches('_').to_ascii_lowercase();
+        let prev_clean = prev.trim_matches('_').to_ascii_lowercase();
+        if is_sensitive_key_pair(&prev_clean, &last_clean)
+            || (last_clean == "id" && is_sensitive_keyword_or_id(prev))
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Scans every `:` in `text` and inspects the immediately preceding 1- or 2-word key label
-/// across JSON/YAML quotes, Markdown emphasis/backticks, balanced parenthesized qualifiers,
-/// dotted/hyphenated keys, and spaces (e.g. `{"DBPassWord":"..."}`, `{"API key (prod)":"..."}`,
-/// `**Password (prod)**: ...`, `Password (prod (EU)): ...`, `Secret value: ...`).
+/// Scans every `:` in `text` and inspects the immediately preceding label (and any stripped
+/// parenthesized qualifiers) across JSON/YAML quotes, Markdown emphasis/backticks, dotted/hyphenated
+/// keys, plural keys, and value-qualified labels while preserving telemetry prose like
+/// `Token count: 1024`, `User CPU: 30%`, and `Session duration: 20s`.
 fn has_sensitive_key_before_colon(text: &str) -> bool {
     for (colon_idx, ch) in text.char_indices() {
         if ch != ':' {
@@ -564,11 +582,23 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
         let Some(prefix) = text.get(..colon_idx) else {
             continue;
         };
-        let trimmed = clean_colon_key_prefix(prefix);
-        if trimmed.is_empty() {
+        let mut cur = prefix;
+        loop {
+            let trimmed = cur.trim_end_matches(is_label_wrapper_char);
+            if let Some((before, inside)) = split_balanced_trailing_paren(trimmed) {
+                if !inside.is_empty() && label_span_is_sensitive(inside) {
+                    return true;
+                }
+                cur = before;
+                continue;
+            }
+            cur = trimmed.trim_end_matches(')');
+            break;
+        }
+        if cur.is_empty() {
             continue;
         }
-        let span = trimmed
+        let span = cur
             .rsplit(|c: char| {
                 matches!(
                     c,
@@ -589,22 +619,10 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
                 )
             })
             .next()
-            .unwrap_or(trimmed)
+            .unwrap_or(cur)
             .trim();
-        let words: Vec<&str> = span.split_whitespace().collect();
-        let Some(&last) = words.last() else {
-            continue;
-        };
-        if is_sensitive_keyword_or_id(last) {
+        if label_span_is_sensitive(span) {
             return true;
-        }
-        if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
-            let last_clean = last.trim_matches('_').to_ascii_lowercase();
-            let prev_clean = prev.trim_matches('_').to_ascii_lowercase();
-            let pair_joined = format!("{prev_clean}_{last_clean}");
-            if is_normalized_sensitive_key(&pair_joined) || is_sensitive_keyword_or_id(prev) {
-                return true;
-            }
         }
     }
     false
