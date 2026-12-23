@@ -335,28 +335,30 @@ pub(crate) fn is_safe_scope_label(raw: &str, max_chars: usize) -> bool {
 }
 
 fn camel_to_snake_lower(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len().saturating_add(4));
-    let mut prev: Option<char> = None;
-    for ch in raw.chars() {
-        if ch == '-' {
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '-' | '.') {
             out.push('_');
-            prev = Some('_');
             continue;
         }
-        if ch.is_ascii_uppercase()
-            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
-        {
+        let prev = idx.checked_sub(1).and_then(|i| chars.get(i).copied());
+        let next = chars.get(idx + 1).copied();
+        let split_lower_to_upper = ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit());
+        let split_acronym_to_word = ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| p.is_ascii_uppercase())
+            && next.is_some_and(|n| n.is_ascii_lowercase());
+        if split_lower_to_upper || split_acronym_to_word {
             out.push('_');
         }
         out.push(ch.to_ascii_lowercase());
-        prev = Some(ch);
     }
     out
 }
 
-fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
-    let normalized = camel_to_snake_lower(raw_part);
-    if SENSITIVE_KEYWORDS.contains(&normalized.as_str()) || is_keyword_plus_digits(&normalized) {
+fn is_normalized_sensitive_key(normalized: &str) -> bool {
+    if SENSITIVE_KEYWORDS.contains(&normalized) || is_keyword_plus_digits(normalized) {
         return true;
     }
     let parts: Vec<&str> = normalized.split('_').filter(|s| !s.is_empty()).collect();
@@ -371,6 +373,26 @@ fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
             .zip(pair.get(1))
             .is_some_and(|(&a, &b)| SENSITIVE_KEYWORDS.contains(&format!("{a}_{b}").as_str()))
     })
+}
+
+fn is_sensitive_keyword_or_id(raw_part: &str) -> bool {
+    // Check both plain case-insensitive normalization (preserving `PassWord` -> `password`)
+    // and camelCase/acronym normalization (`DBPassword` -> `db_password`, `APISecret` -> `api_secret`).
+    let plain: String = raw_part
+        .chars()
+        .map(|c| {
+            if matches!(c, '-' | '.') {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if is_normalized_sensitive_key(&plain) {
+        return true;
+    }
+    let camel = camel_to_snake_lower(raw_part);
+    camel != plain && is_normalized_sensitive_key(&camel)
 }
 
 /// Detects control chars, Unix/Windows paths, URIs, credentials, emails, IPs, hostnames/filenames,
