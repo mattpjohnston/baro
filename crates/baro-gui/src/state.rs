@@ -1,9 +1,7 @@
 use std::collections::VecDeque;
-use std::fs;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::PeerStatus;
@@ -13,7 +11,8 @@ use baro_core::markers::{
 };
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
-    load_incident_report_file, save_incident_report_file,
+    default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
+    neutral_report_export_path, save_incident_report_file,
 };
 use baro_core::theme::BaroThemeTokens;
 use baro_core::types::{
@@ -33,7 +32,6 @@ use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppe
 use crate::tray::TrayReadoutMode;
 
 const MAX_PALETTE_QUERY_CHARS: usize = 64;
-const MAX_REPORT_DIR_SCAN: usize = 256;
 /// Maximum idle workloads rendered before clicking the inline expand toggle.
 pub const COLLAPSED_IDLE_WORKLOAD_LIMIT: usize = 8;
 /// Maximum idle workloads rendered when expanded so GPUI layout stays bounded on 500+ process hosts.
@@ -170,6 +168,13 @@ pub enum WorkloadsHoverState {
     #[default]
     Away,
     Hovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GuiSessionMode {
+    #[default]
+    Live,
+    OfflineReportOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -332,6 +337,8 @@ pub struct GuiState {
     pub palette_query: String,
     pub palette_selected: usize,
     report_modal: ReportModalState,
+    session_mode: GuiSessionMode,
+    offline_document: Option<IncidentReport>,
     report_preview: Option<IncidentReport>,
     pub report_scroll: usize,
     pub report_status: Option<String>,
@@ -411,6 +418,8 @@ impl GuiState {
             palette_query: String::new(),
             palette_selected: 0,
             report_modal: ReportModalState::Closed,
+            session_mode: GuiSessionMode::Live,
+            offline_document: None,
             report_preview: None,
             report_scroll: 0,
             report_status: None,
@@ -568,6 +577,22 @@ impl GuiState {
         self.markers.load_ndjson_file(path)
     }
 
+    /// Attaches an optional NDJSON markers file for initial load and bounded live refresh.
+    ///
+    /// # Errors
+    /// Returns [`MarkerError`] if the initial file load fails safety or size checks.
+    pub fn attach_markers_file(
+        &mut self,
+        path: PathBuf,
+    ) -> Result<MarkerIngestSummary, MarkerError> {
+        self.markers.attach_file(path)
+    }
+
+    /// Reloads the attached NDJSON markers file when its length or modification time changed.
+    pub fn refresh_markers_file(&mut self) -> bool {
+        self.markers.refresh_attached_file()
+    }
+
     /// Overrides the local directory used by default desktop report export & reopen.
     pub fn set_report_export_dir(&mut self, dir: PathBuf) {
         self.report_export_dir = Some(dir);
@@ -639,9 +664,20 @@ impl GuiState {
 
     /// Opens the desktop redacted incident report preview modal without mutating live buffers.
     pub fn open_report_preview(&mut self) {
+        let _ = self.refresh_markers_file();
         self.end_scrubbing();
         self.close_palette();
         self.report_scroll = 0;
+        if self.session_mode == GuiSessionMode::OfflineReportOnly
+            && let Some(doc) = &self.offline_document
+        {
+            self.report_preview = Some(doc.clone());
+            self.report_modal = ReportModalState::ReopenedOffline;
+            self.report_status = Some(String::from(
+                "Offline report (read-only · original host not required)",
+            ));
+            return;
+        }
         self.report_modal = ReportModalState::PreviewLive;
         match self.build_active_incident_report() {
             Ok(report) => {
@@ -657,23 +693,32 @@ impl GuiState {
         }
     }
 
-    /// Closes the desktop redacted incident report preview modal.
+    /// Closes the desktop redacted incident report preview modal while preserving offline documents.
     pub fn close_report_preview(&mut self) {
         self.report_modal = ReportModalState::Closed;
-        self.report_preview = None;
+        if self.session_mode != GuiSessionMode::OfflineReportOnly {
+            self.report_preview = None;
+        }
         self.report_scroll = 0;
         self.report_status = None;
     }
 
-    /// Returns the currently previewed report when the modal is open, or builds a fresh redacted one.
+    /// Returns the currently previewed or offline-loaded report, or builds a fresh redacted one.
     ///
     /// # Errors
-    /// Returns [`ReportError`] if no report is open and fresh generation fails.
+    /// Returns [`ReportError`] if no report is loaded and fresh generation fails.
     pub fn active_or_built_report(&mut self) -> Result<IncidentReport, ReportError> {
         if self.report_modal.is_open()
             && let Some(existing) = &self.report_preview
         {
             return Ok(existing.clone());
+        }
+        if self.session_mode == GuiSessionMode::OfflineReportOnly
+            && let Some(doc) = &self.offline_document
+        {
+            self.report_preview = Some(doc.clone());
+            self.report_modal = ReportModalState::ReopenedOffline;
+            return Ok(doc.clone());
         }
         let report = self.build_active_incident_report()?;
         self.report_preview = Some(report.clone());
@@ -681,30 +726,14 @@ impl GuiState {
         Ok(report)
     }
 
-    /// Computes a collision-free local JSON export path inside the configured or default reports dir.
+    /// Computes a collision-free neutral local JSON export path independent of host aliases.
     #[must_use]
     pub fn default_report_export_path(&self, report: &IncidentReport) -> PathBuf {
         let dir = self
             .report_export_dir
             .clone()
             .unwrap_or_else(default_reports_dir);
-        let stamp = report
-            .observed_range
-            .end_ms
-            .or(report.requested_range.to_ms)
-            .unwrap_or(0);
-        let base = format!("baro-incident-{}-{stamp}", report.host_alias.as_str());
-        let first = dir.join(format!("{base}.json"));
-        if !first.exists() {
-            return first;
-        }
-        for suffix in 2_u32..=999 {
-            let candidate = dir.join(format!("{base}-{suffix}.json"));
-            if !candidate.exists() {
-                return candidate;
-            }
-        }
-        first
+        neutral_report_export_path(&dir, report)
     }
 
     /// Exports the active redacted incident report atomically to `path` (local only, never uploaded).
@@ -716,13 +745,7 @@ impl GuiState {
         let bytes = save_incident_report_file(path, &report)?;
         self.last_exported_report_path = Some(path.to_path_buf());
         self.ensure_report_modal_open();
-        let display_name = path.file_name().map_or_else(
-            || String::from("report.json"),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        self.report_status = Some(format!(
-            "Exported {bytes} bytes locally to {display_name} (no upload)"
-        ));
+        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
         Ok(bytes)
     }
 
@@ -737,6 +760,16 @@ impl GuiState {
         Ok(path)
     }
 
+    /// Opens a dedicated offline `--open-report` session preserving the loaded report across modal toggles.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if the file fails safety, size, or strict schema validation.
+    pub fn open_offline_report_session(&mut self, path: &Path) -> Result<(), ReportError> {
+        self.reopen_report_from_file(path)?;
+        self.session_mode = GuiSessionMode::OfflineReportOnly;
+        Ok(())
+    }
+
     /// Reopens a saved incident report offline without mutating live host buffers or telemetry.
     ///
     /// # Errors
@@ -745,16 +778,13 @@ impl GuiState {
         let report = load_incident_report_file(path)?;
         self.end_scrubbing();
         self.close_palette();
+        self.offline_document = Some(report.clone());
         self.report_preview = Some(report);
         self.report_modal = ReportModalState::ReopenedOffline;
         self.report_scroll = 0;
         self.last_exported_report_path = Some(path.to_path_buf());
-        let display_name = path.file_name().map_or_else(
-            || String::from("report.json"),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        self.report_status = Some(format!(
-            "Reopened offline report {display_name} (read-only · original host not required)"
+        self.report_status = Some(String::from(
+            "Reopened offline report (read-only · original host not required)",
         ));
         Ok(())
     }
@@ -784,7 +814,11 @@ impl GuiState {
                 "no saved incident report found",
             )));
         };
-        self.reopen_report_from_file(&path)?;
+        if let Err(err) = self.reopen_report_from_file(&path) {
+            self.ensure_report_modal_open();
+            self.report_status = Some(format!("Reopen failed: {err}"));
+            return Err(err);
+        }
         Ok(path)
     }
 
@@ -1437,12 +1471,7 @@ impl GuiState {
                 }
             }
             GuiAction::ReopenReport => {
-                if let Err(err) = self.reopen_last_exported_report()
-                    && self.report_status.is_none()
-                {
-                    self.ensure_report_modal_open();
-                    self.report_status = Some(format!("Reopen failed: {err}"));
-                }
+                let _ = self.reopen_last_exported_report();
             }
         }
     }
@@ -1712,62 +1741,4 @@ fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.cached_workloads, &mut slot.cached_workloads);
     mem::swap(active.live_workloads, &mut slot.live_workloads);
     mem::swap(active.last_stabilized_ts, &mut slot.last_stabilized_ts);
-}
-
-/// Resolves the default local directory for saved redacted incident reports.
-#[must_use]
-pub fn default_reports_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("baro").join("reports");
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
-        && !local_app.trim().is_empty()
-    {
-        return PathBuf::from(local_app).join("baro").join("reports");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("baro")
-            .join("reports");
-    }
-    std::env::temp_dir().join("baro-reports")
-}
-
-fn find_latest_report_in_dir(dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(SystemTime, String, PathBuf)> = None;
-    for entry in entries.take(MAX_REPORT_DIR_SCAN).flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("baro-incident-")
-            || !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let key = (modified, name.to_owned(), path);
-        let is_newer = best
-            .as_ref()
-            .is_none_or(|cur| (key.0, &key.1) > (cur.0, &cur.1));
-        if is_newer {
-            best = Some(key);
-        }
-    }
-    best.map(|(_, _, path)| path)
 }

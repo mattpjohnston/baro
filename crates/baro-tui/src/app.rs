@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::mem;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -7,7 +9,11 @@ use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, Hi
 use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate};
 use baro_core::markers::TaskMarkerStore;
-use baro_core::report::{HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions};
+use baro_core::report::{
+    HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
+    default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
+    neutral_report_export_path, save_incident_report_file,
+};
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{
     StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
@@ -84,6 +90,13 @@ pub struct AppState {
     pub markers: TaskMarkerStore,
     pub report_preview: Option<IncidentReport>,
     pub report_scroll: usize,
+    pub report_status: Option<String>,
+    report_max_scroll: Cell<usize>,
+    report_source_kind: ReplaySourceKind,
+    offline_report: Option<IncidentReport>,
+    offline_only: bool,
+    report_export_dir: Option<PathBuf>,
+    last_exported_report_path: Option<PathBuf>,
     pub stabilizer: WorkloadStabilizer,
     pub lens: Lens,
     pub playback: PlaybackMode,
@@ -116,6 +129,13 @@ impl AppState {
             markers: TaskMarkerStore::new(),
             report_preview: None,
             report_scroll: 0,
+            report_status: None,
+            report_max_scroll: Cell::new(0),
+            report_source_kind: ReplaySourceKind::LocalCollector,
+            offline_report: None,
+            offline_only: false,
+            report_export_dir: None,
+            last_exported_report_path: None,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
@@ -162,6 +182,13 @@ impl AppState {
             markers: TaskMarkerStore::new(),
             report_preview: None,
             report_scroll: 0,
+            report_status: None,
+            report_max_scroll: Cell::new(0),
+            report_source_kind: ReplaySourceKind::LocalCollector,
+            offline_report: None,
+            offline_only: false,
+            report_export_dir: None,
+            last_exported_report_path: None,
             stabilizer: WorkloadStabilizer::new(),
             lens: Lens::Auto,
             playback: PlaybackMode::Live,
@@ -256,25 +283,134 @@ impl AppState {
         self.recompute_workloads(self.is_scrubbed());
     }
 
-    /// Opens the redacted incident report preview for the currently active host.
+    /// Sets the telemetry source provenance stamped onto TUI-generated incident reports.
+    pub const fn set_report_source_kind(&mut self, kind: ReplaySourceKind) {
+        self.report_source_kind = kind;
+    }
+
+    /// Overrides the local directory used when exporting or reopening reports from the TUI preview.
+    pub fn set_report_export_dir(&mut self, dir: PathBuf) {
+        self.report_export_dir = Some(dir);
+    }
+
+    /// Most recently exported or reopened local report path, if any.
+    #[must_use]
+    pub fn last_exported_report_path(&self) -> Option<&Path> {
+        self.last_exported_report_path.as_deref()
+    }
+
+    /// Records the viewport-aware maximum scroll offset computed during report rendering.
+    pub fn set_report_max_scroll(&self, max_scroll: usize) {
+        self.report_max_scroll.set(max_scroll);
+    }
+
+    /// Opens the redacted incident report preview for the currently active host (or preserves the loaded offline report).
     pub fn open_report_preview(&mut self) {
+        let _ = self.markers.refresh_attached_file();
+        if self.offline_only
+            && let Some(doc) = &self.offline_report
+        {
+            self.report_preview = Some(doc.clone());
+            self.report_scroll = 0;
+            self.report_status = Some(String::from(
+                "Offline report (read-only · original host not required)",
+            ));
+            self.input_mode = InputMode::ReportPreview;
+            return;
+        }
         self.refresh_report_preview();
         self.report_scroll = 0;
+        self.report_status = Some(String::from(
+            "Strict redaction active · local only · zero automatic upload",
+        ));
         self.input_mode = InputMode::ReportPreview;
     }
 
     /// Opens a previously exported offline redacted incident report without altering live buffers.
     pub fn open_reopened_report(&mut self, report: IncidentReport) {
+        self.offline_report = Some(report.clone());
         self.report_preview = Some(report);
         self.report_scroll = 0;
+        self.report_status = Some(String::from(
+            "Reopened offline report (read-only · original host not required)",
+        ));
         self.input_mode = InputMode::ReportPreview;
     }
 
-    /// Closes the incident report preview and returns to the normal dashboard.
+    /// Opens a dedicated offline `--open-report` viewer where closing exits cleanly without waiting on live telemetry.
+    pub fn open_offline_viewer(&mut self, report: IncidentReport) {
+        self.offline_only = true;
+        self.open_reopened_report(report);
+    }
+
+    /// Closes the incident report preview and returns to the normal dashboard while keeping offline docs intact.
     pub fn close_report_preview(&mut self) {
         self.input_mode = InputMode::Normal;
         self.report_preview = None;
         self.report_scroll = 0;
+        self.report_status = None;
+    }
+
+    /// Exports the currently frozen report preview atomically to a local neutral filename (never uploads).
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if no report is active or writing fails.
+    pub fn export_frozen_report_local(&mut self) -> Result<PathBuf, ReportError> {
+        let Some(report) = self
+            .report_preview
+            .as_ref()
+            .or(self.offline_report.as_ref())
+            .cloned()
+        else {
+            self.report_status = Some(String::from("Export failed: no incident report loaded"));
+            return Err(ReportError::InvalidData(String::from(
+                "no incident report loaded",
+            )));
+        };
+        let dir = self
+            .report_export_dir
+            .clone()
+            .unwrap_or_else(default_reports_dir);
+        let path = neutral_report_export_path(&dir, &report);
+        let bytes = save_incident_report_file(&path, &report)?;
+        self.last_exported_report_path = Some(path.clone());
+        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
+        Ok(path)
+    }
+
+    /// Reopens the latest saved local incident report offline without mutating live buffers.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if no saved report exists or validation fails.
+    pub fn reopen_saved_report_local(&mut self) -> Result<PathBuf, ReportError> {
+        let target = self
+            .last_exported_report_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let dir = self
+                    .report_export_dir
+                    .clone()
+                    .unwrap_or_else(default_reports_dir);
+                find_latest_report_in_dir(&dir)
+            });
+        let Some(path) = target else {
+            self.report_status = Some(String::from(
+                "Reopen failed: no saved local report found yet; press x to export first",
+            ));
+            return Err(ReportError::Io(String::from("no saved report found")));
+        };
+        match load_incident_report_file(&path) {
+            Ok(report) => {
+                self.last_exported_report_path = Some(path.clone());
+                self.open_reopened_report(report);
+                Ok(path)
+            }
+            Err(err) => {
+                self.report_status = Some(format!("Reopen failed: {err}"));
+                Err(err)
+            }
+        }
     }
 
     fn refresh_report_preview(&mut self) {
@@ -284,7 +420,7 @@ impl AppState {
             host_alias,
             requested_lens: self.lens,
             target_ms: self.scrub_timestamp_ms(),
-            source_kind: ReplaySourceKind::LiveDaemon,
+            source_kind: self.report_source_kind,
             history_capacity_frames: self.history.capacity(),
             ..ReportBuildOptions::default()
         };
@@ -747,24 +883,63 @@ impl AppState {
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         let is_press = key.kind == KeyEventKind::Press;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('r' | 'R') if plain_mod && is_press => {
+            KeyCode::Esc if plain_mod && is_press => {
+                if self.offline_only {
+                    return LoopAction::Quit;
+                }
+                self.close_report_preview();
+                LoopAction::Redraw
+            }
+            KeyCode::Char('r' | 'R') if plain_mod && is_press => {
+                if self.offline_only {
+                    return LoopAction::Ignore;
+                }
                 self.close_report_preview();
                 LoopAction::Redraw
             }
             KeyCode::Char('q') if plain_mod && is_press => LoopAction::Quit,
+            KeyCode::Char('x' | 'X') if plain_mod && is_press => {
+                let _ = self.export_frozen_report_local();
+                LoopAction::Redraw
+            }
+            KeyCode::Char('o' | 'O') if plain_mod && is_press => {
+                let _ = self.reopen_saved_report_local();
+                LoopAction::Redraw
+            }
             KeyCode::Down | KeyCode::Char('j') if plain_mod => {
-                let max_scroll = self.report_preview.as_ref().map_or(0, |r| {
-                    r.render_text_summary().lines().count().saturating_sub(1)
-                });
-                self.report_scroll = self.report_scroll.saturating_add(1).min(max_scroll);
+                self.scroll_report_lines(1);
                 LoopAction::Redraw
             }
             KeyCode::Up | KeyCode::Char('k') if plain_mod => {
-                self.report_scroll = self.report_scroll.saturating_sub(1);
+                self.scroll_report_lines(-1);
+                LoopAction::Redraw
+            }
+            KeyCode::PageDown if plain_mod => {
+                self.scroll_report_lines(10);
+                LoopAction::Redraw
+            }
+            KeyCode::PageUp if plain_mod => {
+                self.scroll_report_lines(-10);
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,
         }
+    }
+
+    fn scroll_report_lines(&mut self, delta: isize) {
+        let fallback_max = self
+            .report_preview
+            .as_ref()
+            .map_or(0, |r| r.render_text_summary().lines().count())
+            .saturating_sub(1);
+        let max_scroll = self.report_max_scroll.get();
+        let cap = if max_scroll > 0 {
+            max_scroll
+        } else {
+            fallback_max
+        };
+        let clamped_cur = self.report_scroll.min(cap);
+        self.report_scroll = clamped_cur.saturating_add_signed(delta).min(cap);
     }
 
     fn handle_host_switcher_key(&mut self, key: KeyEvent) -> LoopAction {

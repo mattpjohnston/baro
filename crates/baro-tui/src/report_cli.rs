@@ -1,7 +1,7 @@
 //! Bounded CLI subcommand handlers for `baro report` (`export`, `inspect`, `marker`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,8 +9,8 @@ use baro_collectors::NativeCollector;
 use baro_core::collector::Collector as _;
 use baro_core::hosts::Endpoint;
 use baro_core::markers::{
-    MAX_MARKER_INPUT_BYTES, MarkerKind, MarkerProducer, MarkerScope, MarkerText, TaskId,
-    TaskMarker, TaskMarkerStore,
+    MAX_MARKER_INPUT_BYTES, MAX_MARKER_INPUT_LINES, MarkerKind, MarkerProducer, MarkerScope,
+    MarkerText, TaskId, TaskMarker, TaskMarkerStore,
 };
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, load_incident_report_file,
@@ -63,7 +63,7 @@ pub struct ReportMarkerArgs {
 /// Executes `baro report export`, emitting strictly redacted JSON or human text locally (never uploading).
 ///
 /// # Errors
-/// Returns an error if options, host resolution, daemon fetch, marker file read, or file output fail.
+/// Returns a sanitized error if options, host resolution, daemon fetch, marker file read, or file output fail.
 pub fn run_report_export(
     args: &ReportExportArgs,
     out: &mut impl io::Write,
@@ -96,7 +96,7 @@ pub fn run_report_export(
             baseline_ms: args.baseline_ms,
             source_kind: collected.source_kind,
             history_capacity_frames: collected.capacity_hint,
-            replay_hint: Some(collected.replay_hint),
+            replay_hint: None,
         },
     )?;
 
@@ -108,8 +108,7 @@ pub fn run_report_export(
         } else {
             writeln!(
                 out,
-                "Exported redacted incident report ({bytes} bytes) -> {}",
-                output_path.display()
+                "Exported redacted incident report ({bytes} bytes) locally (no upload)"
             )?;
             write!(out, "{}", report.render_text_summary())?;
         }
@@ -128,7 +127,7 @@ pub fn run_report_export(
 /// Executes `baro report inspect <path>`, validating and printing an offline redacted report.
 ///
 /// # Errors
-/// Returns an error if the file cannot be read, exceeds size bounds, or fails schema validation.
+/// Returns an error if the file cannot be read, exceeds size bounds, or fails strict schema validation.
 pub fn run_report_inspect(
     path: &Path,
     json: bool,
@@ -147,7 +146,7 @@ pub fn run_report_inspect(
 /// Validates and emits one optional scoped task marker JSON line (to stdout or safely appended to a local file).
 ///
 /// # Errors
-/// Returns an error if validation fails, the destination is a symlink, or appending would exceed [`MAX_MARKER_INPUT_BYTES`].
+/// Returns an error if validation fails, the destination is unsafe, or appending would exceed bounds.
 pub fn run_report_marker(
     args: &ReportMarkerArgs,
     out: &mut impl io::Write,
@@ -175,37 +174,94 @@ pub fn run_report_marker(
 }
 
 fn append_bounded_marker_line(path: &Path, line: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut existing_len = 0_u64;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err("refusing to append task marker through a symlink".into());
         }
-        if meta.is_dir() {
-            return Err("marker destination path points to a directory".into());
+        if !meta.file_type().is_file() {
+            return Err("marker destination must be a regular file".into());
         }
-        existing_len = meta.len();
-    }
-    let added = u64::try_from(line.len().saturating_add(1)).unwrap_or(u64::MAX);
-    if existing_len.saturating_add(added) > MAX_MARKER_INPUT_BYTES as u64 {
-        return Err(format!(
-            "marker file exceeds maximum bounded size ({MAX_MARKER_INPUT_BYTES} bytes)"
-        )
-        .into());
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+
     let mut opts = OpenOptions::new();
-    let _ = opts.create(true).append(true);
+    let _ = opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         let _ = opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()?;
+    let mut file = opts
+        .open(path)
+        .map_err(|_| "unable to open task marker destination")?;
+
+    // Verify opened handle is a regular file and serialize concurrent appends via an OS file lock.
+    let open_meta = file
+        .metadata()
+        .map_err(|_| "unable to verify task marker destination")?;
+    if !open_meta.file_type().is_file() {
+        return Err("marker destination handle is not a regular file".into());
+    }
+    file.lock()
+        .map_err(|_| "unable to lock task marker file for append")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file
+            .metadata()
+            .map_or(0o600, |m| m.permissions().mode() & 0o777);
+        if mode & 0o077 != 0 {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    let mut existing = Vec::new();
+    let _ = file.seek(SeekFrom::Start(0))?;
+    io::Read::by_ref(&mut file)
+        .take((MAX_MARKER_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut existing)?;
+    if existing.len() > MAX_MARKER_INPUT_BYTES {
+        return Err(format!(
+            "marker file exceeds maximum bounded size ({MAX_MARKER_INPUT_BYTES} bytes)"
+        )
+        .into());
+    }
+
+    let existing_non_empty_lines = existing
+        .split(|&b| b == b'\n')
+        .filter(|raw| raw.iter().any(|b| !b.is_ascii_whitespace()))
+        .count();
+    if existing_non_empty_lines >= MAX_MARKER_INPUT_LINES {
+        return Err(format!(
+            "marker file exceeds maximum bounded line count ({MAX_MARKER_INPUT_LINES} lines)"
+        )
+        .into());
+    }
+
+    let needs_leading_newline = !existing.is_empty() && existing.last() != Some(&b'\n');
+    let mut payload = Vec::with_capacity(
+        line.len()
+            .saturating_add(1 + usize::from(needs_leading_newline)),
+    );
+    if needs_leading_newline {
+        payload.push(b'\n');
+    }
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+
+    if existing.len().saturating_add(payload.len()) > MAX_MARKER_INPUT_BYTES {
+        return Err(format!(
+            "marker file would exceed maximum bounded size ({MAX_MARKER_INPUT_BYTES} bytes)"
+        )
+        .into());
+    }
+
+    let _ = file.seek(SeekFrom::End(0))?;
+    file.write_all(&payload)?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -213,7 +269,6 @@ struct CollectedReportInput {
     snapshots: Vec<SystemSnapshot>,
     source_kind: ReplaySourceKind,
     capacity_hint: usize,
-    replay_hint: String,
 }
 
 fn collect_report_snapshots(
@@ -223,32 +278,25 @@ fn collect_report_snapshots(
         let frames = args.demo_frames.clamp(1, MAX_DEMO_REPORT_FRAMES);
         let mut sim = SimCollector::with_scenario(7, args.demo_scenario);
         let history = sim.preseed_history(frames);
-        let scenario_flag = match args.demo_scenario {
-            SimScenario::MlDataloader => "ml",
-            SimScenario::AgentsMemory => "agents",
-            SimScenario::GamingStutter => "gaming",
-        };
-        let hint = format!(
-            "baro report export --demo --demo-scenario {scenario_flag} --frames {frames} --json"
-        );
         return Ok(CollectedReportInput {
             snapshots: history,
             source_kind: ReplaySourceKind::DemoSimulation,
             capacity_hint: frames,
-            replay_hint: hint,
         });
     }
 
     if let Some(target) = &args.host {
-        let registry = load_host_registry(&default_hosts_registry_path())?;
-        let (_, endpoints) = resolve_target_endpoints(target, &registry)?;
-        let history = fetch_backfill_snapshots(&endpoints, None)?;
-        let cap = history.len().max(900);
+        let registry = load_host_registry(&default_hosts_registry_path())
+            .map_err(|_| "unable to load host registry")?;
+        let (_, endpoints) = resolve_target_endpoints(target, &registry)
+            .map_err(|_| "unable to resolve requested host target; verify --host or use --demo")?;
+        let history = fetch_backfill_snapshots(&endpoints, None)
+            .map_err(|_| "unable to fetch retained history from requested host target")?;
+        let count = history.len();
         return Ok(CollectedReportInput {
             snapshots: history,
             source_kind: ReplaySourceKind::LiveDaemon,
-            capacity_hint: cap,
-            replay_hint: String::from("baro report inspect <report-file.json>"),
+            capacity_hint: count,
         });
     }
 
@@ -263,12 +311,11 @@ fn collect_report_snapshots(
     if let Ok(history) = fetch_backfill_snapshots(&[local_endpoint], None)
         && !history.is_empty()
     {
-        let cap = history.len().max(900);
+        let count = history.len();
         return Ok(CollectedReportInput {
             snapshots: history,
             source_kind: ReplaySourceKind::LiveDaemon,
-            capacity_hint: cap,
-            replay_hint: String::from("baro report inspect <report-file.json>"),
+            capacity_hint: count,
         });
     }
 
@@ -285,6 +332,5 @@ fn collect_report_snapshots(
         snapshots: vec![first, second],
         source_kind: ReplaySourceKind::LocalCollector,
         capacity_hint: 2,
-        replay_hint: String::from("baro report inspect <report-file.json>"),
     })
 }

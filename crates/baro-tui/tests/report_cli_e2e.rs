@@ -281,3 +281,61 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_report_rejects_misplaced_flags_sanitizes_host_errors_and_preserves_newlines() {
+    let dir = std::env::temp_dir().join(format!("baro-cli-guard-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create guard test dir");
+    let fake_hosts = dir.join("hosts.json");
+
+    // Misplaced top-level `--demo` before subcommand MUST fail instead of silently exporting local host.
+    let misplaced = run_baro(&["--demo", "report", "export", "--json"], Some(&fake_hosts))
+        .expect("misplaced demo");
+    assert!(!misplaced.status.success());
+
+    // Unknown host diagnostic MUST NOT echo private hostname.
+    let unknown_host = run_baro(
+        &["report", "export", "--host", "example.internal", "--json"],
+        Some(&fake_hosts),
+    )
+    .expect("unknown host");
+    assert!(!unknown_host.status.success());
+    let err_txt = String::from_utf8_lossy(&unknown_host.stderr);
+    assert!(!err_txt.contains("example.internal"));
+
+    // Appending to a marker file lacking a trailing newline preserves NDJSON line separation.
+    let no_nl = dir.join("no-newline.ndjson");
+    fs::write(
+        &no_nl,
+        "{\"producer\":\"ci\",\"scope\":\"s\",\"task_id\":\"a\",\"kind\":\"start\",\"timestamp_ms\":1000}",
+    )
+    .expect("write no nl");
+    let append_out = run_baro(
+        &[
+            "report",
+            "marker",
+            "--producer",
+            "ci",
+            "--scope",
+            "s",
+            "--task-id",
+            "b",
+            "--kind",
+            "finish",
+            "--timestamp-ms",
+            "2000",
+            "--append",
+            no_nl.to_str().expect("utf8"),
+        ],
+        None,
+    )
+    .expect("append marker");
+    assert!(append_out.status.success());
+    let mut verify_store = baro_core::markers::TaskMarkerStore::new();
+    let loaded = verify_store.load_ndjson_file(&no_nl).expect("reload");
+    assert_eq!(loaded.accepted, 2);
+    assert_eq!(loaded.rejected_malformed, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -224,27 +224,84 @@ fn collect_marker_ticks(
     }
     let first_ts = first.timestamp_ms;
     let last_ts = last.timestamp_ms;
-    let span = last_ts.saturating_sub(first_ts);
-
-    let mut ticks = Vec::new();
-    for marker in store
-        .markers_in_range(first_ts, last_ts)
-        .into_iter()
-        .take(MAX_RIBBON_MARKER_TICKS)
-    {
-        let ratio = if span == 0 {
-            1.0
-        } else {
-            let clamped = marker.timestamp_ms.clamp(first_ts, last_ts);
-            let offset = clamped.saturating_sub(first_ts);
-            ((offset as f64) / (span as f64)) as f32
-        };
-        ticks.push(RibbonMarkerTick {
-            ratio: ratio.clamp(0.0, 1.0),
-            kind: marker.kind,
-        });
+    let in_range = store.markers_in_range(first_ts, last_ts);
+    if in_range.is_empty() {
+        return Vec::new();
     }
-    ticks
+
+    let raw_ticks: Vec<RibbonMarkerTick> = in_range
+        .into_iter()
+        .map(|marker| RibbonMarkerTick {
+            ratio: frame_index_ratio_for_timestamp(history, marker.timestamp_ms),
+            kind: marker.kind,
+        })
+        .collect();
+
+    if raw_ticks.len() <= MAX_RIBBON_MARKER_TICKS {
+        return raw_ticks;
+    }
+
+    // Aggregate excess markers into horizontal bins while prioritizing Fail > Finish > Start.
+    let mut bins: Vec<Option<RibbonMarkerTick>> = vec![None; MAX_RIBBON_MARKER_TICKS];
+    for tick in raw_ticks {
+        let max_bin = MAX_RIBBON_MARKER_TICKS.saturating_sub(1);
+        let bin = ((tick.ratio.clamp(0.0, 1.0) * (max_bin as f32)).round() as usize).min(max_bin);
+        if let Some(slot) = bins.get_mut(bin) {
+            let replace = slot
+                .as_ref()
+                .is_none_or(|cur| marker_kind_priority(tick.kind) > marker_kind_priority(cur.kind));
+            if replace {
+                *slot = Some(tick);
+            }
+        }
+    }
+    bins.into_iter().flatten().collect()
+}
+
+const fn marker_kind_priority(kind: MarkerKind) -> u8 {
+    match kind {
+        MarkerKind::Start => 1,
+        MarkerKind::Finish => 2,
+        MarkerKind::Fail => 3,
+    }
+}
+
+/// Maps a marker timestamp onto the exact same frame-index coordinate space as ribbon samples and scrub cursor.
+fn frame_index_ratio_for_timestamp(history: &HistoryStore, ts: u64) -> f32 {
+    let len = history.len();
+    if len <= 1 {
+        return 1.0;
+    }
+    let last_idx = len.saturating_sub(1);
+    let first_ts = history.get(0).map_or(0, |s| s.timestamp_ms);
+    let last_ts = history.get(last_idx).map_or(first_ts, |s| s.timestamp_ms);
+    if ts <= first_ts {
+        return 0.0;
+    }
+    if ts >= last_ts {
+        return 1.0;
+    }
+
+    // Binary search for the rightmost frame with timestamp <= ts.
+    let mut lo = 0_usize;
+    let mut hi = last_idx;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mid_ts = history.get(mid).map_or(last_ts, |s| s.timestamp_ms);
+        if mid_ts <= ts {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    let t0 = history.get(lo).map_or(first_ts, |s| s.timestamp_ms);
+    let t1 = history.get(lo + 1).map_or(t0, |s| s.timestamp_ms);
+    let frac = if t1 > t0 {
+        (ts.saturating_sub(t0) as f64) / (t1.saturating_sub(t0) as f64)
+    } else {
+        0.0
+    };
+    (((lo as f64) + frac) / (last_idx as f64)).clamp(0.0, 1.0) as f32
 }
 
 fn collect_ribbon_series(

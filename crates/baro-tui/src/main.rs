@@ -174,7 +174,7 @@ enum ReportAction {
     /// Export a versioned, strictly redacted incident report locally (never uploads automatically).
     Export {
         /// Use deterministic simulated telemetry instead of live counters or a daemon.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["host", "socket"])]
         demo: bool,
         /// Simulation scenario when `--demo` is enabled.
         #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
@@ -183,7 +183,7 @@ enum ReportAction {
         #[arg(long, default_value_t = 120)]
         frames: usize,
         /// Saved peer label or endpoint URI (`unix://`, `tcp://`, `ssh://`).
-        #[arg(short = 'S', long = "host")]
+        #[arg(short = 'S', long = "host", conflicts_with = "socket")]
         host: Option<String>,
         /// Explicit local `barod` Unix socket path.
         #[arg(long)]
@@ -311,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     if let Some(cmd) = &cli.command {
+        reject_misplaced_top_level_flags(&cli)?;
         match cmd {
             Command::Hosts { action } => return handle_hosts_cmd(action),
             Command::Server { action } => return handle_server_cmd(action),
@@ -323,7 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(report_path) = &cli.open_report {
         let report = load_incident_report_file(report_path)?;
         let mut state = AppState::with_palette(palette);
-        state.open_reopened_report(report);
+        state.open_offline_viewer(report);
         return run_tui_offline_report(state);
     }
 
@@ -354,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .last()
             .map_or_else(HostId::localhost, |s| s.host.id.clone());
         let mut state = AppState::with_history(preseed, palette);
+        state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
         load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
         return run_tui(
             LocalHostSource::new(host_id, sim),
@@ -580,7 +582,9 @@ fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std
         });
     }
 
-    let state = AppState::with_peers(initial_slots, active_idx, palette);
+    let mut state = AppState::with_peers(initial_slots, active_idx, palette);
+    state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+    load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(peer_specs);
     run_tui_multi(&manager, state)
 }
@@ -594,7 +598,13 @@ fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::e
         cli.tick_ms,
         &registry,
     )?;
+    let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
+        baro_core::report::ReplaySourceKind::LocalCollector
+    } else {
+        baro_core::report::ReplaySourceKind::LiveDaemon
+    };
     let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette);
+    state.set_report_source_kind(source_kind);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(plan.specs);
     run_tui_multi(&manager, state)
@@ -605,7 +615,26 @@ fn load_optional_tui_markers(
     path: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(p) = path {
-        let _ = state.markers.load_ndjson_file(p)?;
+        let _ = state.markers.attach_file(p.to_path_buf())?;
+    }
+    Ok(())
+}
+
+fn reject_misplaced_top_level_flags(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let misplaced = cli.demo
+        || cli.demo_multi_host
+        || cli.host.is_some()
+        || !cli.peers.is_empty()
+        || cli.no_autostart
+        || cli.once
+        || cli.json
+        || cli.markers_file.is_some()
+        || cli.open_report.is_some();
+    if misplaced {
+        return Err(
+            "source or output flags must follow the subcommand (for example: baro report export --demo --json)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -775,6 +804,7 @@ fn run_tui(
                 Ok(snap) => state.push_snapshot(snap),
                 Err(err) => state.last_poll_error = Some(err.to_string()),
             }
+            let _ = state.markers.refresh_attached_file();
             needs_redraw = true;
             next_tick = Instant::now() + tick_rate;
         }
@@ -798,6 +828,7 @@ fn run_tui_multi(
             for upd in updates {
                 state.apply_peer_update(upd);
             }
+            let _ = state.markers.refresh_attached_file();
             needs_redraw = true;
         }
 

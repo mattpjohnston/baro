@@ -1,20 +1,23 @@
 //! Versioned, strictly redacted offline incident reports with baseline comparison,
 //! contradictory evidence, uncertainties, replay provenance, and optional task markers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::history::HistoryStore;
+use crate::history::{HistoryStore, snapshot_pressure_score};
 use crate::lens::{EvaluatedView, SubsystemStates, evaluate};
 use crate::markers::{MarkerKind, TaskMarker, TaskMarkerStore};
+use crate::report_redact::{
+    contains_private_or_cmdline_token, is_safe_host_alias, is_safe_identifier_label,
+    is_safe_scope_label, validate_complete_report,
+};
 use crate::types::{AttentionBucket, DomainError, HealthState, Lens, SystemSnapshot};
 use crate::workloads::{PressureDomain, StabilizedWorkload, classify_historical, group_workloads};
 
@@ -39,6 +42,7 @@ const MAX_BASELINE_WINDOW_FRAMES: usize = 60;
 const SHORT_BASELINE_MIN_SAMPLES: usize = 5;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const BARO_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_REPLAY_HINT: &str = "Reopen offline with baro report inspect";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -48,7 +52,7 @@ pub enum ReportError {
     Domain(DomainError),
     InvalidRange { from_ms: u64, to_ms: u64 },
     SizeLimitExceeded { bytes: usize, limit: usize },
-    UnsupportedSchema { schema: String, version: u32 },
+    UnsupportedSchema { version: u32 },
     InvalidData(String),
     Codec(String),
     Io(String),
@@ -61,7 +65,7 @@ impl fmt::Display for ReportError {
             Self::InvalidRange { from_ms, to_ms } => {
                 write!(
                     f,
-                    "invalid time range: from_ms ({from_ms}) > to_ms ({to_ms})"
+                    "invalid time range: start ({from_ms} ms) conflicts with end ({to_ms} ms)"
                 )
             }
             Self::SizeLimitExceeded { bytes, limit } => {
@@ -70,10 +74,10 @@ impl fmt::Display for ReportError {
                     "incident report size ({bytes} bytes) exceeds limit ({limit} bytes)"
                 )
             }
-            Self::UnsupportedSchema { schema, version } => {
+            Self::UnsupportedSchema { version } => {
                 write!(
                     f,
-                    "unsupported incident report schema `{schema}` v{version} (expected `{REPORT_SCHEMA_ID}` v{REPORT_SCHEMA_VERSION})"
+                    "unsupported incident report schema or version v{version} (expected {REPORT_SCHEMA_ID} v{REPORT_SCHEMA_VERSION})"
                 )
             }
             Self::InvalidData(msg) => write!(f, "invalid incident report data: {msg}"),
@@ -113,25 +117,10 @@ impl HostAlias {
                 field: "host_alias",
             });
         }
-        if trimmed.chars().count() > MAX_HOST_ALIAS_CHARS {
+        if !is_safe_host_alias(trimmed, MAX_HOST_ALIAS_CHARS) {
             return Err(DomainError::InvalidIdentifier {
                 field: "host_alias",
-                detail: "exceeds 48 characters",
-            });
-        }
-        if trimmed
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '@' | ':' | '?' | '#' | '&' | ';'))
-        {
-            return Err(DomainError::InvalidIdentifier {
-                field: "host_alias",
-                detail: "must not contain control characters, paths, URIs, or user@host tokens",
-            });
-        }
-        if trimmed.parse::<IpAddr>().is_ok() {
-            return Err(DomainError::InvalidIdentifier {
-                field: "host_alias",
-                detail: "must be a privacy-safe alias rather than an IP address",
+                detail: "must be 1..48 ASCII letters, digits, hyphens, or underscores starting with an alphanumeric character",
             });
         }
         Ok(Self(trimmed.to_owned()))
@@ -172,6 +161,7 @@ pub enum RedactedFieldCategory {
 
 /// Explicit receipt recording which sensitive fields were omitted during export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactionSummary {
     pub mode: RedactionMode,
     pub omitted_categories: Vec<RedactedFieldCategory>,
@@ -205,6 +195,7 @@ impl RedactionSummary {
 
 /// Redacted static host capabilities without hostname, IP, or filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactedHostContext {
     pub os_name: String,
     pub logical_cores: u32,
@@ -213,6 +204,7 @@ pub struct RedactedHostContext {
 
 /// Requested query window and lens recorded alongside actual observed coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestedRange {
     pub from_ms: Option<u64>,
     pub to_ms: Option<u64>,
@@ -223,6 +215,7 @@ pub struct RequestedRange {
 
 /// Actual retained timestamps available when generating the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedRange {
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
@@ -260,6 +253,7 @@ impl CoverageStatus {
 
 /// Discontinuity detected between consecutive retained snapshots in the incident window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SamplingGap {
     pub from_ms: u64,
     pub to_ms: u64,
@@ -268,6 +262,7 @@ pub struct SamplingGap {
 
 /// Explicit coverage accounting preserving partial, compacted, expired, and unavailable telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryCoverage {
     pub status: CoverageStatus,
     pub sample_count: usize,
@@ -307,6 +302,7 @@ impl BaselineStrategy {
 
 /// Provenance of the selected baseline reading used for deltas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BaselineSelection {
     pub strategy: BaselineStrategy,
     pub period_start_ms: Option<u64>,
@@ -319,6 +315,7 @@ pub struct BaselineSelection {
 
 /// Raw numeric measurement paired explicitly with its canonical unit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeasuredValue {
     pub value: f64,
     pub unit: String,
@@ -340,6 +337,7 @@ impl MeasuredValue {
 
 /// Point-in-time redacted raw measurements with explicit units for baseline or target snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IncidentMeasurements {
     pub timestamp_ms: u64,
     pub health: HealthState,
@@ -351,6 +349,10 @@ pub struct IncidentMeasurements {
     pub cpu_run_queue: MeasuredValue,
     pub cpu_psi_some10: Option<MeasuredValue>,
     pub cpu_psi_full10: Option<MeasuredValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_irq_psi_some10: Option<MeasuredValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_irq_psi_full10: Option<MeasuredValue>,
     pub cpu_temp: Option<MeasuredValue>,
     pub cpu_power: Option<MeasuredValue>,
     pub memory_used: MeasuredValue,
@@ -398,6 +400,7 @@ pub enum DeltaDirection {
 
 /// Explicit baseline-to-target metric delta with unit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricDelta {
     pub metric: String,
     pub unit: String,
@@ -419,6 +422,7 @@ pub enum AssociationStrength {
 
 /// Redacted workload association (structurally omits command lines, absolute paths, PIDs, and session IDs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadAssociation {
     pub workload_alias: String,
     pub application: String,
@@ -440,6 +444,7 @@ pub struct WorkloadAssociation {
 
 /// Contradictory or competing evidence surfaced to prevent overconfident attribution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContradictoryEvidence {
     pub code: String,
     pub summary: String,
@@ -448,6 +453,7 @@ pub struct ContradictoryEvidence {
 
 /// Explicit analytical or telemetry uncertainty note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UncertaintyNote {
     pub code: String,
     pub summary: String,
@@ -479,6 +485,7 @@ impl ReplaySourceKind {
 
 /// Offline replay metadata allowing recipients to reproduce or verify without original host access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayProvenance {
     pub source_kind: ReplaySourceKind,
     pub reproducible_offline: bool,
@@ -491,6 +498,7 @@ pub struct ReplayProvenance {
 
 /// Redacted per-sample timeline entry preserving pressure-ribbon fidelity with zero process/path metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactedTimelinePoint {
     pub timestamp_ms: u64,
     pub health: HealthState,
@@ -509,8 +517,11 @@ pub struct RedactedTimelinePoint {
 
 /// Redacted task boundary marker inside an incident report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactedTaskMarker {
     pub producer: String,
+    #[serde(default)]
+    pub producer_redacted: bool,
     pub scope: String,
     pub scope_redacted: bool,
     pub task_alias: String,
@@ -527,6 +538,7 @@ pub struct RedactedTaskMarker {
 
 /// Optional scoped task markers section in an exported report.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskMarkersSection {
     pub present: bool,
     pub markers: Vec<RedactedTaskMarker>,
@@ -568,6 +580,7 @@ impl Default for ReportBuildOptions {
 
 /// Complete, versioned, strictly redacted incident report portable for offline inspection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IncidentReport {
     pub schema: String,
     pub schema_version: u32,
@@ -624,6 +637,22 @@ impl IncidentReport {
                 to_ms: to,
             });
         }
+        if let (Some(from), Some(target)) = (options.from_ms, options.target_ms)
+            && target < from
+        {
+            return Err(ReportError::InvalidRange {
+                from_ms: from,
+                to_ms: target,
+            });
+        }
+        if let (Some(to), Some(target)) = (options.to_ms, options.target_ms)
+            && target > to
+        {
+            return Err(ReportError::InvalidRange {
+                from_ms: target,
+                to_ms: to,
+            });
+        }
 
         let mut ordered: Vec<&SystemSnapshot> = snapshots.iter().collect();
         ordered.sort_by_key(|s| s.timestamp_ms);
@@ -642,12 +671,9 @@ impl IncidentReport {
         };
 
         if ordered.is_empty() {
-            return Ok(build_empty_report(
-                options,
-                requested_range,
-                markers,
-                history_capacity,
-            ));
+            let report = build_empty_report(options, requested_range, markers, history_capacity);
+            report.validate()?;
+            return Ok(report);
         }
 
         let earliest = retained_earliest_ms.unwrap_or(0);
@@ -655,8 +681,10 @@ impl IncidentReport {
         let req_from = options.from_ms.unwrap_or(earliest);
         let req_to = options.to_ms.unwrap_or(latest);
         let expired_before_retention = options.from_ms.is_some_and(|f| f < earliest)
+            || options.to_ms.is_some_and(|t| t < earliest)
             || options.target_ms.is_some_and(|t| t < earliest);
         let missing_after_retention = options.to_ms.is_some_and(|t| t > latest)
+            || options.from_ms.is_some_and(|f| f > latest)
             || options.target_ms.is_some_and(|t| t > latest);
 
         let window_indices: Vec<usize> = ordered
@@ -667,7 +695,7 @@ impl IncidentReport {
             .collect();
 
         if window_indices.is_empty() {
-            return Ok(build_expired_window_report(
+            let report = build_expired_window_report(
                 &ordered,
                 options,
                 requested_range,
@@ -675,32 +703,29 @@ impl IncidentReport {
                 cadence_ms,
                 history_capacity,
                 (expired_before_retention, missing_after_retention),
-            ));
+            );
+            report.validate()?;
+            return Ok(report);
         }
 
-        let target_global_idx = select_target_index(
+        let target_resolution = select_target_index(
             &ordered,
             &window_indices,
             options.target_ms,
             options.requested_lens,
+            cadence_ms,
         );
-        if ordered.get(target_global_idx).is_none() {
-            return Ok(build_empty_report(
-                options,
-                requested_range,
-                markers,
-                history_capacity,
-            ));
-        }
-        Ok(assemble_populated_report(
+        let report = assemble_populated_report(
             &ordered,
             &window_indices,
-            target_global_idx,
+            target_resolution,
             markers,
             options,
             (cadence_ms, history_capacity),
             (expired_before_retention, missing_after_retention),
-        ))
+        );
+        report.validate()?;
+        Ok(report)
     }
 
     /// Serializes this report as pretty-printed JSON while enforcing [`MAX_REPORT_JSON_BYTES`].
@@ -738,55 +763,12 @@ impl IncidentReport {
         Ok(report)
     }
 
-    /// Validates schema version, bounds, redaction guarantees, and numeric finiteness.
+    /// Validates schema version, bounds, redaction guarantees, text safety, and numeric finiteness.
     ///
     /// # Errors
     /// Returns [`ReportError`] if any invariant is violated.
     pub fn validate(&self) -> Result<(), ReportError> {
-        if self.schema != REPORT_SCHEMA_ID || self.schema_version != REPORT_SCHEMA_VERSION {
-            return Err(ReportError::UnsupportedSchema {
-                schema: self.schema.clone(),
-                version: self.schema_version,
-            });
-        }
-        if self.redaction.automatic_upload {
-            return Err(ReportError::InvalidData(String::from(
-                "automatic_upload must always be false",
-            )));
-        }
-        self.validate_bounds_and_ranges()?;
-        validate_task_markers(&self.task_markers.markers)?;
-        validate_numeric_sections(self)?;
-        Ok(())
-    }
-
-    fn validate_bounds_and_ranges(&self) -> Result<(), ReportError> {
-        if self.workloads.len() > MAX_REPORT_WORKLOADS
-            || self.timeline.len() > MAX_REPORT_TIMELINE_POINTS
-            || self.coverage.sampling_gaps.len() > MAX_REPORT_GAPS
-            || self.task_markers.markers.len() > MAX_REPORT_MARKERS
-        {
-            return Err(ReportError::InvalidData(String::from(
-                "collection length exceeds report bound",
-            )));
-        }
-        if let (Some(a), Some(b)) = (self.requested_range.from_ms, self.requested_range.to_ms)
-            && a > b
-        {
-            return Err(ReportError::InvalidRange {
-                from_ms: a,
-                to_ms: b,
-            });
-        }
-        if let (Some(a), Some(b)) = (self.observed_range.start_ms, self.observed_range.end_ms)
-            && a > b
-        {
-            return Err(ReportError::InvalidRange {
-                from_ms: a,
-                to_ms: b,
-            });
-        }
-        Ok(())
+        validate_complete_report(self)
     }
 
     /// Renders a calm, sentence-case text summary for desktop preview, clipboard copy, and CLI output.
@@ -1044,14 +1026,43 @@ pub fn save_incident_report_file(
 
 /// Reads and strictly validates an offline redacted incident report file (bounded to 512 KiB).
 ///
+/// Rejects symlinks, non-regular files (such as FIFOs/named pipes), and oversized files before opening.
+///
 /// # Errors
-/// Returns [`ReportError`] if the file cannot be read, exceeds 512 KiB, or fails schema validation.
+/// Returns [`ReportError`] if the file is unsafe, cannot be read, exceeds 512 KiB, or fails schema validation.
 pub fn load_incident_report_file(path: &Path) -> Result<IncidentReport, ReportError> {
-    let file = File::open(path).map_err(|err| ReportError::Io(err.to_string()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| ReportError::Io(String::from("unable to inspect incident report file")))?;
+    if meta.file_type().is_symlink() {
+        return Err(ReportError::Io(String::from(
+            "refusing to read incident report through a symlink",
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(ReportError::Io(String::from(
+            "incident report path must point to a regular file",
+        )));
+    }
+    if meta.len() > MAX_REPORT_JSON_BYTES as u64 {
+        return Err(ReportError::SizeLimitExceeded {
+            bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            limit: MAX_REPORT_JSON_BYTES,
+        });
+    }
+    let file = File::open(path)
+        .map_err(|_| ReportError::Io(String::from("unable to open incident report file")))?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|_| ReportError::Io(String::from("unable to verify incident report handle")))?;
+    if !handle_meta.file_type().is_file() {
+        return Err(ReportError::Io(String::from(
+            "incident report handle is not a regular file",
+        )));
+    }
     let mut buf = Vec::new();
     file.take((MAX_REPORT_JSON_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|err| ReportError::Io(err.to_string()))?;
+        .map_err(|_| ReportError::Io(String::from("unable to read incident report file")))?;
     if buf.len() > MAX_REPORT_JSON_BYTES {
         return Err(ReportError::SizeLimitExceeded {
             bytes: buf.len(),
@@ -1059,8 +1070,90 @@ pub fn load_incident_report_file(path: &Path) -> Result<IncidentReport, ReportEr
         });
     }
     let raw = String::from_utf8(buf)
-        .map_err(|err| ReportError::Codec(format!("report file is not valid UTF-8: {err}")))?;
+        .map_err(|_| ReportError::Codec(String::from("report file is not valid UTF-8")))?;
     IncidentReport::from_json_str(&raw)
+}
+
+/// Resolves the default local directory for saved redacted incident reports.
+#[must_use]
+pub fn default_reports_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("baro").join("reports");
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+        && !local_app.trim().is_empty()
+    {
+        return PathBuf::from(local_app).join("baro").join("reports");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("baro")
+            .join("reports");
+    }
+    std::env::temp_dir().join("baro-reports")
+}
+
+/// Generates a collision-free neutral filename (`baro-incident-<stamp>.json`) independent of host aliases.
+#[must_use]
+pub fn neutral_report_export_path(dir: &Path, report: &IncidentReport) -> PathBuf {
+    let stamp = report
+        .observed_range
+        .end_ms
+        .or(report.requested_range.to_ms)
+        .unwrap_or(0);
+    let base = format!("baro-incident-{stamp}");
+    let first = dir.join(format!("{base}.json"));
+    if !first.exists() {
+        return first;
+    }
+    for suffix in 2_u32..=999 {
+        let candidate = dir.join(format!("{base}-{suffix}.json"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Scans at most 256 entries in `dir` for the newest saved `baro-incident-*.json` regular file.
+#[must_use]
+pub fn find_latest_report_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    for entry in entries.take(256).flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("baro-incident-")
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let key = (modified, name.to_owned(), path);
+        let is_newer = best
+            .as_ref()
+            .is_none_or(|cur| (key.0, &key.1) > (cur.0, &cur.1));
+        if is_newer {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, path)| path)
 }
 
 fn build_empty_report(
@@ -1134,7 +1227,7 @@ fn build_empty_report(
                 options
                     .replay_hint
                     .as_deref()
-                    .unwrap_or("baro report inspect <report-file.json>"),
+                    .unwrap_or(DEFAULT_REPLAY_HINT),
                 128,
             ),
         },
@@ -1162,25 +1255,26 @@ fn build_expired_window_report(
         options.to_ms.unwrap_or(u64::MAX),
         &mut redacted_items_count,
     );
-    let status = if expired_before_retention {
-        CoverageStatus::Expired
-    } else {
-        CoverageStatus::Unavailable
-    };
-    let mut uncertainties = vec![UncertaintyNote {
-        code: String::from("requested_window_outside_retention"),
-        summary: String::from("Requested range fell outside retained ring buffer"),
-        detail: format!(
-            "Retained snapshots span {earliest:?}..={latest:?} ms; zero frames overlapped the requested range."
-        ),
-    }];
+    let req_from = options.from_ms.unwrap_or(earliest.unwrap_or(0));
+    let req_to = options.to_ms.unwrap_or(latest.unwrap_or(req_from));
+    let purely_before = options
+        .to_ms
+        .is_some_and(|to| earliest.is_some_and(|e| to < e));
+    let purely_after = options
+        .from_ms
+        .is_some_and(|from| latest.is_some_and(|l| from > l));
+
+    let (status, sampling_gaps, primary_uncertainty) = classify_empty_window_reason(
+        ordered,
+        earliest,
+        latest,
+        (req_from, req_to),
+        (purely_before, purely_after),
+    );
+    let mut uncertainties = vec![primary_uncertainty];
     append_marker_uncertainties(&task_markers, &mut uncertainties);
 
-    let host_context = ordered.last().map(|snap| RedactedHostContext {
-        os_name: sanitize_inline_text(&snap.host.os_name, 32),
-        logical_cores: snap.host.logical_cores,
-        hardware_summary: sanitize_inline_text(&snap.host.hardware_summary, 96),
-    });
+    let host_context = ordered.last().map(|snap| redacted_host_context(snap));
 
     IncidentReport {
         schema: String::from(REPORT_SCHEMA_ID),
@@ -1203,9 +1297,9 @@ fn build_expired_window_report(
             expected_sample_count: 0,
             compacted_frame_count: 0,
             total_omitted_processes: 0,
-            expired_before_retention,
-            missing_after_retention,
-            sampling_gaps: Vec::new(),
+            expired_before_retention: purely_before || expired_before_retention,
+            missing_after_retention: purely_after || missing_after_retention,
+            sampling_gaps,
             unavailable_sensors: Vec::new(),
         },
         baseline: BaselineSelection {
@@ -1234,7 +1328,7 @@ fn build_expired_window_report(
                 options
                     .replay_hint
                     .as_deref()
-                    .unwrap_or("baro report inspect <report-file.json>"),
+                    .unwrap_or(DEFAULT_REPLAY_HINT),
                 128,
             ),
         },
@@ -1243,22 +1337,112 @@ fn build_expired_window_report(
     }
 }
 
+fn classify_empty_window_reason(
+    ordered: &[&SystemSnapshot],
+    earliest: Option<u64>,
+    latest: Option<u64>,
+    req_bounds: (u64, u64),
+    boundary_flags: (bool, bool),
+) -> (CoverageStatus, Vec<SamplingGap>, UncertaintyNote) {
+    let (req_from, req_to) = req_bounds;
+    let (purely_before, purely_after) = boundary_flags;
+    if purely_before {
+        return (
+            CoverageStatus::Expired,
+            Vec::new(),
+            UncertaintyNote {
+                code: String::from("requested_window_outside_retention"),
+                summary: String::from("Requested range expired before retained ring buffer"),
+                detail: format!(
+                    "Retained snapshots span {} to {} ms; requested range ended before retention.",
+                    earliest.unwrap_or(0),
+                    latest.unwrap_or(0)
+                ),
+            },
+        );
+    }
+    if purely_after {
+        return (
+            CoverageStatus::Unavailable,
+            Vec::new(),
+            UncertaintyNote {
+                code: String::from("requested_window_after_retention"),
+                summary: String::from("Requested range begins after latest retained sample"),
+                detail: format!(
+                    "Retained snapshots span {} to {} ms; no snapshots exist for the later requested range.",
+                    earliest.unwrap_or(0),
+                    latest.unwrap_or(0)
+                ),
+            },
+        );
+    }
+    let mut gaps = Vec::new();
+    let before_ts = ordered
+        .iter()
+        .rev()
+        .find(|s| s.timestamp_ms < req_from)
+        .map(|s| s.timestamp_ms);
+    let after_ts = ordered
+        .iter()
+        .find(|s| s.timestamp_ms > req_to)
+        .map(|s| s.timestamp_ms);
+    if let (Some(a), Some(b)) = (before_ts, after_ts) {
+        gaps.push(SamplingGap {
+            from_ms: a,
+            to_ms: b,
+            gap_ms: b.saturating_sub(a),
+        });
+    }
+    (
+        CoverageStatus::Unavailable,
+        gaps,
+        UncertaintyNote {
+            code: String::from("requested_window_in_sampling_gap"),
+            summary: String::from("Requested range fell inside a sampling outage"),
+            detail: format!(
+                "Retained snapshots exist before and after {req_from} to {req_to} ms, with zero samples collected during that interval."
+            ),
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TargetResolution {
+    Found(usize),
+    Unavailable {
+        requested_ms: u64,
+        nearest_dist_ms: u64,
+    },
+}
+
 fn select_target_index(
     ordered: &[&SystemSnapshot],
     window_indices: &[usize],
     target_ms: Option<u64>,
     requested_lens: Lens,
-) -> usize {
+    cadence_ms: Option<u64>,
+) -> TargetResolution {
     if let Some(ts) = target_ms {
-        return window_indices
-            .iter()
-            .copied()
-            .min_by_key(|&idx| {
-                ordered
-                    .get(idx)
-                    .map_or(u64::MAX, |s| s.timestamp_ms.abs_diff(ts))
-            })
-            .unwrap_or_else(|| window_indices.last().copied().unwrap_or(0));
+        let tolerance = cadence_ms.unwrap_or(1_000).saturating_mul(2).max(2_500);
+        if let Some(best_idx) = window_indices.iter().copied().min_by_key(|&idx| {
+            ordered
+                .get(idx)
+                .map_or(u64::MAX, |s| s.timestamp_ms.abs_diff(ts))
+        }) && let Some(snap) = ordered.get(best_idx)
+        {
+            let dist = snap.timestamp_ms.abs_diff(ts);
+            if dist <= tolerance {
+                return TargetResolution::Found(best_idx);
+            }
+            return TargetResolution::Unavailable {
+                requested_ms: ts,
+                nearest_dist_ms: dist,
+            };
+        }
+        return TargetResolution::Unavailable {
+            requested_ms: ts,
+            nearest_dist_ms: u64::MAX,
+        };
     }
     let peak_spike = window_indices
         .iter()
@@ -1269,11 +1453,24 @@ fn select_target_index(
                 .is_some_and(|s| evaluate(s, requested_lens).health != HealthState::Healthy)
         })
         .max_by(|&a, &b| {
-            let sa = ordered.get(a).map_or(0.0, |s| composite_pressure(s));
-            let sb = ordered.get(b).map_or(0.0, |s| composite_pressure(s));
-            sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+            let ha = ordered
+                .get(a)
+                .map_or(HealthState::Healthy, |s| evaluate(s, requested_lens).health);
+            let hb = ordered
+                .get(b)
+                .map_or(HealthState::Healthy, |s| evaluate(s, requested_lens).health);
+            let sa = ordered
+                .get(a)
+                .map_or(0.0_f32, |s| snapshot_pressure_score(s));
+            let sb = ordered
+                .get(b)
+                .map_or(0.0_f32, |s| snapshot_pressure_score(s));
+            ha.cmp(&hb)
+                .then_with(|| sa.total_cmp(&sb))
+                .then_with(|| a.cmp(&b))
         });
-    peak_spike.unwrap_or_else(|| window_indices.last().copied().unwrap_or(0))
+    let chosen = peak_spike.unwrap_or_else(|| window_indices.last().copied().unwrap_or(0));
+    TargetResolution::Found(chosen)
 }
 
 fn select_baseline(
@@ -1314,8 +1511,12 @@ fn select_baseline(
         .iter()
         .copied()
         .min_by(|&a, &b| {
-            let sa = ordered.get(a).map_or(f64::MAX, |s| composite_pressure(s));
-            let sb = ordered.get(b).map_or(f64::MAX, |s| composite_pressure(s));
+            let sa = ordered
+                .get(a)
+                .map_or(f32::MAX, |s| snapshot_pressure_score(s));
+            let sb = ordered
+                .get(b)
+                .map_or(f32::MAX, |s| snapshot_pressure_score(s));
             sa.total_cmp(&sb).then_with(|| a.cmp(&b))
         })
         .unwrap_or(0);
@@ -1356,7 +1557,7 @@ fn select_pinned_baseline(
                 selected_timestamp_ms: None,
                 selected_health: None,
                 rationale: format!(
-                    "Pinned baseline {pin_ts} ms falls outside retained history ({earliest}..={latest} ms)."
+                    "Pinned baseline {pin_ts} ms falls outside retained history ({earliest} to {latest} ms)."
                 ),
             },
             None,
@@ -1466,23 +1667,80 @@ fn select_preceding_healthy_baseline(
 }
 
 fn pick_median_representative(ordered: &[&SystemSnapshot], candidates: &[usize]) -> usize {
-    let mut scored: Vec<(usize, f64)> = candidates
+    if candidates.len() <= 1 {
+        return candidates.first().copied().unwrap_or(0);
+    }
+    let vectors: Vec<(usize, [f64; 8])> = candidates
         .iter()
         .copied()
         .map(|idx| {
-            let score = ordered.get(idx).map_or(0.0, |s| {
-                f64::from(s.cpu.total_pct.value())
-                    + f64::from(s.memory.pressure_pct.value())
-                    + f64::from(s.storage.busy_pct.value())
-                    + composite_pressure(s)
-            });
-            (idx, score)
+            let vec = ordered
+                .get(idx)
+                .map_or([0.0; 8], |s| baseline_feature_vec(s));
+            (idx, vec)
         })
         .collect();
-    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    scored
-        .get(scored.len() / 2)
-        .map_or_else(|| candidates.first().copied().unwrap_or(0), |&(idx, _)| idx)
+
+    let mut medians = [0.0_f64; 8];
+    for (dim, slot) in medians.iter_mut().enumerate() {
+        let mut vals: Vec<f64> = vectors
+            .iter()
+            .filter_map(|(_, v)| v.get(dim).copied())
+            .collect();
+        vals.sort_by(f64::total_cmp);
+        *slot = vals.get(vals.len() / 2).copied().unwrap_or(0.0);
+    }
+
+    let scales: [f64; 8] = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 20.0, 50.0];
+    let mid_pos = vectors.len() / 2;
+    vectors
+        .iter()
+        .enumerate()
+        .min_by(|(pos_a, (idx_a, va)), (pos_b, (idx_b, vb))| {
+            let da = normalized_l1_distance(va, &medians, &scales);
+            let db = normalized_l1_distance(vb, &medians, &scales);
+            da.total_cmp(&db)
+                .then_with(|| pos_a.abs_diff(mid_pos).cmp(&pos_b.abs_diff(mid_pos)))
+                .then_with(|| idx_a.cmp(idx_b))
+        })
+        .map_or_else(
+            || candidates.first().copied().unwrap_or(0),
+            |(_, &(idx, _))| idx,
+        )
+}
+
+fn baseline_feature_vec(s: &SystemSnapshot) -> [f64; 8] {
+    let gpu_busy = s
+        .gpus
+        .iter()
+        .map(|g| f64::from(g.busy_pct.value()))
+        .reduce(f64::max)
+        .unwrap_or(0.0);
+    let vram_used: u64 = s.gpus.iter().map(|g| g.vram_used.as_u64()).sum();
+    let vram_total: u64 = s.gpus.iter().map(|g| g.vram_total.as_u64()).sum();
+    let gpu_vram_pct = if vram_total > 0 {
+        (vram_used as f64 / vram_total as f64) * 100.0
+    } else {
+        0.0
+    };
+    [
+        f64::from(s.cpu.total_pct.value()),
+        f64::from(s.memory.used_pct.value()),
+        f64::from(s.memory.pressure_pct.value()),
+        gpu_busy,
+        gpu_vram_pct,
+        f64::from(s.storage.busy_pct.value()),
+        f64::from(s.storage.await_ms.value()),
+        f64::from(snapshot_pressure_score(s)),
+    ]
+}
+
+fn normalized_l1_distance(a: &[f64; 8], b: &[f64; 8], scales: &[f64; 8]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .zip(scales.iter())
+        .map(|((&x, &y), &scale)| (x - y).abs() / scale)
+        .sum()
 }
 
 struct GpuSummaryValues {
@@ -1491,6 +1749,8 @@ struct GpuSummaryValues {
     vram_total: Option<MeasuredValue>,
     max_temp: Option<MeasuredValue>,
     total_power: Option<MeasuredValue>,
+    partial_power: bool,
+    partial_temp: bool,
 }
 
 fn extract_gpu_summary(snap: &SystemSnapshot) -> GpuSummaryValues {
@@ -1508,28 +1768,39 @@ fn extract_gpu_summary(snap: &SystemSnapshot) -> GpuSummaryValues {
         let bytes: u64 = snap.gpus.iter().map(|g| g.vram_total.as_u64()).sum();
         MeasuredValue::new(bytes as f64 / BYTES_PER_MIB, "MiB")
     });
-    let max_temp = snap
+    let temp_count = snap
         .gpus
         .iter()
-        .filter_map(|g| g.junction_temp_c.or(g.temp_c).map(|t| f64::from(t.value())))
-        .reduce(f64::max)
-        .map(|v| MeasuredValue::new(v, "degC"));
-    let power_sum: f64 = snap
-        .gpus
-        .iter()
-        .filter_map(|g| g.power_w.map(|w| f64::from(w.value())))
-        .sum();
-    let total_power = snap
-        .gpus
-        .iter()
-        .any(|g| g.power_w.is_some())
-        .then(|| MeasuredValue::new(power_sum, "W"));
+        .filter(|g| g.junction_temp_c.or(g.temp_c).is_some())
+        .count();
+    let partial_temp = temp_count > 0 && temp_count < snap.gpus.len();
+    let max_temp = (!snap.gpus.is_empty() && !partial_temp)
+        .then(|| {
+            snap.gpus
+                .iter()
+                .filter_map(|g| g.junction_temp_c.or(g.temp_c).map(|t| f64::from(t.value())))
+                .reduce(f64::max)
+                .map(|v| MeasuredValue::new(v, "degC"))
+        })
+        .flatten();
+    let power_count = snap.gpus.iter().filter(|g| g.power_w.is_some()).count();
+    let partial_power = power_count > 0 && power_count < snap.gpus.len();
+    let total_power = (!snap.gpus.is_empty() && power_count == snap.gpus.len()).then(|| {
+        let power_sum: f64 = snap
+            .gpus
+            .iter()
+            .filter_map(|g| g.power_w.map(|w| f64::from(w.value())))
+            .sum();
+        MeasuredValue::new(power_sum, "W")
+    });
     GpuSummaryValues {
         max_busy,
         vram_used,
         vram_total,
         max_temp,
         total_power,
+        partial_power,
+        partial_temp,
     }
 }
 
@@ -1549,11 +1820,14 @@ fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> Incident
         health: eval.health,
         effective_lens: eval.effective_lens,
         subsystems: eval.subsystems,
-        anomaly_title: eval.anomaly.as_ref().map(|a| a.title.clone()),
+        anomaly_title: eval
+            .anomaly
+            .as_ref()
+            .map(|a| sanitize_inline_text(&a.title, 128)),
         anomaly_detail: eval
             .anomaly
             .as_ref()
-            .map(|a| sanitize_inline_text(&a.detail, 160)),
+            .map(|a| sanitize_inline_text(&a.detail, 180)),
         cpu_total: MeasuredValue::new(f64::from(snap.cpu.total_pct.value()), "%"),
         cpu_run_queue: MeasuredValue::new(f64::from(snap.cpu.run_queue_len), "count"),
         cpu_psi_some10: snap
@@ -1563,6 +1837,14 @@ fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> Incident
         cpu_psi_full10: snap
             .cpu
             .psi
+            .map(|p| MeasuredValue::new(f64::from(p.full_avg10.value()), "%")),
+        cpu_irq_psi_some10: snap
+            .cpu
+            .irq_psi
+            .map(|p| MeasuredValue::new(f64::from(p.primary_some().value()), "%")),
+        cpu_irq_psi_full10: snap
+            .cpu
+            .irq_psi
             .map(|p| MeasuredValue::new(f64::from(p.full_avg10.value()), "%")),
         cpu_temp: snap
             .cpu
@@ -1622,9 +1904,12 @@ fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> Incident
             .frame
             .as_ref()
             .map(|f| MeasuredValue::new(f64::from(f.one_pct_low_fps.value()), "fps")),
-        total_power: eval
-            .total_power_w
-            .map(|w| MeasuredValue::new(f64::from(w.value()), "W")),
+        total_power: (!gpu.partial_power)
+            .then(|| {
+                eval.total_power_w
+                    .map(|w| MeasuredValue::new(f64::from(w.value()), "W"))
+            })
+            .flatten(),
         compacted_omitted_procs: snap.compacted_omitted_procs,
     }
 }
@@ -1678,11 +1963,22 @@ fn compute_deltas(
         ),
     ];
 
+    if let Some(irq_full) = &target.cpu_irq_psi_full10 {
+        deltas.push(make_delta(
+            "cpu.irq_psi_full10",
+            "%",
+            baseline.and_then(|b| b.cpu_irq_psi_full10.as_ref().map(|v| v.value)),
+            irq_full.value,
+        ));
+    }
+    let same_gpu_count = baseline.is_some_and(|b| b.gpu_count == target.gpu_count);
     if let Some(gpu_busy) = &target.gpu_max_busy {
         deltas.push(make_delta(
             "gpu.max_busy",
             "%",
-            baseline.and_then(|b| b.gpu_max_busy.as_ref().map(|v| v.value)),
+            same_gpu_count
+                .then(|| baseline.and_then(|b| b.gpu_max_busy.as_ref().map(|v| v.value)))
+                .flatten(),
             gpu_busy.value,
         ));
     }
@@ -1706,7 +2002,9 @@ fn compute_deltas(
         deltas.push(make_delta(
             "power.total",
             "W",
-            baseline.and_then(|b| b.total_power.as_ref().map(|v| v.value)),
+            same_gpu_count
+                .then(|| baseline.and_then(|b| b.total_power.as_ref().map(|v| v.value)))
+                .flatten(),
             power.value,
         ));
     }
@@ -1771,7 +2069,9 @@ fn build_redacted_workloads(
                 .collect()
         });
 
-    let compacted = target_snap.compacted_omitted_procs > 0;
+    let target_compacted = target_snap.compacted_omitted_procs > 0;
+    let baseline_compacted = baseline_snap.is_some_and(|b| b.compacted_omitted_procs > 0);
+    let any_endpoint_compacted = target_compacted || baseline_compacted;
     let mut out = Vec::with_capacity(target_groups.len().min(MAX_REPORT_WORKLOADS));
 
     for (idx, item) in target_groups
@@ -1779,7 +2079,9 @@ fn build_redacted_workloads(
         .take(MAX_REPORT_WORKLOADS)
         .enumerate()
     {
-        let base = baseline_map.get(&item.group.id);
+        let base = (!any_endpoint_compacted)
+            .then(|| baseline_map.get(&item.group.id))
+            .flatten();
         let path_redacted = !item.group.directory.is_empty() && item.group.directory != "-";
         let private_id_redacted = true;
         if path_redacted {
@@ -1803,8 +2105,12 @@ fn build_redacted_workloads(
         let io_delta_mib_per_sec =
             base.map(|b| round3(io_mib - (b.group.io_bytes_per_sec as f64 / BYTES_PER_MIB)));
 
-        let (association_strength, note) =
-            classify_workload_association(&item, target_eval.pressure_context.domain, compacted);
+        let (association_strength, note) = classify_workload_association(
+            &item,
+            target_eval.pressure_context.domain,
+            target_compacted,
+            baseline_compacted,
+        );
 
         out.push(WorkloadAssociation {
             workload_alias: format!("workload-{}", idx + 1),
@@ -1831,8 +2137,10 @@ fn build_redacted_workloads(
 fn classify_workload_association(
     item: &StabilizedWorkload,
     domain: PressureDomain,
-    compacted: bool,
+    target_compacted: bool,
+    baseline_compacted: bool,
 ) -> (AssociationStrength, String) {
+    let any_compacted = target_compacted || baseline_compacted;
     if item.bucket == AttentionBucket::Pressured {
         let domain_text = match domain {
             PressureDomain::Cpu => "CPU saturation",
@@ -1841,11 +2149,11 @@ fn classify_workload_association(
             PressureDomain::Io => "storage I/O pressure",
             PressureDomain::None => "system pressure",
         };
-        if compacted {
+        if any_compacted {
             return (
                 AssociationStrength::UncertainCompacted,
                 format!(
-                    "Elevated during {domain_text}; aged frame omitted lower-ranked processes (correlational)"
+                    "Elevated during {domain_text}; aged compaction omitted lower-ranked processes so workload deltas are omitted (correlational)"
                 ),
             );
         }
@@ -1857,17 +2165,21 @@ fn classify_workload_association(
         );
     }
     if item.bucket == AttentionBucket::Active {
-        let strength = if compacted {
+        let strength = if any_compacted {
             AssociationStrength::UncertainCompacted
         } else {
             AssociationStrength::ConcurrentElevated
         };
-        return (
-            strength,
+        let note = if any_compacted {
+            String::from(
+                "Active during the incident window; workload deltas omitted due to aged process compaction",
+            )
+        } else {
             String::from(
                 "Active during the incident window without crossing primary domain actor threshold",
-            ),
-        );
+            )
+        };
+        return (strength, note);
     }
     (
         AssociationStrength::Background,
@@ -1929,6 +2241,9 @@ fn build_coverage(
     if target_snap.cpu.psi.is_none() {
         unavailable_sensors.push(String::from("cpu.psi"));
     }
+    if target_snap.cpu.irq_psi.is_none() {
+        unavailable_sensors.push(String::from("cpu.irq_psi"));
+    }
     if target_snap.cpu.temp_c.is_none() {
         unavailable_sensors.push(String::from("cpu.temp_c"));
     }
@@ -1941,8 +2256,16 @@ fn build_coverage(
     if target_snap.storage.psi.is_none() {
         unavailable_sensors.push(String::from("storage.psi"));
     }
+    let gpu_summary = extract_gpu_summary(target_snap);
     if target_snap.gpus.is_empty() {
         unavailable_sensors.push(String::from("gpu"));
+    } else {
+        if gpu_summary.partial_power {
+            unavailable_sensors.push(String::from("gpu.power_w_partial"));
+        }
+        if gpu_summary.partial_temp {
+            unavailable_sensors.push(String::from("gpu.temp_c_partial"));
+        }
     }
     if target_snap.frame.is_none() {
         unavailable_sensors.push(String::from("frame_pacing"));
@@ -1974,6 +2297,7 @@ fn build_coverage(
 fn build_redacted_timeline(
     ordered: &[&SystemSnapshot],
     window_indices: &[usize],
+    target_global_idx: Option<usize>,
     cadence_ms: Option<u64>,
 ) -> Vec<RedactedTimelinePoint> {
     let total = window_indices.len();
@@ -1982,42 +2306,33 @@ fn build_redacted_timeline(
     }
     let gap_threshold = cadence_ms.unwrap_or(1_000).saturating_mul(3).max(5_000);
 
-    let chosen_indices: Vec<usize> = if total <= MAX_REPORT_TIMELINE_POINTS {
-        window_indices.to_vec()
+    // Detect gaps on raw consecutive samples BEFORE downsampling so bucket spacing never fabricates gaps.
+    let mut raw_gaps: Vec<Option<u64>> = Vec::with_capacity(total);
+    let mut prev_raw_ts: Option<u64> = None;
+    for &idx in window_indices {
+        let gap = ordered.get(idx).and_then(|snap| {
+            let g = prev_raw_ts.and_then(|prev| {
+                let delta = snap.timestamp_ms.saturating_sub(prev);
+                (delta > gap_threshold).then_some(delta)
+            });
+            prev_raw_ts = Some(snap.timestamp_ms);
+            g
+        });
+        raw_gaps.push(gap);
+    }
+
+    let chosen_with_gaps: Vec<(usize, Option<u64>)> = if total <= MAX_REPORT_TIMELINE_POINTS {
+        window_indices.iter().copied().zip(raw_gaps).collect()
     } else {
-        let mut sampled = Vec::with_capacity(MAX_REPORT_TIMELINE_POINTS);
-        for bucket in 0..MAX_REPORT_TIMELINE_POINTS {
-            let lo = (bucket * total) / MAX_REPORT_TIMELINE_POINTS;
-            let hi = (((bucket + 1) * total) / MAX_REPORT_TIMELINE_POINTS)
-                .max(lo + 1)
-                .min(total);
-            // Keep the highest-pressure snapshot in each bucket so spikes are never smoothed away.
-            let best = (lo..hi)
-                .filter_map(|pos| window_indices.get(pos).copied())
-                .max_by(|&a, &b| {
-                    let sa = ordered.get(a).map_or(0.0, |s| composite_pressure(s));
-                    let sb = ordered.get(b).map_or(0.0, |s| composite_pressure(s));
-                    sa.total_cmp(&sb).then_with(|| a.cmp(&b))
-                });
-            if let Some(idx) = best {
-                sampled.push(idx);
-            }
-        }
-        sampled
+        downsample_timeline_indices(ordered, window_indices, &raw_gaps, target_global_idx)
     };
 
-    let mut out = Vec::with_capacity(chosen_indices.len());
-    let mut prev_ts: Option<u64> = None;
-    for idx in chosen_indices {
+    let mut out = Vec::with_capacity(chosen_with_gaps.len());
+    for (idx, gap_before_ms) in chosen_with_gaps {
         let Some(snap) = ordered.get(idx) else {
             continue;
         };
         let ev = evaluate(snap, Lens::Auto);
-        let gap_before_ms = prev_ts.and_then(|prev| {
-            let delta = snap.timestamp_ms.saturating_sub(prev);
-            (delta > gap_threshold).then_some(delta)
-        });
-        prev_ts = Some(snap.timestamp_ms);
         let gpu_max_busy_pct = snap
             .gpus
             .iter()
@@ -2044,6 +2359,64 @@ fn build_redacted_timeline(
     out
 }
 
+fn downsample_timeline_indices(
+    ordered: &[&SystemSnapshot],
+    window_indices: &[usize],
+    raw_gaps: &[Option<u64>],
+    target_global_idx: Option<usize>,
+) -> Vec<(usize, Option<u64>)> {
+    let total = window_indices.len();
+    let target_window_pos =
+        target_global_idx.and_then(|tgt| window_indices.iter().position(|&idx| idx == tgt));
+    let mut sampled = Vec::with_capacity(MAX_REPORT_TIMELINE_POINTS);
+    for bucket in 0..MAX_REPORT_TIMELINE_POINTS {
+        let lo = (bucket * total) / MAX_REPORT_TIMELINE_POINTS;
+        let hi = (((bucket + 1) * total) / MAX_REPORT_TIMELINE_POINTS)
+            .max(lo + 1)
+            .min(total);
+        let bucket_gap = (lo..hi)
+            .filter(|&pos| pos > 0)
+            .filter_map(|pos| raw_gaps.get(pos).copied().flatten())
+            .max();
+        let chosen_pos = if bucket == 0 {
+            0
+        } else if bucket + 1 == MAX_REPORT_TIMELINE_POINTS {
+            total.saturating_sub(1)
+        } else if let Some(tpos) = target_window_pos
+            && tpos >= lo
+            && tpos < hi
+        {
+            tpos
+        } else {
+            (lo..hi)
+                .max_by(|&pa, &pb| {
+                    let ia = window_indices.get(pa).copied().unwrap_or(0);
+                    let ib = window_indices.get(pb).copied().unwrap_or(0);
+                    let ha = ordered
+                        .get(ia)
+                        .map_or(HealthState::Healthy, |s| evaluate(s, Lens::Auto).health);
+                    let hb = ordered
+                        .get(ib)
+                        .map_or(HealthState::Healthy, |s| evaluate(s, Lens::Auto).health);
+                    let sa = ordered
+                        .get(ia)
+                        .map_or(0.0_f32, |s| snapshot_pressure_score(s));
+                    let sb = ordered
+                        .get(ib)
+                        .map_or(0.0_f32, |s| snapshot_pressure_score(s));
+                    ha.cmp(&hb)
+                        .then_with(|| sa.total_cmp(&sb))
+                        .then_with(|| ia.cmp(&ib))
+                })
+                .unwrap_or(lo)
+        };
+        if let Some(&idx) = window_indices.get(chosen_pos) {
+            sampled.push((idx, bucket_gap));
+        }
+    }
+    sampled
+}
+
 fn build_redacted_markers(
     store: Option<&TaskMarkerStore>,
     start_ms: u64,
@@ -2055,23 +2428,39 @@ fn build_redacted_markers(
     };
     let in_range = store.markers_in_range(start_ms, end_ms);
     let truncated_count = in_range.len().saturating_sub(MAX_REPORT_MARKERS);
+    let mut producer_aliases: HashMap<String, String> = HashMap::new();
     let mut task_aliases: HashMap<String, String> = HashMap::new();
     let mut scope_aliases: HashMap<String, String> = HashMap::new();
     let mut omitted_text_count = 0_usize;
     let mut markers = Vec::with_capacity(in_range.len().min(MAX_REPORT_MARKERS));
 
     for marker in in_range.into_iter().take(MAX_REPORT_MARKERS) {
-        let task_alias =
-            next_deterministic_alias(&mut task_aliases, marker.task_id.as_str(), "task");
+        let raw_producer = marker.producer.as_str();
+        let raw_scope = marker.scope.as_str();
+        let raw_task_id = marker.task_id.as_str();
+
+        // Namespace task aliases per producer so independent producers using the same local ID never collide.
+        let namespaced_task_key = format!("{raw_producer}\0{raw_task_id}");
+        let task_alias = next_deterministic_alias(&mut task_aliases, &namespaced_task_key, "task");
         *redacted_items_count = redacted_items_count.saturating_add(1);
 
+        let (producer, producer_redacted) =
+            redact_marker_producer(raw_producer, raw_task_id, &mut producer_aliases);
+        if producer_redacted {
+            *redacted_items_count = redacted_items_count.saturating_add(1);
+        }
+
         let (scope, scope_redacted) =
-            redact_marker_scope(marker.scope.as_str(), &mut scope_aliases);
+            redact_marker_scope(raw_scope, raw_task_id, &mut scope_aliases);
         if scope_redacted {
             *redacted_items_count = redacted_items_count.saturating_add(1);
         }
 
-        let (approved_summary, text_redacted) = redact_marker_text(marker);
+        let (approved_summary, text_redacted) = redact_marker_text(
+            marker,
+            producer_redacted.then_some(raw_producer),
+            scope_redacted.then_some(raw_scope),
+        );
         if text_redacted {
             omitted_text_count = omitted_text_count.saturating_add(1);
             *redacted_items_count = redacted_items_count.saturating_add(1);
@@ -2082,7 +2471,8 @@ fn build_redacted_markers(
             .map(|end| end.saturating_sub(marker.timestamp_ms));
 
         markers.push(RedactedTaskMarker {
-            producer: marker.producer.as_str().to_owned(),
+            producer,
+            producer_redacted,
             scope,
             scope_redacted,
             task_alias,
@@ -2117,27 +2507,60 @@ fn next_deterministic_alias(map: &mut HashMap<String, String>, raw: &str, prefix
     next
 }
 
-fn redact_marker_scope(raw: &str, scope_aliases: &mut HashMap<String, String>) -> (String, bool) {
-    if contains_private_token(raw) {
-        let alias = next_deterministic_alias(scope_aliases, raw, "scope");
-        (alias, true)
-    } else {
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+}
+
+fn redact_marker_producer(
+    raw: &str,
+    raw_task_id: &str,
+    producer_aliases: &mut HashMap<String, String>,
+) -> (String, bool) {
+    if is_safe_identifier_label(raw, 48) && !contains_case_insensitive(raw, raw_task_id) {
         (raw.to_owned(), false)
+    } else {
+        let alias = next_deterministic_alias(producer_aliases, raw, "producer");
+        (alias, true)
     }
 }
 
-fn redact_marker_text(marker: &TaskMarker) -> (Option<String>, bool) {
+fn redact_marker_scope(
+    raw: &str,
+    raw_task_id: &str,
+    scope_aliases: &mut HashMap<String, String>,
+) -> (String, bool) {
+    if is_safe_scope_label(raw, 64) && !contains_case_insensitive(raw, raw_task_id) {
+        (raw.to_owned(), false)
+    } else {
+        let alias = next_deterministic_alias(scope_aliases, raw, "scope");
+        (alias, true)
+    }
+}
+
+fn redact_marker_text(
+    marker: &TaskMarker,
+    redacted_producer: Option<&str>,
+    redacted_scope: Option<&str>,
+) -> (Option<String>, bool) {
     let Some(summary) = &marker.summary else {
         return (None, false);
     };
     if !marker.approved_for_export {
         return (None, true);
     }
-    if contains_private_token(summary.as_str()) {
-        // Even approved text never leaks paths, IPs, credentials, or URIs.
+    let text = summary.as_str();
+    if contains_private_or_cmdline_token(text)
+        || contains_case_insensitive(text, marker.task_id.as_str())
+        || redacted_producer.is_some_and(|p| contains_case_insensitive(text, p))
+        || redacted_scope.is_some_and(|s| contains_case_insensitive(text, s))
+    {
+        // Even approved text never overrides mandatory redaction of paths, IDs, flags, or secrets.
         return (None, true);
     }
-    (Some(summary.as_str().to_owned()), false)
+    (Some(text.to_owned()), false)
 }
 
 fn detect_contradictions(
@@ -2207,7 +2630,7 @@ fn detect_contradictions(
     if target_snap.network.drops_per_sec > 0 || target_snap.network.errs_per_sec > 0 {
         out.push(ContradictoryEvidence {
             code: String::from("network_drops_not_workload_causal"),
-            summary: String::from("Network drop/error counters lack per-workload proof"),
+            summary: String::from("Network drop or error counters lack per-workload proof"),
             detail: format!(
                 "Observed {}/s drops and {}/s errors; interface counters alone do not identify a responsible workload or end-to-end packet loss.",
                 target_snap.network.drops_per_sec, target_snap.network.errs_per_sec
@@ -2221,7 +2644,8 @@ fn detect_contradictions(
 fn collect_uncertainties(
     coverage: &HistoryCoverage,
     baseline: &BaselineSelection,
-    target_snap: &SystemSnapshot,
+    baseline_compacted: bool,
+    target_compacted: bool,
     task_markers: &TaskMarkersSection,
     pinned_baseline_ms: Option<u64>,
     retained_earliest_ms: u64,
@@ -2237,12 +2661,12 @@ fn collect_uncertainties(
             ),
         });
     }
-    if coverage.compacted_frame_count > 0 || target_snap.compacted_omitted_procs > 0 {
+    if coverage.compacted_frame_count > 0 || target_compacted || baseline_compacted {
         out.push(UncertaintyNote {
             code: String::from("aged_process_compaction"),
             summary: String::from("Aged frames omitted low-priority processes"),
             detail: format!(
-                "{} frames in window were compacted ({} omitted process entries); secondary workloads may be incomplete.",
+                "{} frames in window were compacted ({} omitted process entries); baseline or target workload deltas may be incomplete.",
                 coverage.compacted_frame_count, coverage.total_omitted_processes
             ),
         });
@@ -2329,7 +2753,7 @@ fn append_marker_uncertainties(task_markers: &TaskMarkersSection, out: &mut Vec<
 fn assemble_populated_report(
     ordered: &[&SystemSnapshot],
     window_indices: &[usize],
-    target_global_idx: usize,
+    target_resolution: TargetResolution,
     markers: Option<&TaskMarkerStore>,
     options: ReportBuildOptions,
     cadence_and_cap: (Option<u64>, usize),
@@ -2344,9 +2768,6 @@ fn assemble_populated_report(
         pinned_baseline_ms: options.baseline_ms,
         requested_lens: options.requested_lens,
     };
-    let Some(&target_snap) = ordered.get(target_global_idx).or_else(|| ordered.first()) else {
-        return build_empty_report(options, requested_range, markers, history_capacity);
-    };
     let retained_earliest_ms = ordered.first().map(|s| s.timestamp_ms);
     let retained_latest_ms = ordered.last().map(|s| s.timestamp_ms);
     let earliest = retained_earliest_ms.unwrap_or(0);
@@ -2354,62 +2775,61 @@ fn assemble_populated_report(
     let req_to = options
         .to_ms
         .unwrap_or(retained_latest_ms.unwrap_or(earliest));
-
-    let target_eval = evaluate(target_snap, options.requested_lens);
-    let (baseline_selection, baseline_global_idx) = select_baseline(
-        ordered,
-        target_global_idx,
-        options.baseline_ms,
-        options.requested_lens,
-        cadence_ms,
-    );
-    let baseline_snap = baseline_global_idx.and_then(|idx| ordered.get(idx).copied());
-    let baseline_eval = baseline_snap.map(|s| evaluate(s, options.requested_lens));
-
-    let baseline_measurements = baseline_snap
-        .zip(baseline_eval.as_ref())
-        .map(|(s, ev)| extract_measurements(s, ev));
-    let target_measurements = extract_measurements(target_snap, &target_eval);
-    let deltas = compute_deltas(baseline_measurements.as_ref(), &target_measurements);
-
-    let mut redacted_items_count = 1_usize;
-    let workloads = build_redacted_workloads(
-        baseline_snap,
-        baseline_eval.as_ref(),
-        target_snap,
-        &target_eval,
-        &mut redacted_items_count,
-    );
     let observed_range = build_observed_range(
         ordered,
         window_indices,
         retained_earliest_ms,
         retained_latest_ms,
     );
+    let marker_start = observed_range
+        .start_ms
+        .map_or(req_from, |obs| req_from.min(obs));
+    let marker_end = observed_range.end_ms.map_or(req_to, |obs| req_to.max(obs));
+
+    let (target_global_idx, missing_target_note) = unpack_target_resolution(target_resolution);
+
+    let Some(&sensor_ref_snap) = target_global_idx
+        .and_then(|idx| ordered.get(idx))
+        .or_else(|| window_indices.last().and_then(|&i| ordered.get(i)))
+        .or_else(|| ordered.first())
+    else {
+        return build_empty_report(options, requested_range, markers, history_capacity);
+    };
+
+    let mut redacted_items_count = 1_usize;
     let coverage = build_coverage(
         ordered,
         window_indices,
-        target_snap,
+        sensor_ref_snap,
         cadence_ms,
         expired_before_retention,
         missing_after_retention,
     );
-    let timeline = build_redacted_timeline(ordered, window_indices, cadence_ms);
-    let task_markers = build_redacted_markers(
-        markers,
-        observed_range.start_ms.unwrap_or(req_from),
-        observed_range.end_ms.unwrap_or(req_to),
+    let timeline = build_redacted_timeline(ordered, window_indices, target_global_idx, cadence_ms);
+    let task_markers =
+        build_redacted_markers(markers, marker_start, marker_end, &mut redacted_items_count);
+
+    let comparison = build_target_comparison(
+        ordered,
+        target_global_idx,
+        options.baseline_ms,
+        options.requested_lens,
+        cadence_ms,
         &mut redacted_items_count,
     );
-    let contradictory_evidence = detect_contradictions(target_snap, &target_eval, &workloads);
-    let uncertainties = collect_uncertainties(
+
+    let mut uncertainties = collect_uncertainties(
         &coverage,
-        &baseline_selection,
-        target_snap,
+        &comparison.baseline,
+        comparison.baseline_compacted,
+        comparison.target_compacted,
         &task_markers,
         options.baseline_ms,
         earliest,
     );
+    if let Some(note) = missing_target_note {
+        uncertainties.push(note);
+    }
     let provenance = build_provenance(&options, cadence_ms, history_capacity, ordered.len());
 
     IncidentReport {
@@ -2418,20 +2838,135 @@ fn assemble_populated_report(
         exported_by: format!("baro {BARO_VERSION}"),
         redaction: RedactionSummary::strict_default(redacted_items_count),
         host_alias: options.host_alias,
-        host_context: Some(redacted_host_context(target_snap)),
+        host_context: Some(redacted_host_context(sensor_ref_snap)),
         requested_range,
         observed_range,
         coverage,
-        baseline: baseline_selection,
-        baseline_measurements,
-        target_measurements: Some(target_measurements),
-        deltas,
-        workloads,
-        contradictory_evidence,
+        baseline: comparison.baseline,
+        baseline_measurements: comparison.baseline_measurements,
+        target_measurements: comparison.target_measurements,
+        deltas: comparison.deltas,
+        workloads: comparison.workloads,
+        contradictory_evidence: comparison.contradictory_evidence,
         uncertainties,
         provenance,
         timeline,
         task_markers,
+    }
+}
+
+struct TargetComparison {
+    baseline: BaselineSelection,
+    baseline_measurements: Option<IncidentMeasurements>,
+    target_measurements: Option<IncidentMeasurements>,
+    deltas: Vec<MetricDelta>,
+    workloads: Vec<WorkloadAssociation>,
+    contradictory_evidence: Vec<ContradictoryEvidence>,
+    baseline_compacted: bool,
+    target_compacted: bool,
+}
+
+fn unpack_target_resolution(res: TargetResolution) -> (Option<usize>, Option<UncertaintyNote>) {
+    match res {
+        TargetResolution::Found(idx) => (Some(idx), None),
+        TargetResolution::Unavailable {
+            requested_ms,
+            nearest_dist_ms,
+        } => (
+            None,
+            Some(UncertaintyNote {
+                code: String::from("requested_target_unavailable"),
+                summary: String::from("Requested target timestamp had no matching retained sample"),
+                detail: format!(
+                    "Requested target {requested_ms} ms was {nearest_dist_ms} ms away from the nearest retained sample; target measurements were omitted."
+                ),
+            }),
+        ),
+    }
+}
+
+fn build_target_comparison(
+    ordered: &[&SystemSnapshot],
+    target_global_idx: Option<usize>,
+    pinned_baseline_ms: Option<u64>,
+    requested_lens: Lens,
+    cadence_ms: Option<u64>,
+    redacted_items_count: &mut usize,
+) -> TargetComparison {
+    let Some(target_idx) = target_global_idx else {
+        return TargetComparison {
+            baseline: BaselineSelection {
+                strategy: BaselineStrategy::Unavailable,
+                period_start_ms: None,
+                period_end_ms: None,
+                candidate_sample_count: 0,
+                selected_timestamp_ms: None,
+                selected_health: None,
+                rationale: String::from(
+                    "Baseline comparison omitted because requested target timestamp had no matching sample.",
+                ),
+            },
+            baseline_measurements: None,
+            target_measurements: None,
+            deltas: Vec::new(),
+            workloads: Vec::new(),
+            contradictory_evidence: Vec::new(),
+            baseline_compacted: false,
+            target_compacted: false,
+        };
+    };
+    let Some(&target_snap) = ordered.get(target_idx) else {
+        return TargetComparison {
+            baseline: BaselineSelection {
+                strategy: BaselineStrategy::Unavailable,
+                period_start_ms: None,
+                period_end_ms: None,
+                candidate_sample_count: 0,
+                selected_timestamp_ms: None,
+                selected_health: None,
+                rationale: String::from("Target reading was unavailable."),
+            },
+            baseline_measurements: None,
+            target_measurements: None,
+            deltas: Vec::new(),
+            workloads: Vec::new(),
+            contradictory_evidence: Vec::new(),
+            baseline_compacted: false,
+            target_compacted: false,
+        };
+    };
+    let target_eval = evaluate(target_snap, requested_lens);
+    let (base_sel, base_idx) = select_baseline(
+        ordered,
+        target_idx,
+        pinned_baseline_ms,
+        requested_lens,
+        cadence_ms,
+    );
+    let base_snap = base_idx.and_then(|idx| ordered.get(idx).copied());
+    let base_eval = base_snap.map(|s| evaluate(s, requested_lens));
+    let base_meas = base_snap
+        .zip(base_eval.as_ref())
+        .map(|(s, ev)| extract_measurements(s, ev));
+    let tgt_meas = extract_measurements(target_snap, &target_eval);
+    let deltas = compute_deltas(base_meas.as_ref(), &tgt_meas);
+    let workloads = build_redacted_workloads(
+        base_snap,
+        base_eval.as_ref(),
+        target_snap,
+        &target_eval,
+        redacted_items_count,
+    );
+    let contradictory_evidence = detect_contradictions(target_snap, &target_eval, &workloads);
+    TargetComparison {
+        baseline: base_sel,
+        baseline_measurements: base_meas,
+        target_measurements: Some(tgt_meas),
+        deltas,
+        workloads,
+        contradictory_evidence,
+        baseline_compacted: base_snap.is_some_and(|b| b.compacted_omitted_procs > 0),
+        target_compacted: target_snap.compacted_omitted_procs > 0,
     }
 }
 
@@ -2479,7 +3014,7 @@ fn build_provenance(
     let hint = options
         .replay_hint
         .as_deref()
-        .unwrap_or("baro report inspect <report-file.json>");
+        .unwrap_or(DEFAULT_REPLAY_HINT);
     ReplayProvenance {
         source_kind: options.source_kind,
         reproducible_offline: true,
@@ -2489,128 +3024,6 @@ fn build_provenance(
         history_retained_frames,
         replay_hint: sanitize_inline_text(hint, 128),
     }
-}
-
-fn validate_task_markers(markers: &[RedactedTaskMarker]) -> Result<(), ReportError> {
-    for mk in markers {
-        if let Some(end) = mk.end_timestamp_ms
-            && end < mk.timestamp_ms
-        {
-            return Err(ReportError::InvalidData(String::from(
-                "task marker end_timestamp_ms precedes timestamp_ms",
-            )));
-        }
-        if mk.producer.chars().any(char::is_control)
-            || mk.scope.chars().any(char::is_control)
-            || mk.task_alias.chars().any(char::is_control)
-            || mk
-                .approved_summary
-                .as_deref()
-                .is_some_and(|s| s.chars().any(char::is_control))
-        {
-            return Err(ReportError::InvalidData(String::from(
-                "control characters are forbidden in task marker fields",
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_numeric_sections(report: &IncidentReport) -> Result<(), ReportError> {
-    for delta in &report.deltas {
-        if !delta.target.is_finite()
-            || delta.baseline.is_some_and(|v| !v.is_finite())
-            || delta.delta.is_some_and(|v| !v.is_finite())
-        {
-            return Err(ReportError::InvalidData(String::from(
-                "non-finite numeric value in metric deltas",
-            )));
-        }
-    }
-    for pt in &report.timeline {
-        let finite = pt.cpu_pct.is_finite()
-            && pt.memory_used_pct.is_finite()
-            && pt.memory_pressure_pct.is_finite()
-            && pt.storage_busy_pct.is_finite()
-            && pt.storage_await_ms.is_finite()
-            && pt.gpu_max_busy_pct.is_none_or(f64::is_finite)
-            && pt.frametime_ms.is_none_or(f64::is_finite);
-        if !finite {
-            return Err(ReportError::InvalidData(String::from(
-                "non-finite numeric value in timeline",
-            )));
-        }
-    }
-    if let Some(m) = &report.baseline_measurements {
-        validate_measurements(m)?;
-    }
-    if let Some(m) = &report.target_measurements {
-        validate_measurements(m)?;
-    }
-    for wl in &report.workloads {
-        let finite = wl.cpu.value.is_finite()
-            && wl.rss.value.is_finite()
-            && wl.vram.value.is_finite()
-            && wl.io_rate.value.is_finite()
-            && wl.cpu_delta_pp.is_none_or(f64::is_finite)
-            && wl.rss_delta_mib.is_none_or(f64::is_finite)
-            && wl.vram_delta_mib.is_none_or(f64::is_finite)
-            && wl.io_delta_mib_per_sec.is_none_or(f64::is_finite);
-        if !finite
-            || wl.workload_alias.chars().any(char::is_control)
-            || wl.application.chars().any(char::is_control)
-        {
-            return Err(ReportError::InvalidData(String::from(
-                "invalid workload association field",
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_measurements(m: &IncidentMeasurements) -> Result<(), ReportError> {
-    let vals = [
-        Some(m.cpu_total.value),
-        Some(m.cpu_run_queue.value),
-        m.cpu_psi_some10.as_ref().map(|v| v.value),
-        m.cpu_psi_full10.as_ref().map(|v| v.value),
-        m.cpu_temp.as_ref().map(|v| v.value),
-        m.cpu_power.as_ref().map(|v| v.value),
-        Some(m.memory_used.value),
-        Some(m.memory_available.value),
-        Some(m.memory_total.value),
-        Some(m.memory_active_anon.value),
-        Some(m.memory_cache.value),
-        Some(m.memory_swap_used.value),
-        Some(m.memory_pressure.value),
-        m.memory_psi_some10.as_ref().map(|v| v.value),
-        m.memory_psi_full10.as_ref().map(|v| v.value),
-        m.gpu_max_busy.as_ref().map(|v| v.value),
-        m.gpu_total_vram_used.as_ref().map(|v| v.value),
-        m.gpu_total_vram_total.as_ref().map(|v| v.value),
-        m.gpu_max_temp.as_ref().map(|v| v.value),
-        m.gpu_total_power.as_ref().map(|v| v.value),
-        Some(m.storage_read_rate.value),
-        Some(m.storage_write_rate.value),
-        Some(m.storage_busy.value),
-        Some(m.storage_await.value),
-        m.storage_psi_some10.as_ref().map(|v| v.value),
-        m.storage_psi_full10.as_ref().map(|v| v.value),
-        Some(m.network_recv_rate.value),
-        Some(m.network_send_rate.value),
-        Some(m.network_drops_rate.value),
-        Some(m.network_errs_rate.value),
-        m.frame_frametime.as_ref().map(|v| v.value),
-        m.frame_gpu_busy.as_ref().map(|v| v.value),
-        m.frame_one_pct_low.as_ref().map(|v| v.value),
-        m.total_power.as_ref().map(|v| v.value),
-    ];
-    if vals.into_iter().flatten().any(|v| !v.is_finite()) {
-        return Err(ReportError::InvalidData(String::from(
-            "non-finite numeric value in measurements",
-        )));
-    }
-    Ok(())
 }
 
 fn estimate_cadence_ms(ordered: &[&SystemSnapshot]) -> Option<u64> {
@@ -2634,34 +3047,6 @@ fn estimate_cadence_ms(ordered: &[&SystemSnapshot]) -> Option<u64> {
     diffs.get(diffs.len() / 2).copied()
 }
 
-fn composite_pressure(snap: &SystemSnapshot) -> f64 {
-    let cpu_psi = snap.cpu.psi.map_or(0.0, |p| {
-        f64::from(p.primary_some().value()) + f64::from(p.full_avg10.value()) * 2.0
-    });
-    let mem_psi = snap.memory.psi.map_or(0.0, |p| {
-        f64::from(p.primary_some().value()) + f64::from(p.full_avg10.value()) * 2.0
-    });
-    let io_psi = snap.storage.psi.map_or(0.0, |p| {
-        f64::from(p.primary_some().value()) + f64::from(p.full_avg10.value()) * 2.0
-    });
-    let await_pen = (f64::from(snap.storage.await_ms.value()) - 10.0).max(0.0) * 1.5;
-    let throttle_pen = if snap.gpus.iter().any(|g| g.throttled) {
-        100.0
-    } else {
-        0.0
-    };
-    let frame_pen = snap.frame.as_ref().map_or(0.0, |f| {
-        (f64::from(f.frametime_ms.value()) - 10.0).max(0.0) * 3.0
-    });
-    cpu_psi
-        + mem_psi
-        + io_psi
-        + f64::from(snap.memory.pressure_pct.value()) * 0.4
-        + await_pen
-        + throttle_pen
-        + frame_pen
-}
-
 fn sanitize_app_basename(raw: &str) -> String {
     let trimmed = raw.trim();
     // Strip any whitespace-separated command-line arguments if a label ever contained them.
@@ -2674,7 +3059,7 @@ fn sanitize_app_basename(raw: &str) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_APP_NAME_CHARS)
         .collect::<String>();
-    if base.is_empty() || contains_private_token(&base) {
+    if base.is_empty() || contains_private_or_cmdline_token(&base) {
         String::from("unknown-app")
     } else {
         base
@@ -2691,64 +3076,10 @@ fn sanitize_inline_text(raw: &str, max_chars: usize) -> String {
     if cleaned.is_empty() {
         return String::from("unavailable");
     }
-    if contains_private_token(&cleaned) {
-        return String::from("[redacted]");
+    if contains_private_or_cmdline_token(&cleaned) {
+        return String::from("redacted");
     }
     cleaned
-}
-
-/// Detects absolute/home paths, Windows drive/UNC paths, URIs, credentials, emails, IPs, or secret key-value patterns.
-fn contains_private_token(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("://")
-        || lower.contains("bearer ")
-        || lower.contains("token=")
-        || lower.contains("secret=")
-        || lower.contains("password=")
-        || lower.contains("api_key=")
-        || lower.contains("apikey=")
-        || lower.contains("passwd=")
-        || lower.contains("authorization:")
-        || lower.contains("~/")
-        || lower.contains("~\\")
-        || lower.contains("\\\\")
-    {
-        return true;
-    }
-    let bytes = text.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':'
-            && idx > 0
-            && bytes.get(idx - 1).is_some_and(u8::is_ascii_alphabetic)
-            && bytes.get(idx + 1).is_some_and(|&n| n == b'\\' || n == b'/')
-        {
-            return true;
-        }
-    }
-    let mut seen_tokens: HashSet<&str> = HashSet::new();
-    for raw_tok in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '=')
-    }) {
-        let tok = raw_tok.trim();
-        if tok.is_empty() || !seen_tokens.insert(tok) {
-            continue;
-        }
-        if tok.starts_with('/') && tok.len() > 1 {
-            return true;
-        }
-        if tok.contains('@') {
-            return true;
-        }
-        if tok.parse::<IpAddr>().is_ok() {
-            return true;
-        }
-        if let Some((host, _port)) = tok.rsplit_once(':')
-            && host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn round3(val: f64) -> f64 {

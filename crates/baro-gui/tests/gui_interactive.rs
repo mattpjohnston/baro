@@ -2024,7 +2024,7 @@ fn desktop_report_mouse_palette_and_offline_window_parity() {
     // Reopen saved file in a completely offline `TelemetrySource::OfflineReport` window (zero live host access).
     let mut offline_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
     offline_state
-        .reopen_report_from_file(&exported_path)
+        .open_offline_report_session(&exported_path)
         .expect("reopen offline");
     let (offline_view, mut offline_vcx) = open_window_with_state(
         offline_state,
@@ -2036,7 +2036,75 @@ fn desktop_report_mouse_palette_and_offline_window_parity() {
         v.state.is_report_modal_open() && v.state.is_report_reopened()
     }));
     assert!(offline_vcx.debug_bounds("baro-report-dialog").is_some());
+    // Closing and re-opening (`Esc` then `r`) in offline mode preserves the loaded offline document!
+    offline_vcx.simulate_keystrokes("escape r");
+    offline_vcx.run_until_parked();
+    assert!(offline_vcx.read_entity(&offline_view, |v, _| {
+        v.state.is_report_modal_open()
+            && v.state.is_report_reopened()
+            && v.state
+                .report_preview()
+                .is_some_and(|r| r.coverage.sample_count > 0)
+    }));
     cleanup_window(offline_vcx);
 
+    // Exported desktop filename is neutral (no host alias embedded).
+    let fname = exported_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("fname");
+    assert!(fname.starts_with("baro-incident-"));
+    assert!(!fname.contains("host-"));
+
     let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn desktop_reopen_replaces_stale_status_on_error_and_aligns_ribbon_markers() {
+    use baro_core::markers::{MarkerKind, MarkerProducer, MarkerScope, TaskId, TaskMarker};
+
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create err dir");
+
+    let mut err_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    err_state.set_report_export_dir(export_dir.clone());
+    err_state.open_report_preview();
+    let exported_path = err_state
+        .export_active_report_default()
+        .expect("export baseline");
+    std::fs::write(&exported_path, "{broken json").expect("corrupt file");
+    assert!(err_state.reopen_last_exported_report().is_err());
+    assert!(
+        err_state
+            .report_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Reopen failed:"))
+    );
+    let _ = std::fs::remove_dir_all(&export_dir);
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sim = SimCollector::with_scenario(3, SimScenario::AgentsMemory);
+    let base = sim.preseed_history(1).remove(0);
+    for ts in [0_u64, 1_000, 61_000, 62_000] {
+        let mut frame = base.clone();
+        frame.timestamp_ms = ts;
+        state.push_local_snapshot(frame);
+    }
+    let _ = state.ingest_task_marker(TaskMarker::new(
+        MarkerProducer::new("ci").expect("p"),
+        MarkerScope::new("build").expect("s"),
+        TaskId::new("t1").expect("id"),
+        MarkerKind::Fail,
+        1_000,
+    ));
+    let ticks = state.active_view().ribbon.marker_ticks;
+    assert_eq!(ticks.len(), 1);
+    let ratio = ticks.first().expect("tick").ratio;
+    // Frame index 1 of 4 maps to 1/3 (~0.333), matching the ribbon sample & scrub cursor (not 1/62 = 0.016).
+    assert!(
+        (ratio - (1.0 / 3.0)).abs() < 0.02,
+        "expected marker ratio ~0.333 aligned to frame index, got {ratio}"
+    );
 }

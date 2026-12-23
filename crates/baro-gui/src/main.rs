@@ -185,7 +185,7 @@ fn build_launch_plan(
         );
         state.hud_corner = cli.hud_corner;
         state.set_tray_readout(cli.tray_readout);
-        state.reopen_report_from_file(report_path)?;
+        state.open_offline_report_session(report_path)?;
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::OfflineReport,
@@ -207,7 +207,7 @@ fn build_launch_plan(
         state.set_report_source_kind(ReplaySourceKind::DemoSimulation);
         preseed_demo_multi(&mut state, &mut sims, 120);
         if let Some(markers_path) = &cli.markers_file {
-            let _ = state.load_task_markers_file(markers_path)?;
+            let _ = state.attach_markers_file(markers_path.clone())?;
         }
         return Ok(LaunchPlan {
             state,
@@ -236,7 +236,7 @@ fn build_launch_plan(
         state.set_tray_readout(cli.tray_readout);
         state.set_report_source_kind(ReplaySourceKind::DemoSimulation);
         if let Some(markers_path) = &cli.markers_file {
-            let _ = state.load_task_markers_file(markers_path)?;
+            let _ = state.attach_markers_file(markers_path.clone())?;
         }
         return Ok(LaunchPlan {
             state,
@@ -260,9 +260,14 @@ fn build_launch_plan(
     );
     state.hud_corner = cli.hud_corner;
     state.set_tray_readout(cli.tray_readout);
-    state.set_report_source_kind(ReplaySourceKind::LiveDaemon);
+    let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
+        ReplaySourceKind::LocalCollector
+    } else {
+        ReplaySourceKind::LiveDaemon
+    };
+    state.set_report_source_kind(source_kind);
     if let Some(markers_path) = &cli.markers_file {
-        let _ = state.load_task_markers_file(markers_path)?;
+        let _ = state.attach_markers_file(markers_path.clone())?;
     }
     Ok(LaunchPlan {
         state,

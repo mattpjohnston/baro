@@ -950,8 +950,13 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
     )
     .expect("offline report");
     let mut empty_state = AppState::new(ThemeKind::Dark);
-    empty_state.open_reopened_report(offline_report);
+    empty_state.open_offline_viewer(offline_report);
     let reopened = render_to_string(&empty_state, 96, 26);
     assert_no_box_corners(&reopened);
     assert!(reopened.contains("offline-box"));
+    // Pressing Esc in dedicated offline viewer exits cleanly instead of showing "Collecting initial telemetry...".
+    assert_eq!(
+        empty_state.handle_key(key_press(KeyCode::Esc)),
+        LoopAction::Quit
+    );
 }

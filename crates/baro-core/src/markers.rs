@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -29,6 +30,7 @@ const MAX_TASK_ID_CHARS: usize = 64;
 const MAX_SUMMARY_CHARS: usize = 160;
 const MAX_INGEST_WARNINGS: usize = 16;
 const MAX_TRACKED_PRODUCERS: usize = 64;
+const MAX_RETAINED_PER_PRODUCER: usize = 64;
 
 /// Error constructing, parsing, or loading scoped task markers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +387,58 @@ impl MarkerIngestSummary {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ProducerRateState {
+    high_water_ms: u64,
+    window_timestamps: VecDeque<u64>,
+    backdated_in_epoch: usize,
+}
+
+impl ProducerRateState {
+    fn new(first_ts: u64) -> Self {
+        Self {
+            high_water_ms: first_ts,
+            window_timestamps: VecDeque::new(),
+            backdated_in_epoch: 0,
+        }
+    }
+
+    fn try_admit(&mut self, ts: u64, max_per_window: usize, flood_window_ms: u64) -> bool {
+        if ts > self.high_water_ms {
+            let prev_hw = self.high_water_ms;
+            self.high_water_ms = ts;
+            let min_ts = self.high_water_ms.saturating_sub(flood_window_ms);
+            while self
+                .window_timestamps
+                .front()
+                .is_some_and(|&old| old < min_ts)
+            {
+                let _ = self.window_timestamps.pop_front();
+            }
+            if self.high_water_ms.saturating_sub(prev_hw) >= flood_window_ms {
+                self.backdated_in_epoch = 0;
+            }
+        }
+        let min_ts = self.high_water_ms.saturating_sub(flood_window_ms);
+        let active_count = self
+            .window_timestamps
+            .len()
+            .saturating_add(self.backdated_in_epoch);
+        if active_count >= max_per_window {
+            return false;
+        }
+        if ts < min_ts {
+            // Backdated markers outside the active high-water window consume the producer's
+            // epoch budget without being pruned away by subsequent arrivals.
+            self.backdated_in_epoch = self.backdated_in_epoch.saturating_add(1);
+        } else {
+            let insert_pos = self.window_timestamps.partition_point(|&old| old <= ts);
+            self.window_timestamps.insert(insert_pos, ts);
+        }
+        true
+    }
+}
+
 /// Bounded, flood-protected storage for optional scoped task markers.
 #[derive(Debug, Clone)]
 pub struct TaskMarkerStore {
@@ -392,9 +446,10 @@ pub struct TaskMarkerStore {
     capacity: usize,
     max_per_producer_window: usize,
     flood_window_ms: u64,
-    producer_windows: HashMap<String, VecDeque<u64>>,
+    producer_windows: HashMap<String, ProducerRateState>,
     rejected_malformed_total: usize,
     dropped_flood_total: usize,
+    attached_file: Option<MarkerFileWatcher>,
 }
 
 impl Default for TaskMarkerStore {
@@ -429,6 +484,7 @@ impl TaskMarkerStore {
             producer_windows: HashMap::new(),
             rejected_malformed_total: 0,
             dropped_flood_total: 0,
+            attached_file: None,
         }
     }
 
@@ -473,15 +529,14 @@ impl TaskMarkerStore {
         if !self.producer_windows.contains_key(&key)
             && self.producer_windows.len() >= MAX_TRACKED_PRODUCERS
         {
-            // Evict the stalest producer window whose newest marker is older than the active flood window;
+            // Evict the stalest producer window whose high-water timestamp is older than the active flood window;
             // otherwise treat excessive distinct-producer bursts as a flood to bound memory.
             let stale_key = self
                 .producer_windows
                 .iter()
-                .filter_map(|(prod, win)| {
-                    let newest = win.back().copied().unwrap_or(0);
-                    (marker.timestamp_ms.saturating_sub(newest) > self.flood_window_ms)
-                        .then_some((newest, prod.clone()))
+                .filter_map(|(prod, state)| {
+                    (marker.timestamp_ms.saturating_sub(state.high_water_ms) > self.flood_window_ms)
+                        .then_some((state.high_water_ms, prod.clone()))
                 })
                 .min_by_key(|(ts, _)| *ts)
                 .map(|(_, prod)| prod);
@@ -492,23 +547,36 @@ impl TaskMarkerStore {
                 return MarkerIngestStatus::DroppedFloodLimit;
             }
         }
-        let win = self.producer_windows.entry(key).or_default();
-        // Keep the per-producer rate window anchored to the newest seen timestamp so backdated floods cannot bypass caps.
-        let latest_ts = win.back().copied().unwrap_or(marker.timestamp_ms);
-        let anchor_ts = latest_ts.max(marker.timestamp_ms);
-        let min_window_ts = anchor_ts.saturating_sub(self.flood_window_ms);
-        while win.front().is_some_and(|&ts| ts < min_window_ts) {
-            let _ = win.pop_front();
-        }
-        if win.len() >= self.max_per_producer_window {
+        let rate_state = self
+            .producer_windows
+            .entry(key)
+            .or_insert_with(|| ProducerRateState::new(marker.timestamp_ms));
+        if !rate_state.try_admit(
+            marker.timestamp_ms,
+            self.max_per_producer_window,
+            self.flood_window_ms,
+        ) {
             self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
             return MarkerIngestStatus::DroppedFloodLimit;
         }
-        let insert_pos = win.partition_point(|&ts| ts <= marker.timestamp_ms);
-        win.insert(insert_pos, marker.timestamp_ms);
 
+        let per_producer_cap = MAX_RETAINED_PER_PRODUCER.min(self.capacity);
+        let producer_owned = self
+            .markers
+            .iter()
+            .filter(|existing| existing.producer == marker.producer)
+            .count();
         let mut evicted = false;
-        if self.markers.len() >= self.capacity {
+        if producer_owned >= per_producer_cap {
+            if let Some(pos) = self
+                .markers
+                .iter()
+                .position(|existing| existing.producer == marker.producer)
+            {
+                let _ = self.markers.remove(pos);
+                evicted = true;
+            }
+        } else if self.markers.len() >= self.capacity {
             let _ = self.markers.pop_front();
             evicted = true;
         }
@@ -522,6 +590,11 @@ impl TaskMarkerStore {
 
     /// Parses and ingests optional newline-delimited JSON markers safely, bounding line count and rejecting malformed lines.
     pub fn ingest_ndjson(&mut self, raw: &str) -> MarkerIngestSummary {
+        self.ingest_ndjson_bytes(raw.as_bytes())
+    }
+
+    /// Parses bounded raw NDJSON bytes line-by-line so one invalid UTF-8 line never aborts valid markers.
+    pub fn ingest_ndjson_bytes(&mut self, raw: &[u8]) -> MarkerIngestSummary {
         let mut summary = MarkerIngestSummary::default();
         if raw.len() > MAX_MARKER_INPUT_BYTES {
             self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
@@ -534,12 +607,13 @@ impl TaskMarkerStore {
             return summary;
         }
 
-        for (idx, raw_line) in raw.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        let mut non_empty_lines = 0_usize;
+        for (idx, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+            let trimmed_bytes = trim_ascii_line(raw_line);
+            if trimmed_bytes.is_empty() || trimmed_bytes.first() == Some(&b'#') {
                 continue;
             }
-            if idx >= MAX_MARKER_INPUT_LINES {
+            if non_empty_lines >= MAX_MARKER_INPUT_LINES {
                 summary.truncated_input_lines = summary.truncated_input_lines.saturating_add(1);
                 self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
                 summary.dropped_flood = summary.dropped_flood.saturating_add(1);
@@ -550,6 +624,14 @@ impl TaskMarkerStore {
                 }
                 continue;
             }
+            non_empty_lines = non_empty_lines.saturating_add(1);
+
+            let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
+                self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
+                summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
+                summary.push_warning(format!("line {}: invalid UTF-8", idx + 1));
+                continue;
+            };
             match TaskMarker::parse_json_line(line) {
                 Ok(marker) => match self.ingest(marker) {
                     MarkerIngestStatus::Accepted => {
@@ -581,25 +663,50 @@ impl TaskMarkerStore {
         summary
     }
 
-    /// Reads an optional bounded NDJSON marker file from disk without panicking or allocating unbounded memory.
+    /// Reads an optional bounded NDJSON marker file from disk safely (rejecting symlinks, pipes, and oversized files).
     ///
     /// # Errors
-    /// Returns [`MarkerError::Io`] or [`MarkerError::InputTooLarge`] if the file cannot be read or exceeds 256 KiB.
+    /// Returns [`MarkerError::Io`] or [`MarkerError::InputTooLarge`] if the file is unsafe, unreadable, or exceeds 256 KiB.
     pub fn load_ndjson_file(&mut self, path: &Path) -> Result<MarkerIngestSummary, MarkerError> {
-        let file = File::open(path).map_err(|err| MarkerError::Io(err.to_string()))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| MarkerError::Io(String::from("unable to inspect marker file metadata")))?;
+        if meta.file_type().is_symlink() {
+            return Err(MarkerError::Io(String::from(
+                "refusing to read task markers through a symlink",
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(MarkerError::Io(String::from(
+                "task marker input must be a regular file",
+            )));
+        }
+        if meta.len() > MAX_MARKER_INPUT_BYTES as u64 {
+            return Err(MarkerError::InputTooLarge {
+                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                limit: MAX_MARKER_INPUT_BYTES,
+            });
+        }
+        let file = File::open(path)
+            .map_err(|_| MarkerError::Io(String::from("unable to open task marker file")))?;
+        let handle_meta = file
+            .metadata()
+            .map_err(|_| MarkerError::Io(String::from("unable to verify task marker handle")))?;
+        if !handle_meta.file_type().is_file() {
+            return Err(MarkerError::Io(String::from(
+                "task marker handle is not a regular file",
+            )));
+        }
         let mut buf = Vec::new();
         file.take((MAX_MARKER_INPUT_BYTES + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|err| MarkerError::Io(err.to_string()))?;
+            .map_err(|_| MarkerError::Io(String::from("unable to read task marker file")))?;
         if buf.len() > MAX_MARKER_INPUT_BYTES {
             return Err(MarkerError::InputTooLarge {
                 bytes: buf.len(),
                 limit: MAX_MARKER_INPUT_BYTES,
             });
         }
-        let raw = String::from_utf8(buf)
-            .map_err(|err| MarkerError::Parse(format!("marker file is not valid UTF-8: {err}")))?;
-        Ok(self.ingest_ndjson(&raw))
+        Ok(self.ingest_ndjson_bytes(&buf))
     }
 
     /// Returns retained markers overlapping `[start_ms, end_ms]` in deterministic chronological order.
@@ -627,6 +734,47 @@ impl TaskMarkerStore {
         self.markers_in_range(0, u64::MAX)
     }
 
+    /// Attaches an optional local NDJSON marker file for initial load and bounded live refresh.
+    ///
+    /// # Errors
+    /// Returns [`MarkerError`] if the file fails safety, size, or read checks.
+    pub fn attach_file(&mut self, path: PathBuf) -> Result<MarkerIngestSummary, MarkerError> {
+        let stamp = regular_file_stamp(&path);
+        let summary = self.load_ndjson_file(&path)?;
+        self.attached_file = Some(MarkerFileWatcher {
+            path,
+            last_stamp: stamp,
+        });
+        Ok(summary)
+    }
+
+    /// Reloads the attached NDJSON marker file only when its size or modification time changed.
+    ///
+    /// Replaces the retained markers and counters cleanly on reload without double-counting
+    /// malformed or flood-dropped entries, leaving the prior store intact on transient errors.
+    pub fn refresh_attached_file(&mut self) -> bool {
+        let Some(attached) = self.attached_file.as_ref() else {
+            return false;
+        };
+        let Some(next_stamp) = regular_file_stamp(&attached.path) else {
+            return false;
+        };
+        if attached.last_stamp == Some(next_stamp) {
+            return false;
+        }
+        let mut reloaded = self.fresh_with_same_limits();
+        if reloaded.load_ndjson_file(&attached.path).is_ok() {
+            reloaded.attached_file = Some(MarkerFileWatcher {
+                path: attached.path.clone(),
+                last_stamp: Some(next_stamp),
+            });
+            *self = reloaded;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Clears all retained markers and flood counters.
     pub fn clear(&mut self) {
         self.markers.clear();
@@ -634,4 +782,46 @@ impl TaskMarkerStore {
         self.rejected_malformed_total = 0;
         self.dropped_flood_total = 0;
     }
+
+    #[must_use]
+    fn fresh_with_same_limits(&self) -> Self {
+        Self::with_limits(
+            self.capacity,
+            self.max_per_producer_window,
+            self.flood_window_ms,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MarkerFileWatcher {
+    path: PathBuf,
+    last_stamp: Option<(u64, SystemTime)>,
+}
+
+fn regular_file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
+    Some((meta.len(), mtime))
+}
+
+fn trim_ascii_line(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }

@@ -148,11 +148,21 @@ fn assert_strict_redaction_invariants(report: &IncidentReport, json: &str, text:
     assert_eq!(m1.scope, "eval-suite");
     assert_eq!(m1.approved_summary, None);
     assert!(m1.text_redacted);
-    assert_eq!(
-        m2.approved_summary.as_deref(),
-        Some("epoch 4 completed slowly")
+    assert!(
+        report
+            .task_markers
+            .markers
+            .iter()
+            .any(|m| m.approved_summary.as_deref() == Some("epoch 4 completed slowly"))
     );
-    assert!(!m2.text_redacted);
+    // Strict marker redaction covers producers, scopes, task IDs, and approved CLI flags.
+    let m_win = report.task_markers.markers.get(3);
+    assert!(m_win.is_some_and(|m| m.producer_redacted
+        && m.producer.starts_with("producer-")
+        && m.scope_redacted
+        && m.scope.starts_with("scope-")
+        && m.approved_summary.is_none()
+        && m.text_redacted));
 
     assert!(json.len() <= MAX_REPORT_JSON_BYTES);
     let forbidden_secrets = [
@@ -175,6 +185,10 @@ fn assert_strict_redaction_invariants(report: &IncidentReport, json: &str, text:
         "hunter2",
         "checkpoint.pt",
         "abc12345",
+        "worker.exe",
+        "pid=7625",
+        "private-project",
+        "--package",
     ];
     for secret in forbidden_secrets {
         assert!(
@@ -235,9 +249,24 @@ fn strict_default_redaction_never_leaks_private_fields_and_round_trips_offline()
         MarkerText::new("epoch 4 completed slowly").expect("clean approved summary"),
         true,
     );
+    let win_producer_marker = TaskMarker::new(
+        MarkerProducer::new("C:\\Users\\Example\\worker.exe").expect("win producer"),
+        MarkerScope::new("pid=7625").expect("pid scope"),
+        TaskId::new("jira-SECRET-999").expect("task id"),
+        MarkerKind::Start,
+        mid_ts.saturating_add(2_000),
+    )
+    .with_summary(
+        MarkerText::new("cargo test --package private-project").expect("cli summary"),
+        true,
+    );
     assert_eq!(markers.ingest(start_marker), MarkerIngestStatus::Accepted);
     assert_eq!(markers.ingest(fail_marker), MarkerIngestStatus::Accepted);
     assert_eq!(markers.ingest(clean_approved), MarkerIngestStatus::Accepted);
+    assert_eq!(
+        markers.ingest(win_producer_marker),
+        MarkerIngestStatus::Accepted
+    );
 
     let report = IncidentReport::from_history(
         &history,
@@ -259,7 +288,7 @@ fn strict_default_redaction_never_leaks_private_fields_and_round_trips_offline()
     assert_eq!(target.memory_used.unit, "%");
     assert_eq!(target.memory_available.unit, "MiB");
     assert_eq!(target.storage_await.unit, "ms");
-    assert_eq!(report.task_markers.markers.len(), 3);
+    assert_eq!(report.task_markers.markers.len(), 4);
 
     let json = report.to_json_pretty().expect("pretty json");
     let text = report.render_text_summary();
@@ -333,7 +362,8 @@ fn preserves_partial_compacted_gaps_and_contradictory_evidence() {
         if i < 5 {
             s.compacted_omitted_procs = 24;
         }
-        if i == 3 {
+        // Place CPU outlier (frame 10) and GPU outlier (frame 12) INSIDE the post-gap healthy candidate window!
+        if i == 10 {
             s.cpu.total_pct = Percent::new(75.0);
         }
         if i == 18 {
@@ -561,6 +591,37 @@ fn reopen_rejects_oversized_wrong_schema_auto_upload_and_symlinks() {
         Err(ReportError::SizeLimitExceeded { .. })
     ));
 
+    // Reject conservative alias violations and never echo untrusted schema strings in errors.
+    assert!(HostAlias::new("runner 10.8.12.11").is_err());
+    assert!(HostAlias::new("example.internal").is_err());
+    let mut secret_schema = base.clone();
+    secret_schema.schema = String::from("/home/example/private");
+    let secret_schema_err = IncidentReport::from_json_str(
+        &serde_json::to_string(&secret_schema).expect("ser secret schema"),
+    )
+    .expect_err("must reject bad schema");
+    assert!(
+        !secret_schema_err
+            .to_string()
+            .contains("/home/example/private")
+    );
+    assert!(!format!("{secret_schema_err:?}").contains("/home/example/private"));
+
+    // Reject tampered offline reports that try to bypass redaction or smuggle unknown keys.
+    let mut bad_hint = base.clone();
+    bad_hint.provenance.replay_hint = String::from("inspect /home/example/private/secret.json");
+    assert!(
+        IncidentReport::from_json_str(&serde_json::to_string(&bad_hint).expect("ser")).is_err()
+    );
+    let mut empty_cats = base.clone();
+    empty_cats.redaction.omitted_categories.clear();
+    assert!(
+        IncidentReport::from_json_str(&serde_json::to_string(&empty_cats).expect("ser")).is_err()
+    );
+    let mut bad_ctl = base.clone();
+    bad_ctl.baseline.rationale = String::from("ok\u{0007}bell");
+    assert!(IncidentReport::from_json_str(&serde_json::to_string(&bad_ctl).expect("ser")).is_err());
+
     #[cfg(unix)]
     {
         let target = dir.join("real.json");
@@ -572,5 +633,242 @@ fn reopen_rejects_oversized_wrong_schema_auto_upload_and_symlinks() {
             Err(ReportError::Io(_))
         ));
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_regressions_backdated_flood_and_timeline_endpoints() {
+    let mut store = TaskMarkerStore::new();
+    let leg = TaskMarker::new(
+        MarkerProducer::new("legit-runner").expect("p"),
+        MarkerScope::new("stage").expect("s"),
+        TaskId::new("job-1").expect("id"),
+        MarkerKind::Start,
+        900_000,
+    );
+    assert_eq!(store.ingest(leg), MarkerIngestStatus::Accepted);
+    let current = TaskMarker::new(
+        MarkerProducer::new("backdate-bot").expect("p"),
+        MarkerScope::new("loop").expect("s"),
+        TaskId::new("job-1").expect("id"),
+        MarkerKind::Start,
+        1_000_000,
+    );
+    assert_eq!(store.ingest(current), MarkerIngestStatus::Accepted);
+    for i in 0..99_u64 {
+        let back = TaskMarker::new(
+            MarkerProducer::new("backdate-bot").expect("p"),
+            MarkerScope::new("loop").expect("s"),
+            TaskId::new(format!("old-{i}")).expect("id"),
+            MarkerKind::Start,
+            500_000 + i,
+        );
+        let _ = store.ingest(back);
+    }
+    assert!(store.dropped_flood_total() >= 68);
+    assert!(
+        store
+            .all_sorted()
+            .iter()
+            .any(|m| m.producer.as_str() == "legit-runner")
+    );
+
+    let mut mixed_bytes = Vec::new();
+    mixed_bytes.extend_from_slice(b"{\"producer\":\"prod-a\",\"scope\":\"s\",\"task_id\":\"same-id\",\"kind\":\"start\",\"timestamp_ms\":1000}\n");
+    mixed_bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    mixed_bytes.extend_from_slice(b"{\"producer\":\"prod-b\",\"scope\":\"s\",\"task_id\":\"same-id\",\"kind\":\"start\",\"timestamp_ms\":1001}\n");
+    let mut utf8_store = TaskMarkerStore::new();
+    let res = utf8_store.ingest_ndjson_bytes(&mixed_bytes);
+    assert_eq!(res.accepted, 2);
+    assert_eq!(res.rejected_malformed, 1);
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames_900 = sim.preseed_history(900);
+    let r900 = IncidentReport::from_snapshots(
+        &frames_900,
+        Some(&utf8_store),
+        ReportBuildOptions {
+            from_ms: Some(1_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("900-frame report");
+    assert_eq!(r900.coverage.sampling_gaps.len(), 0);
+    assert_eq!(
+        r900.timeline
+            .iter()
+            .filter(|p| p.gap_before_ms.is_some())
+            .count(),
+        0
+    );
+    assert_eq!(
+        r900.timeline.first().map(|p| p.timestamp_ms),
+        r900.observed_range.start_ms
+    );
+    assert_eq!(
+        r900.timeline.last().map(|p| p.timestamp_ms),
+        r900.observed_range.end_ms
+    );
+    let aliases: Vec<&str> = r900
+        .task_markers
+        .markers
+        .iter()
+        .map(|m| m.task_alias.as_str())
+        .collect();
+    assert_eq!(aliases.len(), 2);
+    assert_ne!(aliases.first(), aliases.get(1));
+}
+
+#[test]
+fn codex_regressions_gpu_outlier_irq_stall_partial_power_and_ranges() {
+    use baro_core::types::{PsiMetric, Watts};
+
+    let mut base_frames = Vec::new();
+    for i in 0..9_u64 {
+        let mut s = build_healthy_snap(50_000 + i * 1_000, 15.0, 30.0);
+        if let Some(g0) = s.gpus.first().cloned() {
+            let mut g1 = g0;
+            g1.index = 1;
+            g1.power_w = if i == 7 {
+                None
+            } else {
+                Some(Watts::new(100.0))
+            };
+            s.gpus.push(g1);
+        }
+        if i == 3
+            && let Some(g0) = s.gpus.first_mut()
+        {
+            g0.busy_pct = Percent::new(88.0);
+        }
+        if i == 7 {
+            s.cpu.irq_psi = Some(PsiMetric {
+                some_avg10: None,
+                some_avg60: None,
+                some_avg300: None,
+                full_avg10: Percent::new(35.0),
+                full_avg60: Percent::new(20.0),
+                full_avg300: Percent::new(10.0),
+            });
+        }
+        if i == 8 {
+            s.memory.pressure_pct = Percent::new(72.0);
+        }
+        base_frames.push(s);
+    }
+    let irq_report =
+        IncidentReport::from_snapshots(&base_frames, None, ReportBuildOptions::default())
+            .expect("irq report");
+    assert_eq!(
+        irq_report
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(57_000)
+    );
+    assert_ne!(irq_report.baseline.selected_timestamp_ms, Some(53_000));
+    let tgt = irq_report.target_measurements.as_ref().expect("target");
+    assert!(tgt.cpu_irq_psi_full10.is_some());
+    assert!(tgt.gpu_total_power.is_none());
+    assert!(tgt.total_power.is_none());
+    assert!(
+        irq_report
+            .coverage
+            .unavailable_sensors
+            .iter()
+            .any(|s| s == "gpu.power_w_partial")
+    );
+
+    assert!(
+        IncidentReport::from_snapshots(
+            &base_frames,
+            None,
+            ReportBuildOptions {
+                from_ms: Some(55_000),
+                target_ms: Some(50_000),
+                ..ReportBuildOptions::default()
+            }
+        )
+        .is_err()
+    );
+    let to_only_expired = IncidentReport::from_snapshots(
+        &base_frames,
+        None,
+        ReportBuildOptions {
+            to_ms: Some(40_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("to_only_expired");
+    assert_eq!(to_only_expired.coverage.status, CoverageStatus::Expired);
+
+    let gapped = vec![
+        build_healthy_snap(10_000, 10.0, 20.0),
+        build_healthy_snap(90_000, 10.0, 20.0),
+    ];
+    let in_gap = IncidentReport::from_snapshots(
+        &gapped,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(30_000),
+            to_ms: Some(60_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("in_gap");
+    assert_eq!(in_gap.coverage.status, CoverageStatus::Unavailable);
+    assert!(!in_gap.coverage.expired_before_retention);
+    assert!(
+        in_gap
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "requested_window_in_sampling_gap")
+    );
+}
+
+#[test]
+fn marker_file_watcher_reloads_appends_without_double_counting_rejects() {
+    let dir = fresh_core_test_dir("watcher").expect("tmp dir");
+    let path = dir.join("markers.ndjson");
+    let first = serde_json::to_string(&TaskMarker::new(
+        MarkerProducer::new("ci").expect("producer"),
+        MarkerScope::new("build").expect("scope"),
+        TaskId::new("job-1").expect("task"),
+        MarkerKind::Start,
+        1_000,
+    ))
+    .expect("json");
+    fs::write(&path, format!("{first}\n{{broken-json\n")).expect("write initial");
+
+    let mut store = TaskMarkerStore::new();
+    let summary = store.attach_file(path.clone()).expect("attach watcher");
+    assert_eq!(summary.accepted, 1);
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.rejected_malformed_total(), 1);
+    assert!(
+        !store.refresh_attached_file(),
+        "unchanged file skips reload"
+    );
+
+    let second = serde_json::to_string(&TaskMarker::new(
+        MarkerProducer::new("ci").expect("producer"),
+        MarkerScope::new("build").expect("scope"),
+        TaskId::new("job-1").expect("task"),
+        MarkerKind::Finish,
+        2_500,
+    ))
+    .expect("json");
+    fs::write(&path, format!("{first}\n{{broken-json\n{second}\n")).expect("append marker");
+
+    assert!(
+        store.refresh_attached_file(),
+        "updated file reloads cleanly"
+    );
+    assert_eq!(store.len(), 2);
+    assert_eq!(
+        store.rejected_malformed_total(),
+        1,
+        "reload must replace counters cleanly instead of double-counting prior malformed lines"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

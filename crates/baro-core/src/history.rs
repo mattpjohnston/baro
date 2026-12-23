@@ -219,7 +219,9 @@ impl HistoryStore {
         self.frames
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
+            .max_by(|(_, a), (_, b)| {
+                snapshot_pressure_score(a).total_cmp(&snapshot_pressure_score(b))
+            })
             .map(|(idx, _)| idx)
     }
 
@@ -230,7 +232,9 @@ impl HistoryStore {
             .iter()
             .enumerate()
             .filter(|(_, frame)| has_non_healthy_subsystem(frame))
-            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
+            .max_by(|(_, a), (_, b)| {
+                snapshot_pressure_score(a).total_cmp(&snapshot_pressure_score(b))
+            })
             .map(|(idx, _)| idx)
     }
 }
@@ -481,11 +485,15 @@ fn has_non_healthy_subsystem(s: &SystemSnapshot) -> bool {
     crate::lens::evaluate_subsystems(s).has_non_healthy()
 }
 
-fn pressure_score(s: &SystemSnapshot) -> f32 {
+/// Composite USE pressure score shared by ring-buffer spike jumps and incident reports.
+#[must_use]
+pub fn snapshot_pressure_score(s: &SystemSnapshot) -> f32 {
     let cpu_psi = s.cpu.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0
     });
-    let irq_psi = s.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
+    let irq_psi = s.cpu.irq_psi.map_or(0.0, |p| {
+        p.primary_some().value() + p.full_avg10.value() * 2.0
+    });
     let mem_psi = s.memory.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0
     });

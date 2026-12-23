@@ -8,6 +8,7 @@ pub mod lens;
 pub mod markers;
 pub mod protocol;
 pub mod report;
+mod report_redact;
 pub mod sim;
 pub mod theme;
 pub mod types;

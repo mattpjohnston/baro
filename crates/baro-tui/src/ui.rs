@@ -1504,7 +1504,7 @@ fn render_footer(
             Span::styled(" Report: ", Style::default().fg(palette.accent)),
             Span::styled(
                 truncate(
-                    "[j/k] Scroll  [Esc/r] Close  [q] Quit  (CLI: baro report export)",
+                    "[j/k] Scroll  [PgUp/Dn] Page  [x] Export local  [o] Reopen  [Esc] Close  [q] Quit",
                     width.saturating_sub(9),
                 ),
                 Style::default().fg(palette.text_secondary),
@@ -1711,12 +1711,13 @@ fn render_report_preview(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let width = usize::from(area.width).saturating_sub(1);
+    let width = usize::from(area.width).saturating_sub(2).max(1);
     let visible = usize::from(area.height);
     if visible == 0 {
         return;
     }
     let Some(report) = &state.report_preview else {
+        state.set_report_max_scroll(0);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " No incident report available.",
@@ -1728,44 +1729,68 @@ fn render_report_preview(
     };
 
     let summary = report.render_text_summary();
-    let all_lines: Vec<&str> = summary.lines().collect();
-    let max_start = all_lines.len().saturating_sub(visible.saturating_sub(1));
+    let wrapped: Vec<(String, bool)> = wrap_report_summary_lines(&summary, width);
+    let body_rows = visible.saturating_sub(1);
+    let max_start = wrapped.len().saturating_sub(body_rows);
+    state.set_report_max_scroll(max_start);
     let start = state.report_scroll.min(max_start);
 
+    let status_note = state
+        .report_status
+        .as_deref()
+        .unwrap_or("local only · zero upload");
     let mut lines = Vec::with_capacity(visible);
     lines.push(Line::from(vec![
         Span::styled(
-            " Redacted incident report preview  ",
+            " Redacted incident report  ",
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             truncate(
-                &format!("host={}  local only", report.host_alias.as_str()),
-                width.saturating_sub(35),
+                &format!("host {} · {status_note}", report.host_alias.as_str()),
+                width.saturating_sub(26),
             ),
             Style::default().fg(palette.text_secondary),
         ),
     ]));
-    for raw_line in all_lines
-        .into_iter()
-        .skip(start)
-        .take(visible.saturating_sub(1))
-    {
-        let style = if raw_line.ends_with(':') {
+    for (text_line, is_heading) in wrapped.into_iter().skip(start).take(body_rows) {
+        let style = if is_heading {
             Style::default()
                 .fg(palette.text_primary)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(palette.text_secondary)
         };
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(raw_line, width)),
-            style,
-        )));
+        lines.push(Line::from(Span::styled(format!(" {text_line}"), style)));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn wrap_report_summary_lines(summary: &str, max_width: usize) -> Vec<(String, bool)> {
+    let cap = max_width.max(1);
+    let mut out = Vec::new();
+    for raw in summary.lines() {
+        let is_heading = !raw.starts_with(' ') && raw.ends_with(':');
+        if raw.is_empty() {
+            out.push((String::new(), false));
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0_usize;
+        for ch in raw.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+            if current_w + cw > cap && !current.is_empty() {
+                out.push((std::mem::take(&mut current), is_heading));
+                current_w = 0;
+            }
+            current.push(ch);
+            current_w = current_w.saturating_add(cw);
+        }
+        out.push((current, is_heading));
+    }
+    out
 }
 
 fn render_host_switcher(

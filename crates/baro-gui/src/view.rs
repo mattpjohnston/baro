@@ -943,8 +943,14 @@ impl BaroGuiView {
     }
 
     fn scroll_report(&mut self, delta: isize) {
+        const LINE_STEP_PX: f32 = 18.0;
         self.state.move_report_scroll(delta);
-        self.report_scroll.scroll_to_item(self.state.report_scroll);
+        let cur = self.report_scroll.offset();
+        let max = self.report_scroll.max_offset();
+        let max_scroll_y = (max.y / px(1.0)).max(0.0);
+        let cur_y = cur.y / px(1.0);
+        let next_y = (cur_y - (delta as f32) * LINE_STEP_PX).clamp(-max_scroll_y, 0.0);
+        self.report_scroll.set_offset(point(cur.x, px(next_y)));
     }
 
     /// Next adaptive poll timer delay matching telemetry cadence and window visibility.
@@ -1018,6 +1024,9 @@ impl BaroGuiView {
                 }
             }
             TelemetrySource::OfflineReport => {}
+        }
+        if self.state.refresh_markers_file() {
+            changed = true;
         }
         changed
     }
@@ -3325,24 +3334,41 @@ fn paint_ribbon_canvas(
         pal.track_empty,
     );
 
-    // Optional scoped task boundary markers render as subtle 1px ticks inside the track canvas
+    // Optional scoped task boundary markers render inside the existing track canvas with
+    // distinct non-color geometry (Start: top half, Finish: bottom half, Fail: full-height + cap)
     // so enabling or disabling markers never moves any workspace controls.
     for tick in marker_ticks {
-        let tick_x = bounds.origin.x + px(tick.ratio.clamp(0.0, 1.0) * (w - 1.0).max(0.0));
-        let mut tick_col = match tick.kind {
-            MarkerKind::Start => pal.border_strong,
-            MarkerKind::Finish => pal.accent,
-            MarkerKind::Fail => pal.stall,
+        let tick_x = bounds.origin.x + px(tick.ratio.clamp(0.0, 1.0) * (w - 2.0).max(0.0));
+        let (mut tick_col, tick_y, tick_h, tick_w) = match tick.kind {
+            MarkerKind::Start => (pal.border_strong, bounds.origin.y, px(h * 0.55), px(1.0)),
+            MarkerKind::Finish => (
+                pal.accent,
+                bounds.origin.y + px(h * 0.45),
+                px(h * 0.55),
+                px(1.0),
+            ),
+            MarkerKind::Fail => (pal.stall, bounds.origin.y, bounds.size.height, px(2.0)),
         };
-        tick_col.a *= 0.65;
+        tick_col.a *= 0.72;
         paint_rect(
             window,
             Bounds {
-                origin: point(tick_x, bounds.origin.y),
-                size: gpui::size(px(1.0), bounds.size.height),
+                origin: point(tick_x, tick_y),
+                size: gpui::size(tick_w, tick_h),
             },
             tick_col,
         );
+        if tick.kind == MarkerKind::Fail {
+            let cap_x = (tick_x - px(1.0)).max(bounds.origin.x);
+            paint_rect(
+                window,
+                Bounds {
+                    origin: point(cap_x, bounds.origin.y),
+                    size: gpui::size(px(4.0), px(2.0)),
+                },
+                tick_col,
+            );
+        }
     }
 
     if let Some(only) = samples.first().filter(|_| samples.len() == 1) {
