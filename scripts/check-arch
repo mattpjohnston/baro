@@ -909,10 +909,28 @@ def normalise_pattern_tokens(
             bindings[text] = sym
 
         in_struct_pat = bool(delim_stack and delim_stack[-1] == '{')
-        if in_struct_pat and prev_text in ('{', ',') and next_text in (',', '}'):
-            out.extend((text, ':', sym))
-        else:
-            out.append(sym)
+        if in_struct_pat and next_text in (',', '}'):
+            mod_idx = idx - 1
+            while (
+                mod_idx >= 0
+                and pat_toks[mod_idx][0] == 'ident'
+                and pat_toks[mod_idx][1] in ('mut', 'ref')
+            ):
+                mod_idx -= 1
+            anchor = pat_toks[mod_idx][1] if mod_idx >= 0 else None
+            if anchor in ('{', ',', ']'):
+                mods_len = (idx - 1) - mod_idx
+                if mods_len > 0:
+                    mods = out[-mods_len:]
+                    del out[-mods_len:]
+                    out.extend((text, ':'))
+                    out.extend(mods)
+                    out.append(sym)
+                else:
+                    out.extend((text, ':', sym))
+                continue
+
+        out.append(sym)
 
     return out, bindings
 
@@ -989,7 +1007,7 @@ def is_struct_literal_brace(
 
     items: list[list[tuple[str, str]]] = []
     cur_item: list[tuple[str, str]] = []
-    dp = db = dbr = 0
+    dp = db = dbr = da = 0
     matched_close = False
     while i < bn:
         k, t = body_toks[i]
@@ -1016,13 +1034,22 @@ def is_struct_literal_brace(
                     return False
                 dbr -= 1
             elif dp == 0 and db == 0 and dbr == 0:
-                if t == ';':
-                    return False
-                if t == ',':
-                    items.append(cur_item)
-                    cur_item = []
-                    i += 1
-                    continue
+                if t == '<' and (da > 0 or (i > open_idx + 1 and body_toks[i - 1] == ('punct', '::'))):
+                    da += 1
+                elif t == '<<' and (da > 0 or (i > open_idx + 1 and body_toks[i - 1] == ('punct', '::'))):
+                    da += 2
+                elif t in ('>', '>=') and da > 0:
+                    da = max(0, da - 1)
+                elif t in ('>>', '>>=') and da > 0:
+                    da = max(0, da - 2)
+                elif da == 0:
+                    if t == ';':
+                        return False
+                    if t == ',':
+                        items.append(cur_item)
+                        cur_item = []
+                        i += 1
+                        continue
         cur_item.append((k, t))
         i += 1
 
@@ -1184,20 +1211,40 @@ def normalise_fn_tokens(
 
     env_stack: list[dict[str, str]] = [param_env]
     frame_stack: list[tuple[str, bool]] = []
-    pending_block_env: dict[str, str] = {}
-    deferred_cond_env: dict[str, str] = {}
+    pending_block_envs: list[tuple[int, int, dict[str, str]]] = []
+    deferred_cond_envs: list[tuple[int, dict[str, str]]] = []
     pending_let_stmts: list[tuple[int, dict[str, str]]] = []
     match_wait_depths: list[int] = []
     cond_header_depths: list[int] = []
     at_match_arm_start = False
 
     def lookup(name: str) -> str | None:
-        if name in pending_block_env:
-            return pending_block_env[name]
-        for env in reversed(env_stack):
-            if name in env:
-                return env[name]
+        for idx in range(len(env_stack) - 1, -1, -1):
+            for p_env_depth, _p_frame_depth, p_env in reversed(pending_block_envs):
+                if p_env_depth == idx + 1 and name in p_env:
+                    return p_env[name]
+            if name in env_stack[idx]:
+                return env_stack[idx][name]
         return None
+
+    def take_block_env_for_depth(target_depth: int, include_deferred: bool) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        remaining_pending: list[tuple[int, int, dict[str, str]]] = []
+        for entry in pending_block_envs:
+            if entry[1] == target_depth:
+                merged.update(entry[2])
+            else:
+                remaining_pending.append(entry)
+        pending_block_envs[:] = remaining_pending
+        if include_deferred:
+            remaining_deferred: list[tuple[int, dict[str, str]]] = []
+            for depth, env in deferred_cond_envs:
+                if depth == target_depth:
+                    merged.update(env)
+                else:
+                    remaining_deferred.append((depth, env))
+            deferred_cond_envs[:] = remaining_deferred
+        return merged
 
     def rewrite_ident(idx: int) -> str:
         text = body_toks[idx][1]
@@ -1333,7 +1380,7 @@ def normalise_fn_tokens(
                     out.append(pt)
                     bi += 1
             if is_cond_let:
-                deferred_cond_env.update(pat_bind)
+                deferred_cond_envs.append((len(frame_stack), pat_bind))
             elif bi < bn and body_toks[bi] == ('punct', ';'):
                 env_stack[-1].update(pat_bind)
             else:
@@ -1369,7 +1416,7 @@ def normalise_fn_tokens(
                 bi += 1
             pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
             out.extend(pat_out)
-            deferred_cond_env.update(pat_bind)
+            deferred_cond_envs.append((len(frame_stack), pat_bind))
             cond_header_depths.append(len(frame_stack))
             continue
 
@@ -1474,23 +1521,43 @@ def normalise_fn_tokens(
                 out.append('|')
                 bi = close_bar + 1
                 if bi < bn and body_toks[bi] == ('punct', '{'):
-                    pending_block_env.update(closure_env)
+                    pending_block_envs.append((len(env_stack), len(frame_stack), closure_env))
                 else:
                     env_stack.append(closure_env)
                     frame_stack.append(('closure_expr', True))
                 continue
 
         if kind == 'punct':
-            if text == '&&' and deferred_cond_env:
-                pending_block_env.update(deferred_cond_env)
-                deferred_cond_env.clear()
+            if text == '&&':
+                cur_depth = len(frame_stack)
+                remaining_deferred: list[tuple[int, dict[str, str]]] = []
+                for depth, env in deferred_cond_envs:
+                    if depth == cur_depth:
+                        pending_block_envs.append((len(env_stack), cur_depth, env))
+                    else:
+                        remaining_deferred.append((depth, env))
+                deferred_cond_envs[:] = remaining_deferred
+                out.append(text)
+            elif text == '<' and (prev_text == '::' or (frame_stack and frame_stack[-1][0] == 'angle')):
+                frame_stack.append(('angle', False))
+                out.append(text)
+            elif text == '<<' and (prev_text == '::' or (frame_stack and frame_stack[-1][0] == 'angle')):
+                frame_stack.append(('angle', False))
+                frame_stack.append(('angle', False))
+                out.append(text)
+            elif text in ('>', '>=') and frame_stack and frame_stack[-1][0] == 'angle':
+                frame_stack.pop()
+                out.append(text)
+            elif text in ('>>', '>>=') and frame_stack and frame_stack[-1][0] == 'angle':
+                frame_stack.pop()
+                if frame_stack and frame_stack[-1][0] == 'angle':
+                    frame_stack.pop()
                 out.append(text)
             elif text == '{':
                 cur_depth = len(frame_stack)
                 if match_wait_depths and match_wait_depths[-1] == cur_depth:
                     match_wait_depths.pop()
-                    env_stack.append(dict(pending_block_env))
-                    pending_block_env.clear()
+                    env_stack.append(take_block_env_for_depth(cur_depth, include_deferred=False))
                     frame_stack.append(('match_block', True))
                     at_match_arm_start = True
                 else:
@@ -1500,11 +1567,9 @@ def normalise_fn_tokens(
                     if is_struct_literal_brace(body_toks, bi, in_cond_header):
                         frame_stack.append(('struct_lit', False))
                     else:
-                        if deferred_cond_env:
-                            pending_block_env.update(deferred_cond_env)
-                            deferred_cond_env.clear()
-                        env_stack.append(dict(pending_block_env))
-                        pending_block_env.clear()
+                        env_stack.append(
+                            take_block_env_for_depth(cur_depth, include_deferred=in_cond_header)
+                        )
                         frame_stack.append(('block', True))
                 out.append(text)
             elif text == '}':
@@ -1513,12 +1578,15 @@ def normalise_fn_tokens(
                     popped_kind, pushed = frame_stack.pop()
                     if pushed and len(env_stack) > 1:
                         env_stack.pop()
-                    while pending_let_stmts and pending_let_stmts[-1][0] > len(frame_stack):
+                    cur_depth = len(frame_stack)
+                    while pending_let_stmts and pending_let_stmts[-1][0] > cur_depth:
                         pending_let_stmts.pop()
-                    while match_wait_depths and match_wait_depths[-1] > len(frame_stack):
+                    while match_wait_depths and match_wait_depths[-1] > cur_depth:
                         match_wait_depths.pop()
-                    while cond_header_depths and cond_header_depths[-1] > len(frame_stack):
+                    while cond_header_depths and cond_header_depths[-1] > cur_depth:
                         cond_header_depths.pop()
+                    deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
+                    pending_block_envs[:] = [e for e in pending_block_envs if e[1] <= cur_depth]
                     if popped_kind in ('block', 'match_block'):
                         if frame_stack and frame_stack[-1][0] == 'match_arm':
                             _fk, arm_pushed = frame_stack.pop()
@@ -1556,13 +1624,16 @@ def normalise_fn_tokens(
                 out.append(text)
             elif text == ';':
                 pop_temp_expr_frames()
-                while match_wait_depths and match_wait_depths[-1] >= len(frame_stack):
+                while frame_stack and frame_stack[-1][0] == 'angle':
+                    frame_stack.pop()
+                cur_depth = len(frame_stack)
+                while match_wait_depths and match_wait_depths[-1] >= cur_depth:
                     match_wait_depths.pop()
-                while cond_header_depths and cond_header_depths[-1] >= len(frame_stack):
+                while cond_header_depths and cond_header_depths[-1] >= cur_depth:
                     cond_header_depths.pop()
-                deferred_cond_env.clear()
-                pending_block_env.clear()
-                while pending_let_stmts and len(frame_stack) <= pending_let_stmts[-1][0]:
+                deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] < cur_depth]
+                pending_block_envs[:] = [e for e in pending_block_envs if e[1] < cur_depth]
+                while pending_let_stmts and cur_depth <= pending_let_stmts[-1][0]:
                     _depth, pat_bind = pending_let_stmts.pop()
                     env_stack[-1].update(pat_bind)
                 out.append(text)

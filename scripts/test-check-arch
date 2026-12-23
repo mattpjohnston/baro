@@ -356,6 +356,115 @@ def test_alpha_normalisation_and_recursive_self_calls() -> None:
             ],
         )
 
+        # Turbofish generics inside struct literals must not break shorthand field preservation.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn stats_sent(sent: u32, items: Vec<(u32, u32)>) -> Stats {
+    Stats {
+        sent,
+        counts: items.into_iter().collect::<HashMap<_, _>>(),
+        ..Stats::default()
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn stats_received(received: u32, items: Vec<(u32, u32)>) -> Stats {
+    Stats {
+        received,
+        counts: items.into_iter().collect::<HashMap<_, _>>(),
+        ..Stats::default()
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal with turbofish generic comma preserves distinct shorthand field names",
+        )
+
+        # Turbofish generic commas inside a match arm must not prematurely end the match arm scope.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn tally(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(n) => convert::<u32, u32>(n.saturating_sub(fallback)),
+        None => 0,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn more(opt: Option<u32>, fallback: u32) -> u32 {
+    match opt {
+        Some(n) => convert::<u32, u32>(fallback.saturating_sub(n)),
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "turbofish commas inside match arm keep arm bindings distinct from outer params",
+        )
+
+        # Modified struct pattern destructuring (`mut`, `ref`, `ref mut`) preserves field identity.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn read_sent(stats: Stats) -> u32 {
+    let Stats { mut sent, .. } = stats;
+    sent = sent.saturating_add(10);
+    sent.saturating_mul(2)
+}
+""",
+                "crates/a/tests/two.rs": """fn read_received(stats: Stats) -> u32 {
+    let Stats { mut received, .. } = stats;
+    received = received.saturating_add(10);
+    received.saturating_mul(2)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct pattern shorthand with mut/ref preserves distinct field identity",
+        )
+
+        # Nested closures inside an `if let` condition must not consume the outer `if let` bindings.
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn find_first_a(items: &[u32]) -> Option<u32> {
+    if let Some(&x) = items.iter().find(|&&v| {
+        let small = v < 10;
+        small && v > 0
+    }) {
+        return Some(x);
+    }
+    None
+}
+""",
+                "crates/a/tests/two.rs": """fn find_first_b(values: &[u32]) -> Option<u32> {
+    if let Some(&picked) = values.iter().find(|&&elem| {
+        let small = elem < 10;
+        small && elem > 0
+    }) {
+        return Some(picked);
+    }
+    None
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested closure inside if-let condition preserves outer if-let bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn find_first_b) duplicates crates/a/tests/one.rs:1 (fn find_first_a)",
+            ],
+        )
+
 
 def test_formatting_and_trailing_comma_invariance() -> None:
     with tempfile.TemporaryDirectory() as tmp:
