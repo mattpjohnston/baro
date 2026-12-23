@@ -498,22 +498,15 @@ fn has_windows_drive_path(text: &str) -> bool {
     false
 }
 
+fn is_quote_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+    )
+}
+
 fn is_label_wrapper_char(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '"' | '\''
-                | '`'
-                | '*'
-                | '~'
-                | '_'
-                | ']'
-                | '}'
-                | '\u{201c}'
-                | '\u{201d}'
-                | '\u{2018}'
-                | '\u{2019}'
-        )
+    c.is_whitespace() || is_quote_delimiter(c) || matches!(c, '`' | '*' | '~' | '_' | ']' | '}')
 }
 
 fn split_balanced_trailing_paren(s: &str) -> Option<(&str, &str)> {
@@ -542,7 +535,96 @@ fn split_balanced_trailing_paren(s: &str) -> Option<(&str, &str)> {
 }
 
 fn strip_inline_label_markup(word: &str) -> &str {
-    word.trim_matches(|c: char| matches!(c, '`' | '*' | '~' | '_' | '"' | '\''))
+    word.trim_matches(|c: char| is_quote_delimiter(c) || matches!(c, '`' | '*' | '~' | '_'))
+}
+
+fn is_trailing_label_qualifier(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "value"
+            | "values"
+            | "val"
+            | "header"
+            | "headers"
+            | "confirmation"
+            | "name"
+            | "number"
+            | "field"
+            | "hash"
+            | "string"
+            | "id"
+    )
+}
+
+enum QualifierAction<'a> {
+    Stripped(&'a str),
+    Sensitive,
+}
+
+fn strip_balanced_trailing_quoted_qualifiers(s: &str) -> Option<QualifierAction<'_>> {
+    const EMPHASIS: [char; 3] = ['*', '~', '_'];
+    let trimmed = s.trim_end_matches(EMPHASIS);
+    let (open, close) = [
+        ('"', '"'),
+        ('\'', '\''),
+        ('`', '`'),
+        ('\u{201c}', '\u{201d}'),
+        ('\u{2018}', '\u{2019}'),
+    ]
+    .into_iter()
+    .find(|&(_, close)| trimmed.ends_with(close))?;
+    let without_close = trimmed.strip_suffix(close)?;
+    let open_idx = without_close.rfind(open)?;
+    let mut inner_cur = without_close.get(open_idx + open.len_utf8()..)?.trim();
+    if inner_cur.is_empty() {
+        return None;
+    }
+    loop {
+        let t = inner_cur.trim_end_matches(EMPHASIS).trim_end();
+        if let Some((before_paren, paren_inside)) = split_balanced_trailing_paren(t) {
+            if !paren_inside.is_empty() && label_span_is_sensitive(paren_inside) {
+                return Some(QualifierAction::Sensitive);
+            }
+            inner_cur = before_paren;
+            continue;
+        }
+        let (rest, last_word) = match t.rfind(char::is_whitespace) {
+            Some(idx) => (t.get(..idx)?.trim_end(), t.get(idx..)?.trim()),
+            None => ("", t),
+        };
+        let cleaned = last_word.trim_matches(['`', '*', '~', '_']);
+        if !cleaned.is_empty() && is_trailing_label_qualifier(cleaned) {
+            inner_cur = rest;
+            if inner_cur.is_empty() {
+                break;
+            }
+            continue;
+        }
+        return None;
+    }
+    let before_open = trimmed.get(..open_idx)?.trim_end_matches(EMPHASIS);
+    // Require whitespace before the standalone quoted qualifier group so JSON keys like
+    // `{"header value": ...}` are never stripped across `{`.
+    if !before_open.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let before = before_open.trim_end();
+    (!before.is_empty()).then_some(QualifierAction::Stripped(before))
+}
+
+fn strip_trailing_label_qualifier(s: &str) -> Option<QualifierAction<'_>> {
+    if let Some(action) = strip_balanced_trailing_quoted_qualifiers(s) {
+        return Some(action);
+    }
+    let split_idx = s.rfind(char::is_whitespace)?;
+    let last_word = s.get(split_idx..)?.trim();
+    // Do not cross an unmatched opening quote delimiter (e.g. `user "metric name": 10` stops at `"metric`).
+    let cleaned = last_word.trim_matches(['`', '*', '~', '_']);
+    if cleaned.is_empty() || !is_trailing_label_qualifier(cleaned) {
+        return None;
+    }
+    let before = s.get(..split_idx)?.trim_end();
+    (!before.is_empty()).then_some(QualifierAction::Stripped(before))
 }
 
 fn label_span_is_sensitive(span: &str) -> bool {
@@ -551,24 +633,7 @@ fn label_span_is_sensitive(span: &str) -> bool {
         .map(strip_inline_label_markup)
         .filter(|w| !w.is_empty())
         .collect();
-    while words.len() >= 2
-        && words.last().is_some_and(|w| {
-            matches!(
-                w.to_ascii_lowercase().as_str(),
-                "value"
-                    | "values"
-                    | "val"
-                    | "header"
-                    | "headers"
-                    | "confirmation"
-                    | "name"
-                    | "number"
-                    | "field"
-                    | "hash"
-                    | "string"
-            )
-        })
-    {
+    while words.len() >= 2 && words.last().is_some_and(|w| is_trailing_label_qualifier(w)) {
         let _ = words.pop();
     }
     let Some(&last) = words.last() else {
@@ -580,9 +645,7 @@ fn label_span_is_sensitive(span: &str) -> bool {
     if let Some(&prev) = words.len().checked_sub(2).and_then(|i| words.get(i)) {
         let last_clean = last.to_ascii_lowercase();
         let prev_clean = prev.to_ascii_lowercase();
-        if is_sensitive_key_pair(&prev_clean, &last_clean)
-            || (last_clean == "id" && is_sensitive_keyword_or_id(prev))
-        {
+        if is_sensitive_key_pair(&prev_clean, &last_clean) {
             return true;
         }
     }
@@ -590,9 +653,10 @@ fn label_span_is_sensitive(span: &str) -> bool {
 }
 
 /// Scans every `:` in `text` and inspects the immediately preceding label (and any stripped
-/// parenthesized qualifiers) across JSON/YAML quotes, Markdown emphasis/backticks, dotted/hyphenated
-/// keys, plural keys, and chained value/header qualifiers while preserving telemetry prose like
-/// `Token count: 1024`, `User CPU: 30%`, and `Session duration: 20s`.
+/// parenthesized or trailing value/header qualifiers) across JSON/YAML quotes, Markdown
+/// emphasis/backticks, dotted/hyphenated keys, plural keys, and quoted-key + qualifier pairs
+/// while preserving telemetry prose like `Token count: 1024`, `User CPU: 30%`, and
+/// `Session duration: 20s`.
 fn has_sensitive_key_before_colon(text: &str) -> bool {
     for (colon_idx, ch) in text.char_indices() {
         if ch != ':' {
@@ -603,7 +667,16 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
         };
         let mut cur = prefix;
         loop {
-            let trimmed = cur.trim_end_matches(is_label_wrapper_char);
+            let trimmed_ws = cur.trim_end();
+            match strip_trailing_label_qualifier(trimmed_ws) {
+                Some(QualifierAction::Sensitive) => return true,
+                Some(QualifierAction::Stripped(before)) => {
+                    cur = before;
+                    continue;
+                }
+                None => {}
+            }
+            let trimmed = trimmed_ws.trim_end_matches(is_label_wrapper_char);
             if let Some((before, inside)) = split_balanced_trailing_paren(trimmed) {
                 if !inside.is_empty() && label_span_is_sensitive(inside) {
                     return true;
@@ -611,7 +684,20 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
                 cur = before;
                 continue;
             }
-            cur = trimmed.trim_end_matches(')');
+            match strip_trailing_label_qualifier(trimmed) {
+                Some(QualifierAction::Sensitive) => return true,
+                Some(QualifierAction::Stripped(before)) => {
+                    cur = before;
+                    continue;
+                }
+                None => {}
+            }
+            let without_paren = trimmed.trim_end_matches(')');
+            if without_paren.len() < trimmed.len() {
+                cur = without_paren;
+                continue;
+            }
+            cur = trimmed;
             break;
         }
         if cur.is_empty() {
@@ -619,10 +705,11 @@ fn has_sensitive_key_before_colon(text: &str) -> bool {
         }
         let span = cur
             .rsplit(|c: char| {
-                matches!(
-                    c,
-                    ',' | ';' | '{' | '}' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\'' | '\n'
-                )
+                is_quote_delimiter(c)
+                    || matches!(
+                        c,
+                        ',' | ';' | '{' | '}' | '(' | ')' | '[' | ']' | ':' | '|' | '\n'
+                    )
             })
             .next()
             .unwrap_or(cur)

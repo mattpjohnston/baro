@@ -2439,6 +2439,153 @@ fn round15_credential_label_variants_blocked_on_build_and_reopen() {
     }
 }
 
+const QUOTED_QUALIFIER_CRED_CASES: &[&str] = &[
+    "\"X-API-Key\" header: samplevalue",
+    "\"Authorization\" header: Basic dXNlcjpwYXNz",
+    "'X-API-Key' header: samplevalue",
+    "\"API_KEY\" value: secret-123",
+    "\"API key\" value: secret-123",
+    "'API key' header: secret-123",
+    "\"X-API-Key\" header value: samplevalue",
+    "\"X-API-Key\" (prod) header: samplevalue",
+    "\"X-API-Key\" header (prod): samplevalue",
+    "\"Password (prod)\" header: samplevalue",
+    "\"API key (prod)\" value: samplevalue",
+    "\"Password\" confirmation: samplevalue",
+    "\"User\" name: alice",
+    "\"Account\" number: 123456789012",
+    "\"User\" id: 12345",
+    "\"X-API-Key\" \"header\": samplevalue",
+    "\"X-API-Key\" \"header value\": samplevalue",
+    "'X-API-Key' 'header value': samplevalue",
+    "`X-API-Key` `header value`: samplevalue",
+    "`API` key: samplevalue",
+    "\u{201c}X-API-Key\u{201d} header: samplevalue",
+    "\u{201c}X-API-Key\u{201d} `header (prod)`: samplevalue",
+    "\"X-API-Key\" \"header (prod)\": samplevalue",
+    "\"X-API-Key\" \"header (prod) value\": samplevalue",
+    "\u{2018}API key\u{2019} value: secret-123",
+    "can't parse \"X-API-Key\" header: samplevalue",
+    "(\"X-API-Key\") header: samplevalue",
+    "Password (prod) value: samplevalue",
+];
+
+const QUOTED_QUALIFIER_BENIGN_CASES: &[&str] = &[
+    "\"Token count\" header: 1024",
+    "'Token count' header: 1024",
+    "`Token count` header: 1024",
+    "\"Token count (v2)\" header: 1024",
+    "\u{201c}Token count\u{201d} `header (prod)`: 1024",
+    "\"Token count\" \"header (prod)\": 1024",
+    "\"User CPU\" metric: 30%",
+    "\"User CPU\" header: 30%",
+    "\"User CPU (v2)\" value: 30%",
+    "\"Session duration\" value: 20s",
+    "\"cache key\" value: warm",
+    "\"Note (v2)\" header: steady phase",
+    "\"Task\" id: 42",
+    "user \"metric name\": total",
+    "user reported \"field name\": total",
+    "{\"note\": \"user\", \"header\": \"ok\"}",
+    "{\"note\": \"user\", \"field name\": \"total\"}",
+    "can't parse \"Token count\" header: 1024",
+    "user's value: 10",
+    "Note (v2) value: steady phase",
+];
+
+#[test]
+fn quoted_qualifier_credential_labels_blocked_and_benign_quoted_preserved() {
+    let mut store = TaskMarkerStore::new();
+    for (idx, sum) in QUOTED_QUALIFIER_CRED_CASES.iter().enumerate() {
+        let _ = store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new(format!("qcred-{}", idx / 16)).expect("p"),
+                MarkerScope::new(format!("qc-{idx}")).expect("s"),
+                TaskId::new(format!("qcid-{idx}")).expect("id"),
+                MarkerKind::Start,
+                10_000 + u64::try_from(idx).unwrap_or(0) * 100,
+            )
+            .with_summary(MarkerText::new(*sum).expect("sum"), true),
+        );
+    }
+    for (idx, ok_sum) in QUOTED_QUALIFIER_BENIGN_CASES.iter().enumerate() {
+        let _ = store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new(format!("qbenign-{}", idx / 16)).expect("p"),
+                MarkerScope::new(format!("qok-{idx}")).expect("s"),
+                TaskId::new(format!("qokid-{idx}")).expect("id"),
+                MarkerKind::Finish,
+                14_000 + u64::try_from(idx).unwrap_or(0) * 100,
+            )
+            .with_summary(MarkerText::new(*ok_sum).expect("ok"), true),
+        );
+    }
+    assert_eq!(store.dropped_flood_total(), 0);
+    let rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(17_000, 12.0, 22.0),
+        ],
+        Some(&store),
+        ReportBuildOptions {
+            host_alias: HostAlias::new("tokenizer-1").expect("benign ML host alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("quoted qualifier report");
+    assert_eq!(
+        rep.task_markers.markers.len(),
+        QUOTED_QUALIFIER_CRED_CASES.len() + QUOTED_QUALIFIER_BENIGN_CASES.len()
+    );
+    for m in rep
+        .task_markers
+        .markers
+        .iter()
+        .take(QUOTED_QUALIFIER_CRED_CASES.len())
+    {
+        assert!(
+            m.approved_summary.is_none(),
+            "expected quoted credential label redacted: {m:?}"
+        );
+    }
+    for (m, expected) in rep
+        .task_markers
+        .markers
+        .iter()
+        .skip(QUOTED_QUALIFIER_CRED_CASES.len())
+        .zip(QUOTED_QUALIFIER_BENIGN_CASES.iter())
+    {
+        assert_eq!(
+            m.approved_summary.as_deref(),
+            Some(*expected),
+            "benign quoted label `{expected}` should be preserved"
+        );
+    }
+
+    let json = rep.to_json_pretty().expect("quoted qualifier json");
+    let reopened = IncidentReport::from_json_str(&json).expect("benign quoted report must reopen");
+    assert_eq!(reopened, rep);
+    for forbidden in QUOTED_QUALIFIER_CRED_CASES {
+        let mut tampered: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        let last_idx = rep.task_markers.markers.len().saturating_sub(1);
+        let target_marker = tampered
+            .pointer_mut(&format!("/task_markers/markers/{last_idx}"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("ok marker obj");
+        let _ = target_marker.insert(
+            String::from("approved_summary"),
+            serde_json::Value::String(String::from(*forbidden)),
+        );
+        let tampered_str = serde_json::to_string(&tampered).expect("serialize tampered");
+        let err = IncidentReport::from_json_str(&tampered_str)
+            .expect_err("tampered reopen must fail redaction validation");
+        assert!(
+            !matches!(err, baro_core::report::ReportError::Codec(_)),
+            "tampered reopen for `{forbidden}` must fail redaction validation, not JSON syntax: {err}"
+        );
+    }
+}
+
 #[test]
 fn round11_producer_flood_eviction_tie_breaker_is_deterministic() {
     // Equal-timestamp producer eviction under MAX_TRACKED_PRODUCERS is deterministic across runs.
