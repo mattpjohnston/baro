@@ -2,9 +2,11 @@ use std::collections::VecDeque;
 
 use baro_core::history::HistoryStore;
 use baro_core::lens::{EvaluatedView, SubsystemStates, evaluate_subsystems};
+use baro_core::markers::{MarkerKind, TaskMarkerStore};
 use baro_core::types::{HealthState, Lens, SystemSnapshot};
 
 const MAX_RIBBON_POINTS: usize = 300;
+const MAX_RIBBON_MARKER_TICKS: usize = 64;
 
 /// Cached per-frame normalized ribbon scalars and USE states computed once on snapshot ingest.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,6 +95,13 @@ pub struct RibbonTrackData {
     pub samples: Vec<RibbonSample>,
 }
 
+/// Optional task-boundary tick positioned inside the Pressure Ribbon canvas without moving controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonMarkerTick {
+    pub ratio: f32,
+    pub kind: MarkerKind,
+}
+
 /// Complete 4-track Pressure Ribbon snapshot aligned to the scrub cursor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RibbonSnapshot {
@@ -100,6 +109,7 @@ pub struct RibbonSnapshot {
     pub cursor_ratio: f32,
     pub offset_label: String,
     pub is_live: bool,
+    pub marker_ticks: Vec<RibbonMarkerTick>,
 }
 
 /// Builds the 4-track GPU Pressure Ribbon spanning the full retained [`HistoryStore`] window.
@@ -110,6 +120,19 @@ pub fn build_ribbon(
     active_index: Option<usize>,
     active_eval: Option<&EvaluatedView>,
     is_live: bool,
+) -> RibbonSnapshot {
+    build_ribbon_with_markers(history, summaries, active_index, active_eval, is_live, None)
+}
+
+/// Builds the 4-track GPU Pressure Ribbon with optional scoped task-boundary ticks.
+#[must_use]
+pub fn build_ribbon_with_markers(
+    history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
+    active_index: Option<usize>,
+    active_eval: Option<&EvaluatedView>,
+    is_live: bool,
+    markers: Option<&TaskMarkerStore>,
 ) -> RibbonSnapshot {
     let total_len = history.len();
     let Some(active_idx) = active_index.filter(|&idx| idx < total_len) else {
@@ -149,6 +172,7 @@ pub fn build_ribbon(
         let secs = history.offset_secs(active_idx).unwrap_or(0);
         format!("-{:02}:{:02}", secs / 60, secs % 60)
     };
+    let marker_ticks = collect_marker_ticks(history, markers);
 
     RibbonSnapshot {
         tracks: [
@@ -184,7 +208,43 @@ pub fn build_ribbon(
         cursor_ratio,
         offset_label,
         is_live,
+        marker_ticks,
     }
+}
+
+fn collect_marker_ticks(
+    history: &HistoryStore,
+    markers: Option<&TaskMarkerStore>,
+) -> Vec<RibbonMarkerTick> {
+    let (Some(store), Some(first), Some(last)) = (markers, history.get(0), history.latest()) else {
+        return Vec::new();
+    };
+    if store.is_empty() {
+        return Vec::new();
+    }
+    let first_ts = first.timestamp_ms;
+    let last_ts = last.timestamp_ms;
+    let span = last_ts.saturating_sub(first_ts);
+
+    let mut ticks = Vec::new();
+    for marker in store
+        .markers_in_range(first_ts, last_ts)
+        .into_iter()
+        .take(MAX_RIBBON_MARKER_TICKS)
+    {
+        let ratio = if span == 0 {
+            1.0
+        } else {
+            let clamped = marker.timestamp_ms.clamp(first_ts, last_ts);
+            let offset = clamped.saturating_sub(first_ts);
+            ((offset as f64) / (span as f64)) as f32
+        };
+        ticks.push(RibbonMarkerTick {
+            ratio: ratio.clamp(0.0, 1.0),
+            kind: marker.kind,
+        });
+    }
+    ticks
 }
 
 fn collect_ribbon_series(
@@ -321,6 +381,7 @@ fn empty_ribbon(is_live: bool) -> RibbonSnapshot {
             String::from("-00:00")
         },
         is_live,
+        marker_ticks: Vec::new(),
     }
 }
 

@@ -1766,3 +1766,277 @@ fn live_view_next_poll_delay_adapts_across_connecting_active_inactive_overlay_an
     });
     app_cx.run_until_parked();
 }
+
+type ReportLayoutBounds = (
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+    Bounds<Pixels>,
+);
+
+fn inject_sensitive_gui_snapshot_and_markers(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+    export_dir: &std::path::Path,
+) -> Result<ReportLayoutBounds, String> {
+    use std::fmt::Write as _;
+
+    use baro_core::markers::{
+        MarkerKind, MarkerProducer, MarkerScope, MarkerText, TaskId, TaskMarker,
+    };
+
+    let (first_ts, last_ts) = vcx.update(|_, app| {
+        view.update(app, |gui, cx| -> Result<(u64, u64), String> {
+            gui.state.set_report_export_dir(export_dir.to_path_buf());
+            let mut latest = gui
+                .state
+                .history()
+                .latest()
+                .ok_or_else(|| String::from("missing latest snapshot"))?
+                .clone();
+            latest.timestamp_ms = latest.timestamp_ms.saturating_add(1_000);
+            latest.host.id =
+                HostId::new("secret-gui-10.99.88.77").map_err(|err| err.to_string())?;
+            if let Some(proc0) = latest.processes.first_mut() {
+                proc0.pid = Pid::new(987_654).ok_or_else(|| String::from("invalid pid"))?;
+                proc0.cmdline =
+                    Arc::from("python3 --secret=gui-token-XYZ /home/matt/private-gui/run.py");
+                proc0.cwd = Some(Arc::from("/home/matt/private-gui/repo"));
+                proc0.session_tag = Some(Arc::from("gui-private-session-444"));
+            }
+            gui.state.push_local_snapshot(latest);
+            cx.notify();
+            let first = gui
+                .state
+                .history()
+                .get(0)
+                .ok_or_else(|| String::from("missing first snapshot"))?
+                .timestamp_ms;
+            let last = gui
+                .state
+                .history()
+                .latest()
+                .ok_or_else(|| String::from("missing last snapshot"))?
+                .timestamp_ms;
+            Ok((first, last))
+        })
+    })?;
+    vcx.refresh().map_err(|err| err.to_string())?;
+    vcx.run_until_parked();
+
+    let before = (
+        vcx.debug_bounds("baro-left-rail")
+            .ok_or_else(|| String::from("missing rail bounds"))?,
+        vcx.debug_bounds("baro-ribbon-canvas")
+            .ok_or_else(|| String::from("missing ribbon bounds"))?,
+        vcx.debug_bounds("baro-workloads-hover")
+            .ok_or_else(|| String::from("missing workloads bounds"))?,
+        vcx.debug_bounds("open-report-btn")
+            .ok_or_else(|| String::from("missing report btn bounds"))?,
+    );
+
+    let mid_ts = first_ts + (last_ts.saturating_sub(first_ts)) / 2;
+    let mut ndjson = String::from("malformed-marker-json\n");
+    for i in 0..40_u64 {
+        let _ = writeln!(
+            ndjson,
+            "{{\"producer\":\"flooder\",\"scope\":\"batch\",\"task_id\":\"f-{i}\",\"kind\":\"start\",\"timestamp_ms\":{}}}",
+            mid_ts.saturating_sub(1_000) + i * 25
+        );
+    }
+    let unapproved = TaskMarker::new(
+        MarkerProducer::new("agent").map_err(|err| err.to_string())?,
+        MarkerScope::new("/home/matt/private-scope").map_err(|err| err.to_string())?,
+        TaskId::new("private-ticket-888").map_err(|err| err.to_string())?,
+        MarkerKind::Fail,
+        mid_ts,
+    )
+    .with_summary(
+        MarkerText::new("unapproved secret=gui-password-999").map_err(|err| err.to_string())?,
+        false,
+    );
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            let _ = gui.state.ingest_task_marker(unapproved);
+            let _ = gui.state.ingest_task_markers_ndjson(&ndjson);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| err.to_string())?;
+    vcx.run_until_parked();
+    Ok(before)
+}
+
+#[test]
+fn desktop_report_keyboard_copy_export_reopen_and_non_moving_markers() {
+    use baro_core::markers::MAX_MARKERS_PER_PRODUCER_WINDOW;
+    use baro_core::report::{IncidentReport, REPORT_SCHEMA_ID, RedactedFieldCategory};
+
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-kb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 90).expect("demo view");
+    let (before_rail, before_ribbon, before_workloads, before_report_btn) =
+        inject_sensitive_gui_snapshot_and_markers(&view, &mut vcx, &export_dir)
+            .expect("inject sensitive fixture");
+
+    // Optional task markers MUST NOT move any toolbar, rail, ribbon, or workload controls.
+    assert_eq!(vcx.debug_bounds("baro-left-rail"), Some(before_rail));
+    assert_eq!(vcx.debug_bounds("baro-ribbon-canvas"), Some(before_ribbon));
+    assert_eq!(
+        vcx.debug_bounds("baro-workloads-hover"),
+        Some(before_workloads)
+    );
+    assert_eq!(vcx.debug_bounds("open-report-btn"), Some(before_report_btn));
+    assert!(!vcx.read_entity(&view, |v, _| {
+        v.state.active_view().ribbon.marker_ticks.is_empty()
+    }));
+
+    // Keyboard flow: `r` opens overlay modal without shifting workspace bounds; `c` copies redacted JSON.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    assert_eq!(vcx.debug_bounds("baro-ribbon-canvas"), Some(before_ribbon));
+
+    vcx.simulate_keystrokes("c");
+    vcx.run_until_parked();
+    let copied_json = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard JSON");
+    let parsed_clip = IncidentReport::from_json_str(&copied_json).expect("valid clipboard report");
+    assert_eq!(parsed_clip.schema, REPORT_SCHEMA_ID);
+    assert!(!parsed_clip.redaction.automatic_upload);
+    assert!(
+        parsed_clip
+            .redaction
+            .omits(RedactedFieldCategory::CommandLines)
+    );
+    assert_eq!(parsed_clip.task_markers.rejected_malformed_count, 1);
+    assert_eq!(
+        parsed_clip.task_markers.dropped_flood_count,
+        40 - MAX_MARKERS_PER_PRODUCER_WINDOW
+    );
+    for secret in [
+        "secret-gui",
+        "10.99.88.77",
+        "gui-token-XYZ",
+        "private-gui",
+        "gui-private-session-444",
+        "987654",
+        "private-scope",
+        "private-ticket-888",
+        "gui-password-999",
+    ] {
+        assert!(
+            !copied_json.contains(secret),
+            "desktop clipboard JSON leaked `{secret}`"
+        );
+    }
+
+    // `m` copies summary, `j`/`k` scroll, `x` exports locally, `o` reopens offline without mutating live buffers.
+    vcx.simulate_keystrokes("m j k x");
+    vcx.run_until_parked();
+    let exported_path = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .last_exported_report_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("exported report path");
+    assert!(exported_path.is_file());
+    let live_frames_before = vcx.read_entity(&view, |v, _| v.state.history().len());
+
+    vcx.simulate_keystrokes("o");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.is_report_reopened(),
+            v.state.history().len()
+        )),
+        (true, live_frames_before)
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    cleanup_window(vcx);
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn desktop_report_mouse_palette_and_offline_window_parity() {
+    let export_dir =
+        std::env::temp_dir().join(format!("baro-gui-report-mouse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 60).expect("demo view");
+    let (_, _, _, report_btn) =
+        inject_sensitive_gui_snapshot_and_markers(&view, &mut vcx, &export_dir)
+            .expect("inject sensitive fixture");
+
+    // Mouse parity: toolbar button opens, modal buttons copy summary / export / close cleanly.
+    vcx.simulate_click(report_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    let copy_summary_btn = vcx
+        .debug_bounds("report-copy-summary-btn")
+        .expect("copy summary btn");
+    vcx.simulate_click(copy_summary_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let copied_summary = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard summary");
+    assert!(copied_summary.contains("Baro redacted incident report (v1, baro.incident_report.v1)"));
+    assert!(!copied_summary.contains("gui-password-999"));
+
+    let export_btn = vcx.debug_bounds("report-export-btn").expect("export btn");
+    vcx.simulate_click(export_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let exported_path = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .last_exported_report_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("exported path");
+
+    let close_btn = vcx.debug_bounds("report-close-btn").expect("close btn");
+    vcx.simulate_click(close_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+
+    // Command Palette also opens redacted report preview via keyboard search.
+    vcx.simulate_keystrokes("ctrl-k p r e v i e w space r e d a c t e d enter");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    cleanup_window(vcx);
+
+    // Reopen saved file in a completely offline `TelemetrySource::OfflineReport` window (zero live host access).
+    let mut offline_state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    offline_state
+        .reopen_report_from_file(&exported_path)
+        .expect("reopen offline");
+    let (offline_view, mut offline_vcx) = open_window_with_state(
+        offline_state,
+        TelemetrySource::OfflineReport,
+        size(px(1120.0), px(700.0)),
+    )
+    .expect("offline window");
+    assert!(offline_vcx.read_entity(&offline_view, |v, _| {
+        v.state.is_report_modal_open() && v.state.is_report_reopened()
+    }));
+    assert!(offline_vcx.debug_bounds("baro-report-dialog").is_some());
+    cleanup_window(offline_vcx);
+
+    let _ = std::fs::remove_dir_all(&export_dir);
+}

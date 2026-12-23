@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use baro_core::hosts::{HostRegistry, PeerStatus};
+use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
@@ -112,6 +113,14 @@ struct Cli {
     /// Compact metric readout next to the menu bar icon (`off`, `cpu`, or `power`).
     #[arg(long, value_enum, default_value_t = TrayReadoutMode::Off)]
     tray_readout: TrayReadoutMode,
+
+    /// Optional NDJSON file of scoped task boundary markers to overlay on the active host.
+    #[arg(long)]
+    markers_file: Option<PathBuf>,
+
+    /// Reopen a saved redacted incident report offline without connecting to live hosts.
+    #[arg(long)]
+    open_report: Option<PathBuf>,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -131,6 +140,7 @@ enum LaunchSourcePlan {
         sim: SimCollector,
         tick_ms: u64,
     },
+    OfflineReport,
 }
 
 struct LaunchPlan {
@@ -154,6 +164,7 @@ impl LaunchPlan {
                 tick_ms,
                 last_tick: Instant::now(),
             },
+            LaunchSourcePlan::OfflineReport => TelemetrySource::OfflineReport,
         };
         (self.state, source)
     }
@@ -164,6 +175,23 @@ fn build_launch_plan(
     registry: &HostRegistry,
     custom_tokens: Option<BaroThemeTokens>,
 ) -> Result<LaunchPlan, Box<dyn std::error::Error>> {
+    if let Some(report_path) = &cli.open_report {
+        let mut state = GuiState::with_peers(
+            vec![(HostId::new("offline-report")?, PeerStatus::Local)],
+            0,
+            cli.theme,
+            cli.density,
+            custom_tokens,
+        );
+        state.hud_corner = cli.hud_corner;
+        state.set_tray_readout(cli.tray_readout);
+        state.reopen_report_from_file(report_path)?;
+        return Ok(LaunchPlan {
+            state,
+            source: LaunchSourcePlan::OfflineReport,
+        });
+    }
+
     let tick_ms = cli.tick_ms.max(100);
     if cli.demo_multi_host {
         let (slots, mut sims) = demo_multi_host_collectors();
@@ -176,7 +204,11 @@ fn build_launch_plan(
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
         state.hud_corner = cli.hud_corner;
         state.set_tray_readout(cli.tray_readout);
+        state.set_report_source_kind(ReplaySourceKind::DemoSimulation);
         preseed_demo_multi(&mut state, &mut sims, 120);
+        if let Some(markers_path) = &cli.markers_file {
+            let _ = state.load_task_markers_file(markers_path)?;
+        }
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::DemoMulti {
@@ -202,6 +234,10 @@ fn build_launch_plan(
         }
         state.hud_corner = cli.hud_corner;
         state.set_tray_readout(cli.tray_readout);
+        state.set_report_source_kind(ReplaySourceKind::DemoSimulation);
+        if let Some(markers_path) = &cli.markers_file {
+            let _ = state.load_task_markers_file(markers_path)?;
+        }
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::DemoSingle { sim, tick_ms },
@@ -224,6 +260,10 @@ fn build_launch_plan(
     );
     state.hud_corner = cli.hud_corner;
     state.set_tray_readout(cli.tray_readout);
+    state.set_report_source_kind(ReplaySourceKind::LiveDaemon);
+    if let Some(markers_path) = &cli.markers_file {
+        let _ = state.load_task_markers_file(markers_path)?;
+    }
     Ok(LaunchPlan {
         state,
         source: LaunchSourcePlan::Live(plan.specs),
@@ -278,7 +318,7 @@ fn load_registry_for_cli(
     cli: &Cli,
     registry_path: &std::path::Path,
 ) -> Result<HostRegistry, Box<dyn std::error::Error>> {
-    if cli.demo || cli.demo_multi_host {
+    if cli.demo || cli.demo_multi_host || cli.open_report.is_some() {
         return Ok(HostRegistry::default());
     }
     Ok(load_host_registry(registry_path)?)
@@ -920,5 +960,70 @@ mod tests {
         assert_eq!(power_cli.tray_readout, TrayReadoutMode::PowerWatts);
         let power_plan = build_launch_plan(&power_cli, &registry, None).expect("power tray plan");
         assert_eq!(power_plan.state.tray_readout, TrayReadoutMode::PowerWatts);
+    }
+
+    #[test]
+    fn open_report_and_markers_file_cli_flags_build_offline_and_annotated_plans() {
+        use baro_core::report::{
+            HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file,
+        };
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-main-cli-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let report_path = dir.join("saved.json");
+        let report = IncidentReport::from_snapshots(
+            &[],
+            None,
+            ReportBuildOptions {
+                host_alias: HostAlias::new("offline-host").expect("alias"),
+                ..ReportBuildOptions::default()
+            },
+        )
+        .expect("report");
+        let _ = save_incident_report_file(&report_path, &report).expect("save");
+
+        let registry = HostRegistry::default();
+        let open_cli = Cli::try_parse_from([
+            "baro-gui",
+            "--open-report",
+            report_path.to_str().expect("utf8"),
+        ])
+        .expect("open-report cli");
+        let open_plan = build_launch_plan(&open_cli, &registry, None).expect("offline plan");
+        assert!(matches!(open_plan.source, LaunchSourcePlan::OfflineReport));
+        assert!(open_plan.state.is_report_modal_open());
+        assert!(open_plan.state.is_report_reopened());
+        assert_eq!(
+            open_plan
+                .state
+                .report_preview()
+                .map(|r| r.host_alias.as_str()),
+            Some("offline-host")
+        );
+
+        let markers_path = dir.join("markers.ndjson");
+        std::fs::write(
+            &markers_path,
+            "{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"job-1\",\"kind\":\"start\",\"timestamp_ms\":1000}\nnot-json\n",
+        )
+        .expect("write markers");
+
+        let demo_cli = Cli::try_parse_from([
+            "baro-gui",
+            "--demo",
+            "--markers-file",
+            markers_path.to_str().expect("utf8"),
+        ])
+        .expect("markers cli");
+        let demo_plan = build_launch_plan(&demo_cli, &registry, None).expect("demo markers plan");
+        assert_eq!(demo_plan.state.markers().len(), 1);
+        assert_eq!(demo_plan.state.markers().rejected_malformed_total(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
