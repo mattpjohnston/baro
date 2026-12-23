@@ -2,18 +2,38 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
 
-for bin in cargo python3; do
+MODE="full"
+DUP_ROOT="$ROOT"
+DUP_BASELINE="$ROOT/scripts/check-arch-dup-baseline.json"
+
+if [[ $# -eq 3 && "$1" == "--check-duplicates" ]]; then
+  MODE="duplicates"
+  DUP_ROOT="$2"
+  DUP_BASELINE="$3"
+elif [[ $# -ne 0 ]]; then
+  echo "usage: $0 [--check-duplicates <repo-root> <baseline-file>]" >&2
+  exit 2
+fi
+
+if [[ "$MODE" == "full" ]]; then
+  cd "$ROOT"
+  REQUIRED_BINS=(cargo python3)
+else
+  REQUIRED_BINS=(python3)
+fi
+
+for bin in "${REQUIRED_BINS[@]}"; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "check-arch: missing required tool '$bin'" >&2
     exit 1
   fi
 done
 
-echo "check-arch: verifying workspace lint inheritance and dependency boundaries..."
+if [[ "$MODE" == "full" ]]; then
+echo "check-arch: verifying workspace lint inheritance and Rust source boundaries..."
 python3 - <<'PY'
-import glob, json, os, re, subprocess, sys, tomllib
+import glob, os, re, sys, tomllib
 
 for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
     with open(manifest, 'rb') as f:
@@ -22,63 +42,22 @@ for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
         print(f"check-arch: {manifest} must contain '[lints]' with 'workspace = true'", file=sys.stderr)
         sys.exit(1)
 
-meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
-meta = json.loads(meta_raw)
-by_id = {pkg['id']: pkg for pkg in meta['packages']}
-by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
-nodes = {node['id']: node for node in meta['resolve']['nodes']}
-
-def normal_transitive_deps(pkg_name: str) -> set[str]:
-    pkg = by_name[pkg_name]
-    seen_ids: set[str] = set()
-    stack = [pkg['id']]
-    while stack:
-        cur = stack.pop()
-        node = nodes.get(cur)
-        if not node:
-            continue
-        for dep in node.get('deps', []):
-            kinds = dep.get('dep_kinds', [])
-            if any(k.get('kind') is None for k in kinds):
-                dep_id = dep['pkg']
-                if dep_id not in seen_ids:
-                    seen_ids.add(dep_id)
-                    stack.append(dep_id)
-    return {by_id[i]['name'] for i in seen_ids if i in by_id}
-
-def normal_direct_deps(pkg_name: str) -> set[str]:
-    pkg = by_name[pkg_name]
-    return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
-
-transitive_forbidden = {
-    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
-    'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
-    'baro-tui': {'baro-gui', 'gpui'},
-    'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
-    'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
-}
-for pkg_name, forbidden in transitive_forbidden.items():
-    found = sorted(normal_transitive_deps(pkg_name) & forbidden)
-    if found:
-        print(f"check-arch: forbidden transitive dependency {found} in '{pkg_name}'", file=sys.stderr)
-        sys.exit(1)
-
-direct_forbidden = {
-    'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
-    'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
-}
-for pkg_name, forbidden in direct_forbidden.items():
-    found = sorted(normal_direct_deps(pkg_name) & forbidden)
-    if found:
-        print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
-        sys.exit(1)
-
 reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
 char_lit_re = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[nrt\\'\"0])|[^'\\\n])'")
 raw_str_re = re.compile(r'[bc]?r(#*)"')
+# Outside comments and literals, jump to the next possible delimiter or attribute.
+token_re = re.compile(r'//|/\*|#|"|' + char_lit_re.pattern + '|' + raw_str_re.pattern)
+
+def is_ident_start(ch: str) -> bool:
+    return ch == '_' or ch.isidentifier()
+
+
+def is_ident_continue(ch: str) -> bool:
+    return ('a' + ch).isidentifier()
+
 
 def is_ident_boundary(text: str, idx: int) -> bool:
-    return idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == '_')
+    return idx == 0 or not is_ident_continue(text[idx - 1])
 
 def skip_ws_and_comments(src: str, idx: int) -> int:
     n = len(src)
@@ -242,6 +221,12 @@ def iter_rust_attributes(src: str):
             i += 1
             continue
 
+        token = token_re.search(src, i)
+        if token is None:
+            break
+        line += advance_lines(i, token.start())
+        i = token.start()
+        ch = src[i]
         if src.startswith('//', i):
             in_line_comment = True
             i += 2
@@ -277,8 +262,6 @@ def iter_rust_attributes(src: str):
                 line += advance_lines(i, k)
                 i = k
                 continue
-        if ch == '\n':
-            line += 1
         i += 1
 
 def is_lint_suppression(body: str) -> bool:
@@ -402,6 +385,14 @@ def strip_comments_and_strings(src: str):
                 line += 1
             i += 1
             continue
+        token = token_re.search(src, i)
+        if token is None:
+            out.append(src[i:])
+            break
+        out.append(src[i:token.start()])
+        line += src.count('\n', i, token.start())
+        i = token.start()
+        ch = src[i]
         if src.startswith('//', i):
             in_line = True
             comment_start = i
@@ -429,8 +420,6 @@ def strip_comments_and_strings(src: str):
             in_str = True
             i += 1
             continue
-        if ch == '\n':
-            line += 1
         out.append(ch)
         i += 1
 
@@ -470,7 +459,8 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
         src = f.read()
     lines = src.splitlines()
     stripped_src, comment_lines = strip_comments_and_strings(src)
-    non_attr_lines = strip_attributes_preserving_lines(stripped_src)
+    # Only FFI modules can attach a safety comment across intervening attributes.
+    non_attr_lines = strip_attributes_preserving_lines(stripped_src) if rel_path in ALLOWED_UNSAFE_FILES else []
     unsafe_attr_lines: list[int] = []
 
     for start_line, _end_line, body, _start_idx, _end_idx in iter_rust_attributes(src):
@@ -555,5 +545,1925 @@ check_forbidden_pattern(
     "boxed border API detected in {dir}",
 )
 PY
+fi
 
-echo "check-arch: OK"
+python3 - "$DUP_ROOT" "$DUP_BASELINE" <<'PY'
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import sys
+import tomllib
+
+MIN_BODY_TOKENS = 28
+HEX64_RE = re.compile(r'[0-9a-f]{64}')
+CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[nrt\\'\"0])|[^'\\\n])'")
+RAW_STR_RE = re.compile(r'[bc]?r(#*)"')
+MULTI_CHAR_PUNCTS = (
+    '<<=', '>>=', '..=', '...',
+    '::', '->', '=>', '&&', '||', '==', '!=', '<=', '>=', '<<', '>>',
+    '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '..',
+)
+EXPR_KEYWORDS = frozenset({
+    'as', 'await', 'box', 'break', 'const', 'continue', 'else', 'enum', 'extern',
+    'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move', 'mut',
+    'pub', 'ref', 'return', 'static', 'struct', 'trait', 'type', 'unsafe', 'use',
+    'where', 'while', 'yield',
+})
+NON_BINDING_KEYWORDS = EXPR_KEYWORDS | frozenset({
+    'async', 'crate', 'dyn', 'false', 'self', 'Self', 'super', 'true', '_',
+})
+NON_STRUCT_LIT_PATH_PREV = frozenset({
+    '->', 'struct', 'enum', 'union', 'trait', 'impl', 'mod', 'fn', 'where',
+    'if', 'while', 'for', 'match', 'type', 'extern',
+})
+NON_STRUCT_LIT_TAIL_IDENTS = EXPR_KEYWORDS | frozenset({
+    'async', 'try', 'move', 'unsafe', 'const', 'true', 'false', 'crate', 'super', 'self',
+})
+EXPR_BLOCK_MODIFIERS = frozenset({'unsafe', 'const', 'async', 'move', 'try'})
+FORMAT_MACRO_ARG_INDEX: dict[str, int] = {
+    'format': 0,
+    'format_args': 0,
+    'print': 0,
+    'println': 0,
+    'eprint': 0,
+    'eprintln': 0,
+    'panic': 0,
+    'todo': 0,
+    'unimplemented': 0,
+    'unreachable': 0,
+    'write': 1,
+    'writeln': 1,
+    'assert': 1,
+    'debug_assert': 1,
+    'assert_eq': 2,
+    'assert_ne': 2,
+    'debug_assert_eq': 2,
+    'debug_assert_ne': 2,
+}
+FMT_CAPTURE_RE = re.compile(r'\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)(?=[}:])')
+CLOSURE_PREV_TOKENS = frozenset({
+    '(', ',', '=', '{', ';', '->', '=>', 'return', 'move', '[', ':', '..', '..=',
+    '?', '&', '!', 'in', 'if', 'while', 'match', 'else', 'async',
+})
+BLOCK_SCOPES = frozenset({
+    'root', 'mod', 'inherent_impl', 'trait_impl', 'trait', 'fn', 'const_expr', 'other',
+})
+PRUNED_DIRS = frozenset({'target', 'node_modules'})
+
+
+@dataclass(frozen=True)
+class FnOccurrence:
+    path: str
+    line: int
+    end_line: int
+    name: str
+    digest: str
+
+
+def is_ident_start(ch: str) -> bool:
+    return ch == '_' or ch.isidentifier()
+
+
+def is_ident_continue(ch: str) -> bool:
+    return ('a' + ch).isidentifier()
+
+
+def is_ident_boundary(text: str, idx: int) -> bool:
+    return idx == 0 or not is_ident_continue(text[idx - 1])
+
+
+def tokenize_rust(src: str):
+    if src.startswith('\ufeff'):
+        src = src[1:]
+    n = len(src)
+    i = 0
+    line = 1
+    if src.startswith('#!'):
+        j = 2
+        while j < n:
+            if src[j] in ' \t\r\n':
+                j += 1
+            elif src.startswith('//', j):
+                nl = src.find('\n', j + 2)
+                j = n if nl == -1 else nl + 1
+            elif src.startswith('/*', j):
+                depth = 1
+                j += 2
+                while j < n and depth > 0:
+                    if src.startswith('/*', j):
+                        depth += 1
+                        j += 2
+                    elif src.startswith('*/', j):
+                        depth -= 1
+                        j += 2
+                    else:
+                        j += 1
+            else:
+                break
+        if j >= n or src[j] != '[':
+            nl = src.find('\n')
+            if nl == -1:
+                return
+            i = nl + 1
+            line = 2
+    while i < n:
+        ch = src[i]
+        if ch in ' \t\r\n':
+            if ch == '\n':
+                line += 1
+            i += 1
+            continue
+        if src.startswith('//', i):
+            nl = src.find('\n', i + 2)
+            if nl == -1:
+                break
+            line += 1
+            i = nl + 1
+            continue
+        if src.startswith('/*', i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src.startswith('/*', i):
+                    depth += 1
+                    i += 2
+                elif src.startswith('*/', i):
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == '\n':
+                        line += 1
+                    i += 1
+            continue
+        if is_ident_boundary(src, i):
+            cm = CHAR_LIT_RE.match(src, i)
+            if cm:
+                yield ('char', cm.group(0), line)
+                i = cm.end()
+                continue
+            rm = RAW_STR_RE.match(src, i)
+            if rm:
+                hashes = len(rm.group(1))
+                start = i
+                start_line = line
+                i = rm.end()
+                close_pat = '"' + ('#' * hashes)
+                end_pos = src.find(close_pat, i)
+                end_pos = n if end_pos == -1 else end_pos + len(close_pat)
+                line += src.count('\n', i, end_pos)
+                yield ('str', src[start:end_pos], start_line)
+                i = end_pos
+                continue
+            if (
+                src.startswith('r#', i)
+                and i + 2 < n
+                and is_ident_start(src[i + 2])
+            ):
+                start = i
+                i += 3
+                while i < n and is_ident_continue(src[i]):
+                    i += 1
+                yield ('ident', src[start:i], line)
+                continue
+        if ch == '"' or (
+            ch in ('b', 'c')
+            and i + 1 < n
+            and src[i + 1] == '"'
+            and is_ident_boundary(src, i)
+        ):
+            start = i
+            start_line = line
+            i += 1 if ch == '"' else 2
+            while i < n:
+                if src[i] == '\\' and i + 1 < n:
+                    if src[i + 1] == '\n':
+                        line += 1
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                if src[i] == '\n':
+                    line += 1
+                i += 1
+            yield ('str', src[start:i], start_line)
+            continue
+        if is_ident_start(ch):
+            start = i
+            i += 1
+            while i < n and is_ident_continue(src[i]):
+                i += 1
+            yield ('ident', src[start:i], line)
+            continue
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (src[i].isalnum() or src[i] == '_'):
+                i += 1
+            yield ('num', src[start:i], line)
+            continue
+        matched_punct = None
+        for op in MULTI_CHAR_PUNCTS:
+            if src.startswith(op, i):
+                matched_punct = op
+                break
+        if matched_punct is not None:
+            yield ('punct', matched_punct, line)
+            i += len(matched_punct)
+            continue
+        yield ('punct', ch, line)
+        i += 1
+
+
+def skip_balanced_group(toks: list[tuple[str, str, int]], open_idx: int) -> int:
+    n = len(toks)
+    open_ch = toks[open_idx][1]
+    close_ch = {'(': ')', '[': ']', '{': '}'}[open_ch]
+    depth = 1
+    j = open_idx + 1
+    while j < n and depth > 0:
+        if toks[j][0] == 'punct':
+            if toks[j][1] == open_ch:
+                depth += 1
+            elif toks[j][1] == close_ch:
+                depth -= 1
+        j += 1
+    return j
+
+
+def is_macro_invocation(toks: list[tuple[str, str, int]], idx: int) -> bool:
+    n = len(toks)
+    tk, tt, _ = toks[idx]
+    if tk != 'ident' or tt in EXPR_KEYWORDS:
+        return False
+    if idx > 0 and toks[idx - 1][0] == 'punct' and toks[idx - 1][1] == "'":
+        return False
+    return (
+        idx + 2 < n
+        and toks[idx + 1][0] == 'punct'
+        and toks[idx + 1][1] == '!'
+        and toks[idx + 2][0] == 'punct'
+        and toks[idx + 2][1] in ('{', '(', '[')
+    )
+
+
+def find_fn_body_bounds(toks: list[tuple[str, str, int]], start_idx: int) -> tuple[int, int] | None:
+    n = len(toks)
+    j = start_idx
+    p_d = 0
+    b_d = 0
+    a_d = 0
+    body_open = None
+    while j < n:
+        tk, tt, _ = toks[j]
+        if p_d == 0 and b_d == 0 and is_macro_invocation(toks, j):
+            j = skip_balanced_group(toks, j + 2)
+            continue
+        if tk == 'punct':
+            if tt == '(':
+                p_d += 1
+            elif tt == ')':
+                p_d = max(0, p_d - 1)
+            elif tt == '[':
+                b_d += 1
+            elif tt == ']':
+                b_d = max(0, b_d - 1)
+            elif p_d == 0 and b_d == 0:
+                if tt == '<':
+                    a_d += 1
+                elif tt == '<<':
+                    a_d += 2
+                elif tt in ('>', '>='):
+                    a_d = max(0, a_d - 1)
+                elif tt in ('>>', '>>='):
+                    a_d = max(0, a_d - 2)
+                elif tt == ';':
+                    if a_d == 0:
+                        return None
+                elif tt == '{':
+                    if a_d > 0:
+                        j = skip_balanced_group(toks, j)
+                        continue
+                    body_open = j
+                    break
+        j += 1
+
+    if body_open is None:
+        return None
+
+    depth = 1
+    k = body_open + 1
+    while k < n and depth > 0:
+        if toks[k][0] == 'punct':
+            if toks[k][1] == '{':
+                depth += 1
+            elif toks[k][1] == '}':
+                depth -= 1
+        k += 1
+    if depth != 0:
+        return None
+    return body_open, k - 1
+
+
+def strip_trailing_commas(
+    toks: list[tuple[str, str, int]], body_open_rel: int
+) -> tuple[list[tuple[str, str]], int]:
+    out: list[tuple[str, str]] = []
+    new_body_open = 0
+    n = len(toks)
+    for idx, (kind, text, _ln) in enumerate(toks):
+        if idx == body_open_rel:
+            new_body_open = len(out)
+        if (
+            kind == 'punct'
+            and text == ','
+            and idx + 1 < n
+            and toks[idx + 1][0] == 'punct'
+            and toks[idx + 1][1] in (')', ']', '}')
+        ):
+            continue
+        out.append((kind, text))
+    return out, new_body_open
+
+
+def normalise_pattern_tokens(
+    pat_toks: list[tuple[str, str]], alloc_var
+) -> tuple[list[str], dict[str, str]]:
+    out: list[str] = []
+    bindings: dict[str, str] = {}
+    delim_stack: list[str] = []
+    n = len(pat_toks)
+    for idx, (kind, text) in enumerate(pat_toks):
+        if kind == 'punct':
+            if text in ('{', '(', '['):
+                delim_stack.append(text)
+            elif text in ('}', ')', ']') and delim_stack:
+                delim_stack.pop()
+            out.append(text)
+            continue
+
+        if kind != 'ident' or text in NON_BINDING_KEYWORDS:
+            out.append(text)
+            continue
+
+        prev_tok = pat_toks[idx - 1] if idx > 0 else None
+        next_tok = pat_toks[idx + 1] if idx + 1 < n else None
+        prev_text = prev_tok[1] if prev_tok else None
+        next_text = next_tok[1] if next_tok else None
+
+        is_path_or_ctor = (
+            prev_text == '::'
+            or next_text in ('::', '(', '{', ':')
+            or (text[0].isupper() and next_text != '@')
+            or prev_text == "'"
+        )
+        if is_path_or_ctor:
+            out.append(text)
+            continue
+
+        sym = bindings.get(text)
+        if sym is None:
+            sym = alloc_var(text)
+            bindings[text] = sym
+
+        in_struct_pat = bool(delim_stack and delim_stack[-1] == '{')
+        if in_struct_pat and next_text in (',', '}'):
+            mod_idx = idx - 1
+            while (
+                mod_idx >= 0
+                and pat_toks[mod_idx][0] == 'ident'
+                and pat_toks[mod_idx][1] in ('mut', 'ref')
+            ):
+                mod_idx -= 1
+            anchor = pat_toks[mod_idx][1] if mod_idx >= 0 else None
+            if anchor in ('{', ',', ']'):
+                mods_len = (idx - 1) - mod_idx
+                if mods_len > 0:
+                    mods = out[-mods_len:]
+                    del out[-mods_len:]
+                    out.extend((text, ':'))
+                    out.extend(mods)
+                    out.append(sym)
+                else:
+                    out.extend((text, ':', sym))
+                continue
+
+        out.append(sym)
+
+    return out, bindings
+
+
+def skip_back_generic_args(toks: list[tuple[str, str]], close_idx: int) -> int | None:
+    """Walks backward from a closing '>' over balanced '<...>', returning the index before '<'."""
+    depth = 0
+    i = close_idx
+    while i >= 0:
+        kind, text = toks[i]
+        if kind == 'punct':
+            if text == '>':
+                depth += 1
+            elif text == '>>':
+                depth += 2
+            elif text == '<':
+                depth -= 1
+                if depth == 0:
+                    return i - 1
+            elif text == '<<':
+                depth -= 2
+                if depth <= 0:
+                    return i - 1
+            elif text == ';':
+                return None
+        i -= 1
+    return None
+
+
+def is_struct_literal_brace(
+    body_toks: list[tuple[str, str]], open_idx: int, in_cond_header: bool
+) -> bool:
+    if open_idx == 0 or in_cond_header:
+        return False
+
+    cur = open_idx - 1
+    if body_toks[cur][0] == 'punct' and body_toks[cur][1] in ('>', '>>'):
+        before_gen = skip_back_generic_args(body_toks, cur)
+        if before_gen is None or before_gen < 0:
+            return False
+        cur = before_gen
+        if body_toks[cur] == ('punct', '::'):
+            cur -= 1
+    if cur < 0 or body_toks[cur][0] != 'ident' or body_toks[cur][1] in NON_STRUCT_LIT_TAIL_IDENTS:
+        return False
+
+    path_start = cur
+    while path_start >= 2 and body_toks[path_start - 1] == ('punct', '::'):
+        seg = path_start - 2
+        if body_toks[seg][0] == 'punct' and body_toks[seg][1] in ('>', '>>'):
+            before_gen = skip_back_generic_args(body_toks, seg)
+            if before_gen is None or before_gen < 0:
+                return False
+            seg = before_gen
+            if body_toks[seg] == ('punct', '::'):
+                seg -= 1
+        if seg < 0 or body_toks[seg][0] != 'ident':
+            break
+        path_start = seg
+    if path_start >= 1 and body_toks[path_start - 1] == ('punct', '::'):
+        path_start -= 1
+
+    if path_start > 0:
+        bk, bt = body_toks[path_start - 1]
+        if bt in NON_STRUCT_LIT_PATH_PREV or bk in ('str', 'char', 'num'):
+            return False
+
+    bn = len(body_toks)
+    i = open_idx + 1
+    if i >= bn:
+        return False
+    if body_toks[i] == ('punct', '}'):
+        return True
+
+    items: list[list[tuple[str, str]]] = []
+    cur_item: list[tuple[str, str]] = []
+    dp = db = dbr = da = 0
+    matched_close = False
+    while i < bn:
+        k, t = body_toks[i]
+        if k == 'punct':
+            if t == '(':
+                dp += 1
+            elif t == ')':
+                if dp == 0:
+                    return False
+                dp -= 1
+            elif t == '[':
+                db += 1
+            elif t == ']':
+                if db == 0:
+                    return False
+                db -= 1
+            elif t == '{':
+                dbr += 1
+            elif t == '}':
+                if dp == 0 and db == 0 and dbr == 0:
+                    matched_close = True
+                    break
+                if dbr == 0:
+                    return False
+                dbr -= 1
+            elif dp == 0 and db == 0 and dbr == 0:
+                if t == '<' and (da > 0 or (i > open_idx + 1 and body_toks[i - 1] == ('punct', '::'))):
+                    da += 1
+                elif t == '<<' and (da > 0 or (i > open_idx + 1 and body_toks[i - 1] == ('punct', '::'))):
+                    da += 2
+                elif t in ('>', '>=') and da > 0:
+                    da = max(0, da - 1)
+                elif t in ('>>', '>>=') and da > 0:
+                    da = max(0, da - 2)
+                elif da == 0:
+                    if t == ';':
+                        return False
+                    if t == ',':
+                        items.append(cur_item)
+                        cur_item = []
+                        i += 1
+                        continue
+        cur_item.append((k, t))
+        i += 1
+
+    if not matched_close:
+        return False
+    if cur_item:
+        items.append(cur_item)
+    if not items:
+        return False
+
+    for idx_item, item in enumerate(items):
+        pos = 0
+        # Skip optional #[...] field attributes.
+        while pos + 1 < len(item) and item[pos] == ('punct', '#') and item[pos + 1] == ('punct', '['):
+            pos += 2
+            ad = 1
+            while pos < len(item) and ad > 0:
+                if item[pos] == ('punct', '['):
+                    ad += 1
+                elif item[pos] == ('punct', ']'):
+                    ad -= 1
+                pos += 1
+        rest = item[pos:]
+        if not rest:
+            return False
+        if rest[0] == ('punct', '..'):
+            if idx_item != len(items) - 1:
+                return False
+            continue
+        if len(rest) >= 2 and rest[0][0] == 'ident' and rest[1] == ('punct', ':'):
+            if rest[0][1] in EXPR_KEYWORDS:
+                return False
+            continue
+        if len(rest) == 1 and rest[0][0] == 'ident' and rest[0][1] not in NON_BINDING_KEYWORDS:
+            continue
+        return False
+
+    return True
+
+
+def normalise_fn_tokens(
+    qualifiers: list[str],
+    fn_name: str,
+    raw_toks: list[tuple[str, str, int]],
+    body_open_rel: int,
+) -> tuple[list[str], int]:
+    clean_toks, body_open = strip_trailing_commas(raw_toks, body_open_rel)
+
+    next_var = 0
+
+    def alloc_var(_name: str) -> str:
+        nonlocal next_var
+        sym = f'$v{next_var}'
+        next_var += 1
+        return sym
+
+    sig_toks = clean_toks[:body_open]
+    body_toks = clean_toks[body_open:]
+    param_env: dict[str, str] = {}
+    out: list[str] = list(qualifiers) + ['fn', '$fn']
+
+    param_open = None
+    angle_d = 0
+    for idx, (kind, text) in enumerate(sig_toks):
+        if kind == 'punct':
+            if text == '<':
+                angle_d += 1
+            elif text == '<<':
+                angle_d += 2
+            elif text in ('>', '>='):
+                angle_d = max(0, angle_d - 1)
+            elif text in ('>>', '>>='):
+                angle_d = max(0, angle_d - 2)
+            elif text == '(' and angle_d == 0:
+                param_open = idx
+                break
+
+    if param_open is None:
+        out.extend(t for _, t in sig_toks)
+    else:
+        depth = 1
+        param_close = param_open + 1
+        while param_close < len(sig_toks) and depth > 0:
+            if sig_toks[param_close][0] == 'punct':
+                if sig_toks[param_close][1] == '(':
+                    depth += 1
+                elif sig_toks[param_close][1] == ')':
+                    depth -= 1
+            param_close += 1
+        param_close -= 1
+
+        out.extend(t for _, t in sig_toks[: param_open + 1])
+        params_slice = sig_toks[param_open + 1 : param_close]
+        p_idx = 0
+        while p_idx < len(params_slice):
+            seg_start = p_idx
+            d_p = d_b = d_br = d_a = 0
+            while p_idx < len(params_slice):
+                pk, pt = params_slice[p_idx]
+                if pk == 'punct':
+                    if pt == '(':
+                        d_p += 1
+                    elif pt == ')':
+                        d_p = max(0, d_p - 1)
+                    elif pt == '[':
+                        d_b += 1
+                    elif pt == ']':
+                        d_b = max(0, d_b - 1)
+                    elif pt == '{':
+                        d_br += 1
+                    elif pt == '}':
+                        d_br = max(0, d_br - 1)
+                    elif d_p == 0 and d_b == 0 and d_br == 0:
+                        if pt == '<':
+                            d_a += 1
+                        elif pt == '<<':
+                            d_a += 2
+                        elif pt in ('>', '>='):
+                            d_a = max(0, d_a - 1)
+                        elif pt in ('>>', '>>='):
+                            d_a = max(0, d_a - 2)
+                        elif pt == ',' and d_a == 0:
+                            break
+                p_idx += 1
+            seg = params_slice[seg_start:p_idx]
+            colon_pos = None
+            d_p = d_b = d_br = 0
+            for si, (sk, st) in enumerate(seg):
+                if sk == 'punct':
+                    if st == '(':
+                        d_p += 1
+                    elif st == ')':
+                        d_p = max(0, d_p - 1)
+                    elif st == '[':
+                        d_b += 1
+                    elif st == ']':
+                        d_b = max(0, d_b - 1)
+                    elif st == '{':
+                        d_br += 1
+                    elif st == '}':
+                        d_br = max(0, d_br - 1)
+                    elif st == ':' and d_p == 0 and d_b == 0 and d_br == 0:
+                        colon_pos = si
+                        break
+            if colon_pos is None:
+                out.extend(t for _, t in seg)
+            else:
+                pat_out, pat_bind = normalise_pattern_tokens(seg[:colon_pos], alloc_var)
+                param_env.update(pat_bind)
+                out.extend(pat_out)
+                out.extend(t for _, t in seg[colon_pos:])
+            if p_idx < len(params_slice) and params_slice[p_idx] == ('punct', ','):
+                out.append(',')
+                p_idx += 1
+        out.extend(t for _, t in sig_toks[param_close:])
+
+    out_body_start = len(out)
+    env_stack: list[dict[str, str]] = [param_env]
+    frame_stack: list[tuple[str, bool]] = []
+    fmt_arg_state: dict[int, list[int]] = {}
+    matches_frames: dict[int, bool] = {}
+    pending_closure_env: dict[str, str] = {}
+    cond_chain_envs: list[tuple[int, int, int, dict[str, str]]] = []
+    deferred_cond_envs: list[tuple[int, int, dict[str, str]]] = []
+    pending_let_stmts: list[tuple[int, dict[str, str]]] = []
+    match_wait_depths: list[int] = []
+    cond_header_stack: list[tuple[int, int]] = []
+    next_cond_id = 0
+    at_match_arm_start = False
+
+    def alloc_cond_id() -> int:
+        nonlocal next_cond_id
+        cid = next_cond_id
+        next_cond_id += 1
+        return cid
+
+    def current_cond_id(depth: int) -> int:
+        if cond_header_stack and cond_header_stack[-1][0] == depth:
+            return cond_header_stack[-1][1]
+        return -1
+
+    def lookup(name: str) -> str | None:
+        if name in pending_closure_env:
+            return pending_closure_env[name]
+        for idx in range(len(env_stack) - 1, -1, -1):
+            for p_env_depth, _p_frame_depth, _p_cid, p_env in reversed(cond_chain_envs):
+                if p_env_depth == idx + 1 and name in p_env:
+                    return p_env[name]
+            if name in env_stack[idx]:
+                return env_stack[idx][name]
+        return None
+
+    def take_cond_env(target_cid: int) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        remaining_chain: list[tuple[int, int, int, dict[str, str]]] = []
+        for entry in cond_chain_envs:
+            if entry[2] == target_cid:
+                merged.update(entry[3])
+            else:
+                remaining_chain.append(entry)
+        cond_chain_envs[:] = remaining_chain
+        remaining_deferred: list[tuple[int, int, dict[str, str]]] = []
+        for entry in deferred_cond_envs:
+            if entry[1] == target_cid:
+                merged.update(entry[2])
+            else:
+                remaining_deferred.append(entry)
+        deferred_cond_envs[:] = remaining_deferred
+        return merged
+
+    def take_block_env(cond_id: int | None) -> dict[str, str]:
+        merged: dict[str, str] = dict(pending_closure_env)
+        pending_closure_env.clear()
+        if cond_id is not None:
+            merged.update(take_cond_env(cond_id))
+        return merged
+
+    def trim_scopes_above(cur_depth: int) -> None:
+        while pending_let_stmts and pending_let_stmts[-1][0] > cur_depth:
+            pending_let_stmts.pop()
+        while match_wait_depths and match_wait_depths[-1] > cur_depth:
+            match_wait_depths.pop()
+        while cond_header_stack and cond_header_stack[-1][0] > cur_depth:
+            cond_header_stack.pop()
+        deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] <= cur_depth]
+        cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] <= cur_depth]
+
+    def format_macro_target_arg(idx: int) -> int | None:
+        if idx >= 2 and body_toks[idx - 1] == ('punct', '!') and body_toks[idx - 2][0] == 'ident':
+            return FORMAT_MACRO_ARG_INDEX.get(body_toks[idx - 2][1])
+        return None
+
+    def is_matches_macro_open(idx: int) -> bool:
+        return (
+            idx >= 2
+            and body_toks[idx - 1] == ('punct', '!')
+            and body_toks[idx - 2] == ('ident', 'matches')
+        )
+
+    def rewrite_format_string(lit: str) -> str:
+        if not (lit.startswith('"') or lit.startswith('r"') or lit.startswith('r#')):
+            return lit
+
+        def repl(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name is None:
+                return match.group(0)
+            mapped = lookup(name)
+            return f'{{{mapped}' if mapped is not None else match.group(0)
+
+        return FMT_CAPTURE_RE.sub(repl, lit)
+
+    def rewrite_ident(idx: int) -> str:
+        text = body_toks[idx][1]
+        if text in NON_BINDING_KEYWORDS:
+            return text
+        prev_text = body_toks[idx - 1][1] if idx > 0 else None
+        next_text = body_toks[idx + 1][1] if idx + 1 < len(body_toks) else None
+        if prev_text in ('.', '::', "'") or next_text in ('::', '!', ':'):
+            return text
+        mapped = lookup(text)
+        if mapped is not None:
+            return mapped
+        if text == fn_name:
+            return '$fn'
+        return text
+
+    def pop_temp_expr_frames() -> None:
+        while frame_stack and frame_stack[-1][0] in ('closure_expr', 'match_arm'):
+            _fk, pushed = frame_stack.pop()
+            if pushed and len(env_stack) > 1:
+                env_stack.pop()
+
+    bn = len(body_toks)
+    bi = 0
+    while bi < bn:
+        kind, text = body_toks[bi]
+        prev_text = body_toks[bi - 1][1] if bi > 0 else None
+
+        if at_match_arm_start and not (kind == 'punct' and text in ('}', ',')):
+            mj = bi
+            dp = db = dbr = 0
+            arrow_pos = None
+            guard_if_pos = None
+            while mj < bn:
+                mk, mt = body_toks[mj]
+                if mk == 'punct':
+                    if mt == '(':
+                        dp += 1
+                    elif mt == ')':
+                        dp = max(0, dp - 1)
+                    elif mt == '[':
+                        db += 1
+                    elif mt == ']':
+                        db = max(0, db - 1)
+                    elif mt == '{':
+                        dbr += 1
+                    elif mt == '}':
+                        if dbr == 0 and dp == 0 and db == 0:
+                            break
+                        dbr = max(0, dbr - 1)
+                    elif mt == '=>' and dp == 0 and db == 0 and dbr == 0:
+                        arrow_pos = mj
+                        break
+                elif mk == 'ident' and mt == 'if' and dp == 0 and db == 0 and dbr == 0 and guard_if_pos is None:
+                    guard_if_pos = mj
+                mj += 1
+            at_match_arm_start = False
+            if arrow_pos is not None:
+                pat_end = guard_if_pos if guard_if_pos is not None else arrow_pos
+                pat_out, pat_bind = normalise_pattern_tokens(body_toks[bi:pat_end], alloc_var)
+                out.extend(pat_out)
+                env_stack.append(dict(pat_bind))
+                arm_kind = 'match_arm_guard' if guard_if_pos is not None else 'match_arm'
+                frame_stack.append((arm_kind, True))
+                bi = pat_end
+                continue
+
+        if kind == 'ident' and text == 'match':
+            match_wait_depths.append(len(frame_stack))
+            out.append(text)
+            bi += 1
+            continue
+
+        if kind == 'ident' and text in ('if', 'while'):
+            cond_header_stack.append((len(frame_stack), alloc_cond_id()))
+            out.append(text)
+            bi += 1
+            continue
+
+        if kind == 'ident' and text == 'let':
+            is_cond_let = prev_text in ('if', 'while', '&&')
+            out.append('let')
+            bi += 1
+            pat_start = bi
+            dp = db = dbr = 0
+            while bi < bn:
+                pk, pt = body_toks[bi]
+                if pk == 'punct':
+                    if pt == '(':
+                        dp += 1
+                    elif pt == ')':
+                        dp = max(0, dp - 1)
+                    elif pt == '[':
+                        db += 1
+                    elif pt == ']':
+                        db = max(0, db - 1)
+                    elif pt == '{':
+                        dbr += 1
+                    elif pt == '}':
+                        dbr = max(0, dbr - 1)
+                    elif dp == 0 and db == 0 and dbr == 0 and pt in (':', '=', ';'):
+                        break
+                bi += 1
+            pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
+            out.extend(pat_out)
+            if bi < bn and body_toks[bi] == ('punct', ':'):
+                dp = db = dbr = da = 0
+                while bi < bn:
+                    pk, pt = body_toks[bi]
+                    if pk == 'punct':
+                        if pt == '(':
+                            dp += 1
+                        elif pt == ')':
+                            dp = max(0, dp - 1)
+                        elif pt == '[':
+                            db += 1
+                        elif pt == ']':
+                            db = max(0, db - 1)
+                        elif pt == '{':
+                            dbr += 1
+                        elif pt == '}':
+                            dbr = max(0, dbr - 1)
+                        elif dp == 0 and db == 0 and dbr == 0:
+                            if pt == '<':
+                                da += 1
+                            elif pt == '<<':
+                                da += 2
+                            elif pt in ('>', '>='):
+                                da = max(0, da - 1)
+                            elif pt in ('>>', '>>='):
+                                da = max(0, da - 2)
+                            elif da == 0 and pt in ('=', ';'):
+                                break
+                    out.append(pt)
+                    bi += 1
+            if is_cond_let:
+                cur_depth = len(frame_stack)
+                deferred_cond_envs.append((cur_depth, current_cond_id(cur_depth), pat_bind))
+            elif bi < bn and body_toks[bi] == ('punct', ';'):
+                env_stack[-1].update(pat_bind)
+            else:
+                pending_let_stmts.append((len(frame_stack), pat_bind))
+            continue
+
+        if (
+            kind == 'ident'
+            and text == 'for'
+            and not (bi + 1 < bn and body_toks[bi + 1] == ('punct', '<'))
+        ):
+            pat_start = bi + 1
+            fj = pat_start
+            dp = db = dbr = 0
+            found_in = False
+            while fj < bn:
+                pk, pt = body_toks[fj]
+                if pk == 'punct':
+                    if pt == '(':
+                        dp += 1
+                    elif pt == ')':
+                        dp = max(0, dp - 1)
+                    elif pt == '[':
+                        db += 1
+                    elif pt == ']':
+                        db = max(0, db - 1)
+                    elif pt == '{':
+                        if dp == 0 and db == 0 and dbr == 0:
+                            # Allow struct-destructuring patterns (`for Foo { x, .. } in iter`)
+                            # while rejecting item bodies (`impl Trait for Type { ... }`).
+                            close_brace = fj + 1
+                            inner_depth = 1
+                            has_stmt_tok = False
+                            while close_brace < bn and inner_depth > 0:
+                                ck, ct = body_toks[close_brace]
+                                if ck == 'punct':
+                                    if ct == '{':
+                                        inner_depth += 1
+                                    elif ct == '}':
+                                        inner_depth -= 1
+                                    elif ct == ';':
+                                        has_stmt_tok = True
+                                elif ck == 'ident' and ct in (
+                                    'fn', 'let', 'impl', 'struct', 'enum', 'trait', 'type', 'use', 'mod',
+                                ):
+                                    has_stmt_tok = True
+                                close_brace += 1
+                            after_tok = body_toks[close_brace] if close_brace < bn else None
+                            if (
+                                inner_depth == 0
+                                and not has_stmt_tok
+                                and after_tok in (('ident', 'in'), ('punct', '|'), ('punct', ','))
+                            ):
+                                fj = close_brace
+                                continue
+                            break
+                        dbr += 1
+                    elif pt == '}':
+                        dbr = max(0, dbr - 1)
+                    elif pt == ';' and dp == 0 and db == 0 and dbr == 0:
+                        break
+                elif pk == 'ident' and pt == 'in' and dp == 0 and db == 0 and dbr == 0:
+                    found_in = True
+                    break
+                fj += 1
+            out.append('for')
+            if found_in:
+                pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:fj], alloc_var)
+                out.extend(pat_out)
+                cur_depth = len(frame_stack)
+                cid = alloc_cond_id()
+                cond_header_stack.append((cur_depth, cid))
+                deferred_cond_envs.append((cur_depth, cid, pat_bind))
+                bi = fj
+            else:
+                bi += 1
+            continue
+
+        if kind == 'punct' and text == '|' and (prev_text is None or prev_text in CLOSURE_PREV_TOKENS):
+            cj = bi + 1
+            dp = db = dbr = 0
+            close_bar = None
+            while cj < bn:
+                ck, ct = body_toks[cj]
+                if ck == 'punct':
+                    if ct == '(':
+                        dp += 1
+                    elif ct == ')':
+                        if dp == 0:
+                            break
+                        dp -= 1
+                    elif ct == '[':
+                        db += 1
+                    elif ct == ']':
+                        if db == 0:
+                            break
+                        db -= 1
+                    elif ct == '{':
+                        dbr += 1
+                    elif ct == '}':
+                        if dbr == 0:
+                            break
+                        dbr -= 1
+                    elif ct == ';' and dp == 0 and db == 0 and dbr == 0:
+                        break
+                    elif ct == '|' and dp == 0 and db == 0 and dbr == 0:
+                        close_bar = cj
+                        break
+                cj += 1
+            if close_bar is not None:
+                out.append('|')
+                c_slice = body_toks[bi + 1 : close_bar]
+                closure_env: dict[str, str] = {}
+                ci = 0
+                while ci < len(c_slice):
+                    seg_start = ci
+                    dp = db = dbr = da = 0
+                    while ci < len(c_slice):
+                        ck, ct = c_slice[ci]
+                        if ck == 'punct':
+                            if ct == '(':
+                                dp += 1
+                            elif ct == ')':
+                                dp = max(0, dp - 1)
+                            elif ct == '[':
+                                db += 1
+                            elif ct == ']':
+                                db = max(0, db - 1)
+                            elif ct == '{':
+                                dbr += 1
+                            elif ct == '}':
+                                dbr = max(0, dbr - 1)
+                            elif dp == 0 and db == 0 and dbr == 0:
+                                if ct == '<':
+                                    da += 1
+                                elif ct == '<<':
+                                    da += 2
+                                elif ct in ('>', '>='):
+                                    da = max(0, da - 1)
+                                elif ct in ('>>', '>>='):
+                                    da = max(0, da - 2)
+                                elif ct == ',' and da == 0:
+                                    break
+                        ci += 1
+                    seg = c_slice[seg_start:ci]
+                    colon_pos = None
+                    dp = db = dbr = 0
+                    for si, (sk, st) in enumerate(seg):
+                        if sk == 'punct':
+                            if st == '(':
+                                dp += 1
+                            elif st == ')':
+                                dp = max(0, dp - 1)
+                            elif st == '[':
+                                db += 1
+                            elif st == ']':
+                                db = max(0, db - 1)
+                            elif st == '{':
+                                dbr += 1
+                            elif st == '}':
+                                dbr = max(0, dbr - 1)
+                            elif st == ':' and dp == 0 and db == 0 and dbr == 0:
+                                colon_pos = si
+                                break
+                    if colon_pos is None:
+                        pat_out, pat_bind = normalise_pattern_tokens(seg, alloc_var)
+                        closure_env.update(pat_bind)
+                        out.extend(pat_out)
+                    else:
+                        pat_out, pat_bind = normalise_pattern_tokens(seg[:colon_pos], alloc_var)
+                        closure_env.update(pat_bind)
+                        out.extend(pat_out)
+                        out.extend(t for _, t in seg[colon_pos:])
+                    if ci < len(c_slice) and c_slice[ci] == ('punct', ','):
+                        out.append(',')
+                        ci += 1
+                out.append('|')
+                bi = close_bar + 1
+                if bi < bn and body_toks[bi] == ('punct', '{'):
+                    pending_closure_env.update(closure_env)
+                else:
+                    env_stack.append(closure_env)
+                    frame_stack.append(('closure_expr', True))
+                continue
+
+        if kind == 'punct':
+            if text == '&&':
+                cur_depth = len(frame_stack)
+                cur_cid = current_cond_id(cur_depth)
+                remaining_deferred: list[tuple[int, int, dict[str, str]]] = []
+                for depth, cid, env in deferred_cond_envs:
+                    if depth == cur_depth and cid == cur_cid:
+                        cond_chain_envs.append((len(env_stack), cur_depth, cid, env))
+                    else:
+                        remaining_deferred.append((depth, cid, env))
+                deferred_cond_envs[:] = remaining_deferred
+                out.append(text)
+            elif text == '<' and (prev_text == '::' or (frame_stack and frame_stack[-1][0] == 'angle')):
+                frame_stack.append(('angle', False))
+                out.append(text)
+            elif text == '<<' and (prev_text == '::' or (frame_stack and frame_stack[-1][0] == 'angle')):
+                frame_stack.append(('angle', False))
+                frame_stack.append(('angle', False))
+                out.append(text)
+            elif text in ('>', '>=') and frame_stack and frame_stack[-1][0] == 'angle':
+                frame_stack.pop()
+                out.append(text)
+            elif text in ('>>', '>>=') and frame_stack and frame_stack[-1][0] == 'angle':
+                frame_stack.pop()
+                if frame_stack and frame_stack[-1][0] == 'angle':
+                    frame_stack.pop()
+                out.append(text)
+            elif text == '{':
+                cur_depth = len(frame_stack)
+                is_expr_block_prefix = prev_text in EXPR_BLOCK_MODIFIERS
+                if (
+                    match_wait_depths
+                    and match_wait_depths[-1] == cur_depth
+                    and not is_expr_block_prefix
+                    and prev_text != 'match'
+                ):
+                    match_wait_depths.pop()
+                    env_stack.append(take_block_env(None))
+                    frame_stack.append(('match_block', True))
+                    at_match_arm_start = True
+                else:
+                    in_cond_header = bool(
+                        cond_header_stack
+                        and cond_header_stack[-1][0] == cur_depth
+                        and not is_expr_block_prefix
+                        and prev_text not in ('if', 'while', 'in', '&&', '||', '=', 'else', 'loop')
+                    )
+                    consumed_cid = cond_header_stack.pop()[1] if in_cond_header else None
+                    if is_struct_literal_brace(body_toks, bi, in_cond_header):
+                        frame_stack.append(('struct_lit', False))
+                    else:
+                        env_stack.append(take_block_env(consumed_cid))
+                        frame_stack.append(('block', True))
+                out.append(text)
+            elif text == '}':
+                pop_temp_expr_frames()
+                if frame_stack:
+                    popped_kind, pushed = frame_stack.pop()
+                    if pushed and len(env_stack) > 1:
+                        env_stack.pop()
+                    trim_scopes_above(len(frame_stack))
+                    if popped_kind in ('block', 'match_block'):
+                        if frame_stack and frame_stack[-1][0] == 'match_arm':
+                            _fk, arm_pushed = frame_stack.pop()
+                            if arm_pushed and len(env_stack) > 1:
+                                env_stack.pop()
+                            if frame_stack and frame_stack[-1][0] == 'match_block':
+                                at_match_arm_start = True
+                        elif popped_kind == 'block' and frame_stack and frame_stack[-1][0] == 'match_block':
+                            at_match_arm_start = True
+                out.append(text)
+            elif text == '=>':
+                cur_depth = len(frame_stack)
+                while cond_header_stack and cond_header_stack[-1][0] >= cur_depth:
+                    _d, guard_cid = cond_header_stack.pop()
+                    guard_env = take_cond_env(guard_cid)
+                    if guard_env:
+                        env_stack[-1].update(guard_env)
+                if frame_stack and frame_stack[-1][0] == 'match_arm_guard':
+                    frame_stack[-1] = ('match_arm', frame_stack[-1][1])
+                out.append(text)
+            elif text == '(':
+                target_arg = format_macro_target_arg(bi)
+                is_matches = is_matches_macro_open(bi)
+                frame_kind = 'fmt_paren' if target_arg is not None else 'paren'
+                frame_stack.append((frame_kind, False))
+                if target_arg is not None:
+                    fmt_arg_state[len(frame_stack) - 1] = [target_arg, 0]
+                elif is_matches:
+                    matches_frames[len(frame_stack) - 1] = False
+                out.append(text)
+            elif text == ')':
+                pop_temp_expr_frames()
+                if frame_stack and frame_stack[-1][0] in ('paren', 'fmt_paren'):
+                    popped_idx = len(frame_stack) - 1
+                    _fk, pushed = frame_stack.pop()
+                    fmt_arg_state.pop(popped_idx, None)
+                    matches_frames.pop(popped_idx, None)
+                    if pushed and len(env_stack) > 1:
+                        env_stack.pop()
+                trim_scopes_above(len(frame_stack))
+                out.append(text)
+            elif text == '[':
+                target_arg = format_macro_target_arg(bi)
+                is_matches = is_matches_macro_open(bi)
+                frame_kind = 'fmt_bracket' if target_arg is not None else 'bracket'
+                frame_stack.append((frame_kind, False))
+                if target_arg is not None:
+                    fmt_arg_state[len(frame_stack) - 1] = [target_arg, 0]
+                elif is_matches:
+                    matches_frames[len(frame_stack) - 1] = False
+                out.append(text)
+            elif text == ']':
+                pop_temp_expr_frames()
+                if frame_stack and frame_stack[-1][0] in ('bracket', 'fmt_bracket'):
+                    popped_idx = len(frame_stack) - 1
+                    _fk, pushed = frame_stack.pop()
+                    fmt_arg_state.pop(popped_idx, None)
+                    matches_frames.pop(popped_idx, None)
+                    if pushed and len(env_stack) > 1:
+                        env_stack.pop()
+                trim_scopes_above(len(frame_stack))
+                out.append(text)
+            elif text == ',':
+                pop_temp_expr_frames()
+                top_idx = len(frame_stack) - 1
+                if top_idx in fmt_arg_state:
+                    fmt_arg_state[top_idx][1] += 1
+                if top_idx in matches_frames and not matches_frames[top_idx]:
+                    matches_frames[top_idx] = True
+                    out.append(text)
+                    bi += 1
+                    pat_start = bi
+                    dp = db = dbr = 0
+                    close_char = ')' if frame_stack[top_idx][0] == 'paren' else ']'
+                    while bi < bn:
+                        pk, pt = body_toks[bi]
+                        if pk == 'punct':
+                            if pt == '(':
+                                dp += 1
+                            elif pt == ')':
+                                if dp == 0 and db == 0 and dbr == 0 and close_char == ')':
+                                    break
+                                dp = max(0, dp - 1)
+                            elif pt == '[':
+                                db += 1
+                            elif pt == ']':
+                                if dp == 0 and db == 0 and dbr == 0 and close_char == ']':
+                                    break
+                                db = max(0, db - 1)
+                            elif pt == '{':
+                                dbr += 1
+                            elif pt == '}':
+                                dbr = max(0, dbr - 1)
+                        elif pk == 'ident' and pt == 'if' and dp == 0 and db == 0 and dbr == 0:
+                            break
+                        bi += 1
+                    pat_out, pat_bind = normalise_pattern_tokens(body_toks[pat_start:bi], alloc_var)
+                    out.extend(pat_out)
+                    if pat_bind:
+                        env_stack.append(dict(pat_bind))
+                        frame_stack[top_idx] = (frame_stack[top_idx][0], True)
+                    continue
+                if frame_stack and frame_stack[-1][0] == 'match_block':
+                    at_match_arm_start = True
+                out.append(text)
+            elif text == ';':
+                pop_temp_expr_frames()
+                while frame_stack and frame_stack[-1][0] == 'angle':
+                    frame_stack.pop()
+                cur_depth = len(frame_stack)
+                while match_wait_depths and match_wait_depths[-1] >= cur_depth:
+                    match_wait_depths.pop()
+                while cond_header_stack and cond_header_stack[-1][0] >= cur_depth:
+                    cond_header_stack.pop()
+                pending_closure_env.clear()
+                deferred_cond_envs[:] = [e for e in deferred_cond_envs if e[0] < cur_depth]
+                cond_chain_envs[:] = [e for e in cond_chain_envs if e[1] < cur_depth]
+                while pending_let_stmts and cur_depth <= pending_let_stmts[-1][0]:
+                    _depth, pat_bind = pending_let_stmts.pop()
+                    env_stack[-1].update(pat_bind)
+                out.append(text)
+            else:
+                out.append(text)
+            bi += 1
+            continue
+
+        if kind == 'ident':
+            next_text = body_toks[bi + 1][1] if bi + 1 < bn else None
+            if (
+                frame_stack
+                and frame_stack[-1][0] == 'struct_lit'
+                and text not in NON_BINDING_KEYWORDS
+                and prev_text in ('{', ',', ']')
+                and next_text in (',', '}')
+            ):
+                out.extend((text, ':', rewrite_ident(bi)))
+            else:
+                out.append(rewrite_ident(bi))
+        elif kind == 'str' and frame_stack:
+            top_idx = len(frame_stack) - 1
+            fmt_state = fmt_arg_state.get(top_idx)
+            next_text = body_toks[bi + 1][1] if bi + 1 < bn else None
+            if (
+                fmt_state is not None
+                and fmt_state[1] == fmt_state[0]
+                and prev_text in ('(', '[', ',')
+                and next_text in (',', ')', ']')
+            ):
+                out.append(rewrite_format_string(text))
+            else:
+                out.append(text)
+        else:
+            out.append(text)
+        bi += 1
+
+    body_token_count = len(out) - out_body_start
+    if body_token_count < MIN_BODY_TOKENS:
+        return [], body_token_count
+    return out, body_token_count
+
+
+def extract_fns(rel_path: str, src: str) -> list[FnOccurrence]:
+    toks = list(tokenize_rust(src))
+    n = len(toks)
+    scope_stack = ['root']
+    pending_scope: str | None = None
+    pending_scope_owner_depth = 0
+    header_angle_depth = 0
+    impl_seen_where = False
+    pending_qualifiers: list[str] = []
+    pending_macro = False
+    at_item_start = True
+    i = 0
+    found: list[FnOccurrence] = []
+
+    while i < n:
+        kind, text, line = toks[i]
+        in_macro = 'macro' in scope_stack
+        cur_scope = scope_stack[-1]
+        in_block = (not in_macro) and (cur_scope in BLOCK_SCOPES)
+        in_pending_header = (
+            pending_scope in ('inherent_impl', 'trait_impl', 'trait', 'fn')
+            and len(scope_stack) == pending_scope_owner_depth
+        )
+
+        if in_block and kind == 'punct' and text == '#':
+            j = i + 1
+            if j < n and toks[j][0] == 'punct' and toks[j][1] == '!':
+                j += 1
+            if j < n and toks[j][0] == 'punct' and toks[j][1] == '[':
+                i = skip_balanced_group(toks, j)
+                continue
+
+        if kind == 'punct':
+            pending_qualifiers = []
+            if text == '(':
+                if pending_macro:
+                    scope_stack.append('macro')
+                    pending_macro = False
+                else:
+                    scope_stack.append('paren')
+                at_item_start = False
+            elif text == ')':
+                if len(scope_stack) > 1:
+                    scope_stack.pop()
+                at_item_start = False
+            elif text == '[':
+                if pending_macro:
+                    scope_stack.append('macro')
+                    pending_macro = False
+                else:
+                    scope_stack.append('bracket')
+                at_item_start = False
+            elif text == ']':
+                if len(scope_stack) > 1:
+                    scope_stack.pop()
+                at_item_start = False
+            elif text == '{':
+                if pending_macro:
+                    scope_stack.append('macro')
+                    pending_macro = False
+                    at_item_start = False
+                elif in_pending_header and header_angle_depth > 0:
+                    scope_stack.append('const_expr')
+                    at_item_start = True
+                elif pending_scope is not None and len(scope_stack) == pending_scope_owner_depth:
+                    scope_stack.append(pending_scope)
+                    pending_scope = None
+                    header_angle_depth = 0
+                    impl_seen_where = False
+                    at_item_start = True
+                else:
+                    scope_stack.append('other')
+                    at_item_start = True
+            elif text == '}':
+                if len(scope_stack) > 1:
+                    popped = scope_stack.pop()
+                    if popped == 'const_expr':
+                        at_item_start = False
+                    else:
+                        if len(scope_stack) < pending_scope_owner_depth:
+                            pending_scope = None
+                            header_angle_depth = 0
+                            impl_seen_where = False
+                        at_item_start = scope_stack[-1] in BLOCK_SCOPES
+            elif text == ';':
+                if in_block:
+                    if len(scope_stack) == pending_scope_owner_depth:
+                        pending_scope = None
+                        header_angle_depth = 0
+                        impl_seen_where = False
+                    at_item_start = True
+                else:
+                    at_item_start = False
+            elif in_pending_header and text == '<':
+                header_angle_depth += 1
+                at_item_start = False
+            elif in_pending_header and text == '<<':
+                header_angle_depth += 2
+                at_item_start = False
+            elif in_pending_header and text in ('>', '>='):
+                header_angle_depth = max(0, header_angle_depth - 1)
+                at_item_start = False
+            elif in_pending_header and text in ('>>', '>>='):
+                header_angle_depth = max(0, header_angle_depth - 2)
+                at_item_start = False
+            else:
+                at_item_start = False
+            i += 1
+            continue
+
+        if in_pending_header and pending_scope == 'inherent_impl' and header_angle_depth == 0 and kind == 'ident':
+            if text == 'where':
+                impl_seen_where = True
+            elif text == 'for' and not impl_seen_where:
+                is_hrtb = (
+                    i + 2 < n
+                    and toks[i + 1][0] == 'punct'
+                    and toks[i + 1][1] == '<'
+                    and toks[i + 2][0] == 'punct'
+                    and toks[i + 2][1] == "'"
+                )
+                if not is_hrtb:
+                    pending_scope = 'trait_impl'
+
+        if not in_macro and kind == 'ident':
+            if (
+                text == 'macro_rules'
+                and in_block
+                and at_item_start
+                and i + 1 < n
+                and toks[i + 1][0] == 'punct'
+                and toks[i + 1][1] == '!'
+            ):
+                pending_qualifiers = []
+                pending_macro = True
+                at_item_start = False
+                i += 2
+                continue
+            if is_macro_invocation(toks, i):
+                pending_qualifiers = []
+                pending_macro = True
+                at_item_start = False
+                i += 2
+                continue
+
+        if in_block and kind == 'ident' and at_item_start:
+            if text == 'pub':
+                j = i + 1
+                if j < n and toks[j][0] == 'punct' and toks[j][1] == '(':
+                    j = skip_balanced_group(toks, j)
+                i = j
+                continue
+            if text in ('default', 'auto'):
+                i += 1
+                continue
+            if text in ('unsafe', 'const', 'async'):
+                pending_qualifiers.append(text)
+                i += 1
+                continue
+            if text == 'extern':
+                pending_qualifiers.append('extern')
+                j = i + 1
+                if j < n and toks[j][0] == 'str':
+                    pending_qualifiers.append(toks[j][1])
+                    j += 1
+                i = j
+                continue
+            if text in ('impl', 'trait', 'mod'):
+                pending_qualifiers = []
+                pending_scope = 'inherent_impl' if text == 'impl' else text
+                pending_scope_owner_depth = len(scope_stack)
+                header_angle_depth = 0
+                impl_seen_where = False
+                at_item_start = False
+                i += 1
+                continue
+            if text == 'fn' and i + 1 < n and toks[i + 1][0] == 'ident':
+                fn_name = toks[i + 1][1]
+                fn_line = line
+                qualifiers = pending_qualifiers
+                pending_qualifiers = []
+                bounds = find_fn_body_bounds(toks, i + 2)
+                if bounds is not None:
+                    body_open, body_close = bounds
+                    end_line = toks[body_close][2]
+                    if cur_scope not in ('trait', 'trait_impl'):
+                        norm_tokens, body_token_count = normalise_fn_tokens(
+                            qualifiers,
+                            fn_name,
+                            toks[i + 2 : body_close + 1],
+                            body_open - (i + 2),
+                        )
+                        if body_token_count >= MIN_BODY_TOKENS:
+                            digest = hashlib.sha256(
+                                ' '.join(norm_tokens).encode('utf-8')
+                            ).hexdigest()
+                            found.append(
+                                FnOccurrence(
+                                    path=rel_path,
+                                    line=fn_line,
+                                    end_line=end_line,
+                                    name=fn_name,
+                                    digest=digest,
+                                )
+                            )
+                    pending_scope = 'fn'
+                    pending_scope_owner_depth = len(scope_stack)
+                    header_angle_depth = 0
+                at_item_start = False
+                i += 2
+                continue
+
+        pending_qualifiers = []
+        at_item_start = False
+        i += 1
+
+    return found
+
+
+def fail_baseline(baseline_path: str, reason: str) -> None:
+    print(f"check-arch: invalid duplicate-body baseline '{baseline_path}': {reason}", file=sys.stderr)
+    sys.exit(1)
+
+
+def is_valid_rel_rust_path(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if '\\' in value or value.startswith('/'):
+        return False
+    parts = value.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    if any(part in PRUNED_DIRS or part.startswith('.') for part in parts[:-1]):
+        return False
+    return value.endswith('.rs')
+
+
+def reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key '{key}'")
+        obj[key] = value
+    return obj
+
+
+def load_baseline(baseline_path: str) -> dict[str, tuple[str, ...]]:
+    if not os.path.exists(baseline_path):
+        fail_baseline(baseline_path, "file does not exist")
+    if not os.path.isfile(baseline_path):
+        fail_baseline(baseline_path, "path is not a regular file")
+    try:
+        with open(baseline_path, 'r', encoding='utf-8') as f:
+            data = json.load(f, object_pairs_hook=reject_duplicate_json_keys)
+    except OSError as exc:
+        fail_baseline(baseline_path, f"cannot read file ({exc})")
+    except UnicodeDecodeError as exc:
+        fail_baseline(baseline_path, f"invalid UTF-8 ({exc})")
+    except json.JSONDecodeError as exc:
+        fail_baseline(baseline_path, f"malformed JSON ({exc})")
+    except ValueError as exc:
+        fail_baseline(baseline_path, str(exc))
+
+    if not isinstance(data, dict):
+        fail_baseline(baseline_path, "top-level JSON value must be an object")
+    if set(data.keys()) != {'version', 'entries'}:
+        fail_baseline(baseline_path, "top-level keys must be exactly 'version' and 'entries'")
+    version = data['version']
+    if type(version) is not int or version != 1:
+        fail_baseline(baseline_path, "'version' must be integer 1")
+    entries = data['entries']
+    if not isinstance(entries, list):
+        fail_baseline(baseline_path, "'entries' must be a list")
+
+    baseline: dict[str, tuple[str, ...]] = {}
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            fail_baseline(baseline_path, f"entries[{idx}] must be an object")
+        keys = set(entry.keys())
+        if not {'hash', 'files'}.issubset(keys) or not keys.issubset({'hash', 'files', 'note'}):
+            fail_baseline(
+                baseline_path,
+                f"entries[{idx}] must contain 'hash' and 'files' (and optional 'note')",
+            )
+        digest = entry['hash']
+        if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
+            fail_baseline(
+                baseline_path,
+                f"entries[{idx}].hash must be a 64-character lowercase hex SHA-256 digest",
+            )
+        if digest in baseline:
+            fail_baseline(baseline_path, f"duplicate hash '{digest}' in entries[{idx}]")
+        if 'note' in entry and not isinstance(entry['note'], str):
+            fail_baseline(baseline_path, f"entries[{idx}].note must be a string")
+        files = entry['files']
+        if not isinstance(files, list) or len(files) < 2:
+            fail_baseline(
+                baseline_path,
+                f"entries[{idx}].files must be a list of at least two relative Rust paths",
+            )
+        for fidx, rel in enumerate(files):
+            if not is_valid_rel_rust_path(rel):
+                fail_baseline(
+                    baseline_path,
+                    f"entries[{idx}].files[{fidx}] must be a relative '*.rs' POSIX path outside pruned directories",
+                )
+        if len(set(files)) != len(files):
+            fail_baseline(baseline_path, f"entries[{idx}].files contains duplicate paths")
+        if files != sorted(files):
+            fail_baseline(baseline_path, f"entries[{idx}].files must be sorted lexicographically")
+        baseline[digest] = tuple(files)
+
+    return baseline
+
+
+def is_tests_dir_path(rel_path: str) -> bool:
+    parts = rel_path.split('/')
+    return (
+        parts[0] == 'tests'
+        or (len(parts) >= 3 and parts[0] == 'crates' and parts[2] == 'tests')
+        or (len(parts) >= 3 and parts[1] == 'tests')
+    )
+
+
+def occurrence_sort_key(occ: FnOccurrence) -> tuple[int, str, int]:
+    return (1 if is_tests_dir_path(occ.path) else 0, occ.path, occ.line)
+
+
+def fix_guidance(first: FnOccurrence, occs: list[FnOccurrence]) -> str:
+    paths = sorted({o.path for o in occs})
+    if all(is_tests_dir_path(p) for p in paths):
+        crate_test_crates = {
+            p.split('/')[1]
+            for p in paths
+            if p.startswith('crates/') and len(p.split('/')) >= 3 and p.split('/')[2] == 'tests'
+        }
+        if len(crate_test_crates) == 1 and all(p.startswith('crates/') for p in paths):
+            crate_name = next(iter(crate_test_crates))
+            return f"move shared test helpers to crates/{crate_name}/tests/common/mod.rs"
+        if all(p.startswith('tests/') for p in paths):
+            return "move shared test helpers to tests/common/mod.rs"
+        return "move shared test helpers to a shared test-support crate"
+    return f"move the shared function to its owning module ({first.path}) and reuse it"
+
+
+def resolve_workspace_scan_roots(repo_root: str) -> tuple[list[str], set[str]]:
+    manifest_path = os.path.join(repo_root, 'Cargo.toml')
+    if not os.path.isfile(manifest_path):
+        return [repo_root], set()
+    try:
+        with open(manifest_path, 'rb') as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"check-arch: cannot parse '{manifest_path}': {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    workspace = data.get('workspace')
+    if not isinstance(workspace, dict) or not isinstance(workspace.get('members'), list):
+        return [repo_root], set()
+
+    root_path = pathlib.Path(repo_root)
+
+    def expand_member_pattern(pat: str) -> list[pathlib.Path]:
+        cleaned = pat.strip().rstrip('/')
+        if not cleaned or cleaned == '.':
+            return [root_path]
+        if not any(ch in cleaned for ch in '*?['):
+            candidate = root_path / cleaned
+            return [candidate] if candidate.exists() else []
+        return sorted(root_path.glob(cleaned))
+
+    excluded: set[str] = set()
+    for pat in workspace.get('exclude', []):
+        if isinstance(pat, str) and pat:
+            for match in expand_member_pattern(pat):
+                excluded.add(os.path.realpath(match))
+
+    roots: list[str] = []
+    seen: set[str] = set()
+    for pat in workspace['members']:
+        if not isinstance(pat, str) or not pat:
+            continue
+        for match in expand_member_pattern(pat):
+            real = os.path.realpath(match)
+            if real in excluded or real in seen or not os.path.isdir(match):
+                continue
+            seen.add(real)
+            roots.append(str(match))
+
+    if isinstance(data.get('package'), dict):
+        for sub in ('src', 'tests', 'benches', 'examples'):
+            sub_path = os.path.join(repo_root, sub)
+            real = os.path.realpath(sub_path)
+            if os.path.isdir(sub_path) and real not in excluded and real not in seen:
+                seen.add(real)
+                roots.append(sub_path)
+
+    return roots, excluded
+
+
+def iter_workspace_rust_files(repo_root: str):
+    def on_walk_error(exc: OSError) -> None:
+        target = exc.filename or repo_root
+        print(f"check-arch: cannot traverse '{target}': {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    scan_roots, excluded_roots = resolve_workspace_scan_roots(repo_root)
+    rust_files: list[tuple[str, str]] = []
+    seen_rel: set[str] = set()
+
+    def record_file(abs_path: str) -> None:
+        try:
+            st = os.stat(abs_path)
+        except OSError as exc:
+            print(f"check-arch: cannot stat '{abs_path}': {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode):
+            return
+        rel_path = os.path.relpath(abs_path, repo_root).replace('\\', '/')
+        if rel_path not in seen_rel:
+            seen_rel.add(rel_path)
+            rust_files.append((rel_path, abs_path))
+
+    root_build = os.path.join(repo_root, 'build.rs')
+    if os.path.exists(root_build):
+        record_file(root_build)
+
+    for scan_root in scan_roots:
+        for dirpath, dirnames, filenames in os.walk(scan_root, onerror=on_walk_error):
+            pruned_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d in PRUNED_DIRS or d.startswith('.'):
+                    continue
+                if excluded_roots and os.path.realpath(os.path.join(dirpath, d)) in excluded_roots:
+                    continue
+                pruned_dirs.append(d)
+            dirnames[:] = pruned_dirs
+            for fname in sorted(filenames):
+                if not fname.endswith('.rs'):
+                    continue
+                record_file(os.path.join(dirpath, fname))
+    rust_files.sort(key=lambda pair: pair[0])
+    return rust_files
+
+
+def main() -> None:
+    repo_root = sys.argv[1]
+    baseline_path = sys.argv[2]
+    if not os.path.isdir(repo_root):
+        print(f"check-arch: expected repository root missing: {repo_root}", file=sys.stderr)
+        sys.exit(1)
+
+    baseline = load_baseline(baseline_path)
+
+    print(
+        f"check-arch: verifying no duplicated Rust function bodies (>= {MIN_BODY_TOKENS} body tokens) across files...",
+        flush=True,
+    )
+    by_digest: dict[str, list[FnOccurrence]] = {}
+    for rel_path, abs_path in iter_workspace_rust_files(repo_root):
+        try:
+            with open(abs_path, 'r', encoding='utf-8') as f:
+                src = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"check-arch: cannot read '{abs_path}': {exc}", file=sys.stderr)
+            sys.exit(1)
+        for occ in extract_fns(rel_path, src):
+            by_digest.setdefault(occ.digest, []).append(occ)
+
+    duplicates: dict[str, list[FnOccurrence]] = {}
+    for digest, occs in by_digest.items():
+        if len({o.path for o in occs}) > 1:
+            duplicates[digest] = sorted(occs, key=occurrence_sort_key)
+
+    dup_errors: list[str] = []
+    for digest, occs in sorted(duplicates.items(), key=lambda kv: occurrence_sort_key(kv[1][0])):
+        allowed = baseline.get(digest)
+        if allowed is None:
+            first = occs[0]
+            reported = [o for o in occs if o.path != first.path]
+        else:
+            allowed_set = set(allowed)
+            allowed_first = next((o for o in occs if o.path in allowed_set), None)
+            if allowed_first is None:
+                first = occs[0]
+                reported = [o for o in occs if o.path != first.path]
+            else:
+                first = allowed_first
+                reported = [o for o in occs if o.path not in allowed_set]
+        if reported:
+            for dup in reported:
+                dup_errors.append(
+                    f"  {dup.path}:{dup.line} (fn {dup.name}) duplicates "
+                    f"{first.path}:{first.line} (fn {first.name}) [hash {digest[:12]}]"
+                )
+            dup_errors.append(f"    fix: {fix_guidance(first, occs)}")
+
+    stale_errors: list[str] = []
+    for digest, allowed_files in sorted(baseline.items()):
+        if digest not in duplicates:
+            files_str = ', '.join(allowed_files)
+            stale_errors.append(
+                f"  hash {digest} ({files_str}): no longer duplicated across files; "
+                f"delete this entry from {baseline_path}"
+            )
+            continue
+        current_files = {o.path for o in duplicates[digest]}
+        missing_files = sorted(set(allowed_files) - current_files)
+        if missing_files:
+            missing_str = ', '.join(missing_files)
+            stale_errors.append(
+                f"  hash {digest}: stale baseline path(s) {missing_str}; "
+                f"delete them (or the whole entry) from {baseline_path}"
+            )
+
+    if dup_errors:
+        print(
+            f"check-arch: duplicate Rust function bodies (>= {MIN_BODY_TOKENS} body tokens) found across files:",
+            file=sys.stderr,
+        )
+        for line in dup_errors:
+            print(line, file=sys.stderr)
+
+    if stale_errors:
+        print(
+            f"check-arch: stale duplicate-body baseline entries in '{baseline_path}' "
+            f"(delete resolved entries):",
+            file=sys.stderr,
+        )
+        for line in stale_errors:
+            print(line, file=sys.stderr)
+
+    if dup_errors or stale_errors:
+        sys.exit(1)
+
+
+main()
+PY
+
+if [[ "$MODE" == "full" ]]; then
+python3 - <<'PY'
+import json, subprocess, sys
+
+# Full metadata can fetch packages for every platform on a cold checkout.
+print("check-arch: verifying dependency boundaries...", flush=True)
+meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
+meta = json.loads(meta_raw)
+by_id = {pkg['id']: pkg for pkg in meta['packages']}
+by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
+nodes = {node['id']: node for node in meta['resolve']['nodes']}
+
+def normal_transitive_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    seen_ids: set[str] = set()
+    stack = [pkg['id']]
+    while stack:
+        cur = stack.pop()
+        node = nodes.get(cur)
+        if not node:
+            continue
+        for dep in node.get('deps', []):
+            kinds = dep.get('dep_kinds', [])
+            if any(k.get('kind') is None for k in kinds):
+                dep_id = dep['pkg']
+                if dep_id not in seen_ids:
+                    seen_ids.add(dep_id)
+                    stack.append(dep_id)
+    return {by_id[i]['name'] for i in seen_ids if i in by_id}
+
+def normal_direct_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
+
+transitive_forbidden = {
+    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
+    'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
+    'baro-tui': {'baro-gui', 'gpui'},
+    'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
+    'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
+}
+for pkg_name, forbidden in transitive_forbidden.items():
+    found = sorted(normal_transitive_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden transitive dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+
+direct_forbidden = {
+    'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
+    'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
+}
+for pkg_name, forbidden in direct_forbidden.items():
+    found = sorted(normal_direct_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+PY
+  "$ROOT/scripts/test-check-arch"
+  echo "check-arch: OK"
+fi

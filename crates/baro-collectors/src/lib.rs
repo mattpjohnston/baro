@@ -54,6 +54,10 @@ impl Default for NativeCollector {
 }
 
 impl Collector for NativeCollector {
+    fn needs_priming(&self) -> bool {
+        true
+    }
+
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {

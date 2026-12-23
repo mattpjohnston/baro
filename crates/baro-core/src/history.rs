@@ -224,7 +224,9 @@ impl HistoryStore {
         self.frames
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| pressure_score(a).total_cmp(&pressure_score(b)))
+            .max_by(|(_, a), (_, b)| {
+                snapshot_pressure_score(a).total_cmp(&snapshot_pressure_score(b))
+            })
             .map(|(idx, _)| idx)
     }
 
@@ -232,6 +234,18 @@ impl HistoryStore {
     #[must_use]
     pub fn find_peak_spike_index(&self) -> Option<usize> {
         self.find_peak_spike_index_by(|frame| evaluate_subsystems(frame).worst())
+    }
+
+    /// Resolves the active frame index for an optional scrubbed timestamp (`None` = latest live frame).
+    #[must_use]
+    pub fn active_index_for(&self, pinned_timestamp_ms: Option<u64>) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        match pinned_timestamp_ms {
+            None => Some(self.len().saturating_sub(1)),
+            Some(timestamp_ms) => self.exact_index(timestamp_ms),
+        }
     }
 
     /// Uses the supplied lens's warning rules to rank the retained samples.
@@ -249,7 +263,7 @@ impl HistoryStore {
                     let score = if severity == HealthState::Notice {
                         frame.network.peak_counter_rate() as f32
                     } else {
-                        pressure_score(frame)
+                        snapshot_pressure_score(frame)
                     };
                     (idx, severity, score)
                 })
@@ -509,11 +523,15 @@ fn retain_ancestor_chains(
     }
 }
 
-fn pressure_score(s: &SystemSnapshot) -> f32 {
+/// Composite USE pressure score shared by ring-buffer spike jumps and incident reports.
+#[must_use]
+pub fn snapshot_pressure_score(s: &SystemSnapshot) -> f32 {
     let cpu_psi = s.cpu.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0
     });
-    let irq_psi = s.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
+    let irq_psi = s.cpu.irq_psi.map_or(0.0, |p| {
+        p.some_avg10.map_or(0.0, crate::types::Percent::value) + p.full_avg10.value() * 2.0
+    });
     let mem_psi = s.memory.psi.map_or(0.0, |p| {
         p.primary_some().value() + p.full_avg10.value() * 2.0
     });

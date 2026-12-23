@@ -13,8 +13,9 @@ use baro_core::protocol::{
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 use barod::client::{
-    MultiHostManager, PeerSpec, PeerUpdate, connect_ordered, fetch_backfill_snapshots,
-    fetch_latest_snapshot, load_host_registry, probe_endpoints, save_host_registry,
+    ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate, connect_ordered,
+    fetch_backfill_snapshots, fetch_latest_snapshot, load_host_registry, probe_endpoints,
+    save_host_registry,
 };
 use barod::server::{DaemonConfig, DaemonServer};
 
@@ -202,12 +203,24 @@ fn daemon_probe_failover_and_zero_gap_backfill_work_end_to_end() {
     let first_batch = fetch_backfill_snapshots(&ordered, None).expect("initial backfill");
     assert!(first_batch.len() >= 8);
     let latest_seen = first_batch.last().expect("latest").timestamp_ms;
+    let initial_count = server.snapshot_count();
 
-    // Wait for daemon collector to push additional ticks while client is disconnected.
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait for at least two additional collector ticks so ordering checks are never vacuous.
+    let tick_deadline = Instant::now() + Duration::from_secs(2);
+    while server.snapshot_count() < initial_count + 2 {
+        assert!(
+            Instant::now() < tick_deadline,
+            "expected >= 2 new frames while disconnected within 2s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let missed = fetch_backfill_snapshots(&ordered, Some(latest_seen)).expect("delta backfill");
-    assert!(!missed.is_empty(), "expected missed frames after reconnect");
+    assert!(
+        missed.len() >= 2,
+        "expected >= 2 missed frames after reconnect, got {}",
+        missed.len()
+    );
     for pair in missed.windows(2) {
         let [a, b] = pair else { continue };
         assert!(a.timestamp_ms < b.timestamp_ms);
@@ -271,7 +284,7 @@ fn multi_host_manager_streams_backfill_and_live_ticks_from_multiple_daemons() {
                     let _ = got_tick.insert(host_idx);
                     seen_frames.push((host_idx, *snapshot));
                 }
-                PeerUpdate::Status { .. } => {}
+                PeerUpdate::Status { .. } | PeerUpdate::Provenance { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -431,13 +444,20 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
         }
     });
 
-    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
-        label: HostId::new("blackhole").expect("id"),
-        endpoints: vec![Endpoint::Tcp {
-            host: String::from("127.0.0.1"),
-            port: addr.port(),
+    // Even an oversized caller stream_read_timeout is capped so drop() still unblocks promptly.
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("blackhole").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: addr.port(),
+            }],
         }],
-    }]);
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(30),
+            stream_read_timeout: Duration::from_secs(30),
+        },
+    );
 
     let wait_start = Instant::now();
     while !accepted.load(AtomicOrdering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
@@ -475,23 +495,38 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
         }
     });
 
+    assert_eq!(
+        ManagerConfig::default().handshake_timeout,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        ManagerConfig::default().stream_read_timeout,
+        Duration::from_millis(250)
+    );
+
     let (server, live_addr, accept_h) =
         spawn_sim_tcp_server(SimScenario::MlDataloader, 15, "failover-live", 6).expect("spawn");
-    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
-        label: HostId::new("failover-live").expect("id"),
-        endpoints: vec![
-            Endpoint::Tcp {
-                host: String::from("127.0.0.1"),
-                port: bh_addr.port(),
-            },
-            Endpoint::Tcp {
-                host: String::from("127.0.0.1"),
-                port: live_addr.port(),
-            },
-        ],
-    }]);
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("failover-live").expect("id"),
+            endpoints: vec![
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: bh_addr.port(),
+                },
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: live_addr.port(),
+                },
+            ],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_millis(250),
+            stream_read_timeout: Duration::from_millis(25),
+        },
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut got_backfill = false;
     while Instant::now() < deadline && !got_backfill {
         for upd in manager.drain_updates() {
@@ -517,7 +552,12 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
 #[test]
 fn idle_tcp_clients_expire_and_release_pool_cap() {
     assert_eq!(DaemonConfig::default().max_tcp_clients.get(), 64);
+    assert_eq!(
+        DaemonConfig::default().client_idle_timeout,
+        Duration::from_secs(10)
+    );
 
+    // 1. Saturation check uses a generous idle timeout so all 8 connections open without racing expiry.
     let mut sim = SimCollector::with_scenario(21, SimScenario::MlDataloader);
     let preseed = sim.preseed_history(3);
     let cap = NonZeroUsize::MIN.saturating_add(31);
@@ -529,11 +569,11 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             history_capacity: cap,
             preseed,
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
-            client_idle_timeout: Duration::from_millis(800),
+            client_idle_timeout: Duration::from_secs(10),
             max_tcp_clients: test_cap,
         },
     )
-    .expect("spawn idle cap server");
+    .expect("spawn saturation cap server");
     let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
 
     let mut idle_conns = Vec::with_capacity(test_cap.get());
@@ -549,43 +589,25 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             .expect("read rejection error");
     assert!(matches!(err_msg, Some(ServerMessage::Error { .. })));
     drop(rejected);
-
-    // Poll up to 3s for idle slots (800ms idle timeout + 500ms read timeout poll) to clear out.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let ep = Endpoint::Tcp {
-        host: String::from("127.0.0.1"),
-        port: addr.port(),
-    };
-    let probe = loop {
-        if let Ok(p) = probe_endpoints(std::slice::from_ref(&ep))
-            && p.history_len >= 3
-        {
-            break p;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "idle TCP clients did not expire and release pool cap within 3s"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(probe.history_len >= 3);
-
     drop(idle_conns);
     server.shutdown();
     let _ = accept_h.join();
 
-    // Verify minimum single-slot cap (`NonZeroUsize::MIN == 1`) accepts 1 client and rejects the 2nd.
+    // 2. Single-slot server (`NonZeroUsize::MIN == 1`) verifies active rejection AND prompt idle expiry.
     let mut min_sim = SimCollector::with_scenario(22, SimScenario::MlDataloader);
-    let min_preseed = min_sim.preseed_history(1);
+    let min_preseed = min_sim.preseed_history(3);
     let min_server = DaemonServer::spawn(
         min_sim,
         DaemonConfig {
-            max_tcp_clients: NonZeroUsize::MIN,
+            tick_ms: 1_000,
+            history_capacity: cap,
             preseed: min_preseed,
-            ..DaemonConfig::default()
+            max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
+            client_idle_timeout: Duration::from_millis(300),
+            max_tcp_clients: NonZeroUsize::MIN,
         },
     )
-    .expect("spawn single-slot server");
+    .expect("spawn single-slot expiry server");
     let (min_addr, min_accept_h) = min_server.serve_tcp("127.0.0.1:0").expect("serve min tcp");
     let mut first = std::net::TcpStream::connect(min_addr).expect("first tcp connect");
     let _ = first.set_read_timeout(Some(Duration::from_secs(2)));
@@ -606,6 +628,27 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             .expect("read second slot rejection");
     assert!(matches!(second_msg, Some(ServerMessage::Error { .. })));
     drop(second);
+
+    // Keep `first` open silently and verify idle timeout releases the single slot cleanly.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: min_addr.port(),
+    };
+    let probe = loop {
+        if let Ok(p) = probe_endpoints(std::slice::from_ref(&ep))
+            && p.history_len >= 3
+        {
+            break p;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle TCP client did not expire and release single-slot cap within 3s"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert!(probe.history_len >= 3);
+
     drop(first);
     min_server.shutdown();
     let _ = min_accept_h.join();
@@ -701,19 +744,29 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind partial hello peer");
     let stall_addr = listener.local_addr().expect("addr");
     let stop = Arc::new(AtomicBool::new(false));
+    let partial_sent = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
+    let partial_sent_thread = Arc::clone(&partial_sent);
     let stall_thread = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
-            let delay_start = Instant::now();
-            while !stop_thread.load(AtomicOrdering::Acquire)
-                && delay_start.elapsed() < Duration::from_millis(1_200)
-            {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            if !stop_thread.load(AtomicOrdering::Acquire) {
-                // Partial 2 bytes of the 4-byte length prefix, stalling mid-header forever.
-                let _ = sock.write_all(&[0_u8, 1_u8]);
-                let _ = sock.flush();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            if matches!(
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
+                Ok(Some(ClientRequest::Subscribe { .. }))
+            ) {
+                let delay_start = Instant::now();
+                while !stop_thread.load(AtomicOrdering::Acquire)
+                    && delay_start.elapsed() < Duration::from_millis(50)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !stop_thread.load(AtomicOrdering::Acquire)
+                    && sock.write_all(&[0_u8, 1_u8]).is_ok()
+                    && sock.flush().is_ok()
+                {
+                    // Partial 2 bytes of the 4-byte length prefix, stalling mid-header forever.
+                    partial_sent_thread.store(true, AtomicOrdering::Release);
+                }
             }
             while !stop_thread.load(AtomicOrdering::Acquire) {
                 std::thread::sleep(Duration::from_millis(25));
@@ -724,21 +777,27 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     let (server, live_addr, accept_h) =
         spawn_sim_tcp_server(SimScenario::MlDataloader, 19, "failover-mid", 5).expect("spawn");
     let started = Instant::now();
-    let manager = MultiHostManager::start(vec![PeerSpec::Remote {
-        label: HostId::new("failover-mid").expect("id"),
-        endpoints: vec![
-            Endpoint::Tcp {
-                host: String::from("127.0.0.1"),
-                port: stall_addr.port(),
-            },
-            Endpoint::Tcp {
-                host: String::from("127.0.0.1"),
-                port: live_addr.port(),
-            },
-        ],
-    }]);
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("failover-mid").expect("id"),
+            endpoints: vec![
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: stall_addr.port(),
+                },
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: live_addr.port(),
+                },
+            ],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_millis(350),
+            stream_read_timeout: Duration::from_millis(30),
+        },
+    );
 
-    let deadline = started + Duration::from_secs(8);
+    let deadline = started + Duration::from_secs(3);
     let mut got_backfill = false;
     while Instant::now() < deadline && !got_backfill {
         for upd in manager.drain_updates() {
@@ -747,12 +806,20 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
                 got_backfill = true;
             }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let elapsed = started.elapsed();
     assert!(
+        partial_sent.load(AtomicOrdering::Acquire),
+        "stalled peer failed to deliver partial header after Subscribe"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(280),
+        "client failed over prematurely before handshake deadline ({elapsed:?})"
+    );
+    assert!(
         got_backfill,
-        "mid-frame handshake stall failed to respect 3s handshake budget (elapsed {elapsed:?})"
+        "mid-frame handshake stall failed to respect handshake budget (elapsed {elapsed:?})"
     );
 
     drop(manager);
@@ -760,6 +827,112 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     server.shutdown();
     let _ = accept_h.join();
     let _ = stall_thread.join();
+}
+
+#[test]
+fn multi_host_manager_rejects_slow_trickle_hello_past_handshake_deadline() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow hello peer");
+    let slow_addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let trickle_started = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let trickle_started_thread = Arc::clone(&trickle_started);
+    let slow_thread = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            if matches!(
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
+                Ok(Some(ClientRequest::Subscribe { .. }))
+            ) {
+                let mut wire = Vec::new();
+                let _ = write_frame(
+                    &mut wire,
+                    &ServerMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_id: HostId::new("late-peer").expect("id"),
+                        history_len: 0,
+                        history_capacity: 10,
+                        tick_ms: 1_000,
+                    },
+                );
+                // Trickle 1 byte every 40ms (~1s total, each chunk well under the 200ms socket
+                // read timeout so reads succeed without ETIMEDOUT while exceeding the 200ms deadline).
+                for byte in wire {
+                    if stop_thread.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    if sock.write_all(&[byte]).is_err() || sock.flush().is_err() {
+                        break;
+                    }
+                    trickle_started_thread.store(true, AtomicOrdering::Release);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            while !stop_thread.load(AtomicOrdering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+
+    let (server, live_addr, accept_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 23, "fallback-ok", 5).expect("spawn");
+    let started = Instant::now();
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("fallback-ok").expect("id"),
+            endpoints: vec![
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: slow_addr.port(),
+                },
+                Endpoint::Tcp {
+                    host: String::from("127.0.0.1"),
+                    port: live_addr.port(),
+                },
+            ],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_millis(200),
+            stream_read_timeout: Duration::from_millis(200),
+        },
+    );
+
+    let deadline = started + Duration::from_secs(3);
+    let mut fallback_frames = None;
+    while Instant::now() < deadline && fallback_frames.is_none() {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Backfill { frames, .. } = upd {
+                fallback_frames = Some(frames);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let elapsed = started.elapsed();
+    let frames = fallback_frames.expect("expected failover backfill after slow trickle Hello");
+    assert!(
+        trickle_started.load(AtomicOrdering::Acquire),
+        "slow peer did not begin trickling Hello after Subscribe"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(160),
+        "client failed over prematurely before handshake deadline ({elapsed:?})"
+    );
+    assert_eq!(
+        frames.first().expect("frame 0").host.id.as_str(),
+        "fallback-ok",
+        "slow trickle Hello past handshake deadline must be rejected"
+    );
+
+    drop(manager);
+    stop.store(true, AtomicOrdering::Release);
+    server.shutdown();
+    let _ = accept_h.join();
+    let _ = slow_thread.join();
 }
 
 #[cfg(unix)]

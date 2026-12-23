@@ -4,11 +4,20 @@ pub use investigation::Panel;
 use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::EvaluatedView;
+use baro_core::markers::{
+    MarkerError, MarkerIngestStatus, MarkerIngestSummary, TaskMarker, TaskMarkerStore,
+};
 use baro_core::profiles::LensBook;
+use baro_core::report::{
+    HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
+    default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
+    neutral_report_export_path, save_incident_report_file, save_incident_report_unique_in_dir,
+};
 use baro_core::theme::BaroThemeTokens;
 use baro_core::types::{AttentionBucket, HealthState, HostId, Percent, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
@@ -163,6 +172,31 @@ pub enum WorkloadsHoverState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GuiSessionMode {
+    #[default]
+    Live,
+    OfflineReportOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReportModalState {
+    #[default]
+    Closed,
+    PreviewLive,
+    ReopenedOffline,
+}
+
+impl ReportModalState {
+    const fn is_open(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    const fn is_reopened(self) -> bool {
+        matches!(self, Self::ReopenedOffline)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum IdleWorkloadsVisibility {
     #[default]
     Collapsed,
@@ -226,7 +260,11 @@ struct PeerSlot {
     label: HostId,
     status: PeerStatus,
     chosen_lens: usize,
+    source_kind: Option<ReplaySourceKind>,
+    reported_capacity: Option<usize>,
+    reported_tick_ms: Option<u64>,
     history: HistoryStore,
+    markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
     ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
@@ -248,7 +286,11 @@ impl PeerSlot {
             label,
             status,
             chosen_lens: 0,
+            source_kind: None,
+            reported_capacity: None,
+            reported_tick_ms: None,
             history: HistoryStore::new_empty_lazy(cap),
+            markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
             ribbon_viewport: None,
             spike_count: 0,
@@ -287,6 +329,7 @@ pub struct GuiState {
     pinned_time: Option<investigation::ComparisonPin>,
     undo_lens: Option<usize>,
     history: HistoryStore,
+    markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
     ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
@@ -311,6 +354,16 @@ pub struct GuiState {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
+    report_modal: ReportModalState,
+    session_mode: GuiSessionMode,
+    offline_document: Option<IncidentReport>,
+    report_preview: Option<IncidentReport>,
+    preview_marker_revision: Option<u64>,
+    pub report_scroll: usize,
+    pub report_status: Option<String>,
+    report_export_dir: Option<PathBuf>,
+    last_exported_report_path: Option<PathBuf>,
+    report_source_kind: ReplaySourceKind,
     window_focus: WindowFocus,
     scrub_state: ScrubState,
     workloads_hover: WorkloadsHoverState,
@@ -361,6 +414,7 @@ impl GuiState {
             pinned_time: None,
             undo_lens: None,
             history: HistoryStore::default_fifteen_minutes(),
+            markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
             ribbon_viewport: None,
             spike_count: 0,
@@ -387,6 +441,16 @@ impl GuiState {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            report_modal: ReportModalState::Closed,
+            session_mode: GuiSessionMode::Live,
+            offline_document: None,
+            report_preview: None,
+            preview_marker_revision: None,
+            report_scroll: 0,
+            report_status: None,
+            report_export_dir: None,
+            last_exported_report_path: None,
+            report_source_kind: ReplaySourceKind::LocalCollector,
             window_focus: WindowFocus::Active,
             scrub_state: ScrubState::Idle,
             workloads_hover: WorkloadsHoverState::Away,
@@ -562,6 +626,373 @@ impl GuiState {
         &self.history
     }
 
+    /// Read-only view of optional scoped task markers attached to the active host.
+    #[must_use]
+    pub const fn markers(&self) -> &TaskMarkerStore {
+        &self.markers
+    }
+
+    /// Ingests one validated scoped task marker onto the active host under flood & capacity bounds.
+    pub fn ingest_task_marker(&mut self, marker: TaskMarker) -> MarkerIngestStatus {
+        self.markers.ingest(marker)
+    }
+
+    /// Ingests bounded NDJSON task markers onto the active host, tolerating malformed lines and floods.
+    pub fn ingest_task_markers_ndjson(&mut self, raw: &str) -> MarkerIngestSummary {
+        self.markers.ingest_ndjson(raw)
+    }
+
+    /// Loads optional NDJSON task markers from disk onto the active host with bounded limits.
+    ///
+    /// # Errors
+    /// Returns [`MarkerError`] if the file cannot be opened or exceeds size bounds.
+    pub fn load_task_markers_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<MarkerIngestSummary, MarkerError> {
+        self.markers.load_ndjson_file(path)
+    }
+
+    /// Attaches an optional NDJSON markers file for initial load and bounded live refresh.
+    ///
+    /// # Errors
+    /// Returns [`MarkerError`] if the initial file load fails safety or size checks.
+    pub fn attach_markers_file(
+        &mut self,
+        path: PathBuf,
+    ) -> Result<MarkerIngestSummary, MarkerError> {
+        self.markers.attach_file(path)
+    }
+
+    /// Reloads the attached NDJSON markers file when its length or modification time changed.
+    pub fn refresh_markers_file(&mut self) -> bool {
+        let before_rev = self.markers.revision();
+        let reloaded = self.markers.refresh_attached_file();
+        let changed = reloaded || self.markers.revision() != before_rev;
+        if changed && self.report_modal == ReportModalState::PreviewLive {
+            let _ = self.sync_live_preview_markers();
+        }
+        changed
+    }
+
+    /// Overrides the local directory used by default desktop report export & reopen.
+    pub fn set_report_export_dir(&mut self, dir: PathBuf) {
+        self.report_export_dir = Some(dir);
+    }
+
+    /// Records the provenance source kind stamped on newly built incident reports.
+    pub const fn set_report_source_kind(&mut self, source_kind: ReplaySourceKind) {
+        self.report_source_kind = source_kind;
+    }
+
+    /// Whether the desktop incident-report preview modal is currently open.
+    #[must_use]
+    pub const fn is_report_modal_open(&self) -> bool {
+        self.report_modal.is_open()
+    }
+
+    /// Ensures the report modal is visible (preserving `ReopenedOffline` in offline sessions or when already viewing a file).
+    pub fn ensure_report_modal_open(&mut self) {
+        if !self.report_modal.is_open() {
+            if self.session_mode == GuiSessionMode::OfflineReportOnly
+                && let Some(doc) = &self.offline_document
+            {
+                if self.report_preview.is_none() {
+                    self.report_preview = Some(doc.clone());
+                }
+                self.preview_marker_revision = None;
+                self.report_modal = ReportModalState::ReopenedOffline;
+            } else {
+                self.report_modal = ReportModalState::PreviewLive;
+            }
+        }
+    }
+
+    /// Active previewed or offline-reopened incident report, if any.
+    #[must_use]
+    pub const fn report_preview(&self) -> Option<&IncidentReport> {
+        self.report_preview.as_ref()
+    }
+
+    /// Whether the currently displayed incident report was reopened offline from a file.
+    #[must_use]
+    pub const fn is_report_reopened(&self) -> bool {
+        self.report_modal.is_reopened()
+    }
+
+    /// Most recently exported or reopened local report file path, if any.
+    #[must_use]
+    pub fn last_exported_report_path(&self) -> Option<&Path> {
+        self.last_exported_report_path.as_deref()
+    }
+
+    /// Builds a strictly redacted incident report from the active host's retained history and markers.
+    ///
+    /// Uses an anonymous `host-N` alias by default so raw hostnames, FQDNs, and IPs never leak.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if report generation or validation fails.
+    pub fn build_active_incident_report(&self) -> Result<IncidentReport, ReportError> {
+        let alias = HostAlias::new(format!("host-{}", self.active_host.saturating_add(1)))
+            .unwrap_or_else(|_| HostAlias::default_alias());
+        let active_slot = self.peers.get(self.active_host);
+        let source_kind = active_slot
+            .and_then(|slot| slot.source_kind)
+            .unwrap_or_else(|| match active_slot.map(|slot| &slot.status) {
+                Some(PeerStatus::Connected { .. } | PeerStatus::Reconnecting { .. })
+                    if self.report_source_kind == ReplaySourceKind::LocalCollector =>
+                {
+                    ReplaySourceKind::LiveDaemon
+                }
+                _ => self.report_source_kind,
+            });
+        let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
+        let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
+        let options = ReportBuildOptions {
+            host_alias: alias,
+            requested_lens: self.lenses.base_lens(self.lens),
+            target_ms: self.playback.pinned_timestamp_ms(),
+            source_kind,
+            history_capacity_frames: self.history.capacity(),
+            source_history_capacity_frames,
+            advertised_cadence_ms,
+            ..ReportBuildOptions::default()
+        };
+        IncidentReport::from_history(&self.history, Some(&self.markers), options)
+    }
+
+    /// Opens the desktop redacted incident report preview modal without mutating live buffers.
+    pub fn open_report_preview(&mut self) {
+        let _ = self.markers.refresh_attached_file();
+        self.end_scrubbing();
+        self.close_palette();
+        self.report_scroll = 0;
+        if self.session_mode == GuiSessionMode::OfflineReportOnly
+            && let Some(doc) = &self.offline_document
+        {
+            self.report_preview = Some(doc.clone());
+            self.preview_marker_revision = None;
+            self.report_modal = ReportModalState::ReopenedOffline;
+            self.report_status = Some(String::from(
+                "Offline report (read-only · original host not required)",
+            ));
+            return;
+        }
+        self.report_modal = ReportModalState::PreviewLive;
+        self.refresh_live_report_preview();
+    }
+
+    fn refresh_live_report_preview(&mut self) {
+        match self.build_active_incident_report() {
+            Ok(report) => {
+                self.report_preview = Some(report);
+                self.preview_marker_revision = Some(self.markers.revision());
+                self.report_status = Some(String::from(
+                    "Strict redaction active · local only · zero automatic upload",
+                ));
+            }
+            Err(err) => {
+                self.report_preview = None;
+                self.preview_marker_revision = None;
+                self.report_status = Some(format!("Unable to build report: {err}"));
+            }
+        }
+    }
+
+    /// Closes the desktop redacted incident report preview modal while preserving offline documents.
+    pub fn close_report_preview(&mut self) {
+        self.report_modal = ReportModalState::Closed;
+        if self.session_mode != GuiSessionMode::OfflineReportOnly {
+            self.report_preview = None;
+            self.preview_marker_revision = None;
+        }
+        self.report_scroll = 0;
+        self.report_status = None;
+    }
+
+    fn sync_live_preview_markers(&mut self) -> Result<(), ReportError> {
+        if let Some(existing) = self.report_preview.as_mut() {
+            match existing.refresh_markers(&self.markers) {
+                Ok(()) => {
+                    self.preview_marker_revision = Some(self.markers.revision());
+                    Ok(())
+                }
+                Err(err) => {
+                    self.report_preview = None;
+                    self.preview_marker_revision = None;
+                    self.report_status = Some(format!("Unable to refresh report markers: {err}"));
+                    Err(err)
+                }
+            }
+        } else {
+            let rebuilt = match self.build_active_incident_report() {
+                Ok(report) => report,
+                Err(err) => {
+                    self.report_preview = None;
+                    self.preview_marker_revision = None;
+                    self.report_status = Some(format!("Unable to build report: {err}"));
+                    return Err(err);
+                }
+            };
+            self.report_preview = Some(rebuilt);
+            self.preview_marker_revision = Some(self.markers.revision());
+            Ok(())
+        }
+    }
+
+    /// Returns the currently previewed or offline-loaded report, or builds a fresh redacted one.
+    ///
+    /// Offline-only sessions always prioritize their loaded offline document. Live previews refresh
+    /// marker redaction in place before copy or export whenever the attached marker file changed or
+    /// overflowed, keeping the frozen telemetry window intact.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if no report is loaded and fresh generation fails.
+    pub fn active_or_built_report(&mut self) -> Result<IncidentReport, ReportError> {
+        if self.session_mode == GuiSessionMode::OfflineReportOnly
+            && let Some(doc) = &self.offline_document
+        {
+            self.report_preview = Some(doc.clone());
+            self.preview_marker_revision = None;
+            self.report_modal = ReportModalState::ReopenedOffline;
+            return Ok(doc.clone());
+        }
+        if self.report_modal == ReportModalState::ReopenedOffline
+            && let Some(existing) = &self.report_preview
+        {
+            return Ok(existing.clone());
+        }
+        if self.report_modal == ReportModalState::PreviewLive {
+            let _ = self.markers.refresh_attached_file();
+            if self.preview_marker_revision != Some(self.markers.revision()) {
+                self.sync_live_preview_markers()?;
+            }
+            if let Some(existing) = &self.report_preview {
+                return Ok(existing.clone());
+            }
+        }
+        let _ = self.markers.refresh_attached_file();
+        let report = self.build_active_incident_report()?;
+        self.report_preview = Some(report.clone());
+        self.preview_marker_revision = Some(self.markers.revision());
+        self.report_modal = ReportModalState::PreviewLive;
+        Ok(report)
+    }
+
+    /// Computes a collision-free neutral local JSON export path independent of host aliases.
+    #[must_use]
+    pub fn default_report_export_path(&self, report: &IncidentReport) -> PathBuf {
+        let dir = self
+            .report_export_dir
+            .clone()
+            .unwrap_or_else(default_reports_dir);
+        neutral_report_export_path(&dir, report)
+    }
+
+    /// Exports the active redacted incident report atomically to `path` (local only, never uploaded).
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if report generation, validation, symlink checks, or file writes fail.
+    pub fn export_active_report_to(&mut self, path: &Path) -> Result<usize, ReportError> {
+        let report = self.active_or_built_report()?;
+        let bytes = save_incident_report_file(path, &report)?;
+        self.last_exported_report_path = Some(path.to_path_buf());
+        self.ensure_report_modal_open();
+        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
+        Ok(bytes)
+    }
+
+    /// Exports the active redacted incident report to the local reports directory.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if generation or local file export fails.
+    pub fn export_active_report_default(&mut self) -> Result<PathBuf, ReportError> {
+        let report = self.active_or_built_report()?;
+        let dir = self
+            .report_export_dir
+            .clone()
+            .unwrap_or_else(default_reports_dir);
+        let (path, bytes) = save_incident_report_unique_in_dir(&dir, &report)?;
+        self.last_exported_report_path = Some(path.clone());
+        self.ensure_report_modal_open();
+        self.report_status = Some(format!("Exported {bytes} bytes locally (no upload)"));
+        Ok(path)
+    }
+
+    /// Opens a dedicated offline `--open-report` session preserving the loaded report across modal toggles.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if the file fails safety, size, or strict schema validation.
+    pub fn open_offline_report_session(&mut self, path: &Path) -> Result<(), ReportError> {
+        self.reopen_report_from_file(path)?;
+        self.session_mode = GuiSessionMode::OfflineReportOnly;
+        Ok(())
+    }
+
+    /// Reopens a saved incident report offline without mutating live host buffers or telemetry.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if the file cannot be read, exceeds 512 KiB, or fails validation.
+    pub fn reopen_report_from_file(&mut self, path: &Path) -> Result<(), ReportError> {
+        let report = load_incident_report_file(path)?;
+        self.end_scrubbing();
+        self.close_palette();
+        self.offline_document = Some(report.clone());
+        self.report_preview = Some(report);
+        self.preview_marker_revision = None;
+        self.report_modal = ReportModalState::ReopenedOffline;
+        self.report_scroll = 0;
+        self.last_exported_report_path = Some(path.to_path_buf());
+        self.report_status = Some(String::from(
+            "Reopened offline report (read-only · original host not required)",
+        ));
+        Ok(())
+    }
+
+    /// Reopens the most recently exported local report file (or latest file in the reports dir).
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if no saved report exists or validation fails.
+    pub fn reopen_last_exported_report(&mut self) -> Result<PathBuf, ReportError> {
+        let target = if let Some(explicit) = self.last_exported_report_path.clone() {
+            Some(explicit)
+        } else {
+            let dir = self
+                .report_export_dir
+                .clone()
+                .unwrap_or_else(default_reports_dir);
+            find_latest_report_in_dir(&dir)
+        };
+        let Some(path) = target else {
+            self.ensure_report_modal_open();
+            self.report_status = Some(String::from(
+                "No saved incident report found locally yet; press x to export one first",
+            ));
+            return Err(ReportError::Io(String::from(
+                "no saved incident report found",
+            )));
+        };
+        if let Err(err) = self.reopen_report_from_file(&path) {
+            self.ensure_report_modal_open();
+            self.report_status = Some(format!("Reopen failed: {err}"));
+            return Err(err);
+        }
+        Ok(path)
+    }
+
+    /// Moves the report preview line scroll offset within valid line bounds.
+    pub fn move_report_scroll(&mut self, delta: isize) {
+        let max_line = self
+            .report_preview
+            .as_ref()
+            .map_or(0, |report| report.render_text_summary().lines().count())
+            .saturating_sub(1);
+        self.report_scroll = self
+            .report_scroll
+            .saturating_add_signed(delta)
+            .min(max_line);
+    }
+
     /// Cached normalized ribbon frame summaries aligned 1:1 with `self.history`.
     #[must_use]
     pub const fn ribbon_frames(&self) -> &VecDeque<RibbonFrameSummary> {
@@ -689,6 +1120,18 @@ impl GuiState {
                 }
                 PeerUpdate::Status { host_idx, status } => {
                     self.set_peer_status(host_idx, status);
+                }
+                PeerUpdate::Provenance {
+                    host_idx,
+                    source_kind,
+                    history_capacity,
+                    tick_ms,
+                } => {
+                    if let Some(slot) = self.peers.get_mut(host_idx) {
+                        slot.source_kind = Some(source_kind);
+                        slot.reported_capacity = history_capacity;
+                        slot.reported_tick_ms = tick_ms;
+                    }
                 }
             }
         }
@@ -833,6 +1276,7 @@ impl GuiState {
                 prev_slot,
                 &mut ActiveMut {
                     history: &mut self.history,
+                    markers: &mut self.markers,
                     ribbon_frames: &mut self.ribbon_frames,
                     ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
@@ -854,6 +1298,7 @@ impl GuiState {
                 next_slot,
                 &mut ActiveMut {
                     history: &mut self.history,
+                    markers: &mut self.markers,
                     ribbon_frames: &mut self.ribbon_frames,
                     ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
@@ -873,6 +1318,9 @@ impl GuiState {
         self.active_host = next_idx;
         self.lens = self.peers.get(next_idx).map_or(0, |peer| peer.chosen_lens);
         self.scrub_state = ScrubState::Idle;
+        if self.report_modal == ReportModalState::PreviewLive {
+            self.refresh_live_report_preview();
+        }
         if self.history.is_empty() {
             // Connecting/empty hosts unmount the workloads hover region, so reset hover cleanly.
             self.workloads_hover = WorkloadsHoverState::Away;
@@ -1207,6 +1655,17 @@ impl GuiState {
             return None;
         };
         self.close_palette();
+        if !matches!(
+            entry.action,
+            GuiAction::OpenReportPreview
+                | GuiAction::CloseReportPreview
+                | GuiAction::CopyReportJson
+                | GuiAction::CopyReportSummary
+                | GuiAction::ExportReport
+                | GuiAction::ReopenReport
+        ) {
+            self.close_report_preview();
+        }
         self.apply_action(entry.action);
         Some(entry.action)
     }
@@ -1269,10 +1728,23 @@ impl GuiState {
             }
             GuiAction::ToggleHudOverlay
             | GuiAction::ToggleQuickGlance
-            | GuiAction::OpenSettings => {}
+            | GuiAction::OpenSettings
+            | GuiAction::CopyReportJson
+            | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
             GuiAction::CycleTrayReadout => self.tray_readout = self.tray_readout.cycle(),
             GuiAction::ToggleShowAllIdle => self.idle_visibility = self.idle_visibility.toggle(),
+            GuiAction::OpenReportPreview => self.open_report_preview(),
+            GuiAction::CloseReportPreview => self.close_report_preview(),
+            GuiAction::ExportReport => {
+                if let Err(err) = self.export_active_report_default() {
+                    self.ensure_report_modal_open();
+                    self.report_status = Some(format!("Export failed: {err}"));
+                }
+            }
+            GuiAction::ReopenReport => {
+                let _ = self.reopen_last_exported_report();
+            }
         }
     }
 
@@ -1400,6 +1872,7 @@ impl GuiState {
             evaluated.as_ref(),
             is_live,
             self.ribbon_viewport.as_ref(),
+            Some(&self.markers),
         );
         if snapshot.is_some() && self.waiting_for_reading() {
             ribbon.offset_label = String::from("Stale");
@@ -1425,13 +1898,8 @@ impl GuiState {
     /// Active ring-buffer index matching live or scrubbed cursor.
     #[must_use]
     pub fn active_index(&self) -> Option<usize> {
-        if self.history.is_empty() {
-            return None;
-        }
-        match self.playback {
-            PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
-            PlaybackMode::Scrubbed { timestamp_ms } => self.history.exact_index(timestamp_ms),
-        }
+        self.history
+            .active_index_for(self.playback.pinned_timestamp_ms())
     }
 
     fn active_snapshot(&self) -> Option<&SystemSnapshot> {
@@ -1546,6 +2014,7 @@ fn push_history_with_summary(
 
 struct ActiveMut<'a> {
     history: &'a mut HistoryStore,
+    markers: &'a mut TaskMarkerStore,
     ribbon_frames: &'a mut VecDeque<RibbonFrameSummary>,
     ribbon_viewport: &'a mut Option<RibbonViewport>,
     spike_count: &'a mut usize,
@@ -1563,6 +2032,7 @@ struct ActiveMut<'a> {
 
 fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.history, &mut slot.history);
+    mem::swap(active.markers, &mut slot.markers);
     mem::swap(active.ribbon_frames, &mut slot.ribbon_frames);
     mem::swap(active.ribbon_viewport, &mut slot.ribbon_viewport);
     mem::swap(active.spike_count, &mut slot.spike_count);

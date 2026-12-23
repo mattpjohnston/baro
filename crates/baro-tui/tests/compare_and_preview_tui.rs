@@ -1,9 +1,9 @@
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 
 use baro_core::collector::Collector as _;
 use baro_core::comparison;
@@ -18,52 +18,8 @@ use baro_core::types::{
 };
 use baro_tui::app::{AppState, ComparisonNotice, ComparisonState, InputMode, LoopAction};
 use baro_tui::theme::{ThemeKind, ThemePalette};
-use baro_tui::ui;
 use barod::client::PeerUpdate;
-
-fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
-    use unicode_width::UnicodeWidthStr;
-
-    let backend = TestBackend::new(width, height);
-    let mut terminal = match Terminal::new(backend) {
-        Ok(term) => term,
-        Err(never) => match never {},
-    };
-    if let Err(never) = terminal.draw(|frame| ui::render(frame, state)) {
-        match never {}
-    }
-    let buf = terminal.backend().buffer();
-
-    let mut out = String::new();
-    for y in 0..height {
-        let mut skip = 0_usize;
-        for x in 0..width {
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            if let Some(cell) = buf.cell((x, y)) {
-                let sym = cell.symbol();
-                let w = sym.width();
-                if w > 1 {
-                    skip = w - 1;
-                }
-                out.push_str(sym);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn assert_no_box_corners(rendered: &str) {
-    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
-        assert!(
-            !rendered.contains(corner),
-            "found forbidden box corner '{corner}' in:\n{rendered}"
-        );
-    }
-}
+use common::{assert_no_box_corners, render_to_string};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)

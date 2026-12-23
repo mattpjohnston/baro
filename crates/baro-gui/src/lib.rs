@@ -6,6 +6,7 @@ pub mod manage;
 mod overlay_sys;
 pub mod personalize;
 pub mod quick_glance;
+mod report_modal;
 pub mod ribbon;
 pub mod settings;
 pub mod state;

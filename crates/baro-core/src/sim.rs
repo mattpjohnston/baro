@@ -7,6 +7,9 @@ use crate::types::{
     SystemSnapshot, Watts,
 };
 
+/// Deterministic tick interval in milliseconds emitted by [`SimCollector`].
+pub const SIM_CADENCE_MS: u64 = 1_000;
+
 /// Selectable simulation scenario for cross-platform demos and UI verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SimScenario {
@@ -125,11 +128,11 @@ impl SimCollector {
             .saturating_sub((stall_weight * 3.0 * 1_073_741_824.0) as u64);
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Linux"),
-                hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT"),
+                hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT (simulated)"),
                 uptime_secs: 14 * 86_400 + 3 * 3_600 + tick,
                 logical_cores: 16,
             },
@@ -200,11 +203,11 @@ impl SimCollector {
         let mem_press = Percent::new(14.0 + press_weight * 58.0);
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("macOS"),
-                hardware_summary: String::from("Apple M4 Max (16C / 40G)"),
+                hardware_summary: String::from("Apple M4 Max (16C / 40G) (simulated)"),
                 uptime_secs: 6 * 86_400 + 14 * 3_600 + tick,
                 logical_cores: 16,
             },
@@ -272,11 +275,11 @@ impl SimCollector {
         let avail_mem = 13 * 1024 * 1024 * 1024_u64;
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Windows"),
-                hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super"),
+                hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super (simulated)"),
                 uptime_secs: 4 * 3_600 + 22 * 60 + tick,
                 logical_cores: 16,
             },

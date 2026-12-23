@@ -233,6 +233,20 @@ impl LensBook {
         self.visible().nth(index).unwrap_or(Lens::General.label())
     }
 
+    /// Built-in base [`Lens`] for a visible lens slot (used by incident reports and CLI handoffs).
+    #[must_use]
+    pub fn base_lens(&self, index: usize) -> Lens {
+        if index == 0 {
+            Lens::General
+        } else if index == 1 && !self.0.hide_auto {
+            Lens::Auto
+        } else {
+            self.profiles()
+                .find_map(|(i, p)| (i == index).then_some(p.base))
+                .unwrap_or(Lens::General)
+        }
+    }
+
     #[must_use]
     pub fn preferred(&self, host: &str) -> usize {
         self.0

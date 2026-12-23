@@ -28,6 +28,7 @@ use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
     read_frame_bounded, write_frame,
 };
+use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
@@ -650,6 +651,14 @@ pub fn fetch_latest_snapshot(endpoints: &[Endpoint]) -> Result<SystemSnapshot, C
         .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
 }
 
+/// Retained backfill snapshots paired with the daemon's advertised capacity and cadence.
+#[derive(Debug, Clone)]
+pub struct BackfillBatch {
+    pub frames: Vec<SystemSnapshot>,
+    pub history_capacity: usize,
+    pub tick_ms: u64,
+}
+
 /// Fetches all buffered snapshots newer than `since_ts_ms` via chunked `RequestBackfill`.
 ///
 /// # Errors
@@ -658,6 +667,17 @@ pub fn fetch_backfill_snapshots(
     endpoints: &[Endpoint],
     since_ts_ms: Option<u64>,
 ) -> Result<Vec<SystemSnapshot>, CollectError> {
+    fetch_backfill_batch(endpoints, since_ts_ms).map(|batch| batch.frames)
+}
+
+/// Fetches all buffered snapshots newer than `since_ts_ms` along with handshake capacity metadata.
+///
+/// # Errors
+/// Returns [`CollectError`] if transport, protocol handshake, or decoding fails.
+pub fn fetch_backfill_batch(
+    endpoints: &[Endpoint],
+    since_ts_ms: Option<u64>,
+) -> Result<BackfillBatch, CollectError> {
     try_endpoints_rpc(endpoints, |stream, _| {
         write_frame(
             stream,
@@ -668,7 +688,7 @@ pub fn fetch_backfill_snapshots(
         )
         .map_err(|e| CollectError::Io(e.to_string()))?;
 
-        let _hello = read_hello_rpc(stream)?;
+        let hello = read_hello_rpc(stream)?;
         let mut decoder = DeltaDecoder::new();
         let mut out = Vec::new();
         loop {
@@ -697,7 +717,11 @@ pub fn fetch_backfill_snapshots(
                 }
             }
         }
-        Ok(out)
+        Ok(BackfillBatch {
+            frames: out,
+            history_capacity: hello.history_capacity,
+            tick_ms: hello.tick_ms,
+        })
     })
 }
 
@@ -1258,6 +1282,28 @@ pub enum PeerUpdate {
         host_idx: usize,
         status: PeerStatus,
     },
+    Provenance {
+        host_idx: usize,
+        source_kind: ReplaySourceKind,
+        history_capacity: Option<usize>,
+        tick_ms: Option<u64>,
+    },
+}
+
+/// Timeout configuration for [`MultiHostManager`] peer streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagerConfig {
+    pub handshake_timeout: Duration,
+    pub stream_read_timeout: Duration,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            stream_read_timeout: STREAM_READ_TIMEOUT,
+        }
+    }
 }
 
 /// Background multi-host worker supervisor funneling delta streams into one non-blocking channel.
@@ -1270,9 +1316,15 @@ pub struct MultiHostManager {
 }
 
 impl MultiHostManager {
-    /// Launches one background worker thread per host in `specs`.
+    /// Launches one background worker thread per host in `specs` using default timeouts.
     #[must_use]
     pub fn start(specs: Vec<PeerSpec>) -> Self {
+        Self::start_with_config(specs, ManagerConfig::default())
+    }
+
+    /// Launches one background worker thread per host in `specs` with custom [`ManagerConfig`].
+    #[must_use]
+    pub fn start_with_config(specs: Vec<PeerSpec>, config: ManagerConfig) -> Self {
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let children: ChildRegistry = Arc::default();
@@ -1285,7 +1337,14 @@ impl MultiHostManager {
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("baro-peer-{host_idx}"))
                 .spawn(move || {
-                    run_peer_worker(host_idx, spec, &worker_tx, &worker_stop, &worker_children);
+                    run_peer_worker(
+                        host_idx,
+                        spec,
+                        &worker_tx,
+                        &worker_stop,
+                        &worker_children,
+                        config,
+                    );
                 })
             {
                 handles.push(handle);
@@ -1342,6 +1401,7 @@ fn run_peer_worker(
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
     children: &ChildRegistry,
+    config: ManagerConfig,
 ) {
     match spec {
         PeerSpec::DemoSimulated {
@@ -1365,7 +1425,7 @@ fn run_peer_worker(
             label: _,
             endpoints,
         } => {
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None);
+            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None, config);
         }
         PeerSpec::LocalDaemonOrFallback {
             label: _,
@@ -1399,6 +1459,7 @@ fn run_peer_worker(
                 shutdown,
                 children,
                 Some((tick_ms, &fallback)),
+                config,
             );
         }
     }
@@ -1418,6 +1479,17 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
     let mut preseed = sim.preseed_history(ctx.preseed_count.max(1));
     for frame in &mut preseed {
         frame.host.id = ctx.label.clone();
+    }
+    if tx
+        .send(PeerUpdate::Provenance {
+            host_idx: ctx.host_idx,
+            source_kind: ReplaySourceKind::DemoSimulation,
+            history_capacity: None,
+            tick_ms: Some(ctx.tick_ms.max(100)),
+        })
+        .is_err()
+    {
+        return;
     }
     if tx
         .send(PeerUpdate::Backfill {
@@ -1460,7 +1532,32 @@ fn collect_until_retry(
     status: &PeerStatus,
     backoff_ms: u64,
 ) {
+    let effective_tick_ms = tick_ms.max(100);
     let mut first = collector.is_none();
+    if first {
+        if ctx
+            .tx
+            .send(PeerUpdate::Provenance {
+                host_idx: ctx.host_idx,
+                source_kind: ReplaySourceKind::LocalCollector,
+                history_capacity: None,
+                tick_ms: Some(effective_tick_ms),
+            })
+            .is_err()
+        {
+            return;
+        }
+        let native = collector.insert(NativeCollector::new());
+        // Discard the priming sample before publishing so live local sessions never retain a 0% delta frame.
+        if native.needs_priming() {
+            let _ = native.collect();
+            sleep_with_stop(Duration::from_millis(150), ctx.shutdown);
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            first = false;
+        }
+    }
     let native = collector.get_or_insert_with(NativeCollector::new);
     let start = Instant::now();
     while !ctx.shutdown.load(Ordering::Acquire)
@@ -1487,7 +1584,7 @@ fn collect_until_retry(
             return;
         }
         // A short first interval gives CPU, disk and network counters a second sample.
-        let wait = if first { 150 } else { tick_ms.max(100) };
+        let wait = if first { 150 } else { effective_tick_ms };
         first = false;
         sleep_with_stop(Duration::from_millis(wait), ctx.shutdown);
     }
@@ -1504,6 +1601,7 @@ struct StreamCtx<'a> {
     tx: &'a mpsc::Sender<PeerUpdate>,
     shutdown: &'a AtomicBool,
     is_local: bool,
+    handshake_timeout: Duration,
 }
 
 fn run_remote_worker(
@@ -1513,16 +1611,24 @@ fn run_remote_worker(
     shutdown: &AtomicBool,
     children: &ChildRegistry,
     local_fallback: Option<(u64, &PeerStatus)>,
+    config: ManagerConfig,
 ) {
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
     let mut ever_connected = false;
     let mut collector = None;
+    let handshake_timeout = config.handshake_timeout.max(Duration::from_millis(50));
+    let stream_read_timeout = config
+        .stream_read_timeout
+        .min(STREAM_READ_TIMEOUT)
+        .min(handshake_timeout)
+        .max(Duration::from_millis(10));
     let ctx = StreamCtx {
         host_idx,
         tx,
         shutdown,
         is_local: local_fallback.is_some(),
+        handshake_timeout,
     };
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1546,8 +1652,14 @@ fn run_remote_worker(
                     continue;
                 }
             };
-            let _ = stream.set_read_timeout(Some(STREAM_READ_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+            if let Err(err) = stream.set_read_timeout(Some(stream_read_timeout)) {
+                last_err = format!("{ep}: {err}");
+                continue;
+            }
+            if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
+                last_err = format!("{ep}: {err}");
+                continue;
+            }
 
             match stream_endpoint(
                 &ctx,
@@ -1622,9 +1734,14 @@ fn stream_endpoint(
     // Bound retries between fallback samples. A live-only subscription has no history to download.
     let retry_deadline = collector
         .is_some()
-        .then(|| Instant::now() + STREAM_READ_TIMEOUT);
-    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown, retry_deadline) {
-        Ok(ms) => ms,
+        .then(|| Instant::now() + STREAM_READ_TIMEOUT.min(ctx.handshake_timeout));
+    let (tick_ms, history_capacity) = match read_hello_with_timeout(
+        stream,
+        ctx.shutdown,
+        retry_deadline,
+        ctx.handshake_timeout,
+    ) {
+        Ok(info) => info,
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
 
@@ -1639,54 +1756,29 @@ fn stream_endpoint(
     };
 
     let mut decoder = DeltaDecoder::new();
-    let mut batch = Vec::new();
-    let mut batch_last_ts = *last_seen_ts;
-    loop {
-        let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
-        match read_msg_with_deadline(stream, ctx.shutdown, bf_deadline) {
-            Err(err) => return StreamOutcome::HandshakeFailed(err),
-            Ok(None) => {
-                return StreamOutcome::HandshakeFailed(CollectError::Io(String::from(
-                    "peer disconnected during backfill",
-                )));
-            }
-            Ok(Some(ServerMessage::Backfill { frames, done })) => {
-                for frame in frames {
-                    match decoder.decode(frame) {
-                        Ok(snap) => {
-                            batch_last_ts = Some(snap.timestamp_ms);
-                            batch.push(snap);
-                            // Compact frames aging past the recent scrub window immediately so
-                            // 900-frame backfill never spikes client heap across 500+ process hosts.
-                            if let Some(age_idx) =
-                                batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
-                                && let Some(aged) = batch.get_mut(age_idx)
-                            {
-                                compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
-                            }
-                        }
-                        Err(err) => {
-                            return StreamOutcome::HandshakeFailed(CollectError::Parse(
-                                err.to_string(),
-                            ));
-                        }
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            Ok(Some(ServerMessage::Error { message })) => {
-                return StreamOutcome::HandshakeFailed(CollectError::Io(message));
-            }
-            Ok(Some(_)) => {
-                return StreamOutcome::HandshakeFailed(CollectError::Parse(String::from(
-                    "expected backfill batch",
-                )));
-            }
-        }
-    }
+    let (batch, batch_last_ts) = match read_backfill_batch(
+        stream,
+        ctx.shutdown,
+        retry_deadline,
+        &mut decoder,
+        *last_seen_ts,
+    ) {
+        Ok(result) => result,
+        Err(err) => return StreamOutcome::HandshakeFailed(err),
+    };
 
+    if ctx
+        .tx
+        .send(PeerUpdate::Provenance {
+            host_idx: ctx.host_idx,
+            source_kind: ReplaySourceKind::LiveDaemon,
+            history_capacity: Some(history_capacity),
+            tick_ms: Some(tick_ms),
+        })
+        .is_err()
+    {
+        return StreamOutcome::ChannelClosed;
+    }
     if ctx
         .tx
         .send(PeerUpdate::Backfill {
@@ -1710,6 +1802,50 @@ fn stream_endpoint(
         tick_ms,
         collector,
     )
+}
+
+fn read_backfill_batch(
+    stream: &mut BarodStream,
+    shutdown: &AtomicBool,
+    retry_deadline: Option<Instant>,
+    decoder: &mut DeltaDecoder,
+    initial_last_ts: Option<u64>,
+) -> Result<(Vec<SystemSnapshot>, Option<u64>), CollectError> {
+    let mut batch = Vec::new();
+    let mut batch_last_ts = initial_last_ts;
+    loop {
+        let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
+        match read_msg_with_deadline(stream, shutdown, bf_deadline)? {
+            None => {
+                return Err(CollectError::Io(String::from(
+                    "peer disconnected during backfill",
+                )));
+            }
+            Some(ServerMessage::Backfill { frames, done }) => {
+                for frame in frames {
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    batch_last_ts = Some(snap.timestamp_ms);
+                    batch.push(snap);
+                    // Compact frames aging past the recent scrub window immediately so
+                    // 900-frame backfill never spikes client heap across 500+ process hosts.
+                    if let Some(age_idx) = batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
+                        && let Some(aged) = batch.get_mut(age_idx)
+                    {
+                        compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
+                    }
+                }
+                if done {
+                    return Ok((batch, batch_last_ts));
+                }
+            }
+            Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
+            Some(_) => {
+                return Err(CollectError::Parse(String::from("expected backfill batch")));
+            }
+        }
+    }
 }
 
 fn live_idle_timeout_for(tick_ms: u64) -> Duration {
@@ -1780,8 +1916,9 @@ fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
     retry_deadline: Option<Instant>,
-) -> Result<u64, CollectError> {
-    let deadline = retry_deadline.or_else(|| Instant::now().checked_add(HANDSHAKE_TIMEOUT));
+    handshake_timeout: Duration,
+) -> Result<(u64, usize), CollectError> {
+    let deadline = retry_deadline.or_else(|| Instant::now().checked_add(handshake_timeout));
     let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };
@@ -1789,6 +1926,7 @@ fn read_hello_with_timeout(
         ServerMessage::Hello {
             protocol_version,
             tick_ms,
+            history_capacity,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -1796,15 +1934,40 @@ fn read_hello_with_timeout(
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
                 )));
             }
-            Ok(tick_ms)
+            Ok((tick_ms, history_capacity))
         }
         ServerMessage::Error { message } => Err(CollectError::Io(message)),
         _ => Err(CollectError::Parse(String::from("expected hello"))),
     }
 }
 
-fn read_msg_with_deadline(
-    stream: &mut BarodStream,
+struct DeadlineReader<'a, R> {
+    inner: &'a mut R,
+    shutdown: &'a AtomicBool,
+    deadline: Option<Instant>,
+}
+
+impl<R: Read> Read for DeadlineReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::TimedOut, "shutting down"));
+        }
+        if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(io::Error::other("timed out waiting for peer response"));
+        }
+        let n = self.inner.read(buf)?;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::TimedOut, "shutting down"));
+        }
+        if self.deadline.is_some_and(|dl| Instant::now() > dl) {
+            return Err(io::Error::other("timed out waiting for peer response"));
+        }
+        Ok(n)
+    }
+}
+
+fn read_msg_with_deadline<R: Read>(
+    stream: &mut R,
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<Option<ServerMessage>, CollectError> {
@@ -1821,9 +1984,27 @@ fn read_msg_with_deadline(
             }
             None => MID_FRAME_TIMEOUT,
         };
-        match read_frame_bounded::<_, ServerMessage>(stream, mid_timeout, Some(shutdown)) {
-            Ok(msg) => return Ok(msg),
+        let mut reader = DeadlineReader {
+            inner: stream,
+            shutdown,
+            deadline,
+        };
+        match read_frame_bounded::<_, ServerMessage>(&mut reader, mid_timeout, Some(shutdown)) {
+            Ok(msg) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if deadline.is_some_and(|dl| Instant::now() > dl) {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+                return Ok(msg);
+            }
             Err(ProtocolError::TimedOut) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
                 if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(CollectError::Io(String::from(
                         "timed out waiting for peer response",
@@ -1858,6 +2039,134 @@ mod tests {
         let max_timeout = live_idle_timeout_for(u64::MAX);
         assert_eq!(max_timeout, Duration::from_secs(300));
         assert!(Instant::now().checked_add(max_timeout).is_some());
+    }
+
+    struct TrickleReader<'a> {
+        wire: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+        delay_before_second_chunk: Duration,
+        reads: usize,
+        trigger_shutdown_on_read: Option<(usize, &'a AtomicBool)>,
+    }
+
+    impl Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if let Some((target_read, flag)) = self.trigger_shutdown_on_read
+                && self.reads == target_read
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if self.reads >= 2 && !self.delay_before_second_chunk.is_zero() {
+                thread::sleep(self.delay_before_second_chunk);
+            }
+            let Some(rem) = self.wire.get(self.pos..) else {
+                return Ok(0);
+            };
+            if rem.is_empty() {
+                return Ok(0);
+            }
+            let n = rem.len().min(self.chunk_size).min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), rem.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_msg_with_deadline_aborts_trickling_late_completion_and_shutdown() {
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                host_id: HostId::new("slow-peer").expect("id"),
+                history_len: 0,
+                history_capacity: 10,
+                tick_ms: 1_000,
+            },
+        )
+        .expect("encode hello");
+        assert!(wire.len() > 10);
+
+        // 1. Read #1 supplies the complete 4-byte header; read #2 completes the entire payload
+        //    after the deadline. Post-read enforcement must reject the late completed frame.
+        let mut late_split = TrickleReader {
+            wire: wire.clone(),
+            pos: 0,
+            chunk_size: wire.len(),
+            delay_before_second_chunk: Duration::from_millis(60),
+            reads: 0,
+            trigger_shutdown_on_read: None,
+        };
+        let split_res = read_msg_with_deadline(
+            &mut late_split,
+            &AtomicBool::new(false),
+            Instant::now().checked_add(Duration::from_millis(25)),
+        );
+        assert!(
+            matches!(split_res, Err(CollectError::Io(_))),
+            "expected deadline error on late completed Hello, got {split_res:?}"
+        );
+        assert_eq!(
+            late_split.pos,
+            late_split.wire.len(),
+            "late-completion test must exercise full payload arrival past deadline"
+        );
+
+        // 2. A byte-by-byte trickle aborts mid-frame before consuming the full wire payload.
+        let mut trickle = TrickleReader {
+            wire: wire.clone(),
+            pos: 0,
+            chunk_size: 1,
+            delay_before_second_chunk: Duration::from_millis(20),
+            reads: 0,
+            trigger_shutdown_on_read: None,
+        };
+        let trickle_res = read_msg_with_deadline(
+            &mut trickle,
+            &AtomicBool::new(false),
+            Instant::now().checked_add(Duration::from_millis(50)),
+        );
+        assert!(
+            matches!(trickle_res, Err(CollectError::Io(_))),
+            "expected deadline error on slow trickle, got {trickle_res:?}"
+        );
+        assert!(
+            trickle.pos < trickle.wire.len(),
+            "trickle reader should abort before reading entire {} byte frame (read {})",
+            trickle.wire.len(),
+            trickle.pos
+        );
+
+        // 3. Shutdown during continuous partial reads aborts cleanly before consuming the frame.
+        let shutdown = AtomicBool::new(false);
+        let mut shutting_down = TrickleReader {
+            wire,
+            pos: 0,
+            chunk_size: 1,
+            delay_before_second_chunk: Duration::ZERO,
+            reads: 0,
+            trigger_shutdown_on_read: Some((3, &shutdown)),
+        };
+        let shutdown_res = read_msg_with_deadline(
+            &mut shutting_down,
+            &shutdown,
+            Instant::now().checked_add(Duration::from_secs(10)),
+        );
+        assert!(
+            matches!(shutdown_res, Ok(None)),
+            "expected clean Ok(None) on shutdown during partial reads, got {shutdown_res:?}"
+        );
+        assert!(
+            shutting_down.pos < shutting_down.wire.len(),
+            "shutdown should stop partial reads before consuming entire {} byte frame (read {})",
+            shutting_down.wire.len(),
+            shutting_down.pos
+        );
     }
 
     #[cfg(unix)]
@@ -1925,14 +2234,14 @@ mod tests {
             SshStream::new(slot, stdin, stdout).expect("create ssh stream wrapper"),
         );
         ssh_stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(Duration::from_millis(30)))
             .expect("set read timeout");
 
         let t0 = Instant::now();
         let res = read_msg_with_deadline(
             &mut ssh_stream,
             &AtomicBool::new(false),
-            Instant::now().checked_add(Duration::from_millis(350)),
+            Instant::now().checked_add(Duration::from_millis(110)),
         );
         let elapsed = t0.elapsed();
         assert!(
@@ -1940,7 +2249,11 @@ mod tests {
             "expected Io timeout error, got {res:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(1_500),
+            elapsed >= Duration::from_millis(90),
+            "SSH deadline returned prematurely on first read timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
             "timed out SSH deadline took too long: {elapsed:?}"
         );
         drop(ssh_stream);

@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 
 use baro_core::history::HistoryStore;
 use baro_core::lens::{EvaluatedView, SubsystemStates, evaluate_frame_health, evaluate_subsystems};
+use baro_core::markers::{MarkerKind, TaskMarkerStore};
 use baro_core::presentation::{HistoryPeaks, history_span};
 use baro_core::profiles::Metric;
 use baro_core::types::{HealthState, SystemSnapshot};
 
 const MAX_RIBBON_POINTS: usize = 300;
+const MAX_RIBBON_MARKER_TICKS: usize = 64;
 
 /// Cached per-frame normalized ribbon scalars and USE states computed once on snapshot ingest.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,6 +114,13 @@ pub struct RibbonTrackData {
     pub samples: Vec<RibbonSample>,
 }
 
+/// Optional task-boundary tick positioned inside the Pressure Ribbon canvas without moving controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonMarkerTick {
+    pub ratio: f32,
+    pub kind: MarkerKind,
+}
+
 /// Complete five-track Pressure Ribbon snapshot aligned to the scrub cursor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RibbonSnapshot {
@@ -120,6 +129,7 @@ pub struct RibbonSnapshot {
     pub cursor_ratio: f32,
     pub offset_label: String,
     pub is_live: bool,
+    pub marker_ticks: Vec<RibbonMarkerTick>,
 }
 
 #[derive(Debug)]
@@ -154,7 +164,28 @@ pub fn build_ribbon(
     active_eval: Option<&EvaluatedView>,
     is_live: bool,
 ) -> RibbonSnapshot {
-    build_ribbon_in_viewport(history, summaries, active_index, active_eval, is_live, None)
+    build_ribbon_with_markers(history, summaries, active_index, active_eval, is_live, None)
+}
+
+/// Builds the five-track GPU Pressure Ribbon with optional scoped task-boundary ticks.
+#[must_use]
+pub fn build_ribbon_with_markers(
+    history: &HistoryStore,
+    summaries: &VecDeque<RibbonFrameSummary>,
+    active_index: Option<usize>,
+    active_eval: Option<&EvaluatedView>,
+    is_live: bool,
+    markers: Option<&TaskMarkerStore>,
+) -> RibbonSnapshot {
+    build_ribbon_in_viewport(
+        history,
+        summaries,
+        active_index,
+        active_eval,
+        is_live,
+        None,
+        markers,
+    )
 }
 
 pub(crate) fn build_ribbon_in_viewport(
@@ -164,6 +195,7 @@ pub(crate) fn build_ribbon_in_viewport(
     active_eval: Option<&EvaluatedView>,
     is_live: bool,
     viewport: Option<&RibbonViewport>,
+    markers: Option<&TaskMarkerStore>,
 ) -> RibbonSnapshot {
     let retained_len = viewport.map_or(history.len(), |view| view.retained_len(history));
     let total_len = viewport.map_or(retained_len, |view| view.original_len);
@@ -219,6 +251,7 @@ pub(crate) fn build_ribbon_in_viewport(
         ((active_idx + expired) as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
     };
     let end = history.get(retained_len.saturating_sub(1));
+    let marker_ticks = collect_marker_ticks(history, retained_len, total_len, expired, markers);
 
     RibbonSnapshot {
         tracks: [
@@ -262,6 +295,7 @@ pub(crate) fn build_ribbon_in_viewport(
         cursor_ratio,
         offset_label: offset_label(is_live, end, active_snap),
         is_live,
+        marker_ticks,
     }
 }
 
@@ -277,6 +311,152 @@ fn offset_label(
         end.timestamp_ms.saturating_sub(active.timestamp_ms) / 1_000
     });
     format!("-{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn collect_marker_ticks(
+    history: &HistoryStore,
+    retained_len: usize,
+    total_len: usize,
+    expired: usize,
+    markers: Option<&TaskMarkerStore>,
+) -> Vec<RibbonMarkerTick> {
+    let retained_last = retained_len.checked_sub(1);
+    let (Some(store), Some(first), Some(last)) = (
+        markers,
+        history.get(0),
+        retained_last.and_then(|idx| history.get(idx)),
+    ) else {
+        return Vec::new();
+    };
+    if store.is_empty() {
+        return Vec::new();
+    }
+    let first_ts = first.timestamp_ms;
+    let last_ts = last.timestamp_ms;
+    let in_range = store.markers_in_range(first_ts, last_ts);
+    if in_range.is_empty() {
+        return Vec::new();
+    }
+
+    // Render only boundaries that actually occurred inside the retained ribbon window `[first_ts, last_ts]`
+    // so long-running tasks that started before retention never fabricate a Start tick at frame 0.
+    let mut raw_ticks: Vec<RibbonMarkerTick> = Vec::with_capacity(in_range.len());
+    for marker in in_range {
+        if marker.timestamp_ms >= first_ts && marker.timestamp_ms <= last_ts {
+            raw_ticks.push(RibbonMarkerTick {
+                ratio: frame_index_ratio_for_timestamp(
+                    history,
+                    retained_len,
+                    total_len,
+                    expired,
+                    marker.timestamp_ms,
+                ),
+                kind: marker.kind,
+            });
+        }
+        if let Some(end_ts) = marker.end_timestamp_ms
+            && end_ts >= first_ts
+            && end_ts <= last_ts
+            && end_ts != marker.timestamp_ms
+        {
+            let end_kind = if marker.kind == MarkerKind::Start {
+                MarkerKind::Finish
+            } else {
+                marker.kind
+            };
+            raw_ticks.push(RibbonMarkerTick {
+                ratio: frame_index_ratio_for_timestamp(
+                    history,
+                    retained_len,
+                    total_len,
+                    expired,
+                    end_ts,
+                ),
+                kind: end_kind,
+            });
+        }
+    }
+    if raw_ticks.is_empty() {
+        return Vec::new();
+    }
+
+    if raw_ticks.len() <= MAX_RIBBON_MARKER_TICKS {
+        return raw_ticks;
+    }
+
+    // Aggregate excess markers into horizontal bins while prioritizing Fail > Finish > Start.
+    let mut bins: Vec<Option<RibbonMarkerTick>> = vec![None; MAX_RIBBON_MARKER_TICKS];
+    for tick in raw_ticks {
+        let max_bin = MAX_RIBBON_MARKER_TICKS.saturating_sub(1);
+        let bin = ((tick.ratio.clamp(0.0, 1.0) * (max_bin as f32)).round() as usize).min(max_bin);
+        if let Some(slot) = bins.get_mut(bin) {
+            let replace = slot
+                .as_ref()
+                .is_none_or(|cur| marker_kind_priority(tick.kind) > marker_kind_priority(cur.kind));
+            if replace {
+                *slot = Some(tick);
+            }
+        }
+    }
+    bins.into_iter().flatten().collect()
+}
+
+const fn marker_kind_priority(kind: MarkerKind) -> u8 {
+    match kind {
+        MarkerKind::Start => 1,
+        MarkerKind::Finish => 2,
+        MarkerKind::Fail => 3,
+    }
+}
+
+/// Maps a marker timestamp onto the exact same frame-index coordinate space as ribbon samples and scrub cursor.
+fn frame_index_ratio_for_timestamp(
+    history: &HistoryStore,
+    retained_len: usize,
+    total_len: usize,
+    expired: usize,
+    ts: u64,
+) -> f32 {
+    if total_len <= 1 || retained_len == 0 {
+        return 1.0;
+    }
+    let last_retained = retained_len.saturating_sub(1);
+    let last_total = total_len.saturating_sub(1);
+    let first_ts = history.get(0).map_or(0, |s| s.timestamp_ms);
+    let last_ts = history
+        .get(last_retained)
+        .map_or(first_ts, |s| s.timestamp_ms);
+    if ts <= first_ts {
+        return ((expired as f64) / (last_total as f64)).clamp(0.0, 1.0) as f32;
+    }
+    if ts >= last_ts {
+        return (((last_retained + expired) as f64) / (last_total as f64)).clamp(0.0, 1.0) as f32;
+    }
+
+    // Binary search for the rightmost frame with timestamp <= ts inside the retained viewport.
+    let mut lo = 0_usize;
+    let mut hi = last_retained;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mid_ts = history.get(mid).map_or(last_ts, |s| s.timestamp_ms);
+        if mid_ts <= ts {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    let t0 = history.get(lo).map_or(first_ts, |s| s.timestamp_ms);
+    let t1 = if lo < last_retained {
+        history.get(lo + 1).map_or(t0, |s| s.timestamp_ms)
+    } else {
+        t0
+    };
+    let frac = if t1 > t0 {
+        (ts.saturating_sub(t0) as f64) / (t1.saturating_sub(t0) as f64)
+    } else {
+        0.0
+    };
+    ((((lo + expired) as f64) + frac) / (last_total as f64)).clamp(0.0, 1.0) as f32
 }
 
 fn collect_ribbon_series(
@@ -448,6 +628,7 @@ fn empty_ribbon(is_live: bool) -> RibbonSnapshot {
         cursor_ratio: 1.0,
         offset_label: String::from(if is_live { "Waiting" } else { "Expired" }),
         is_live,
+        marker_ticks: Vec::new(),
     }
 }
 
