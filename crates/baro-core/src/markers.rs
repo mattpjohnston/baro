@@ -493,7 +493,9 @@ pub struct TaskMarkerStore {
     producer_windows: HashMap<String, ProducerRateState>,
     rejected_malformed_total: usize,
     dropped_flood_total: usize,
+    evicted_total: usize,
     attached_file: Option<MarkerFileWatcher>,
+    attached_file_stale: bool,
 }
 
 impl Default for TaskMarkerStore {
@@ -528,7 +530,9 @@ impl TaskMarkerStore {
             producer_windows: HashMap::new(),
             rejected_malformed_total: 0,
             dropped_flood_total: 0,
+            evicted_total: 0,
             attached_file: None,
+            attached_file_stale: false,
         }
     }
 
@@ -554,6 +558,18 @@ impl TaskMarkerStore {
     #[must_use]
     pub const fn dropped_flood_total(&self) -> usize {
         self.dropped_flood_total
+    }
+
+    /// Total previously accepted markers evicted by store or per-producer retention bounds.
+    #[must_use]
+    pub const fn evicted_total(&self) -> usize {
+        self.evicted_total
+    }
+
+    /// Whether the last refresh of an attached marker file failed (file missing, unsafe, or oversized).
+    #[must_use]
+    pub const fn is_attached_file_stale(&self) -> bool {
+        self.attached_file_stale
     }
 
     /// Records a single validated marker with duplicate filtering, per-producer flood limiting, and bounded eviction.
@@ -617,19 +633,25 @@ impl TaskMarkerStore {
             .iter()
             .filter(|existing| existing.producer == marker.producer)
             .count();
-        let mut evicted = false;
-        if producer_owned >= per_producer_cap {
-            if let Some(pos) = self
-                .markers
-                .iter()
-                .position(|existing| existing.producer == marker.producer)
-            {
+        let evicted = if producer_owned >= per_producer_cap {
+            if let Some(pos) = select_eviction_index(&self.markers, Some(&marker.producer)) {
                 let _ = self.markers.remove(pos);
-                evicted = true;
+                true
+            } else {
+                false
             }
         } else if self.markers.len() >= self.capacity {
-            let _ = self.markers.pop_front();
-            evicted = true;
+            if let Some(pos) = select_eviction_index(&self.markers, None) {
+                let _ = self.markers.remove(pos);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if evicted {
+            self.evicted_total = self.evicted_total.saturating_add(1);
         }
         self.markers.push_back(marker);
         if evicted {
@@ -776,21 +798,24 @@ impl TaskMarkerStore {
             path,
             last_stamp: stamp,
         });
+        self.attached_file_stale = false;
         Ok(summary)
     }
 
     /// Reloads the attached NDJSON marker file only when its size or modification time changed.
     ///
-    /// Replaces the retained markers and counters cleanly on reload without double-counting
-    /// malformed or flood-dropped entries, leaving the prior store intact on transient errors.
+    /// Replaces retained markers and counters cleanly on reload without double-counting
+    /// malformed or flood-dropped entries. If the attached file disappears, becomes unsafe,
+    /// or exceeds size bounds, marks the store stale so exported reports explicitly disclose it.
     pub fn refresh_attached_file(&mut self) -> bool {
         let Some(attached) = self.attached_file.as_ref() else {
             return false;
         };
         let Some(next_stamp) = regular_file_stamp(&attached.path) else {
+            self.attached_file_stale = true;
             return false;
         };
-        if attached.last_stamp == Some(next_stamp) {
+        if attached.last_stamp == Some(next_stamp) && !self.attached_file_stale {
             return false;
         }
         let mut reloaded = self.fresh_with_same_limits();
@@ -799,9 +824,11 @@ impl TaskMarkerStore {
                 path: attached.path.clone(),
                 last_stamp: Some(next_stamp),
             });
+            reloaded.attached_file_stale = false;
             *self = reloaded;
             true
         } else {
+            self.attached_file_stale = true;
             false
         }
     }
@@ -812,6 +839,8 @@ impl TaskMarkerStore {
         self.producer_windows.clear();
         self.rejected_malformed_total = 0;
         self.dropped_flood_total = 0;
+        self.evicted_total = 0;
+        self.attached_file_stale = false;
     }
 
     #[must_use]
@@ -822,6 +851,27 @@ impl TaskMarkerStore {
             self.flood_window_ms,
         )
     }
+}
+
+/// Evicts the oldest lowest-priority marker (`Start` before `Finish` before `Fail`)
+/// so bounded retention preserves failure evidence instead of dropping it silently.
+fn select_eviction_index(
+    markers: &VecDeque<TaskMarker>,
+    producer_filter: Option<&MarkerProducer>,
+) -> Option<usize> {
+    let rank = |kind: MarkerKind| -> u8 {
+        match kind {
+            MarkerKind::Start => 0,
+            MarkerKind::Finish => 1,
+            MarkerKind::Fail => 2,
+        }
+    };
+    markers
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| producer_filter.is_none_or(|p| &m.producer == p))
+        .min_by_key(|(idx, m)| (rank(m.kind), *idx))
+        .map(|(idx, _)| idx)
 }
 
 #[derive(Debug, Clone)]

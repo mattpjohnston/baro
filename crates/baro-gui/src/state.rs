@@ -260,6 +260,7 @@ struct PeerSlot {
     status: PeerStatus,
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
+    reported_tick_ms: Option<u64>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
@@ -282,6 +283,7 @@ impl PeerSlot {
             status,
             source_kind: None,
             reported_capacity: None,
+            reported_tick_ms: None,
             history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
@@ -658,15 +660,16 @@ impl GuiState {
                 }
                 _ => self.report_source_kind,
             });
-        let history_capacity_frames = active_slot
-            .and_then(|slot| slot.reported_capacity)
-            .unwrap_or_else(|| self.history.capacity());
+        let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
+        let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
         let options = ReportBuildOptions {
             host_alias: alias,
             requested_lens: self.lens,
             target_ms: self.playback.pinned_timestamp_ms(),
             source_kind,
-            history_capacity_frames,
+            history_capacity_frames: self.history.capacity(),
+            source_history_capacity_frames,
+            advertised_cadence_ms,
             ..ReportBuildOptions::default()
         };
         IncidentReport::from_history(&self.history, Some(&self.markers), options)
@@ -958,10 +961,12 @@ impl GuiState {
                     host_idx,
                     source_kind,
                     history_capacity,
+                    tick_ms,
                 } => {
                     if let Some(slot) = self.peers.get_mut(host_idx) {
                         slot.source_kind = Some(source_kind);
                         slot.reported_capacity = history_capacity;
+                        slot.reported_tick_ms = tick_ms;
                     }
                 }
             }

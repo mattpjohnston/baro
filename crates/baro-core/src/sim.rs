@@ -97,7 +97,7 @@ impl SimCollector {
             host: HostInfo {
                 id: HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Linux"),
-                hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT"),
+                hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT (simulated)"),
                 uptime_secs: 14 * 86_400 + 3 * 3_600 + tick,
                 logical_cores: 16,
             },
@@ -171,7 +171,7 @@ impl SimCollector {
             host: HostInfo {
                 id: HostId::new("mbp-m4").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("macOS"),
-                hardware_summary: String::from("Apple M4 Max (16C / 40G)"),
+                hardware_summary: String::from("Apple M4 Max (16C / 40G) (simulated)"),
                 uptime_secs: 6 * 86_400 + 14 * 3_600 + tick,
                 logical_cores: 16,
             },
@@ -242,7 +242,7 @@ impl SimCollector {
             host: HostInfo {
                 id: HostId::new("win-gaming").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Windows"),
-                hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super"),
+                hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super (simulated)"),
                 uptime_secs: 4 * 3_600 + 22 * 60 + tick,
                 logical_cores: 16,
             },

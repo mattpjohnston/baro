@@ -950,7 +950,7 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
     )
     .expect("offline report");
     let mut empty_state = AppState::new(ThemeKind::Dark);
-    empty_state.open_offline_viewer(offline_report);
+    empty_state.open_offline_viewer(offline_report, None);
     let reopened = render_to_string(&empty_state, 96, 26);
     assert_no_box_corners(&reopened);
     assert!(reopened.contains("offline-box"));
@@ -960,7 +960,8 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
         LoopAction::Quit
     );
 
-    // Failed TUI export (`x`) into an invalid/unwritable file-as-dir path sets a clear failure status.
+    // Failed TUI export (`x`) into an invalid/unwritable file-as-dir path sets a clear failure status
+    // that stays visible even inside a narrow 40-column pane.
     let blocker =
         std::env::temp_dir().join(format!("baro-tui-export-blocker-{}", std::process::id()));
     let _ = std::fs::write(&blocker, "not-a-dir");
@@ -974,6 +975,11 @@ fn tui_report_preview_opens_scrolls_closes_borderlessly_and_supports_offline_reo
             .is_some_and(|s| s.starts_with("Export failed")),
         "failed TUI export must update report_status, got {:?}",
         state.report_status
+    );
+    let narrow_err = render_to_string(&state, 40, 16);
+    assert!(
+        narrow_err.contains("Export failed"),
+        "expected visible failure status in 40-col pane:\n{narrow_err}"
     );
     let _ = std::fs::remove_file(&blocker);
 }

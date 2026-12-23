@@ -268,7 +268,11 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
     let stdout = String::from_utf8(out.stdout).expect("utf8");
     let report = IncidentReport::from_json_str(&stdout).expect("valid daemon report");
     assert_eq!(report.host_alias.as_str(), "tcp-peer-1");
-    assert_eq!(report.provenance.source_kind, ReplaySourceKind::LiveDaemon);
+    assert_eq!(
+        report.provenance.source_kind,
+        ReplaySourceKind::DemoSimulation,
+        "barod backed by SimCollector must disclose simulated provenance rather than live OS telemetry"
+    );
     assert_eq!(
         report.provenance.history_capacity_frames,
         DaemonConfig::default().history_capacity.get(),
@@ -358,7 +362,12 @@ fn cli_report_rejects_private_aliases_misplaced_demo_scenario_self_overwrite_and
     )
     .expect("write markers");
 
-    for bad_alias in ["123e4567-e89b-12d3-a456-426614174000", "pid424242"] {
+    for bad_alias in [
+        "123e4567-e89b-12d3-a456-426614174000",
+        "runner-550e8400-e29b-41d4-a716-446655440000",
+        "ci-0123456789abcdef0123456789abcdef",
+        "pid424242",
+    ] {
         let out = run_baro(
             &["report", "export", "--demo", "--alias", bad_alias, "--json"],
             Some(&fake_hosts),
@@ -369,6 +378,23 @@ fn cli_report_rejects_private_aliases_misplaced_demo_scenario_self_overwrite_and
             "alias `{bad_alias}` must be rejected"
         );
     }
+
+    let early_scenario = run_baro(
+        &[
+            "--host",
+            "example.internal",
+            "--once",
+            "--demo-scenario",
+            "gaming",
+            "--json",
+        ],
+        Some(&fake_hosts),
+    )
+    .expect("early scenario reject");
+    assert!(!early_scenario.status.success());
+    assert!(
+        String::from_utf8_lossy(&early_scenario.stderr).contains("--demo-scenario requires --demo")
+    );
 
     let misplaced_scenario = run_baro(
         &[

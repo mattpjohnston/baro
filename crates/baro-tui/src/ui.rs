@@ -1716,45 +1716,57 @@ fn render_report_preview(
     if visible == 0 {
         return;
     }
+    let status_note = state
+        .report_status
+        .as_deref()
+        .unwrap_or("local only · zero upload");
+    let status_is_error = status_note.starts_with("Export failed")
+        || status_note.starts_with("Reopen failed")
+        || status_note.starts_with("Unable to");
+    let status_style = if status_is_error {
+        Style::default().fg(palette.pressure)
+    } else {
+        Style::default().fg(palette.text_secondary)
+    };
+
     let Some(report) = &state.report_preview else {
         state.set_report_max_scroll(0);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " No incident report available.",
-                Style::default().fg(palette.text_secondary),
-            ))),
-            area,
-        );
+        let mut empty_lines = vec![Line::from(Span::styled(
+            truncate(" No incident report available.", width.saturating_add(1)),
+            Style::default().fg(palette.text_secondary),
+        ))];
+        if visible >= 2 {
+            empty_lines.push(Line::from(Span::styled(
+                format!(" {}", truncate(status_note, width)),
+                status_style,
+            )));
+        }
+        frame.render_widget(Paragraph::new(empty_lines), area);
         return;
     };
 
     let summary = report.render_text_summary();
     let wrapped: Vec<(String, bool)> = wrap_report_summary_lines(&summary, width);
-    let body_rows = visible.saturating_sub(1);
+    let header_rows = usize::from(visible >= 2).saturating_add(1);
+    let body_rows = visible.saturating_sub(header_rows);
     let max_start = wrapped.len().saturating_sub(body_rows);
     state.set_report_max_scroll(max_start);
     let start = state.report_scroll.min(max_start);
 
-    let status_note = state
-        .report_status
-        .as_deref()
-        .unwrap_or("local only · zero upload");
     let mut lines = Vec::with_capacity(visible);
-    lines.push(Line::from(vec![
-        Span::styled(
-            " Redacted incident report  ",
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            truncate(
-                &format!("host {} · {status_note}", report.host_alias.as_str()),
-                width.saturating_sub(26),
-            ),
-            Style::default().fg(palette.text_secondary),
-        ),
-    ]));
+    let header_text = format!("Redacted incident report · {}", report.host_alias.as_str());
+    lines.push(Line::from(Span::styled(
+        format!(" {}", truncate(&header_text, width)),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if visible >= 2 {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate(status_note, width)),
+            status_style,
+        )));
+    }
     for (text_line, is_heading) in wrapped.into_iter().skip(start).take(body_rows) {
         let style = if is_heading {
             Style::default()

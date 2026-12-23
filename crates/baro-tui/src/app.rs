@@ -56,6 +56,7 @@ struct PeerSlot {
     status: PeerStatus,
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
+    reported_tick_ms: Option<u64>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
@@ -74,6 +75,7 @@ impl PeerSlot {
             status,
             source_kind: None,
             reported_capacity: None,
+            reported_tick_ms: None,
             history: HistoryStore::new(cap),
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
@@ -342,8 +344,9 @@ impl AppState {
     }
 
     /// Opens a dedicated offline `--open-report` viewer where closing exits cleanly without waiting on live telemetry.
-    pub fn open_offline_viewer(&mut self, report: IncidentReport) {
+    pub fn open_offline_viewer(&mut self, report: IncidentReport, source_path: Option<PathBuf>) {
         self.offline_only = true;
+        self.last_exported_report_path = source_path;
         self.open_reopened_report(report);
     }
 
@@ -355,17 +358,12 @@ impl AppState {
         self.report_status = None;
     }
 
-    /// Exports the currently frozen report preview atomically to a local neutral filename (never uploads).
+    /// Exports the currently displayed frozen report preview atomically to a local neutral filename (never uploads).
     ///
     /// # Errors
-    /// Returns [`ReportError`] if no report is active or writing fails.
+    /// Returns [`ReportError`] if no report is currently displayed or writing fails.
     pub fn export_frozen_report_local(&mut self) -> Result<PathBuf, ReportError> {
-        let Some(report) = self
-            .report_preview
-            .as_ref()
-            .or(self.offline_report.as_ref())
-            .cloned()
-        else {
+        let Some(report) = self.report_preview.clone() else {
             self.report_status = Some(String::from("Export failed: no incident report loaded"));
             return Err(ReportError::InvalidData(String::from(
                 "no incident report loaded",
@@ -432,21 +430,26 @@ impl AppState {
         let source_kind = active_slot
             .and_then(|slot| slot.source_kind)
             .unwrap_or(self.report_source_kind);
-        let history_capacity_frames = active_slot
-            .and_then(|slot| slot.reported_capacity)
-            .unwrap_or_else(|| self.history.capacity());
+        let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
+        let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
         let options = ReportBuildOptions {
             host_alias,
             requested_lens: self.lens,
             target_ms: self.scrub_timestamp_ms(),
             source_kind,
-            history_capacity_frames,
+            history_capacity_frames: self.history.capacity(),
+            source_history_capacity_frames,
+            advertised_cadence_ms,
             ..ReportBuildOptions::default()
         };
-        if let Ok(report) =
-            IncidentReport::from_history(&self.history, Some(&self.markers), options)
-        {
-            self.report_preview = Some(report);
+        match IncidentReport::from_history(&self.history, Some(&self.markers), options) {
+            Ok(report) => {
+                self.report_preview = Some(report);
+            }
+            Err(err) => {
+                self.report_preview = None;
+                self.report_status = Some(format!("Unable to build report: {err}"));
+            }
         }
     }
 
@@ -569,10 +572,12 @@ impl AppState {
                 host_idx,
                 source_kind,
                 history_capacity,
+                tick_ms,
             } => {
                 if let Some(slot) = self.peers.get_mut(host_idx) {
                     slot.source_kind = Some(source_kind);
                     slot.reported_capacity = history_capacity;
+                    slot.reported_tick_ms = tick_ms;
                 }
             }
         }

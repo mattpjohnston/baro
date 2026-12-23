@@ -1154,3 +1154,200 @@ fn backdated_marker_flood_priority_truncation_and_unique_export_hold() {
     assert!(p1.is_file() && p2.is_file());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round3_redaction_eviction_stale_source_and_unicode_apps_hold() {
+    // Embedded UUIDs and opaque hex components in prefixed aliases are rejected.
+    assert!(HostAlias::new("runner-550e8400-e29b-41d4-a716-446655440000").is_err());
+    assert!(HostAlias::new("ci-0123456789abcdef0123456789abcdef").is_err());
+
+    // Short punctuated IDs (`a-1`), IPv6 (`fd12:3456:789a::`), and host:port (`gpu.prod.internal:8443`) are redacted.
+    let mut store = TaskMarkerStore::new();
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new("a-1").expect("id"),
+            MarkerKind::Fail,
+            10_000,
+        )
+        .with_summary(MarkerText::new("Build a-1 failed").expect("sum"), true),
+    );
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new("net-2").expect("id"),
+            MarkerKind::Start,
+            10_500,
+        )
+        .with_summary(
+            MarkerText::new("Saw fd12:3456:789a:: and gpu.prod.internal:8443").expect("sum"),
+            true,
+        ),
+    );
+    // Emit 70 more Start markers across spaced 10s windows so per-producer retention (64) evicts older Starts,
+    // NEVER dropping the Fail marker, and disclosing eviction count in uncertainties.
+    for batch in 1..=3_u64 {
+        for i in 0..24_u64 {
+            let _ = store.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("build").expect("s"),
+                TaskId::new(format!("st-{batch}-{i}")).expect("id"),
+                MarkerKind::Start,
+                10_000 + batch * 15_000 + i * 10,
+            ));
+        }
+    }
+    assert!(store.evicted_total() > 0);
+    assert!(
+        store
+            .all_sorted()
+            .iter()
+            .any(|m| m.kind == MarkerKind::Fail)
+    );
+
+    // 22-char Unicode app name (> 64 UTF-8 bytes) exports and validates cleanly.
+    let mut snap1 = build_healthy_snap(10_000, 15.0, 20.0);
+    snap1.processes.push(ProcessSample {
+        pid: Pid::new(4242).expect("pid"),
+        ppid: 1,
+        name: Arc::from("测试应用程序名称示例进程二十二个字符长度"),
+        cmdline: Arc::from("/opt/secret/测试应用程序"),
+        cwd: None,
+        session_tag: None,
+        cpu_pct: NonNegF32::new(12.0),
+        rss: Bytes(64 * 1024 * 1024),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+    });
+    let mut snap2 = snap1.clone();
+    snap2.timestamp_ms = 60_000;
+    let rep = IncidentReport::from_snapshots(
+        &[snap1, snap2],
+        Some(&store),
+        ReportBuildOptions {
+            advertised_cadence_ms: Some(10_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("unicode + eviction report");
+    let json = rep.to_json_pretty().expect("json");
+    for secret in [
+        "Build a-1 failed",
+        "fd12:3456:789a::",
+        "gpu.prod.internal:8443",
+    ] {
+        assert!(!json.contains(secret), "leaked `{secret}`");
+    }
+    assert!(rep.task_markers.evicted_count > 0);
+    assert!(
+        rep.uncertainties
+            .iter()
+            .any(|u| u.code == "task_markers_evicted")
+    );
+    assert!(rep.render_text_summary().contains("evicted"));
+
+    // Tampered uncertainty code (`pid424242`) is rejected on offline reopen.
+    let mut tampered: serde_json::Value = serde_json::from_str(&json).expect("val");
+    *tampered
+        .pointer_mut("/uncertainties/0/code")
+        .expect("u0 code") = serde_json::json!("pid424242");
+    assert!(IncidentReport::from_json_str(&tampered.to_string()).is_err());
+}
+
+#[test]
+fn round3_stale_marker_file_refresh_is_disclosed_in_exported_report() {
+    // Attached marker file disappearance marks store stale and discloses it in exported report.
+    let dir = fresh_core_test_dir("stale-markers").expect("dir");
+    let mf = dir.join("m.ndjson");
+    fs::write(
+        &mf,
+        "{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"k1\",\"kind\":\"start\",\"timestamp_ms\":10000}\n",
+    )
+    .expect("write");
+    let mut watched = TaskMarkerStore::new();
+    let _ = watched.attach_file(mf.clone()).expect("attach");
+    fs::remove_file(&mf).expect("remove");
+    assert!(!watched.refresh_attached_file());
+    assert!(watched.is_attached_file_stale());
+    let stale_rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&watched),
+        ReportBuildOptions::default(),
+    )
+    .expect("stale rep");
+    assert!(stale_rep.task_markers.stale_source);
+    assert!(
+        stale_rep
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "task_markers_stale_source")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round3_boundary_gaps_tail_missing_slow_cadence_and_separate_source_capacity() {
+    // Outage 10s..100s + requested 30s..110s MUST detect the boundary gap (not claim Complete).
+    let mut frames = vec![build_healthy_snap(10_000, 10.0, 20.0)];
+    for i in 0..=10_u64 {
+        frames.push(build_healthy_snap(100_000 + i * 1_000, 12.0, 22.0));
+    }
+    let rep = IncidentReport::from_snapshots(
+        &frames,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(30_000),
+            to_ms: Some(110_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("boundary gap report");
+    assert_ne!(rep.coverage.status, CoverageStatus::Complete);
+    assert_ne!(rep.coverage.sampling_gaps.len(), 0);
+    assert!(rep.coverage.expected_sample_count > rep.coverage.sample_count);
+
+    // Requested tail past retained latest surfaces explicit uncertainty in both JSON and text summary.
+    let tail_rep = IncidentReport::from_snapshots(
+        &frames,
+        None,
+        ReportBuildOptions {
+            from_ms: Some(100_000),
+            to_ms: Some(160_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("tail missing report");
+    assert!(tail_rep.coverage.missing_after_retention);
+    assert!(
+        tail_rep
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "partial_missing_after_retention")
+    );
+    assert!(tail_rep.render_text_summary().contains("160000"));
+
+    // Slow advertised 10s cadence (2 samples 10s apart) produces ZERO false outages,
+    // and separate source vs client capacity never fabricates `30.max(60) = 60`.
+    let slow = vec![
+        build_healthy_snap(10_000, 10.0, 20.0),
+        build_healthy_snap(20_000, 12.0, 22.0),
+    ];
+    let slow_rep = IncidentReport::from_snapshots(
+        &slow,
+        None,
+        ReportBuildOptions {
+            history_capacity_frames: 900,
+            source_history_capacity_frames: Some(30),
+            advertised_cadence_ms: Some(10_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("slow cadence report");
+    assert_eq!(slow_rep.coverage.sampling_gaps.len(), 0);
+    assert_eq!(slow_rep.provenance.cadence_ms, Some(10_000));
+    assert_eq!(slow_rep.provenance.history_capacity_frames, 900);
+    assert_eq!(slow_rep.provenance.source_history_capacity_frames, Some(30));
+    assert!(slow_rep.render_text_summary().contains("source_cap=30"));
+}

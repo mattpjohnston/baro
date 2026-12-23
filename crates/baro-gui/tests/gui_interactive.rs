@@ -2139,7 +2139,8 @@ fn desktop_palette_preserves_reopened_report_for_copy_and_peer_provenance_update
             gui.state.apply_peer_update(PeerUpdate::Provenance {
                 host_idx: 0,
                 source_kind: ReplaySourceKind::LiveDaemon,
-                history_capacity: Some(900),
+                history_capacity: Some(30),
+                tick_ms: Some(1_000),
             });
             cx.notify();
         });
@@ -2163,10 +2164,10 @@ fn desktop_palette_preserves_reopened_report_for_copy_and_peer_provenance_update
                 .build_active_incident_report()
                 .expect("live build");
             assert_eq!(
-                built_live.provenance.source_kind,
-                ReplaySourceKind::LiveDaemon
+                built_live.provenance.source_history_capacity_frames,
+                Some(30)
             );
-            assert_eq!(built_live.provenance.history_capacity_frames, 900);
+            assert_eq!(built_live.provenance.cadence_ms, Some(1_000));
             cx.notify();
         });
     });

@@ -55,6 +55,35 @@ const CANONICAL_DELTAS: &[(&str, &str)] = &[
     ("power.gpu_total", "W"),
 ];
 
+const CANONICAL_CONTRADICTION_CODES: &[&str] = &[
+    "high_cpu_without_saturation",
+    "pressure_without_pressured_workload",
+    "competing_subsystem_warnings",
+    "network_drops_not_workload_causal",
+];
+
+const CANONICAL_UNCERTAINTY_CODES: &[&str] = &[
+    "no_retained_samples",
+    "requested_window_outside_retention",
+    "requested_window_after_retention",
+    "requested_window_in_sampling_gap",
+    "requested_window_between_samples",
+    "requested_target_unavailable",
+    "partial_expired_history",
+    "partial_missing_after_retention",
+    "aged_process_compaction",
+    "sampling_gaps",
+    "no_healthy_baseline",
+    "insufficient_baseline_history",
+    "short_baseline_window",
+    "pinned_baseline_expired",
+    "unavailable_sensors",
+    "task_marker_drops",
+    "task_markers_truncated",
+    "task_markers_evicted",
+    "task_markers_stale_source",
+];
+
 const SENSITIVE_KEYWORDS: &[&str] = &[
     "pid",
     "ppid",
@@ -415,7 +444,19 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
                 ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>'
             )
     }) {
-        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if raw_tok.is_empty() {
+            continue;
+        }
+        // Check IP / IPv6 / host:port BEFORE stripping trailing colons so `fd12:3456:789a::` is never corrupted.
+        let bare = raw_tok.trim_matches(|c: char| matches!(c, '.' | '!' | '?'));
+        if is_ip_or_hostport(bare) {
+            return true;
+        }
+        let tok = if bare.contains("::") {
+            bare
+        } else {
+            bare.trim_matches(':')
+        };
         if tok.is_empty() || !seen.insert(tok) {
             continue;
         }
@@ -435,6 +476,14 @@ fn is_sensitive_token(tok: &str) -> bool {
         return true;
     }
     if tok.contains('/') && !is_allowed_slash_token(tok) {
+        return true;
+    }
+    if let Some((host, port)) = lower.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && (is_ip_or_hostport(host) || is_hostname_or_filename_token(host))
+    {
         return true;
     }
     is_hostname_or_filename_token(&lower)
@@ -533,33 +582,46 @@ fn has_secret_prefix(lower: &str) -> bool {
 }
 
 fn is_opaque_id_token(tok: &str) -> bool {
-    if tok.len() == 36 {
-        let bytes = tok.as_bytes();
-        let dashes = bytes.get(8) == Some(&b'-')
-            && bytes.get(13) == Some(&b'-')
-            && bytes.get(18) == Some(&b'-')
-            && bytes.get(23) == Some(&b'-');
+    if contains_embedded_uuid(tok) || is_single_opaque_segment(tok) {
+        return true;
+    }
+    tok.split(['-', '_', ':']).any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        has_secret_prefix(&lower) || is_single_opaque_segment(seg)
+    })
+}
+
+fn is_single_opaque_segment(seg: &str) -> bool {
+    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    seg.len() >= 20
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && seg.bytes().any(|b| b.is_ascii_digit())
+        && seg.bytes().any(|b| b.is_ascii_uppercase())
+        && seg.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+fn contains_embedded_uuid(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 36 {
+        return false;
+    }
+    for window in bytes.windows(36) {
+        let dashes = window.get(8) == Some(&b'-')
+            && window.get(13) == Some(&b'-')
+            && window.get(18) == Some(&b'-')
+            && window.get(23) == Some(&b'-');
         if dashes
-            && bytes
+            && window
                 .iter()
                 .enumerate()
                 .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
         {
             return true;
         }
-    }
-    if tok.len() >= 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return true;
-    }
-    if tok.len() >= 20
-        && tok
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && tok.bytes().any(|b| b.is_ascii_digit())
-        && tok.bytes().any(|b| b.is_ascii_uppercase())
-        && tok.bytes().any(|b| b.is_ascii_lowercase())
-    {
-        return true;
     }
     false
 }
@@ -699,7 +761,11 @@ fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportErr
         }
     }
     for item in &report.contradictory_evidence {
-        validate_code_field(&item.code, "contradictory_evidence.code")?;
+        if !CANONICAL_CONTRADICTION_CODES.contains(&item.code.as_str()) {
+            return Err(ReportError::InvalidData(String::from(
+                "contradictory_evidence.code is not a canonical Baro code",
+            )));
+        }
         validate_safe_text(&item.summary, 160, "contradictory_evidence.summary")?;
         validate_safe_text(
             &item.detail,
@@ -708,7 +774,11 @@ fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportErr
         )?;
     }
     for item in &report.uncertainties {
-        validate_code_field(&item.code, "uncertainties.code")?;
+        if !CANONICAL_UNCERTAINTY_CODES.contains(&item.code.as_str()) {
+            return Err(ReportError::InvalidData(String::from(
+                "uncertainties.code is not a canonical Baro code",
+            )));
+        }
         validate_safe_text(&item.summary, 160, "uncertainties.summary")?;
         validate_safe_text(&item.detail, MAX_TEXT_FIELD_CHARS, "uncertainties.detail")?;
     }
@@ -834,7 +904,7 @@ fn validate_workloads_and_markers(report: &IncidentReport) -> Result<(), ReportE
             )));
         }
         if wl.application.is_empty()
-            || wl.application.len() > 64
+            || wl.application.chars().count() > 64
             || wl.application.contains(['/', '\\'])
             || wl.application.chars().any(char::is_whitespace)
             || contains_private_or_cmdline_token(&wl.application)
@@ -917,20 +987,6 @@ fn is_prefixed_numeric_alias(val: &str, prefix: &str) -> bool {
         return false;
     };
     !num.is_empty() && num.len() <= 8 && num.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn validate_code_field(val: &str, field: &'static str) -> Result<(), ReportError> {
-    if val.is_empty()
-        || val.len() > 64
-        || !val
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err(ReportError::InvalidData(format!(
-            "{field} contains invalid characters"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_safe_text(val: &str, max_chars: usize, field: &'static str) -> Result<(), ReportError> {

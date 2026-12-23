@@ -103,6 +103,8 @@ pub fn run_report_export(
             baseline_ms: args.baseline_ms,
             source_kind: collected.source_kind,
             history_capacity_frames: collected.capacity_hint,
+            source_history_capacity_frames: collected.source_capacity_hint,
+            advertised_cadence_ms: collected.cadence_hint,
             replay_hint: None,
         },
     )?;
@@ -193,17 +195,18 @@ fn append_bounded_marker_line(path: &Path, line: &str) -> Result<(), Box<dyn std
             .metadata()
             .map_err(|_| "unable to inspect task marker file permissions")?;
         let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if mode != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(
-                    |_| "refusing to append task marker: unable to enforce owner-only permissions",
+                    |_| "refusing to append task marker: unable to enforce exact 0600 permissions",
                 )?;
             let verified = file
                 .metadata()
                 .map_err(|_| "unable to verify hardened task marker permissions")?;
-            if (verified.permissions().mode() & 0o077) != 0 {
+            if (verified.permissions().mode() & 0o777) != 0o600 {
                 return Err(
-                    "refusing to append task marker to a file readable by other users".into(),
+                    "refusing to append task marker unless file permissions are exactly 0600"
+                        .into(),
                 );
             }
         }
@@ -260,6 +263,8 @@ struct CollectedReportInput {
     snapshots: Vec<SystemSnapshot>,
     source_kind: ReplaySourceKind,
     capacity_hint: usize,
+    source_capacity_hint: Option<usize>,
+    cadence_hint: Option<u64>,
 }
 
 fn collect_report_snapshots(
@@ -273,6 +278,8 @@ fn collect_report_snapshots(
             snapshots: history,
             source_kind: ReplaySourceKind::DemoSimulation,
             capacity_hint: frames,
+            source_capacity_hint: None,
+            cadence_hint: Some(1_000),
         });
     }
 
@@ -287,6 +294,8 @@ fn collect_report_snapshots(
             snapshots: batch.frames,
             source_kind: ReplaySourceKind::LiveDaemon,
             capacity_hint: batch.history_capacity,
+            source_capacity_hint: Some(batch.history_capacity),
+            cadence_hint: Some(batch.tick_ms),
         });
     }
 
@@ -305,6 +314,8 @@ fn collect_report_snapshots(
             snapshots: batch.frames,
             source_kind: ReplaySourceKind::LiveDaemon,
             capacity_hint: batch.history_capacity,
+            source_capacity_hint: Some(batch.history_capacity),
+            cadence_hint: Some(batch.tick_ms),
         });
     }
 
@@ -324,6 +335,8 @@ fn collect_report_snapshots(
         snapshots: vec![first, second],
         source_kind: ReplaySourceKind::LocalCollector,
         capacity_hint: 2,
+        source_capacity_hint: None,
+        cadence_hint: None,
     })
 }
 

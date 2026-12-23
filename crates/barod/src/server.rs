@@ -128,6 +128,10 @@ impl DaemonServer {
     ) -> Result<Self, CollectError> {
         let mut history = HistoryStore::new(config.history_capacity);
         let host_id = if config.preseed.is_empty() {
+            if collector.needs_priming() {
+                let _ = collector.collect()?;
+                thread::sleep(Duration::from_millis(100));
+            }
             let first = collector.collect()?;
             let id = first.host.id.clone();
             history.push(first);

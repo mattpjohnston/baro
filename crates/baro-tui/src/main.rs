@@ -319,12 +319,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if cli.demo_scenario.is_some() && !cli.demo && !cli.demo_multi_host {
+        return Err("--demo-scenario requires --demo".into());
+    }
+
     let palette = load_palette(&cli)?;
 
     if let Some(report_path) = &cli.open_report {
         let report = load_incident_report_file(report_path)?;
         let mut state = AppState::with_palette(palette);
-        state.open_offline_viewer(report);
+        state.open_offline_viewer(report, Some(report_path.clone()));
         return run_tui_offline_report(state);
     }
 
@@ -340,10 +344,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let snap = fetch_latest_snapshot(&endpoints)?;
         emit_once(&snap, cli.json)?;
         return Ok(());
-    }
-
-    if cli.demo_scenario.is_some() && !cli.demo && !cli.demo_multi_host {
-        return Err("--demo-scenario requires --demo".into());
     }
 
     if cli.demo {

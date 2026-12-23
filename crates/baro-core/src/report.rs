@@ -493,6 +493,8 @@ pub struct ReplayProvenance {
     pub baro_version: String,
     pub cadence_ms: Option<u64>,
     pub history_capacity_frames: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_history_capacity_frames: Option<usize>,
     pub history_retained_frames: usize,
     pub replay_hint: String,
 }
@@ -547,6 +549,10 @@ pub struct TaskMarkersSection {
     pub rejected_malformed_count: usize,
     pub dropped_flood_count: usize,
     pub truncated_count: usize,
+    #[serde(default)]
+    pub evicted_count: usize,
+    #[serde(default)]
+    pub stale_source: bool,
 }
 
 /// Options controlling incident report generation from retained snapshots.
@@ -560,6 +566,8 @@ pub struct ReportBuildOptions {
     pub baseline_ms: Option<u64>,
     pub source_kind: ReplaySourceKind,
     pub history_capacity_frames: usize,
+    pub source_history_capacity_frames: Option<usize>,
+    pub advertised_cadence_ms: Option<u64>,
     pub replay_hint: Option<String>,
 }
 
@@ -574,6 +582,8 @@ impl Default for ReportBuildOptions {
             baseline_ms: None,
             source_kind: ReplaySourceKind::LocalCollector,
             history_capacity_frames: 0,
+            source_history_capacity_frames: None,
+            advertised_cadence_ms: None,
             replay_hint: None,
         }
     }
@@ -630,38 +640,31 @@ impl IncidentReport {
         markers: Option<&TaskMarkerStore>,
         options: ReportBuildOptions,
     ) -> Result<Self, ReportError> {
-        if let (Some(from), Some(to)) = (options.from_ms, options.to_ms)
-            && from > to
-        {
-            return Err(ReportError::InvalidRange {
-                from_ms: from,
-                to_ms: to,
-            });
-        }
-        if let (Some(from), Some(target)) = (options.from_ms, options.target_ms)
-            && target < from
-        {
-            return Err(ReportError::InvalidRange {
-                from_ms: from,
-                to_ms: target,
-            });
-        }
-        if let (Some(to), Some(target)) = (options.to_ms, options.target_ms)
-            && target > to
-        {
-            return Err(ReportError::InvalidRange {
-                from_ms: target,
-                to_ms: to,
-            });
-        }
+        validate_requested_bounds(options.from_ms, options.to_ms, options.target_ms)?;
 
         let mut ordered: Vec<&SystemSnapshot> = snapshots.iter().collect();
         ordered.sort_by_key(|s| s.timestamp_ms);
 
+        // Simulated snapshots (including `barod --demo`) always disclose demo provenance.
+        let mut options = options;
+        if ordered
+            .iter()
+            .any(|s| s.host.hardware_summary.ends_with("(simulated)"))
+        {
+            options.source_kind = ReplaySourceKind::DemoSimulation;
+        }
+
         let retained_earliest_ms = ordered.first().map(|s| s.timestamp_ms);
         let retained_latest_ms = ordered.last().map(|s| s.timestamp_ms);
-        let cadence_ms = estimate_cadence_ms(&ordered);
-        let history_capacity = options.history_capacity_frames.max(ordered.len());
+        let cadence_ms = options
+            .advertised_cadence_ms
+            .filter(|&ms| ms > 0)
+            .or_else(|| estimate_cadence_ms(&ordered));
+        let history_capacity = if options.history_capacity_frames > 0 {
+            options.history_capacity_frames
+        } else {
+            ordered.len()
+        };
 
         let requested_range = RequestedRange {
             from_ms: options.from_ms,
@@ -780,9 +783,14 @@ impl IncidentReport {
         self.write_summary_deltas(&mut out);
         self.write_summary_workloads(&mut out);
         self.write_summary_notes_and_markers(&mut out);
+        let src_cap_note = self
+            .provenance
+            .source_history_capacity_frames
+            .filter(|&cap| cap != self.provenance.history_capacity_frames)
+            .map_or_else(String::new, |cap| format!("  source_cap={cap}"));
         let _ = writeln!(
             out,
-            "\nReplay provenance: offline={}  retained={}/{} frames  hint={}",
+            "\nReplay provenance: offline={}  retained={}/{} frames{src_cap_note}  hint={}",
             self.provenance.reproducible_offline,
             self.provenance.history_retained_frames,
             self.provenance.history_capacity_frames,
@@ -928,9 +936,19 @@ impl IncidentReport {
             } else {
                 String::new()
             };
+            let evict_note = if self.task_markers.evicted_count > 0 {
+                format!(", {} evicted", self.task_markers.evicted_count)
+            } else {
+                String::new()
+            };
+            let stale_note = if self.task_markers.stale_source {
+                ", stale source"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "\nTask markers ({} shown{trunc_note}, {} text omitted, {} malformed rejected, {} flood dropped):",
+                "\nTask markers ({} shown{trunc_note}{evict_note}{stale_note}, {} text omitted, {} malformed rejected, {} flood dropped):",
                 self.task_markers.markers.len(),
                 self.task_markers.omitted_text_count,
                 self.task_markers.rejected_malformed_count,
@@ -994,12 +1012,20 @@ pub fn save_incident_report_file(
     Ok(payload.len().saturating_add(1))
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Atomically exports a redacted incident report into `dir` under a unique neutral filename
-/// without ever overwriting an existing saved report.
+/// without ever overwriting an existing saved report or exposing partial JSON on interruption.
 ///
 /// # Errors
-/// Returns [`ReportError`] if validation fails, `dir` is unsafe, no unique suffix is available,
-/// or file I/O fails.
+/// Returns [`ReportError`] if validation fails, `dir` is unsafe, the filesystem lacks atomic
+/// no-replace link support, no unique suffix is available, or file I/O fails.
 pub fn save_incident_report_unique_in_dir(
     dir: &Path,
     report: &IncidentReport,
@@ -1012,7 +1038,7 @@ pub fn save_incident_report_unique_in_dir(
             "report export directory must be a non-symlink directory",
         )));
     }
-    let tmp_path = write_private_temp_report(dir, &payload)?;
+    let tmp_guard = TempFileGuard(write_private_temp_report(dir, &payload)?);
     let bytes = payload.len().saturating_add(1);
     let stamp = report
         .observed_range
@@ -1027,21 +1053,17 @@ pub fn save_incident_report_unique_in_dir(
         } else {
             dir.join(format!("{base}-{suffix}.json"))
         };
-        match fs::hard_link(&tmp_path, &candidate) {
+        match fs::hard_link(&tmp_guard.0, &candidate) {
             Ok(()) => {
-                let _ = fs::remove_file(&tmp_path);
                 return Ok((candidate, bytes));
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) if err.kind() == ErrorKind::Unsupported => {
-                // Fallback for filesystems without hard links (e.g. FAT/exFAT): still strictly no-replace.
-                if write_new_exclusive_file(&candidate, &payload)? {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Ok((candidate, bytes));
-                }
+                return Err(ReportError::Io(String::from(
+                    "filesystem does not support atomic no-replace report export",
+                )));
             }
             Err(_) => {
-                let _ = fs::remove_file(&tmp_path);
                 return Err(ReportError::Io(String::from(
                     "unable to publish unique local incident report",
                 )));
@@ -1049,7 +1071,6 @@ pub fn save_incident_report_unique_in_dir(
         }
     }
 
-    let _ = fs::remove_file(&tmp_path);
     Err(ReportError::Io(String::from(
         "unable to allocate unique incident report filename after 999 collisions",
     )))
@@ -1219,6 +1240,38 @@ pub fn find_latest_report_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, _, path)| path)
 }
 
+fn validate_requested_bounds(
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    target_ms: Option<u64>,
+) -> Result<(), ReportError> {
+    if let (Some(from), Some(to)) = (from_ms, to_ms)
+        && from > to
+    {
+        return Err(ReportError::InvalidRange {
+            from_ms: from,
+            to_ms: to,
+        });
+    }
+    if let (Some(from), Some(target)) = (from_ms, target_ms)
+        && target < from
+    {
+        return Err(ReportError::InvalidRange {
+            from_ms: from,
+            to_ms: target,
+        });
+    }
+    if let (Some(to), Some(target)) = (to_ms, target_ms)
+        && target > to
+    {
+        return Err(ReportError::InvalidRange {
+            from_ms: target,
+            to_ms: to,
+        });
+    }
+    Ok(())
+}
+
 fn build_empty_report(
     options: ReportBuildOptions,
     requested_range: RequestedRange,
@@ -1286,8 +1339,9 @@ fn build_empty_report(
             source_kind: options.source_kind,
             reproducible_offline: true,
             baro_version: String::from(BARO_VERSION),
-            cadence_ms: None,
+            cadence_ms: options.advertised_cadence_ms.filter(|&ms| ms > 0),
             history_capacity_frames: history_capacity,
+            source_history_capacity_frames: options.source_history_capacity_frames,
             history_retained_frames: 0,
             replay_hint: sanitize_inline_text(
                 options
@@ -1391,6 +1445,7 @@ fn build_expired_window_report(
             baro_version: String::from(BARO_VERSION),
             cadence_ms,
             history_capacity_frames: history_capacity,
+            source_history_capacity_frames: options.source_history_capacity_frames,
             history_retained_frames: ordered.len(),
             replay_hint: sanitize_inline_text(
                 options
@@ -2329,13 +2384,31 @@ fn build_coverage(
     window_indices: &[usize],
     target_snap: &SystemSnapshot,
     cadence_ms: Option<u64>,
-    expired_before_retention: bool,
-    missing_after_retention: bool,
+    req_bounds: (u64, u64),
+    retention_flags: (bool, bool),
 ) -> HistoryCoverage {
+    let (req_from, req_to) = req_bounds;
+    let (expired_before_retention, missing_after_retention) = retention_flags;
     let mut compacted_frame_count = 0_usize;
     let mut total_omitted_processes = 0_u64;
     let mut sampling_gaps = Vec::new();
     let gap_threshold = cadence_ms.unwrap_or(1_000).saturating_mul(3).max(5_000);
+
+    // Check leading boundary outage intersecting the requested interval `[req_from, req_to]`.
+    if let Some(&first_idx) = window_indices.first()
+        && first_idx > 0
+        && let (Some(prev), Some(first)) = (ordered.get(first_idx - 1), ordered.get(first_idx))
+        && first.timestamp_ms > req_from
+    {
+        let delta = first.timestamp_ms.saturating_sub(prev.timestamp_ms);
+        if delta > gap_threshold && sampling_gaps.len() < MAX_REPORT_GAPS {
+            sampling_gaps.push(SamplingGap {
+                from_ms: prev.timestamp_ms,
+                to_ms: first.timestamp_ms,
+                gap_ms: delta,
+            });
+        }
+    }
 
     let mut prev_ts: Option<u64> = None;
     for &idx in window_indices {
@@ -2360,20 +2433,23 @@ fn build_coverage(
         prev_ts = Some(snap.timestamp_ms);
     }
 
-    let expected_sample_count = match (
-        window_indices.first().and_then(|&i| ordered.get(i)),
-        window_indices.last().and_then(|&i| ordered.get(i)),
-        cadence_ms,
-    ) {
-        (Some(first), Some(last), Some(step)) if step > 0 => {
-            let span = last.timestamp_ms.saturating_sub(first.timestamp_ms);
-            usize::try_from(span / step)
-                .unwrap_or(window_indices.len())
-                .saturating_add(1)
+    // Check trailing boundary outage intersecting `[req_from, req_to]`.
+    if let Some(&last_idx) = window_indices.last()
+        && let (Some(last), Some(next)) = (ordered.get(last_idx), ordered.get(last_idx + 1))
+        && last.timestamp_ms < req_to
+    {
+        let delta = next.timestamp_ms.saturating_sub(last.timestamp_ms);
+        if delta > gap_threshold && sampling_gaps.len() < MAX_REPORT_GAPS {
+            sampling_gaps.push(SamplingGap {
+                from_ms: last.timestamp_ms,
+                to_ms: next.timestamp_ms,
+                gap_ms: delta,
+            });
         }
-        _ => window_indices.len(),
-    };
+    }
 
+    let expected_sample_count =
+        compute_expected_sample_count(ordered, window_indices, req_bounds, cadence_ms);
     let unavailable_sensors = collect_unavailable_sensors(target_snap);
 
     let status = if expired_before_retention {
@@ -2397,6 +2473,34 @@ fn build_coverage(
         sampling_gaps,
         unavailable_sensors,
     }
+}
+
+fn compute_expected_sample_count(
+    ordered: &[&SystemSnapshot],
+    window_indices: &[usize],
+    req_bounds: (u64, u64),
+    cadence_ms: Option<u64>,
+) -> usize {
+    let Some(step) = cadence_ms.filter(|&s| s > 0) else {
+        return window_indices.len();
+    };
+    let (Some(first), Some(last)) = (
+        window_indices.first().and_then(|&i| ordered.get(i)),
+        window_indices.last().and_then(|&i| ordered.get(i)),
+    ) else {
+        return window_indices.len();
+    };
+    let earliest = ordered
+        .first()
+        .map_or(first.timestamp_ms, |s| s.timestamp_ms);
+    let latest = ordered.last().map_or(last.timestamp_ms, |s| s.timestamp_ms);
+    let effective_start = req_bounds.0.max(earliest).min(first.timestamp_ms);
+    let effective_end = req_bounds.1.min(latest).max(last.timestamp_ms);
+    let span = effective_end.saturating_sub(effective_start);
+    usize::try_from(span / step)
+        .unwrap_or(window_indices.len())
+        .saturating_add(1)
+        .max(window_indices.len())
 }
 
 fn collect_unavailable_sensors(target_snap: &SystemSnapshot) -> Vec<String> {
@@ -2688,9 +2792,13 @@ fn build_redacted_markers(
         });
     }
 
+    let evicted_count = store.evicted_total();
+    let stale_source = store.is_attached_file_stale();
     let present = !markers.is_empty()
         || store.rejected_malformed_total() > 0
-        || store.dropped_flood_total() > 0;
+        || store.dropped_flood_total() > 0
+        || evicted_count > 0
+        || stale_source;
     TaskMarkersSection {
         present,
         markers,
@@ -2698,6 +2806,8 @@ fn build_redacted_markers(
         rejected_malformed_count: store.rejected_malformed_total(),
         dropped_flood_count: store.dropped_flood_total(),
         truncated_count,
+        evicted_count,
+        stale_source,
     }
 }
 
@@ -2776,11 +2886,17 @@ fn contains_forbidden_token(haystack: &str, needle: &str) -> bool {
     if ned.len() >= 4 {
         return hay.contains(&ned);
     }
-    if ned.len() == 1 {
-        return hay == ned;
+    let bytes = hay.as_bytes();
+    for (idx, _) in hay.match_indices(&ned) {
+        let left_ok = idx == 0 || !bytes.get(idx - 1).is_some_and(u8::is_ascii_alphanumeric);
+        let right_idx = idx.saturating_add(ned.len());
+        let right_ok = right_idx >= bytes.len()
+            || !bytes.get(right_idx).is_some_and(u8::is_ascii_alphanumeric);
+        if left_ok && right_ok {
+            return true;
+        }
     }
-    hay.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok == ned)
+    false
 }
 
 fn redact_marker_producer(
@@ -2924,12 +3040,14 @@ fn detect_contradictions(
 fn collect_uncertainties(
     coverage: &HistoryCoverage,
     baseline: &BaselineSelection,
-    baseline_compacted: bool,
-    target_compacted: bool,
+    compaction_flags: (bool, bool),
     task_markers: &TaskMarkersSection,
     pinned_baseline_ms: Option<u64>,
-    retained_earliest_ms: u64,
+    retained_bounds: (u64, u64),
+    requested_to_ms: Option<u64>,
 ) -> Vec<UncertaintyNote> {
+    let (baseline_compacted, target_compacted) = compaction_flags;
+    let (retained_earliest_ms, retained_latest_ms) = retained_bounds;
     let mut out = Vec::new();
 
     if coverage.expired_before_retention {
@@ -2938,6 +3056,16 @@ fn collect_uncertainties(
             summary: String::from("Part of requested history expired before retention"),
             detail: format!(
                 "Ring buffer begins at {retained_earliest_ms} ms; earlier samples were already evicted."
+            ),
+        });
+    }
+    if coverage.missing_after_retention {
+        let req_end = requested_to_ms.unwrap_or(retained_latest_ms);
+        out.push(UncertaintyNote {
+            code: String::from("partial_missing_after_retention"),
+            summary: String::from("Requested range extends past latest retained sample"),
+            detail: format!(
+                "Requested range ended at {req_end} ms, while retained history stops at {retained_latest_ms} ms."
             ),
         });
     }
@@ -3038,6 +3166,25 @@ fn append_marker_uncertainties(task_markers: &TaskMarkersSection, out: &mut Vec<
             ),
         });
     }
+    if task_markers.evicted_count > 0 {
+        out.push(UncertaintyNote {
+            code: String::from("task_markers_evicted"),
+            summary: String::from("Older low-priority task markers were evicted before export"),
+            detail: format!(
+                "{} earlier task marker(s) were evicted by bounded retention limits while prioritizing failure boundaries.",
+                task_markers.evicted_count
+            ),
+        });
+    }
+    if task_markers.stale_source {
+        out.push(UncertaintyNote {
+            code: String::from("task_markers_stale_source"),
+            summary: String::from("Attached task marker file failed its latest refresh"),
+            detail: String::from(
+                "The attached local marker file became missing, unsafe, or exceeded 256 KiB; shown markers may be stale.",
+            ),
+        });
+    }
 }
 
 fn assemble_populated_report(
@@ -3092,8 +3239,8 @@ fn assemble_populated_report(
         window_indices,
         sensor_ref_snap,
         cadence_ms,
-        expired_before_retention,
-        missing_after_retention,
+        (req_from, req_to),
+        (expired_before_retention, missing_after_retention),
     );
     let timeline = build_redacted_timeline(ordered, window_indices, target_global_idx, cadence_ms);
     let target_ts_ms = target_global_idx
@@ -3117,14 +3264,15 @@ fn assemble_populated_report(
         &mut redacted_items_count,
     );
 
+    let latest = retained_latest_ms.unwrap_or(earliest);
     let mut uncertainties = collect_uncertainties(
         &coverage,
         &comparison.baseline,
-        comparison.baseline_compacted,
-        comparison.target_compacted,
+        (comparison.baseline_compacted, comparison.target_compacted),
         &task_markers,
         options.baseline_ms,
-        earliest,
+        (earliest, latest),
+        options.to_ms.or(options.target_ms),
     );
     if let Some(note) = missing_target_note {
         uncertainties.push(note);
@@ -3320,6 +3468,7 @@ fn build_provenance(
         baro_version: String::from(BARO_VERSION),
         cadence_ms,
         history_capacity_frames,
+        source_history_capacity_frames: options.source_history_capacity_frames,
         history_retained_frames,
         replay_hint: sanitize_inline_text(hint, 128),
     }
