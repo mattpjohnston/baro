@@ -3,10 +3,21 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -19,6 +30,9 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          key: ci-linux
       - name: Install Linux GUI build dependencies
         run: |
           sudo apt-get update
@@ -28,8 +42,100 @@ jobs:
       - name: Run full verification gate
         run: ./scripts/check
 
+  changes:
+    name: Detect platform-sensitive changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      gui: ${{ steps.filter.outputs.gui }}
+      arch: ${{ steps.filter.outputs.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Classify changed paths
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if ! git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            {
+              echo "rust=true"
+              echo "gui=true"
+              echo "arch=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --no-renames --name-only FETCH_HEAD HEAD || true)"
+          if [ -z "$changed" ]; then
+            {
+              echo "rust=true"
+              echo "gui=true"
+              echo "arch=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          rust=false
+          gui=false
+          arch=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-mem|scripts/check)
+                ;;
+              scripts/check-arch|scripts/check-arch-dup-baseline.json|scripts/test-check-arch|tests/test_check_arch.py)
+                arch=true
+                ;;
+              crates/baro-collectors/*|crates/barod/*|crates/baro-tui/*)
+                rust=true
+                ;;
+              .github/workflows/ci.yml)
+                rust=true
+                gui=true
+                arch=true
+                ;;
+              *)
+                rust=true
+                gui=true
+                ;;
+            esac
+          done <<< "$changed"
+          {
+            echo "rust=$rust"
+            echo "gui=$gui"
+            echo "arch=$arch"
+          } >> "$GITHUB_OUTPUT"
+
+  macos-arch-check:
+    name: Architecture boundaries (macos-latest)
+    needs: [changes]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.rust == 'false' &&
+      needs.changes.outputs.arch == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Check architecture boundaries on macOS
+        run: ./scripts/check-arch
+
   cross-platform-check:
     name: Cross-platform check (${{ matrix.os }})
+    needs: [changes]
+    if: >-
+      !cancelled() && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.rust == 'true'
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -40,15 +146,56 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          key: cross-${{ matrix.os }}
       - name: Check architecture boundaries on macOS
-        if: matrix.os == 'macos-latest'
+        if: >-
+          matrix.os == 'macos-latest' && (
+            github.event_name != 'pull_request' ||
+            needs.changes.result != 'success' ||
+            needs.changes.outputs.arch == 'true'
+          )
         run: ./scripts/check-arch
       - name: Check workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check precompiled Metal shaders (AOT Xcode build)
         if: matrix.os == 'macos-latest'
         run: cargo check -p baro-gui --no-default-features --locked
-      - name: Run workspace tests
+      - name: Run platform-native tests (PR)
+        if: github.event_name == 'pull_request'
+        run: cargo test -p baro-collectors -p barod --locked
+      - name: Run native GUI tests (PR)
+        if: >-
+          github.event_name == 'pull_request' && (
+            needs.changes.result != 'success' ||
+            needs.changes.outputs.gui == 'true'
+          )
+        run: cargo test -p baro-gui --test gui_state --test gui_interactive --locked
+      - name: Run workspace tests (mainline)
+        if: github.event_name != 'pull_request'
         run: cargo test --workspace --locked
+
+  release-build:
+    name: Release build (Linux)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-release
+          key: release-linux
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
+      - name: Build release workspace
+        run: cargo build --workspace --release --locked

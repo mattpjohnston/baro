@@ -1208,6 +1208,22 @@ pub enum PeerUpdate {
     },
 }
 
+/// Timeout configuration for [`MultiHostManager`] peer streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagerConfig {
+    pub handshake_timeout: Duration,
+    pub stream_read_timeout: Duration,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            stream_read_timeout: STREAM_READ_TIMEOUT,
+        }
+    }
+}
+
 /// Background multi-host worker supervisor funneling delta streams into one non-blocking channel.
 #[derive(Debug)]
 pub struct MultiHostManager {
@@ -1218,9 +1234,15 @@ pub struct MultiHostManager {
 }
 
 impl MultiHostManager {
-    /// Launches one background worker thread per host in `specs`.
+    /// Launches one background worker thread per host in `specs` using default timeouts.
     #[must_use]
     pub fn start(specs: Vec<PeerSpec>) -> Self {
+        Self::start_with_config(specs, ManagerConfig::default())
+    }
+
+    /// Launches one background worker thread per host in `specs` with custom [`ManagerConfig`].
+    #[must_use]
+    pub fn start_with_config(specs: Vec<PeerSpec>, config: ManagerConfig) -> Self {
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let children: ChildRegistry = Arc::default();
@@ -1233,7 +1255,14 @@ impl MultiHostManager {
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("baro-peer-{host_idx}"))
                 .spawn(move || {
-                    run_peer_worker(host_idx, spec, &worker_tx, &worker_stop, &worker_children);
+                    run_peer_worker(
+                        host_idx,
+                        spec,
+                        &worker_tx,
+                        &worker_stop,
+                        &worker_children,
+                        config,
+                    );
                 })
             {
                 handles.push(handle);
@@ -1290,6 +1319,7 @@ fn run_peer_worker(
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
     children: &ChildRegistry,
+    config: ManagerConfig,
 ) {
     match spec {
         PeerSpec::DemoSimulated {
@@ -1313,7 +1343,7 @@ fn run_peer_worker(
             label: _,
             endpoints,
         } => {
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None);
+            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None, config);
         }
         PeerSpec::LocalDaemonOrFallback {
             label: _,
@@ -1331,7 +1361,15 @@ fn run_peer_worker(
                 endpoints.push(tcp_ep);
             }
             let _ = ensure_local_daemon(&socket_path, autostart);
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, Some(tick_ms));
+            run_remote_worker(
+                host_idx,
+                &endpoints,
+                tx,
+                shutdown,
+                children,
+                Some(tick_ms),
+                config,
+            );
         }
     }
 }
@@ -1457,6 +1495,7 @@ struct StreamCtx<'a> {
     tx: &'a mpsc::Sender<PeerUpdate>,
     shutdown: &'a AtomicBool,
     is_local: bool,
+    handshake_timeout: Duration,
 }
 
 fn run_remote_worker(
@@ -1466,15 +1505,23 @@ fn run_remote_worker(
     shutdown: &AtomicBool,
     children: &ChildRegistry,
     local_fallback_tick_ms: Option<u64>,
+    config: ManagerConfig,
 ) {
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
     let mut ever_connected = false;
+    let handshake_timeout = config.handshake_timeout.max(Duration::from_millis(50));
+    let stream_read_timeout = config
+        .stream_read_timeout
+        .min(STREAM_READ_TIMEOUT)
+        .min(handshake_timeout)
+        .max(Duration::from_millis(10));
     let ctx = StreamCtx {
         host_idx,
         tx,
         shutdown,
         is_local: local_fallback_tick_ms.is_some(),
+        handshake_timeout,
     };
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1493,8 +1540,14 @@ fn run_remote_worker(
                     continue;
                 }
             };
-            let _ = stream.set_read_timeout(Some(STREAM_READ_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+            if let Err(err) = stream.set_read_timeout(Some(stream_read_timeout)) {
+                last_err = format!("{ep}: {err}");
+                continue;
+            }
+            if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
+                last_err = format!("{ep}: {err}");
+                continue;
+            }
 
             match stream_endpoint(
                 &ctx,
@@ -1562,7 +1615,7 @@ fn stream_endpoint(
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
-    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown) {
+    let tick_ms = match read_hello_with_timeout(stream, ctx.shutdown, ctx.handshake_timeout) {
         Ok(ms) => ms,
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
@@ -1707,8 +1760,9 @@ fn stream_live_ticks(
 fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
+    handshake_timeout: Duration,
 ) -> Result<u64, CollectError> {
-    let deadline = Instant::now().checked_add(HANDSHAKE_TIMEOUT);
+    let deadline = Instant::now().checked_add(handshake_timeout);
     let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };
@@ -1730,8 +1784,33 @@ fn read_hello_with_timeout(
     }
 }
 
-fn read_msg_with_deadline(
-    stream: &mut BarodStream,
+struct DeadlineReader<'a, R> {
+    inner: &'a mut R,
+    shutdown: &'a AtomicBool,
+    deadline: Option<Instant>,
+}
+
+impl<R: Read> Read for DeadlineReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::TimedOut, "shutting down"));
+        }
+        if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(io::Error::other("timed out waiting for peer response"));
+        }
+        let n = self.inner.read(buf)?;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::TimedOut, "shutting down"));
+        }
+        if self.deadline.is_some_and(|dl| Instant::now() > dl) {
+            return Err(io::Error::other("timed out waiting for peer response"));
+        }
+        Ok(n)
+    }
+}
+
+fn read_msg_with_deadline<R: Read>(
+    stream: &mut R,
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<Option<ServerMessage>, CollectError> {
@@ -1748,9 +1827,27 @@ fn read_msg_with_deadline(
             }
             None => MID_FRAME_TIMEOUT,
         };
-        match read_frame_bounded::<_, ServerMessage>(stream, mid_timeout, Some(shutdown)) {
-            Ok(msg) => return Ok(msg),
+        let mut reader = DeadlineReader {
+            inner: stream,
+            shutdown,
+            deadline,
+        };
+        match read_frame_bounded::<_, ServerMessage>(&mut reader, mid_timeout, Some(shutdown)) {
+            Ok(msg) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if deadline.is_some_and(|dl| Instant::now() > dl) {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+                return Ok(msg);
+            }
             Err(ProtocolError::TimedOut) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
                 if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(CollectError::Io(String::from(
                         "timed out waiting for peer response",
@@ -1785,6 +1882,134 @@ mod tests {
         let max_timeout = live_idle_timeout_for(u64::MAX);
         assert_eq!(max_timeout, Duration::from_secs(300));
         assert!(Instant::now().checked_add(max_timeout).is_some());
+    }
+
+    struct TrickleReader<'a> {
+        wire: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+        delay_before_second_chunk: Duration,
+        reads: usize,
+        trigger_shutdown_on_read: Option<(usize, &'a AtomicBool)>,
+    }
+
+    impl Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if let Some((target_read, flag)) = self.trigger_shutdown_on_read
+                && self.reads == target_read
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if self.reads >= 2 && !self.delay_before_second_chunk.is_zero() {
+                thread::sleep(self.delay_before_second_chunk);
+            }
+            let Some(rem) = self.wire.get(self.pos..) else {
+                return Ok(0);
+            };
+            if rem.is_empty() {
+                return Ok(0);
+            }
+            let n = rem.len().min(self.chunk_size).min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), rem.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_msg_with_deadline_aborts_trickling_late_completion_and_shutdown() {
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                host_id: HostId::new("slow-peer").expect("id"),
+                history_len: 0,
+                history_capacity: 10,
+                tick_ms: 1_000,
+            },
+        )
+        .expect("encode hello");
+        assert!(wire.len() > 10);
+
+        // 1. Read #1 supplies the complete 4-byte header; read #2 completes the entire payload
+        //    after the deadline. Post-read enforcement must reject the late completed frame.
+        let mut late_split = TrickleReader {
+            wire: wire.clone(),
+            pos: 0,
+            chunk_size: wire.len(),
+            delay_before_second_chunk: Duration::from_millis(60),
+            reads: 0,
+            trigger_shutdown_on_read: None,
+        };
+        let split_res = read_msg_with_deadline(
+            &mut late_split,
+            &AtomicBool::new(false),
+            Instant::now().checked_add(Duration::from_millis(25)),
+        );
+        assert!(
+            matches!(split_res, Err(CollectError::Io(_))),
+            "expected deadline error on late completed Hello, got {split_res:?}"
+        );
+        assert_eq!(
+            late_split.pos,
+            late_split.wire.len(),
+            "late-completion test must exercise full payload arrival past deadline"
+        );
+
+        // 2. A byte-by-byte trickle aborts mid-frame before consuming the full wire payload.
+        let mut trickle = TrickleReader {
+            wire: wire.clone(),
+            pos: 0,
+            chunk_size: 1,
+            delay_before_second_chunk: Duration::from_millis(20),
+            reads: 0,
+            trigger_shutdown_on_read: None,
+        };
+        let trickle_res = read_msg_with_deadline(
+            &mut trickle,
+            &AtomicBool::new(false),
+            Instant::now().checked_add(Duration::from_millis(50)),
+        );
+        assert!(
+            matches!(trickle_res, Err(CollectError::Io(_))),
+            "expected deadline error on slow trickle, got {trickle_res:?}"
+        );
+        assert!(
+            trickle.pos < trickle.wire.len(),
+            "trickle reader should abort before reading entire {} byte frame (read {})",
+            trickle.wire.len(),
+            trickle.pos
+        );
+
+        // 3. Shutdown during continuous partial reads aborts cleanly before consuming the frame.
+        let shutdown = AtomicBool::new(false);
+        let mut shutting_down = TrickleReader {
+            wire,
+            pos: 0,
+            chunk_size: 1,
+            delay_before_second_chunk: Duration::ZERO,
+            reads: 0,
+            trigger_shutdown_on_read: Some((3, &shutdown)),
+        };
+        let shutdown_res = read_msg_with_deadline(
+            &mut shutting_down,
+            &shutdown,
+            Instant::now().checked_add(Duration::from_secs(10)),
+        );
+        assert!(
+            matches!(shutdown_res, Ok(None)),
+            "expected clean Ok(None) on shutdown during partial reads, got {shutdown_res:?}"
+        );
+        assert!(
+            shutting_down.pos < shutting_down.wire.len(),
+            "shutdown should stop partial reads before consuming entire {} byte frame (read {})",
+            shutting_down.wire.len(),
+            shutting_down.pos
+        );
     }
 
     #[cfg(unix)]
@@ -1852,14 +2077,14 @@ mod tests {
             SshStream::new(slot, stdin, stdout).expect("create ssh stream wrapper"),
         );
         ssh_stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(Duration::from_millis(30)))
             .expect("set read timeout");
 
         let t0 = Instant::now();
         let res = read_msg_with_deadline(
             &mut ssh_stream,
             &AtomicBool::new(false),
-            Instant::now().checked_add(Duration::from_millis(350)),
+            Instant::now().checked_add(Duration::from_millis(110)),
         );
         let elapsed = t0.elapsed();
         assert!(
@@ -1867,7 +2092,11 @@ mod tests {
             "expected Io timeout error, got {res:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(1_500),
+            elapsed >= Duration::from_millis(90),
+            "SSH deadline returned prematurely on first read timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
             "timed out SSH deadline took too long: {elapsed:?}"
         );
         drop(ssh_stream);

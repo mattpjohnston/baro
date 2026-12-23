@@ -31,9 +31,9 @@ for bin in "${REQUIRED_BINS[@]}"; do
 done
 
 if [[ "$MODE" == "full" ]]; then
-echo "check-arch: verifying workspace lint inheritance and dependency boundaries..."
+echo "check-arch: verifying workspace lint inheritance and Rust source boundaries..."
 python3 - <<'PY'
-import glob, json, os, re, subprocess, sys, tomllib
+import glob, os, re, sys, tomllib
 
 for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
     with open(manifest, 'rb') as f:
@@ -42,60 +42,11 @@ for manifest in sorted(glob.glob('crates/*/Cargo.toml')):
         print(f"check-arch: {manifest} must contain '[lints]' with 'workspace = true'", file=sys.stderr)
         sys.exit(1)
 
-meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
-meta = json.loads(meta_raw)
-by_id = {pkg['id']: pkg for pkg in meta['packages']}
-by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
-nodes = {node['id']: node for node in meta['resolve']['nodes']}
-
-def normal_transitive_deps(pkg_name: str) -> set[str]:
-    pkg = by_name[pkg_name]
-    seen_ids: set[str] = set()
-    stack = [pkg['id']]
-    while stack:
-        cur = stack.pop()
-        node = nodes.get(cur)
-        if not node:
-            continue
-        for dep in node.get('deps', []):
-            kinds = dep.get('dep_kinds', [])
-            if any(k.get('kind') is None for k in kinds):
-                dep_id = dep['pkg']
-                if dep_id not in seen_ids:
-                    seen_ids.add(dep_id)
-                    stack.append(dep_id)
-    return {by_id[i]['name'] for i in seen_ids if i in by_id}
-
-def normal_direct_deps(pkg_name: str) -> set[str]:
-    pkg = by_name[pkg_name]
-    return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
-
-transitive_forbidden = {
-    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
-    'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
-    'baro-tui': {'baro-gui', 'gpui'},
-    'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
-    'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
-}
-for pkg_name, forbidden in transitive_forbidden.items():
-    found = sorted(normal_transitive_deps(pkg_name) & forbidden)
-    if found:
-        print(f"check-arch: forbidden transitive dependency {found} in '{pkg_name}'", file=sys.stderr)
-        sys.exit(1)
-
-direct_forbidden = {
-    'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
-    'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
-}
-for pkg_name, forbidden in direct_forbidden.items():
-    found = sorted(normal_direct_deps(pkg_name) & forbidden)
-    if found:
-        print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
-        sys.exit(1)
-
 reason_re = re.compile(r'//\s*REASON\(\d{4}-\d{2}-\d{2}\):\s+\S')
 char_lit_re = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[nrt\\'\"0])|[^'\\\n])'")
 raw_str_re = re.compile(r'[bc]?r(#*)"')
+# Outside comments and literals, jump to the next possible delimiter or attribute.
+token_re = re.compile(r'//|/\*|#|"|' + char_lit_re.pattern + '|' + raw_str_re.pattern)
 
 def is_ident_start(ch: str) -> bool:
     return ch == '_' or ch.isidentifier()
@@ -270,6 +221,12 @@ def iter_rust_attributes(src: str):
             i += 1
             continue
 
+        token = token_re.search(src, i)
+        if token is None:
+            break
+        line += advance_lines(i, token.start())
+        i = token.start()
+        ch = src[i]
         if src.startswith('//', i):
             in_line_comment = True
             i += 2
@@ -305,8 +262,6 @@ def iter_rust_attributes(src: str):
                 line += advance_lines(i, k)
                 i = k
                 continue
-        if ch == '\n':
-            line += 1
         i += 1
 
 def is_lint_suppression(body: str) -> bool:
@@ -430,6 +385,14 @@ def strip_comments_and_strings(src: str):
                 line += 1
             i += 1
             continue
+        token = token_re.search(src, i)
+        if token is None:
+            out.append(src[i:])
+            break
+        out.append(src[i:token.start()])
+        line += src.count('\n', i, token.start())
+        i = token.start()
+        ch = src[i]
         if src.startswith('//', i):
             in_line = True
             comment_start = i
@@ -457,8 +420,6 @@ def strip_comments_and_strings(src: str):
             in_str = True
             i += 1
             continue
-        if ch == '\n':
-            line += 1
         out.append(ch)
         i += 1
 
@@ -498,7 +459,8 @@ for path in sorted(glob.glob('crates/**/*.rs', recursive=True)):
         src = f.read()
     lines = src.splitlines()
     stripped_src, comment_lines = strip_comments_and_strings(src)
-    non_attr_lines = strip_attributes_preserving_lines(stripped_src)
+    # Only FFI modules can attach a safety comment across intervening attributes.
+    non_attr_lines = strip_attributes_preserving_lines(stripped_src) if rel_path in ALLOWED_UNSAFE_FILES else []
     unsafe_attr_lines: list[int] = []
 
     for start_line, _end_line, body, _start_idx, _end_idx in iter_rust_attributes(src):
@@ -1979,6 +1941,62 @@ main()
 PY
 
 if [[ "$MODE" == "full" ]]; then
+python3 - <<'PY'
+import json, subprocess, sys
+
+# Full metadata can fetch packages for every platform on a cold checkout.
+print("check-arch: verifying dependency boundaries...", flush=True)
+meta_raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
+meta = json.loads(meta_raw)
+by_id = {pkg['id']: pkg for pkg in meta['packages']}
+by_name = {pkg['name']: pkg for pkg in meta['packages'] if pkg['id'] in meta['workspace_members']}
+nodes = {node['id']: node for node in meta['resolve']['nodes']}
+
+def normal_transitive_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    seen_ids: set[str] = set()
+    stack = [pkg['id']]
+    while stack:
+        cur = stack.pop()
+        node = nodes.get(cur)
+        if not node:
+            continue
+        for dep in node.get('deps', []):
+            kinds = dep.get('dep_kinds', [])
+            if any(k.get('kind') is None for k in kinds):
+                dep_id = dep['pkg']
+                if dep_id not in seen_ids:
+                    seen_ids.add(dep_id)
+                    stack.append(dep_id)
+    return {by_id[i]['name'] for i in seen_ids if i in by_id}
+
+def normal_direct_deps(pkg_name: str) -> set[str]:
+    pkg = by_name[pkg_name]
+    return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
+
+transitive_forbidden = {
+    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
+    'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
+    'baro-tui': {'baro-gui', 'gpui'},
+    'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
+    'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
+}
+for pkg_name, forbidden in transitive_forbidden.items():
+    found = sorted(normal_transitive_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden transitive dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+
+direct_forbidden = {
+    'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
+    'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
+}
+for pkg_name, forbidden in direct_forbidden.items():
+    found = sorted(normal_direct_deps(pkg_name) & forbidden)
+    if found:
+        print(f"check-arch: forbidden direct dependency {found} in '{pkg_name}'", file=sys.stderr)
+        sys.exit(1)
+PY
   "$ROOT/scripts/test-check-arch"
   echo "check-arch: OK"
 fi

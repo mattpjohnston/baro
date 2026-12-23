@@ -27,7 +27,8 @@ pub const DEFAULT_TCP_PORT: u16 = 47_621;
 
 const DEFAULT_MAX_TCP_CLIENTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 const MAX_UNIX_CLIENTS: usize = 32;
-const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(150);
+const MIN_CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(25);
 const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -293,9 +294,14 @@ pub fn default_tcp_addr() -> String {
     format!("127.0.0.1:{DEFAULT_TCP_PORT}")
 }
 
+fn client_read_timeout(idle_timeout: Duration) -> Duration {
+    CLIENT_SOCKET_READ_TIMEOUT.min(idle_timeout.max(MIN_CLIENT_READ_TIMEOUT))
+}
+
 fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
+    let tick_interval = Duration::from_millis(shared.tick_ms);
     while !shared.shutdown.load(Ordering::Acquire) {
-        sleep_interruptible(Duration::from_millis(shared.tick_ms), &shared.shutdown);
+        wait_tick_or_shutdown(shared, tick_interval);
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -309,6 +315,34 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
             guard.seq = guard.seq.saturating_add(1);
             drop(guard);
             shared.changed.notify_all();
+        }
+    }
+}
+
+fn wait_tick_or_shutdown(shared: &Arc<DaemonShared>, interval: Duration) {
+    let deadline = Instant::now().checked_add(interval);
+    let mut guard = match shared.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let wait_for = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                remaining
+            }
+            None => Duration::from_secs(60),
+        };
+        let (next_guard, wait_res) = match shared.changed.wait_timeout(guard, wait_for) {
+            Ok(pair) => pair,
+            Err(p) => p.into_inner(),
+        };
+        guard = next_guard;
+        if deadline.is_some() && wait_res.timed_out() {
+            break;
         }
     }
 }
@@ -359,7 +393,7 @@ fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
     };
     let _ = stream.set_nonblocking(false);
     let _ = writer.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(client_read_timeout(shared.client_idle_timeout)));
     let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
     let idle = Some(shared.client_idle_timeout);
     let _ = thread::Builder::new()
@@ -475,7 +509,7 @@ fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
     };
     let _ = stream.set_nonblocking(false);
     let _ = writer.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(CLIENT_SOCKET_READ_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(client_read_timeout(shared.client_idle_timeout)));
     let _ = writer.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
     let idle = Some(shared.client_idle_timeout);
     let _ = thread::Builder::new()
@@ -800,16 +834,6 @@ fn read_raw_frame<R: Read>(reader: &mut R) -> io::Result<Option<([u8; 4], Vec<u8
         }
     }
     Ok(Some((header, payload)))
-}
-
-fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {
-    let step = Duration::from_millis(50);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < duration && !shutdown.load(Ordering::Acquire) {
-        let chunk = step.min(duration.saturating_sub(elapsed));
-        thread::sleep(chunk);
-        elapsed += chunk;
-    }
 }
 
 #[cfg(all(test, unix))]

@@ -32,14 +32,6 @@
         "crates/baro-collectors/src/windows_sys.rs"
       ],
       "note": "read_u64_ne"
-    },
-    {
-      "hash": "f6d3cc143d083bcb53e44926fa791fcc31f5f1eb4c4d6e8256058cec199fc863",
-      "files": [
-        "crates/barod/src/client.rs",
-        "crates/barod/src/server.rs"
-      ],
-      "note": "sleep_with_stop / sleep_interruptible"
     }
   ]
 }
