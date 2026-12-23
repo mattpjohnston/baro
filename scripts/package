@@ -31,6 +31,177 @@ def output(*args: str | Path) -> str:
     return subprocess.check_output(args, text=True, timeout=120).strip()
 
 
+def normalize_macos_whole_disk(disk: str) -> str | None:
+    """Normalize a macOS disk or slice identifier (e.g. disk34s1) to /dev/disk34."""
+    match = re.search(r"(?:/dev/)?(disk\d+)(?:s\d+)*\b", disk)
+    return f"/dev/{match.group(1)}" if match else None
+
+
+def macos_whole_disk(mount_point: Path, timeout_s: float = 15.0) -> str | None:
+    """Resolve the whole-disk device path (e.g. /dev/disk34) for a mounted DMG volume."""
+    try:
+        result = subprocess.run(
+            ["diskutil", "info", "-plist", mount_point],
+            capture_output=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    try:
+        info = plistlib.loads(result.stdout)
+    except (plistlib.InvalidFileException, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    disk = info.get("ParentWholeDisk") or info.get("DeviceIdentifier")
+    if not isinstance(disk, str) or not disk:
+        return None
+    return normalize_macos_whole_disk(disk)
+
+
+def macos_disk_attached(disk: str, timeout_s: float = 15.0) -> bool:
+    """Return True unless macOS confirms the disk device node is gone."""
+    if os.path.exists(disk):
+        return True
+    if timeout_s <= 0:
+        return True
+    try:
+        result = subprocess.run(
+            ["diskutil", "info", disk],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return True
+    if result.returncode == 0:
+        return True
+    detail = f"{result.stderr}\n{result.stdout}".lower()
+    return (
+        "could not find disk" not in detail
+        and "unable to find disk" not in detail
+    )
+
+
+def detach_macos_image(
+    mount_point: Path,
+    *,
+    disk_hint: str | None = None,
+    attempts: int = 8,
+    retry_delay_s: float = 0.5,
+    total_timeout_s: float = 90.0,
+) -> None:
+    """Reliably detach a mounted macOS DMG, retrying busy volumes and forcing on fallback."""
+    deadline = time.monotonic() + total_timeout_s
+
+    def remaining(cap_s: float = 20.0) -> float:
+        return min(cap_s, max(0.0, deadline - time.monotonic()))
+
+    whole_disk = macos_whole_disk(mount_point, timeout_s=remaining(15.0)) or (
+        normalize_macos_whole_disk(disk_hint) if disk_hint else None
+    )
+    last_error = ""
+
+    def run_cmd(*args: str | Path, cap_s: float = 20.0) -> tuple[int, str]:
+        budget = remaining(cap_s)
+        if budget <= 0:
+            return 124, "macOS disk image detach deadline exceeded"
+        try:
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=budget,
+            )
+        except subprocess.TimeoutExpired:
+            joined = " ".join(str(part) for part in args)
+            return 124, f"command timed out after {budget:.1f}s: {joined}"
+        return res.returncode, (res.stderr or res.stdout).strip()
+
+    def is_detached(detach_cmd_succeeded: bool = False) -> bool:
+        if os.path.ismount(mount_point):
+            return False
+        if whole_disk is not None:
+            return not macos_disk_attached(whole_disk, timeout_s=remaining(15.0))
+        # Without a device identifier, only treat an explicit detach command success
+        # as confirmation that the underlying disk image device is detached.
+        return detach_cmd_succeeded
+
+    def try_eject_whole_disk() -> tuple[bool, str]:
+        if whole_disk is None:
+            return False, "unknown disk device identifier after unmount"
+        _rc, err = run_cmd("diskutil", "eject", whole_disk)
+        if is_detached():
+            return True, ""
+        return False, err or f"{whole_disk} remained attached after diskutil eject"
+
+    for attempt in range(attempts):
+        if remaining() <= 0:
+            break
+        if os.path.ismount(mount_point):
+            # hdiutil detach detaches disk images attached via either hdiutil or diskutil image attach.
+            rc, err = run_cmd("hdiutil", "detach", mount_point)
+            if rc == 0 and is_detached(detach_cmd_succeeded=True):
+                return
+            if err:
+                last_error = err
+        if not os.path.ismount(mount_point):
+            detached, err = try_eject_whole_disk()
+            if detached:
+                return
+            if err:
+                last_error = err
+            break
+        if attempt + 1 < attempts:
+            delay = min(retry_delay_s, remaining(retry_delay_s))
+            if delay > 0:
+                time.sleep(delay)
+
+    # Final fallback: force-detach mount point, force-detach whole disk, then force-unmount + eject.
+    if os.path.ismount(mount_point):
+        rc, err = run_cmd("hdiutil", "detach", "-force", mount_point)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if whole_disk is not None:
+        rc, err = run_cmd("hdiutil", "detach", "-force", whole_disk)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if os.path.ismount(mount_point):
+        _rc, err = run_cmd("diskutil", "unmount", "force", mount_point)
+        if err:
+            last_error = err
+
+    if whole_disk is not None:
+        detached, err = try_eject_whole_disk()
+        if detached:
+            return
+        if err:
+            last_error = err
+        rc, err = run_cmd("hdiutil", "detach", "-force", whole_disk)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if is_detached():
+        return
+
+    raise RuntimeError(
+        f"Failed to detach macOS disk image at {mount_point}: {last_error or 'device still attached'}"
+    )
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.sha256(stream.read()).hexdigest()
@@ -382,7 +553,7 @@ def main() -> None:
                     stage,
                     archive,
                 )
-                output(
+                attach_out = output(
                     "diskutil",
                     "image",
                     "attach",
@@ -404,7 +575,7 @@ def main() -> None:
                     "UDZO",
                     archive,
                 )
-                output(
+                attach_out = output(
                     "hdiutil",
                     "attach",
                     archive,
@@ -416,7 +587,7 @@ def main() -> None:
             try:
                 smoke(unpacked, Path(runtime), version)
             finally:
-                output("diskutil", "eject", unpacked)
+                detach_macos_image(unpacked, disk_hint=attach_out)
         else:
             archive = Path(
                 shutil.make_archive(
