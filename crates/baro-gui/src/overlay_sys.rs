@@ -11,6 +11,39 @@ use crate::hud::{OverlayBackendKind, OverlayClickThrough, OverlayDisplayServer};
 static INHERITED_WAYLAND_SOCKET: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Return free pages retained by glibc after font and graphics pipeline setup.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+// REASON(2026-12-19): glibc exposes heap trimming only through its C allocator API.
+#[allow(unsafe_code)]
+pub fn release_startup_memory() {
+    // SAFETY: This is the glibc signature for malloc_trim(size_t).
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: malloc_trim is thread-safe and takes only a requested padding size.
+    unsafe { malloc_trim(0) };
+}
+
+/// Explorer launches the desktop app without a console for startup diagnostics.
+#[cfg(windows)]
+pub fn show_startup_error(message: &str) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+
+    if std::io::stderr().as_raw_handle().is_null() {
+        // SAFETY: Both strings live through the synchronous call and no parent window exists yet.
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Baro could not start"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 /// Records startup display environment variables before GPUI consumes single-use sockets.
 pub(crate) fn record_startup_display_env() {
     #[cfg(target_os = "linux")]
@@ -18,6 +51,13 @@ pub(crate) fn record_startup_display_env() {
         let has_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty());
         INHERITED_WAYLAND_SOCKET.store(has_socket, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether GPUI started with a single-use `WAYLAND_SOCKET`, possibly connected to a different compositor.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn inherited_wayland_socket() -> bool {
+    INHERITED_WAYLAND_SOCKET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Tri-state overlay support probe distinguishing confirmed incompatibility from inconclusive checks.
@@ -107,7 +147,7 @@ pub(crate) fn fallback_display_server_for_process() -> OverlayDisplayServer {
     }
     #[cfg(target_os = "linux")]
     {
-        let has_wayland = INHERITED_WAYLAND_SOCKET.load(std::sync::atomic::Ordering::Relaxed)
+        let has_wayland = inherited_wayland_socket()
             || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|val| !val.is_empty());
         if has_wayland {
@@ -261,7 +301,6 @@ pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixel
 
 #[cfg(target_os = "linux")]
 fn probe_wayland_overlay_support() -> OverlaySupportProbe {
-    use std::sync::atomic::Ordering;
     use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
 
     struct RegistryProbe {
@@ -290,7 +329,7 @@ fn probe_wayland_overlay_support() -> OverlaySupportProbe {
 
     // GPUI consumes single-use `WAYLAND_SOCKET` FDs during startup while `WAYLAND_DISPLAY` may differ;
     // let GPUI run the authoritative layer-shell check on its live connection instead of misprobing.
-    if INHERITED_WAYLAND_SOCKET.load(Ordering::Relaxed)
+    if inherited_wayland_socket()
         || std::env::var_os("WAYLAND_SOCKET").is_some_and(|val| !val.is_empty())
     {
         return OverlaySupportProbe::Supported;
@@ -658,7 +697,8 @@ fn probe_windows_overlay_support(window: &Window) -> OverlaySupportProbe {
         return OverlaySupportProbe::Unverified;
     };
     // GPUI's DirectComposition path sets `WS_EX_NOREDIRECTIONBITMAP`, which is incompatible with
-    // `SetLayeredWindowAttributes`; fail closed to in-window mode until live DX12 verification in M4.
+    // `SetLayeredWindowAttributes`; fall back to in-window mode pending live Windows
+    // DirectComposition verification in M4.
     if (cur & WS_EX_NOREDIRECTIONBITMAP.0) == 0 {
         OverlaySupportProbe::Supported
     } else {
@@ -909,4 +949,103 @@ pub(crate) fn sync_windows_caption_appearance(
     {
         let _ = (window, forced, system, background);
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prefers_reduced_motion(_previous: bool) -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn prefers_reduced_motion(previous: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = 1_i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to this live output buffer.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+    result.map_or(previous, |()| enabled == 0)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DisplayPreferences {
+    pub high_contrast: bool,
+    pub text_scale: f32,
+}
+
+impl Default for DisplayPreferences {
+    fn default() -> Self {
+        Self {
+            high_contrast: false,
+            text_scale: 1.,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn display_preferences(previous: DisplayPreferences) -> DisplayPreferences {
+    use windows::UI::ViewManagement::{AccessibilitySettings, UISettings};
+    DisplayPreferences {
+        high_contrast: AccessibilitySettings::new()
+            .and_then(|s| s.HighContrast())
+            .unwrap_or(previous.high_contrast),
+        text_scale: UISettings::new()
+            .and_then(|s| s.TextScaleFactor())
+            .unwrap_or(f64::from(previous.text_scale)) as f32,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn display_preferences(previous: DisplayPreferences) -> DisplayPreferences {
+    DisplayPreferences {
+        #[cfg(target_os = "macos")]
+        high_contrast: objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .accessibilityDisplayShouldIncreaseContrast(),
+        #[cfg(target_os = "linux")]
+        high_contrast: portal_setting::<u32>("org.freedesktop.appearance", "contrast")
+            .map_or(previous.high_contrast, |value| value == 1),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        high_contrast: false,
+        ..previous
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prefers_reduced_motion(previous: bool) -> bool {
+    portal_setting::<bool>("org.gnome.desktop.interface", "enable-animations")
+        .map_or(previous, |enabled| !enabled)
+}
+
+#[cfg(target_os = "linux")]
+fn portal_setting<T: TryFrom<zbus::zvariant::OwnedValue>>(namespace: &str, key: &str) -> Option<T> {
+    use zbus::blocking::connection::Builder;
+    use zbus::zvariant::OwnedValue;
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+    let bus = Builder::session()
+        .ok()?
+        .method_timeout(std::time::Duration::from_millis(50))
+        .build()
+        .ok()?;
+    bus.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.Settings"),
+        "ReadOne",
+        &(namespace, key),
+    )
+    .ok()
+    .and_then(|msg| msg.body().deserialize::<OwnedValue>().ok())
+    .and_then(|value| T::try_from(value).ok())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn prefers_reduced_motion(_previous: bool) -> bool {
+    false
 }

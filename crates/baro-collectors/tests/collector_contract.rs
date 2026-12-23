@@ -625,6 +625,17 @@ fn push_ifinfo2(out: &mut Vec<u8>, iface: &FakeIfaceMsg<'_>) {
     write_test_bytes(&mut msg, IFM_TYPE_OFF, &[RTM_IFINFO2]);
     write_test_bytes(&mut msg, IFM_FLAGS_OFF, &iface.flags.to_ne_bytes());
     write_test_bytes(&mut msg, IFM_SND_DROPS_OFF, &iface.snd_drops.to_ne_bytes());
+    write_test_bytes(
+        &mut msg,
+        macos_iflist2_abi::IFI_IPACKETS_OFF,
+        &123_u64.to_ne_bytes(),
+    );
+    write_test_bytes(
+        &mut msg,
+        macos_iflist2_abi::IFI_OPACKETS_OFF,
+        &456_u64.to_ne_bytes(),
+    );
+    write_test_bytes(&mut msg, macos_iflist2_abi::IFI_TYPE_OFF, &[6]);
     write_test_bytes(&mut msg, IFI_IERRORS_OFF, &iface.ierrors.to_ne_bytes());
     write_test_bytes(&mut msg, IFI_OERRORS_OFF, &iface.oerrors.to_ne_bytes());
     write_test_bytes(&mut msg, IFI_IBYTES_OFF, &iface.ibytes.to_ne_bytes());
@@ -717,6 +728,9 @@ fn macos_iflist2_parser_skips_rtm_newaddr_and_virtual_nics() {
     let en0 = parsed.first().expect("en0");
     assert_eq!(en0.name, "en0");
     assert_eq!(en0.recv_bytes, 5_000_000_000);
+    assert_eq!(en0.recv_packets, Some(123));
+    assert_eq!(en0.send_packets, Some(456));
+    assert_eq!(en0.kind, baro_core::network::InterfaceKind::Physical);
     assert_eq!(en0.send_bytes, 2_500_000_000);
     assert_eq!(en0.recv_errs, 2);
     assert_eq!(en0.send_errs, 1);
@@ -1095,6 +1109,42 @@ fn windows_nic_and_disk_parsers_handle_fixtures() {
         aggregate_windows_disk_busy(&[("_Total", 0.0)]),
         Percent::ZERO
     );
+}
+
+#[test]
+fn windows_basic_render_driver_is_not_an_idle_hardware_gpu() {
+    let primary = WindowsDxgiAdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        vendor_id: 0x1414,
+        device_id: 0x008c,
+        subsys_id: 0,
+        luid: 0x6499,
+        vram_total_bytes: 0,
+    };
+    let engine = parse_windows_pdh_gpu_engine_instance(
+        "pid_1788_luid_0x00000000_0x00006544_phys_0_eng_3_engtype_3D",
+    )
+    .expect("Windows 11 software engine");
+    let mut busy = aggregate_windows_gpu_engine_busy(&[(engine, 5.777)]);
+    let (only_fallback, _) =
+        merge_windows_gpus(std::slice::from_ref(&primary), &[], &busy, &HashMap::new());
+    assert_eq!(only_fallback, []);
+
+    let integrated = WindowsDxgiAdapterInfo {
+        name: "Integrated GPU".into(),
+        vendor_id: 0x8086,
+        device_id: 0x9a49,
+        subsys_id: 0,
+        luid: 0x1234,
+        vram_total_bytes: 0,
+    };
+    busy.insert(integrated.luid, Percent::ZERO);
+    let (gpus, _) = merge_windows_gpus(&[primary, integrated], &[], &busy, &HashMap::new());
+    assert_eq!(gpus.len(), 1);
+    let gpu = gpus.first().expect("integrated GPU");
+    assert_eq!(gpu.index, 0);
+    assert_eq!(gpu.name, "Integrated GPU");
+    assert_eq!(gpu.busy_pct, Percent::ZERO);
 }
 
 #[test]
@@ -1696,4 +1746,16 @@ proptest! {
             prop_assert!(!fm.target_name.is_empty());
         }
     }
+}
+
+#[test]
+fn network_parser_retains_packet_denominators_and_rejects_invalid_counters() {
+    let ifaces = parse_net_dev("wlo1: 1000 10 0 2 0 0 0 0 500 5 0 3 0 0 0 0");
+    let wifi = ifaces.first().expect("wlo1");
+    assert_eq!(wifi.recv_packets, Some(10));
+    assert_eq!(wifi.send_packets, Some(5));
+    assert_eq!(
+        parse_net_dev("eth0: 100 bogus 0 0 0 0 0 0 50 1 0 0"),
+        Vec::new()
+    );
 }

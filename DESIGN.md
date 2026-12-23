@@ -1,82 +1,103 @@
 # Baro Design Specification
 
-## 1. Product Thesis & Autopsy of `htop` and `btop`
+This document describes the intended product and interaction design. [PLAN.md](PLAN.md) tracks implementation status, verification and open gaps.
 
-Baro exists because existing system monitors force a false choice between **dated utility** and **noisy decoration**.
+## 1. Product thesis
 
-### Why `htop` Feels Outdated & Incomplete
-- **1990s spreadsheet UX:** Fixed `F1`–`F10` footer menus, modal setup screens, and flat process tables designed before GPUs, neural accelerators, or multi-agent workflows existed.
-- **Wasted top-third real estate:** Drawing 16–64 identical per-core ASCII bars eats prime above-the-fold space to answer a question better served by one utilization bullet, P/E or CCD skew, and run-queue saturation.
-- **Blind to modern hardware:** No native GPU compute/VRAM, Apple Neural Engine (ANE), power/wattage, thermal throttling reasons, NVMe queue depth, or Linux Pressure Stall Information (PSI). You end up opening `htop`, `nvidia-smi`/`amdgpu_top`, and `iostat` side by side.
+Baro helps people and software agents investigate a slowdown, identify which workloads changed and understand what the evidence supports. Start with the symptom, compare it with a representative earlier reading and keep that investigation intact through interruption. A quiet overview should serve developers, gamers and server operators even when no agent is present.
 
-### Why `btop` Feels Stressful & Cluttered
-- **Low data-ink ratio:** Nearly every metric sits inside nested rounded Unicode box borders with titles, sub-titles, and legends. More screen cells draw chrome than data.
-- **"Christmas tree" color noise:** Continuous neon rainbow gradients on CPU graphs, memory bars, and network boxes make an idle system look like a thermal emergency. When everything screams for attention, genuine bottlenecks become invisible.
-- **Brittle split-pane behavior:** Shrink a terminal or open a narrow split pane and `btop` squishes braille plots or collapses into unreadable boxes.
-- **Heavy terminal redraws:** Repainting full-screen braille canvases every tick wastes bandwidth and feels sluggish over high-latency SSH connections.
+### Three first-class interfaces
 
-### Three Deeper Design Flaws Both Tools Share
-1. **Utilization without Saturation:** 95% CPU during a clean compilation or training loop is healthy; 40% CPU with a jammed run-queue or stalled page reclaim means the system is choking. Neither tool leads with queue wait or OS pressure.
-2. **Misleading Memory Math:** Displaying `"48.2 / 64.0 GiB used"` without separating active/anonymous working memory from reclaimable page cache, macOS compressed memory, or swap pageout velocity causes constant false alarms while hiding real thrashing.
-3. **Flat PID Soup:** Modern work does not happen as isolated PIDs. One AI coding agent spawns 10–25 child processes (CLI host, Node/Python runtime, MCP servers, LSPs, test runners). A flat PID list hides *which workload* owns your CPU, memory, and file descriptors.
+Design every shared task around the result a person wants. Someone who opens the desktop app can configure Baro without a shell. Someone working over SSH can complete the same task entirely inside the TUI. A script can perform it without a display, interactive prompt or terminal. These are design requirements. [The release plan](PLAN.md#3-release-roadmap) identifies the gaps.
+
+| Task | Desktop GUI | Interactive TUI | Scriptable CLI |
+| --- | --- | --- | --- |
+| Understand a spike | Scrub the ribbon and inspect the workload | Pause, step through samples and open details | Query retained history by host and time for the same health verdict and workload details, with explicit gaps |
+| Trace delegated work | Expand a session into tasks, workers and processes in the inspector | Follow parent and child rows with keyboard navigation | Resolve the current session and query a bounded tree with attribution sources |
+| Share evidence | Preview redactions, export and reopen an incident | Mark a range, review fields and save or reopen by keyboard | Export a versioned report with scope, coverage and replay timestamps |
+| Decide when to run | Inspect local and remote headroom and its freshness | Compare eligible hosts in a compact list | Request bounded advice with explicit requirements and timeout |
+| Compare runs | Select two recorded runs and inspect changes | Pin the first run and step through differences | Record matched runs and compare cost, variability and missing evidence |
+| Configure a view | Open Manage lenses from the rail, Settings or palette, edit and preview | Open the picker, edit with the keyboard and preview in the available space | List, create, change or remove a lens with explicit arguments and inspect saved settings |
+| Manage hosts | Add, test, reorder endpoints and remove in Settings or the rail | Manage and test peers in the host switcher | Manage the registry and inspect connection results without a TTY |
+| Configure local recording | Adjust sampling and retention in Settings and preview the history duration | Edit the same values with the keyboard, review the duration and reset to defaults | Inspect, set and reset persistent local daemon settings and read the result as JSON |
+| Administer a remote daemon | Open daemon settings on the selected host, review changes and confirm a restart | Open the same controls from the host switcher, review and confirm by keyboard | Specify the target, inspect permissions, edit settings and confirm disruptive operations explicitly |
+| Back up or restore settings | Select categories and preview changes before import | Choose a path and review conflicts by keyboard | Export, validate, preview and apply a versioned file with an explicit conflict policy |
+| Synchronize devices | Select devices and categories in Settings and compare conflicts | Pause sync and resolve offline edits in a compact comparison | Enroll or remove a device, inspect status and resolve conflicts noninteractively |
+| Compare hosts | Open the fleet overview and drill into a host’s timeline | Sort and filter a compact host list and open details | Request bounded text or JSON results with a timestamp and status for each peer |
+| Diagnose missing data | Open diagnostics from the host or metric | Inspect collector errors, permissions and recent logs by keyboard | Request a bounded, redacted report for an explicit target |
+| Respond to alerts | Configure rules and open the incident from a notification | Review, acknowledge and mute alerts without losing focus | Configure rules and query or acknowledge incidents using stable identifiers |
+| Manage a process | Inspect a live process and confirm the machine and action | Review a fixed selection, then confirm or cancel | Specify the target and process identity, confirm explicitly and read the outcome |
+| Recover from a problem | Explain the affected host and offer a relevant action | Keep the error and recovery keys visible without losing selection | Provide actionable diagnostics on stderr, stable exit codes and parseable output on stdout |
+
+A shared feature uses the same names, defaults, settings, units and failure semantics throughout. Each interface can also specialize. Tray and HUD windows belong to the desktop. Narrow-pane navigation belongs to the TUI. Piping JSON belongs to the CLI.
+
+When editing local recording settings, identify the local machine even if a remote host is selected. Show saved values alongside the active settings. Distinguish the estimated recording duration from the range currently available to inspect, including gaps. If the daemon is offline, say so. If applying a change requires a restart, explain the potential loss of buffered history and offer a separate restart action in the same interface.
+
+Prioritize these signals in the overview.
+
+- **Utilization alongside pressure.** A busy CPU or GPU can be healthy. Queue wait, reclaim, throttling and stalls help identify when a resource actually constrains work.
+- **Memory in context.** Show capacity, availability and relevant OS signals such as reclaimable cache, compressed memory and pageout velocity wherever those readings exist.
+- **Related processes as workloads.** A coding agent may launch language servers, Node/Python subprocesses and test runners. Grouping these processes helps attribute resource consumption to an activity.
+- **Compact, calm visuals.** Use horizontal gauges, small graphs, restrained color and whitespace. Keep room for workload detail and adapt the workspace to narrow terminal splits.
+- **Recent history and multiple hosts.** Preserve the context needed to investigate a spike and switch across machines without losing the monitoring workspace.
 
 ---
 
-## 2. Research Foundation
+## 2. Research foundation
 
-Baro's information architecture is built on four established engineering and visualization frameworks rather than aesthetic guesswork:
-
-### 1. Brendan Gregg's USE Method + OS Pressure Signals
+### 1. Utilization, saturation and errors
 For every primary hardware subsystem (**CPU**, **Memory**, **GPU/Compute**, **Storage I/O**, **Network**), Baro pairs three orthogonal signals:
 - **Utilization:** Fraction of capacity actively busy.
 - **Saturation / Pressure:** Time work spent *waiting* in a queue or stalled on a resource across every lens and platform:
   - *CPU / Memory / I/O:* Linux `/proc/pressure/{cpu,memory,io,irq}` (`some` / `full` over 10s / 60s / 300s), macOS kernel `memory_pressure` / compressed ratio / pageout velocity, Windows commit/pagefile pressure + PDH disk/processor queues.
-  - *Frame Pacing (`Frametime` vs. `GPU Busy`):* Windows (`PresentMonAPI2`), Linux (Vulkan/OpenGL present-timing layer via `VK_EXT_present_timing` / Wayland `wp_presentation`), and macOS (`IOAccelerator` GPU time + Metal drawable/HUD pacing). Comparing total `Frametime (ms)` against `GPU Busy (ms)` proves CPU-bound vs. GPU-bound frame stalls identically everywhere.
-- **Errors & Throttling:** Dropped frames, thermal/power/voltage throttle flags (`THM`, `PWR`, `VREL`), ECC errors, TCP retransmits, or OOM proximity.
+  - *Frame Pacing (`Frametime` and `GPU Busy`):* PresentMon on Windows and planned opt-in timing providers for Linux and macOS. Comparisons between frame duration and GPU work help diagnose possible constraints. Frame caps, VSync, pipeline delays and timing quality also influence these readings.
+- **Errors & Throttling:** Surface available evidence of thermal or power throttling, network drops/errors, memory pressure and frame-pacing anomalies. More granular error and throttle counters are future metrics.
 
-### 2. Edward Tufte & Stephen Few (Information Density Without Noise)
+### 2. Information density
 - **Zero nested boxes:** Replace ASCII cages with calm spacing, hairline horizontal dividers (`1px` in GUI, `─` in TUI), and crisp typographic contrast.
 - **Calm baseline, semantic color only:** Healthy readings stay neutral (slate ink and quiet instrument blue). Color appears **only on exception**: amber for rising saturation/pressure, matte coral-red for active stalls, throttling, or dropped frames.
-- **Bullet gauges + inline sparklines:** Compact horizontal bullet bars (actual utilization + headroom marker) paired with word-sized historical sparklines replace giant multi-row area plots.
-- **Single-screen overview fit:** Everything needed for a 1-second verdict fits above the fold without scrolling, grouped into 4–5 chunks aligned with working-memory limits (Cowan's ~4 chunks).
+- **Gauges and history.** Use compact horizontal gauges for utilization and headroom. Add inline trends only when the full history is hidden.
+- **Single-screen overview fit:** Keep the verdict, the affected resource and the leading workload visible together without scrolling.
 
-### 3. Shneiderman's Mantra & Endsley's Situation Awareness
+### 3. From overview to evidence
 - **Overview (1-second Perception):** Top Health Verdict + Signature Pressure Ribbon + 4–5 subsystem rows + top grouped Workloads.
-- **Lens & Filter (5-second Comprehension):** One-key Workload Lenses (`1` Auto, `2` Agents, `3` ML & Compute, `4` Gaming) re-prioritize the telemetry most diagnostic for what you are doing right now.
-- **Details on Demand (Deep Triage & Projection):** Hit `Enter` on any subsystem or workload group for per-core/CCD heatmaps, process tree, open sockets/FDs, headroom projection, or time-travel scrubbing back through recent spikes.
+- **Lens & Filter (5-second Comprehension):** Default provides a stable overview. Optional Auto and user-configured workload lenses re-prioritize telemetry for a particular activity or machine. Digit shortcuts select the first nine visible lenses. The TUI offers a full lens picker (`v`) and cycling (`V`).
+- **Details on Demand (Deep Triage & Projection):** `Enter` opens the selected workload’s process details. Time-travel scrubbing helps explain recent spikes. Subsystem inspectors, open sockets/FDs and headroom projection are possible extensions.
 
 ---
 
-## 3. Design Inspiration from Superlogical & Rex
+## 3. Workspace and interaction
 
-Baro borrows five core UX principles from Superlogical and Rex without copying terminal-multiplexer chrome:
+Keep the selected host, interval and workload in view as the user moves from an overview to an explanation.
 
-1. **"Make everything feel local" (Unified Host Rail):**
-   Never bury remote servers behind a clunky "local vs. cloud" mode switch. In the GUI, a collapsible left rail lists peer hosts (`mbp-m4`, `linux-ml`, `win-gaming`) with optional host icons, ordered multi-endpoint failover (`unix://` → `ts://` → `ssh://`), and a **home-synced registry** that carries your peers across devices (queuing offline edits until home is reachable). Clicking or hot-switching a host transitions the entire workspace seamlessly; in the TUI, `baro -S linux-ml` or `h` opens the same instant host switcher.
-2. **Always-On Background Recording (`barod`):**
-   Following Rex's persistent server model, `barod` keeps collecting a **15–60 minute ring buffer** even when zero UI windows are open (`--autostart` on first run). When a stutter happens and you summon Baro afterward, the spike is already captured in your Pressure Ribbon.
-3. **Native-first Craft, Menu Bar / System Tray & Quick-Glance Floating Layer:**
-   GPUI renders directly on **Metal (macOS)**, **Vulkan (Linux)**, and **DirectX 12 (Windows)** at up to 120 fps—no Electron, no WebView, no CSS layout reflow stutter. Window chrome respects each OS natively, with **`comfortable` vs. `compact` density**, opt-in glass translucency/blur, **inactive window dimming** (quieting unfocused monitors until an amber/coral anomaly wakes them), a global-hotkey **Quick-Glance floating layer**, and a calm **OS Menu Bar / System Tray indicator** (`NSStatusItem` on macOS, `StatusNotifierItem` over D-Bus on Linux, `Shell_NotifyIcon` on Windows). The tray glyph stays monochrome while every host is healthy, shifts only its small status dot to amber or crimson when localhost or a watched peer enters pressure or critical state, opens the Quick-Glance popover with one-click host switching on left-click, and exposes quick actions (`Open Baro`, `Toggle HUD Overlay`, `Switch Host`, `Update Status`, `Quit`) on right-click.
-4. **Rex-style Activity & Attention Grouping:**
-   Instead of letting `top`-style sorting jump rows out from under your pointer every second, Baro groups workloads into calm attention buckets inspired by Rex's Activity Mode:
-   - **Pressured** (causing stalls, throttling, memory pressure, or dropped frames)
-   - **Active** (meaningful ongoing CPU, GPU, or I/O activity)
-   - **Idle** (parked background sessions)
-   Rows use hysteresis (a brief 1-second spike does not promote/demote a row) and **automatic freeze-on-hover / freeze-on-select** so you never click or kill the wrong workload.
-5. **Agent-native Process Awareness:**
-   Baro groups process trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container/cgroup without coupling to any specific multiplexer binary. Fourteen spawned child processes (`node`, `python`, `mcp-server`, `rust-analyzer`) collapse into a single readable workload row like `claude-code  ~/repos/baro  14 procs`.
-6. **Unified Action Registry, Leader Chords & Command Palette:**
-   Keybindings, **one-shot modal leader chords** (e.g., leader key followed by `h` for host or `s` for spike), `Cmd/Ctrl+K` Command Palette (GUI), `/` or `:` (TUI), and CLI control (`baro -C <client> do ...`) all dispatch through the same typed action catalog.
+1. **Host selection.** A collapsible sidebar lists the hosts in this workspace and the freshness of their readings. Manage saved hosts and endpoint order in Settings. Switching hosts transitions the entire workspace. The TUI offers direct host selection and a host switcher. Optional registry sync is planned for Beta 1.
+2. **Always-on background recording (`barod`).** The daemon continues collecting even when the UI closes. A missing daemon starts automatically by default. Its default capacity is 900 samples, about 15 minutes at 1 Hz. Show the history range each client can actually inspect.
+3. **Native-first craft, tray and Quick-Glance.** GPUI renders with Metal (macOS), wgpu with Vulkan preferred and GL fallback (Linux), and Direct3D 11 (Windows). Native appearance, comfortable/compact density, inactive-window dimming and a calm tray indicator support ambient monitoring. Click the tray icon to open the Quick-Glance popover or use the context menu to switch hosts, toggle the HUD and quit. In-app shortcuts and tray entries provide access today. OS-wide shortcuts and updates are potential extensions.
+4. **Activity and attention grouping.** Baro places related workloads in stable groups by urgency.
+   - **Pressured** — workloads associated with a detected system constraint.
+   - **Active** — meaningful ongoing CPU, GPU or I/O activity.
+   - **Background** — lighter activity that may still consume resources.
+   Keep selection attached to the workload. Update values immediately and wait for a meaningful, sustained change before moving a row. Preserve column positions, alert space and action targets as numbers change and warnings come and go.
+5. **Workload grouping.** Use ancestry, explicit workload labels (`BARO_WORKLOAD`) and available session tags (`TMUX_PANE`, `ZELLIJ_SESSION_NAME` or `REX_BLOCK`) to group related processes. Working directory provides context. Container and Job Object grouping are potential extensions. Fourteen spawned child processes can collapse into one readable workload row like `Claude Code · Baro    14 processes`.
+6. **Consistent actions.** Support keyboard navigation and the GUI command palette (`Cmd/Ctrl+K`). The TUI supports direct keys and a `/` filter. Broader programmatic action control and modal leader chords remain proposals.
 
-### Cross-Host That Feels Local (Rex-Grade Mesh)
+### Cross-host that feels local
 
-Most remote monitors fail because switching machines feels like opening an SSH session: modal connection prompts, blank loading screens, and empty charts that start collecting only after you look at them. Baro eliminates that seam with five guarantees:
+A good remote experience keeps peer history and health visible without opening additional terminal or desktop sessions. The following are experience goals. Real-host latency, bandwidth and history verification are tracked in [alpha 2](https://github.com/mattpjohnston/baro/milestone/6).
 
-1. **No "local vs. remote" UI split:** Localhost and remote machines use the exact same peer row in the collapsible left rail (GUI) or the instant host switcher `h` / `Ctrl+K` (TUI). There are no "Connect to server..." dialogs or separate remote tabs.
-2. **Single-frame switching via pre-warmed ring buffers:** `baro` maintains lightweight background delta streams to configured peers (~600 KB RAM per peer for 5 minutes of snapshots). Switching from `mbp-m4` to `linux-ml` or `win-gaming` paints in `< 8 ms` with an already-populated 5-minute Pressure Ribbon—zero loading spinners.
-3. **Ambient peer health:** Because peers stream compact summaries continuously (~1–3 KB/s each), every host's `6px` status dot, transport latency, and live wattage stay updated in the left rail. If `linux-ml` hits a dataloader stall while you are working on `mbp-m4`, its rail dot turns amber or coral-red immediately (with optional OS notification).
-4. **Sleep/wake zero-gap backfill:** When a laptop wakes from sleep or roams between Wi-Fi and Tailscale, `baro` silently reconnects to `barod` and backfills missed snapshots from the remote daemon's ring buffer so the 5-minute Pressure Ribbon stays continuous without holes.
-5. **Graceful offline degradation & identical remote actions:** Unreachable peers remain visible with a hollow dot (`Reconnecting`, plus last-seen timestamp) and stay scrubbable across their locally cached 5-minute history. Inspecting process trees (`Enter`) and terminating a workload tree (`Shift+K`) work identically across peers, with explicit host confirmation for remote kills.
+1. **Unified host identity.** Localhost and remote hosts share the same peer rail or TUI host switcher.
+2. **Pre-warmed history.** Collect and stream background history so switching hosts can paint immediately from available local data. Target <8 ms switching and measure real peer memory use.
+3. **Ambient health.** Keep peer status, latency and available power readings visible in the sidebar. Use subdued status colors and draw attention when a peer encounters pressure or stalls.
+4. **Reconnect backfill.** After sleep or disconnection, request frames still retained by the daemon. Expose gaps when history is unavailable or has expired instead of filling them with invented readings.
+5. **Offline degradation.** Show disconnected peers with their cached history and clear connection status. Inspection remains available for retained snapshots. Preserve unsaved drafts for review after reconnect. Never submit them automatically.
+6. **Remote administration.** In [Alpha 2](PLAN.md#remote-daemon-administration), distinguish a saved connection on this device from recording settings on the verified target. Show the machine, access level, persistent or session-only status and supported actions. Let the owner grant and revoke access in every interface. Keep read-only monitoring useful when administration is unavailable.
+7. **Confirmation and recovery.** Keep the verified machine visible through review, confirmation and completion. Show any history impact. After a lost reply or restart, check the same daemon’s status before offering another attempt. A host switch must never redirect a pending action. Beta adds installation and update recovery for remote services. Process controls need a separate grant and a fresh check of the selected process in 1.0.
+
+### Fleet overview and alerts
+
+Keep Default as the starting view for a single host. The fleet overview should answer which machine needs attention and why. Show connection state, sample age and the strongest pressure signal. Keep stale and offline hosts visible. Preserve the selected machine through sorting, filtering and reconnects. Opening a host should preserve a route back to the same list.
+
+A lens controls presentation. Saved alerts follow the host even when the relevant chart is hidden. Give sustained conditions one incident with a start, recovery and acknowledgement state. Suppress duplicates during reconnects. Keep desktop notifications optional and provide incident history in every interface.
 
 ---
 
@@ -87,7 +108,7 @@ Most remote monitors fail because switching machines feels like opening an SSH s
 - No neon gradients, no rainbow bars, no decorative shadows, no all-caps tracked eyebrow labels.
 - Semantic color means *something requires attention*.
 
-#### Dark Instrument Palette (Default GUI)
+#### Dark Instrument Palette
 | Token | Hex | Role |
 | :--- | :--- | :--- |
 | `bg.canvas` | `#121417` | Main workspace background (cool slate-obsidian) |
@@ -118,143 +139,136 @@ Most remote monitors fail because switching machines feels like opening an SSH s
 | `status.stall` | `#C7383E` | Calibrated darker crimson for light contrast |
 
 #### Unified & TUI Theming
-- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty `key = value` theme file import**, alongside `comfortable` vs. `compact` density and **inactive window dimming** that wakes back to full contrast whenever an anomaly fires.
-- **TUI Default (`inherit-terminal`):** Uses terminal foreground/background and standard ANSI palette slots so Baro immediately matches Ghostty, Kitty, Alacritty, or any user terminal colorscheme.
-- **Bundled Truecolor Themes:** Optional `baro-dark` and `baro-daylight` matching the exact hex tokens above for 24-bit terminals and GPUI.
+- **Unified Chrome + Content Theme Engine:** Both the GPUI chrome (rail, palette, inspector) and TUI support **Ghostty `key = value` theme file import**. The desktop also supports native themes, `comfortable` and `compact` density, and inactive-window dimming that wakes on peer pressure.
+- **TUI Default (`inherit`):** Uses terminal foreground/background and standard ANSI palette slots so Baro immediately matches Ghostty, Kitty, Alacritty, or any user terminal colorscheme.
+- **Bundled Truecolor Themes:** Optional `dark` and `daylight` matching the exact hex tokens above for 24-bit terminals and GPUI.
 
 ### Typography
-- **UI Sans (GUI):** Native system UI sans (`SF Pro Text` on macOS, `Segoe UI Variable` on Windows, system sans/`Inter` on Linux) in **sentence case** everywhere (`Hosts`, `Lenses`, `Subsystems`, `Workloads`). Never use ALL-CAPS tracked labels.
-- **Numeric & TUI Monospace:** Strict tabular numerals (`tnum` OpenType feature in GUI) so columns never shift horizontally as numbers tick. Respects user monospace preference (such as **Iosevka** or **JetBrains Mono**).
-- **Hierarchy by weight and contrast, not box borders:** Metric values sit in crisp primary ink; units and context sit in smaller/muted secondary ink aligned cleanly to fixed columns.
+
+Keep desktop controls, workload names and explanations in the platform’s system sans. Use sentence case. The desktop embeds [Paper Mono](crates/baro-gui/fonts/PaperMono/OFL.txt) Regular for readings and timestamps and Medium for primary values. Packages include the licence in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
+
+Right-align readings and reserve space for signs, units and missing values. Check the widest readings at actual row height in both densities and at native display scales. Changing a value must leave its label, neighboring controls and the selected row in place.
 
 ---
 
-## 5. The Signature Element: Pressure Ribbon & Time-Travel Scrubber
+## 5. Investigating a performance problem
 
-Baro spends its visual boldness in **one** place: the **Pressure Ribbon** spanning the top of the workspace.
+### Investigating work
 
-```text
-Pressure (last 5m)                                     Live   14:22:08   [●] Healthy
-CPU   ▁▁▂▂▃▄▃▂▂▂▁▁▂▃▅▆▇█▆▄▃▂▁▁▁▂▂▃▃▂▁▁▁▁▁▁▁▁▁▂▃▃▂▂▁▁▁▁▁▁▁▁▁   38%   0.0% stall
-MEM   ▃▃▃▃▃▃▄▄▄▅▅▅▅▅▆▆▇▇▇▆▅▅▅▅▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   68%   18% pressure
-GPU   ▁▁▁▁▁▁▂▂▃▃▄▅▅▅▅▄▃▂▁▁▁▁▁▁▁▁▁▁▁▂▃▄▅▅▆▇▇▇▆▆▅▄▄▃▂▁▁▁▁▁▁   74%   214W  64°C
-I/O   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▆▄▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁   12%   0.2ms wait
-                       ▲ -01:42s (scrubbed snapshot)
-```
+Use the same recorded incident across all three interfaces. These are usability targets to test with people.
 
-### How It Works
-- **4 synchronized micro-tracks** (CPU, Memory Pressure, GPU/Frametime, I/O) render 5–15 minutes of in-memory 1 Hz snapshots at high DPI in GPUI (or crisp Unicode blocks / optional Kitty-Sixel raster in TUI).
-- **Silent unless pressured:** Lines remain calm `#6E9EF2` / slate when healthy; amber (`#D99B38`) and coral-red (`#E0565B`) tick marks paint *only* on intervals where genuine saturation, stalls, thermal throttles, or frame-time spikes occurred.
-- **Lockstep Time-Travel (inspired by Meta's `below`):** Dragging along the ribbon in GUI—or pressing `Space` to pause and `[` / `]` to step in TUI—rewinds **every** subsystem gauge and workload row in lockstep to that exact second so you can answer *"what spiked 90 seconds ago while I wasn't looking?"* without losing the spike to history.
+| Elapsed | Question | Evidence |
+| --- | --- | --- |
+| 1 second | Is the machine healthy? | Host, freshness, recording state and one verdict |
+| 3 seconds | What is constrained? | Name the resource and distinguish use, waiting and errors |
+| 5 seconds | Which work was involved? | Stable workload rows with application, project and resource context |
+| 15 seconds | What changed, when and how sure are we? | Selected time, reference period, deltas, missing evidence and a reproducible comparison |
+
+Keep Healthy quiet. A Notice records an observation such as an isolated packet drop. Pressured requires evidence of meaningful contention or sustained degradation. Stalled means work is significantly impeded. Network counters alone cannot show a stall. Keep unknown data distinct from an observed zero. State suspected causes as hypotheses and show competing explanations.
+
+**Pressure ribbon.** Draw one thin trace per selected resource with a common time axis and cursor. Label the retained duration and the peak for that interval. Mark network events separately from throughput. Use subdued historical markers, reserve strong emphasis for the selected incident and current constraints, and leave gaps where a provider has no measurement. A missing GPU cannot yield a 0% peak.
+
+**Resource rows.** Show the reading at the selected time, utilization gauge and available context. Label waiting, errors and measured power separately. Keep network rates in bytes per second without an invented capacity. Remove the miniature history wherever the full trace is present. Move detailed evidence into inspection as space runs out.
+
+**Comparison.** Drag in the GUI or pause with Space and step with `[` and `]` in the TUI. Move the cursor, rows, workloads and inspector together. Automatic comparison selects a representative recorded moment from the latest unconstrained period. Show duration and count, disclose short history, and preserve manual pins exactly. Show gaps and incomplete membership. A comparison cannot prove causality. [Replay the same pair in the CLI](README.md#investigate-a-stall).
+
+**Handoff (planned).** Give the reader one next action after a comparison. They can inspect the workload or preview exactly what another person will receive. A reopened [report](PLAN.md#portable-evidence-and-offline-replay) should show the same comparison, its source and any omitted evidence. Label it offline and keep live controls out of view.
+
+### Visual stability
+
+Keep the selected sample, comparison baseline and inspected workload with their host. A refresh may add evidence. It must never move an investigation to a neighbouring sample or another workload. Label demo data and stale readings. If a sample expires, explain how to resume. If a workload is absent from a sample, keep its inspector distinct from whatever occupies its former row.
+
+> Live data should change constantly. The controls, reading positions and interaction targets should remain predictable.
+
+Reserve space for health changes, use aligned tabular values and fit whole readings with units. Hide lower-priority context first. Keep focus, hover, selection, scroll position and an active drag attached to the same object through refresh. If it disappears, explain the loss. Avoid retargeting an action to a different workload. Reorder after sustained changes, respecting frozen selections. Keep transitions interruptible and preserve the final position with motion disabled. A lens change or resize may reflow content deliberately.
+
+Exercise Healthy, Notice, Pressured, Stalled and recovery, changing digit widths, long Unicode names, intermittent sensors, disappearing processes and incoming peers. Check control bounds and hit targets in the workspace, inspectors, Settings, Quick-Glance and HUD. Check terminal columns at 45, 58, 82, 100, 116 and 148 cells. Preserve CLI field meanings, units and scriptable errors as telemetry changes. Treat movement on a routine refresh as a regression.
+
+### Sessions and tasks
+
+Use names such as **Codex · Baro** or **Antigravity · Latis** where the project is identifiable. Reserve **QEMU · Windows verification** for an explicitly labelled workload. Preserve the useful end of ambiguous paths. Keep raw identity available and keep duplicate names distinct. A display name never grants control.
+
+Keep standalone services, games and scheduled jobs in the same workload list as interactive builds. A missing [session link](ARCHITECTURE.md#session-associations) needs no warning or placeholder row. In the inspector, distinguish confirmed absence from unknown attribution and label supported links as declared, inherited or inferred. Show delegated workers there and task markers on the timeline. Keep reported task status distinct from observed resource use. An optional integration may offer a shortcut only when it can verify the exact live target. Make redaction previews and offline replay part of sharing an incident. Keep assistant features optional and leave the default workspace free of persistent chat or agent-specific navigation.
 
 ---
 
-## 6. Layout Wireframes (GUI & TUI)
+## 6. Workspace and navigation
 
-### A. Desktop GUI (GPUI — 120 fps Native Window)
+### A. Desktop GUI (GPUI native window)
 
-```text
-┌───────────────────┬────────────────────────────────────────────────────────────────┐
-│ Hosts             │ mbp-m4  |  up 6d 14h  |  42W (1h50m)      [●] Healthy  Cmd+K   │
-│  ● mbp-m4  local     42W ├────────────────────────────────────────────────────────────────┤
-│  ○ linux-ml  ts 4ms 268W │ Pressure (last 5m)                              Live 14:22:08  │
-│  ○ win-gaming ssh12 312W │  CPU  [▁▁▂▃▅▇█▆▃▂▁▁▁▂▃▄▃▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁]  38%   no stall       │
-│                          │  MEM  [▃▃▄▄▅▆▇▇▆▅▅▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄]  68%   18% pressure   │
-│ Lenses                   │  GPU  [▁▁▁▂▄▆▇▆▄▂▁▁▁▁▁▁▁▂▃▄▆▇▇▆▄▃▂▁▁▁▁▁▁]  14%   6W  54°C       │
-│  1 Auto                  │  I/O  [▁▁▁▁▁▁▁▁▂▅▄▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁]   8%   0.2ms wait     │
-│  2 Agents  ◀             ├────────────────────────────────────────────────────────────────┤
-│  3 ML & Compute          │ Subsystems                                                     │
-│  4 Gaming                │  CPU      [███████░░░░░░░░░]   38%   P 48%  E 22%   62°C  ok   │
-│                          │  Memory   [███████████░░░░░]   68%   Comp 9.2G  Swap 0.4G      │
-│                          │  GPU/ANE  [██░░░░░░░░░░░░░░]   14%   GPU 6W  ANE 2W  54°C      │
-│                          │  Storage  [█░░░░░░░░░░░░░░░]   R 120M/s  W 45M/s   0.2ms wait  │
-│                          │  Network  [█░░░░░░░░░░░░░░░]   Rx 8.4M   Tx 1.2M   0 drops     │
-│                          ├────────────────────────────────────────────────────────────────┤
-│                          │ Workloads (grouped by session and cwd)   Procs   CPU   Mem  IO │
-│                          │  Pressured                                                     │
-│                          │   ▸ codex        ~/repos/web-app            11  142%  4.9G 1.4 │
-│                          │  Active                                                        │
-│                          │   ▸ claude-code  ~/repos/baro               14   88%  3.2G 0.8 │
-│                          │   ▸ docker       postgres + redis            9   14%  2.2G  12 │
-│                          │   ▸ ghostty      6 shells + lsp             19   11%  1.6G 0.1 │
-│                          │  Idle                                                          │
-│                          │   ▸ browser      18 tabs                    26    3%  5.8G 0.0 │
-├───────────────────┴────────────────────────────────────────────────────────────────┤
-│ Inspect: Enter   Kill tree: Shift+K   Pause/Scrub: Space   Sidebar: [   Lens: 1-4  │
-└────────────────────────────────────────────────────────────────────────────────────┘
-```
+The [approved desktop study](desktop-study.html) is the visual reference for the native app. Open it locally, drag across a trace, then open Settings and try Motion, Interface and Lenses. The study uses sample data and resets on reload. [The lens guide](LENSES.md) defines the full set of metrics, presets and editing rules.
 
-- **Collapsible Left Rail (`[`):** Tucks completely away for compact single-window monitoring, leaving only the calm workspace canvas.
-- **Detail Inspector Drawer (`Enter`):** Slides open cleanly on the right (or expands inline in TUI) showing the selected workload's process tree, open sockets/FDs, GPU FD allocations, or per-core/CCD heatmap without leaving the overview context.
+**Native workspace target.** The current app uses in-window panels. In the next layout, keep the primary workload and a single investigation action visible without scrolling at both 900 × 510 and 1120 × 510. Give the timeline, selected readings and workloads the available space before secondary detail. Show the comparison alongside the trace and keep the selected sample visible. Switching hosts and returning should restore the cursor, pin, workload, scroll position and keyboard focus. Quick-Glance should open that same host and moment or explain what is missing.
+
+**Navigation.** Keep the host and current lens in a quiet title bar. Use the platform’s window controls, menus, system font, focus indicators and shortcuts. Group hosts and lenses in a collapsible sidebar with a single selection per group. Keep Settings and Manage lenses reachable when the sidebar is hidden. Put density, appearance and HUD actions in View and the command palette.
+
+**History and detail.** Align the pressure tracks over the workload table. Keep the recording state, selected time and any constraint visible when the sidebar collapses. Drag on any track or step by keyboard to inspect one sample across the entire window. Keep the row under inspection stable. Open member processes in the inspector with Enter and return focus to the same workload on close. Keep subsystem details accessible and provide an explicit way back to live data.
+
+**Settings target.** Use a separate, searchable native window so the monitor stays visible. Group controls by task, align values and separate related rows with hairlines. Keep saved hosts and connection details here. Preview appearance choices with the same trace, workload and reading. Let people change density, show or hide lenses and try motion without altering the daemon. Recording changes retain the explicit target, save and restart steps described [above](#three-first-class-interfaces).
+
+**Motion.** The vertical cursor and numeric values snap to the selected sample. Wake fades in the direction the cursor came from. Ripple marks the selected point with a ring. Provide an interactive preview with Snappy, Natural and Off. Honour system reduced motion, stop effects when hidden or settled and keep every reading available with motion off. The [study notes](INTERACTION_STUDY.md#desktop-design-study--december-2026) describe timing experiments and when to consider shaders.
+
+**Investigating a stall.** Start with the active host, the later sample and a representative reading from the preceding unconstrained period. Show both times and the elapsed interval, the health change, the resource deltas and then the largest workload changes. Pinning an earlier moment replaces automatic baseline selection. Preserve gaps and incomplete-process warnings. If a pin expires, say so and let the person pick another. Never claim a workload caused a stall solely from two samples.
+
+**Small surfaces.** Quick-Glance uses the latest 60 raw samples up to the cursor, even when the full ribbon groups older samples. Keep the numeric value beside its trace. Use a plain bar for known percentages when there is insufficient history. Leave the space empty for rates without a known maximum. Reserve the blue dial mark for the app icon and About. Keep onboarding available through Help so it can be revisited without obstructing live monitoring.
 
 ### B. Terminal UI (Ratatui — Responsive Breakpoints)
 
-#### 1. Full Terminal (`>= 100×30`)
-```text
- linux-ml   up 14d 03h   268W   ML & Compute                              ● Healthy
-─────────────────────────────────────────────────────────────────────────────────────
- CPU      64%  [██████████░░░░░░]  5800X3D 8C/16T   ▂▃▅▇▆▅▄▃   71°C   0.0% psi
- Memory   71%  [███████████░░░░░]  Anon 41G  Cache 18G         18% some  0% full
- GPU 0    94%  [███████████████░]  RX 6800 XT  13.4/16G  212W  74°C junc  no throttle
- I/O      18%  [███░░░░░░░░░░░░░]  R 640M/s  W 88M/s   nvme0   0.3ms wait  0.0% psi
-─────────────────────────────────────────────────────────────────────────────────────
- Workloads                                        Procs     CPU    Mem    VRAM    IO
- Pressured
-  ▸ train_eval.py  ~/work/vision-ft                  4     410%   24.1G  13.1G  512M
- Active
-  ▸ vllm-serve     ~/work/serve                      7      92%   12.4G   0.0G   18M
-  ▸ cargo-watch    ~/repos/baro                      6      48%    1.8G   0.0G   42M
- Idle
-  ▸ tmux: server   4 sessions                        9       2%    0.3G   0.0G    0M
-─────────────────────────────────────────────────────────────────────────────────────
- [1]Auto [2]Agents [3]ML [4]Game   [/]Filter  [Space]Pause  [[]Scrub  [Enter]Inspect
-```
+#### 1. Full terminal
 
-#### 2. Compact Terminal (`80×24`)
-- Collapses the 5-minute ribbon into inline 8-character sparklines on each subsystem row.
-- Merges Storage and Network onto one compact `I/O & Net` line, keeping 5 rows for Workloads visible without overflow.
+Keep the host and verdict above the history, with one reserved line for evidence. Show historical peaks beside the traces. Put current or selected values in resource rows below. Give the remaining height to workload groups and retain a fixed shortcut bar. For example, a 55% memory reading below a 78% historical peak answers two different questions.
+
+#### 2. Compact Terminal (80×24 example)
+- Use short inline trends for utilization when the ribbon is hidden. Show the actual elapsed span when it is visible.
+- Keep storage and network separate. Show throughput and event counts without implying a known link capacity.
 
 #### 3. Narrow Split (`< 70 cols` inside terminal split panes)
-- Drops sparklines and secondary columns (`VRAM`, `IO`), keeping **Health + 4 single-line utilization/pressure indicators + Top 6 Workloads (`Name | CPU | Mem`)** cleanly aligned with zero text wrapping or box breakage.
+- At 58 × 24, verify by keyboard that the source, freshness and comparison action remain discoverable. Follow the spike through comparison and inspection, then return to live data. Keep complete values and units.
+- Drop sparklines and secondary columns first. Keep health, single-line resource readings and workload names aligned without wrapping.
 
 ---
 
-## 7. Adaptive Workload Lenses (Detailed Specification)
+## 7. Default, Auto and custom workload lenses
 
-Every lens (`1` Auto, `2` Agents, `3` ML & Compute, `4` Gaming) and every view (including the click-through Gaming HUD overlay and Detail Inspector) is **cross-platform with identical features and layout across Windows, Linux, and macOS**.
+Baro is a general-purpose monitor with optional workload-specific views. The outer frame, navigation and calm typography remain consistent while each lens selects its own emphasis. Lens definitions are shared between the terminal and desktop UI. See [LENSES.md](LENSES.md) for configuration and management.
 
-The outer frame, navigation keys, and calm typography never change. Switching lenses (`1`–`4`, or automatic detection in `Auto`) swaps the middle subsystem telemetry and workload columns to answer the exact bottleneck question for that workload, regardless of which OS host you are viewing.
+### Default
 
-### Lens 1: Auto / General
-- **When active:** Default everyday monitoring; automatically recommends or engages a specialized lens when a strong signal appears (`>= 2` distinct `session_tag` groups for `Agents`, sustained high GPU/VRAM compute for `ML & Compute`, or an active frame-pacing stream for `Gaming`).
-- **Focus:** Clean USE + Pressure across CPU, Memory, GPU, Storage, Network, plus Attention-grouped Workloads (`Pressured` / `Active` / `Idle`).
+The initial view is a predictable overview of system utilization, pressure and workload activity. Its organization remains stable regardless of the current task. Default remains available as a fallback.
 
-### Lens 2: Agents Lens (Multi-Agent Coding & Concurrent Workloads)
-Available identically across macOS, Linux, and Windows for running 10–15 concurrent coding agents, builds, LSPs, and local services:
-- **Process-Tree & Session Rollups:** Groups child trees by parent session, generic pane/session tags (`BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, `REX_BLOCK`), working directory (`cwd`), or container/cgroup without coupling to any multiplexer runtime. Displays total child count, aggregate CPU, private/physical memory footprint, and active subprocess command.
-- **Memory & Pressure Focus:** Shows macOS kernel `memory_pressure` + **Compressed RAM** + swap pageouts on Apple Silicon, `Anon` working set + memory PSI + swap on Linux, and `WorkingSetPrivate` + commit pressure + pagefile I/O on Windows.
-- **Platform Core / Accelerator Detail:** P-core vs. E-core cluster split, GPU, and ANE watts on Apple Silicon (via sudoless `IOReport` / `SMC` / `IOKit`); core/CCD run-queue saturation and PSI on Linux/x86; Win32 processor queue + Job Object rollups on Windows.
-- **Intervention Controls:** Inspect open files/listening ports per agent tree (`Enter`) and send graceful termination or full process-group kill (`Shift+K`) in one confirmed step.
+### Auto
 
-### Lens 3: ML & Compute Lens (Multi-GPU, Neural Engine & Training Pipelines)
-Available identically across Linux, macOS, and Windows for local training, fine-tuning, LLM serving (PyTorch, ROCm, CUDA, MLX, CoreML/MPS, DirectML), and heavy compilation:
-- **Compute Accelerator Matrix:** Per-GPU/accelerator utilization, allocated vs. total VRAM/unified memory, memory bandwidth, PCIe link/throughput (where hardware exposes it), power draw vs. cap, edge/junction thermals, throttle flags, and ECC counts.
-- **Pipeline Starvation Detector:** Compares accelerator busy % against host CPU and storage pressure/wait (`GPU util dip` + `CPU/IO PSI` on Linux, storage/pageout stall on macOS Unified Memory, PDH/DirectStorage wait on Windows) to spot dataloader or memory-bandwidth starvation immediately.
-- **Memory & Topology:** Anonymous/wired working set vs. cache headroom and per-core/CCD or cluster heatmaps on `Enter` drill-down.
+Select a lens suited to observed workload signals, such as a live frame-timing stream, high accelerator activity or several tagged development sessions. Only visible lenses with an eligible Auto trigger participate. In live mode, switch after three consecutive matching samples, including a return to Default when no condition matches. Evaluate individual samples directly during scrubbing. The Server preset starts with manual selection and can opt into a storage-pressure trigger. Users can hide Auto and choose lenses directly.
 
-### Lens 4: Gaming Lens (Frame Pacing, Thermals & Click-Through Overlay)
-Available identically across Windows, Linux, and macOS for diagnosing frame pacing, micro-stutters, and thermals during live play—whether running localhost or inspecting a peer host:
-- **True Frame-Pacing Telemetry:** Displays live **Frametime (ms)**, **1% Low**, **0.1% Low**, **GPU Busy (ms)**, and target executable name everywhere—never naive average FPS alone.
-- **Instant CPU-Bound vs. GPU-Bound Diagnosis:** Places **GPU Busy (ms)** directly alongside total **Frametime (ms)**. When `Frametime >> GPU Busy`, the game is CPU/main-thread bound; when `GPU Busy ≈ Frametime`, the GPU is the limiter. When no active frame provider is attached yet, shows a calm `"Waiting for active frame stream"` row so Gaming Lens layout stays consistent across all OSes.
-- **Thermal, Clock & Budget Headroom:** GPU core and hotspot/junction temp, CPU package temp, VRAM/unified budget, shader/memory clocks, board power (W), fan RPM, and active throttle reasons (`PWR`, `THM`, `VREL`, `IDLE`).
-- **Cross-Platform Translucent Click-Through HUD Overlay (GUI):** A single hotkey (`Ctrl/Cmd+Shift+O`) detaches the same minimal borderless corner strip (`Frametime | 1% Low | GPU Busy | CPU/GPU °C`) across **all three operating systems** without stealing focus or intercepting game input.
+### Editing and saving
 
-### Cross-Platform Lens × OS Backend Matrix
+The desktop editor should preview the selected host’s real data while the user changes rows, charts, grouping, sort, columns, filters, warnings and Auto rules. Keep a clear path back to the original settings. In the terminal, offer the same choices in a keyboard-driven editor with visible save, cancel and preview controls. Preserve usability below 70 columns. The CLI supports explicit edits and inspection with `baro lenses list --json`.
 
-| Feature / View | Linux | macOS | Windows |
+Apply a saved edit immediately across running clients. Cancel discards the draft. On a validation failure, preserve the draft and identify the field that needs attention. On conflicting edits, preserve the last successful save and offer a way to reconcile changes. If the active lens disappears, switch to Default and explain why. Restore focus to the prior selection where possible.
+
+### Optional presets
+
+| Preset | Typical purpose |
+| :--- | :--- |
+| Development | Concurrent coding agents, builds, language servers and process-tree memory footprint |
+| Compute | ML training, inference and compute jobs with accelerator utilization and memory emphasis |
+| Gaming | Frame pacing when available, thermal headroom, GPU and CPU utilization |
+| Server | CPU, memory pressure, storage latency and network activity |
+
+A preset is an editable lens. Users can hide, delete, duplicate, rename, restore and reorder presets, create their own lenses and set a preferred view for each host. Configurable fields include displayed metrics and charts, trailing workload column, grouping, sorting, filtering and warning thresholds for CPU PSI and memory pressure. Availability of a telemetry reading depends on the host and OS. An unavailable value should be clearly indicated.
+
+The Gaming HUD is a separate window behavior. It should remain available when another lens is selected. When native click-through is unsupported, the workspace provides an in-window fallback.
+
+### Platform telemetry and parity
+
+The view vocabulary is shared across operating systems. Equivalent diagnostic signals are collected when supported, but OS-specific pressure readings and accelerator capabilities differ.
+
+| Feature | Linux | macOS | Windows |
 | :--- | :--- | :--- | :--- |
-| **Agents Tree + Memory Pressure** | `/proc` trees + `cgroup v2` + `session_tag` + Memory PSI | `libproc` (`ri_phys_footprint`) + `IOReport` P/E/ANE + compressed/pageouts (sudoless) | Win32 / Job Object trees + `WorkingSetPrivate` + commit/pagefile pressure |
-| **ML & Compute Matrix** | AMD DRM `fdinfo` + `sysfs`/`hwmon` + dynamic `nvml-wrapper` + PSI dataloader detector | `IOReport` Metal GPU & ANE + `IOAccelerator` `AppUsage` per-PID GPU time (MLX / MPS / CoreML) | Dynamic `nvml-wrapper` + DXGI / `D3DKMT` per-PID VRAM/engines + PDH dataloader detector |
-| **Gaming Frame Pacing (`FrameMetrics`)** | Opt-in Vulkan/OpenGL present-timing layer (`VK_EXT_present_timing` / Wayland `wp_presentation` / MangoHud-compatible shm/pipe), graceful fallback to waiting row | Zero-TCC `IOAccelerator` `AppUsage` (`accumulatedGPUTime` / `lastSubmittedTime`) + `IOReport` + opt-in Metal drawable/HUD pacing (no Screen Recording prompt) | Dynamic `PresentMonAPI2` FFI (`libloading`) with DXGI / `D3DKMT` + `nvml-wrapper` fallback |
-| **Click-Through HUD Overlay (`GPUI`)** | Wayland `zwlr_layer_shell_v1` (empty input region) / X11 `_NET_WM_STATE_ABOVE` + XShape click-through | `NSPanel` (`.nonactivatingPanel`, `.fullScreenAuxiliary`, `.canJoinAllSpaces`, `ignoresMouseEvents = true`) | Borderless layered topmost window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE`) |
-| **Menu Bar / System Tray (`GPUI`)** | `StatusNotifierItem` over D-Bus (`ksni` / AppIndicator), graceful no-op fallback when no tray host exists | `NSStatusItem` menu bar icon + optional compact metric pill (pressure/power) + `NSPopover` Quick-Glance | `Shell_NotifyIcon` notification area icon + context menu + Quick-Glance flyout |
+| **Process groups and pressure** | procfs, session tags, PSI | libproc physical footprint, memory pressure, swap/pageouts | NT process inventory, session tags, Win32 commit and PDH queues |
+| **GPU metrics** | Compatible DRM/sysfs/hwmon, optional NVIDIA NVML | IOKit GPU metrics, IOReport/SMC power and sensors | DXGI and PDH, optional NVIDIA NVML |
+| **Game frame pacing** | Planned Vulkan/OpenGL provider | Planned Metal provider | Optional PresentMon API 3.3+, physical game verification pending |
+| **Detached HUD** | Wayland layer shell or X11 shape | NSPanel click-through | Layered topmost window when supported, in-window fallback for incompatible composition path |
+| **Native tray** | StatusNotifierItem over D-Bus | NSStatusItem and GPUI popover | Shell_NotifyIcon and GPUI popover |
+
+The current frame schema provides frametime, 1% low FPS, GPU busy time and game name. Show a waiting state when a fresh stream is absent. Frame pacing and GPU workload can suggest the origin of a stutter. Diagnostic labels should account for frame caps and timing uncertainty.

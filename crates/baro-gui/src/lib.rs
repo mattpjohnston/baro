@@ -2,10 +2,13 @@
 
 pub mod actions;
 pub mod hud;
+pub mod manage;
 mod overlay_sys;
+pub mod personalize;
 pub mod quick_glance;
 mod report_modal;
 pub mod ribbon;
+pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod tray;
@@ -16,3 +19,12 @@ pub mod view;
 pub fn init_overlay_platform_env() {
     overlay_sys::record_startup_display_env();
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use overlay_sys::release_startup_memory;
+
+#[cfg(target_os = "linux")]
+pub use overlay_sys::inherited_wayland_socket;
+
+#[cfg(windows)]
+pub use overlay_sys::show_startup_error;

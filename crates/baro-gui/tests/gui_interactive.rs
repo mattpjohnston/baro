@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use baro_core::collector::Collector as _;
 use baro_core::hosts::PeerStatus;
+use baro_core::profiles::{LensBook, LensConfig, Metric, Profile};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
     Bytes, FrameMetrics, HostId, Lens, Millis, NonNegF32, Percent, Pid, ProcessSample,
@@ -158,6 +159,10 @@ fn overlay_inspector_occludes_workspace_clicks_and_preserves_mid_drag_scrub() {
     let inspector_bounds = vcx
         .debug_bounds("baro-inspector")
         .expect("overlay inspector");
+    assert_eq!(
+        inspector_bounds.size.width,
+        px(Density::Comfortable.metrics().inspector_width_px)
+    );
     let ribbon_bounds = vcx
         .debug_bounds("baro-ribbon-canvas")
         .expect("ribbon bounds");
@@ -273,6 +278,79 @@ fn hover_freeze_locks_unfreezes_and_resets_when_switching_to_empty_host() {
 }
 
 #[test]
+fn text_size_shortcuts_scale_measurements_and_keep_settings_usable() -> gpui::Result<()> {
+    let (_, mut cx) = open_demo_view(size(px(1280.), px(820.)), 30)?;
+    let initial = cx.debug_bounds("baro-ribbon-label").expect("metric");
+    cx.simulate_keystrokes("ctrl-= ctrl-= ctrl-= ctrl-=");
+    cx.run_until_parked();
+    let large = cx.debug_bounds("baro-ribbon-label").expect("larger metric");
+    assert!(large.size.width > initial.size.width);
+    cx.simulate_keystrokes("ctrl-= ctrl-= ctrl-= ctrl-= ctrl-=");
+    cx.run_until_parked();
+    let maximum = cx
+        .debug_bounds("baro-ribbon-label")
+        .expect("largest metric");
+    assert!(maximum.size.width > large.size.width);
+    cx.simulate_keystrokes("ctrl--");
+    cx.run_until_parked();
+    let smaller = cx
+        .debug_bounds("baro-ribbon-label")
+        .expect("smaller metric");
+    assert!(smaller.size.width < maximum.size.width);
+    cx.simulate_keystrokes("ctrl-=");
+    cx.simulate_keystrokes("ctrl-, tab backspace");
+    cx.run_until_parked();
+    let field = cx.debug_bounds("settings-history-field").expect("history");
+    let dialog = cx.debug_bounds("baro-settings-dialog").expect("dialog");
+    assert!(dialog.contains(&field.center()));
+    cx.simulate_keystrokes("escape ctrl-0");
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("baro-ribbon-label"), Some(initial));
+    cleanup_window(cx);
+    Ok(())
+}
+
+#[test]
+fn keyboard_search_returns_to_its_button_after_about_and_settings() -> gpui::Result<()> {
+    let (view, mut cx) = open_demo_view(size(px(1280.), px(820.)), 30)?;
+    let activate = |cx: &mut VisualTestContext| -> gpui::Result<()> {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("enter")?,
+        });
+        cx.run_until_parked();
+        Ok(())
+    };
+    cx.simulate_keystrokes("tab tab tab");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    assert!(!view.read_with(&cx, |v, _| v.state.inspector_open));
+    cx.simulate_keystrokes("a b o u t enter");
+    assert!(view.read_with(&cx, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    cx.simulate_keystrokes("escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    cx.simulate_keystrokes("s e t t i n g s enter");
+    assert!(cx.debug_bounds("baro-settings-dialog").is_some());
+    cx.simulate_keystrokes("tab escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-palette-dialog").is_some());
+    cx.simulate_keystrokes("escape tab");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-prefs-modal").is_some());
+    cx.simulate_keystrokes("tab ctrl-,");
+    assert!(cx.debug_bounds("baro-settings-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    activate(&mut cx)?;
+    assert!(cx.debug_bounds("baro-prefs-modal").is_some());
+    cleanup_window(cx);
+    Ok(())
+}
+
+#[test]
 fn command_palette_layout_backdrop_dismiss_and_keyboard_execution() {
     let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
 
@@ -306,7 +384,7 @@ fn command_palette_layout_backdrop_dismiss_and_keyboard_execution() {
     vcx.simulate_keystrokes("g a m i n g space l e n s enter");
     let (palette_open, lens) = vcx.read_entity(&view, |v, _| (v.state.palette_open, v.state.lens));
     assert!(!palette_open);
-    assert_eq!(lens, Lens::Gaming);
+    assert_eq!(lens, 4);
 
     // Navigating then hitting Escape closes and resets selection index.
     vcx.simulate_keystrokes("ctrl-k down down escape");
@@ -326,24 +404,21 @@ fn responsive_rail_auto_collapse_and_toolbar_theme_density_controls() {
     assert!(vcx.debug_bounds("baro-left-rail").is_some());
     assert!(vcx.debug_bounds("toggle-rail-btn").is_some());
 
-    let density_btn = vcx
-        .debug_bounds("toggle-density-btn")
-        .expect("density button");
-    vcx.simulate_click(density_btn.center(), Modifiers::none());
+    // Density and theme moved off the toolbar to keyboard, palette and the appearance panel.
+    vcx.simulate_keystrokes("d");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.state.density),
         Density::Compact
     );
 
-    let theme_btn = vcx.debug_bounds("toggle-theme-btn").expect("theme button");
-    vcx.simulate_click(theme_btn.center(), Modifiers::none());
+    vcx.simulate_keystrokes("t");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.state.theme_mode),
         GuiThemeMode::Daylight
     );
     assert!(vcx.debug_bounds("baro-ribbon-canvas").is_some());
 
-    // Shrinking below 760px auto-hides rail + toggle button and ignores `b` toggle.
+    // Keep the readings visible before allocating space to the rail.
     vcx.simulate_resize(size(px(700.0), px(820.0)));
     vcx.refresh().expect("narrow resize redraw");
     vcx.run_until_parked();
@@ -442,10 +517,7 @@ fn hud_overlay_toggle_syncs_host_theme_corner_and_cleans_up_on_close() {
     assert_eq!(corner_after_reopen, Some(HudCorner::BottomRight));
 
     // Toolbar button toggles HUD off cleanly.
-    let hud_btn = vcx
-        .debug_bounds("toggle-hud-btn")
-        .expect("toolbar hud button");
-    vcx.simulate_click(hud_btn.center(), Modifiers::none());
+    vcx.simulate_keystrokes("ctrl-shift-o");
     vcx.run_until_parked();
     assert!(!vcx.read_entity(&view, |v, _| v.is_hud_open()));
     assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
@@ -604,7 +676,7 @@ fn hud_narrow_width_long_host_and_anomaly_preserve_limiter_without_overflow() {
         Density::Comfortable,
         None,
     );
-    state.lens = Lens::Gaming;
+    state.set_lens(4);
     state.push_local_snapshot(snap);
 
     let (view, mut vcx) = open_window_with_state(
@@ -1217,8 +1289,7 @@ fn macos_unified_titlebar_and_backdrop_transition_preserve_controls() {
     assert!(!vcx.read_entity(&view, |v, _| v.state.rail_collapsed));
 
     // Cycling `Native -> Dark -> Daylight -> Native` updates window background and retains the 78px inset.
-    let theme_btn = vcx.debug_bounds("toggle-theme-btn").expect("theme button");
-    vcx.simulate_click(theme_btn.center(), Modifiers::none());
+    vcx.simulate_keystrokes("t");
     assert_eq!(
         vcx.read_entity(&view, |v, _| (
             v.state.theme_mode,
@@ -1327,6 +1398,33 @@ fn windows_fluent_chrome_and_mica_guard_align_rows_cleanly() {
 }
 
 #[test]
+fn quick_glance_exposes_actions_and_switches_hosts_by_keyboard() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+    vcx.simulate_keystrokes("ctrl-shift-g");
+    let qg_handle = vcx
+        .read_entity(&view, |v, _| v.quick_glance_window_handle())
+        .expect("quick-glance handle");
+    let mut qg_vcx = VisualTestContext::from_window(qg_handle.into(), &vcx.cx);
+    qg_vcx.refresh().expect("refresh quick-glance");
+    qg_vcx.run_until_parked();
+    qg_vcx.simulate_accessibility_activation();
+    qg_vcx.simulate_keystrokes("h");
+    qg_vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_host_index()),
+        1
+    );
+    let tree = qg_vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(tree.contains("Quick-Glance") && tree.contains("Open Baro"));
+
+    qg_vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    cleanup_window(vcx);
+}
+
+#[test]
 fn quick_glance_popover_switches_hosts_toggles_hud_and_dismisses_cleanly() {
     let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
     let open_calls = Rc::new(Cell::new(0_usize));
@@ -1412,6 +1510,11 @@ fn quick_glance_popover_switches_hosts_toggles_hud_and_dismisses_cleanly() {
     vcx.run_until_parked();
     assert!(!vcx.read_entity(&view, |v, _| v.is_quick_glance_open()));
     assert_eq!(vcx.cx.update(|app| app.windows().len()), 1);
+
+    vcx.simulate_keystrokes("ctrl-shift-g");
+    assert!(vcx.read_entity(&view, |gui, _| gui.is_quick_glance_open()));
+    vcx.simulate_keystrokes("escape");
+    assert!(!vcx.read_entity(&view, |gui, _| gui.is_quick_glance_open()));
 
     // OS blur dismissal closes Quick-Glance and sets the 250ms tray-click debounce guard.
     vcx.simulate_keystrokes("ctrl-shift-g");
@@ -1765,6 +1868,500 @@ fn live_view_next_poll_delay_adapts_across_connecting_active_inactive_overlay_an
         });
     });
     app_cx.run_until_parked();
+}
+
+#[test]
+fn custom_lens_shortcuts_and_palette_respect_hidden_presets_and_ribbon_settings() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::General);
+    custom.name = String::from("Memory focus");
+    custom.metrics = vec![Metric::Memory];
+    custom.ribbon = false;
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("custom lens book");
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None)
+        .with_lenses(book);
+    preseed_demo_multi(&mut state, &mut sims, 10);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: Instant::now(),
+    };
+    let (view, mut vcx) = open_window_with_state(state, source, size(px(1280.0), px(820.0)))
+        .expect("custom lens view");
+
+    assert!(vcx.debug_bounds("baro-rail-lens-content-1").is_some());
+    assert!(vcx.debug_bounds("baro-rail-lens-content-2").is_none());
+    assert!(vcx.debug_bounds("baro-ribbon-canvas").is_some());
+
+    vcx.simulate_keystrokes("2");
+    vcx.refresh().expect("render custom lens");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.lens_label()),
+        "Memory focus"
+    );
+    assert!(vcx.debug_bounds("baro-ribbon-canvas").is_none());
+
+    vcx.simulate_keystrokes("9");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.lens_label()),
+        "Memory focus"
+    );
+    vcx.simulate_keystrokes("1");
+    vcx.refresh().expect("render default lens");
+    assert!(vcx.debug_bounds("baro-ribbon-canvas").is_some());
+    vcx.simulate_keystrokes("ctrl-k m e m o r y space f o c u s enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.lens_label()),
+        "Memory focus"
+    );
+
+    cleanup_window(vcx);
+}
+
+fn open_settings_demo() -> gpui::Result<(
+    Entity<BaroGuiView>,
+    VisualTestContext,
+    baro_gui::settings::SimulatedBackend,
+)> {
+    let (view, vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30)?;
+    let backend = vcx
+        .read_entity(&view, |v, _| v.demo_settings())
+        .ok_or_else(|| std::io::Error::other("expected demo settings"))?;
+    Ok((view, vcx, backend))
+}
+
+fn settings_of(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+) -> baro_gui::settings::SettingsEditor {
+    vcx.read_entity(view, |v, _| v.settings.clone())
+}
+
+#[test]
+fn settings_keyboard_save_then_confirmed_restart_stays_local_while_viewing_peer() {
+    use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::SettingsConfirm;
+    let (view, mut vcx, backend) = open_settings_demo().expect("settings demo");
+    vcx.update(|_, cx| view.update(cx, |v, _| v.state.select_host(1)));
+    let peers_before = vcx.read_entity(&view, |v, _| v.state.host_count());
+
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.open);
+    assert_eq!(
+        (ed.interval_draft.as_str(), ed.history_draft.as_str()),
+        ("1000", "900")
+    );
+    assert!(vcx.debug_bounds("baro-settings-dialog").is_some());
+
+    // Digits edit the draft instead of switching lenses.
+    let lens_before = vcx.read_entity(&view, |v, _| v.state.lens);
+    vcx.simulate_keystrokes("backspace backspace backspace backspace 5 0 0 enter");
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(&view, |v, _| v.state.lens), lens_before);
+    let ed = settings_of(&view, &mut vcx);
+    let saved = DaemonSettings::new(500, 900).expect("valid");
+    assert_eq!(ed.saved, Some(saved));
+    assert!(ed.restart_pending(), "active stays 1000 ms until restart");
+    assert_eq!(backend.snapshot(), (saved, Some(DaemonSettings::default())));
+
+    // Restart needs confirmation; Escape keeps the daemon running.
+    vcx.simulate_keystrokes("r");
+    assert_eq!(
+        settings_of(&view, &mut vcx).confirm,
+        Some(SettingsConfirm::Restart)
+    );
+    assert!(vcx.debug_bounds("baro-settings-restart-warning").is_some());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.open && ed.confirm.is_none());
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    vcx.simulate_keystrokes("r enter");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.active, Some(Ok(saved)));
+    assert!(!ed.restart_pending());
+    assert_eq!(backend.snapshot(), (saved, Some(saved)));
+
+    vcx.simulate_keystrokes("r");
+    let newer = DaemonSettings::new(300, 900).expect("valid settings");
+    backend.set_saved(newer);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(settings_of(&view, &mut vcx).saved, Some(newer));
+    assert_eq!(backend.snapshot(), (newer, Some(saved)));
+    vcx.simulate_keystrokes("r enter");
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot(), (newer, Some(newer)));
+
+    // The viewed peer and fleet are untouched by the local restart.
+    let (host_idx, host_count) = vcx.read_entity(&view, |v, _| {
+        (v.state.active_host_index(), v.state.host_count())
+    });
+    assert_eq!((host_idx, host_count), (1, peers_before));
+
+    vcx.simulate_keystrokes("escape");
+    assert!(!settings_of(&view, &mut vcx).open);
+    cleanup_window(vcx);
+}
+
+#[test]
+fn settings_pointer_validation_conflict_reset_and_cancel() {
+    use baro_core::settings::DaemonSettings;
+    let (view, mut vcx, backend) = open_settings_demo().expect("settings demo");
+
+    // Pointer access through the Command Palette.
+    vcx.simulate_keystrokes("ctrl-k s e t t i n g s enter");
+    vcx.run_until_parked();
+    assert!(settings_of(&view, &mut vcx).open);
+
+    // Invalid interval is rejected and nothing is written.
+    let interval = vcx
+        .debug_bounds("settings-interval-field")
+        .expect("interval field");
+    vcx.simulate_click(interval.center(), Modifiers::none());
+    vcx.simulate_keystrokes("backspace backspace backspace backspace 1 0");
+    let save = vcx.debug_bounds("settings-save-btn").expect("save btn");
+    vcx.simulate_click(save.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.draft().is_err());
+    assert!(matches!(
+        ed.notice,
+        Some(baro_gui::settings::SettingsNotice::Error(_))
+    ));
+    assert_eq!(backend.snapshot().0, DaemonSettings::default());
+
+    // Restart is refused while the draft is unsaved.
+    let restart = vcx
+        .debug_bounds("settings-restart-btn")
+        .expect("restart btn");
+    vcx.simulate_click(restart.center(), Modifiers::none());
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
+
+    // Fix the draft and edit history via pointer focus.
+    vcx.simulate_keystrokes("0");
+    let history = vcx
+        .debug_bounds("settings-history-field")
+        .expect("history field");
+    vcx.simulate_click(history.center(), Modifiers::none());
+    vcx.simulate_keystrokes("backspace backspace backspace 1 2 0");
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(
+        ed.draft(),
+        DaemonSettings::new(100, 120).map_err(String::from)
+    );
+
+    // Another client saves first: the draft survives and the baseline refreshes.
+    let other = DaemonSettings::new(2_000, 900).expect("valid");
+    backend.set_saved(other);
+    vcx.simulate_click(save.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.saved, Some(other));
+    assert_eq!(
+        (ed.interval_draft.as_str(), ed.history_draft.as_str()),
+        ("100", "120")
+    );
+    assert!(matches!(
+        ed.notice,
+        Some(baro_gui::settings::SettingsNotice::Error(_))
+    ));
+    assert_eq!(backend.snapshot().0, other);
+
+    // Saving again after review lands against the new baseline.
+    let save_after = vcx.debug_bounds("settings-save-btn").expect("save btn");
+    assert_eq!(
+        save_after, save,
+        "conflict notice must not shift the buttons"
+    );
+    vcx.simulate_click(save.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let mine = DaemonSettings::new(100, 120).expect("valid");
+    assert_eq!(backend.snapshot().0, mine);
+    assert_eq!(settings_of(&view, &mut vcx).saved, Some(mine));
+
+    // Defaults only fill the draft; Cancel closes without writing.
+    let reset = vcx.debug_bounds("settings-reset-btn").expect("reset btn");
+    vcx.simulate_click(reset.center(), Modifiers::none());
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.draft(), Ok(DaemonSettings::default()));
+    let cancel = vcx.debug_bounds("settings-cancel-btn").expect("cancel btn");
+    vcx.simulate_click(cancel.center(), Modifiers::none());
+    assert!(!settings_of(&view, &mut vcx).open);
+    assert_eq!(backend.snapshot().0, mine);
+
+    // Reopening reads the saved file again rather than the discarded draft.
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(
+        (ed.interval_draft.as_str(), ed.history_draft.as_str()),
+        ("100", "120")
+    );
+    cleanup_window(vcx);
+}
+
+#[test]
+fn settings_keyboard_stop_and_start_preserve_focus_confirm_and_remote_isolation() {
+    use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::{SettingsConfirm, SettingsField, SettingsNotice};
+    let (view, mut vcx, backend) = open_settings_demo().expect("settings demo");
+    vcx.update(|_, cx| view.update(cx, |v, _| v.state.select_host(1)));
+    let peers_before = vcx.read_entity(&view, |v, _| v.state.host_count());
+
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-settings-daemon-status").is_some());
+
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+    assert!(matches!(
+        settings_of(&view, &mut vcx).notice,
+        Some(SettingsNotice::Info(_))
+    ));
+
+    vcx.simulate_keystrokes("tab x");
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.focus, SettingsField::History);
+    assert_eq!(ed.confirm, Some(SettingsConfirm::Stop));
+    assert!(vcx.debug_bounds("baro-settings-stop-warning").is_some());
+
+    vcx.simulate_keystrokes("tab escape");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.open && ed.confirm.is_none());
+    assert_eq!(ed.focus, SettingsField::History);
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    vcx.simulate_keystrokes("x enter");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(backend.snapshot().1, None);
+    assert!(matches!(ed.active, Some(Err(_))));
+
+    vcx.simulate_keystrokes("r");
+    let ed = settings_of(&view, &mut vcx);
+    assert!(ed.confirm.is_none());
+    assert_eq!(backend.snapshot().1, None);
+    assert!(matches!(ed.notice, Some(SettingsNotice::Error(_))));
+
+    vcx.simulate_keystrokes("x");
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
+
+    vcx.simulate_keystrokes("backspace backspace backspace 6 0 0 s");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(backend.snapshot().1, None);
+    assert_eq!(ed.history_draft, "600");
+    assert!(matches!(ed.notice, Some(SettingsNotice::Error(_))));
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let saved = DaemonSettings::new(1000, 600).expect("valid");
+    assert_eq!(backend.snapshot(), (saved, None));
+
+    let newer = DaemonSettings::new(500, 600).expect("valid");
+    backend.set_saved(newer);
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    assert_eq!(settings_of(&view, &mut vcx).saved, Some(newer));
+    assert_eq!(backend.snapshot(), (newer, None));
+
+    vcx.simulate_keystrokes("s");
+    vcx.run_until_parked();
+    let ed = settings_of(&view, &mut vcx);
+    assert_eq!(ed.active, Some(Ok(newer)));
+    assert!(!ed.restart_pending());
+    assert_eq!(backend.snapshot(), (newer, Some(newer)));
+
+    let (host_idx, host_count) = vcx.read_entity(&view, |v, _| {
+        (v.state.active_host_index(), v.state.host_count())
+    });
+    assert_eq!((host_idx, host_count), (1, peers_before));
+
+    vcx.simulate_keystrokes("escape");
+    assert!(!settings_of(&view, &mut vcx).open);
+    cleanup_window(vcx);
+}
+
+#[test]
+fn settings_pointer_start_stop_confirm_and_compact_layout_stability() {
+    use baro_core::settings::DaemonSettings;
+    use baro_gui::settings::SettingsConfirm;
+    let (view, mut vcx) = open_demo_view(size(px(760.0), px(620.0)), 30).expect("compact demo");
+    let backend = vcx
+        .read_entity(&view, |v, _| v.demo_settings())
+        .expect("demo settings");
+
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+
+    let dialog = vcx.debug_bounds("baro-settings-dialog").expect("dialog");
+    let status = vcx
+        .debug_bounds("baro-settings-daemon-status")
+        .expect("daemon status");
+    let start_btn = vcx.debug_bounds("settings-start-btn").expect("start btn");
+    let stop_btn = vcx.debug_bounds("settings-stop-btn").expect("stop btn");
+    let restart_btn = vcx
+        .debug_bounds("settings-restart-btn")
+        .expect("restart btn");
+    let save_btn = vcx.debug_bounds("settings-save-btn").expect("save btn");
+
+    for bounds in [status, start_btn, stop_btn, restart_btn, save_btn] {
+        assert!(bounds.origin.x >= dialog.origin.x);
+        assert!(bounds.origin.x + bounds.size.width <= dialog.origin.x + dialog.size.width);
+        assert!(bounds.origin.y >= dialog.origin.y);
+        assert!(bounds.origin.y + bounds.size.height <= dialog.origin.y + dialog.size.height);
+    }
+    assert!(status.origin.x + status.size.width <= start_btn.origin.x);
+    assert!(start_btn.origin.x + start_btn.size.width <= stop_btn.origin.x);
+    assert!(stop_btn.origin.x + stop_btn.size.width <= restart_btn.origin.x);
+
+    vcx.simulate_click(stop_btn.center(), Modifiers::none());
+    assert_eq!(
+        settings_of(&view, &mut vcx).confirm,
+        Some(SettingsConfirm::Stop)
+    );
+    assert!(vcx.debug_bounds("baro-settings-stop-warning").is_some());
+    let keep = vcx
+        .debug_bounds("settings-keep-running-btn")
+        .expect("keep running btn");
+    vcx.simulate_click(keep.center(), Modifiers::none());
+    assert!(settings_of(&view, &mut vcx).confirm.is_none());
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    vcx.simulate_click(stop_btn.center(), Modifiers::none());
+    let confirm_stop = vcx
+        .debug_bounds("settings-confirm-stop-btn")
+        .expect("confirm stop btn");
+    vcx.simulate_click(confirm_stop.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, None);
+    assert_eq!(vcx.debug_bounds("settings-start-btn"), Some(start_btn));
+    assert_eq!(vcx.debug_bounds("settings-stop-btn"), Some(stop_btn));
+    assert_eq!(vcx.debug_bounds("settings-restart-btn"), Some(restart_btn));
+    assert_eq!(vcx.debug_bounds("settings-save-btn"), Some(save_btn));
+
+    vcx.simulate_click(start_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+    assert_eq!(vcx.debug_bounds("settings-start-btn"), Some(start_btn));
+    assert_eq!(vcx.debug_bounds("settings-stop-btn"), Some(stop_btn));
+    assert_eq!(vcx.debug_bounds("settings-restart-btn"), Some(restart_btn));
+    assert_eq!(vcx.debug_bounds("settings-save-btn"), Some(save_btn));
+
+    vcx.simulate_keystrokes("escape");
+    backend.set_active(None);
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(matches!(settings_of(&view, &mut vcx).active, Some(Err(_))));
+    let start_after = vcx.debug_bounds("settings-start-btn").expect("start btn");
+    assert_eq!(start_after, start_btn);
+    vcx.simulate_click(start_after.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(backend.snapshot().1, Some(DaemonSettings::default()));
+
+    cleanup_window(vcx);
+}
+
+#[test]
+fn health_and_history_updates_keep_workspace_controls_and_table_in_place() {
+    let mut sim = SimCollector::with_scenario(12, SimScenario::MlDataloader);
+    let mut initial = sim.preseed_history(5).remove(0);
+    initial.storage.psi = None;
+    initial.storage.await_ms = Millis::new(0.1);
+    initial.memory.psi = None;
+    initial.memory.pressure_pct = Percent::new(0.0);
+    initial.network.drops_per_sec = 0;
+    initial.network.errs_per_sec = 0;
+    let mut next = initial.clone();
+    next.timestamp_ms += 1000;
+    next.memory.pressure_pct = Percent::new(99.0);
+    let mut recovered = initial.clone();
+    recovered.timestamp_ms += 3000;
+    let mut notice = initial.clone();
+    notice.timestamp_ms += 2000;
+    notice.network.drops_per_sec = 10_000;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(initial);
+    let source = TelemetrySource::DemoSingle {
+        sim,
+        tick_ms: 60_000,
+        last_tick: Instant::now(),
+    };
+    let (view, mut vcx) =
+        open_window_with_state(state, source, size(px(1280.0), px(820.0))).expect("workspace");
+    let selectors = [
+        "baro-health-strip",
+        "baro-ribbon-canvas",
+        "pause-ribbon-btn",
+        "baro-workloads-hover",
+    ];
+    let before = selectors.map(|id| vcx.debug_bounds(id).expect(id));
+    for sample in [next, notice, recovered] {
+        vcx.update(|_, app| {
+            view.update(app, |gui, cx| {
+                gui.state.push_local_snapshot(sample);
+                cx.notify();
+            });
+        });
+        vcx.refresh().expect("updated frame");
+        vcx.run_until_parked();
+        for (id, previous) in selectors.into_iter().zip(before) {
+            let current = vcx.debug_bounds(id).expect(id);
+            assert_eq!(current.origin, previous.origin, "{id} moved on telemetry");
+            if id != "baro-workloads-hover" {
+                assert_eq!(current.size, previous.size, "{id} resized on telemetry");
+            }
+        }
+    }
+    cleanup_window(vcx);
+}
+
+#[test]
+fn a_short_workspace_keeps_the_first_workload_in_view() {
+    let (_, mut vcx) = open_demo_view(size(px(900.0), px(610.0)), 20).expect("workspace");
+    let row = vcx
+        .debug_bounds("baro-workload-row-0")
+        .expect("first workload");
+    assert!(row.bottom() <= px(610.0), "first row offscreen: {row:?}");
+    cleanup_window(vcx);
+}
+
+#[test]
+fn settings_unreadable_file_reports_actions_and_preserves_the_failed_operation() {
+    use baro_gui::settings::{SettingsEditor, SettingsNotice, SettingsReadout};
+    let mut editor = SettingsEditor::default();
+    assert!(editor.open());
+    editor.apply_loaded(Err("invalid daemon.json".into()));
+    assert!(editor.begin_start().is_none());
+    assert!(matches!(&editor.notice, Some(SettingsNotice::Error(e)) if e.contains("cannot start")));
+    assert!(!editor.request_restart());
+    assert!(
+        matches!(&editor.notice, Some(SettingsNotice::Error(e)) if e.contains("cannot restart"))
+    );
+    editor.close();
+    assert!(editor.open());
+    editor.apply_loaded(Ok(SettingsReadout {
+        saved: baro_core::settings::DaemonSettings::default(),
+        active: Err("offline".into()),
+    }));
+    assert!(editor.begin_start().is_some());
+    editor.finish_start(Err("could not open socket".into()));
+    editor.apply_loaded(Err("invalid daemon.json".into()));
+    assert!(matches!(editor.notice, Some(SettingsNotice::Error(e))
+        if e.contains("could not open socket") && e.contains("invalid daemon.json")));
 }
 
 type ReportLayoutBounds = (
@@ -2377,4 +2974,117 @@ fn gui_offline_session_survives_close_and_failed_reopen_and_live_refresh_keeps_t
             .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_modal_closes_before_settings_manage_and_information_panels() {
+    let (view, mut vcx) = open_demo_view(size(px(1280.0), px(820.0)), 30).expect("demo view");
+
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+
+    // Ctrl+, must close the report modal so Settings is visibly on top (never hidden underneath).
+    vcx.simulate_keystrokes("ctrl-,");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.debug_bounds("baro-settings-dialog").is_some());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Ctrl+Shift+M must also close the report modal before opening Manage.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.simulate_keystrokes("ctrl-shift-m");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Native Help menu action (AboutBaro) must also close the report modal cleanly.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.dispatch_action(baro_gui::actions::AboutBaro);
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.read_entity(&view, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Command Palette About action must also close the report modal cleanly.
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+    vcx.simulate_keystrokes("ctrl-k a b o u t enter");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.is_report_modal_open()));
+    assert!(vcx.debug_bounds("baro-report-dialog").is_none());
+    assert!(vcx.read_entity(&view, |v, _| matches!(
+        v.state.panel,
+        Some(baro_gui::state::Panel::About)
+    )));
+    cleanup_window(vcx);
+}
+
+#[test]
+fn gui_report_preserves_pinned_baseline_in_scrubbed_and_live_modes_and_custom_thresholds() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::Agents);
+    custom.name = String::from("Strict memory");
+    custom.memory_warning = 5;
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("custom lens book");
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None)
+        .with_lenses(book);
+    preseed_demo_multi(&mut state, &mut sims, 40);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: Instant::now(),
+    };
+    let (view, mut vcx) = open_window_with_state(state, source, size(px(1280.0), px(820.0)))
+        .expect("custom lens report view");
+
+    // Select custom lens slot 1 ("Strict memory"), scrub back, pin baseline, advance target, and open Report.
+    vcx.simulate_keystrokes("2 [ [ [ p ] r");
+    vcx.run_until_parked();
+    let (pinned_ts, report) = vcx.read_entity(&view, |v, _| {
+        (v.state.pinned_time(), v.state.report_preview().cloned())
+    });
+    let report = report.expect("report preview open");
+    assert_eq!(report.requested_range.pinned_baseline_ms, pinned_ts);
+    assert_eq!(report.baseline.selected_timestamp_ms, pinned_ts);
+    assert!(
+        report
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "custom_lens_preset_thresholds"),
+        "expected custom threshold disclosure in GUI report: {:?}",
+        report.uncertainties
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // Returning to live clears the pinned baseline so the next report returns to default live targeting.
+    vcx.simulate_keystrokes("space r");
+    vcx.run_until_parked();
+    let live_report = vcx
+        .read_entity(&view, |v, _| v.state.report_preview().cloned())
+        .expect("live gui report");
+    assert_eq!(live_report.requested_range.pinned_baseline_ms, None);
+    assert_eq!(live_report.requested_range.target_ms, None);
+    cleanup_window(vcx);
 }

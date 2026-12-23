@@ -441,6 +441,17 @@ pub enum PeerStatus {
     Reconnecting {
         last_error: Option<String>,
     },
+    /// The client is sampling locally after the daemon could not start.
+    LocalFallback {
+        reason: String,
+    },
+}
+
+impl PeerStatus {
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Reconnecting { .. })
+    }
 }
 
 /// Lightweight summary of a host's live health, transport state, and ring depth.

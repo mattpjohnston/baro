@@ -1,11 +1,13 @@
-use baro_core::types::Lens;
-
 use crate::state::GuiPeerSummary;
 use crate::theme::GuiThemeMode;
 
 gpui::actions!(
     baro_gui,
     [
+        AboutBaro,
+        GettingStarted,
+        DaemonSettings,
+        ManagePreferences,
         QuitApp,
         CloseWindow,
         ToggleHudOverlay,
@@ -19,10 +21,17 @@ gpui::actions!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiAction {
     SelectHost(usize),
-    SetLens(Lens),
+    SelectLens(usize),
     ToggleRail,
     TogglePause,
     JumpToPeakSpike,
+    PinSample,
+    CompareSample,
+    ComparePeak,
+    PreviewLenses,
+    UndoLens,
+    About,
+    Guide,
     ReturnToLive,
     ToggleTheme,
     SetTheme(GuiThemeMode),
@@ -34,6 +43,7 @@ pub enum GuiAction {
     ToggleQuickGlance,
     CycleTrayReadout,
     ToggleShowAllIdle,
+    OpenSettings,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -70,11 +80,19 @@ pub fn map_workspace_key(
         "]" | "right" => WorkspaceKeyOutcome::StepScrub(1),
         "j" | "down" => WorkspaceKeyOutcome::MoveWorkload(1),
         "k" | "up" => WorkspaceKeyOutcome::MoveWorkload(-1),
-        "1" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Auto)),
-        "2" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Agents)),
-        "3" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::MlCompute)),
-        "4" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::SetLens(Lens::Gaming)),
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !is_held => key
+            .parse::<usize>()
+            .ok()
+            .map_or(WorkspaceKeyOutcome::Ignore, |digit| {
+                WorkspaceKeyOutcome::Action(GuiAction::SelectLens(digit.saturating_sub(1)))
+            }),
         "space" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::TogglePause),
+        "p" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::PinSample),
+        "c" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::CompareSample),
+        "x" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ComparePeak),
+        "v" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::PreviewLenses),
+        "u" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::UndoLens),
+        "?" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::Guide),
         "b" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleRail),
         "enter" if !is_held => WorkspaceKeyOutcome::ToggleInspector,
         "d" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleDensity),
@@ -102,6 +120,7 @@ pub fn build_palette_commands(
     peers: &[GuiPeerSummary],
     active_spike_available: bool,
     is_live: bool,
+    lens_labels: &[&str],
 ) -> Vec<CommandEntry> {
     let mut entries = Vec::with_capacity(peers.len() + 20);
     for peer in peers {
@@ -113,17 +132,12 @@ pub fn build_palette_commands(
         });
     }
 
-    for (lens, shortcut) in [
-        (Lens::Auto, "1"),
-        (Lens::Agents, "2"),
-        (Lens::MlCompute, "3"),
-        (Lens::Gaming, "4"),
-    ] {
+    for (index, label) in lens_labels.iter().enumerate() {
         entries.push(CommandEntry {
             group: "Lens",
-            label: format!("{} lens", lens.label()),
-            shortcut,
-            action: GuiAction::SetLens(lens),
+            label: format!("{label} lens"),
+            shortcut: lens_shortcut(index),
+            action: GuiAction::SelectLens(index),
         });
     }
 
@@ -151,9 +165,49 @@ pub fn build_palette_commands(
         });
     }
 
+    for (group, label, shortcut, action) in [
+        (
+            "Timeline",
+            "Pin or unpin baseline",
+            "P",
+            GuiAction::PinSample,
+        ),
+        (
+            "Timeline",
+            "Compare selected sample",
+            "C",
+            GuiAction::CompareSample,
+        ),
+        (
+            "Timeline",
+            "Compare peak with prior unconstrained sample",
+            "X",
+            GuiAction::ComparePeak,
+        ),
+        ("Lens", "Preview lenses", "V", GuiAction::PreviewLenses),
+        ("Lens", "Undo lens selection", "U", GuiAction::UndoLens),
+        ("Help", "Getting started", "?", GuiAction::Guide),
+        ("Help", "About Baro", "", GuiAction::About),
+    ] {
+        entries.push(CommandEntry {
+            group,
+            label: label.into(),
+            shortcut,
+            action,
+        });
+    }
     push_report_palette_commands(&mut entries);
     push_static_palette_commands(&mut entries);
     entries
+}
+
+/// Keyboard shortcut for a visible lens slot, when one is available.
+#[must_use]
+pub fn lens_shortcut(index: usize) -> &'static str {
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        .get(index)
+        .copied()
+        .unwrap_or("")
 }
 
 fn push_report_palette_commands(entries: &mut Vec<CommandEntry>) {
@@ -200,7 +254,18 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
     } else {
         "Ctrl+Shift+G"
     };
+    let settings_shortcut = if cfg!(target_os = "macos") {
+        "Cmd+,"
+    } else {
+        "Ctrl+,"
+    };
     for (group, label, shortcut, action) in [
+        (
+            "Settings",
+            "Local daemon settings (sampling interval, history)",
+            settings_shortcut,
+            GuiAction::OpenSettings,
+        ),
         (
             "Overlay",
             "Toggle Gaming HUD overlay",
@@ -221,7 +286,7 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
         ),
         (
             "Workloads",
-            "Toggle expanded idle workloads",
+            "Toggle expanded background workloads",
             "i",
             GuiAction::ToggleShowAllIdle,
         ),

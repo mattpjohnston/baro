@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
-use crate::types::SystemSnapshot;
+use crate::lens::evaluate_subsystems;
+use crate::types::{HealthState, SystemSnapshot};
 
 /// Number of newest frames kept with full uncompacted process lists for fine-grained scrubbing.
 pub const AGED_FULL_RECENT_FRAMES: usize = 30;
@@ -15,7 +17,7 @@ const FOUR_GIB_BYTES: u64 = 4 * 1_073_741_824;
 /// Fixed-capacity ring buffer storing recent [`SystemSnapshot`] history for time-travel scrubbing.
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
-    frames: VecDeque<SystemSnapshot>,
+    frames: VecDeque<Arc<SystemSnapshot>>,
     capacity: NonZeroUsize,
     compacted_through_ts: Option<u64>,
     deferred_pinned_ts: Option<u64>,
@@ -58,18 +60,14 @@ impl HistoryStore {
         Self::new(cap)
     }
 
-    /// Returns chronological snapshots strictly newer than `since_ts_ms` (or all retained frames when `None`).
+    /// Returns chronological snapshots strictly newer than `since_ts_ms`, or all retained samples for `None`.
     #[must_use]
-    pub fn backfill_since(&self, since_ts_ms: Option<u64>) -> Vec<SystemSnapshot> {
-        match since_ts_ms {
-            None => self.frames.iter().cloned().collect(),
-            Some(since) => {
-                let start = self
-                    .frames
-                    .partition_point(|frame| frame.timestamp_ms <= since);
-                self.frames.range(start..).cloned().collect()
-            }
-        }
+    pub fn backfill_since(&self, since_ts_ms: Option<u64>) -> Vec<Arc<SystemSnapshot>> {
+        let start = since_ts_ms.map_or(0, |ts| {
+            self.frames
+                .partition_point(|frame| frame.timestamp_ms <= ts)
+        });
+        self.frames.range(start..).cloned().collect()
     }
 
     /// Pushes a snapshot, enforcing monotonic timestamps and bounded ring capacity.
@@ -79,7 +77,7 @@ impl HistoryStore {
             && prev.timestamp_ms == u64::MAX
         {
             snapshot.timestamp_ms = u64::MAX;
-            *prev = snapshot;
+            *prev = Arc::new(snapshot);
             if self.compacted_through_ts == Some(u64::MAX) {
                 self.compacted_through_ts = self
                     .frames
@@ -92,7 +90,7 @@ impl HistoryStore {
                 self.deferred_pinned_ts = None;
             }
         } else {
-            if let Some(prev) = self.frames.back()
+            if let Some(prev) = self.frames.back().map(Arc::as_ref)
                 && snapshot.timestamp_ms <= prev.timestamp_ms
             {
                 snapshot.timestamp_ms = prev.timestamp_ms.saturating_add(1);
@@ -100,7 +98,7 @@ impl HistoryStore {
             if self.frames.len() == self.capacity.get() {
                 let _ = self.frames.pop_front();
             }
-            self.frames.push_back(snapshot);
+            self.frames.push_back(Arc::new(snapshot));
         }
 
         debug_assert!(self.frames.len() <= self.capacity.get());
@@ -136,7 +134,7 @@ impl HistoryStore {
                 && let Some(frame) = self.frames.get_mut(pos)
                 && frame.timestamp_ms == prev_deferred
             {
-                compact_snapshot_processes(frame, max_aged_procs);
+                compact_snapshot_processes(Arc::make_mut(frame), max_aged_procs);
             }
             self.deferred_pinned_ts = None;
         }
@@ -149,7 +147,7 @@ impl HistoryStore {
                 if Some(frame.timestamp_ms) == pinned_ts {
                     self.deferred_pinned_ts = pinned_ts;
                 } else {
-                    compact_snapshot_processes(frame, max_aged_procs);
+                    compact_snapshot_processes(Arc::make_mut(frame), max_aged_procs);
                 }
             }
         }
@@ -161,16 +159,16 @@ impl HistoryStore {
     /// Most recent snapshot.
     #[must_use]
     pub fn latest(&self) -> Option<&SystemSnapshot> {
-        self.frames.back()
+        self.frames.back().map(Arc::as_ref)
     }
 
     /// Snapshot at index `0..len()`.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&SystemSnapshot> {
-        self.frames.get(index)
+        self.frames.get(index).map(Arc::as_ref)
     }
 
-    /// Resolves the index matching `timestamp_ms`, or the oldest retained frame if evicted.
+    /// Finds the first frame at or after the timestamp, clamped to the retained range.
     #[must_use]
     pub fn index_by_timestamp(&self, timestamp_ms: u64) -> Option<usize> {
         if self.frames.is_empty() {
@@ -180,6 +178,13 @@ impl HistoryStore {
             .frames
             .partition_point(|frame| frame.timestamp_ms < timestamp_ms);
         Some(pos.min(self.frames.len().saturating_sub(1)))
+    }
+
+    /// Pins and comparisons must never substitute a neighbour for a missing reading.
+    #[must_use]
+    pub fn exact_index(&self, timestamp_ms: u64) -> Option<usize> {
+        let idx = self.index_by_timestamp(timestamp_ms)?;
+        (self.get(idx)?.timestamp_ms == timestamp_ms).then_some(idx)
     }
 
     /// Number of stored frames.
@@ -202,7 +207,7 @@ impl HistoryStore {
 
     /// Iterates stored frames from oldest to newest.
     pub fn iter(&self) -> impl Iterator<Item = &SystemSnapshot> {
-        self.frames.iter()
+        self.frames.iter().map(Arc::as_ref)
     }
 
     /// Whole seconds separating frame `index` from the latest frame.
@@ -225,17 +230,48 @@ impl HistoryStore {
             .map(|(idx, _)| idx)
     }
 
-    /// Index of the highest-pressure snapshot that actually left [`HealthState::Healthy`].
+    /// Selects the most severe retained observation, favoring real constraints over notices.
     #[must_use]
     pub fn find_peak_spike_index(&self) -> Option<usize> {
+        self.find_peak_spike_index_by(|frame| evaluate_subsystems(frame).worst())
+    }
+
+    /// Resolves the active frame index for an optional scrubbed timestamp (`None` = latest live frame).
+    #[must_use]
+    pub fn active_index_for(&self, pinned_timestamp_ms: Option<u64>) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        match pinned_timestamp_ms {
+            None => Some(self.len().saturating_sub(1)),
+            Some(timestamp_ms) => self.exact_index(timestamp_ms),
+        }
+    }
+
+    /// Uses the supplied lens's warning rules to rank the retained samples.
+    #[must_use]
+    pub fn find_peak_spike_index_by(
+        &self,
+        health: impl Fn(&SystemSnapshot) -> HealthState,
+    ) -> Option<usize> {
         self.frames
             .iter()
             .enumerate()
-            .filter(|(_, frame)| has_non_healthy_subsystem(frame))
-            .max_by(|(_, a), (_, b)| {
-                snapshot_pressure_score(a).total_cmp(&snapshot_pressure_score(b))
+            .filter_map(|(idx, frame)| {
+                let severity = health(frame);
+                (severity != HealthState::Healthy).then(|| {
+                    let score = if severity == HealthState::Notice {
+                        frame.network.peak_counter_rate() as f32
+                    } else {
+                        snapshot_pressure_score(frame)
+                    };
+                    (idx, severity, score)
+                })
             })
-            .map(|(idx, _)| idx)
+            .max_by(|(_, a, a_score), (_, b, b_score)| {
+                a.cmp(b).then_with(|| a_score.total_cmp(b_score))
+            })
+            .map(|(idx, _, _)| idx)
     }
 }
 
@@ -302,17 +338,23 @@ pub fn compact_snapshot_processes(snapshot: &mut SystemSnapshot, max_procs: usiz
 
     retain_ancestor_chains(procs, &by_pid, &mut keep);
 
-    let mut idx = 0_usize;
-    snapshot.processes.retain(|_| {
-        let keep_this = keep.get(idx).copied().unwrap_or(false);
-        idx = idx.saturating_add(1);
-        keep_this
-    });
-    let dropped = orig_len.saturating_sub(snapshot.processes.len());
+    let retained = keep.iter().filter(|&&selected| selected).count();
+    let dropped = orig_len - retained;
+    if dropped == 0 {
+        return;
+    }
+
+    // On glibc, shrinking in place left nearly 40 MiB resident after a 900-frame backfill (#42).
+    let mut compact = Vec::with_capacity(retained);
+    for (process, selected) in snapshot.processes.drain(..).zip(keep) {
+        if selected {
+            compact.push(process);
+        }
+    }
+    snapshot.processes = compact;
     snapshot.compacted_omitted_procs = snapshot
         .compacted_omitted_procs
         .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
-    snapshot.processes.shrink_to_fit();
 }
 
 fn mark_top_candidates(
@@ -481,10 +523,6 @@ fn retain_ancestor_chains(
     }
 }
 
-fn has_non_healthy_subsystem(s: &SystemSnapshot) -> bool {
-    crate::lens::evaluate_subsystems(s).has_non_healthy()
-}
-
 /// Composite USE pressure score shared by ring-buffer spike jumps and incident reports.
 #[must_use]
 pub fn snapshot_pressure_score(s: &SystemSnapshot) -> f32 {
@@ -511,7 +549,16 @@ pub fn snapshot_pressure_score(s: &SystemSnapshot) -> f32 {
         .as_ref()
         .map_or(0.0, |f| (f.frametime_ms.value() - 10.0).max(0.0) * 3.0);
 
+    let network = s
+        .network
+        .evidence
+        .as_ref()
+        .filter(|e| e.health == HealthState::Pressured && !e.recovering && e.age_ms == 0)
+        .and_then(|e| e.interval.affected_pct())
+        .map_or(0.0, crate::types::Percent::value);
+
     cpu_psi
+        + network
         + irq_psi
         + mem_psi
         + io_psi

@@ -1,0 +1,94 @@
+--- a/crates/baro-gui/src/view.rs
++++ b/crates/baro-gui/src/view.rs
+@@ -5376,7 +5376,6 @@
+     pal: &GuiPalette,
+     window: &mut Window,
+ ) {
+-    const SLICES: usize = 8;
+     let fade = 1.0 - frame.progress.clamp(0.0, 1.0);
+     let span = (w - 1.5).max(0.0);
+     let to_x = frame.to_ratio * span;
+@@ -5385,24 +5384,38 @@
+             let travel = (frame.to_ratio - frame.from_ratio) * span;
+             let len =
+                 travel.abs().clamp(w * 0.008, w * 0.08) * 0.9f32.mul_add(-frame.progress, 1.0);
+-            let slice_w = (len / SLICES as f32).max(0.5);
+-            for i in 0..SLICES {
+-                let offset = slice_w * i as f32;
+-                let x = if travel > 0.0 {
+-                    to_x - offset - slice_w
+-                } else {
+-                    to_x + 1.5 + offset
+-                };
+-                let alpha = 0.22 * fade * (1.0 - i as f32 / SLICES as f32);
+-                paint_rect(
+-                    window,
+-                    Bounds {
+-                        origin: point(bounds.origin.x + px(x.clamp(0.0, span)), bounds.origin.y),
+-                        size: size(px(slice_w), bounds.size.height),
+-                    },
+-                    pal.accent.opacity(alpha),
+-                );
+-            }
++            let slice_w = (len / 8.0).max(0.5);
++            let (near, far) = if travel > 0.0 {
++                (to_x - 7.0 * slice_w - slice_w, to_x - slice_w)
++            } else {
++                (to_x + 1.5, to_x + 1.5 + 7.0 * slice_w)
++            };
++            let left = near.clamp(0.0, span);
++            let right = far.clamp(0.0, span) + slice_w;
++            // Benchmark transport: keep this quad unshaped so GPUI cannot split it.
++            // The patched renderer consumes these fields before gradient shading.
++            let metadata = Hsla {
++                h: -43.0,
++                s: bounds.origin.x / px(1.0),
++                l: window.scale_factor(),
++                a: 1.0,
++            };
++            let color = pal.accent.opacity(0.22 * fade);
++            window.paint_quad(quad(
++                Bounds {
++                    origin: point(bounds.origin.x + px(left), bounds.origin.y),
++                    size: size(px(right - left), bounds.size.height),
++                },
++                Corners::all(px(0.0)),
++                gpui::linear_gradient(
++                    if travel > 0.0 { -slice_w } else { slice_w },
++                    gpui::linear_color_stop(color, to_x),
++                    gpui::linear_color_stop(color, span),
++                ),
++                Edges::all(px(0.0)),
++                metadata,
++                BorderStyle::Solid,
++            ));
+         }
+         CursorEffect::Ripple => {
+             let last = samples.len().saturating_sub(1);
+@@ -5417,10 +5430,22 @@
+                     origin: point(bounds.origin.x + px(to_x - r), bounds.origin.y + px(cy - r)),
+                     size: size(px(r * 2.0), px(r * 2.0)),
+                 },
+-                Corners::all(px(r)),
+-                transparent_black(),
+-                Edges::all(px(1.5)),
+-                pal.accent.opacity(0.55 * fade),
++                Corners::all(px(0.0)),
++                gpui::linear_gradient(
++                    r * window.scale_factor(),
++                    gpui::linear_color_stop(
++                        pal.accent.opacity(0.55 * fade),
++                        (1.5 * window.scale_factor() - 0.5).ceil().max(1.0),
++                    ),
++                    gpui::linear_color_stop(pal.accent.opacity(0.55 * fade), 1.0),
++                ),
++                Edges::all(px(0.0)),
++                Hsla {
++                    h: -44.0,
++                    s: 0.0,
++                    l: 0.0,
++                    a: 1.0,
++                },
+                 BorderStyle::Solid,
+             ));
+         }

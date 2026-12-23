@@ -24,7 +24,7 @@ jobs:
     name: Full gate (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
@@ -50,8 +50,9 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
       arch: ${{ steps.filter.outputs.arch }}
+      package: ${{ steps.filter.outputs.package }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - name: Classify changed paths
@@ -65,6 +66,7 @@ jobs:
               echo "rust=true"
               echo "gui=true"
               echo "arch=true"
+              echo "package=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -74,6 +76,7 @@ jobs:
               echo "rust=true"
               echo "gui=true"
               echo "arch=true"
+              echo "package=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -81,10 +84,14 @@ jobs:
           rust=false
           gui=false
           arch=false
+          package=false
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-mem|scripts/check)
+              packaging/*|scripts/package|scripts/package-notices|tests/test_package.py)
+                package=true
+                ;;
+              *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
                 ;;
               scripts/check-arch|scripts/check-arch-dup-baseline.json|scripts/test-check-arch|tests/test_check_arch.py)
                 arch=true
@@ -96,6 +103,7 @@ jobs:
                 rust=true
                 gui=true
                 arch=true
+                package=true
                 ;;
               *)
                 rust=true
@@ -107,6 +115,7 @@ jobs:
             echo "rust=$rust"
             echo "gui=$gui"
             echo "arch=$arch"
+            echo "package=$package"
           } >> "$GITHUB_OUTPUT"
 
   macos-arch-check:
@@ -120,7 +129,7 @@ jobs:
       needs.changes.outputs.arch == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
@@ -142,7 +151,7 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
@@ -178,24 +187,88 @@ jobs:
         if: github.event_name != 'pull_request'
         run: cargo test --workspace --locked
 
-  release-build:
-    name: Release build (Linux)
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+  native-packages:
+    name: Native package (${{ matrix.label }})
+    needs: [changes]
+    if: >-
+      !cancelled() && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.package == 'true'
+      )
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-latest
+            arch: X64
+            target: x86_64-unknown-linux-gnu
+          - label: macOS
+            os: macos-latest
+            arch: ARM64
+            target: aarch64-apple-darwin
+          - label: Windows
+            os: windows-latest
+            arch: X64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+      - name: Check native runner and Rust host
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = "${{ matrix.arch }}"
+          rustc -vV
+          test "$(rustc --print host-tuple)" = "$CARGO_BUILD_TARGET"
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-release
-          key: release-linux
+          key: release-${{ matrix.os }}
       - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
-      - name: Build release workspace
-        run: cargo build --workspace --release --locked
+      - name: Build native release binaries
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --workspace --release --locked
+      - name: Build separate Windows profiling fixture
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --release -p barod --example profile_history
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: profile-history-windows-${{ github.sha }}
+          path: target/${{ matrix.target }}/release/examples/profile_history.exe
+          if-no-files-found: error
+      - name: Package and smoke test
+        id: package
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/package
+          else
+            python3 scripts/package
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: target/packages/${{ steps.package.outputs.name }}.*
+          if-no-files-found: error
+          compression-level: 0

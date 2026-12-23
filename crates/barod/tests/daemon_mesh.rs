@@ -30,6 +30,119 @@ fn unique_sock_path(tag: &str) -> PathBuf {
         .join("b.sock")
 }
 
+#[test]
+fn local_collection_switches_to_a_late_daemon_without_restarting_the_client()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_late_daemon(false)
+}
+
+#[test]
+fn local_collection_resumes_if_a_late_daemon_leaves_before_its_first_tick()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_late_daemon(true)
+}
+
+fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let manager = MultiHostManager::start(vec![PeerSpec::LocalDaemonOrFallback {
+        label: HostId::localhost(),
+        socket_path: PathBuf::new(),
+        tcp_fallback: Some(format!("tcp://{address}")),
+        autostart: false,
+        tick_ms: 100,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last_provenance = None;
+    let last_sample = loop {
+        let mut found = None;
+        for update in manager.drain_updates() {
+            match update {
+                PeerUpdate::Provenance { source_kind, .. } => {
+                    last_provenance = Some(source_kind);
+                }
+                PeerUpdate::Tick { snapshot, .. } => {
+                    found = Some(snapshot.timestamp_ms);
+                }
+                _ => {}
+            }
+        }
+        if let Some(ts) = found {
+            break ts;
+        }
+        assert!(Instant::now() < deadline, "missing local telemetry");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        last_provenance,
+        Some(baro_core::report::ReplaySourceKind::LocalCollector),
+        "fallback collection must establish LocalCollector provenance"
+    );
+
+    let mut collector = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut frame = collector.collect()?;
+    frame.timestamp_ms = last_sample;
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            preseed: vec![frame],
+            tick_ms: if disconnect_before_tick { 60_000 } else { 100 },
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (_, listener) = server.serve_tcp(&address.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut backfilled = false;
+    let mut live = false;
+    while Instant::now() < deadline && !live {
+        for update in manager.drain_updates() {
+            match update {
+                PeerUpdate::Provenance { source_kind, .. } => {
+                    last_provenance = Some(source_kind);
+                }
+                PeerUpdate::Backfill { frames, .. } => {
+                    assert!(
+                        frames.is_empty(),
+                        "replayed history from before the handover"
+                    );
+                    backfilled = true;
+                    if disconnect_before_tick {
+                        server.shutdown();
+                    }
+                }
+                PeerUpdate::Tick { snapshot, .. } if backfilled => {
+                    if disconnect_before_tick {
+                        assert!(snapshot.timestamp_ms > last_sample);
+                    } else {
+                        assert_eq!(snapshot.host.id.as_str(), "linux-ml");
+                    }
+                    live = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(manager);
+    server.shutdown();
+    listener.join().map_err(|_| "listener thread panicked")?;
+    assert!(backfilled, "client never subscribed to the daemon");
+    assert!(live, "missing live telemetry after handover");
+    if disconnect_before_tick {
+        assert_eq!(
+            last_provenance,
+            Some(baro_core::report::ReplaySourceKind::LocalCollector),
+            "aborted handover before first daemon tick must keep LocalCollector provenance"
+        );
+    } else {
+        assert_eq!(
+            last_provenance,
+            Some(baro_core::report::ReplaySourceKind::LiveDaemon),
+            "completed daemon handover must switch provenance to LiveDaemon"
+        );
+    }
+    Ok(())
+}
+
 fn spawn_sim_tcp_server_with_batch(
     scenario: SimScenario,
     seed: u64,
@@ -110,6 +223,7 @@ fn daemon_probe_failover_and_zero_gap_backfill_work_end_to_end() {
 
     let probe = probe_endpoints(&ordered).expect("probe endpoints");
     assert_eq!(probe.transport, "tcp");
+    assert_eq!(probe.tick_ms, 60);
     assert!(probe.history_len >= 8);
     assert_eq!(probe.history_capacity, 200);
 
@@ -895,23 +1009,25 @@ fn unix_socket_safety_symlinks_and_stop_local_daemon_guards() {
     assert_eq!(parent_mode, 0o755);
     std::fs::remove_file(&sock_path).expect("rm regular file");
 
-    // M2: Reject pid 0 when a live listener accepts and closes without ShutdownAck (exercises parse_nonzero_pid).
+    // A stale PID file cannot authorize shutdown if the socket never acknowledges it.
     let pid_zero_sock = base_dir.join("pid_zero.sock");
     let pid_zero_file = pid_path_for_socket(&pid_zero_sock);
     std::fs::write(&pid_zero_file, "0\n").expect("write pid 0");
     let zero_listener = UnixListener::bind(&pid_zero_sock).expect("bind silent listener");
     let zero_accept = std::thread::spawn(move || {
-        use std::io::Read;
-
         if let Ok((mut peer, _addr)) = zero_listener.accept() {
-            let mut buf = [0_u8; 64];
-            let _ = peer.read(&mut buf);
+            // Drain the complete shutdown frame before closing so the client never hits a mid-write EPIPE.
+            let _ = read_frame_bounded::<_, ClientRequest>(&mut peer, Duration::from_secs(2), None);
         }
     });
     let zero_err = stop_local_daemon(&pid_zero_sock).expect_err("pid 0 rejected");
     assert_eq!(
         zero_err.kind(),
         std::io::Error::new(std::io::ErrorKind::InvalidData, "").kind()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pid_zero_file).expect("pid file remains"),
+        "0\n"
     );
     let _ = zero_accept.join();
     let _ = std::fs::remove_file(&pid_zero_sock);

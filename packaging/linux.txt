@@ -1,0 +1,25 @@
+Baro preview for x86-64 GNU/Linux
+
+Extract the whole archive. Keep the three programs together.
+This build is unsigned. It needs glibc and libgcc. See build.txt for linked
+libraries. The desktop needs X11 or Wayland, xkbcommon, xkbcommon-x11,
+XCB, fonts and a Vulkan or OpenGL driver.
+
+Verify the archive before extracting it with sha256sum -c <archive>.sha256.
+
+Desktop
+    Open baro-gui in a file manager that allows executable files.
+    For an application menu entry, put the three programs in ~/.local/bin
+    on your desktop session's PATH and copy baro.desktop to
+    ~/.local/share/applications/. Copy baro.svg to
+    ~/.local/share/icons/hicolor/scalable/apps/.
+
+Interactive terminal
+    Run ./baro in the extracted folder. Press q to quit.
+
+Scripted snapshot
+    Run ./baro --once --json in the extracted folder.
+
+To replace or remove this build, close the clients. If the daemon is running,
+run ./baro server stop before deleting the programs and any menu entry.
+Extract updates into a new folder. Removing the programs leaves settings in place.

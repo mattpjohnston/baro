@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use baro_collectors::NativeCollector;
+use baro_core::settings::DaemonSettings;
 use baro_core::sim::{SimCollector, SimScenario};
 use barod::server::{DaemonConfig, DaemonServer};
+use barod::settings;
 use clap::{Parser, ValueEnum};
 
 #[cfg(not(unix))]
@@ -31,7 +33,7 @@ impl From<CliScenario> for SimScenario {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "barod", about = "Always-on baro telemetry daemon")]
+#[command(version, name = "barod", about = "Always-on baro telemetry daemon")]
 struct Cli {
     /// Unix socket path (Unix platforms only).
     #[arg(long)]
@@ -46,12 +48,12 @@ struct Cli {
     stdio: bool,
 
     /// Collection interval in milliseconds.
-    #[arg(long, default_value_t = 1_000)]
-    tick_ms: u64,
+    #[arg(long)]
+    tick_ms: Option<u64>,
 
     /// Number of history frames buffered in memory.
-    #[arg(long, default_value_t = 900)]
-    history_frames: usize,
+    #[arg(long)]
+    history_frames: Option<usize>,
 
     /// Run with simulated telemetry instead of live OS counters.
     #[arg(long)]
@@ -86,9 +88,6 @@ impl Drop for PidFileGuard {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let capacity = std::num::NonZeroUsize::new(cli.history_frames.max(1))
-        .unwrap_or(std::num::NonZeroUsize::MIN);
-
     #[cfg(unix)]
     if cli.stdio && !cli.demo {
         let sock = cli
@@ -100,23 +99,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let saved = if cli.tick_ms.is_some() && cli.history_frames.is_some() {
+        DaemonSettings::default()
+    } else {
+        settings::load(&settings::default_path())?
+    };
+    let effective = DaemonSettings::new(
+        cli.tick_ms.unwrap_or(saved.tick_ms()),
+        cli.history_frames.unwrap_or(saved.history_frames()),
+    )?;
+    let mut config = DaemonConfig {
+        tick_ms: effective.tick_ms(),
+        history_capacity: effective.capacity(),
+        ..DaemonConfig::default()
+    };
     let server = if cli.demo {
         let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
-        let preseed = sim.preseed_history(capacity.get().min(120));
-        let config = DaemonConfig {
-            tick_ms: cli.tick_ms.max(50),
-            history_capacity: capacity,
-            preseed,
-            ..DaemonConfig::default()
-        };
+        config.preseed = sim.preseed_history(effective.history_frames().min(120));
         DaemonServer::spawn(sim, config)?
     } else {
-        let config = DaemonConfig {
-            tick_ms: cli.tick_ms.max(50),
-            history_capacity: capacity,
-            preseed: Vec::new(),
-            ..DaemonConfig::default()
-        };
         DaemonServer::spawn(NativeCollector::new(), config)?
     };
 

@@ -83,6 +83,7 @@ const CANONICAL_UNCERTAINTY_CODES: &[&str] = &[
     "task_markers_evicted",
     "task_markers_lower_priority_dropped",
     "task_markers_stale_source",
+    "custom_lens_preset_thresholds",
 ];
 
 const SENSITIVE_KEYWORDS: &[&str] = &[
@@ -1216,11 +1217,52 @@ fn validate_bounds_and_ranges(report: &IncidentReport) -> Result<(), ReportError
     Ok(())
 }
 
+fn is_ascii_digits(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_baro_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 32 {
+        return false;
+    }
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut nums = core.split('.');
+    let valid_core = nums.next().is_some_and(is_ascii_digits)
+        && nums.next().is_some_and(is_ascii_digits)
+        && nums.next().is_some_and(is_ascii_digits)
+        && nums.next().is_none();
+    if !valid_core {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(pre) => {
+            let mut parts = pre.split('.');
+            let Some(channel) = parts.next() else {
+                return false;
+            };
+            if !matches!(channel, "alpha" | "beta" | "rc" | "dev" | "pre") {
+                return false;
+            }
+            match (parts.next(), parts.next()) {
+                (None, None) => true,
+                (Some(num), None) => is_ascii_digits(num),
+                _ => false,
+            }
+        }
+    }
+}
+
 fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportError> {
-    if !report.exported_by.starts_with("baro ")
-        || report.exported_by.len() > 48
-        || contains_private_or_cmdline_token(&report.exported_by)
-    {
+    let Some(header_version) = report.exported_by.strip_prefix("baro ") else {
+        return Err(ReportError::InvalidData(String::from(
+            "invalid exported_by header",
+        )));
+    };
+    if report.exported_by.len() > 48 || !is_valid_baro_version(header_version) {
         return Err(ReportError::InvalidData(String::from(
             "invalid exported_by header",
         )));
@@ -1234,11 +1276,11 @@ fn validate_text_and_provenance(report: &IncidentReport) -> Result<(), ReportErr
         MAX_TEXT_FIELD_CHARS,
         "baseline.rationale",
     )?;
-    validate_safe_text(
-        &report.provenance.baro_version,
-        32,
-        "provenance.baro_version",
-    )?;
+    if !is_valid_baro_version(&report.provenance.baro_version) {
+        return Err(ReportError::InvalidData(String::from(
+            "invalid provenance.baro_version",
+        )));
+    }
     validate_safe_text(
         &report.provenance.replay_hint,
         128,

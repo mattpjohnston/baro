@@ -147,8 +147,8 @@ impl FrameBound {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CpuBound => "CPU-bound",
-            Self::GpuBound => "GPU-bound",
+            Self::CpuBound => "Likely CPU-limited",
+            Self::GpuBound => "Likely GPU-limited",
         }
     }
 }
@@ -194,7 +194,9 @@ pub struct HudReadout {
 #[must_use]
 pub fn build_hud_readout(view: &ActiveGuiView<'_>) -> HudReadout {
     let peer_state = match view.peer_status {
-        PeerStatus::Local | PeerStatus::Connected { .. } => HudPeerState::Live,
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+            HudPeerState::Live
+        }
         PeerStatus::Connecting => HudPeerState::Connecting,
         PeerStatus::Reconnecting { .. } => HudPeerState::Reconnecting,
     };
@@ -710,7 +712,7 @@ impl Render for HudOverlayView {
         };
 
         let (pal, readout, theme_tag, hud_radius) = main_entity.read_with(cx, |main, _| {
-            let pal = main.state.resolved_palette();
+            let pal = main.palette();
             let active = main.state.active_view();
             let theme_tag = main.state.effective_theme_tag();
             let hud_radius = px(main.state.platform_chrome().hud_radius_px);

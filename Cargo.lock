@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "baro-collectors"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 dependencies = [
  "baro-core",
  "libc",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "baro-core"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 dependencies = [
  "postcard",
  "proptest",
@@ -638,11 +638,13 @@ dependencies = [
 
 [[package]]
 name = "baro-gui"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 dependencies = [
+ "accesskit",
  "baro-core",
  "barod",
  "clap",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "objc2 0.6.5",
@@ -658,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "baro-tui"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 dependencies = [
  "baro-collectors",
  "baro-core",
@@ -666,19 +668,21 @@ dependencies = [
  "clap",
  "crossterm",
  "ratatui",
+ "serde",
  "serde_json",
  "unicode-width",
 ]
 
 [[package]]
 name = "barod"
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 dependencies = [
  "baro-collectors",
  "baro-core",
  "clap",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2524,8 +2528,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51"
 dependencies = [
  "accesskit",
  "accesskit_unix",

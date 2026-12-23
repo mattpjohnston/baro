@@ -1932,7 +1932,7 @@
       </div>
 
       <div class="stage-right">
-        <span class="stage-hint">Drag the Pressure ribbon to rewind time, switch peers in the rail, hover Workloads to freeze order, Ctrl+K for commands</span>
+        <span class="stage-hint">Design preview · Simulated data and actions · Ctrl+K for commands</span>
       </div>
     </div>
 
@@ -2075,7 +2075,7 @@
                 <div class="subsystems-header">
                   <div class="section-title-group">
                     <span class="section-title">Subsystems</span>
-                    <span class="section-subtitle" id="activeLensSubtitle">Agents lens</span>
+                    <span class="section-subtitle" id="activeLensSubtitle">Default lens</span>
                   </div>
                 </div>
                 <div class="subsystems-list" id="subsystemsList"></div>
@@ -2102,7 +2102,7 @@
 
               <footer class="ws-footer">
                 <div class="footer-keys">
-                  <span class="footer-key-item"><span class="kbd">1-4</span> Lenses</span>
+                  <span class="footer-key-item"><span class="kbd">1-6</span> Lenses</span>
                   <span class="footer-key-item"><span class="kbd">Space</span> Pause</span>
                   <span class="footer-key-item"><span class="kbd">[</span> Rail</span>
                   <span class="footer-key-item"><span class="kbd">Enter</span> Inspect</span>
@@ -2297,11 +2297,14 @@
       const APP_NAME = "baro";
 
       const LENSES = [
-        { id: "auto", key: "1", label: "Auto" },
-        { id: "agents", key: "2", label: "Agents" },
-        { id: "ml", key: "3", label: "ML & Compute" },
-        { id: "gaming", key: "4", label: "Gaming" }
-      ];
+        { id: "default", label: "Default" },
+        { id: "auto", label: "Auto" },
+        { id: "agents", label: "Development" },
+        { id: "ml", label: "Compute" },
+        { id: "gaming", label: "Gaming" },
+        { id: "server", label: "Server" }
+      ].map((lens, i) => ({ ...lens, key: String(i + 1) }));
+      const selectedLenses = new Map();
 
       function generateSeries(len, fn) {
         const out = [];
@@ -2323,7 +2326,7 @@
           footerNote: "Sudoless IOReport + vm_statistics64 active",
           spikeIndex: 87,
           spikeLabel: "Memory pressure spike (-01:20)",
-          extraCol: "IO/Net",
+          extraCol: "I/O",
           tracks: [
             { label: "CPU", values: generateSeries(120, i => Math.round(34 + Math.sin(i * 0.19) * 8 + (i >= 84 && i <= 91 ? (24 - Math.abs(87 - i) * 4) : 0))) },
             { label: "Memory", values: generateSeries(120, i => Math.round(54 + i * 0.08 + (i >= 83 && i <= 92 ? (28 - Math.abs(87 - i) * 4.5) : 0))) },
@@ -2614,7 +2617,7 @@
       const state = {
         view: "gui",
         hostId: "mbp-m4",
-        lensId: "agents",
+        lensId: "default",
         railCollapsed: false,
         cursor: 119,
         paused: false,
@@ -2696,6 +2699,16 @@
       }
 
       function computeFrameData(host, idx, lensId) {
+        const frame = simulatedSample(host, idx, lensId);
+        frame.sub = frame.sub.filter(row => {
+          if (row.name === "Frametime") return frame.effectiveLens === "gaming";
+          return frame.effectiveLens !== "server" || !row.name.startsWith("GPU");
+        });
+        frame.column = ["ml", "gaming"].includes(frame.effectiveLens) ? "VRAM" : "I/O";
+        return frame;
+      }
+
+      function simulatedSample(host, idx, lensId) {
         const t = host.tracks;
         const cpu = t[0].values[idx];
         const mem = t[1].values[idx];
@@ -2867,7 +2880,7 @@
             headroom: 69,
             primary: `${ftMs} ms`,
             state: stutter ? "stall" : "healthy",
-            context: `1% low ${onePctLow} fps  0.1% low ${Math.max(31, onePctLow - 12)} fps  GPU busy ${gpuBusyMs} ms`,
+            context: `1% low ${onePctLow} fps  GPU busy ${gpuBusyMs} ms`,
             series: t[2].values
           },
           {
@@ -2932,7 +2945,10 @@
         const w = 600, h = 20;
         host.tracks.forEach((track, i) => {
           const svg = $(`ribSvg${i}`);
-          const values = track.values;
+          const gpuRow = i === 2 && track.label === "Frametime" && frame.effectiveLens !== "gaming"
+            ? frame.sub.find(row => row.name === "GPU") : null;
+          svg.closest(".ribbon-track").style.display = i === 2 && frame.effectiveLens === "server" ? "none" : "";
+          const values = gpuRow?.series ?? track.values;
           const pathD = buildSparkPath(values, values.length - 1, w, h);
           const cursorX = (state.cursor / (values.length - 1)) * w;
 
@@ -2941,7 +2957,7 @@
           values.forEach((v, k) => {
             if (k === 0) return;
             const hot = (host.id === "linux-ml" && i === 3 && v > 48) ||
-                        (host.id === "win-gaming" && i === 2 && v > 55);
+                        (host.id === "win-gaming" && i === 2 && !gpuRow && v > 55);
             const warm = !hot && ((i === 1 && host.id === "mbp-m4" && v > 70) ||
                                   (i === 0 && v > 78) ||
                                   (host.id === "linux-ml" && i === 2 && v < 65));
@@ -2962,7 +2978,7 @@
             <line x1="${cursorX.toFixed(1)}" y1="0" x2="${cursorX.toFixed(1)}" y2="${h}" stroke="var(--accent)" stroke-width="1.5"/>
           `;
 
-          const meta = frame.ribbonMeta[i];
+          const meta = gpuRow ? { label: "GPU", val: gpuRow.primary, note: "busy", state: gpuRow.state } : frame.ribbonMeta[i];
           $(`ribLabel${i}`).textContent = meta.label;
           $(`ribVal${i}`).textContent = meta.val;
           const noteEl = $(`ribNote${i}`);
@@ -3041,12 +3057,12 @@
             } else if (cpu >= 10) {
               bucket = "Active";
             }
-            return { ...w, cpu, mem, bucket };
+            return { ...w, cpu, mem, bucket, io: frame.column === host.extraCol ? w.io : "—" };
           });
       }
 
       function renderWorkloads(host, frame) {
-        $("wlExtraColHead").textContent = host.extraCol;
+        $("wlExtraColHead").textContent = frame.column;
         const rows = getWorkloadRows(host, state.cursor, frame);
 
         const groups = ["Pressured", "Active", "Idle"];
@@ -3189,7 +3205,7 @@
             lines.push(`<span class="${c}">${w.name.padEnd(24)}</span> ${String(w.procs).padStart(5)} <span class="${c}">${(w.cpu + "%").padStart(7)}</span> ${(w.mem.toFixed(1) + "G").padStart(8)}`);
           });
           lines.push(`<span class="t-dim">${divider}</span>`);
-          lines.push(`<span class="t-muted">[1-4] Lens   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
+          lines.push(`<span class="t-muted">[1-6] Lens   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
         } else {
           const lensLabel = LENSES.find(l => l.id === frame.effectiveLens)?.label ?? "Auto";
           lines.push(`<span class="t-bold">${activeName}</span>  <span class="t-accent">${host.name}</span>   ${host.uptime.padEnd(12)} ${host.power.padEnd(14)} ${lensLabel.padEnd(18)} <span class="${verdictColor}">● ${frame.verdictText}</span>   <span class="t-muted">${offsetLabel}</span>`);
@@ -3199,7 +3215,7 @@
             lines.push(`${s.name.padEnd(10)} ${s.primary.padStart(7)}  <span class="${c}">${bar(s.pct)}</span>  <span class="t-muted">${spark(s.series)}</span>  <span class="${s.state === "healthy" ? "t-muted" : c}">${s.context}</span>`);
           });
           lines.push(`<span class="t-dim">${divider}</span>`);
-          lines.push(`<span class="t-muted">${"Workload".padEnd(22)} ${"Directory".padEnd(26)} ${"Procs".padStart(6)} ${"CPU".padStart(8)} ${"Memory".padStart(9)} ${host.extraCol.padStart(9)}</span>`);
+          lines.push(`<span class="t-muted">${"Workload".padEnd(22)} ${"Directory".padEnd(26)} ${"Procs".padStart(6)} ${"CPU".padStart(8)} ${"Memory".padStart(9)} ${frame.column.padStart(9)}</span>`);
           ["Pressured", "Active", "Idle"].forEach(group => {
             const groupItems = rows.filter(r => r.bucket === group);
             if (!groupItems.length) return;
@@ -3211,7 +3227,7 @@
             });
           });
           lines.push(`<span class="t-dim">${divider}</span>`);
-          lines.push(`<span class="t-muted">[1] Auto  [2] Agents  [3] ML  [4] Gaming   [/] Filter   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
+          lines.push(`<span class="t-muted">[1–6] Lens   [/] Filter   [Space] Pause   [[ / ]] Scrub   [Enter] Inspect</span>`);
         }
 
         $("tuiCanvas").innerHTML = lines.join("\n");
@@ -3583,8 +3599,9 @@
       }
 
       function selectHost(hostId) {
+        selectedLenses.set(state.hostId, state.lensId);
         state.hostId = hostId;
-        state.lensId = HOSTS[hostId].defaultLens;
+        state.lensId = selectedLenses.get(hostId) ?? "default";
         state.cursor = 119;
         state.paused = false;
         state.selectedWorkloadId = null;
@@ -3813,10 +3830,10 @@
           { group: "Host", label: "Switch to mbp-m4 (macOS Agents)", run: () => selectHost("mbp-m4") },
           { group: "Host", label: "Switch to linux-ml (Ryzen + RX 6800 XT)", run: () => selectHost("linux-ml") },
           { group: "Host", label: "Switch to win-gaming (7800X3D + 4080S)", run: () => selectHost("win-gaming") },
-          { group: "Lens", label: "Auto lens (1)", run: () => { state.lensId = "auto"; renderAll(); } },
-          { group: "Lens", label: "Agents lens (2)", run: () => { state.lensId = "agents"; renderAll(); } },
-          { group: "Lens", label: "ML & Compute lens (3)", run: () => { state.lensId = "ml"; renderAll(); } },
-          { group: "Lens", label: "Gaming lens (4)", run: () => { state.lensId = "gaming"; renderAll(); } },
+          ...LENSES.map(lens => ({
+            group: "Lens", label: `${lens.label} lens (${lens.key})`,
+            run: () => { state.lensId = lens.id; renderAll(); }
+          })),
           { group: "Timeline", label: `Inspect spike: ${getHost().spikeLabel}`, run: () => { state.cursor = getHost().spikeIndex; state.paused = true; renderAll(); } },
           { group: "Timeline", label: "Return to live stream", run: () => { state.cursor = 119; state.paused = false; renderAll(); } },
           { group: "Appearance", label: "Toggle Dark / Daylight theme", run: () => toggleColorScheme() },
@@ -3892,10 +3909,8 @@
         }
         if (palette.open) return;
 
-        if (e.key === "1") { state.lensId = "auto"; renderAll(); }
-        else if (e.key === "2") { state.lensId = "agents"; renderAll(); }
-        else if (e.key === "3") { state.lensId = "ml"; renderAll(); }
-        else if (e.key === "4") { state.lensId = "gaming"; renderAll(); }
+        const lens = LENSES.find(l => l.key === e.key);
+        if (lens) { state.lensId = lens.id; renderAll(); }
         else if (e.key === " ") {
           if (document.activeElement.tagName !== "BUTTON") {
             e.preventDefault();

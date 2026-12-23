@@ -204,7 +204,10 @@ pub fn build_tray_snapshot(state: &GuiState, hud_active: bool) -> TraySnapshot {
     let active_peer = summaries.get(active_idx);
     let active_label = active_peer.map_or("localhost", |peer| peer.label.as_str());
     let menu_bar_title = format_menu_bar_title(state.tray_readout, active_peer);
-    let tooltip = format!("Baro · {active_label} · {}", badge.label());
+    let status = active_peer.map_or("Waiting", |peer| {
+        peer_menu_status_suffix(&peer.status, peer.health)
+    });
+    let tooltip = format!("Baro · {active_label} · {status}");
 
     let peers = summaries
         .iter()
@@ -236,8 +239,8 @@ fn format_menu_bar_title(mode: TrayReadoutMode, active: Option<&GuiPeerSummary>)
             .and_then(|peer| peer.cpu_pct)
             .map_or_else(|| String::from("--"), |pct| format!("{:.0}%", pct.value())),
         TrayReadoutMode::PowerWatts => active
-            .and_then(|peer| peer.total_power_w)
-            .map_or_else(|| String::from("--"), |w| format!("{:.0}W", w.value())),
+            .filter(|peer| !peer.power_label.is_empty())
+            .map_or_else(|| String::from("--"), |peer| peer.power_label.clone()),
     }
 }
 
@@ -245,11 +248,9 @@ fn peer_menu_status_suffix(status: &PeerStatus, health: HealthState) -> &'static
     match status {
         PeerStatus::Connecting => "Connecting",
         PeerStatus::Reconnecting { .. } => "Reconnecting",
-        PeerStatus::Local | PeerStatus::Connected { .. } => match health {
-            HealthState::Healthy => "Healthy",
-            HealthState::Pressured => "Pressured",
-            HealthState::Stalled => "Stalled",
-        },
+        PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
+            health.label()
+        }
     }
 }
 

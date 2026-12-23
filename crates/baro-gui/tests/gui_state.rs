@@ -5,6 +5,7 @@ use baro_core::collector::Collector as _;
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::evaluate;
+use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
@@ -25,7 +26,7 @@ use baro_gui::quick_glance::{
 use baro_gui::ribbon::{build_ribbon, scrub_index_from_ratio};
 use baro_gui::state::{COLLAPSED_IDLE_WORKLOAD_LIMIT, EXPANDED_IDLE_WORKLOAD_LIMIT, GuiState};
 use baro_gui::theme::{
-    Density, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
+    Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs, accent_text_rgb,
     main_window_titlebar_options, wcag_contrast_ratio,
 };
 use baro_gui::tray::{
@@ -105,7 +106,7 @@ fn ribbon_builder_handles_empty_spike_coloring_and_ratio_clamping() {
         None,
         true,
     );
-    assert_eq!(empty_ribbon.offset_label, "Live");
+    assert_eq!(empty_ribbon.offset_label, "Waiting");
     assert_eq!(empty_ribbon.tracks[0].samples.len(), 0);
 
     assert_eq!(scrub_index_from_ratio(0, 0.5), None);
@@ -248,12 +249,12 @@ fn command_palette_filtering_actions_and_ghostty_theme_tokens_work() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(
         filtered.first().expect("filtered command").action,
-        GuiAction::SetLens(Lens::Gaming)
+        GuiAction::SelectLens(4)
     );
 
     state.execute_selected_palette_command();
     assert!(!state.palette_open);
-    assert_eq!(state.lens, Lens::Gaming);
+    assert_eq!(state.lens, 4);
 
     state.apply_action(GuiAction::ToggleDensity);
     assert_eq!(state.density, Density::Compact);
@@ -416,6 +417,8 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
     snap.network.send_bytes_per_sec = 0;
     snap.network.drops_per_sec = 0;
     snap.network.errs_per_sec = 3;
+    snap.host.logical_cores = 16;
+    snap.cpu.per_core_pct.clear();
 
     let ev = evaluate(&snap, Lens::Auto);
     let rows = build_subsystem_rows(&snap, &ev);
@@ -429,10 +432,10 @@ fn empty_peers_preserve_custom_tokens_key_guards_work_and_multi_gpu_isolates_fau
         .find(|r| r.label == "Network")
         .expect("Network row");
     assert!(net_row.pct.abs() < 0.001);
-    assert!(net_row.context.contains("3 errs"));
+    assert!(net_row.context.contains("3 errors/s"));
 
     let cpu_row = rows.iter().find(|r| r.label == "CPU").expect("CPU row");
-    assert!(cpu_row.context.contains("cores"));
+    assert!(cpu_row.context.contains("16 logical cores"));
 }
 
 #[test]
@@ -2041,7 +2044,7 @@ fn paused_frame_skips_aged_compaction_until_released() {
             .compacted_omitted_procs,
         0
     );
-    state.set_lens(Lens::Agents);
+    state.set_lens(2);
     assert_eq!(
         state.selected_workload_id.as_deref(),
         Some(low_idle_id.as_str())
@@ -2083,4 +2086,618 @@ fn paused_frame_skips_aged_compaction_until_released() {
     state.select_host(1);
     assert_eq!(state.history().capacity(), 900);
     assert!(state.history().is_empty());
+}
+
+#[test]
+fn lens_configuration_projects_workloads_and_preserves_per_host_selection() {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::General);
+    custom.name = String::from("Per-process memory");
+    custom.metrics = vec![Metric::Memory];
+    custom.ribbon = false;
+    custom.grouping = Grouping::Process;
+    custom.sort = SortBy::Memory;
+    config.hosts.insert(
+        slots.get(1).expect("peer").0.as_str().to_string(),
+        custom.name.clone(),
+    );
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("valid book");
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None)
+        .with_lenses(book);
+    preseed_demo_multi(&mut state, &mut sims, 12);
+
+    assert_eq!(state.lens_label(), "Default");
+    state.select_host(1);
+    assert_eq!(state.lens_label(), "Per-process memory");
+    let view = state.active_view();
+    assert_ne!(view.workloads, []);
+    assert!(view.workloads.iter().all(|row| row.group.proc_count == 1));
+    let ev = view.evaluated.expect("live evaluation");
+    let rows = build_subsystem_rows(view.snapshot.expect("live snapshot"), &ev);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().expect("visible metric").label, "Memory");
+
+    state.set_lens(0);
+    state.select_host(0);
+    state.set_lens(1);
+    state.select_host(1);
+    assert_eq!(state.lens_label(), "Default");
+    state.select_host(0);
+    assert_eq!(state.lens_label(), "Per-process memory");
+}
+
+#[test]
+fn custom_memory_warning_colors_history_and_controls_peak_navigation() {
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut profile = Profile::preset(Lens::General);
+    profile.name = String::from("Early pressure warning");
+    profile.memory_warning = 25;
+    config.profiles.push(profile);
+    let book = LensBook::try_from(config).expect("custom thresholds");
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    let mut base = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+        .collect()
+        .expect("simulated telemetry");
+    base.frame = None;
+    base.memory.psi = None;
+    base.memory.pressure_pct = Percent::new(30.0);
+    let mut next = base.clone();
+    next.timestamp_ms = next.timestamp_ms.saturating_add(1000);
+    next.memory.pressure_pct = Percent::new(10.0);
+    state.push_local_snapshot(base);
+    state.push_local_snapshot(next);
+    assert!(!state.has_pressure_spike());
+    state.set_lens(1);
+    assert!(state.has_pressure_spike());
+    let view = state.active_view();
+    let memory_track = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Memory)
+        .expect("memory track");
+    assert_eq!(
+        memory_track.samples.first().expect("custom warning").state,
+        HealthState::Pressured
+    );
+    assert_eq!(
+        memory_track.samples.last().expect("healthy").state,
+        HealthState::Healthy
+    );
+    state.jump_to_peak_spike();
+    assert_eq!(state.active_index(), Some(0));
+    assert!(state.is_scrubbed());
+}
+
+#[test]
+fn gaming_ribbon_leaves_gaps_where_frame_provider_has_no_sample() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.set_lens(4);
+    let mut snap = SimCollector::with_scenario(8, SimScenario::GamingStutter)
+        .collect()
+        .expect("simulated game");
+    let frame = snap.frame.take().expect("frame pacing");
+    state.push_local_snapshot(snap.clone());
+    snap.timestamp_ms = snap.timestamp_ms.saturating_add(1_000);
+    snap.frame = Some(frame);
+    state.push_local_snapshot(snap);
+    let view = state.active_view();
+    let frame_track = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Frame)
+        .expect("frame track");
+    assert_eq!(frame_track.samples.len(), 2);
+    assert_eq!(
+        frame_track.samples.first().expect("missing frame").norm,
+        None
+    );
+    assert!(
+        frame_track
+            .samples
+            .last()
+            .expect("present frame")
+            .norm
+            .is_some()
+    );
+}
+
+#[test]
+fn local_gaming_lens_keeps_stable_frames_healthy_during_gpu_throttling() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut snap = SimCollector::with_scenario(8, SimScenario::GamingStutter)
+        .collect()
+        .expect("game");
+    snap.gpus.first_mut().expect("gpu").throttled = true;
+    state.push_local_snapshot(snap);
+    let mut config = LensConfig::default();
+    config.hosts.insert("local".into(), "Gaming".into());
+    let state = state.with_lenses(LensBook::try_from(config).expect("config"));
+    let view = state.active_view();
+    let ev = view.evaluated.as_ref().expect("evaluation");
+    assert_eq!(ev.label, "Gaming");
+    assert_eq!(ev.subsystems.gpu, HealthState::Stalled);
+    let frame = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Frame)
+        .expect("track");
+    assert_eq!(frame.state, HealthState::Healthy);
+    assert_eq!(
+        frame.samples.first().expect("point").state,
+        HealthState::Healthy
+    );
+    let rows = baro_gui::view::build_subsystem_rows(view.snapshot.expect("snapshot"), ev);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.metric == Metric::Frame)
+            .expect("row")
+            .state,
+        HealthState::Healthy
+    );
+}
+
+#[test]
+fn auto_history_uses_the_lens_that_will_be_displayed_after_scrubbing() {
+    let mut config = LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute");
+    compute.memory_warning = 25;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("valid"));
+    state.set_lens(1);
+    let mut snap = SimCollector::new(7).collect().expect("sim");
+    snap.memory.psi = None;
+    snap.memory.pressure_pct = Percent::new(30.0);
+    snap.processes.clear();
+    let gpus = std::mem::take(&mut snap.gpus);
+    state.push_local_snapshot(snap.clone());
+    snap.gpus = gpus;
+    snap.timestamp_ms += 1000;
+    snap.memory.pressure_pct = Percent::new(10.0);
+    state.push_local_snapshot(snap.clone());
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(!state.has_pressure_spike());
+    snap.timestamp_ms += 1000;
+    snap.memory.pressure_pct = Percent::new(30.0);
+    state.push_local_snapshot(snap.clone());
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(state.has_pressure_spike());
+    let live = state.active_view();
+    let memory = live
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Memory)
+        .expect("memory");
+    assert_eq!(
+        memory.samples.last().expect("latest").state,
+        HealthState::Healthy
+    );
+    snap.gpus.clear();
+    snap.timestamp_ms += 1000;
+    state.push_local_snapshot(snap);
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(state.has_pressure_spike());
+    state.jump_to_peak_spike();
+    assert_eq!(state.active_index(), Some(2));
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert_eq!(
+        state.active_view().evaluated.expect("scrub").health,
+        HealthState::Pressured
+    );
+}
+
+#[test]
+fn dashboard_readouts_distinguish_usage_from_pressure_and_unavailable_gpu() {
+    let mut snap = SimCollector::with_scenario(4, SimScenario::MlDataloader)
+        .preseed_history(5)
+        .remove(0);
+    snap.memory.used_pct = Percent::new(55.0);
+    snap.memory.pressure_pct = Percent::new(1.0);
+    snap.gpus.clear();
+    snap.network.recv_bytes_per_sec = 1000;
+    snap.network.send_bytes_per_sec = 2000;
+    snap.network.drops_per_sec = 5;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut earlier = snap.clone();
+    earlier.memory.used_pct = Percent::new(81.0);
+    earlier.network.drops_per_sec = 0;
+    state.push_local_snapshot(earlier);
+    snap.timestamp_ms += 1000;
+    state.push_local_snapshot(snap);
+    let view = state.active_view();
+    let rows = build_subsystem_rows(
+        view.snapshot.expect("snapshot"),
+        view.evaluated.as_ref().expect("evaluation"),
+    );
+    let mem = rows
+        .iter()
+        .find(|r| r.label == "Memory")
+        .expect("memory row");
+    assert_eq!(mem.primary, "55%");
+    assert!((mem.pct - 55.0).abs() < f32::EPSILON);
+    let gpu = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Gpu)
+        .expect("GPU track");
+    assert_eq!(gpu.peak, "--");
+    let glance = build_quick_glance_model(&state, false);
+    assert_eq!(
+        glance.vitals.iter().map(|v| v.label).collect::<Vec<_>>(),
+        ["CPU", "Mem", "Disk", "Net"]
+    );
+    assert_eq!(glance.vitals.last().expect("network").pct, None);
+    assert!(gpu.samples.iter().all(|s| s.norm.is_none()));
+    let net = view
+        .ribbon
+        .tracks
+        .iter()
+        .find(|t| t.metric == Metric::Network)
+        .expect("network track");
+    assert_eq!(net.peak, "5/s");
+    assert_eq!(net.samples.first().and_then(|s| s.norm), Some(0.0));
+    assert_eq!(net.samples.last().and_then(|s| s.norm), Some(1.0));
+    assert_eq!(
+        view.ribbon
+            .tracks
+            .iter()
+            .find(|t| t.metric == Metric::Memory)
+            .expect("memory")
+            .peak,
+        "81%"
+    );
+    let network_row = rows
+        .iter()
+        .find(|r| r.metric == Metric::Network)
+        .expect("network row");
+    assert_eq!(network_row.primary, baro_core::types::format_rate(3000));
+    assert!(network_row.context.contains("5 drops/s"));
+}
+
+#[test]
+fn network_notice_keeps_the_tray_quiet_and_identifies_the_observation() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sample = SimCollector::new(7).preseed_history(1).remove(0);
+    sample.network.drops_per_sec = 5;
+    state.push_local_snapshot(sample);
+    let tray = build_tray_snapshot(&state, false);
+    assert!(tray.tooltip.contains("Notice"), "{}", tray.tooltip);
+    assert_eq!(tray.badge, TrayHealthBadge::Healthy);
+    assert_eq!(
+        GuiPalette::inactive_opacity(false, HealthState::Healthy).to_bits(),
+        GuiPalette::inactive_opacity(false, HealthState::Notice).to_bits()
+    );
+}
+
+#[test]
+fn peak_search_skips_a_warning_that_only_applies_to_the_live_lens() {
+    let mut config = LensConfig::default();
+    config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute")
+        .memory_warning = 25;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("valid"));
+    state.set_lens(1);
+    let mut snap = SimCollector::new(7).collect().expect("sim");
+    snap.memory.psi = None;
+    snap.processes.clear();
+    snap.memory.pressure_pct = Percent::new(10.0);
+    for _ in 0..3 {
+        state.push_local_snapshot(snap.clone());
+        snap.timestamp_ms += 1000;
+    }
+    snap.gpus.clear();
+    snap.memory.pressure_pct = Percent::new(30.0);
+    state.push_local_snapshot(snap);
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert_eq!(
+        state.active_view().evaluated.expect("live").health,
+        HealthState::Pressured
+    );
+    assert!(!state.has_pressure_spike());
+    state.jump_to_peak_spike();
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+}
+
+#[test]
+fn paused_ribbon_geometry_and_pointer_mapping_stay_fixed_while_collecting() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.processes.clear();
+    for tick in 0..10 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        sample.cpu.total_pct = Percent::new(tick as f32 * 10.0);
+        state.push_local_snapshot(sample.clone());
+    }
+    state.scrub_to_ratio(4.0 / 9.0);
+    state.apply_action(GuiAction::PinSample);
+    let before = state.active_view().ribbon;
+    let selected = state.active_view().snapshot.expect("selected").timestamp_ms;
+    for tick in 10..20 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    assert_eq!(state.history().len(), 20, "collection continues");
+    assert_eq!(
+        state.active_view().snapshot.expect("selected").timestamp_ms,
+        selected
+    );
+    assert_eq!(state.active_view().ribbon, before);
+    assert!(!state.scrub_to_ratio(before.cursor_ratio));
+    state.scrub_to_ratio(6.0 / 9.0);
+    assert_eq!(
+        state.active_view().snapshot.expect("clicked").timestamp_ms,
+        106_000
+    );
+    state.step_scrub(1);
+    assert_eq!(
+        state.active_view().snapshot.expect("stepped").timestamp_ms,
+        107_000
+    );
+    state.scrub_to_ratio(1.0);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("viewport end")
+            .timestamp_ms,
+        109_000
+    );
+    assert!(state.is_scrubbed(), "comparison pin keeps endpoint paused");
+    state.step_scrub(1);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("new sample")
+            .timestamp_ms,
+        110_000
+    );
+    assert_eq!(state.pinned_time(), Some(selected));
+    state.apply_action(GuiAction::CompareSample);
+    let report = state.changes().expect("exact comparison");
+    assert_eq!(report.before_ms, selected);
+    assert_eq!(report.after_ms, 110_000);
+    let advanced = state.active_view().ribbon;
+    sample.timestamp_ms = 120_000;
+    state.push_local_snapshot(sample);
+    assert_eq!(state.active_view().ribbon, advanced);
+    state.step_scrub(1_000);
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("latest pinned sample")
+            .timestamp_ms,
+        120_000
+    );
+    assert!(state.is_scrubbed());
+    assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+    assert!(!state.scrub_to_ratio(1.0));
+    state.return_to_live();
+    assert_eq!(
+        state.active_view().snapshot.expect("live").timestamp_ms,
+        120_000
+    );
+    assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+    assert!(state.active_view().ribbon.is_live);
+}
+
+#[test]
+fn paused_ribbon_is_per_host_and_recovers_when_selected_history_is_evicted() {
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("h0").expect("host"), PeerStatus::Local),
+            (HostId::new("h1").expect("host"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.processes.clear();
+    for tick in 0..10 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    state.toggle_pause();
+    let paused = state.active_view().ribbon;
+    let paused_playback = state.playback;
+    state.select_host(1);
+    for tick in 10..20 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_peer_snapshot(0, sample.clone());
+    }
+    state.select_host(0);
+    assert_eq!(state.active_view().ribbon, paused);
+    state.apply_action(GuiAction::PinSample);
+    for tick in 20..920 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    assert_eq!(state.history().len(), 900);
+    let oldest = state.history().get(0).expect("oldest").timestamp_ms;
+    assert!(state.active_view().snapshot.is_none());
+    assert_eq!(state.active_view().ribbon.offset_label, "Expired");
+    let ribbon = state.active_view().ribbon;
+    assert!(ribbon.cursor_ratio >= 0.0 && ribbon.cursor_ratio <= 1.0);
+    assert_eq!(
+        state.playback, paused_playback,
+        "eviction is not a user cursor move"
+    );
+    assert!(
+        state.scrub_to_ratio(0.0),
+        "explicitly select the oldest remaining sample"
+    );
+    assert_eq!(
+        state
+            .active_view()
+            .snapshot
+            .expect("clicked retained sample")
+            .timestamp_ms,
+        oldest
+    );
+    state.apply_action(GuiAction::CompareSample);
+    assert!(
+        state.comparison_error().is_some(),
+        "evicted comparison pin is explicit"
+    );
+    state.return_to_live();
+    state.scrub_to_ratio(0.5);
+    state.scrub_to_ratio(1.0);
+    assert!(
+        state.active_view().is_live,
+        "unpinning restores endpoint live shortcut"
+    );
+}
+
+#[test]
+fn frozen_ribbon_re_evaluates_lens_thresholds_without_changing_the_visible_span() {
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut profile = Profile::preset(Lens::General);
+    profile.name = String::from("Early warning");
+    profile.memory_warning = 25;
+    config.profiles.push(profile);
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("lenses"));
+    let mut sample = SimCollector::new(7).collect().expect("sample");
+    sample.memory.psi = None;
+    sample.memory.used_pct = Percent::new(55.0);
+    sample.memory.pressure_pct = Percent::new(30.0);
+    for tick in 0..3 {
+        sample.timestamp_ms = 100_000 + tick * 1_000;
+        state.push_local_snapshot(sample.clone());
+    }
+    state.scrub_to_ratio(0.5);
+    let original = state.active_view().ribbon;
+    sample.timestamp_ms = 103_000;
+    sample.memory.used_pct = Percent::new(99.0);
+    state.push_local_snapshot(sample);
+    state.set_lens(1);
+    let updated = state.active_view().ribbon;
+    assert_eq!(updated.span_label, original.span_label);
+    assert_eq!(updated.cursor_ratio, original.cursor_ratio);
+    assert_eq!(updated.offset_label, original.offset_label);
+    let memory = updated
+        .tracks
+        .iter()
+        .find(|track| track.metric == Metric::Memory)
+        .expect("memory");
+    assert_eq!(memory.peak, "55%", "peak belongs to visible history");
+    assert!(
+        memory
+            .samples
+            .iter()
+            .all(|sample| sample.state == HealthState::Pressured)
+    );
+    assert_eq!(
+        state.active_view().snapshot.expect("selected").timestamp_ms,
+        101_000
+    );
+}
+
+#[test]
+fn partially_evicted_ribbons_leave_gaps_and_reject_clicks_in_expired_history() {
+    for original_len in [9_usize, 900] {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        let mut sample = SimCollector::new(7).collect().expect("sample");
+        sample.processes.clear();
+        for tick in 0..original_len {
+            sample.timestamp_ms = 100_000 + u64::try_from(tick).expect("tick") * 1_000;
+            sample.cpu.total_pct = Percent::new(if tick == 0 { 99.0 } else { 20.0 });
+            state.push_local_snapshot(sample.clone());
+        }
+        state.scrub_to_ratio(0.75);
+        state.apply_action(GuiAction::PinSample);
+        let playback = state.playback;
+        let before = state.active_view().ribbon;
+        let selected = state.active_view().snapshot.expect("selected").timestamp_ms;
+        for tick in original_len..903 {
+            sample.timestamp_ms = 100_000 + u64::try_from(tick).expect("tick") * 1_000;
+            sample.cpu.total_pct = Percent::new(80.0);
+            state.push_local_snapshot(sample.clone());
+        }
+        assert_eq!(
+            state.history().get(0).expect("oldest").timestamp_ms,
+            103_000
+        );
+        let after = state.active_view().ribbon;
+        assert_eq!(state.playback, playback);
+        assert_eq!(
+            state.active_view().snapshot.expect("selected").timestamp_ms,
+            selected
+        );
+        assert_eq!(after.cursor_ratio, before.cursor_ratio);
+        assert_eq!(after.span_label, before.span_label);
+        assert_eq!(after.offset_label, before.offset_label);
+        let cpu = after
+            .tracks
+            .iter()
+            .find(|track| track.metric == Metric::Cpu)
+            .expect("CPU");
+        assert_eq!(
+            cpu.peak, "20%",
+            "expired and newer hidden readings do not affect peaks"
+        );
+        let gaps = if original_len > 300 { 1 } else { 3 };
+        assert!(after.tracks.iter().all(|track| {
+            track
+                .samples
+                .iter()
+                .take(gaps)
+                .all(|point| point.norm.is_none())
+        }));
+        assert_eq!(
+            cpu.samples.get(gaps).expect("first retained point").norm,
+            Some(0.2)
+        );
+        assert!(
+            !state.scrub_to_ratio(0.0),
+            "expired history has no reading to select"
+        );
+        assert_eq!(state.playback, playback);
+        assert!(!state.scrub_to_ratio(before.cursor_ratio));
+        assert!(state.scrub_to_ratio(3.0 / (original_len - 1) as f32));
+        assert_eq!(
+            state
+                .active_view()
+                .snapshot
+                .expect("oldest visible")
+                .timestamp_ms,
+            103_000
+        );
+        state.step_scrub(1_000);
+        assert_eq!(
+            state.active_view().snapshot.expect("latest").timestamp_ms,
+            1_002_000
+        );
+        assert_eq!(state.active_view().ribbon.cursor_ratio, 1.0);
+        assert_eq!(state.pinned_time(), Some(selected));
+    }
 }

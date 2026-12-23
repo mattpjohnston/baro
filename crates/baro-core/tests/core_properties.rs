@@ -285,7 +285,7 @@ fn healthy_baseline_ticks_evaluate_healthy_and_spikes_detect_correctly() {
     assert_eq!(eval.effective_lens, Lens::MlCompute);
     assert_eq!(eval.health, HealthState::Stalled);
     let anomaly = eval.anomaly.expect("stall anomaly expected");
-    assert!(anomaly.title.contains("Dataloader I/O starvation"));
+    assert!(anomaly.title.contains("Possible I/O-limited GPU workload"));
 
     // Periodic spike continues past tick 119 (L2 regression).
     let later = sim.preseed_history(90);
@@ -308,7 +308,7 @@ fn healthy_baseline_ticks_evaluate_healthy_and_spikes_detect_correctly() {
             .anomaly
             .expect("gaming anomaly")
             .title
-            .contains("CPU-bound")
+            .contains("Frame pacing spike")
     );
 }
 
@@ -390,7 +390,7 @@ fn lens_resolves_agents_without_desktop_vram_hijack_and_ranks_stalls_first() {
     desktop.storage.psi = Some(PsiMetric::new(Percent::new(30.0), Percent::new(0.0)));
     desktop.processes.clear();
     let d_eval = evaluate(&desktop, Lens::Auto);
-    assert_eq!(d_eval.effective_lens, Lens::Auto);
+    assert_eq!(d_eval.effective_lens, Lens::General);
     assert_eq!(d_eval.health, HealthState::Pressured);
 
     // Pressured memory must not hide a Stalled storage subsystem.
@@ -547,7 +547,7 @@ fn single_session_stays_auto_and_irq_contention_titles_clean() {
         },
     ];
     let one_pane = evaluate(&base, Lens::Auto);
-    assert_eq!(one_pane.effective_lens, Lens::Auto);
+    assert_eq!(one_pane.effective_lens, Lens::General);
 
     // Distinct session tags engage Agents lens.
     if let Some(p1) = base.processes.get_mut(1) {
@@ -620,7 +620,7 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(1).expect("gpu1")),
-        HealthState::Pressured
+        HealthState::Notice
     );
     assert_eq!(
         evaluate_gpu_health(&multi, multi.gpus.get(2).expect("gpu2")),
@@ -638,7 +638,7 @@ fn multi_gpu_health_isolates_faults_and_ignores_parked_idle_vram() {
     }
     assert_eq!(
         evaluate_gpu_health(&single, single.gpus.first().expect("single gpu")),
-        HealthState::Pressured
+        HealthState::Notice
     );
     single.processes.clear();
     assert_eq!(
@@ -762,7 +762,7 @@ fn protocol_delta_shrinks_idle_snapshots_guards_framing_and_orders_backfill() {
         read_frame::<_, ServerMessage>(&mut bad_cur),
         Err(ProtocolError::FrameTooLarge(_))
     ));
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
 
     // HistoryStore backfill returns strictly newer chronological frames.
     let mut store = HistoryStore::default_fifteen_minutes();
@@ -1023,7 +1023,10 @@ fn protocol_edge_errors_and_chunked_backfill() {
 
     // H2: chunk_backfill_frames splits large batches into multiple frames while preserving order.
     let mut batch_enc = DeltaEncoder::new();
-    let encoded_batch = batch_enc.encode_batch(&sim_frames);
+    let encoded_batch = sim_frames
+        .iter()
+        .map(|snap| batch_enc.encode(snap))
+        .collect();
     let empty_chunks = chunk_backfill_frames(Vec::new(), 1024).expect("empty chunk");
     assert_eq!(empty_chunks.len(), 1);
     let multi_chunks = chunk_backfill_frames(encoded_batch, 1024).expect("split chunks");
@@ -1265,6 +1268,61 @@ fn make_many_proc_snapshot() -> baro_core::types::SystemSnapshot {
         });
     }
     base
+}
+
+#[test]
+fn backfill_preserves_the_requested_samples_during_compaction_and_rollover() {
+    let mut store = HistoryStore::new(NonZeroUsize::new(2).expect("capacity"));
+    let mut first = make_many_proc_snapshot();
+    first.timestamp_ms = 1;
+    store.push(first.clone());
+    let mut second = first.clone();
+    second.timestamp_ms = 2;
+    store.push(second.clone());
+    let pending = store.backfill_since(None);
+
+    store.compact_aged_processes(1, AGED_COMPACT_MAX_PROCESSES, None);
+    assert!(store.get(0).expect("aged").compacted_omitted_procs > 0);
+    let mut last = second.clone();
+    last.timestamp_ms = u64::MAX;
+    store.push(last.clone());
+    let tail = store.backfill_since(Some(second.timestamp_ms));
+
+    let mut replacement = last.clone();
+    replacement.processes.clear();
+    store.push(replacement.clone());
+
+    assert_eq!(store.latest(), Some(&replacement));
+    assert_eq!(store.get(0), Some(&second));
+    assert_eq!(pending.len(), 2);
+    assert_eq!(**pending.first().expect("first sample"), first);
+    assert_eq!(**pending.last().expect("second sample"), second);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(**tail.first().expect("original last sample"), last);
+}
+
+#[test]
+fn compact_history_keeps_process_details_in_source_order_and_counts_each_omission_once() {
+    let mut snapshot = make_many_proc_snapshot();
+    snapshot.processes.reverse();
+    snapshot.compacted_omitted_procs = 7;
+    let original = snapshot.processes.clone();
+
+    compact_snapshot_processes(&mut snapshot, AGED_COMPACT_MAX_PROCESSES);
+
+    let kept = &snapshot.processes;
+    assert!(!kept.is_empty() && kept.len() < original.len());
+    let mut source = original.iter();
+    for process in kept {
+        assert_eq!(source.find(|row| row.pid == process.pid), Some(process));
+    }
+    assert_eq!(
+        snapshot.compacted_omitted_procs as usize,
+        7 + original.len() - kept.len()
+    );
+    let once = snapshot.clone();
+    compact_snapshot_processes(&mut snapshot, AGED_COMPACT_MAX_PROCESSES);
+    assert_eq!(snapshot, once);
 }
 
 #[test]
@@ -1596,14 +1654,15 @@ fn non_psi_storage_await_requires_disk_evidence_without_overriding_psi() {
 
     dl.storage.read_bytes_per_sec = 120 * 1_048_576;
     let dl_eval = evaluate(&dl, Lens::MlCompute);
-    assert_eq!(dl_eval.subsystems.gpu, HealthState::Stalled);
+    assert_eq!(dl_eval.subsystems.gpu, HealthState::Notice);
     assert_eq!(dl_eval.subsystems.storage, HealthState::Stalled);
     assert_eq!(dl_eval.pressure_context.domain, PressureDomain::Io);
     assert!(
         dl_eval
             .anomaly
             .as_ref()
-            .is_some_and(|a| a.title.contains("Dataloader") && a.detail.contains("62.0ms")),
+            .is_some_and(|a| a.title.contains("Possible I/O-limited GPU workload")
+                && a.detail.contains("62.0ms")),
         "expected storage-await dataloader anomaly"
     );
 
@@ -1631,7 +1690,7 @@ fn non_psi_storage_await_requires_disk_evidence_without_overriding_psi() {
         mem_eval
             .anomaly
             .as_ref()
-            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("88%")),
+            .is_some_and(|a| !a.detail.contains("PSI") && a.detail.contains("88/100")),
         "unexpected non-PSI memory anomaly detail: {:?}",
         mem_eval.anomaly
     );

@@ -519,6 +519,35 @@ pub fn accent_text_rgb(tokens: &BaroThemeTokens, chrome: PlatformChrome) -> Rgb 
 }
 
 impl GuiPalette {
+    pub(crate) fn high_contrast(self) -> Self {
+        let light = self.bg_canvas.l > 0.5;
+        let pair = |day, night| Hsla::from(rgb(if light { day } else { night }));
+        let ink = pair(0, 0xff_ff_ff);
+        let paper = pair(0xff_ff_ff, 0);
+        let accent = pair(0x00_2b_88, 0x80_db_ff);
+        Self {
+            bg_canvas: paper,
+            bg_window: paper,
+            bg_rail: paper,
+            bg_rail_surface: paper,
+            bg_elevated: paper,
+            bg_hover: pair(0xe2_ea_ff, 0x26_31_43),
+            text_primary: ink,
+            text_secondary: ink,
+            text_muted: ink,
+            border_hairline: pair(0x62_62_62, 0xa0_a0_a0),
+            border_strong: ink,
+            track_empty: pair(0xb0_b0_b0, 0x55_55_55),
+            accent,
+            accent_text: accent,
+            accent_soft: pair(0xc6_da_ff, 0x18_3c_56),
+            healthy: ink,
+            pressure: pair(0x70_36_00, 0xff_cd_68),
+            stall: pair(0x96_00_1c, 0xff_99_99),
+            ..self
+        }
+    }
+
     /// Converts shared [`BaroThemeTokens`] and [`PlatformChrome`] into GPUI [`Hsla`] colors.
     #[must_use]
     pub fn from_tokens_with_chrome(tokens: &BaroThemeTokens, chrome: PlatformChrome) -> Self {
@@ -576,15 +605,16 @@ impl GuiPalette {
     pub const fn status_color(&self, state: HealthState) -> Hsla {
         match state {
             HealthState::Healthy => self.healthy,
+            HealthState::Notice => self.text_secondary,
             HealthState::Pressured => self.pressure,
             HealthState::Stalled => self.stall,
         }
     }
 
-    /// Returns workspace dimming opacity (`0.80`) only while unfocused and every host is healthy.
+    /// Returns workspace dimming opacity (`0.80`) while unfocused and no host is constrained.
     #[must_use]
     pub const fn inactive_opacity(window_active: bool, worst_health: HealthState) -> f32 {
-        if !window_active && matches!(worst_health, HealthState::Healthy) {
+        if !window_active && matches!(worst_health, HealthState::Healthy | HealthState::Notice) {
             0.80
         } else {
             1.0

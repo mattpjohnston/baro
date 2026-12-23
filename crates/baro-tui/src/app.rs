@@ -5,21 +5,26 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use baro_core::comparison::{self, Comparison};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
-use baro_core::hosts::{PeerStatus, PeerSummary};
-use baro_core::lens::{EvaluatedView, evaluate};
+use baro_core::hosts::{HostRegistry, PeerStatus, PeerSummary};
+use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::markers::TaskMarkerStore;
+use baro_core::profiles::LensBook;
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
     default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
     save_incident_report_unique_in_dir,
 };
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
-use baro_core::workloads::{
-    StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
-};
+use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::PeerUpdate;
 
+use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerState};
+use crate::lens_manager::{
+    LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
+};
+use crate::settings::{DaemonSettingsEditor, SettingsCommand, SettingsEvent, SettingsKeyOutcome};
 use crate::theme::{ThemeKind, ThemePalette};
 
 /// Outcome of handling a keyboard event in the TUI loop.
@@ -30,13 +35,18 @@ pub enum LoopAction {
     Quit,
 }
 
-/// Interactive input mode for the bottom status/filter line and switcher panel.
+/// Interactive input mode for the bottom status/filter line and modal panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputMode {
     #[default]
     Normal,
     Filtering,
     HostSwitcher,
+    HostManager,
+    LensSwitcher,
+    LensManager,
+    Settings,
+    Help,
     ReportPreview,
 }
 
@@ -50,9 +60,47 @@ pub enum PlaybackMode {
     },
 }
 
+/// Baseline sample pinned on one host for same-host historical comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedBaseline {
+    pub host_id: HostId,
+    pub timestamp_ms: u64,
+    pub period: Option<comparison::BaselinePeriod>,
+}
+
+/// Reason a pinned or requested comparison cannot currently be produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonNotice {
+    /// Pinned baseline is the currently selected sample; step forward or wait for newer samples.
+    SameSample { baseline_ms: u64 },
+    /// Selected sample predates the pinned baseline.
+    InvalidOrder { baseline_ms: u64, selected_ms: u64 },
+    /// Baseline and selected sample belong to different hosts.
+    HostMismatch,
+    /// Pinned baseline aged out of the history ring buffer on rollover.
+    BaselineEvicted { baseline_ms: u64 },
+    /// Selected or peak spike has no healthy sample strictly preceding it.
+    NoPrecedingHealthy,
+    /// Retained history contains no non-healthy spike to compare.
+    NoSpikeInHistory,
+}
+
+/// Resolved comparison view for the currently focused host and active sample.
+#[derive(Debug, Clone)]
+pub enum ComparisonState {
+    Inactive,
+    Ready {
+        baseline_index: usize,
+        target_index: usize,
+        comparison: Box<Comparison>,
+    },
+    Notice(ComparisonNotice),
+}
+
 #[derive(Debug)]
 struct PeerSlot {
     label: HostId,
+    lens: usize,
     status: PeerStatus,
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
@@ -61,17 +109,22 @@ struct PeerSlot {
     markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
+    pinned_baseline: Option<PinnedBaseline>,
+    comparison_notice: Option<ComparisonNotice>,
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
+    inspector_open: bool,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
+    live_lens: usize,
 }
 
 impl PeerSlot {
     fn new(label: HostId, status: PeerStatus, cap: NonZeroUsize) -> Self {
         Self {
             label,
+            lens: 0,
             status,
             source_kind: None,
             reported_capacity: None,
@@ -80,13 +133,24 @@ impl PeerSlot {
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
+            pinned_baseline: None,
+            comparison_notice: None,
             last_poll_error: None,
             selected_workload_id: None,
+            inspector_open: false,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
+            live_lens: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HelpViewport {
+    scroll: usize,
+    max_scroll: usize,
+    page_rows: usize,
 }
 
 /// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
@@ -105,7 +169,9 @@ pub struct AppState {
     report_export_dir: Option<PathBuf>,
     last_exported_report_path: Option<PathBuf>,
     pub stabilizer: WorkloadStabilizer,
-    pub lens: Lens,
+    pub lens: usize,
+    pub lenses: LensBook,
+    pub lens_picker_idx: usize,
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
@@ -113,12 +179,21 @@ pub struct AppState {
     pub filter_text: String,
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
+    pinned_baseline: Option<PinnedBaseline>,
+    comparison_notice: Option<ComparisonNotice>,
+    pre_preview_workload_id: Option<String>,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
+    live_lens: usize,
     peers: Vec<PeerSlot>,
     active_host: usize,
     pub host_picker_idx: usize,
+    pub settings: DaemonSettingsEditor,
+    pub lens_manager: LensManagerState,
+    pub host_manager: HostManagerState,
+    pub lens_notice: Option<String>,
+    help_viewport: Cell<HelpViewport>,
 }
 
 impl AppState {
@@ -145,7 +220,9 @@ impl AppState {
             report_export_dir: None,
             last_exported_report_path: None,
             stabilizer: WorkloadStabilizer::new(),
-            lens: Lens::Auto,
+            lens: 0,
+            lenses: LensBook::default(),
+            lens_picker_idx: 0,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
@@ -153,16 +230,25 @@ impl AppState {
             filter_text: String::new(),
             palette,
             last_poll_error: None,
+            pinned_baseline: None,
+            comparison_notice: None,
+            pre_preview_workload_id: None,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
+            live_lens: 0,
             peers: vec![PeerSlot::new(
-                HostId::localhost(),
+                HostId::new("local").unwrap_or_else(|_| HostId::localhost()),
                 PeerStatus::Local,
                 NonZeroUsize::MIN,
             )],
             active_host: 0,
             host_picker_idx: 0,
+            settings: DaemonSettingsEditor::default(),
+            lens_manager: LensManagerState::default(),
+            host_manager: HostManagerState::default(),
+            lens_notice: None,
+            help_viewport: Cell::new(HelpViewport::default()),
         }
     }
 
@@ -199,7 +285,9 @@ impl AppState {
             report_export_dir: None,
             last_exported_report_path: None,
             stabilizer: WorkloadStabilizer::new(),
-            lens: Lens::Auto,
+            lens: 0,
+            lenses: LensBook::default(),
+            lens_picker_idx: 0,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
@@ -207,12 +295,21 @@ impl AppState {
             filter_text: String::new(),
             palette,
             last_poll_error: None,
+            pinned_baseline: None,
+            comparison_notice: None,
+            pre_preview_workload_id: None,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
+            live_lens: 0,
             peers,
             active_host: clamped,
             host_picker_idx: clamped,
+            settings: DaemonSettingsEditor::default(),
+            lens_manager: LensManagerState::default(),
+            host_manager: HostManagerState::default(),
+            lens_notice: None,
+            help_viewport: Cell::new(HelpViewport::default()),
         }
     }
 
@@ -224,6 +321,248 @@ impl AppState {
             state.push_snapshot(frame);
         }
         state
+    }
+
+    /// Marks this session as simulated demo mode so real local daemon edits are disabled.
+    #[must_use]
+    pub const fn with_demo_mode(mut self, demo_mode: bool) -> Self {
+        self.settings.demo_mode = demo_mode;
+        self
+    }
+
+    /// Takes the next non-blocking settings command requested by the editor, if any.
+    pub fn take_settings_command(&mut self) -> Option<SettingsCommand> {
+        self.settings.take_command()
+    }
+
+    /// Applies one background settings worker event back into the editor state.
+    pub fn apply_settings_event(&mut self, event: SettingsEvent) {
+        self.settings.apply_event(event);
+    }
+
+    /// Seeds the saved host registry displayed inside the Host Manager.
+    #[must_use]
+    pub fn with_host_registry(mut self, registry: HostRegistry) -> Self {
+        self.host_manager.seed_registry(registry);
+        self
+    }
+
+    /// Takes the next non-blocking lens management command, if any.
+    pub fn take_lens_command(&mut self) -> Option<LensCommand> {
+        self.lens_manager.take_command()
+    }
+
+    /// Takes the next non-blocking host management or probe command, if any.
+    pub fn take_host_command(&mut self) -> Option<HostCommand> {
+        self.host_manager.take_command()
+    }
+
+    /// Whether any background settings, lens, host save, or host probe work is currently active.
+    #[must_use]
+    pub fn has_pending_background_work(&self) -> bool {
+        self.settings.pending_op.is_some()
+            || self.lens_manager.pending
+            || self.host_manager.has_pending_work()
+    }
+
+    /// Canonical host key used for per-host lens preferences (`"local"` in single-host mode).
+    #[must_use]
+    pub fn preferred_host_key(&self) -> String {
+        let single_local = matches!(
+            self.peers.as_slice(),
+            [PeerSlot {
+                status: PeerStatus::Local | PeerStatus::LocalFallback { .. },
+                ..
+            }]
+        );
+        if single_local {
+            String::from("local")
+        } else {
+            self.active_host_label().unwrap_or("local").to_owned()
+        }
+    }
+
+    /// Applies one background lens worker event and keeps active/background peer lenses consistent.
+    pub fn apply_lens_event(&mut self, event: &LensEvent) {
+        match event {
+            LensEvent::Reloaded(Ok(book))
+            | LensEvent::ExternalUpdated(Ok(book))
+            | LensEvent::SaveConflict {
+                latest: Ok(book), ..
+            } => {
+                self.replace_lenses_book(book.clone(), None, true);
+            }
+            LensEvent::Saved { book, intent } => {
+                let renamed = match intent {
+                    LensSaveIntent::Replace { original, new_name } => {
+                        Some((original.as_str(), new_name.as_str()))
+                    }
+                    _ => None,
+                };
+                self.replace_lenses_book(book.clone(), renamed, true);
+            }
+            LensEvent::Reloaded(Err(_))
+            | LensEvent::SaveConflict { latest: Err(_), .. }
+            | LensEvent::SaveFailed(_)
+            | LensEvent::ExternalUpdated(Err(_)) => {}
+        }
+        self.lens_manager.apply_event(&self.lenses, event);
+    }
+
+    /// Applies one background host worker event without changing active telemetry session targeting.
+    pub fn apply_host_event(&mut self, event: HostEvent) {
+        self.host_manager.apply_event(event);
+    }
+
+    /// Pure live preview of an unsaved lens edit draft evaluated on the active snapshot.
+    #[must_use]
+    pub fn lens_edit_preview(&self) -> Option<(EvaluatedView, Vec<StabilizedWorkload>)> {
+        if self.input_mode != InputMode::LensManager {
+            return None;
+        }
+        let (preview_book, vis_idx) = self.lens_manager.live_preview(&self.lenses)?;
+        let snap = self.active_snapshot()?;
+        let eval = preview_book.evaluate(vis_idx, snap);
+        let groups = eval.groups(snap);
+        let workloads = classify_historical_sorted(groups, eval.pressure_context, eval.sort);
+        Some((eval, workloads))
+    }
+
+    fn replace_lenses_book(
+        &mut self,
+        next_book: LensBook,
+        renamed: Option<(&str, &str)>,
+        notify_on_fallback: bool,
+    ) {
+        let resolve_name = |old_name: &str| -> String {
+            if let Some((orig, new_name)) = renamed
+                && old_name.to_lowercase() == orig.to_lowercase()
+            {
+                return new_name.to_owned();
+            }
+            old_name.to_owned()
+        };
+
+        let active_target = resolve_name(self.lenses.label(self.lens));
+        let peer_targets: Vec<String> = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let raw = if idx == self.active_host {
+                    self.lenses.label(self.lens)
+                } else {
+                    self.lenses.label(slot.lens)
+                };
+                resolve_name(raw)
+            })
+            .collect();
+
+        self.lenses = next_book;
+
+        let find_visible = |target: &str| -> Option<usize> {
+            self.lenses
+                .visible()
+                .position(|vis| vis.to_lowercase() == target.to_lowercase())
+        };
+
+        for (idx, (peer, target)) in self.peers.iter_mut().zip(peer_targets).enumerate() {
+            if idx == self.active_host {
+                continue;
+            }
+            let next_idx = find_visible(&target).unwrap_or(0);
+            if peer.lens != next_idx {
+                peer.lens = next_idx;
+                peer.last_stabilized_ts = None;
+                peer.cached_workloads.clear();
+                peer.live_workloads.clear();
+            }
+        }
+
+        if let Some(next_active) = find_visible(&active_target) {
+            self.lens = next_active;
+        } else {
+            self.lens = 0;
+            if notify_on_fallback
+                && active_target.to_lowercase() != Lens::General.label().to_lowercase()
+            {
+                self.lens_notice = Some(format!(
+                    "Lens '{active_target}' is no longer visible; switched to Default"
+                ));
+            }
+        }
+
+        let vis_count = self.lenses.visible().count().max(1);
+        self.lens_picker_idx = self.lens_picker_idx.min(vis_count - 1);
+        if self.input_mode != InputMode::LensSwitcher {
+            self.lens_picker_idx = self.lens;
+        }
+        self.project_workloads(self.is_scrubbed(), true);
+    }
+
+    /// Transport status of the currently focused host slot.
+    #[must_use]
+    pub fn active_host_status(&self) -> Option<&PeerStatus> {
+        self.peers.get(self.active_host).map(|slot| &slot.status)
+    }
+
+    /// Number of frames currently inspectable in the local host's client ring buffer.
+    #[must_use]
+    pub fn local_buffer_frames(&self) -> Option<usize> {
+        self.peers
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| {
+                matches!(
+                    slot.status,
+                    PeerStatus::Local | PeerStatus::LocalFallback { .. }
+                )
+            })
+            .map(|(idx, slot)| {
+                if idx == self.active_host {
+                    self.history.len()
+                } else {
+                    slot.history.len()
+                }
+            })
+    }
+
+    /// Loads the shared lens catalog and applies each host's saved preference.
+    #[must_use]
+    pub fn with_lenses(mut self, lenses: LensBook) -> Self {
+        self.lenses = lenses;
+        let single_local = matches!(
+            self.peers.as_slice(),
+            [PeerSlot {
+                status: PeerStatus::Local,
+                ..
+            }]
+        );
+        for peer in &mut self.peers {
+            peer.lens = self
+                .lenses
+                .preferred_for_peer(peer.label.as_str(), single_local);
+            peer.last_stabilized_ts = None;
+            peer.stabilizer = WorkloadStabilizer::new();
+            peer.cached_workloads.clear();
+            peer.live_workloads.clear();
+        }
+        let preferred = self.peers.get(self.active_host).map_or(0, |peer| peer.lens);
+        self.last_stabilized_ts = None;
+        self.stabilizer = WorkloadStabilizer::new();
+        self.set_lens(preferred);
+        self
+    }
+
+    /// Changes the current host's lens without advancing live attention hysteresis.
+    pub fn set_lens(&mut self, index: usize) {
+        if self.lenses.visible().nth(index).is_none() {
+            return;
+        }
+        self.lens = index;
+        self.lens_picker_idx = index;
+        self.lens_notice = None;
+        self.project_workloads(self.is_scrubbed(), true);
     }
 
     /// Total number of configured peers (1 in single-host mode).
@@ -251,10 +590,17 @@ impl AppState {
         }
         let prev_idx = self.active_host;
         if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
+            prev_slot.lens = self.lens;
             mem::swap(&mut self.history, &mut prev_slot.history);
             mem::swap(&mut self.markers, &mut prev_slot.markers);
             mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
             mem::swap(&mut self.playback, &mut prev_slot.playback);
+            mem::swap(&mut self.inspector_open, &mut prev_slot.inspector_open);
+            mem::swap(&mut self.pinned_baseline, &mut prev_slot.pinned_baseline);
+            mem::swap(
+                &mut self.comparison_notice,
+                &mut prev_slot.comparison_notice,
+            );
             mem::swap(&mut self.last_poll_error, &mut prev_slot.last_poll_error);
             mem::swap(
                 &mut self.selected_workload_id,
@@ -262,16 +608,25 @@ impl AppState {
             );
             mem::swap(&mut self.cached_workloads, &mut prev_slot.cached_workloads);
             mem::swap(&mut self.live_workloads, &mut prev_slot.live_workloads);
+            mem::swap(&mut self.live_lens, &mut prev_slot.live_lens);
             mem::swap(
                 &mut self.last_stabilized_ts,
                 &mut prev_slot.last_stabilized_ts,
             );
         }
         if let Some(next_slot) = self.peers.get_mut(next_idx) {
+            self.lens = next_slot.lens;
+            self.lens_picker_idx = next_slot.lens;
             mem::swap(&mut self.history, &mut next_slot.history);
             mem::swap(&mut self.markers, &mut next_slot.markers);
             mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
             mem::swap(&mut self.playback, &mut next_slot.playback);
+            mem::swap(&mut self.inspector_open, &mut next_slot.inspector_open);
+            mem::swap(&mut self.pinned_baseline, &mut next_slot.pinned_baseline);
+            mem::swap(
+                &mut self.comparison_notice,
+                &mut next_slot.comparison_notice,
+            );
             mem::swap(&mut self.last_poll_error, &mut next_slot.last_poll_error);
             mem::swap(
                 &mut self.selected_workload_id,
@@ -279,6 +634,7 @@ impl AppState {
             );
             mem::swap(&mut self.cached_workloads, &mut next_slot.cached_workloads);
             mem::swap(&mut self.live_workloads, &mut next_slot.live_workloads);
+            mem::swap(&mut self.live_lens, &mut next_slot.live_lens);
             mem::swap(
                 &mut self.last_stabilized_ts,
                 &mut next_slot.last_stabilized_ts,
@@ -286,6 +642,7 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
+        self.pre_preview_workload_id = None;
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
             self.refresh_report_preview();
         }
@@ -473,14 +830,20 @@ impl AppState {
             .unwrap_or(self.report_source_kind);
         let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
         let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
+        let baseline_ms = self.pinned_baseline().map(|pin| pin.timestamp_ms);
+        let target_ms = self
+            .scrub_timestamp_ms()
+            .or_else(|| baseline_ms.and_then(|_| self.active_snapshot().map(|s| s.timestamp_ms)));
         let options = ReportBuildOptions {
             host_alias,
-            requested_lens: self.lens,
-            target_ms: self.scrub_timestamp_ms(),
+            requested_lens: self.lenses.base_lens(self.lens),
+            target_ms,
+            baseline_ms,
             source_kind,
             history_capacity_frames: self.history.capacity(),
             source_history_capacity_frames,
             advertised_cadence_ms,
+            custom_thresholds_active: self.lenses.uses_custom_thresholds(self.lens),
             ..ReportBuildOptions::default()
         };
         match IncidentReport::from_history(&self.history, Some(&self.markers), options) {
@@ -600,6 +963,10 @@ impl AppState {
                 frames,
                 status,
             } => {
+                // An empty handshake supplies no fresh evidence for the cached readings.
+                if frames.is_empty() {
+                    return;
+                }
                 self.set_peer_status(host_idx, status);
                 self.push_peer_backfill(host_idx, frames);
             }
@@ -642,7 +1009,12 @@ impl AppState {
                     &slot.history
                 };
                 let latest = hist.latest();
-                let (health, total_power_w) = match latest.map(|s| evaluate(s, self.lens)) {
+                let lens = if idx == self.active_host {
+                    self.lens
+                } else {
+                    slot.lens
+                };
+                let (health, total_power_w) = match self.lenses.evaluate_live(lens, hist) {
                     Some(ev) => (ev.health, ev.total_power_w),
                     None => (HealthState::Healthy, None),
                 };
@@ -703,7 +1075,6 @@ impl AppState {
         match self.playback {
             PlaybackMode::Live => self.recompute_workloads(false),
             PlaybackMode::Scrubbed { .. } => {
-                // If the pinned frame was evicted off the left edge, re-evaluate the new oldest frame.
                 if self.active_snapshot().map(|s| s.timestamp_ms) != prev_pinned_ts {
                     self.recompute_workloads(true);
                 }
@@ -714,15 +1085,7 @@ impl AppState {
     /// Index into [`HistoryStore`] currently displayed (resolved by timestamp when scrubbed).
     #[must_use]
     pub fn active_index(&self) -> Option<usize> {
-        if self.history.is_empty() {
-            return None;
-        }
-        match self.playback {
-            PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
-            PlaybackMode::Scrubbed { timestamp_ms } => {
-                self.history.index_by_timestamp(timestamp_ms)
-            }
-        }
+        self.history.active_index_for(self.scrub_timestamp_ms())
     }
 
     /// Active snapshot (live latest or scrubbed historical frame).
@@ -731,10 +1094,199 @@ impl AppState {
         self.active_index().and_then(|idx| self.history.get(idx))
     }
 
+    /// Visible lens index currently driving layout (live-previewed in `LensSwitcher`, else committed).
+    #[must_use]
+    pub const fn active_lens_index(&self) -> usize {
+        if matches!(self.input_mode, InputMode::LensSwitcher) {
+            self.lens_picker_idx
+        } else {
+            self.lens
+        }
+    }
+
+    /// Whether the lens switcher is currently live-previewing a different visible lens.
+    #[must_use]
+    pub const fn is_previewing_lens(&self) -> bool {
+        matches!(self.input_mode, InputMode::LensSwitcher) && self.lens_picker_idx != self.lens
+    }
+
+    /// Readable reason and chosen lens name from `baro-core` when the active requested label is `Auto`.
+    #[must_use]
+    pub fn auto_reason(&self) -> Option<String> {
+        let lens_idx = self.active_lens_index();
+        if self.lenses.label(lens_idx) != Lens::Auto.label() {
+            return None;
+        }
+        let snap = self.active_snapshot()?;
+        Some(if self.is_scrubbed() || self.is_previewing_lens() {
+            self.lenses.auto_reason(snap)
+        } else {
+            self.lenses.auto_reason_live(&self.history)
+        })
+    }
+
     /// Evaluated lens, subsystem health, and anomaly view for the active snapshot.
     #[must_use]
     pub fn evaluated(&self) -> Option<EvaluatedView> {
-        self.active_snapshot().map(|s| evaluate(s, self.lens))
+        if self.is_scrubbed() || self.is_previewing_lens() {
+            self.active_snapshot()
+                .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
+        } else {
+            self.lenses
+                .evaluate_live(self.active_lens_index(), &self.history)
+        }
+    }
+
+    /// Currently pinned baseline sample for the active host, if any.
+    #[must_use]
+    pub const fn pinned_baseline(&self) -> Option<&PinnedBaseline> {
+        self.pinned_baseline.as_ref()
+    }
+
+    /// Exact index of the pinned baseline inside the active host's history, or `None` if unpinned or evicted.
+    #[must_use]
+    pub fn pinned_baseline_index(&self) -> Option<usize> {
+        let pin = self.pinned_baseline.as_ref()?;
+        self.history.exact_index(pin.timestamp_ms)
+    }
+
+    /// Resolves the active comparison strictly through `baro_core::comparison::compare`.
+    #[must_use]
+    pub fn comparison_state(&self) -> ComparisonState {
+        let Some(pin) = self.pinned_baseline.as_ref() else {
+            return self
+                .comparison_notice
+                .map_or(ComparisonState::Inactive, ComparisonState::Notice);
+        };
+        let Some(baseline_index) = self.pinned_baseline_index() else {
+            return ComparisonState::Notice(ComparisonNotice::BaselineEvicted {
+                baseline_ms: pin.timestamp_ms,
+            });
+        };
+        let Some(target_index) = self.active_index() else {
+            return ComparisonState::Notice(ComparisonNotice::BaselineEvicted {
+                baseline_ms: pin.timestamp_ms,
+            });
+        };
+        let (Some(before), Some(after)) = (
+            self.history.get(baseline_index),
+            self.history.get(target_index),
+        ) else {
+            return ComparisonState::Notice(ComparisonNotice::BaselineEvicted {
+                baseline_ms: pin.timestamp_ms,
+            });
+        };
+        if before.host.id != pin.host_id || before.host.id != after.host.id {
+            return ComparisonState::Notice(ComparisonNotice::HostMismatch);
+        }
+        if before.timestamp_ms == after.timestamp_ms {
+            return ComparisonState::Notice(ComparisonNotice::SameSample {
+                baseline_ms: pin.timestamp_ms,
+            });
+        }
+        if before.timestamp_ms > after.timestamp_ms {
+            return ComparisonState::Notice(ComparisonNotice::InvalidOrder {
+                baseline_ms: before.timestamp_ms,
+                selected_ms: after.timestamp_ms,
+            });
+        }
+        comparison::compare(before, after).map_or(
+            ComparisonState::Notice(ComparisonNotice::HostMismatch),
+            |comparison| ComparisonState::Ready {
+                baseline_index,
+                target_index,
+                comparison: Box::new(comparison.with_baseline_period(pin.period)),
+            },
+        )
+    }
+
+    /// Whether a pinned baseline or comparison status notice is currently active on this host.
+    #[must_use]
+    pub const fn has_comparison_state(&self) -> bool {
+        self.pinned_baseline.is_some() || self.comparison_notice.is_some()
+    }
+
+    /// Returns the active [`Comparison`] when a valid same-host ascending pair is ready.
+    #[must_use]
+    pub fn active_comparison(&self) -> Option<Comparison> {
+        match self.comparison_state() {
+            ComparisonState::Ready { comparison, .. } => Some(*comparison),
+            ComparisonState::Inactive | ComparisonState::Notice(_) => None,
+        }
+    }
+
+    /// Pins the currently selected sample on the active host as the comparison baseline.
+    pub fn pin_baseline(&mut self) -> bool {
+        let Some(snap) = self.active_snapshot() else {
+            return false;
+        };
+        self.pinned_baseline = Some(PinnedBaseline {
+            host_id: snap.host.id.clone(),
+            timestamp_ms: snap.timestamp_ms,
+            period: None,
+        });
+        self.comparison_notice = None;
+        true
+    }
+
+    /// Clears any pinned baseline or comparison notice on the active host.
+    pub fn clear_baseline(&mut self) -> bool {
+        let had_state = self.pinned_baseline.is_some() || self.comparison_notice.is_some();
+        self.pinned_baseline = None;
+        self.comparison_notice = None;
+        had_state
+    }
+
+    /// Compares a scrubbed spike against its preceding healthy sample, or jumps to the peak pair.
+    pub fn compare_spike_with_preceding_healthy(&mut self) -> bool {
+        if self.active_snapshot().is_none() {
+            return false;
+        }
+        if let (true, Some(at)) = (self.is_scrubbed(), self.active_index())
+            && self
+                .history
+                .get(at)
+                .is_some_and(|snap| evaluate_subsystems(snap).has_non_healthy())
+        {
+            return self.pin_preceding_healthy_for(at);
+        }
+        if let Some((healthy_idx, peak_idx)) = comparison::peak_pair(&self.history)
+            && let Some(baseline) = self.history.get(healthy_idx.index)
+        {
+            self.pinned_baseline = Some(PinnedBaseline {
+                host_id: baseline.host.id.clone(),
+                timestamp_ms: baseline.timestamp_ms,
+                period: Some(healthy_idx.period),
+            });
+            self.comparison_notice = None;
+            self.set_scrub_index(Some(peak_idx));
+            return true;
+        }
+        self.pinned_baseline = None;
+        if let Some(peak_idx) = self.history.find_peak_spike_index() {
+            self.set_scrub_index(Some(peak_idx));
+            self.comparison_notice = Some(ComparisonNotice::NoPrecedingHealthy);
+        } else {
+            self.comparison_notice = Some(ComparisonNotice::NoSpikeInHistory);
+        }
+        true
+    }
+
+    fn pin_preceding_healthy_for(&mut self, spike_idx: usize) -> bool {
+        if let Some(healthy_idx) = comparison::preceding_healthy(&self.history, spike_idx)
+            && let Some(baseline) = self.history.get(healthy_idx.index)
+        {
+            self.pinned_baseline = Some(PinnedBaseline {
+                host_id: baseline.host.id.clone(),
+                timestamp_ms: baseline.timestamp_ms,
+                period: Some(healthy_idx.period),
+            });
+            self.comparison_notice = None;
+            return true;
+        }
+        self.pinned_baseline = None;
+        self.comparison_notice = Some(ComparisonNotice::NoPrecedingHealthy);
+        true
     }
 
     /// Moves the time-travel scrub cursor to frame `index` (`None` returns to live).
@@ -759,13 +1311,19 @@ impl AppState {
 
     /// Jumps directly to the highest-pressure frame in the ring buffer.
     pub fn jump_to_peak_spike(&mut self) {
-        if let Some(peak_idx) = self.history.find_peak_pressure_index() {
+        self.comparison_notice = None;
+        if let Some(view) = self.evaluated()
+            && let Some(peak_idx) = self
+                .history
+                .find_peak_spike_index_by(|snap| view.subsystems_for(snap).worst())
+        {
             self.set_scrub_index(Some(peak_idx));
         }
     }
 
     /// Resumes live streaming at the newest frame.
     pub fn return_to_live(&mut self) {
+        self.comparison_notice = None;
         self.playback = PlaybackMode::Live;
         self.history.compact_aged_processes(
             AGED_FULL_RECENT_FRAMES,
@@ -778,22 +1336,9 @@ impl AppState {
     /// Canonical display-ordered workload rows shared identically by renderer and selection.
     #[must_use]
     pub fn display_workloads(&self) -> Vec<&StabilizedWorkload> {
-        let needle = self.filter_text.trim().to_ascii_lowercase();
         self.cached_workloads
             .iter()
-            .filter(|w| {
-                needle.is_empty()
-                    || w.group.label.to_ascii_lowercase().contains(&needle)
-                    || w.group.directory.to_ascii_lowercase().contains(&needle)
-                    || w.group
-                        .session_tag
-                        .as_deref()
-                        .is_some_and(|tag| tag.to_ascii_lowercase().contains(&needle))
-                    || w.group
-                        .members
-                        .iter()
-                        .any(|m| m.name.to_ascii_lowercase().contains(&needle))
-            })
+            .filter(|w| w.group.matches_query(self.filter_text.trim()))
             .collect()
     }
 
@@ -804,10 +1349,11 @@ impl AppState {
         if rows.is_empty() {
             return None;
         }
-        if let Some(sel_id) = &self.selected_workload_id
-            && let Some(pos) = rows.iter().position(|w| &w.group.id == sel_id)
-        {
-            return Some(pos);
+        if let Some(sel_id) = &self.selected_workload_id {
+            let position = rows.iter().position(|w| &w.group.id == sel_id);
+            if position.is_some() || self.inspector_open {
+                return position;
+            }
         }
         Some(0)
     }
@@ -818,6 +1364,16 @@ impl AppState {
         let rows = self.display_workloads();
         let idx = self.selected_display_index()?;
         rows.get(idx).copied()
+    }
+
+    pub(crate) fn clamp_help_viewport(&self, max_scroll: usize, page_rows: usize) -> usize {
+        let scroll = self.help_viewport.get().scroll.min(max_scroll);
+        self.help_viewport.set(HelpViewport {
+            scroll,
+            max_scroll,
+            page_rows,
+        });
+        scroll
     }
 
     /// Processes one keyboard event while filtering release/duplicate repeats and invalid modifiers.
@@ -833,19 +1389,30 @@ impl AppState {
         match self.input_mode {
             InputMode::Filtering => return self.handle_filter_key(key),
             InputMode::HostSwitcher => return self.handle_host_switcher_key(key),
+            InputMode::HostManager => return self.handle_host_manager_key(key),
+            InputMode::LensSwitcher => return self.handle_lens_switcher_key(key),
+            InputMode::LensManager => return self.handle_lens_manager_key(key),
+            InputMode::Settings => {
+                return match self.settings.handle_key(key) {
+                    SettingsKeyOutcome::Ignore => LoopAction::Ignore,
+                    SettingsKeyOutcome::Redraw => LoopAction::Redraw,
+                    SettingsKeyOutcome::Close => {
+                        self.input_mode = InputMode::Normal;
+                        LoopAction::Redraw
+                    }
+                };
+            }
+            InputMode::Help => return self.handle_help_key(key),
             InputMode::ReportPreview => return self.handle_report_preview_key(key),
             InputMode::Normal => {}
         }
 
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
-        if key.kind == KeyEventKind::Repeat {
-            if !plain_mod {
-                return LoopAction::Ignore;
-            }
-            return self.handle_repeat_key(key.code);
-        }
         if !plain_mod {
             return LoopAction::Ignore;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return self.handle_repeat_key(key.code);
         }
         self.handle_normal_key(key.code)
     }
@@ -853,6 +1420,16 @@ impl AppState {
     fn handle_normal_key(&mut self, code: KeyCode) -> LoopAction {
         match code {
             KeyCode::Char('q') => return LoopAction::Quit,
+            KeyCode::Char(',') => {
+                self.settings.open();
+                self.input_mode = InputMode::Settings;
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char('?') => {
+                self.help_viewport.set(HelpViewport::default());
+                self.input_mode = InputMode::Help;
+                return LoopAction::Redraw;
+            }
             KeyCode::Char('h' | 'H') => {
                 self.host_picker_idx = self.active_host;
                 self.input_mode = InputMode::HostSwitcher;
@@ -863,12 +1440,8 @@ impl AppState {
                 self.switch_host(next);
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(ch @ ('1' | '2' | '3' | '4')) => {
-                if let Some(lens) = Lens::from_key(ch) {
-                    self.lens = lens;
-                    return LoopAction::Redraw;
-                }
-                return LoopAction::Ignore;
+            KeyCode::Char(ch @ ('1'..='9' | 'v' | 'V')) => {
+                return self.handle_lens_shortcut(ch);
             }
             KeyCode::Char(' ') => {
                 if self.is_scrubbed() {
@@ -888,6 +1461,11 @@ impl AppState {
             }
             KeyCode::Char('s') => {
                 self.jump_to_peak_spike();
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char('p') if self.pin_baseline() => return LoopAction::Redraw,
+            KeyCode::Char('P') if self.clear_baseline() => return LoopAction::Redraw,
+            KeyCode::Char('c') if self.compare_spike_with_preceding_healthy() => {
                 return LoopAction::Redraw;
             }
             KeyCode::Char('l' | 'L') => {
@@ -915,26 +1493,30 @@ impl AppState {
                 self.move_selection(-1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Enter => {
-                if self.selected_workload().is_some() {
-                    self.inspector_open = !self.inspector_open;
-                    return LoopAction::Redraw;
-                }
+            KeyCode::Enter if self.selected_workload().is_some() => {
+                self.inspector_open = !self.inspector_open;
+                return LoopAction::Redraw;
             }
-            KeyCode::Esc => {
-                if self.inspector_open {
-                    self.inspector_open = false;
-                    return LoopAction::Redraw;
-                } else if !self.filter_text.is_empty() {
-                    self.filter_text.clear();
-                    self.reconcile_selection();
-                    return LoopAction::Redraw;
-                }
-            }
+            KeyCode::Esc => return self.handle_normal_escape(),
             _ => {}
         }
 
         LoopAction::Ignore
+    }
+
+    fn handle_normal_escape(&mut self) -> LoopAction {
+        if self.inspector_open {
+            self.inspector_open = false;
+            LoopAction::Redraw
+        } else if !self.filter_text.is_empty() {
+            self.filter_text.clear();
+            self.reconcile_selection();
+            LoopAction::Redraw
+        } else if self.clear_baseline() || self.lens_notice.take().is_some() {
+            LoopAction::Redraw
+        } else {
+            LoopAction::Ignore
+        }
     }
 
     fn handle_repeat_key(&mut self, code: KeyCode) -> LoopAction {
@@ -1050,8 +1632,187 @@ impl AppState {
                 self.switch_host(target);
                 LoopAction::Redraw
             }
+            KeyCode::Char('m') if plain_mod && is_press => {
+                self.host_manager.open();
+                self.input_mode = InputMode::HostManager;
+                LoopAction::Redraw
+            }
             _ => LoopAction::Ignore,
         }
+    }
+
+    fn handle_host_manager_key(&mut self, key: KeyEvent) -> LoopAction {
+        match self.host_manager.handle_key(key) {
+            HostKeyOutcome::Ignore => LoopAction::Ignore,
+            HostKeyOutcome::Redraw => LoopAction::Redraw,
+            HostKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+        }
+    }
+
+    fn handle_lens_manager_key(&mut self, key: KeyEvent) -> LoopAction {
+        let active_name = self.lenses.label(self.lens).to_owned();
+        let host_key = self.preferred_host_key();
+        match self
+            .lens_manager
+            .handle_key(key, &self.lenses, &active_name, &host_key)
+        {
+            LensKeyOutcome::Ignore => LoopAction::Ignore,
+            LensKeyOutcome::Redraw => LoopAction::Redraw,
+            LensKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            LensKeyOutcome::ActivateLens(name) => {
+                let vis_idx = self
+                    .lenses
+                    .visible()
+                    .position(|vis| vis.to_lowercase() == name.to_lowercase());
+                if let Some(vis_idx) = vis_idx {
+                    self.set_lens(vis_idx);
+                }
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+        }
+    }
+
+    fn handle_lens_shortcut(&mut self, ch: char) -> LoopAction {
+        match ch {
+            'v' => {
+                self.lens_picker_idx = self.lens;
+                self.pre_preview_workload_id = self.selected_workload_id.clone();
+                self.input_mode = InputMode::LensSwitcher;
+            }
+            'V' => {
+                let next = (self.lens + 1) % self.lenses.visible().count().max(1);
+                self.set_lens(next);
+            }
+            '1'..='9' => {
+                let index = (u32::from(ch) - u32::from('1')) as usize;
+                if self.lenses.visible().nth(index).is_none() {
+                    return LoopAction::Ignore;
+                }
+                self.input_mode = InputMode::Normal;
+                self.pre_preview_workload_id = None;
+                self.set_lens(index);
+            }
+            _ => return LoopAction::Ignore,
+        }
+        LoopAction::Redraw
+    }
+
+    fn preview_lens_at(&mut self, next_idx: usize) {
+        self.lens_picker_idx = next_idx;
+        if let Some(orig_sel) = self.pre_preview_workload_id.clone() {
+            self.selected_workload_id = Some(orig_sel);
+        }
+        self.project_workloads(self.is_scrubbed(), true);
+    }
+
+    fn cancel_lens_preview(&mut self) {
+        self.input_mode = InputMode::Normal;
+        self.lens_picker_idx = self.lens;
+        if let Some(orig_sel) = self.pre_preview_workload_id.take() {
+            self.selected_workload_id = Some(orig_sel);
+        }
+        self.project_workloads(self.is_scrubbed(), true);
+    }
+
+    fn handle_lens_switcher_key(&mut self, key: KeyEvent) -> LoopAction {
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        if !plain_mod {
+            return LoopAction::Ignore;
+        }
+        let is_press = key.kind == KeyEventKind::Press;
+        let count = self.lenses.visible().count().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('v') if is_press => {
+                self.cancel_lens_preview();
+            }
+            KeyCode::Char('u') | KeyCode::Backspace if is_press => {
+                self.preview_lens_at(self.lens);
+            }
+            KeyCode::Char('q') if is_press => return LoopAction::Quit,
+            KeyCode::Char(ch @ '1'..='9') if is_press => return self.handle_lens_shortcut(ch),
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = (self.lens_picker_idx + 1).min(count - 1);
+                self.preview_lens_at(next);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = self.lens_picker_idx.saturating_sub(1);
+                self.preview_lens_at(next);
+            }
+            KeyCode::Tab => {
+                let next = (self.lens_picker_idx + 1) % count;
+                self.preview_lens_at(next);
+            }
+            KeyCode::BackTab => {
+                let next = (self.lens_picker_idx + count - 1) % count;
+                self.preview_lens_at(next);
+            }
+            KeyCode::Enter if is_press => {
+                let chosen = self.lens_picker_idx;
+                self.input_mode = InputMode::Normal;
+                self.pre_preview_workload_id = None;
+                self.set_lens(chosen);
+            }
+            KeyCode::Char('m') if is_press => {
+                let focus_name = self.lenses.label(self.lens_picker_idx).to_owned();
+                self.cancel_lens_preview();
+                self.lens_manager.open_list(&self.lenses, Some(&focus_name));
+                self.input_mode = InputMode::LensManager;
+            }
+            KeyCode::Char('e') if is_press => {
+                let focus_name = self.lenses.label(self.lens_picker_idx).to_owned();
+                self.cancel_lens_preview();
+                self.lens_manager.open_edit(&self.lenses, &focus_name);
+                self.input_mode = InputMode::LensManager;
+            }
+            KeyCode::Char('n') if is_press => {
+                let focus_name = self.lenses.label(self.lens_picker_idx).to_owned();
+                let source = if focus_name == Lens::Auto.label() {
+                    Lens::General.label()
+                } else {
+                    focus_name.as_str()
+                };
+                self.cancel_lens_preview();
+                self.lens_manager.open_create(&self.lenses, Some(source));
+                self.input_mode = InputMode::LensManager;
+            }
+            _ => return LoopAction::Ignore,
+        }
+        LoopAction::Redraw
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) -> LoopAction {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+            return LoopAction::Ignore;
+        }
+        let press = key.kind == KeyEventKind::Press;
+        let viewport = self.help_viewport.get_mut();
+        let step = viewport.page_rows.saturating_sub(1).max(1);
+        let offset = match key.code {
+            KeyCode::Down | KeyCode::Char('j') => viewport.scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => viewport.scroll.saturating_sub(1),
+            KeyCode::PageDown => viewport.scroll.saturating_add(step),
+            KeyCode::PageUp => viewport.scroll.saturating_sub(step),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => viewport.max_scroll,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') if press => {
+                self.input_mode = InputMode::Normal;
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char(',' | 'v' | 'h' | 'H' | 'q') if press => {
+                self.input_mode = InputMode::Normal;
+                return self.handle_normal_key(key.code);
+            }
+            _ => return LoopAction::Ignore,
+        };
+        viewport.scroll = offset.min(viewport.max_scroll);
+        LoopAction::Redraw
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> LoopAction {
@@ -1084,9 +1845,10 @@ impl AppState {
         let Some(cur) = self.active_index() else {
             return;
         };
+        self.comparison_notice = None;
         let last = self.history.len().saturating_sub(1);
         let next = cur.saturating_add_signed(delta).min(last);
-        if delta > 0 && next >= last {
+        if delta > 0 && next >= last && self.pinned_baseline.is_none() {
             self.return_to_live();
         } else {
             self.set_scrub_index(Some(next));
@@ -1100,30 +1862,54 @@ impl AppState {
             self.selected_workload_id = None;
             return;
         }
-        let cur = self.selected_display_index().unwrap_or(0);
-        let next = cur.saturating_add_signed(delta).min(count - 1);
+        let next = self
+            .selected_display_index()
+            .map_or(0, |cur| cur.saturating_add_signed(delta).min(count - 1));
         self.selected_workload_id = rows.get(next).map(|w| w.group.id.clone());
     }
 
     fn recompute_workloads(&mut self, historical: bool) {
+        self.project_workloads(historical, false);
+    }
+
+    fn project_workloads(&mut self, historical: bool, lens_changed: bool) {
         let Some(snap) = self.active_snapshot() else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
+            self.inspector_open = false;
             return;
         };
         let snap_ts = snap.timestamp_ms;
-        if !historical && self.last_stabilized_ts == Some(snap_ts) {
-            self.cached_workloads = self.live_workloads.clone();
+        let active_lens = self.active_lens_index();
+        if !historical
+            && !lens_changed
+            && self.live_lens == active_lens
+            && self.last_stabilized_ts == Some(snap_ts)
+        {
+            self.cached_workloads.clone_from(&self.live_workloads);
             self.reconcile_selection();
             return;
         }
-        let eval = evaluate(snap, self.lens);
-        let groups = group_workloads(&snap.processes);
-        self.cached_workloads = if historical {
-            classify_historical(groups, eval.pressure_context)
+        let eval = if historical || self.is_previewing_lens() {
+            self.lenses.evaluate(active_lens, snap)
         } else {
-            self.last_stabilized_ts = Some(snap_ts);
-            let updated = self.stabilizer.update(groups, eval.pressure_context);
+            self.lenses
+                .evaluate_live(active_lens, &self.history)
+                .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
+        };
+        let groups = eval.groups(snap);
+        self.cached_workloads = if historical {
+            classify_historical_sorted(groups, eval.pressure_context, eval.sort)
+        } else {
+            let updated = if self.last_stabilized_ts == Some(snap_ts) {
+                self.stabilizer
+                    .reproject(groups, eval.pressure_context, eval.sort)
+            } else {
+                self.last_stabilized_ts = Some(snap_ts);
+                self.stabilizer
+                    .update_sorted(groups, eval.pressure_context, eval.sort)
+            };
+            self.live_lens = active_lens;
             self.live_workloads.clone_from(&updated);
             updated
         };
@@ -1132,6 +1918,9 @@ impl AppState {
 
     fn reconcile_selection(&mut self) {
         let rows = self.display_workloads();
+        if self.inspector_open && self.selected_workload_id.is_some() {
+            return;
+        }
         if rows.is_empty() {
             self.selected_workload_id = None;
             return;

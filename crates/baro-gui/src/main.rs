@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod tray_display;
+
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8,7 +13,7 @@ use std::time::Instant;
 
 use baro_core::hosts::{HostRegistry, PeerStatus};
 use baro_core::report::ReplaySourceKind;
-use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::sim::{SimCollector, SimScenario, demo_host_index};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
 use baro_gui::actions::{
@@ -16,6 +21,7 @@ use baro_gui::actions::{
     ToggleQuickGlance,
 };
 use baro_gui::hud::HudCorner;
+use baro_gui::personalize::{OpenPreferences, Personalization, system_reduce_motion};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
 use baro_gui::tray::{
@@ -27,9 +33,9 @@ use baro_gui::view::{
 };
 use barod::client::{
     MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
-    load_host_registry,
+    load_host_registry, load_lenses,
 };
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use gpui::{
     AppContext as _, Bounds, Entity, KeyBinding, Menu, MenuItem, Subscription, WindowBounds,
     WindowHandle, WindowOptions, px, size,
@@ -54,7 +60,11 @@ impl From<CliScenario> for SimScenario {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "baro-gui", about = "Native GPU system & workload monitor")]
+#[command(
+    version,
+    name = "baro-gui",
+    about = "Native GPU system & workload monitor"
+)]
 // REASON(2026-12-13): Clap CLI flags map directly to independent command-line switches.
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
@@ -71,11 +81,11 @@ struct Cli {
     no_autostart: bool,
 
     /// Use deterministic simulated telemetry instead of live OS counters.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["host", "peers"])]
     demo: bool,
 
     /// Populate three simulated hosts (`mbp-m4`, `linux-ml`, `win-gaming`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "peers")]
     demo_multi_host: bool,
 
     /// Simulation scenario when `--demo` is enabled.
@@ -194,12 +204,13 @@ fn build_launch_plan(
 
     let tick_ms = cli.tick_ms.max(100);
     if cli.demo_multi_host {
-        let (slots, mut sims) = demo_multi_host_collectors();
-        let active_idx = cli
-            .host
-            .as_deref()
-            .and_then(|target| slots.iter().position(|(id, _)| id.as_str() == target))
-            .unwrap_or(0);
+        let active_idx = demo_host_index(cli.host.as_deref())?;
+        let (mut slots, mut sims) = demo_multi_host_collectors();
+        if let Some(target) = &cli.host
+            && let Some((label, _)) = slots.get_mut(active_idx)
+        {
+            *label = HostId::new(target.clone())?;
+        }
         let mut state =
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
         state.hud_corner = cli.hud_corner;
@@ -221,7 +232,7 @@ fn build_launch_plan(
     if cli.demo {
         let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
         let preseed = sim.preseed_history(120);
-        let label = HostId::new("demo-host")?;
+        let label = HostId::new(SimScenario::from(cli.demo_scenario).host_name())?;
         let mut state = GuiState::with_peers(
             vec![(label, PeerStatus::Local)],
             0,
@@ -308,7 +319,10 @@ fn ensure_graphical_display() -> Result<(), Box<dyn std::error::Error>> {
     not(target_env = "ohos")
 ))]
 fn create_application() -> gpui::Application {
-    gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11)
+    let modes = gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11;
+    #[cfg(target_os = "linux")]
+    let modes = modes | gpui::WindowingModes::HEADLESS;
+    gpui_platform::linux(modes)
 }
 
 #[cfg(not(all(
@@ -342,6 +356,8 @@ struct AppRuntime {
     quitting: bool,
     open_in_flight: bool,
     view_obs: Option<Subscription>,
+    #[cfg(target_os = "linux")]
+    display: tray_display::TrayDisplay,
 }
 
 fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
@@ -409,20 +425,43 @@ fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mu
         KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
         KeyBinding::new("cmd-shift-g", ToggleQuickGlance, Some("MenuShortcutHint")),
     ]);
-    cx.set_menus(vec![Menu {
-        name: gpui::SharedString::from("Baro"),
-        items: vec![
-            MenuItem::action("Toggle Quick-Glance Popover", ToggleQuickGlance),
-            MenuItem::action("Toggle Gaming HUD Overlay", ToggleHudOverlay),
-            MenuItem::action("Move Gaming HUD Corner", CycleHudCorner),
-            MenuItem::action("Cycle Menu Bar Readout", CycleTrayReadout),
-            MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
-            MenuItem::separator(),
-            MenuItem::action("Quit Baro", QuitApp),
-        ],
-        disabled: false,
-    }]);
+    let settings = || {
+        [
+            MenuItem::action(
+                "Manage lenses and hosts…",
+                baro_gui::actions::ManagePreferences,
+            ),
+            MenuItem::action("Daemon settings…", baro_gui::actions::DaemonSettings),
+            MenuItem::action("Appearance and motion…", OpenPreferences),
+        ]
+    };
+    let about = MenuItem::action("About Baro", baro_gui::actions::AboutBaro);
+    let close = MenuItem::action("Close window", CloseWindow);
+    let quit = MenuItem::action("Quit Baro", QuitApp);
+    let mut help = Menu::new("Help").items([MenuItem::action(
+        "Getting started",
+        baro_gui::actions::GettingStarted,
+    )]);
+    let mut menus = Vec::new();
+    if cfg!(target_os = "macos") {
+        let mut app = Menu::new("Baro").items([about, MenuItem::separator()]);
+        app.items.extend(settings());
+        app.items.extend([MenuItem::separator(), quit]);
+        menus.push(app);
+        menus.push(Menu::new("File").items([close]));
+    } else {
+        menus.push(Menu::new("File").items([close, quit]));
+        menus.push(Menu::new("Settings").items(settings()));
+        help.items.push(about);
+    }
+    menus.push(Menu::new("View").items([
+        MenuItem::action("Toggle Quick-Glance", ToggleQuickGlance),
+        MenuItem::action("Toggle gaming HUD", ToggleHudOverlay),
+        MenuItem::action("Move gaming HUD", CycleHudCorner),
+        MenuItem::action("Change tray readout", CycleTrayReadout),
+    ]));
+    menus.push(help);
+    cx.set_menus(menus);
 }
 
 fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
@@ -475,7 +514,8 @@ fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::A
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: init_bg,
             titlebar: Some(main_window_titlebar_options(target_os)),
-            focus: true,
+            show: !cfg!(target_os = "macos"),
+            focus: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
@@ -630,10 +670,45 @@ fn install_tray_and_callbacks(
         build_tray_snapshot(&gui.state, gui.is_hud_active())
     });
     let queue = TrayEventQueue::new();
-    let Some(tray) = NativeTrayHandle::start(initial.clone(), queue.clone()) else {
-        return;
+    let register = {
+        let snapshot = initial.clone();
+        let events = queue.clone();
+        move || NativeTrayHandle::start(snapshot, events)
     };
+    #[cfg(target_os = "linux")]
+    {
+        let pending = cx.background_spawn(async move { register() });
+        let runtime = Rc::clone(runtime);
+        let view = view.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if let Some(tray) = pending.await {
+                cx.update(|cx| {
+                    if runtime.borrow().quitting || cx.windows().is_empty() {
+                        return;
+                    }
+                    attach_tray(&runtime, &view, tray, queue, initial, cx);
+                    sync_tray_from_view(&runtime, &view, cx);
+                });
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(tray) = register() {
+        attach_tray(runtime, view, tray, queue, initial, cx);
+    }
+}
 
+fn attach_tray(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    view: &Entity<BaroGuiView>,
+    tray: NativeTrayHandle,
+    queue: TrayEventQueue,
+    initial: TraySnapshot,
+    cx: &mut gpui::App,
+) {
+    // GPUI defaults to QuitMode::LastWindowClosed off macOS, which exits after on_window_closed.
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
     view.update(cx, |gui, _| gui.set_keep_alive_in_tray(true));
     let rt_obs = Rc::clone(runtime);
     let view_obs = cx.observe(view, move |view, cx| {
@@ -652,6 +727,10 @@ fn install_tray_and_callbacks(
     let queue_rx = queue;
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         while let Some(ev) = queue_rx.recv().await {
+            #[cfg(target_os = "linux")]
+            if !tray_display::prepare(&rt_events, ev, cx).await {
+                continue;
+            }
             let keep = cx.update(|cx| {
                 dispatch_tray_event(&rt_events, ev, cx);
                 !rt_events.borrow().quitting
@@ -700,7 +779,13 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             }
             rt.tray.is_some() && !rt.quitting
         };
-        if !keep_alive && cx.windows().is_empty() {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        if keep_alive {
+            #[cfg(target_os = "linux")]
+            tray_display::schedule_release(&rt_closed, cx);
+        } else {
             cx.quit();
         }
     })
@@ -710,6 +795,7 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
 fn open_initial_main_window(
     runtime: &Rc<RefCell<AppRuntime>>,
     plan: LaunchPlan,
+    prefs: Personalization,
     open_hud: bool,
     no_tray: bool,
     startup_err_handle: &Arc<Mutex<Option<String>>>,
@@ -731,12 +817,26 @@ fn open_initial_main_window(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: init_bg,
             titlebar: Some(main_window_titlebar_options(target_os)),
-            focus: true,
+            show: !cfg!(target_os = "macos"),
+            focus: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
             let (init_state, init_source) = plan.into_state_and_source();
-            let view = cx.new(|cx| BaroGuiView::new(init_state, init_source, window, cx));
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            window.on_next_frame(|_, cx| {
+                cx.background_spawn(async { baro_gui::release_startup_memory() })
+                    .detach();
+            });
+            let view = cx.new(|cx| {
+                let mut gui = BaroGuiView::new(init_state, init_source, window, cx);
+                gui.set_personalization(
+                    prefs,
+                    Personalization::default_path(),
+                    system_reduce_motion(),
+                );
+                gui
+            });
             if open_hud {
                 view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
             }
@@ -773,10 +873,36 @@ fn open_initial_main_window(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        baro_gui::show_startup_error(&error.to_string());
+    }
+    result
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| {
+        #[cfg(windows)]
+        if error.use_stderr() {
+            baro_gui::show_startup_error(&error.to_string());
+        }
+        error.exit()
+    });
+    let cli = Cli::from_arg_matches(&matches)?;
+    let mut prefs = Personalization::default_path()
+        .as_deref()
+        .map_or_default(Personalization::load);
+    if matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine) {
+        prefs.choose_theme(cli.theme);
+    }
+    if matches.value_source("density") == Some(clap::parser::ValueSource::CommandLine) {
+        prefs.density = cli.density;
+    }
     let custom_tokens = load_custom_tokens(&cli)?;
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
-    let launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
+    let mut launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
+    launch_plan.state = launch_plan.state.with_lenses(load_lenses()?);
     #[cfg(all(
         any(target_os = "linux", target_os = "freebsd"),
         not(target_env = "ohos")
@@ -792,14 +918,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Rc::new(RefCell::new(AppRuntime::default()));
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
+    app.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Medium.ttf")),
+    ])?;
     app.on_reopen(move |cx| {
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = &rt_reopen.borrow().tray_queue {
+            queue.push(TrayEvent::MenuAction(TrayMenuCommand::OpenMainWindow));
+            return;
+        }
         open_or_focus_main_window(&rt_reopen, cx);
     });
     app.run(move |cx| {
+        cx.on_text_scale_factor_change(gpui::App::refresh_windows)
+            .detach();
         configure_global_actions_and_menus(&runtime, cx);
         install_app_lifecycle_hooks(&runtime, cx);
         if let Some(plan) = plan_opt.take() {
-            open_initial_main_window(&runtime, plan, open_hud, no_tray, &startup_err_handle, cx);
+            open_initial_main_window(
+                &runtime,
+                plan,
+                prefs,
+                open_hud,
+                no_tray,
+                &startup_err_handle,
+                cx,
+            );
         }
         cx.activate(true);
     });

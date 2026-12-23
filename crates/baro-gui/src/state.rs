@@ -1,3 +1,6 @@
+mod investigation;
+pub use investigation::Panel;
+
 use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
@@ -5,28 +8,26 @@ use std::path::{Path, PathBuf};
 
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::PeerStatus;
-use baro_core::lens::{EvaluatedView, evaluate};
+use baro_core::lens::EvaluatedView;
 use baro_core::markers::{
     MarkerError, MarkerIngestStatus, MarkerIngestSummary, TaskMarker, TaskMarkerStore,
 };
+use baro_core::profiles::LensBook;
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
     default_reports_dir, find_latest_report_in_dir, load_incident_report_file,
     neutral_report_export_path, save_incident_report_file, save_incident_report_unique_in_dir,
 };
 use baro_core::theme::BaroThemeTokens;
-use baro_core::types::{
-    AttentionBucket, HealthState, HostId, Lens, Percent, SystemSnapshot, Watts,
-};
-use baro_core::workloads::{
-    StabilizedWorkload, WorkloadStabilizer, classify_historical, group_workloads,
-};
+use baro_core::types::{AttentionBucket, HealthState, HostId, Percent, SystemSnapshot};
+use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::PeerUpdate;
 
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
 use crate::hud::HudCorner;
 use crate::ribbon::{
-    RibbonFrameSummary, RibbonSnapshot, build_ribbon_with_markers, scrub_index_from_ratio,
+    RibbonFrameSummary, RibbonSnapshot, RibbonViewport, build_ribbon_in_viewport,
+    scrub_index_from_ratio,
 };
 use crate::theme::{Density, GuiPalette, GuiThemeMode, PlatformChrome, SystemAppearance, TargetOs};
 use crate::tray::TrayReadoutMode;
@@ -249,7 +250,7 @@ pub struct GuiPeerSummary {
     pub label: HostId,
     pub status: PeerStatus,
     pub health: HealthState,
-    pub total_power_w: Option<Watts>,
+    pub power_label: String,
     pub cpu_pct: Option<Percent>,
     pub frame_count: usize,
 }
@@ -258,15 +259,18 @@ pub struct GuiPeerSummary {
 struct PeerSlot {
     label: HostId,
     status: PeerStatus,
+    chosen_lens: usize,
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
     reported_tick_ms: Option<u64>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
     stabilizer: WorkloadStabilizer,
     playback: PlaybackMode,
+    pinned_time: Option<investigation::ComparisonPin>,
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     inspector_open: bool,
@@ -281,15 +285,18 @@ impl PeerSlot {
         Self {
             label,
             status,
+            chosen_lens: 0,
             source_kind: None,
             reported_capacity: None,
             reported_tick_ms: None,
             history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
+            ribbon_viewport: None,
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
+            pinned_time: None,
             last_poll_error: None,
             selected_workload_id: None,
             inspector_open: false,
@@ -318,12 +325,17 @@ pub struct ActiveGuiView<'a> {
 /// Pure, testable desktop GUI application state supporting O(1) multi-host switching.
 #[derive(Debug)]
 pub struct GuiState {
+    pub panel: Option<Panel>,
+    pinned_time: Option<investigation::ComparisonPin>,
+    undo_lens: Option<usize>,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: Option<RibbonViewport>,
     spike_count: usize,
     pub stabilizer: WorkloadStabilizer,
-    pub lens: Lens,
+    pub lenses: LensBook,
+    pub lens: usize,
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
@@ -398,12 +410,17 @@ impl GuiState {
             .collect();
 
         Self {
+            panel: None,
+            pinned_time: None,
+            undo_lens: None,
             history: HistoryStore::default_fifteen_minutes(),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
+            ribbon_viewport: None,
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
-            lens: Lens::Auto,
+            lenses: LensBook::default(),
+            lens: 0,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
@@ -444,6 +461,57 @@ impl GuiState {
             peers,
             active_host: clamped,
         }
+    }
+
+    /// Sets the configured lens collection and restores the preferred lens for each host.
+    #[must_use]
+    pub fn with_lenses(mut self, lenses: LensBook) -> Self {
+        self.replace_lenses(lenses);
+        self
+    }
+
+    pub fn replace_lenses(&mut self, lenses: LensBook) {
+        self.dismiss_panel();
+        self.undo_lens = None;
+        let previous = std::mem::replace(&mut self.lenses, lenses);
+        let single_local = matches!(
+            self.peers.as_slice(),
+            [PeerSlot {
+                status: PeerStatus::Local,
+                ..
+            }]
+        );
+        for peer in &mut self.peers {
+            let host = peer.label.as_str();
+            let preferred = self.lenses.preferred_for_peer(host, single_local);
+            let old_preference = previous.preferred_for_peer(host, single_local);
+            peer.chosen_lens = if previous.label(old_preference) == self.lenses.label(preferred) {
+                self.lenses
+                    .visible()
+                    .position(|name| name == previous.label(peer.chosen_lens))
+                    .unwrap_or(preferred)
+            } else {
+                preferred
+            };
+            peer.last_stabilized_ts = None;
+            peer.stabilizer = WorkloadStabilizer::new();
+            peer.cached_workloads.clear();
+            peer.live_workloads.clear();
+        }
+        self.lens = self
+            .peers
+            .get(self.active_host)
+            .map_or(0, |peer| peer.chosen_lens);
+        self.stabilizer = WorkloadStabilizer::new();
+        self.last_stabilized_ts = None;
+        self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Current selected lens label, including the resolved target of Auto.
+    #[must_use]
+    pub fn lens_label(&self) -> String {
+        self.active_evaluation()
+            .map_or_else(|| self.lenses.label(self.lens).to_string(), |ev| ev.label)
     }
 
     /// Active host index in `0..host_count()`.
@@ -625,6 +693,7 @@ impl GuiState {
 
     /// Ensures the report modal is visible (preserving `ReopenedOffline` in offline sessions or when already viewing a file).
     pub fn ensure_report_modal_open(&mut self) {
+        self.dismiss_panel();
         if !self.report_modal.is_open() {
             if self.session_mode == GuiSessionMode::OfflineReportOnly
                 && let Some(doc) = &self.offline_document
@@ -680,14 +749,21 @@ impl GuiState {
             });
         let source_history_capacity_frames = active_slot.and_then(|slot| slot.reported_capacity);
         let advertised_cadence_ms = active_slot.and_then(|slot| slot.reported_tick_ms);
+        let baseline_ms = self.pinned_time();
+        let target_ms = self
+            .playback
+            .pinned_timestamp_ms()
+            .or_else(|| baseline_ms.and_then(|_| self.active_snapshot().map(|s| s.timestamp_ms)));
         let options = ReportBuildOptions {
             host_alias: alias,
-            requested_lens: self.lens,
-            target_ms: self.playback.pinned_timestamp_ms(),
+            requested_lens: self.lenses.base_lens(self.lens),
+            target_ms,
+            baseline_ms,
             source_kind,
             history_capacity_frames: self.history.capacity(),
             source_history_capacity_frames,
             advertised_cadence_ms,
+            custom_thresholds_active: self.lenses.uses_custom_thresholds(self.lens),
             ..ReportBuildOptions::default()
         };
         IncidentReport::from_history(&self.history, Some(&self.markers), options)
@@ -698,6 +774,7 @@ impl GuiState {
         let _ = self.markers.refresh_attached_file();
         self.end_scrubbing();
         self.close_palette();
+        self.dismiss_panel();
         self.report_scroll = 0;
         if self.session_mode == GuiSessionMode::OfflineReportOnly
             && let Some(doc) = &self.offline_document
@@ -933,8 +1010,29 @@ impl GuiState {
 
     /// Whether any retained frame in the active host buffer leaves `HealthState::Healthy`.
     #[must_use]
-    pub const fn has_pressure_spike(&self) -> bool {
-        self.spike_count > 0
+    pub fn has_pressure_spike(&self) -> bool {
+        self.custom_threshold_evaluation().map_or_else(
+            || self.spike_count > 0,
+            |ev| {
+                self.history
+                    .iter()
+                    .any(|snap| ev.subsystems_for(snap).has_non_healthy())
+            },
+        )
+    }
+
+    fn custom_threshold_evaluation(&self) -> Option<EvaluatedView> {
+        self.active_evaluation()
+            .filter(EvaluatedView::has_custom_thresholds)
+    }
+
+    fn active_evaluation(&self) -> Option<EvaluatedView> {
+        if self.is_scrubbed() {
+            self.active_snapshot()
+                .map(|snap| self.lenses.evaluate(self.lens, snap))
+        } else {
+            self.lenses.evaluate_live(self.lens, &self.history)
+        }
     }
 
     /// Whether narrow viewport width currently auto-hides the Hosts & Lenses rail.
@@ -1010,6 +1108,10 @@ impl GuiState {
                     frames,
                     status,
                 } => {
+                    // Reconnecting can complete the handshake before any new reading arrives.
+                    if frames.is_empty() {
+                        continue;
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_backfill(host_idx, frames) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -1112,9 +1214,6 @@ impl GuiState {
         host_idx: usize,
         frames: Vec<SystemSnapshot>,
     ) -> Option<bool> {
-        if frames.is_empty() {
-            return None;
-        }
         if host_idx == self.active_host {
             self.last_poll_error = None;
             let prev_pinned_ts = self.active_snapshot().map(|s| s.timestamp_ms);
@@ -1176,6 +1275,8 @@ impl GuiState {
         if next_idx >= self.peers.len() || next_idx == self.active_host {
             return;
         }
+        self.dismiss_panel();
+        self.undo_lens = None;
         // Release outgoing slot's hover-freeze flag so it never lingers off-screen.
         self.stabilizer.set_hover_frozen(false);
         let prev_idx = self.active_host;
@@ -1186,9 +1287,11 @@ impl GuiState {
                     history: &mut self.history,
                     markers: &mut self.markers,
                     ribbon_frames: &mut self.ribbon_frames,
+                    ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
+                    pinned_time: &mut self.pinned_time,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
@@ -1206,9 +1309,11 @@ impl GuiState {
                     history: &mut self.history,
                     markers: &mut self.markers,
                     ribbon_frames: &mut self.ribbon_frames,
+                    ribbon_viewport: &mut self.ribbon_viewport,
                     spike_count: &mut self.spike_count,
                     stabilizer: &mut self.stabilizer,
                     playback: &mut self.playback,
+                    pinned_time: &mut self.pinned_time,
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
@@ -1220,6 +1325,7 @@ impl GuiState {
             );
         }
         self.active_host = next_idx;
+        self.lens = self.peers.get(next_idx).map_or(0, |peer| peer.chosen_lens);
         self.scrub_state = ScrubState::Idle;
         if self.report_modal == ReportModalState::PreviewLive {
             self.refresh_live_report_preview();
@@ -1244,8 +1350,26 @@ impl GuiState {
     }
 
     /// Changes the active workload lens.
-    pub fn set_lens(&mut self, lens: Lens) {
+    pub fn set_lens(&mut self, lens: usize) {
+        if self.lens == lens || self.lenses.visible().nth(lens).is_none() {
+            return;
+        }
+        self.undo_lens = Some(self.lens);
         self.lens = lens;
+        if let Some(peer) = self.peers.get_mut(self.active_host) {
+            peer.chosen_lens = lens;
+        }
+        if let Some(snap) = self.history.latest()
+            && self.last_stabilized_ts == Some(snap.timestamp_ms)
+        {
+            let ev = self
+                .lenses
+                .evaluate_live(self.lens, &self.history)
+                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+            self.live_workloads =
+                self.stabilizer
+                    .reproject(ev.groups(snap), ev.pressure_context, ev.sort);
+        }
         let scrubbed = self.is_scrubbed();
         self.recompute_workloads(scrubbed);
     }
@@ -1264,12 +1388,22 @@ impl GuiState {
 
     /// Scrubs across the full retained history window without ending an active pointer drag.
     pub fn scrub_to_ratio(&mut self, ratio: f32) -> bool {
-        let total = self.history.len();
-        let Some(target_idx) = scrub_index_from_ratio(total, ratio) else {
+        let total = self
+            .ribbon_viewport
+            .as_ref()
+            .map_or(self.history.len(), |view| view.original_len);
+        let retained = self
+            .ribbon_viewport
+            .as_ref()
+            .map_or(total, |view| view.retained_len(&self.history));
+        let Some(position) = scrub_index_from_ratio(total, ratio) else {
             return false;
         };
-        let last_idx = total.saturating_sub(1);
-        if target_idx >= last_idx {
+        let Some(target_idx) = position.checked_sub(total.saturating_sub(retained)) else {
+            return false;
+        };
+        let last_idx = retained.saturating_sub(1);
+        if target_idx >= last_idx && self.pinned_time.is_none() {
             if !self.is_scrubbed() {
                 return false;
             }
@@ -1278,10 +1412,9 @@ impl GuiState {
             self.recompute_workloads(false);
             return true;
         }
-        let Some(snap) = self.history.get(target_idx) else {
+        let Some(target_ts) = self.history.get(target_idx).map(|snap| snap.timestamp_ms) else {
             return false;
         };
-        let target_ts = snap.timestamp_ms;
         if self.playback
             == (PlaybackMode::Scrubbed {
                 timestamp_ms: target_ts,
@@ -1307,7 +1440,7 @@ impl GuiState {
         };
         let last = self.history.len().saturating_sub(1);
         let next = cur.saturating_add_signed(delta).min(last);
-        if delta > 0 && next >= last {
+        if delta > 0 && next >= last && self.pinned_time.is_none() {
             self.return_to_live();
             return;
         }
@@ -1331,7 +1464,14 @@ impl GuiState {
 
     /// Jumps directly to the highest-pressure anomalous snapshot in the active host's ring buffer.
     pub fn jump_to_peak_spike(&mut self) {
-        let Some(peak_idx) = self.history.find_peak_spike_index() else {
+        let peak_idx = self.custom_threshold_evaluation().map_or_else(
+            || self.history.find_peak_spike_index(),
+            |ev| {
+                self.history
+                    .find_peak_spike_index_by(|snap| ev.subsystems_for(snap).worst())
+            },
+        );
+        let Some(peak_idx) = peak_idx else {
             return;
         };
         if let Some(snap) = self.history.get(peak_idx) {
@@ -1345,6 +1485,8 @@ impl GuiState {
 
     /// Exits scrub mode and resumes following the live stream.
     pub fn return_to_live(&mut self) {
+        self.dismiss_panel();
+        self.pinned_time = None;
         self.playback = PlaybackMode::Live;
         self.scrub_state = ScrubState::Idle;
         self.compact_released_history();
@@ -1473,7 +1615,12 @@ impl GuiState {
     #[must_use]
     pub fn palette_commands_for(&self, peers: &[GuiPeerSummary]) -> Vec<CommandEntry> {
         let spike_available = self.has_pressure_spike();
-        let mut commands = build_palette_commands(peers, spike_available, !self.is_scrubbed());
+        let labels = self.lenses.visible().collect::<Vec<_>>();
+        let mut commands =
+            build_palette_commands(peers, spike_available, !self.is_scrubbed(), &labels);
+        if self.undo_lens.is_none() {
+            commands.retain(|entry| entry.action != GuiAction::UndoLens);
+        }
         if self.is_rail_auto_collapsed() {
             commands.retain(|entry| entry.action != GuiAction::ToggleRail);
         }
@@ -1535,8 +1682,38 @@ impl GuiState {
     /// Dispatches a typed [`GuiAction`].
     pub fn apply_action(&mut self, action: GuiAction) {
         match action {
+            GuiAction::PinSample => self.pin_sample(),
+            GuiAction::CompareSample => {
+                self.close_report_preview();
+                self.compare_selected();
+            }
+            GuiAction::ComparePeak => {
+                self.close_report_preview();
+                self.compare_peak();
+            }
+            GuiAction::UndoLens => {
+                if let Some(index) = self.undo_lens.take() {
+                    self.set_lens(index);
+                    self.undo_lens = None;
+                }
+            }
+            GuiAction::PreviewLenses => {
+                self.close_report_preview();
+                self.panel = Some(Panel::Lenses {
+                    original: self.lens,
+                    undo: self.undo_lens,
+                });
+            }
+            GuiAction::About => {
+                self.close_report_preview();
+                self.panel = Some(Panel::About);
+            }
+            GuiAction::Guide => {
+                self.close_report_preview();
+                self.panel = Some(Panel::Guide);
+            }
             GuiAction::SelectHost(idx) => self.select_host(idx),
-            GuiAction::SetLens(lens) => self.set_lens(lens),
+            GuiAction::SelectLens(lens) => self.set_lens(lens),
             GuiAction::ToggleRail => {
                 if !self.is_rail_auto_collapsed() {
                     self.rail_collapsed = !self.rail_collapsed;
@@ -1573,6 +1750,7 @@ impl GuiState {
             }
             GuiAction::ToggleHudOverlay
             | GuiAction::ToggleQuickGlance
+            | GuiAction::OpenSettings
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
@@ -1646,7 +1824,7 @@ impl GuiState {
         GuiPalette::inactive_opacity(self.is_window_active(), Self::worst_peer_health_for(peers))
     }
 
-    /// Effective workspace opacity (`0.80` while unfocused and healthy, `1.0` when active or alerted).
+    /// Effective workspace opacity (`0.80` while unfocused without constraints, `1.0` when active or alerted).
     #[must_use]
     pub fn effective_opacity(&self) -> f32 {
         let peers = self.peer_summaries();
@@ -1672,21 +1850,31 @@ impl GuiState {
                     &slot.history
                 };
                 let latest = hist.latest();
-                let (health, total_power_w) = match latest.map(|s| evaluate(s, self.lens)) {
-                    Some(ev) => (ev.health, ev.total_power_w),
-                    None => (HealthState::Healthy, None),
-                };
+                let health = self
+                    .lenses
+                    .evaluate_live(slot.chosen_lens, hist)
+                    .map_or(HealthState::Healthy, |ev| ev.health);
                 GuiPeerSummary {
                     host_idx,
                     label: slot.label.clone(),
                     status: slot.status.clone(),
                     health,
-                    total_power_w,
+                    power_label: latest
+                        .map_or_else(String::new, baro_core::presentation::power_label),
                     cpu_pct: latest.map(|s| s.cpu.total_pct),
                     frame_count: hist.len(),
                 }
             })
             .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn waiting_for_reading(&self) -> bool {
+        self.last_poll_error.is_some()
+            || self
+                .peers
+                .get(self.active_host)
+                .is_some_and(|slot| slot.status.is_waiting())
     }
 
     /// Builds a clean borrowed view-model for rendering the active host.
@@ -1697,16 +1885,20 @@ impl GuiState {
         let peer_status = active_slot.map_or(&PeerStatus::Local, |s| &s.status);
         let active_idx = self.active_index();
         let snapshot = active_idx.and_then(|idx| self.history.get(idx));
-        let evaluated = snapshot.map(|s| evaluate(s, self.lens));
+        let evaluated = self.active_evaluation();
         let is_live = !self.is_scrubbed();
-        let ribbon = build_ribbon_with_markers(
+        let mut ribbon = build_ribbon_in_viewport(
             &self.history,
             &self.ribbon_frames,
             active_idx,
             evaluated.as_ref(),
             is_live,
+            self.ribbon_viewport.as_ref(),
             Some(&self.markers),
         );
+        if snapshot.is_some() && self.waiting_for_reading() {
+            ribbon.offset_label = String::from("Stale");
+        }
         let selected_workload = self
             .selected_workload_id
             .as_deref()
@@ -1728,15 +1920,8 @@ impl GuiState {
     /// Active ring-buffer index matching live or scrubbed cursor.
     #[must_use]
     pub fn active_index(&self) -> Option<usize> {
-        if self.history.is_empty() {
-            return None;
-        }
-        match self.playback {
-            PlaybackMode::Live => Some(self.history.len().saturating_sub(1)),
-            PlaybackMode::Scrubbed { timestamp_ms } => {
-                self.history.index_by_timestamp(timestamp_ms)
-            }
-        }
+        self.history
+            .active_index_for(self.playback.pinned_timestamp_ms())
     }
 
     fn active_snapshot(&self) -> Option<&SystemSnapshot> {
@@ -1744,10 +1929,27 @@ impl GuiState {
     }
 
     fn recompute_workloads(&mut self, scrubbed: bool) {
+        if scrubbed && let Some(snapshot) = self.active_snapshot() {
+            if self
+                .ribbon_viewport
+                .as_ref()
+                .is_none_or(|view| snapshot.timestamp_ms > view.end_timestamp_ms)
+            {
+                self.ribbon_viewport = RibbonViewport::capture(&self.history);
+            }
+        } else {
+            // Once the cursor expires, new clicks address the remaining history.
+            self.ribbon_viewport = None;
+        }
         let Some(snap) = self.active_snapshot() else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
             self.inspector_open = false;
+            if matches!(self.panel, Some(Panel::Changes(_))) {
+                self.panel = Some(Panel::Notice(
+                    "Selected sample expired. Return to live or select another sample.",
+                ));
+            }
             return;
         };
         let snap_ts = snap.timestamp_ms;
@@ -1755,25 +1957,30 @@ impl GuiState {
         if !scrubbed && self.last_stabilized_ts == Some(snap_ts) {
             self.cached_workloads.clone_from(&self.live_workloads);
         } else {
-            let ev = evaluate(snap, self.lens);
-            let groups = group_workloads(&snap.processes);
+            let ev = self
+                .active_evaluation()
+                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+            let groups = ev.groups(snap);
             if scrubbed {
-                self.cached_workloads = classify_historical(groups, ev.pressure_context);
+                self.cached_workloads =
+                    classify_historical_sorted(groups, ev.pressure_context, ev.sort);
             } else {
-                self.live_workloads = self.stabilizer.update(groups, ev.pressure_context);
+                self.live_workloads =
+                    self.stabilizer
+                        .update_sorted(groups, ev.pressure_context, ev.sort);
                 self.last_stabilized_ts = Some(snap_ts);
                 self.cached_workloads.clone_from(&self.live_workloads);
             }
         }
 
         if let Some(selected_id) = &self.selected_workload_id {
-            if !self
-                .cached_workloads
-                .iter()
-                .any(|w| &w.group.id == selected_id)
+            if !self.inspector_open
+                && !self
+                    .cached_workloads
+                    .iter()
+                    .any(|w| &w.group.id == selected_id)
             {
                 self.selected_workload_id = None;
-                self.inspector_open = false;
             }
         } else {
             self.inspector_open = false;
@@ -1831,9 +2038,11 @@ struct ActiveMut<'a> {
     history: &'a mut HistoryStore,
     markers: &'a mut TaskMarkerStore,
     ribbon_frames: &'a mut VecDeque<RibbonFrameSummary>,
+    ribbon_viewport: &'a mut Option<RibbonViewport>,
     spike_count: &'a mut usize,
     stabilizer: &'a mut WorkloadStabilizer,
     playback: &'a mut PlaybackMode,
+    pinned_time: &'a mut Option<investigation::ComparisonPin>,
     last_poll_error: &'a mut Option<String>,
     selected_workload_id: &'a mut Option<String>,
     inspector_open: &'a mut bool,
@@ -1847,9 +2056,11 @@ fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.history, &mut slot.history);
     mem::swap(active.markers, &mut slot.markers);
     mem::swap(active.ribbon_frames, &mut slot.ribbon_frames);
+    mem::swap(active.ribbon_viewport, &mut slot.ribbon_viewport);
     mem::swap(active.spike_count, &mut slot.spike_count);
     mem::swap(active.stabilizer, &mut slot.stabilizer);
     mem::swap(active.playback, &mut slot.playback);
+    mem::swap(active.pinned_time, &mut slot.pinned_time);
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);
     mem::swap(active.selected_workload_id, &mut slot.selected_workload_id);
     mem::swap(active.inspector_open, &mut slot.inspector_open);

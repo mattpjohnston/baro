@@ -2,14 +2,6 @@
   "version": 1,
   "entries": [
     {
-      "hash": "698d134373dffbeac8a9207edf069f2088d735ff3705c1515cabd1fa9f7e1d8a",
-      "files": [
-        "crates/baro-gui/src/state.rs",
-        "crates/baro-tui/src/app.rs"
-      ],
-      "note": "active_index"
-    },
-    {
       "hash": "9ec05fe701d7f8d29830a97e5cea982697dcc5cee9be5bb03ae3895f9d3c5e9b",
       "files": [
         "crates/baro-collectors/src/windows.rs",

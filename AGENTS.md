@@ -2,7 +2,19 @@
 
 Deterministic guardrails (`Cargo.toml` workspace lints, `scripts/check-arch`, property tests, contract tests, and `scripts/check`) enforce structure, safety, and boundaries automatically. This guide covers only the judgment calls tools cannot check.
 
+## Three first-class interfaces
+
+Give the native desktop GUI, interactive terminal UI and scriptable CLI equal priority in design, implementation, documentation, packaging and verification. For each shared task, let users finish it in their chosen interface. A CLI instruction in a GUI or TUI does not complete that workflow.
+
+Keep domain behavior, validation and persistence shared. Use native controls for the GUI, discoverable keyboard flows for the TUI and predictable noninteractive commands for the CLI. Record the outcome and checks for each affected interface. Explain genuinely interface-specific behavior, such as a tray icon or shell pipeline, in the issue or PR.
+
+## Technology choices
+
+Follow the [technology and target policy](PLAN.md#technology-choices-and-release-targets). Prefer current stable tools and supported native APIs. Keep upgrades separate from unrelated changes and verify affected interfaces and platforms before changing support claims.
+
 ## Visual & UX Discipline
+
+- Keep live controls, reading columns and interaction targets stable through updates and recovery. Exercise the [visual stability checks](DESIGN.md#visual-stability) when changing a live surface.
 
 - Follow [DESIGN.md](DESIGN.md): calm Tufte/Few baseline, hairline `─` dividers, zero nested borders (`Block::bordered()`), and sentence-case labels everywhere (no ALL-CAPS eyebrows).
 - Reserve amber/coral semantic color strictly for genuine saturation, stalls, throttling, or errors—healthy baselines stay quiet.

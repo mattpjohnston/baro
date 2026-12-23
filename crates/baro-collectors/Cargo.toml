@@ -15,7 +15,7 @@ nvml-wrapper.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-libloading = "0.9"
+libloading = "0.9.1"
 windows = { version = "0.62", features = [
   "Wdk_Foundation",
   "Wdk_System_SystemInformation",
@@ -25,6 +25,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Environment",

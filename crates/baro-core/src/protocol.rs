@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 /// Wire protocol version exchanged between `barod` servers and clients.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -234,11 +234,6 @@ impl DeltaEncoder {
             removed_pids,
             metric_updates,
         }))
-    }
-
-    /// Encodes a chronological batch of backfill snapshots sharing encoder state.
-    pub fn encode_batch(&mut self, snaps: &[SystemSnapshot]) -> Vec<StreamFrame> {
-        snaps.iter().map(|snap| self.encode(snap)).collect()
     }
 
     fn reset_from_snapshot(&mut self, snap: &SystemSnapshot) {

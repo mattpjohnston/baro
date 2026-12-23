@@ -19,6 +19,38 @@ pub enum SimScenario {
     GamingStutter,
 }
 
+impl SimScenario {
+    #[must_use]
+    pub const fn host_name(self) -> &'static str {
+        match self {
+            Self::MlDataloader => "linux-ml",
+            Self::AgentsMemory => "mbp-m4",
+            Self::GamingStutter => "win-gaming",
+        }
+    }
+}
+
+pub const DEMO_HOSTS: [(SimScenario, u64); 3] = [
+    (SimScenario::AgentsMemory, 11),
+    (SimScenario::MlDataloader, 7),
+    (SimScenario::GamingStutter, 33),
+];
+
+/// # Errors
+/// Rejects unknown targets so a typo cannot silently select another machine.
+pub fn demo_host_index(target: Option<&str>) -> Result<usize, String> {
+    let name = match target {
+        None | Some("ml-rig-01") => SimScenario::MlDataloader.host_name(),
+        Some("mac-studio") => SimScenario::AgentsMemory.host_name(),
+        Some("gaming-pc") => SimScenario::GamingStutter.host_name(),
+        Some(name) => name,
+    };
+    DEMO_HOSTS
+        .iter()
+        .position(|(scenario, _)| scenario.host_name() == name)
+        .ok_or_else(|| format!("unknown demo host {name}. Choose linux-ml, mbp-m4 or win-gaming"))
+}
+
 /// Deterministic seeded telemetry simulator for `--demo` mode and contract tests.
 #[derive(Debug, Clone)]
 pub struct SimCollector {
@@ -98,7 +130,7 @@ impl SimCollector {
         SystemSnapshot {
             timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
-                id: HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost()),
+                id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Linux"),
                 hardware_summary: String::from("AMD Ryzen 7 5800X3D / RX 6800 XT (simulated)"),
                 uptime_secs: 14 * 86_400 + 3 * 3_600 + tick,
@@ -154,6 +186,7 @@ impl SimCollector {
                 send_bytes_per_sec: 1_900_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: None,
             processes: ml_processes(stall_weight),
@@ -172,7 +205,7 @@ impl SimCollector {
         SystemSnapshot {
             timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
-                id: HostId::new("mbp-m4").unwrap_or_else(|_| HostId::localhost()),
+                id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("macOS"),
                 hardware_summary: String::from("Apple M4 Max (16C / 40G) (simulated)"),
                 uptime_secs: 6 * 86_400 + 14 * 3_600 + tick,
@@ -224,6 +257,7 @@ impl SimCollector {
                 send_bytes_per_sec: 150_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: None,
             processes: agent_processes(press_weight),
@@ -243,7 +277,7 @@ impl SimCollector {
         SystemSnapshot {
             timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
-                id: HostId::new("win-gaming").unwrap_or_else(|_| HostId::localhost()),
+                id: HostId::new(self.scenario.host_name()).unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Windows"),
                 hardware_summary: String::from("Ryzen 7 7800X3D / RTX 4080 Super (simulated)"),
                 uptime_secs: 4 * 3_600 + 22 * 60 + tick,
@@ -295,6 +329,7 @@ impl SimCollector {
                 send_bytes_per_sec: 120_000,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             frame: Some(FrameMetrics {
                 frametime_ms: Millis::new(ft_ms),

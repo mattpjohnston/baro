@@ -20,6 +20,7 @@ use baro_core::protocol::{
     ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
     ServerMessage, check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
+use baro_core::settings::DaemonSettings;
 use baro_core::types::{HostId, SystemSnapshot};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
@@ -46,8 +47,8 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            tick_ms: 1_000,
-            history_capacity: NonZeroUsize::MIN.saturating_add(899),
+            tick_ms: DaemonSettings::default().tick_ms(),
+            history_capacity: DaemonSettings::default().capacity(),
             preseed: Vec::new(),
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
@@ -145,7 +146,7 @@ impl DaemonServer {
                 .map_or_else(HostId::localhost, |s| s.host.id.clone())
         };
 
-        let tick_ms = config.tick_ms.max(50);
+        let tick_ms = config.tick_ms.max(DaemonSettings::MIN_TICK_MS);
         let shared = Arc::new(DaemonShared {
             state: Mutex::new(DaemonState {
                 history,
@@ -660,7 +661,10 @@ fn send_hello_and_backfill<W: Write>(
     )?;
 
     let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
-    let encoded_frames = encoder.encode_batch(&backfill_snaps);
+    let encoded_frames = backfill_snaps
+        .into_iter()
+        .map(|snapshot| encoder.encode(&snapshot))
+        .collect();
     let batches = chunk_backfill_frames(encoded_frames, shared.max_backfill_batch_bytes)?;
     let last_idx = batches.len().saturating_sub(1);
     for (idx, frames) in batches.into_iter().enumerate() {
@@ -685,7 +689,7 @@ fn stream_subscription<W: Write>(
         send_hello_and_backfill(writer, shared, since_ts_ms, &mut encoder)?;
 
     while !shared.shutdown.load(Ordering::Acquire) {
-        let next_batch: Vec<SystemSnapshot> = {
+        let next_batch = {
             let mut guard = match shared.state.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),

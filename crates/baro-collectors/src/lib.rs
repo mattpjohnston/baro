@@ -6,6 +6,7 @@ pub mod linux;
 pub mod macos;
 #[cfg(target_os = "macos")]
 mod macos_sys;
+mod network;
 pub mod parsers;
 #[cfg(target_os = "windows")]
 pub mod windows;

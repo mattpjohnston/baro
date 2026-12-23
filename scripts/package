@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""Package the native CI build, or smoke test prebuilt binaries with --bin-dir."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "packaging"
+SYSTEM = platform.system()
+WINDOWS = SYSTEM == "Windows"
+MAC = SYSTEM == "Darwin"
+TOOLS = Path("Baro.app/Contents/MacOS") if MAC else Path(".")
+SUFFIX = ".exe" if WINDOWS else ""
+PROGRAMS = ("baro-gui", "baro", "barod")
+
+
+def output(*args: str | Path) -> str:
+    return subprocess.check_output(args, text=True, timeout=120).strip()
+
+
+def normalize_macos_whole_disk(disk: str) -> str | None:
+    """Normalize a macOS disk or slice identifier (e.g. disk34s1) to /dev/disk34."""
+    match = re.search(r"(?:/dev/)?(disk\d+)(?:s\d+)*\b", disk)
+    return f"/dev/{match.group(1)}" if match else None
+
+
+def macos_whole_disk(mount_point: Path, timeout_s: float = 15.0) -> str | None:
+    """Resolve the whole-disk device path (e.g. /dev/disk34) for a mounted DMG volume."""
+    try:
+        result = subprocess.run(
+            ["diskutil", "info", "-plist", mount_point],
+            capture_output=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    try:
+        info = plistlib.loads(result.stdout)
+    except (plistlib.InvalidFileException, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    disk = info.get("ParentWholeDisk") or info.get("DeviceIdentifier")
+    if not isinstance(disk, str) or not disk:
+        return None
+    return normalize_macos_whole_disk(disk)
+
+
+def macos_disk_attached(disk: str, timeout_s: float = 15.0) -> bool:
+    """Return True unless macOS confirms the disk device node is gone."""
+    if os.path.exists(disk):
+        return True
+    if timeout_s <= 0:
+        return True
+    try:
+        result = subprocess.run(
+            ["diskutil", "info", disk],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return True
+    if result.returncode == 0:
+        return True
+    detail = f"{result.stderr}\n{result.stdout}".lower()
+    return (
+        "could not find disk" not in detail
+        and "unable to find disk" not in detail
+    )
+
+
+def detach_macos_image(
+    mount_point: Path,
+    *,
+    disk_hint: str | None = None,
+    attempts: int = 8,
+    retry_delay_s: float = 0.5,
+    total_timeout_s: float = 90.0,
+) -> None:
+    """Reliably detach a mounted macOS DMG, retrying busy volumes and forcing on fallback."""
+    deadline = time.monotonic() + total_timeout_s
+
+    def remaining(cap_s: float = 20.0) -> float:
+        return min(cap_s, max(0.0, deadline - time.monotonic()))
+
+    whole_disk = macos_whole_disk(mount_point, timeout_s=remaining(15.0)) or (
+        normalize_macos_whole_disk(disk_hint) if disk_hint else None
+    )
+    last_error = ""
+
+    def run_cmd(*args: str | Path, cap_s: float = 20.0) -> tuple[int, str]:
+        budget = remaining(cap_s)
+        if budget <= 0:
+            return 124, "macOS disk image detach deadline exceeded"
+        try:
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=budget,
+            )
+        except subprocess.TimeoutExpired:
+            joined = " ".join(str(part) for part in args)
+            return 124, f"command timed out after {budget:.1f}s: {joined}"
+        return res.returncode, (res.stderr or res.stdout).strip()
+
+    def is_detached(detach_cmd_succeeded: bool = False) -> bool:
+        if os.path.ismount(mount_point):
+            return False
+        if whole_disk is not None:
+            return not macos_disk_attached(whole_disk, timeout_s=remaining(15.0))
+        # Without a device identifier, only treat an explicit detach command success
+        # as confirmation that the underlying disk image device is detached.
+        return detach_cmd_succeeded
+
+    def try_eject_whole_disk() -> tuple[bool, str]:
+        if whole_disk is None:
+            return False, "unknown disk device identifier after unmount"
+        _rc, err = run_cmd("diskutil", "eject", whole_disk)
+        if is_detached():
+            return True, ""
+        return False, err or f"{whole_disk} remained attached after diskutil eject"
+
+    for attempt in range(attempts):
+        if remaining() <= 0:
+            break
+        if os.path.ismount(mount_point):
+            # hdiutil detach detaches disk images attached via either hdiutil or diskutil image attach.
+            rc, err = run_cmd("hdiutil", "detach", mount_point)
+            if rc == 0 and is_detached(detach_cmd_succeeded=True):
+                return
+            if err:
+                last_error = err
+        if not os.path.ismount(mount_point):
+            detached, err = try_eject_whole_disk()
+            if detached:
+                return
+            if err:
+                last_error = err
+            break
+        if attempt + 1 < attempts:
+            delay = min(retry_delay_s, remaining(retry_delay_s))
+            if delay > 0:
+                time.sleep(delay)
+
+    # Final fallback: force-detach mount point, force-detach whole disk, then force-unmount + eject.
+    if os.path.ismount(mount_point):
+        rc, err = run_cmd("hdiutil", "detach", "-force", mount_point)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if whole_disk is not None:
+        rc, err = run_cmd("hdiutil", "detach", "-force", whole_disk)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if os.path.ismount(mount_point):
+        _rc, err = run_cmd("diskutil", "unmount", "force", mount_point)
+        if err:
+            last_error = err
+
+    if whole_disk is not None:
+        detached, err = try_eject_whole_disk()
+        if detached:
+            return
+        if err:
+            last_error = err
+        rc, err = run_cmd("hdiutil", "detach", "-force", whole_disk)
+        if rc == 0 and is_detached(detach_cmd_succeeded=True):
+            return
+        if err:
+            last_error = err
+
+    if is_detached():
+        return
+
+    raise RuntimeError(
+        f"Failed to detach macOS disk image at {mount_point}: {last_error or 'device still attached'}"
+    )
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.sha256(stream.read()).hexdigest()
+
+
+def dependencies(binary: Path) -> str:
+    if WINDOWS:
+        imports = output("llvm-readobj", "--file-headers", "--coff-imports", binary)
+        subsystem = "GUI" if binary.name == "baro-gui.exe" else "CUI"
+        if f"Subsystem: IMAGE_SUBSYSTEM_WINDOWS_{subsystem} " not in imports:
+            raise SystemExit(f"Unexpected Windows subsystem for {binary}")
+        libraries = re.findall(r"Name: (.+\.dll)", imports, re.IGNORECASE)
+        if not libraries or any(
+            name.lower().startswith(("vcruntime", "msvcp", "concrt"))
+            for name in libraries
+        ):
+            raise SystemExit(f"Check MSVC runtime imports for {binary}: {libraries}")
+        return "\n".join(libraries)
+    if MAC:
+        return "\n".join(output("otool", "-L", binary).splitlines()[1:])
+    return re.sub(r" \(0x[0-9a-f]+\)", "", output("ldd", binary))
+
+
+def smoke(root: Path, runtime: Path, version: str) -> None:
+    for filename in (
+        "README.txt",
+        "build.txt",
+        "RELEASE.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "THIRD-PARTY-NOTICES.txt",
+    ):
+        if not (root / filename).stat().st_size:
+            raise SystemExit(f"Empty file in package: {filename}")
+    tools = root / TOOLS
+    env = dict(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("BARO_")
+        },
+        HOME=str(runtime),
+        PATH=os.path.join(os.environ["SystemRoot"], "System32")
+        if WINDOWS
+        else "/usr/bin:/bin",
+        XDG_RUNTIME_DIR=str(runtime),
+        XDG_CONFIG_HOME=str(runtime / "config"),
+        BARO_HOSTS_PATH=str(runtime / "hosts.json"),
+        BARO_LENSES_PATH=str(runtime / "lenses.json"),
+    )
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+
+    def run(
+        name: str,
+        *args: str,
+        terminal: bool = False,
+        failure: tuple[int, str] | None = None,
+    ) -> str:
+        print("Checking", name, *args, flush=True)
+        argv = [tools / (name + SUFFIX), *args]
+        if terminal:
+            argv = [
+                sys.executable,
+                "-c",
+                "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+                *argv,
+            ]
+        result = subprocess.run(
+            argv,
+            cwd=runtime,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=30,
+            encoding="utf-8",
+        )
+        if failure is None and result.returncode:
+            raise RuntimeError(
+                f"{name} {args} exited {result.returncode}: {result.stderr or result.stdout}"
+            )
+        if failure:
+            code, message = failure
+            if (
+                result.returncode != code
+                or result.stdout
+                or message not in result.stderr
+            ):
+                raise SystemExit(f"Unexpected rejection: {result}")
+        return result.stdout.strip()
+
+    versions = {name: run(name, "--version") for name in PROGRAMS}
+    if not version or any(
+        line != f"{name} {version}" for name, line in versions.items()
+    ):
+        raise SystemExit(f"Inconsistent Baro versions in package: {versions}")
+    run("baro-gui", "--help")
+    snapshot = json.loads(run("baro", "--once", "--json"))
+    if not snapshot["host"]["id"]:
+        raise SystemExit("Missing snapshot host")
+    peak = json.loads(run("baro", "history", "--demo", "--peak", "--json"))
+    period = peak.pop("baseline_period")
+    before, after = str(peak["before_ms"]), str(peak["after_ms"])
+    replay = json.loads(
+        run("baro", "history", "--demo", "--from", before, "--to", after, "--json")
+    )
+    if not period or replay != peak or peak["after_health"] != "Stalled":
+        raise SystemExit("History replay differs from the recorded spike")
+    run(
+        "baro",
+        "history",
+        "--demo",
+        "--from",
+        "0",
+        "--to",
+        after,
+        "--json",
+        failure=(1, "No sample at 0 ms"),
+    )
+    endpoint = "tcp://127.0.0.1:47621"
+    run("baro", "hosts", "add", "example", endpoint, "--json")
+    run("baro", "hosts", "add", "example", endpoint, failure=(1, "--replace"))
+    listed = json.loads(run("baro", "hosts", "list", "--json"))
+    if listed["hosts"][0]["endpoints"] != [endpoint]:
+        raise SystemExit("Host registry did not preserve the endpoint")
+    run("baro", "hosts", "remove", "example", "--json")
+    pid_file = runtime / "baro/barod.pid"
+    try:
+        # Unix terminal closure must leave the daemon alive. On Windows both
+        # redirected streams must reach EOF while the daemon is still running.
+        run("baro", "server", "start", terminal=not WINDOWS)
+        # Windows shares a loopback port. Never stop a pre-existing daemon.
+        if not pid_file.is_file():
+            raise SystemExit("Expected a new bundled daemon")
+        pid = pid_file.read_bytes()
+        run("baro", "-S", "missing-example-host", "server", "stop", failure=(2, "host"))
+        if pid_file.read_bytes() != pid:
+            raise SystemExit("Unsupported target changed local daemon")
+        print(run("baro", "server", "status"))
+        edited = json.loads(
+            run(
+                "baro",
+                "server",
+                "config",
+                "set",
+                "--tick-ms",
+                "500",
+                "--history-frames",
+                "120",
+                "--json",
+            )
+        )
+        if edited["active"]["tick_ms"] != 1000 or not edited["restart_required"]:
+            raise SystemExit("Saving settings changed the live daemon")
+        restarted = json.loads(run("baro", "server", "restart", "--json"))
+        if not restarted["restarted"] or not restarted["history_discarded"]:
+            raise SystemExit("Missing daemon restart confirmation")
+        report = json.loads(run("baro", "server", "config", "show", "--json"))
+        active = report["active"]
+        if active != report["saved"] or (
+            active["tick_ms"],
+            active["history_frames"],
+        ) != (500, 120):
+            raise SystemExit(f"Restart did not apply the saved settings: {report}")
+        reset = json.loads(run("baro", "server", "config", "reset", "--json"))
+        if reset["active"] != active or reset["saved"]["tick_ms"] != 1000:
+            raise SystemExit("Reset must preserve the running daemon")
+        if not WINDOWS:
+            # A cold collector can take a second to produce the first sample.
+            delayed = runtime / "delayed"
+            delayed.mkdir()
+            shutil.copy2(tools / "baro", delayed)
+            launcher = delayed / "barod"
+            launcher.write_text('#!/bin/sh\nsleep 1\nexec "$TEST_DAEMON" "$@"\n')
+            launcher.chmod(0o700)
+            env["TEST_DAEMON"] = str(tools / "barod")
+            previous = pid_file.read_bytes()
+            try:
+                run(str(delayed / "baro"), "server", "restart", "--json")
+            except (RuntimeError, subprocess.TimeoutExpired):
+                # A premature client exit can precede the new daemon's PID file.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        if pid_file.read_bytes() != previous:
+                            break
+                    except FileNotFoundError:
+                        pass
+                    time.sleep(0.05)
+                raise
+            restored = json.loads(run("baro", "server", "config", "show", "--json"))
+            if restored["active"] != reset["saved"]:
+                raise SystemExit("Delayed restart did not restore defaults")
+    finally:
+        if pid_file.is_file():
+            print(run("baro", "server", "stop"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--bin-dir", type=Path, help="Existing binaries of unknown revision"
+    )
+    args = parser.parse_args()
+    target = output("rustc", "--print", "host-tuple")
+    revision = "prebuilt"
+    if args.bin_dir is not None:
+        binaries = args.bin_dir.resolve()
+    else:
+        os.chdir(ROOT)
+        revision = output("git", "rev-parse", "HEAD")
+        if revision != os.getenv("GITHUB_SHA") or target != os.getenv(
+            "CARGO_BUILD_TARGET"
+        ):
+            raise SystemExit("CI checkout or native target mismatch")
+        binaries = ROOT / "target" / target / "release"
+
+    version = output(binaries / ("baro" + SUFFIX), "--version").removeprefix("baro ")
+    name = f"baro-dev-{target}-{revision}"
+    if os.getenv("GITHUB_REF_TYPE") == "tag":
+        tag = os.environ["GITHUB_REF_NAME"]
+        if (
+            args.bin_dir
+            or tag != f"v{version}"
+            or not re.fullmatch(r"v[0-9][0-9A-Za-z.-]*", tag)
+        ):
+            raise SystemExit("A release tag must match the native CI binary version")
+        name = f"baro-{tag}-{target}"
+    dest = ROOT / "target/packages"
+    dest.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(dir=dest) as work,
+        tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as runtime,
+    ):
+        base = Path(work)
+        stage = base / name
+        tools = stage / TOOLS
+        tools.mkdir(parents=True)
+        programs = [tools / (exe + SUFFIX) for exe in PROGRAMS]
+        for program in programs:
+            shutil.copy2(binaries / program.name, program)
+
+        subprocess.run(
+            [
+                sys.executable,
+                ROOT / "scripts/package-notices",
+                "--target",
+                target,
+                "--output",
+                stage,
+            ],
+            check=True,
+            timeout=360,
+        )
+        shutil.copyfile(ASSETS / "RELEASE.md", stage / "RELEASE.md")
+        if MAC:
+            resources = tools.parent / "Resources"
+            resources.mkdir()
+            shutil.copy2(ASSETS / "Baro.icns", resources)
+            for filename in (
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+                "RELEASE.md",
+            ):
+                shutil.copy2(stage / filename, resources)
+            for helper in programs[1:]:
+                output("codesign", "--force", "--sign", "-", helper)
+            with (tools.parent / "Info.plist").open("wb") as plist:
+                plistlib.dump(
+                    {
+                        "CFBundleExecutable": "baro-gui",
+                        "CFBundleIconFile": "Baro.icns",
+                        "CFBundleIdentifier": "com.github.mattpjohnston.baro",
+                        "CFBundleName": "Baro",
+                        "CFBundleShortVersionString": version.split("-")[0],
+                        "CFBundleVersion": version.split("-")[0],
+                        "CFBundlePackageType": "APPL",
+                        "NSHighResolutionCapable": True,
+                    },
+                    plist,
+                )
+            output("codesign", "--force", "--sign", "-", stage / "Baro.app")
+            output("codesign", "--verify", "--deep", "--strict", stage / "Baro.app")
+            os_build = (
+                output("sw_vers") + "\nSDK: " + output("xcrun", "--show-sdk-version")
+            )
+        elif WINDOWS:
+            os_build = f"{platform.platform()} {platform.version()}"
+            sdk_root = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/Include"
+            sdks = sorted(path.name for path in sdk_root.glob("10.*") if path.is_dir())
+            os_build += "\nInstalled Windows SDKs: " + (", ".join(sdks) or "unknown")
+        else:
+            shutil.copy2(ASSETS / "baro.desktop", stage)
+            shutil.copy2(ASSETS / "baro.svg", stage)
+            distro = platform.freedesktop_os_release()["PRETTY_NAME"]
+            os_build = f"{distro} {platform.platform()}"
+
+        shutil.copyfile(
+            ASSETS / ("macos.txt" if MAC else SYSTEM.lower() + ".txt"),
+            stage / "README.txt",
+        )
+        details = [
+            f"Baro: {version}",
+            f"Revision: {revision}",
+            f"Native target: {target}",
+            os_build,
+            f"Runner image: {os.getenv('ImageVersion', 'local')}",
+        ]
+        if args.bin_dir is None:
+            details.extend(
+                [
+                    output("rustc", "-vV"),
+                    output("cargo", "-V"),
+                    f"Cargo.lock SHA-256: {digest(ROOT / 'Cargo.lock')}",
+                ]
+            )
+        for program in programs:
+            details.extend(
+                [f"{digest(program)}  {program.name}", dependencies(program)]
+            )
+        (stage / "build.txt").write_text("\n".join(details) + "\n", encoding="utf-8")
+
+        unpacked = base / "test extraction"
+        if MAC:
+            unpacked.mkdir()
+            archive = stage.with_name(name + ".dmg")
+            # Older macOS runners lack the diskutil image subcommands.
+            modern = (
+                subprocess.run(
+                    ["diskutil", "image", "create", "from", "--help"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if modern:
+                output(
+                    "diskutil",
+                    "image",
+                    "create",
+                    "from",
+                    "--volumeName",
+                    "Baro",
+                    "--format",
+                    "UDZO",
+                    stage,
+                    archive,
+                )
+                attach_out = output(
+                    "diskutil",
+                    "image",
+                    "attach",
+                    "--readOnly",
+                    "--nobrowse",
+                    "--mountPoint",
+                    unpacked,
+                    archive,
+                )
+            else:
+                output(
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    "Baro",
+                    "-srcfolder",
+                    stage,
+                    "-format",
+                    "UDZO",
+                    archive,
+                )
+                attach_out = output(
+                    "hdiutil",
+                    "attach",
+                    archive,
+                    "-readonly",
+                    "-nobrowse",
+                    "-mountpoint",
+                    unpacked,
+                )
+            try:
+                smoke(unpacked, Path(runtime), version)
+            finally:
+                detach_macos_image(unpacked, disk_hint=attach_out)
+        else:
+            archive = Path(
+                shutil.make_archive(
+                    str(stage), "zip" if WINDOWS else "gztar", base, name
+                )
+            )
+            shutil.unpack_archive(archive, unpacked)
+            smoke(unpacked / name, Path(runtime), version)
+
+        checksum = f"{digest(archive)}  {archive.name}\n"
+        archive.replace(dest / archive.name)
+        (dest / (archive.name + ".sha256")).write_text(checksum, encoding="ascii")
+        if args.bin_dir is None and "GITHUB_OUTPUT" in os.environ:
+            with Path(os.environ["GITHUB_OUTPUT"]).open(
+                "a", encoding="utf-8"
+            ) as stream:
+                print(f"name={name}", file=stream)
+        print(checksum, end="")
+
+
+if __name__ == "__main__":
+    main()

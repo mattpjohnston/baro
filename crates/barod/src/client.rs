@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
@@ -19,6 +23,7 @@ use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
+use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
     read_frame_bounded, write_frame,
@@ -29,6 +34,7 @@ use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::server::{default_socket_path, default_tcp_addr};
 
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -232,6 +238,8 @@ pub struct EndpointProbe {
     pub host_id: HostId,
     pub transport: String,
     pub rtt_ms: u32,
+    /// Active sampling interval reported by the responding daemon, in milliseconds.
+    pub tick_ms: u64,
     pub history_len: usize,
     pub history_capacity: usize,
 }
@@ -262,7 +270,7 @@ fn connect_single(
 ) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
-        Endpoint::Tcp { host, port } => connect_tcp(host, *port),
+        Endpoint::Tcp { host, port } => connect_tcp(host, *port, CONNECT_TIMEOUT),
         Endpoint::Ssh {
             target,
             port,
@@ -271,7 +279,7 @@ fn connect_single(
     }
 }
 
-fn connect_tcp(host: &str, port: u16) -> io::Result<(BarodStream, String)> {
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStream, String)> {
     let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -281,7 +289,7 @@ fn connect_tcp(host: &str, port: u16) -> io::Result<(BarodStream, String)> {
     }
     let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => return Ok((BarodStream::Tcp(stream), String::from("tcp"))),
             Err(err) => last_err = err,
         }
@@ -364,6 +372,8 @@ fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
 #[allow(clippy::disallowed_types)]
 fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) -> io::Result<Child> {
     let mut cmd = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
@@ -386,7 +396,17 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
 // REASON(2026-12-10): `--autostart` spawns a detached sibling `barod` daemon on first TUI launch.
 #[allow(clippy::disallowed_types)]
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
-    std::process::Command::new(bin)
+    // The detached child cannot report a malformed configuration to the caller.
+    crate::settings::load(&crate::settings::default_path())?;
+    let mut command = std::process::Command::new(bin);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        baro_collectors::windows::prevent_stdio_pipe_inheritance()?;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .arg("--socket")
         .arg(socket_path)
         .stdin(Stdio::null())
@@ -395,34 +415,21 @@ fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Chil
         .spawn()
 }
 
-// REASON(2026-12-10): `baro server stop` signals the recorded local daemon PID to shut down cleanly.
-#[allow(clippy::disallowed_types)]
+#[cfg(windows)]
+// REASON(2026-12-18): Windows loopback TCP does not accept daemon shutdown requests.
+#[expect(clippy::disallowed_types)]
 fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let status = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.get().to_string())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "kill -TERM {pid} exited {status}"
-            )));
-        }
-        Ok(())
+    let status = std::process::Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/FI", "IMAGENAME eq barod.exe", "/PID"])
+        .arg(pid.get().to_string())
+        .arg("/F")
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("taskkill {pid} exited {status}")));
     }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("taskkill")
-            .arg("/PID")
-            .arg(pid.get().to_string())
-            .arg("/F")
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!("taskkill {pid} exited {status}")));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Ensures a local `barod` daemon is running (`socket_path` on Unix or default TCP on Windows) when `autostart` is enabled.
@@ -431,97 +438,63 @@ fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
 /// Returns an `io::Error` if connecting and starting the daemon both fail.
 pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        if UnixStream::connect(socket_path).is_ok() {
-            return Ok(());
-        }
-        if !autostart {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no daemon at {}", socket_path.display()),
-            ));
-        }
-        let bin_path = resolve_barod_binary();
-        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
-        for _ in 0..24 {
-            if UnixStream::connect(socket_path).is_ok() {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(format!(
-                    "barod exited prematurely during startup ({status})"
-                )));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "barod daemon did not open socket within 600ms",
-        ))
+    let listening = || UnixStream::connect(socket_path).is_ok();
+    #[cfg(not(unix))]
+    let address = default_tcp_addr()
+        .parse::<SocketAddr>()
+        .map_err(io::Error::other)?;
+    #[cfg(not(unix))]
+    let listening = || TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok();
+
+    if listening() {
+        return Ok(());
+    }
+    if !autostart {
+        #[cfg(unix)]
+        let address = socket_path.display();
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("no daemon at {address}"),
+        ));
     }
 
-    #[cfg(not(unix))]
-    {
-        let tcp_addr = crate::server::default_tcp_addr();
-        if TcpStream::connect_timeout(
-            &tcp_addr
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?,
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+    // The listener opens only after the first sample. A cold collector and
+    // Windows TCP connection attempts both contribute to the elapsed time.
+    let mut child = spawn_local_daemon_command(&resolve_barod_binary(), socket_path)?;
+    let started = Instant::now();
+    loop {
+        if listening() {
             return Ok(());
         }
-        if !autostart {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "barod exited prematurely during startup ({status})"
+            )));
+        }
+        if started.elapsed() >= DAEMON_START_TIMEOUT {
             return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no daemon listening on {tcp_addr}"),
+                ErrorKind::TimedOut,
+                format!(
+                    "barod has not started listening after {DAEMON_START_TIMEOUT:?}. Check its status before retrying."
+                ),
             ));
         }
-        let bin_path = resolve_barod_binary();
-        let mut child = spawn_local_daemon_command(&bin_path, socket_path)?;
-        let sock_addr: SocketAddr = tcp_addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "invalid default tcp addr"))?;
-        for _ in 0..24 {
-            if TcpStream::connect_timeout(&sock_addr, Duration::from_millis(100)).is_ok() {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(format!(
-                    "barod exited prematurely during startup ({status})"
-                )));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "barod daemon did not bind TCP port within 600ms",
-        ))
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
-/// Stops a live local `barod` daemon cleanly via authenticated Unix `Shutdown` RPC or verified PID signal.
+/// Stops the local daemon. On Unix only the listener may remove its own socket.
 ///
 /// # Errors
-/// Returns an `io::Error` if no live daemon responds, if a `.pid` file is malformed/`0`, or signaling fails.
+/// Returns an error if the daemon cannot confirm shutdown or remains reachable.
 pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
-    let pid_file = crate::server::pid_path_for_socket(socket_path);
-
     #[cfg(unix)]
     {
-        let Ok(mut stream) = UnixStream::connect(socket_path) else {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                format!("no live daemon at {}", socket_path.display()),
-            ));
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let ack_pid = if write_frame(&mut stream, &ClientRequest::Shutdown).is_ok() {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        write_frame(&mut stream, &ClientRequest::Shutdown).map_err(io::Error::other)?;
+        let ack_pid =
             match read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
             {
                 Ok(Some(ServerMessage::ShutdownAck { pid })) => parse_nonzero_u32(pid)?,
@@ -529,33 +502,28 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
                     return Err(io::Error::other(message));
                 }
                 _ => {
-                    let raw = fs::read_to_string(&pid_file)?;
-                    parse_nonzero_pid(&raw)?
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "missing daemon shutdown acknowledgement",
+                    ));
                 }
-            }
-        } else {
-            let raw = fs::read_to_string(&pid_file)?;
-            parse_nonzero_pid(&raw)?
-        };
+            };
         drop(stream);
-
-        for _ in 0..25 {
-            if UnixStream::connect(socket_path).is_err() {
-                let _ = fs::remove_file(&pid_file);
-                let _ = fs::remove_file(socket_path);
+        for _ in 0..100 {
+            if !socket_path.try_exists()? {
                 return Ok(ack_pid.get());
             }
             thread::sleep(Duration::from_millis(20));
         }
-
-        stop_pid_signal(ack_pid)?;
-        let _ = fs::remove_file(&pid_file);
-        let _ = fs::remove_file(socket_path);
-        Ok(ack_pid.get())
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "local socket still present after shutdown",
+        ))
     }
 
     #[cfg(not(unix))]
     {
+        let pid_file = crate::server::pid_path_for_socket(socket_path);
         let raw = fs::read_to_string(&pid_file)?;
         let pid = parse_nonzero_pid(&raw)?;
         let ep = Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
@@ -567,11 +535,21 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
             ));
         }
         stop_pid_signal(pid)?;
-        let _ = fs::remove_file(&pid_file);
-        Ok(pid.get())
+        for _ in 0..100 {
+            if TcpStream::connect(crate::server::default_tcp_addr()).is_err() {
+                let _ = fs::remove_file(&pid_file);
+                return Ok(pid.get());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "local daemon still listening after shutdown",
+        ))
     }
 }
 
+#[cfg(not(unix))]
 fn parse_nonzero_pid(raw: &str) -> io::Result<NonZeroU32> {
     let val = raw
         .trim()
@@ -621,7 +599,7 @@ fn try_endpoints_rpc<T>(
     Err(CollectError::Io(last_err))
 }
 
-/// Probes an ordered endpoint list with `Ping` + empty `RequestBackfill` and reports latency and ring size.
+/// Probes an ordered endpoint list for latency, active sampling interval and history capacity.
 ///
 /// # Errors
 /// Returns [`CollectError`] on connection, protocol, or server error.
@@ -654,6 +632,7 @@ pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectE
             host_id: details.host_id,
             transport: transport.to_string(),
             rtt_ms,
+            tick_ms: details.tick_ms,
             history_len: details.history_len,
             history_capacity: details.history_capacity,
         })
@@ -748,9 +727,9 @@ pub fn fetch_backfill_batch(
 
 struct HelloDetails {
     host_id: HostId,
+    tick_ms: u64,
     history_len: usize,
     history_capacity: usize,
-    tick_ms: u64,
 }
 
 fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError> {
@@ -765,9 +744,9 @@ fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError
         ServerMessage::Hello {
             protocol_version,
             host_id,
+            tick_ms,
             history_len,
             history_capacity,
-            tick_ms,
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 return Err(CollectError::Parse(format!(
@@ -776,9 +755,9 @@ fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError
             }
             Ok(HelloDetails {
                 host_id,
+                tick_ms,
                 history_len,
                 history_capacity,
-                tick_ms,
             })
         }
         ServerMessage::Error { message } => Err(CollectError::Io(message)),
@@ -807,23 +786,66 @@ pub fn default_hosts_registry_path() -> PathBuf {
     {
         return PathBuf::from(override_path);
     }
+    config_dir().join("hosts.json")
+}
+
+pub(crate) fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("baro/hosts.json");
+        return PathBuf::from(xdg).join("baro");
     }
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("baro\\hosts.json");
+        return PathBuf::from(appdata).join("baro");
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".config/baro/hosts.json");
+        return PathBuf::from(home).join(".config/baro");
     }
-    std::env::temp_dir().join("baro/hosts.json")
+    std::env::temp_dir().join("baro")
+}
+
+fn lenses_path() -> PathBuf {
+    std::env::var_os("BARO_LENSES_PATH")
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| config_dir().join("lenses.json"), PathBuf::from)
+}
+
+/// Reads the shared client lens configuration, using presets on first launch.
+///
+/// # Errors
+/// Returns an error for unreadable, invalid or ambiguous profiles.
+pub fn load_lenses() -> io::Result<LensBook> {
+    load_config(&lenses_path())
+}
+
+/// Serializes concurrent CLI edits and validates before replacing the previous file.
+///
+/// # Errors
+/// Returns an error if loading, editing, validation or atomic replacement fails.
+pub fn edit_lenses(edit: impl FnOnce(&mut LensConfig) -> Result<(), String>) -> io::Result<()> {
+    update_lenses(None, edit).map(|_| ())
+}
+
+pub(crate) fn update_lenses(
+    expected: Option<&LensBook>,
+    edit: impl FnOnce(&mut LensConfig) -> Result<(), String>,
+) -> io::Result<LensBook> {
+    let path = lenses_path();
+    let _lock = lock_config(&path, "lenses.lock")?;
+    let current = load_lenses()?;
+    if let Some(expected) = expected {
+        crate::preferences::check_current(&current, expected, "Lenses")?;
+    }
+    let mut config = current.config().clone();
+    edit(&mut config).map_err(io::Error::other)?;
+    let book = LensBook::try_from(config).map_err(io::Error::other)?;
+    save_config(&path, &book)?;
+    Ok(book)
 }
 
 /// Loads [`HostRegistry`] from disk, returning empty default when absent.
@@ -831,12 +853,23 @@ pub fn default_hosts_registry_path() -> PathBuf {
 /// # Errors
 /// Returns an `io::Error` if the file exists and cannot be read or parsed.
 pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
-    if !path.exists() {
-        return Ok(HostRegistry::default());
+    load_config(path)
+}
+
+pub(crate) fn load_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{}: {e}. Repair this file or move it aside to use defaults",
+                    path.display()
+                ),
+            )
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
-    let text = fs::read_to_string(path)?;
-    serde_json::from_str(&text)
-        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))
 }
 
 /// Atomically persists [`HostRegistry`] via process-unique temporary file rename.
@@ -844,20 +877,37 @@ pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
 /// # Errors
 /// Returns an `io::Error` if directory creation, serialization, or rename fails.
 pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()> {
+    save_config(path, registry)
+}
+
+pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(registry)
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension(extension))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(value)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
     let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-    if let Err(err) = fs::write(&tmp, format!("{json}\n")) {
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = writeln!(file, "{json}").and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp);
         return Err(err);
-    }
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -1392,14 +1442,23 @@ fn run_peer_worker(
             if let Some(tcp_ep) = tcp_fallback.and_then(|raw| Endpoint::parse(&raw).ok()) {
                 endpoints.push(tcp_ep);
             }
-            let _ = ensure_local_daemon(&socket_path, autostart);
+            let fallback = match ensure_local_daemon(&socket_path, autostart) {
+                Err(err) if autostart => PeerStatus::LocalFallback {
+                    reason: if err.kind() == ErrorKind::InvalidData {
+                        String::from("invalid daemon.json")
+                    } else {
+                        String::from("daemon unavailable")
+                    },
+                },
+                _ => PeerStatus::Local,
+            };
             run_remote_worker(
                 host_idx,
                 &endpoints,
                 tx,
                 shutdown,
                 children,
-                Some(tick_ms),
+                Some((tick_ms, &fallback)),
                 config,
             );
         }
@@ -1465,77 +1524,69 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
     }
 }
 
-fn run_local_collector_worker(
-    host_idx: usize,
+fn collect_until_retry(
+    ctx: &StreamCtx<'_>,
+    collector: &mut Option<NativeCollector>,
+    last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
+    status: &PeerStatus,
+    backoff_ms: u64,
 ) {
     let effective_tick_ms = tick_ms.max(100);
-    if tx
-        .send(PeerUpdate::Provenance {
-            host_idx,
-            source_kind: ReplaySourceKind::LocalCollector,
-            history_capacity: None,
-            tick_ms: Some(effective_tick_ms),
-        })
-        .is_err()
-    {
-        return;
-    }
-    let mut native = NativeCollector::new();
-    // Discard the priming sample before publishing so live local sessions never retain a 0% delta frame.
-    if native.needs_priming() {
-        let _ = native.collect();
-        sleep_with_stop(Duration::from_millis(150), shutdown);
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
-    }
-    if let Ok(first) = native.collect()
-        && tx
-            .send(PeerUpdate::Tick {
-                host_idx,
-                snapshot: Box::new(first),
-                status: PeerStatus::Local,
+    let mut first = collector.is_none();
+    if first {
+        if ctx
+            .tx
+            .send(PeerUpdate::Provenance {
+                host_idx: ctx.host_idx,
+                source_kind: ReplaySourceKind::LocalCollector,
+                history_capacity: None,
+                tick_ms: Some(effective_tick_ms),
             })
             .is_err()
-    {
-        return;
+        {
+            return;
+        }
+        let native = collector.insert(NativeCollector::new());
+        // Discard the priming sample before publishing so live local sessions never retain a 0% delta frame.
+        if native.needs_priming() {
+            let _ = native.collect();
+            sleep_with_stop(Duration::from_millis(150), ctx.shutdown);
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            first = false;
+        }
     }
-
-    while !shutdown.load(Ordering::Acquire) {
-        sleep_with_stop(Duration::from_millis(effective_tick_ms), shutdown);
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        match native.collect() {
-            Ok(snap) => {
-                if tx
-                    .send(PeerUpdate::Tick {
-                        host_idx,
-                        snapshot: Box::new(snap),
-                        status: PeerStatus::Local,
-                    })
-                    .is_err()
-                {
-                    break;
+    let native = collector.get_or_insert_with(NativeCollector::new);
+    let start = Instant::now();
+    while !ctx.shutdown.load(Ordering::Acquire)
+        && start.elapsed() < Duration::from_millis(backoff_ms)
+    {
+        let update = match native.collect() {
+            Ok(snapshot) => {
+                // The daemon may still be behind these samples. Subscribe live without replaying older history.
+                *last_seen_ts = Some(u64::MAX);
+                PeerUpdate::Tick {
+                    host_idx: ctx.host_idx,
+                    snapshot: Box::new(snapshot),
+                    status: status.clone(),
                 }
             }
-            Err(err) => {
-                if tx
-                    .send(PeerUpdate::Status {
-                        host_idx,
-                        status: PeerStatus::Reconnecting {
-                            last_error: Some(err.to_string()),
-                        },
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            Err(err) => PeerUpdate::Status {
+                host_idx: ctx.host_idx,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(err.to_string()),
+                },
+            },
+        };
+        if ctx.tx.send(update).is_err() {
+            return;
         }
+        // A short first interval gives CPU, disk and network counters a second sample.
+        let wait = if first { 150 } else { effective_tick_ms };
+        first = false;
+        sleep_with_stop(Duration::from_millis(wait), ctx.shutdown);
     }
 }
 
@@ -1559,12 +1610,13 @@ fn run_remote_worker(
     tx: &mpsc::Sender<PeerUpdate>,
     shutdown: &AtomicBool,
     children: &ChildRegistry,
-    local_fallback_tick_ms: Option<u64>,
+    local_fallback: Option<(u64, &PeerStatus)>,
     config: ManagerConfig,
 ) {
     let mut last_seen_ts: Option<u64> = None;
     let mut backoff_ms = 500_u64;
     let mut ever_connected = false;
+    let mut collector = None;
     let handshake_timeout = config.handshake_timeout.max(Duration::from_millis(50));
     let stream_read_timeout = config
         .stream_read_timeout
@@ -1575,20 +1627,25 @@ fn run_remote_worker(
         host_idx,
         tx,
         shutdown,
-        is_local: local_fallback_tick_ms.is_some(),
+        is_local: local_fallback.is_some(),
         handshake_timeout,
     };
 
     while !shutdown.load(Ordering::Acquire) {
         let mut last_err = String::from("no endpoints configured");
-        let mut handshaked = false;
 
         for ep in endpoints {
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
             let t0 = Instant::now();
-            let (mut stream, transport) = match connect_single(ep, Some(children), Some(shutdown)) {
+            let connection = match ep {
+                Endpoint::Tcp { host, port } if collector.is_some() => {
+                    connect_tcp(host, *port, STREAM_READ_TIMEOUT)
+                }
+                _ => connect_single(ep, Some(children), Some(shutdown)),
+            };
+            let (mut stream, transport) = match connection {
                 Ok(pair) => pair,
                 Err(err) => {
                     last_err = format!("{ep}: {err}");
@@ -1611,14 +1668,14 @@ fn run_remote_worker(
                 t0,
                 &mut last_seen_ts,
                 &mut backoff_ms,
+                &mut collector,
             ) {
                 StreamOutcome::ChannelClosed => return,
                 StreamOutcome::HandshakeFailed(err) => {
                     last_err = format!("{ep}: {err}");
                 }
                 StreamOutcome::Disconnected(err) => {
-                    handshaked = true;
-                    ever_connected = true;
+                    ever_connected = collector.is_none();
                     last_err = format!("{ep}: {err}");
                     break;
                 }
@@ -1628,26 +1685,29 @@ fn run_remote_worker(
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        if !ever_connected
-            && !handshaked
-            && let Some(tick_ms) = local_fallback_tick_ms
-        {
-            run_local_collector_worker(host_idx, tick_ms, tx, shutdown);
-            return;
+        if !ever_connected && let Some((tick_ms, status)) = local_fallback {
+            collect_until_retry(
+                &ctx,
+                &mut collector,
+                &mut last_seen_ts,
+                tick_ms,
+                status,
+                backoff_ms,
+            );
+        } else {
+            if tx
+                .send(PeerUpdate::Status {
+                    host_idx,
+                    status: PeerStatus::Reconnecting {
+                        last_error: Some(last_err),
+                    },
+                })
+                .is_err()
+            {
+                return;
+            }
+            sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
         }
-
-        if tx
-            .send(PeerUpdate::Status {
-                host_idx,
-                status: PeerStatus::Reconnecting {
-                    last_error: Some(last_err),
-                },
-            })
-            .is_err()
-        {
-            return;
-        }
-        sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
         backoff_ms = (backoff_ms * 2).min(5_000);
     }
 }
@@ -1659,6 +1719,7 @@ fn stream_endpoint(
     connect_started: Instant,
     last_seen_ts: &mut Option<u64>,
     backoff_ms: &mut u64,
+    collector: &mut Option<NativeCollector>,
 ) -> StreamOutcome {
     if let Err(err) = write_frame(
         stream,
@@ -1670,24 +1731,19 @@ fn stream_endpoint(
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
-    let (tick_ms, history_capacity) =
-        match read_hello_with_timeout(stream, ctx.shutdown, ctx.handshake_timeout) {
-            Ok(info) => info,
-            Err(err) => return StreamOutcome::HandshakeFailed(err),
-        };
-    *backoff_ms = 500;
-    if ctx
-        .tx
-        .send(PeerUpdate::Provenance {
-            host_idx: ctx.host_idx,
-            source_kind: ReplaySourceKind::LiveDaemon,
-            history_capacity: Some(history_capacity),
-            tick_ms: Some(tick_ms),
-        })
-        .is_err()
-    {
-        return StreamOutcome::ChannelClosed;
-    }
+    // Bound retries between fallback samples. A live-only subscription has no history to download.
+    let retry_deadline = collector
+        .is_some()
+        .then(|| Instant::now() + STREAM_READ_TIMEOUT.min(ctx.handshake_timeout));
+    let (tick_ms, history_capacity) = match read_hello_with_timeout(
+        stream,
+        ctx.shutdown,
+        retry_deadline,
+        ctx.handshake_timeout,
+    ) {
+        Ok(info) => info,
+        Err(err) => return StreamOutcome::HandshakeFailed(err),
+    };
 
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
     let status = if ctx.is_local {
@@ -1700,54 +1756,36 @@ fn stream_endpoint(
     };
 
     let mut decoder = DeltaDecoder::new();
-    let mut batch = Vec::new();
-    let mut batch_last_ts = *last_seen_ts;
-    loop {
-        let bf_deadline = Instant::now().checked_add(MID_FRAME_TIMEOUT);
-        match read_msg_with_deadline(stream, ctx.shutdown, bf_deadline) {
-            Err(err) => return StreamOutcome::Disconnected(err),
-            Ok(None) => {
-                return StreamOutcome::Disconnected(CollectError::Io(String::from(
-                    "peer disconnected during backfill",
-                )));
-            }
-            Ok(Some(ServerMessage::Backfill { frames, done })) => {
-                for frame in frames {
-                    match decoder.decode(frame) {
-                        Ok(snap) => {
-                            batch_last_ts = Some(snap.timestamp_ms);
-                            batch.push(snap);
-                            // Compact frames aging past the recent scrub window immediately so
-                            // 900-frame backfill never spikes client heap across 500+ process hosts.
-                            if let Some(age_idx) =
-                                batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
-                                && let Some(aged) = batch.get_mut(age_idx)
-                            {
-                                compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
-                            }
-                        }
-                        Err(err) => {
-                            return StreamOutcome::Disconnected(CollectError::Parse(
-                                err.to_string(),
-                            ));
-                        }
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            Ok(Some(ServerMessage::Error { message })) => {
-                return StreamOutcome::Disconnected(CollectError::Io(message));
-            }
-            Ok(Some(_)) => {
-                return StreamOutcome::Disconnected(CollectError::Parse(String::from(
-                    "expected backfill batch",
-                )));
-            }
-        }
-    }
+    let (batch, batch_last_ts) = match read_backfill_batch(
+        stream,
+        ctx.shutdown,
+        retry_deadline,
+        &mut decoder,
+        *last_seen_ts,
+    ) {
+        Ok(result) => result,
+        Err(err) => return StreamOutcome::HandshakeFailed(err),
+    };
 
+    let pending_provenance = if collector.is_some() && batch.is_empty() {
+        // Defer LiveDaemon provenance during fallback handover until the daemon delivers a live tick,
+        // so a daemon that disconnects before sampling leaves LocalCollector provenance intact.
+        Some((history_capacity, tick_ms))
+    } else {
+        if ctx
+            .tx
+            .send(PeerUpdate::Provenance {
+                host_idx: ctx.host_idx,
+                source_kind: ReplaySourceKind::LiveDaemon,
+                history_capacity: Some(history_capacity),
+                tick_ms: Some(tick_ms),
+            })
+            .is_err()
+        {
+            return StreamOutcome::ChannelClosed;
+        }
+        None
+    };
     if ctx
         .tx
         .send(PeerUpdate::Backfill {
@@ -1759,9 +1797,63 @@ fn stream_endpoint(
     {
         return StreamOutcome::ChannelClosed;
     }
+    *backoff_ms = 500;
     *last_seen_ts = batch_last_ts;
 
-    stream_live_ticks(ctx, stream, &status, &mut decoder, last_seen_ts, tick_ms)
+    stream_live_ticks(
+        ctx,
+        stream,
+        &status,
+        &mut decoder,
+        last_seen_ts,
+        tick_ms,
+        collector,
+        pending_provenance,
+    )
+}
+
+fn read_backfill_batch(
+    stream: &mut BarodStream,
+    shutdown: &AtomicBool,
+    retry_deadline: Option<Instant>,
+    decoder: &mut DeltaDecoder,
+    initial_last_ts: Option<u64>,
+) -> Result<(Vec<SystemSnapshot>, Option<u64>), CollectError> {
+    let mut batch = Vec::new();
+    let mut batch_last_ts = initial_last_ts;
+    loop {
+        let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
+        match read_msg_with_deadline(stream, shutdown, bf_deadline)? {
+            None => {
+                return Err(CollectError::Io(String::from(
+                    "peer disconnected during backfill",
+                )));
+            }
+            Some(ServerMessage::Backfill { frames, done }) => {
+                for frame in frames {
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    batch_last_ts = Some(snap.timestamp_ms);
+                    batch.push(snap);
+                    // Compact frames aging past the recent scrub window immediately so
+                    // 900-frame backfill never spikes client heap across 500+ process hosts.
+                    if let Some(age_idx) = batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
+                        && let Some(aged) = batch.get_mut(age_idx)
+                    {
+                        compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
+                    }
+                }
+                if done {
+                    return Ok((batch, batch_last_ts));
+                }
+            }
+            Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
+            Some(_) => {
+                return Err(CollectError::Parse(String::from("expected backfill batch")));
+            }
+        }
+    }
 }
 
 fn live_idle_timeout_for(tick_ms: u64) -> Duration {
@@ -1772,6 +1864,8 @@ fn live_idle_timeout_for(tick_ms: u64) -> Duration {
     )
 }
 
+// REASON(2026-12-23): Live streaming keeps handover state explicit without introducing an extra wrapper struct.
+#[allow(clippy::too_many_arguments)]
 fn stream_live_ticks(
     ctx: &StreamCtx<'_>,
     stream: &mut BarodStream,
@@ -1779,6 +1873,8 @@ fn stream_live_ticks(
     decoder: &mut DeltaDecoder,
     last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
+    collector: &mut Option<NativeCollector>,
+    mut pending_provenance: Option<(usize, u64)>,
 ) -> StreamOutcome {
     let live_idle_timeout = live_idle_timeout_for(tick_ms);
     while !ctx.shutdown.load(Ordering::Acquire) {
@@ -1800,7 +1896,22 @@ fn stream_live_ticks(
                         return StreamOutcome::Disconnected(CollectError::Parse(e.to_string()));
                     }
                 };
+                // An empty backfill alone does not establish that the daemon is sampling.
+                *collector = None;
                 *last_seen_ts = Some(snap.timestamp_ms);
+                if let Some((history_capacity, daemon_tick_ms)) = pending_provenance.take()
+                    && ctx
+                        .tx
+                        .send(PeerUpdate::Provenance {
+                            host_idx: ctx.host_idx,
+                            source_kind: ReplaySourceKind::LiveDaemon,
+                            history_capacity: Some(history_capacity),
+                            tick_ms: Some(daemon_tick_ms),
+                        })
+                        .is_err()
+                {
+                    return StreamOutcome::ChannelClosed;
+                }
                 if ctx
                     .tx
                     .send(PeerUpdate::Tick {
@@ -1828,9 +1939,10 @@ fn stream_live_ticks(
 fn read_hello_with_timeout(
     stream: &mut BarodStream,
     shutdown: &AtomicBool,
+    retry_deadline: Option<Instant>,
     handshake_timeout: Duration,
 ) -> Result<(u64, usize), CollectError> {
-    let deadline = Instant::now().checked_add(handshake_timeout);
+    let deadline = retry_deadline.or_else(|| Instant::now().checked_add(handshake_timeout));
     let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
         return Err(CollectError::Io(String::from("peer closed during hello")));
     };

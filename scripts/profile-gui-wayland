@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tray=false
+minimize=false
+paired=false
+accessibility=false
+while [[ ${1:-} == --* ]]; do
+    case "$1" in
+        --tray) tray=true ;;
+        --minimize) minimize=true ;;
+        --accessibility) accessibility=true; tray=true ;;
+        --paired) paired=true ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+if (( $# < 1 )) || { $tray && $minimize; }; then
+    echo "usage: $0 [--tray|--accessibility|--minimize] [--paired] PATH_TO_BARO_GUI [OTHER_BUILD ...]" >&2
+    exit 2
+fi
+runs=${RUNS:-5}
+[[ $runs =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be positive" >&2; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/baro-profile.XXXXXXXX")
+unset AT_SPI_BUS_ADDRESS NO_AT_BRIDGE SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS
+export HOME="$out" XDG_RUNTIME_DIR="$out" XDG_CONFIG_HOME="$out/config" XDG_CACHE_HOME="$out/cache"
+echo "Logs and screenshots in $out" >&2
+export BARO_LENSES_PATH="$out/lenses.json" BARO_HOSTS_PATH="$out/hosts.json"
+export BARO_GUI_PREFS_PATH="$out/gui-preferences"
+cleanup() {
+    if [[ -n ${panel:-} ]]; then kill -CONT "$panel" 2>/dev/null || true; fi
+    for pid in "${keyboard:-}" "${app:-}" "${panel:-}" "${daemon:-}" "${compositor:-}" "${registry:-}" "${bus:-}"; do
+        if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+    done
+    wait
+}
+trap cleanup EXIT
+wait_until() {
+    for _ in {1..100}; do
+        if "$@"; then return; fi
+        sleep .05
+    done
+    echo "Timed out waiting for $*" >&2
+    return 1
+}
+
+if $minimize; then
+    printf '<labwc_config><core><decoration>client</decoration></core></labwc_config>\n' >"$out/rc.xml"
+    server=(labwc -C "$out")
+else
+    printf 'output * mode 1280x800\nxwayland disable\ndefault_border none\n' >"$out/sway.conf"
+    server=(sway -c "$out/sway.conf")
+fi
+WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1 \
+    "${server[@]}" >"$out/compositor.log" 2>&1 &
+compositor=$!
+find_display() {
+    local display
+    for display in "$out"/wayland-*; do
+        if [[ -S $display ]]; then
+            export WAYLAND_DISPLAY="${display##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+wait_until find_display
+if $minimize; then
+    wlr-randr --output HEADLESS-1 --custom-mode 1280x800
+else
+    export SWAYSOCK="$out/sway-ipc.$UID.$compositor.sock"
+    wait_until test -S "$SWAYSOCK"
+fi
+socket="$out/baro/barod.sock"
+start_host() {
+    local fixture
+    fixture="$(dirname "$0")/../target/release/examples/profile_history"
+    if $paired; then
+        fixture="$(dirname "$1")/examples/profile_history"
+    fi
+    [[ -x $fixture ]] || { echo "Missing executable: $fixture" >&2; exit 1; }
+    "$fixture" "$socket" >"$out/$prefix-host.log" 2>&1 &
+    daemon=$!
+    wait_until test -S "$socket"
+    awk -v label="$prefix" '/^Rss:/ {print label,"daemon initial RSS KiB",$2}' "/proc/$daemon/smaps_rollup" >&2
+}
+stop_host() {
+    kill "$daemon"
+    wait "$daemon" || [[ $? == 143 ]]
+    daemon=
+    rm -f "$socket"
+}
+args=(--no-autostart --density comfortable --theme daylight)
+if $tray; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$out/bus"
+    dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS" >"$out/bus.log" 2>&1 &
+    bus=$!
+    wait_until test -S "$out/bus"
+    if $accessibility; then
+        busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true
+        export AT_SPI_BUS_ADDRESS
+        AT_SPI_BUS_ADDRESS=$(busctl --user --json=short call org.a11y.Bus /org/a11y/bus org.a11y.Bus GetAddress | jq -er '.data[0]')
+        "${ATSPI_REGISTRY:-/usr/libexec/at-spi2-registryd}" >"$out/registry.log" 2>&1 &
+        registry=$!
+        registry_ready() { busctl --address="$AT_SPI_BUS_ADDRESS" status org.a11y.atspi.Registry >/dev/null 2>&1; }
+        wait_until registry_ready
+    fi
+    swaymsg create_output >/dev/null
+    swaymsg output HEADLESS-2 disable >/dev/null
+    echo '{"modules-right":["tray"],"mode":"overlay"}' >"$out/panel.json"
+    waybar -c "$out/panel.json" >"$out/panel.log" 2>&1 &
+    panel=$!
+    watcher_ready() { busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1; }
+    wait_until watcher_ready
+else
+    args+=(--no-tray)
+fi
+
+window_count() {
+    swaymsg -t get_tree | jq -e --argjson pid "$app" --argjson count "$1" \
+        '[..|objects|select(.pid==$pid and .visible)] | length==$count' >/dev/null
+}
+glance_visible() {
+    # The layer surface isn't part of Sway's window tree. Exclude Waybar.
+    grim -g '0,40 1280x760' -s 0.1 -t ppm - | python3 -c '
+import sys
+pixels = sys.stdin.buffer.read().split(b"\n", 3)[-1]
+sys.exit(not pixels or len(set(pixels)) < 2)'
+}
+sample() {
+    grep -h '^drm-' /proc/"$app"/fdinfo/* >"$out/$prefix-$1.drm" || true
+    awk -v label="$prefix" -v state="$1" '
+        /^Rss:/ {rss=$2} /^Pss:/ {pss=$2} /^Anonymous:/ {anon=$2}
+        END {print label,state,rss,pss,anon}' "/proc/$app/smaps_rollup"
+}
+tray_command() {
+    busctl --user call "$item" /MenuBar com.canonical.dbusmenu Event isvu "$1" clicked s "" 0
+}
+check_controls() {
+    local phase=$1
+    shift
+    timeout 10 /usr/bin/python3 "$(dirname "$0")/../test/e2e/wayland_accessibility.py" \
+        "$app" "$@" >"$out/$prefix-$phase.txt"
+}
+exited() { ! kill -0 "$app" 2>/dev/null; }
+
+if $accessibility; then
+    index=0
+    for binary in "$@"; do
+        index=$((index+1))
+        # Relaunch on the same seat after closing with a second virtual
+        # keyboard. Sway can send modifiers before the new client's keymap.
+        wtype -s 120000 &
+        keyboard=$!
+        for launch in 1 2; do
+            prefix="keyboard-$index-$launch"
+            WAYLAND_DEBUG=client "$binary" --no-tray --demo-multi-host --host linux-ml --tick-ms 60000 \
+                >"$out/$prefix.log" 2>&1 &
+            app=$!
+            wait_until window_count 1
+            sleep .5
+            check_controls visible
+            wtype -s 150 -M ctrl -k w -m ctrl
+            wait_until exited
+            wait "$app"
+            app=
+        done
+        kill "$keyboard"
+        wait "$keyboard" || [[ $? == 143 ]]
+        keyboard=
+    done
+fi
+
+echo 'build/run state RSS_KiB PSS_KiB anonymous_KiB'
+for ((run=1; run<=runs; run++)); do
+    index=0
+    for binary in "$@"; do
+        index=$((index+1))
+        prefix="$index-$run"
+        start_host "$binary"
+        "$binary" "${args[@]}" >"$out/$prefix.log" 2>&1 &
+        app=$!
+        if $minimize; then
+            wait_until wlrctl toplevel find state:active
+        else
+            wait_until window_count 1
+        fi
+        sample startup
+        sleep 5
+        start=$(awk '{print $14+$15}' "/proc/$app/stat")
+        sleep 15
+        awk -v start="$start" -v hz="$(getconf CLK_TCK)" -v label="$prefix" \
+            '{print label,"CPU % of one core",100*($14+$15-start)/(hz*15)}' "/proc/$app/stat" >&2
+        sample visible
+        awk -v label="$prefix" '/^VmHWM:/ {print label,"daemon peak RSS KiB",$2}' "/proc/$daemon/status" >&2
+        cp "/proc/$app/smaps" "$out/$prefix.smaps"
+        grim "$out/$prefix.png"
+        if $accessibility; then check_controls visible; fi
+        wtype -s 100 -k Down -s 100 -k Return -s 450
+        sample inspector
+        grim "$out/$prefix-inspector.png"
+        wtype -s 100 -k Escape -s 250 -k x -s 450
+        sample history
+        grim "$out/$prefix-history.png"
+        wtype -s 100 -k Escape -s 200 -k space -s 250
+        if $minimize; then
+            wlrctl toplevel minimize
+            wait_until wlrctl toplevel find state:minimized
+            sleep 2
+            sample minimized
+            wlrctl toplevel focus
+            wait_until wlrctl toplevel find state:active state:unminimized
+            sleep 1
+            sample restored
+            grim "$out/$prefix-restored.png"
+        fi
+        if $tray; then
+            item=$(busctl --user list | awk -v pid="$app" '/^org.kde.StatusNotifierItem-/ && $2==pid {print $1}')
+            test -n "$item"
+            swaymsg output HEADLESS-2 enable >/dev/null
+            swaymsg focus output HEADLESS-2 >/dev/null
+            sleep 1
+            swaymsg -t get_tree | jq -e --argjson pid "$app" \
+                '..|objects|select(.pid==$pid and .visible and (.focused|not))' >/dev/null
+            sample inactive
+            swaymsg focus output HEADLESS-1 >/dev/null
+            swaymsg workspace 9 >/dev/null
+            wait_until window_count 0
+            sleep 1
+            sample hidden
+            swaymsg "[pid=$app] focus" >/dev/null
+            wait_until window_count 1
+            swaymsg output HEADLESS-2 disable >/dev/null
+            for cycle in {1..5}; do
+                wtype -s 150 -M ctrl -s 60 -k w -s 60 -m ctrl
+                wait_until window_count 0
+                sleep .5
+                sample "tray-$cycle"
+                if (( cycle == 5 )); then
+                    sleep 4
+                    sample tray-settled
+                    cp "/proc/$app/smaps" "$out/$prefix-tray.smaps"
+                fi
+                tray_command 1
+                wait_until window_count 1
+                sleep .5
+                sample "reopened-$cycle"
+            done
+            grim "$out/$prefix-reopened.png"
+            if $accessibility; then
+                # Keep a keyboard attached between wtype commands so Wayland retains window focus.
+                wtype -s 120000 &
+                keyboard=$!
+                check_controls reopened
+                wtype -M ctrl -k comma -m ctrl
+                check_controls settings --settings --focus 'Sampling interval · 1000 ms'
+                wtype -k Tab
+                check_controls history-field --settings --focus 'History capacity · 900 frames'
+                wtype -k BackSpace
+                check_controls edited --settings --focus 'History capacity · 90 frames' --description 'saved 900 · active 900'
+                wtype -k Escape -s 200 -k Tab -s 100 -k Tab -s 100 -k Tab
+                check_controls search --focus 'Search  Ctrl+K'
+                wtype -k Return -s 200 about
+                check_controls palette --dialog 'Command palette' --focus 'About Baro'
+                wtype -k Return
+                version=$("$binary" --version)
+                check_controls about --dialog 'About Baro' --focus 'About Baro' --version "${version#baro-gui }"
+                wtype -k Escape
+                check_controls dismissed --focus 'Search  Ctrl+K'
+                kill "$keyboard"
+                wait "$keyboard" || [[ $? == 143 ]]
+                keyboard=
+            fi
+            swaymsg output HEADLESS-1 mode 2560x1600 scale 2 >/dev/null
+            sleep 1
+            sample hidpi
+            grim -o HEADLESS-1 "$out/$prefix-hidpi.png"
+            wtype -s 150 -M ctrl -s 60 -k w -s 60 -m ctrl
+            wait_until window_count 0
+            sleep 4
+            tray_command 2
+            wait_until glance_visible
+            if $accessibility; then
+                check_controls quick-glance --quick-glance
+            fi
+            grim -o HEADLESS-1 "$out/$prefix-quick-glance.png"
+            wtype -s 100 -k Return
+            wait_until window_count 1
+            wtype -s 250 -M ctrl -s 60 -k w -s 60 -m ctrl
+            wait_until window_count 0
+            sleep 4
+            tray_command 4
+        else
+            wtype -s 150 -M ctrl -s 60 -k w -s 60 -m ctrl
+        fi
+        wait_until exited
+        wait "$app"
+        app=
+        stop_host
+        if $tray; then
+            swaymsg output HEADLESS-1 mode 1280x800 scale 1 >/dev/null
+        fi
+        if [[ -s $out/$prefix.log ]]; then cat "$out/$prefix.log" >&2; exit 1; fi
+    done
+done
+
+if $tray; then
+    index=0
+    kill -STOP "$panel"
+    for binary in "$@"; do
+        prefix="suspended-$((++index))"
+        start_host "$binary"
+        "$binary" "${args[@]}" >"$out/$prefix.log" 2>&1 &
+        app=$!
+        wait_until window_count 1
+        wtype -s 150 -M ctrl -s 60 -k w -s 60 -m ctrl
+        wait_until exited
+        wait "$app"
+        app=
+        stop_host
+        echo "$binary closed while the tray watcher was suspended" >&2
+    done
+fi

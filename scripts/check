@@ -32,13 +32,17 @@ cargo fmt --all -- --check
 
 echo "[2/$TOTAL_STEPS] Architecture checks and regression tests"
 ./scripts/check-arch
-python3 tests/test_check_arch.py
+python3 -B tests/test_check_arch.py
+python3 -B tests/test_package.py
 
 echo "[3/$TOTAL_STEPS] cargo clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 echo "[4/$TOTAL_STEPS] cargo test"
 cargo test --workspace --locked
+if [[ $OSTYPE == linux* ]]; then
+    python3 test/integration/profile_gui_mem.py
+fi
 
 if [ "$BUILD_RELEASE" -eq 1 ]; then
   echo "[5/$TOTAL_STEPS] cargo build --release"

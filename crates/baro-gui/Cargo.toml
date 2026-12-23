@@ -14,6 +14,7 @@ default = ["runtime-shaders"]
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
+accesskit = "0.24.1"
 baro-core.workspace = true
 barod.workspace = true
 clap.workspace = true
@@ -30,6 +31,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAppearance",
+    "NSAccessibility",
+    "NSWorkspace",
     "NSApplication",
     "NSButton",
     "NSCell",
@@ -63,6 +66,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
+    "UI_ViewManagement",
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -80,3 +84,6 @@ gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"

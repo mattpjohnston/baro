@@ -118,6 +118,7 @@ pub struct LinuxCollector {
     prev_total_ticks: Option<u64>,
     prev_disks: Option<(HashMap<String, DiskDeviceRaw>, Instant)>,
     prev_net: Option<(HashMap<String, NetIfaceRaw>, Instant)>,
+    network_tracker: baro_core::network::NetworkTracker,
     prev_rapl: Option<(u64, Instant)>,
     prev_proc_ticks: HashMap<(u32, u64), u64>,
     prev_proc_io: HashMap<(u32, u64), (u64, Instant)>,
@@ -162,6 +163,32 @@ fn read_system_psi(scratch: &mut ScratchBuffers) -> SystemPsi {
 }
 
 impl LinuxCollector {
+    fn collect_network(&mut self, start: Instant) -> NetworkMetrics {
+        let net_ifaces = self
+            .scratch
+            .read_to_string(Path::new("/proc/net/dev"))
+            .map_or_default(parse_net_dev);
+        let (mut network, next_net) = compute_net_deltas(
+            self.prev_net.as_ref(),
+            &net_ifaces,
+            &mut self.physical_ifaces,
+            start,
+        );
+        network.evidence = if let Some((previous, time)) = &self.prev_net {
+            self.network_tracker.observe(
+                next_net
+                    .values()
+                    .filter_map(|iface| previous.get(&iface.name).map(|prev| (iface, prev)))
+                    .flat_map(|(iface, prev)| crate::network::intervals(iface, prev)),
+                start.duration_since(*time).as_millis() as u64,
+            )
+        } else {
+            None
+        };
+        self.prev_net = Some((next_net, start));
+        network
+    }
+
     /// Initializes a Linux procfs/sysfs/drm collector with cached static sensor paths.
     #[must_use]
     pub fn new() -> Self {
@@ -176,6 +203,7 @@ impl LinuxCollector {
             prev_total_ticks: None,
             prev_disks: None,
             prev_net: None,
+            network_tracker: baro_core::network::NetworkTracker::default(),
             prev_rapl: None,
             prev_proc_ticks: HashMap::new(),
             prev_proc_io: HashMap::new(),
@@ -287,16 +315,7 @@ impl Collector for LinuxCollector {
         let (storage, next_disks) =
             compute_disk_deltas(self.prev_disks.as_ref(), &disk_devices, psi.io, start);
 
-        let net_ifaces = self
-            .scratch
-            .read_to_string(Path::new("/proc/net/dev"))
-            .map_or_default(parse_net_dev);
-        let (network, next_net) = compute_net_deltas(
-            self.prev_net.as_ref(),
-            &net_ifaces,
-            &mut self.physical_ifaces,
-            start,
-        );
+        let network = self.collect_network(start);
 
         let memory = build_memory_metrics(mem_raw, psi.memory);
         let (gpus, nvml_proc_vram, drm_vram_grew) = self.collect_gpus();
@@ -325,7 +344,6 @@ impl Collector for LinuxCollector {
         self.prev_total_ticks = Some(cpu_raw.aggregate.total);
         self.prev_cpu = Some(cpu_raw.clone());
         self.prev_disks = Some((next_disks, start));
-        self.prev_net = Some((next_net, start));
 
         let (host_id, os_name, hardware_summary) =
             self.host_identity(gpus.first().map(|g| g.name.as_str()));
@@ -546,7 +564,17 @@ fn compute_net_deltas(
             .entry(iface.name.clone())
             .or_insert_with(|| is_physical_iface(&iface.name));
         if is_phys {
-            next_map.insert(iface.name.clone(), iface.clone());
+            let mut iface = iface.clone();
+            iface.kind = if Path::new("/sys/class/net")
+                .join(&iface.name)
+                .join("wireless")
+                .exists()
+            {
+                baro_core::network::InterfaceKind::Wireless
+            } else {
+                baro_core::network::InterfaceKind::Physical
+            };
+            next_map.insert(iface.name.clone(), iface);
         }
     }
     physical_cache.retain(|name, _| ifaces.iter().any(|iface| iface.name == *name));
@@ -566,6 +594,7 @@ fn compute_net_deltas(
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             next_map,
         );
@@ -579,6 +608,7 @@ fn compute_net_deltas(
                 send_bytes_per_sec: 0,
                 drops_per_sec: 0,
                 errs_per_sec: 0,
+                evidence: None,
             },
             next_map,
         );
@@ -619,6 +649,7 @@ fn compute_net_deltas(
             send_bytes_per_sec: (d_tx as f64 / dt) as u64,
             drops_per_sec: rate_floor(d_drops),
             errs_per_sec: rate_floor(d_errs),
+            evidence: None,
         },
         next_map,
     )
@@ -1459,6 +1490,9 @@ mod tests {
         let first = vec![
             NetIfaceRaw {
                 name: String::from("eth0"),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
                 recv_bytes: 1_000,
                 recv_errs: 0,
                 recv_drops: 0,
@@ -1468,6 +1502,9 @@ mod tests {
             },
             NetIfaceRaw {
                 name: String::from("veth1234"),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
                 recv_bytes: 100,
                 recv_errs: 0,
                 recv_drops: 0,
@@ -1477,6 +1514,9 @@ mod tests {
             },
             NetIfaceRaw {
                 name: String::from("ephemeral0"),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
                 recv_bytes: 10,
                 recv_errs: 0,
                 recv_drops: 0,
@@ -1494,6 +1534,9 @@ mod tests {
         let second = vec![
             NetIfaceRaw {
                 name: String::from("eth0"),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
                 recv_bytes: 2_000,
                 recv_errs: 1,
                 recv_drops: 2,
@@ -1503,6 +1546,9 @@ mod tests {
             },
             NetIfaceRaw {
                 name: String::from("veth1234"),
+                kind: baro_core::network::InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
                 recv_bytes: 500,
                 recv_errs: 99,
                 recv_drops: 99,
@@ -1522,6 +1568,9 @@ mod tests {
         let t2 = t1 + Duration::from_millis(80);
         let third = vec![NetIfaceRaw {
             name: String::from("eth0"),
+            kind: baro_core::network::InterfaceKind::Unknown,
+            recv_packets: None,
+            send_packets: None,
             recv_bytes: 2_100,
             recv_errs: 1,
             recv_drops: 3,

@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Compare release builds inside a private Wayland session on Linux with AMDGPU."""
+
+import argparse
+import itertools
+import json
+import os
+import re
+import subprocess as sp
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from statistics import median
+
+
+@contextmanager
+def running(command, env, log):
+    with (
+        log.open("wb") as output,
+        sp.Popen(command, env=env, stdout=output, stderr=sp.STDOUT) as process,
+    ):
+        try:
+            yield process
+            if process.poll() is not None:
+                raise RuntimeError(f"{command[0]} exited early, see {log}")
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except sp.TimeoutExpired:
+                process.kill()
+
+
+def run(env, *command):
+    return sp.check_output(command, env=env, timeout=10)
+
+
+@contextmanager
+def session(scale, logs):
+    with tempfile.TemporaryDirectory(prefix="baro-motion-") as home:
+        root = Path(home)
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": home,
+            "XDG_RUNTIME_DIR": home,
+            "BARO_GUI_PREFS_PATH": str(root / "preferences"),
+            "WLR_BACKENDS": "headless",
+            "WLR_RENDERER": "gles2",
+            "WLR_RENDER_DRM_DEVICE": os.getenv(
+                "WLR_RENDER_DRM_DEVICE", "/dev/dri/renderD128"
+            ),
+            "WLR_LIBINPUT_NO_DEVICES": "1",
+        }
+        config = root / "sway.conf"
+        width, height = 1280 * scale, 800 * scale
+        config.write_text(
+            f"output * mode {width}x{height}@60Hz scale {scale}\nxwayland disable\ndefault_border none\n"
+        )
+        with running(["sway", "-c", config], env, logs / "sway.log") as sway:
+            sock = root / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+            for _ in range(100):
+                if sock.is_socket() and any(
+                    p.is_socket() for p in root.glob("wayland-*")
+                ):
+                    break
+                time.sleep(0.05)
+            env["SWAYSOCK"] = str(sock)
+            env["WAYLAND_DISPLAY"] = next(
+                p.name for p in root.glob("wayland-*") if p.is_socket()
+            )
+            (output,) = json.loads(run(env, "swaymsg", "-t", "get_outputs"))
+            if output["scale"] != scale or output["current_mode"] != {
+                "width": width,
+                "height": height,
+                "refresh": 60000,
+            }:
+                raise RuntimeError(output["current_mode"])
+            with running(["wtype", "-s", "3600000"], env, logs / "keyboard.log"):
+                yield env
+
+
+def counters(pid):
+    proc = Path("/proc") / str(pid)
+    cpu = sum(map(int, (proc / "stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    rss = int((proc / "smaps_rollup").read_text().split("Rss:")[1].split()[0])
+    clients = {}
+    for info in (proc / "fdinfo").iterdir():
+        try:
+            fields = dict(
+                line.split(":\t", 1)
+                for line in info.read_text().splitlines()
+                if ":\t" in line
+            )
+        except FileNotFoundError:
+            continue
+        if "drm-engine-gfx" in fields:
+            clients[fields["drm-pdev"], fields["drm-client-id"]] = int(
+                fields["drm-engine-gfx"].removesuffix(" ns")
+            )
+    return (
+        time.monotonic(),
+        cpu / os.sysconf("SC_CLK_TCK"),
+        sum(clients.values()) / 1e9,
+        rss / 1024,
+    )
+
+
+def events(trace, surface):
+    keys, frames = [], []
+    pending = None
+    for line in trace.splitlines():
+        if pending and f"{pending}.done(" in line:
+            pending = None
+        if keys and f"{surface}.frame(new id wl_callback#" in line:
+            if pending:
+                raise RuntimeError(
+                    f"Multiple frame requests before {pending} completed"
+                )
+            pending = line.split("new id ")[1].split(")")[0]
+        if ".key(" in line and line.endswith(", 1)") and "wl_keyboard#" in line:
+            times = keys
+        elif f"{surface}.attach(wl_buffer" in line:
+            times = frames
+        else:
+            continue
+        hour, minute, second = map(float, line[1 : line.index("]")].split(":"))
+        times.append((hour * 3600 + minute * 60 + second) * 1000)
+    return keys, frames
+
+
+def main_surface(trace):
+    previous = trace.read_text(errors="replace")
+    main = re.search(
+        r"get_xdg_surface\(new id xdg_surface#\d+, (wl_surface#\d+)\)", previous
+    )
+    if not main or "{mesa vk display queue}" not in previous:
+        raise RuntimeError(f"No Vulkan toplevel in {trace}")
+    return main[1]
+
+
+def sample(env, app, trace, phase, sequence, software):
+    surface = main_surface(trace)
+    start = trace.stat().st_size
+    t0, cpu0, gfx0, _ = counters(app.pid)
+    if sequence:
+        run(
+            env, "wtype", *[arg for key in sequence for arg in ("-k", key, "-s", "100")]
+        )
+        time.sleep(0.45)
+    else:
+        time.sleep(15)
+    t1, cpu1, gfx1, rss = counters(app.pid)
+    with trace.open("rb") as stream:
+        stream.seek(start)
+        keys, frames = events(stream.read().decode(errors="replace"), surface)
+    if len(keys) != len(sequence) or not frames or (not software and gfx1 <= gfx0):
+        raise RuntimeError(
+            f"Missing input, buffer or GPU activity in {trace}: {len(keys)}, {len(frames)}, {gfx1 - gfx0}"
+        )
+    result = {
+        "phase": phase,
+        "seconds": t1 - t0,
+        "frames": len(frames),
+        "cpu_pct": 100 * (cpu1 - cpu0) / (t1 - t0),
+        "gfx_pct": None if software else 100 * (gfx1 - gfx0) / (t1 - t0),
+        "rss_mib": rss,
+    }
+    if keys:
+        delays = [
+            next((frame - key for frame in frames if frame >= key), float("inf"))
+            for key in keys
+        ]
+        intervals = [b - a for a, b in itertools.pairwise(frames)]
+        if max(delays) >= 100 or min(delays) < 0:
+            raise RuntimeError(f"Unmatched input in {trace}: {delays}")
+        result.update(
+            input_ms=median(delays),
+            frame_ms=median(intervals),
+            gfx_ms=None if software else 1000 * (gfx1 - gfx0) / len(frames),
+            last_ms=frames[-1] - keys[-1],
+        )
+    elif not 14 <= len(frames) <= 16:
+        raise RuntimeError(f"Expected 1 Hz, got {len(frames)} frames in {trace}")
+    return result
+
+
+def configure(env, effect):
+    motion = "Off" if effect == "Off" else "Natural"
+    trail = "Ripple" if effect in ("Ripple", "Reduced") else "Wake"
+    Path(env["BARO_GUI_PREFS_PATH"]).write_text(
+        f"motion={motion}\ncursor_trail=true\ncursor_effect={trail}\n"
+    )
+
+
+def verify(env, binary, logs):
+    command = [
+        binary,
+        "--no-tray",
+        "--demo-multi-host",
+        "--host",
+        "linux-ml",
+        "--tick-ms",
+        "60000",
+    ]
+
+    def sway(action):
+        result = json.loads(run(env, "swaymsg", "-r", action))
+        if not all(r["success"] for r in result):
+            raise RuntimeError(result)
+
+    def pixels():
+        return run(env, "grim", "-o", "HEADLESS-1", "-t", "ppm", "-")
+
+    def press(key):
+        run(env, "wtype", "-k", key)
+        time.sleep(0.075)
+
+    def check_parked(trace, surface, start):
+        content = trace.read_bytes()[start:].decode(errors="replace")
+        leave = re.findall(rf"wl_keyboard#\d+\.leave\(\d+, {surface}\)", content)
+        if not leave:
+            raise RuntimeError(f"Focus remained on {surface}")
+        after = content.rsplit(leave[-1], 1)[-1]
+        frames = events(after, surface)[1]
+        if len(frames) > 1:
+            raise RuntimeError(f"Animation continued while inactive in {trace}")
+
+    settled = None
+    for effect in ("Off", "Reduced", "Wake", "Ripple"):
+        configure(env, effect)
+        trace = logs / f"verify-{effect}.log"
+        options = dict(
+            env,
+            WAYLAND_DEBUG="client",
+            BARO_REDUCE_MOTION=str(int(effect == "Reduced")),
+        )
+        with running(command, options, trace):
+            time.sleep(1.35)
+            surface = main_surface(trace)
+            press("Left")
+            mid = pixels()
+            time.sleep(0.45)
+            end = pixels()
+            keys, frames = events(trace.read_text(), surface)
+            if len(keys) != 1:
+                raise RuntimeError(f"Missing scrub in {trace}")
+            count = sum(t > keys[0] for t in frames)
+            if effect == "Off":
+                settled = end
+            if end != settled or (mid != end) != (effect in ("Wake", "Ripple")):
+                raise RuntimeError(f"Scrub pixels disagree in {trace}")
+            if not count or (count > 1) != (mid != end) or frames[-1] - keys[-1] > 350:
+                raise RuntimeError(f"Unexpected redraws in {trace}")
+            if effect != "Ripple":
+                continue
+            sway("create_output")
+            time.sleep(0.25)
+            for action in ("focus output HEADLESS-2", "workspace number 3"):
+                start = trace.stat().st_size
+                press("Left")
+                sway(action)
+                time.sleep(0.55)
+                check_parked(trace, surface, start)
+                sway("focus output HEADLESS-1")
+                sway("workspace number 1")
+                time.sleep(0.4)
+            sway("output HEADLESS-2 disable")
+            sway("workspace number 4")
+            with running(command, env, logs / "cover.log") as cover:
+                time.sleep(1.35)
+                sway("workspace number 1")
+                time.sleep(0.4)
+                start = trace.stat().st_size
+                press("Left")
+                sway(
+                    f"[pid={cover.pid}] move container to workspace number 1, fullscreen enable, focus"
+                )
+                time.sleep(0.55)
+                check_parked(trace, surface, start)
+
+    command[-1] = "1000"
+    pin_log = logs / "pin.log"
+    with running(command, dict(env, WAYLAND_DEBUG="client"), pin_log):
+        time.sleep(1.35)
+        press("Left")
+        press("p")
+        time.sleep(0.45)
+
+        def tracks():
+            return run(env, "grim", "-g", "312,205 832x120", "-t", "ppm", "-")
+
+        pinned = tracks()
+        start = pin_log.stat().st_size
+        time.sleep(2.2)
+        if (
+            len(
+                events(
+                    pin_log.read_bytes()[start:].decode(errors="replace"),
+                    main_surface(pin_log),
+                )[1]
+            )
+            < 2
+        ):
+            raise RuntimeError("No new frames arrived while pinned")
+        if tracks() != pinned:
+            raise RuntimeError("Pinned history moved as samples arrived")
+
+
+def benchmark(args):
+    driver = "lvp" if args.software else "radeon"
+    icd = Path(f"/usr/share/vulkan/icd.d/{driver}_icd.x86_64.json")
+    if not icd.is_file():
+        raise FileNotFoundError(icd)
+    cases = [(args.binary, effect) for effect in ("Off", "Wake", "Ripple")]
+    if args.shader:
+        cases.extend((args.shader, effect) for effect in ("Off", "Wake", "Ripple"))
+    for scale in args.scale:
+        logs = args.logs / str(scale)
+        logs.mkdir(parents=True, exist_ok=False)
+        with session(scale, logs) as env:
+            if args.verify:
+                verify(dict(env, VK_DRIVER_FILES=str(icd)), args.binary, logs)
+                print(f"Verified motion at {scale}×")
+                continue
+            for i in range(args.runs):
+                for binary, effect in cases[i % len(cases) :] + cases[: i % len(cases)]:
+                    variant = ("shader-" if binary == args.shader else "") + effect
+                    trace = logs / f"{i}-{variant}.log"
+                    configure(env, effect)
+                    tick = "1000" if args.idle else "60000"
+                    command = [
+                        binary,
+                        "--no-tray",
+                        "--demo-multi-host",
+                        "--host",
+                        "linux-ml",
+                        "--tick-ms",
+                        tick,
+                    ]
+                    options = dict(
+                        env, WAYLAND_DEBUG="client", VK_DRIVER_FILES=str(icd)
+                    )
+                    if args.software:
+                        options["LIBGL_ALWAYS_SOFTWARE"] = "1"
+                    with running(command, options, trace) as app:
+                        time.sleep(1.35)
+                        if (
+                            f"libvulkan_{driver}.so"
+                            not in Path(f"/proc/{app.pid}/maps").read_text()
+                        ):
+                            raise RuntimeError(f"Unexpected renderer, see {trace}")
+                        phases = (
+                            [("idle", [])]
+                            if args.idle
+                            else [
+                                ("scrub", ["Left"] * 6 + ["Right"] * 3),
+                                (
+                                    "interrupt",
+                                    ["b", "b", "b", "b", "Return", "Return", "Return"],
+                                ),
+                            ]
+                        )
+                        for phase, sequence in phases:
+                            row = sample(
+                                env, app, trace, phase, sequence, args.software
+                            )
+                            if sequence:
+                                animated = effect != "Off"
+                                if (row["frames"] > len(sequence)) != animated:
+                                    raise RuntimeError(
+                                        f"Unexpected animation count in {trace}: {row}"
+                                    )
+                            print(
+                                json.dumps(
+                                    dict(
+                                        row,
+                                        run=i,
+                                        scale=scale,
+                                        variant=variant,
+                                        driver=driver,
+                                    )
+                                ),
+                                flush=True,
+                            )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("logs", type=Path)
+    parser.add_argument("--shader", type=Path)
+    parser.add_argument("--software", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--idle", action="store_true")
+    mode.add_argument("--verify", action="store_true")
+    parser.add_argument("--scale", nargs="+", type=int, choices=[1, 2], default=[1, 2])
+    parser.add_argument("--runs", type=int, default=5)
+    args = parser.parse_args()
+    if args.verify and args.shader:
+        parser.error("Verify one binary at a time")
+    if args.runs < 1 or args.binary.resolve() == (
+        args.shader.resolve() if args.shader else None
+    ):
+        parser.error("Provide distinct builds and a positive run count")
+    benchmark(args)

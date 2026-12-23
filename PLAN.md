@@ -1,151 +1,321 @@
-# Baro Implementation Plan & Architecture
+# Baro implementation plan and architecture
 
-## 1. Tech Stack & Workspace Structure
+## 1. Stack and workspace
 
-Baro is organized as a **Rust workspace** (targeting Rust `1.100+` / 2024 edition) where telemetry collection, historical ring buffers, workload grouping, and lens evaluation live once in shared libraries and power both the TUI and native GUI.
+Baro uses a Rust 2024 workspace (toolchain pinned in `rust-toolchain.toml`). The desktop GUI, interactive TUI and scriptable CLI are equal product interfaces. The GUI and TUI render the same telemetry, history, grouped workloads and lens evaluations. The CLI can capture snapshots and manage persistent state without starting either interactive interface.
 
 ```text
 baro/
 ├── Cargo.toml
-├── crates/
-│   ├── baro-core/         # Snapshot schema, HistoryStore, workload grouper, action registry, lens engine
-│   ├── baro-collectors/   # OS-gated telemetry backends (Linux, macOS, Windows) behind Collector trait
-│   ├── baro-tui/          # Ratatui + crossterm terminal UI (primary local & SSH binary)
-│   ├── baro-gui/          # Standalone pure-GPUI (Metal/Vulkan/DX12) 120 fps desktop app
-│   └── barod/             # Always-on collector & mesh stream daemon (Unix socket / SSH stdio / Tailscale)
+└── crates/
+    ├── baro-core         # Snapshot types, HistoryStore, workload grouper, lens engine, protocol
+    ├── baro-collectors   # OS-gated telemetry backends behind Collector
+    ├── baro-tui          # Ratatui + crossterm TUI and clap CLI in the baro executable
+    ├── baro-gui          # GPUI native desktop, baro-gui executable
+    └── barod             # Collector daemon, client and mesh transport
 ```
 
-### Crate Responsibilities
+### Technology choices and release targets
 
-#### `crates/baro-core`
-- **Normalized Snapshot Schema (`SystemSnapshot`):** Typed, allocation-lean structs for host metadata, CPU (aggregate + per-core/cluster), Memory (active, cached, wired, compressed, swap, pageouts, OS pressure), GPU/Accelerators (compute %, VRAM, power, temp, clocks, throttle flags, ECC, per-PID VRAM/engine ms), Frame Pacing (frametime, GPU Busy, 1%/0.1% lows), Storage I/O, Network, and raw Process records.
-- **Lock-free Ring Buffer (`HistoryStore`):** Pre-allocated circular buffer storing 5–15 minutes of 1 Hz snapshots (`300`–`900` frames) in a few megabytes of RAM, enabling zero-copy time-travel scrubbing (`Space`, `[` / `]`, or GUI drag).
-- **Workload & Process-Tree Grouper:** Collapses flat PIDs into logical workloads by parent session, generic pane/session metadata (`session_tag` from `BARO_WORKLOAD`, `TMUX_PANE`, `ZELLIJ_SESSION_NAME`, or `REX_BLOCK`), working directory (`cwd`), or cgroup/container. Maintains anti-jitter hysteresis and state classification (`Pressured`, `Active`, `Idle`).
-- **Lens & Anomaly Evaluator:** Computes Brendan Gregg USE states, cross-platform dataloader-starvation rules (`GPU util dip` + host CPU/IO/storage pressure rise), swap/memory-pressure thrashing alerts, and CPU-bound vs. GPU-bound frame-time deltas across all three operating systems.
+Prefer the latest stable release of each tool and library that meets Baro’s usability, reliability and resource goals. All three interfaces use native Rust. GPUI drives the desktop, Ratatui and crossterm drive the TUI, and clap parses commands. SolidJS with TypeScript is a candidate for a future web interface. The standalone HTML prototype adds no runtime dependency to the app.
 
-#### `crates/baro-collectors`
-OS-gated telemetry implementations (`#[cfg(target_os = "...")]`) hidden behind a clean `Collector` trait so downstream crates compile cleanly and power all four lenses (`Auto`, `Agents`, `ML & Compute`, `Gaming`) anywhere:
-- **Linux (`target_os = "linux"`):**
-  - Direct `/proc` parsing (`/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/proc/<pid>/*`) with reused scratch buffers—zero subprocess spawning.
-  - `/proc/pressure/{cpu,memory,io,irq}` for kernel PSI (`some` / `full` avg10/avg60/avg300) and `session_tag` / `cwd` / cgroup agent tree rollups.
-  - **AMD / Intel GPUs without root:** Direct DRM `fdinfo` (`/proc/<pid>/fdinfo/<fd>`) for per-process engine time & VRAM, plus `sysfs` (`drm/card*/device/*`, `gpu_metrics`) and `hwmon` for edge/junction temps, power, clocks, and fans.
-  - **NVIDIA GPUs:** `nvml-wrapper` with dynamic `libnvidia-ml.so` loading so binaries run identically on machines without NVIDIA drivers.
-  - **Frame Pacing (`FrameMetrics`):** Opt-in lightweight Vulkan/OpenGL present-timing layer (`baro-frame-layer` / MangoHud-compatible shm/pipe using `vkQueuePresentKHR`, `VK_EXT_present_timing`, and Wayland `wp_presentation`) delivering `Frametime`, `GPU Busy`, and `1%` lows to Gaming Lens identically on Linux.
-- **macOS (`target_os = "macos"`):**
-  - **Sudoless Apple Silicon telemetry:** `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` for P-core/E-core cluster frequencies and residency, GPU & ANE wattage, DRAM bandwidth, fan RPM, and die temperatures without `sudo`.
-  - **Real Memory Pressure:** `mach` `vm_statistics64` for active, wired, compressed RAM, swap usage, pageout velocity, and kernel memory pressure level.
-  - **Process Trees, Compute & Frame Pacing:** `libproc` (`proc_pidinfo`, `proc_pid_rusage`) for true `ri_phys_footprint`, parent PID chain, working directory (`cwd`), and open FD/socket counts, paired with zero-TCC `IOAccelerator` `AppUsage` (`accumulatedGPUTime` / `lastSubmittedTime`) + opt-in Metal drawable/HUD pacing for ML & Compute and Gaming lenses without triggering Screen Recording permissions.
-- **Windows (`target_os = "windows"`):**
-  - **Frame Pacing & Gaming Telemetry:** Intel `PresentMonAPI2` SDK via FFI (`libloading` over `PresentMonAPI2Loader.dll` / `PresentMonAPI2.dll`) for per-frame `Frametime (ms)`, `GPU Busy (ms)`, and sliding-window `1%` lows.
-  - **Compute, Fallbacks & Hardware:** DXGI / `D3DKMT` + dynamically loaded `nvml-wrapper` for per-process VRAM/utilization across ML & Compute and Gaming fallbacks.
-  - **System & Agent Trees:** Win32 / Job Object / PDH APIs (`GetSystemTimes`, `GlobalMemoryStatusEx`, process snapshots, `WorkingSetPrivate`, commit pressure, disk/network counters) powering Agents and Auto lenses.
+Before each release, check the Rust toolchain and Cargo resolver, direct crates, platform SDKs and rendering APIs, telemetry providers, protocol dependencies, CI actions, packaging and signing tools against upstream releases. Keep the toolchain and lockfile reproducible. Test upgrades separately, measure affected budgets, and record the reason and retest point for any deferral. Revisit newer graphics backends when upstream support and measured results justify a change.
 
-#### `crates/baro-tui`
-- Built on **`Ratatui`** + **`crossterm`** with differential cell rendering (fast over SSH and local terminals).
-- Responsive breakpoints: Full (`>= 100×30`), Compact (`80×24`), and Narrow Split (`< 70 cols`) for terminal split panes.
-- `inherit-terminal` default theme plus `baro-dark` / `baro-daylight` and **Ghostty `key = value` theme file import**.
-- Optional Kitty graphics / Sixel enhancement for high-DPI Pressure Ribbon rendering in supported terminals (such as Ghostty or Kitty), falling back automatically to crisp Unicode block characters.
+Target current supported OS releases first. Record the exact OS build, architecture, runtime dependencies and graphics path that passed. Verify older versions and additional architectures before advertising support. The [alpha target matrix](#native-regression-and-qualification) describes the first builds to qualify.
 
-#### `crates/baro-gui`
-- Built on standalone pure **`GPUI`** (`gpui` / `gpui_platform` `0.3.0`, Apache-2.0) primitives with zero browser/WebView runtime or third-party widget-kit dependency.
-- Native Metal (macOS), Vulkan (Linux), and DirectX 12 (Windows) rendering targeting a locked 120 fps. Defaults to `runtime-shaders` (`gpui_platform/runtime_shaders`) so Command Line Tools Macs compile Metal shaders cleanly without requiring full Xcode (`--no-default-features` remains available for AOT `.metallib` release packaging).
-- Implements the collapsible Hosts/Lenses rail, interactive time-scrubbing Pressure Ribbon, anti-jitter workload table with hover-freeze, detail inspector drawer, **`comfortable` vs. `compact` density**, inactive window dimming (with immediate background-peer alert wakeup), Ghostty theme import, and `Cmd/Ctrl+K` command palette in **M2a**, plus a global-hotkey **Quick-Glance floating layer**, native cross-platform **Menu Bar / System Tray integration** (`NSStatusItem` on macOS, `StatusNotifierItem` / D-Bus on Linux, `Shell_NotifyIcon` on Windows), and the **cross-platform translucent click-through Gaming HUD overlay** (Wayland `zwlr_layer_shell_v1` / X11 shape on Linux, `NSPanel` with `ignoresMouseEvents` on macOS, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` on Windows) in **M2b**.
+### Core and views
 
-#### `crates/barod` & Cross-Host Transport
-Like Rex, `baro` treats localhost and remote machines identically through a unified **`HostSource`** trait in `baro-core`, backed by `barod` (the always-on collector and history daemon):
-- **Always-on background capture (`--autostart`):** `baro` starts a missing local `barod` automatically on first launch (`--autostart`, default `true`), or runs persistently at boot via `baro server install`. `barod` maintains a continuous **15–60 minute `HistoryStore`** even when zero UI windows are open, so spikes are already recorded when you open the app.
-- **Ordered multi-endpoint resolution & Home-synced host registry:** `baro hosts add LABEL ENDPOINT... --icon NAME` stores your peer list on a designated home server so every device sees the same hosts, queues offline edits when away, lets local host definitions override home, and resolves endpoints in order (`unix://` skipped when absent on a host → Tailscale node → `ssh://` stdio).
-- **Zero-friction transports:**
-  - *Local Unix socket / named pipe:* Shared `barod` socket so multiple GUI and TUI instances reuse one collector.
-  - *SSH stdio (`barod --stdio`) & bootstrap:* Zero open ports or firewall changes; `baro server install ssh://HOST` deploys/enables `barod` remotely.
-  - *Tailscale / QUIC + mTLS mesh:* Built-in node lifecycle (`baro server tailscale on|pair|login` with QR pairing or `--auth-key-file`), roaming smoothly across laptop sleep/wake.
-- **Delta framing & zero-gap backfill:** Streams compact binary deltas (`postcard` / `rkyv`) at **~1–3 KB/s steady-state per peer at 1 Hz** (~600 KB–2 MB RAM per peer locally). Reconnecting clients send `RequestBackfill { since_ts }` so the Pressure Ribbon stays continuous across sleep/wake.
-- **Self-documenting RPC, NDJSON events & safety policy:** `barod` exposes dynamic schemas (`baro api`), line-flushed anomaly events (`pressure_entered`, `dataloader_starved`, `cpu_bound_stutter`, `oom_risk`, `throttle_started`), and an explicit **`baro server policy`** safety boundary where remote peer streams are **read-only telemetry by default** (`allow_remote_signals = false` unless explicitly opted in).
-- **Rex-style automatic updates, channels & rolling compatibility:** Supports three release channels (`stable`, `preview`, `snapshot`) and configurable client automation (`notify`, `download`, `install`) switchable via GUI Settings, Command Palette, `config.toml`, or CLI (`baro update`). Clients display a calm, non-modal update indicator when a verified build is ready for one-click restart and relaunch (Sparkle on macOS; Ed25519-signed atomic self-update on Linux and Windows). Idempotent `install.sh --channel ...` (Linux/macOS), `install.ps1` / WinGet (Windows), native packages, and `baro server update [ssh://HOST]` upgrade and auto-restart `barod` (`systemd` / `launchd`) while checkpointing and reloading the recent `HistoryStore` ring (`0o600`) for gapless Pressure Ribbons. Clients and peers negotiate protocol revision ranges (`min_protocol_version..=max_protocol_version`) on `Hello` so rolling updates never drop active streams.
+[Workload investigation and agent integration](ARCHITECTURE.md) defines the boundary between observed telemetry, derived evidence, optional session context and separately authorized actions. One shared Rust query layer serves people and software agents. Keep ordinary monitoring offline and independent of any provider.
 
-### CLI & Control Surface (Rex-Inspired Grammar)
+`SystemSnapshot` normalizes CPU, memory, GPU, storage, network, process and optional game-frame metrics. `HistoryStore` retains a bounded circular history for both live playback and time scrubbing. Aged client frames compact process records and mark partial history. The daemon and multi-host clients are sized for 900 frames by default (15 minutes at 1 Hz). The single-source TUI ring is sized for 300 frames.
+
+The core groups processes by available session tags and ancestry, using working directory as display context. Hysteresis and hover/selection freeze stabilize the attention table. Shared health evaluation identifies stalls, pressure, thermal throttling and suspected workload bottlenecks using available telemetry.
+
+The lens model uses a stable Default view, optional Auto adaptation, and editable presets/custom lenses with shared configuration. See [LENSES.md](LENSES.md). Lens selection should never change collector behavior or hide unavailable data behind fabricated metrics.
+
+### Collectors
+
+The collectors use native OS APIs without invoking subprocesses. Optional sensors and process metadata depend on hardware, drivers and permissions.
+
+- **Linux:** `/proc` and PSI for system/process accounting, DRM `fdinfo`, AMD-compatible sysfs/hwmon and dynamically loaded NVML for NVIDIA hardware. Linux game frame timing remains planned. The existing collector does not provide a general Intel GPU backend.
+- **macOS:** Mach CPU and memory counters, libproc process accounting (including physical footprint), IOKit GPU/storage data, IOReport and SMC for CPU/GPU power and temperatures, and HID sensor fallback. Metal game frame-timing collection remains planned.
+- **Windows:** Win32 and NT system/process calls, PDH for queue, disk and GPU counters, IP Helper for network, DXGI and optional NVML. PresentMon API 3.3+ collection is implemented through direct dynamic loading of `PresentMonAPI2.dll`; it needs an available service/library and an active game. Physical GPU and gaming verification remains outstanding.
+
+The shared frame schema currently contains frametime, GPU busy time, 1% low FPS and target name. Additional hardware readings (clock and bandwidth detail, explicit ANE or cluster metrics, GPU error counts and throttle reasons) require schema and collector work. The process schema carries PID, parent PID, name, command line, directory, session tag, CPU, RSS, VRAM and I/O rate. FD/socket inspection and cgroup/container or Windows Job Object grouping are future extensions.
+
+### Interactive terminal (TUI)
+
+The terminal uses Ratatui and crossterm with full, compact and narrow layouts, Unicode history charts, inherited colors by default, optional dark/daylight palettes and Ghostty-style theme import. The interface supports filtering, history scrubbing, host switching, workload details, digit shortcuts for visible lenses, a lens picker (`v`) and cycling (`V`). Kitty/Sixel raster enhancements were considered and are outside the current scope.
+
+### Desktop application (GUI)
+
+GPUI 0.3.0 provides native Metal on macOS, wgpu with a Vulkan preference and OpenGL fallback on Linux and Direct3D 11 on Windows. The default `runtime-shaders` feature supports building on Command Line Tools-only macOS installations. Xcode AOT Metal shader builds are checked separately. The native theme tracks OS appearance, with explicit dark/daylight overrides.
+
+The workspace includes the host/lens rail, pressure ribbon, workload table, inspector drawer, density selection, inactive-window dimming and command palette. There are platform-specific native tray/menu-bar indicators and a GPUI Quick-Glance popover. HUD implementation uses Wayland layer shell, X11 shape, macOS NSPanel or Windows layered windows, with an in-window fallback for unsupported detached overlays. Windows composition compatibility and real interactive behavior still require verification.
+
+Prefer hardware acceleration. [Microsoft WARP](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/directx-warp) runs Direct3D rendering on the CPU. It can help exercise compatibility in a VM if GPUI selects a suitable software adapter. Verify the actual device before claiming WARP coverage. A software run cannot establish hardware rendering cost, physical GPU counters or game frame timing. The monitored game can use a different graphics API from Baro.
+
+### Daemon and cross-host transport
+
+- `baro` and `baro-gui` start a missing local daemon by default. Local clients share a Unix socket on Unix platforms and loopback TCP on Windows. Use `--no-autostart` to opt out.
+- The local `hosts.json` registry supports an ordered list of Unix, TCP and SSH endpoints per host. Optional synchronization and offline conflict resolution are planned for Beta 1.
+- SSH stdio (`barod --stdio`) and direct TCP streaming are implemented. SSH may proxy to an existing daemon on Unix. The TCP transport can be used over an existing trusted network such as Tailscale. It currently lacks built-in transport encryption/authentication. Use a trusted private transport and avoid exposing the telemetry socket to untrusted networks. QUIC/mTLS and Tailscale lifecycle management are proposals, outside the existing transport implementation.
+- The wire protocol uses framed postcard messages, full snapshots followed by deltas, and chunked backfill. Reconnect history is limited to frames still available on the daemon. The current wire version is v3. Packet evidence requires matching daemon and client versions. Preserve the running history until the user chooses to restart.
+- The existing requests are Subscribe, RequestBackfill, Ping and restricted daemon Shutdown. Process signaling, remote policy configuration, dynamic RPC schemas and anomaly event streams are unimplemented.
+
+### Local daemon configuration
+
+The GUI, TUI and CLI share [local sampling and history settings](README.md#daemon-settings). Each interface can save or reset these values, compare them with the running daemon and explicitly restart it. Saving alone leaves the daemon, remote hosts and network listeners undisturbed. A restart clears the daemon’s in-memory history.
+
+Complete Alpha 1 with independent start, stop, status and recovery controls in each interface. Keep client polling and autostart preferences separate. Apply client preferences live. Show the actual history available to the client separately from the estimated daemon retention. A shorter client cache can exclude samples that the daemon still holds.
+
+### Remote daemon administration
+
+Today a host entry gives the viewing client a list of endpoints. The client can monitor a peer. Editing the entry or choosing a preferred lens changes local preferences only. A collector launched for one SSH session can disappear on disconnect. Determine whether the client has reached a persistent daemon before offering controls.
+
+**Alpha 1** covers local settings and target selection. The CLI rejects top-level monitoring options such as `-S` and `--peer` before management subcommands. For an explicit status probe, choose either `--socket` or `--tcp`. The interactive settings editors must keep a pending change bound to its original machine.
+
+**Alpha 2** lets an authorized user on one machine inspect, edit and reset a provisioned remote daemon and explicitly restart it. Each workflow must be available in the GUI, TUI and CLI. Document how to prepare the target and connect the first client using the alpha packages.
+
+1. The host owner grants or revokes access on the target. Monitoring is read-only by default. Check the authenticated caller, machine identity, permissions and supported operations on every request. Keep the existing unauthenticated TCP stream limited to telemetry.
+2. Show the target, active and saved values, sampling interval, history capacity and supported collection options. Validate changes on the target. Refuse stale edits and preserve drafts when another client saves first. Keep edits bound to the original machine through host switches and endpoint changes.
+3. Before a disruptive action, show the affected machine and likely history loss. Require confirmation, including an explicit noninteractive choice for scripts. Verify a restart can bring the daemon back. Reconnect to the same machine and confirm effective settings and fresh data.
+4. When the target is offline, keep cached history inspectable. Never queue changes for automatic replay. If a reply is lost, check the target state before trying again. Report unknown outcomes, revoked access and unsupported versions distinctly. Never redirect a failed remote action to the local host.
+
+**Beta 1** adds installation and updates from another machine over provisioned SSH access. Verify an absent daemon, upgrades and recovery in all three interfaces. Keep installation privileges separate from permission to edit recording settings. Separate process permissions are planned for 1.0.
+
+### Command line (CLI)
 
 ```text
-baro                              # Open TUI on localhost (--autostart barod if missing)
-baro gui                          # Open native 120 fps GPUI desktop app
-baro -S linux-ml                  # Open TUI focused directly on peer host linux-ml
-baro hosts [list|add|edit|remove|check]
-baro server [start|stop|status|update|install|uninstall|tailscale|policy|logs]
-baro update [check|apply|channel|automation] # Manage release channels and signed self-updates
-baro api [list|describe|call]     # Self-documenting server RPC introspection
-baro events [--json] [-S HOST]    # Line-buffered NDJSON anomaly & state stream
-baro actions [--json]             # Unified server + client action catalog
-baro -C <client> do <action>      # Drive a running GUI/TUI window programmatically
-baro config [check|reload]        # Declarative config.toml + Ghostty theme reload
+baro
+baro-gui
+baro -S linux-ml
+baro hosts list|add|remove|check
+baro server start|stop|status
+baro lenses --help
+baro history [--explain-auto | --peak | --from MS --to MS] [--json]
+baro --once --json
+barod --help
 ```
 
+Running `baro` without a subcommand opens the TUI. `baro --once --json` prints one snapshot and exits. All three clients edit local lenses, hosts and recording preferences. Use each binary's `--help` for the current commands. The [proposed CLI](ARCHITECTURE.md#proposed-cli-examples) sketches later session, incident, event and capacity queries. General remote control remains outside this query interface.
+
 ---
 
-## 2. Performance & Resource Footprint Budgets
+## 2. Performance and resource budgets
 
-A system monitor must never measurably perturb the workloads it observes:
+These are engineering targets. Measurements vary by platform, process count and GPU driver.
 
-| Metric | Target Budget | Notes |
+| Metric | Target | Status |
 | :--- | :--- | :--- |
-| **Collector CPU Overhead** | `< 0.5%` of 1 core at `1 Hz` | Default `1 Hz` tick; optional `5 Hz` / `10 Hz` burst rate in Gaming Lens |
-| **TUI Memory Footprint** | `< 15 MB` RSS | Includes 5-minute (`300`-frame) `HistoryStore` |
-| **GUI Memory Footprint** | `< 40 MB` RSS | Native GPUI + Vulkan/Metal/DX12 buffers, no browser engine (M2a baseline: `~100 MB` macOS Metal, `~200 MB` Linux Sway/Vulkan incl. GPU driver/wgpu buffers; profile & trim in M2b) |
-| **Peer Mesh Bandwidth** | `~1–3 KB/s` per peer | Delta-compressed binary snapshots at `1 Hz` |
-| **Peer Ring Memory** | `~600 KB` RAM per peer | Pre-warmed 5-minute history for `< 8 ms` instant host switch |
-| **TUI Startup to First Paint** | `< 30 ms` | Immediate first frame before optional sensor enrichment completes |
-| **GUI Startup to Window Paint** | `< 150 ms` | Cached font atlas and immediate initial snapshot render |
+| Collector CPU overhead | <0.5% of one core at 1 Hz | Measure under representative loads |
+| TUI memory footprint | <15 MB RSS | Validate with live history and several peers |
+| GUI memory footprint | <40 MB RSS | Ambient macOS tray mode has met the budget. Visible windows remain above it. |
+| Peer mesh bandwidth | ~1–3 KB/s per peer | Measure live process churn and backfill |
+| Peer ring memory | ~600 KB per peer for 5 minutes | Requires measurement. Aged frames are compacted on clients. |
+| Host switching | <8 ms | Requires end-to-end real-host measurement |
+| CLI snapshot and command cost | Establish a baseline | Measure elapsed time, peak memory and output size with no display or TTY |
+| TUI startup to first paint | <30 ms | Target |
+| GUI startup to first paint | <150 ms | Fedora Wayland exceeded this target with and without the tray. Repeat on each candidate. |
+| GUI animation frame rate | Up to 120 fps when the display supports it | Goal, requires measurement |
+
+For [#11](https://github.com/mattpjohnston/baro/issues/11) and [#13](https://github.com/mattpjohnston/baro/issues/13), compare the previous candidate with the changed build on the same hardware, driver, scale and fixture. Record time to first visible pixels and first populated readings separately. Measure input latency, CPU, GPU use and wakeups while visible, idle and hidden. Check growth after repeated investigations, host switches and tray reopens. Report Linux RSS, PSS and private memory, macOS RSS and physical footprint, and Windows working set and private bytes separately. The 40 MB RSS and 150 ms first-paint targets remain open.
+
+The profiling pass [#4](https://github.com/mattpjohnston/baro/issues/4) measured macOS active-window physical footprint falling from 152 MB to 110 MB and Linux Wayland/RADV RSS falling from 170.60 MB to 160.82 MB. It also reduced macOS drawable memory from 49 MB to 25 MB and cut binary sizes. This establishes a measured baseline for further work. The target remains open for active-window mode. Live daemon ring RSS was previously observed at about 141 MB after 45 minutes with over 550 processes, tracked in [#7](https://github.com/mattpjohnston/baro/issues/7).
 
 ---
 
-## 3. Phased Milestones & Verification Plan
+**Desktop effects budget.** Stop requesting animation frames when hidden, settled or motion is disabled. Allow at most one redraw per display refresh while an effect is active. Each gesture gets at most 350 ms after the final input to settle, including the final display refresh after the 300 ms Natural transition. A stationary pin must stay still when data arrives.
 
-### M0 — Workspace & Core Schema
-- Initialize Cargo workspace (`Cargo.toml` + crate stubs).
-- Define `SystemSnapshot`, `HistoryStore` ring buffer, workload tree grouper, hysteresis/attention state classifier, `HostSource` trait, and lens view-models in `baro-core`.
-- **Verification:** `cargo test -p baro-core` covering ring-buffer wraparound, time-scrubbing lookups, multi-process agent tree grouping, and hysteresis stability.
+For the visible 1 Hz demo, allow at most 0.5 percentage points of additional CPU on one core for the desktop changes, the same allowance as the collector target. Compare medians of three alternating 15-second settled runs at the same size and resolution. Record renderer, hardware and RSS. Qualify GPU cost separately with native tools on each OS before enabling any custom shader. Check hidden, reduced-motion and software-rendered sessions, including WARP if available.
 
-### M1 — Linux Collector + `Ratatui` TUI MVP
-- Implement Linux `/proc`, `/proc/pressure/*` (PSI), `hwmon`, AMD `sysfs` + DRM `fdinfo`, and dynamic `nvml-wrapper` collectors in `baro-collectors` behind `HostSource`.
-- Build `baro-tui` with the calm borderless theme, Ghostty-compatible theme file importer (`--theme-file`), responsive breakpoints, `Auto`, `Agents`, `ML & Compute`, and `Gaming` lenses, `Space` / `[` / `]` time-travel scrubbing, and generic multiplexer/terminal `session_tag` grouping.
-- **Verification (Live on Local Linux Box):** Run on the local **AMD Ryzen 7 5800X3D + Radeon RX 6800 / 6800 XT / 6900 XT** workstation under synthetic CPU, disk I/O, and GPU compute loads; confirm real PSI readings, AMD GPU VRAM/power/junction temps, per-process DRM attribution, and `< 0.5%` CPU / `< 15 MB` RSS overhead.
+### Desktop memory verification
 
-### M2a — Pure-`GPUI` Core Desktop App (Implemented)
-- Build `baro-gui` on pure `gpui` / `gpui_platform` (`0.3.0`) primitives with shared `baro-core` visual tokens (`Dark Instrument #121417`, `Daylight #F5F6F8`, Ghostty theme import), `comfortable`/`compact` density, inactive window dimming with immediate background-peer alert wakeup, collapsible left Hosts/Lenses rail, O(1) multi-host switching (`ActiveMut` disjoint slot swap), interactive drag-to-scrub 4-track Pressure Ribbon, subsystem utilization bars, hover-frozen Attention Workloads table, Detail Inspector drawer, and `Cmd/Ctrl+K` Command Palette.
-- **Verification Baseline:** Passes 3-OS CI (`cargo clippy` + `cargo test` on Linux, macOS, Windows), `./scripts/check` on Linux and Command Line Tools macOS (`runtime-shaders`), and live Wayland (Linux Sway/Vulkan) and Aqua/Metal (macOS) `--demo-multi-host` launches. Automated GPUI interactive/visual regression tests and live interactive Windows DX12 launch verification are explicitly tracked in **M2b** and **M4** below.
+For [#42](https://github.com/mattpjohnston/baro/issues/42), build the same revision with and without the change using `cargo build --release --workspace --locked`. Save the baseline `baro-gui` outside the build tree. Build the example on the updated revision and use it for both clients. Keep the host, driver, renderer and profile fixed. On Linux use Sway, jq, wtype and grim. The tray check also uses Waybar, dbus-daemon and busctl. The minimize check uses Labwc, wlr-randr and wlrctl. For the optional accessibility run install AT-SPI and the system Python GI bindings. Set `ATSPI_REGISTRY` if the registry executable lives outside `/usr/libexec`. Select the render node for the GPU under test.
 
-### M2b — Menu Bar / System Tray, Quick-Glance, Cross-Platform HUD Overlay & Automated GUI Verification
-Split into 4 sequential tracking issues in `mattpjohnston/baro`:
-- **M2b-1 (`#1`) — Automated GPUI interactive regression suite:** Enable `gpui` (`test-support`) in `baro-gui` dev-dependencies and add headless `VisualTestContext` E2E regression tests covering `BaroGuiView` drag-scrub and off-ribbon release, `< 960px` overlay inspector occlusion and mid-drag continuation, hover-freeze lock and empty-host unmount reset, Command Palette layout/keyboard/backdrop interaction, `< 760px` responsive rail collapse and Dark/Daylight/Density controls, and `CloseWindow` dispatch.
-- **M2b-2 (`#2`) — Cross-platform translucent Gaming HUD overlay (`Ctrl/Cmd+Shift+O`):** Secondary GPUI overlay view driven by shared telemetry state using `WindowKind::LayerShell` on Wayland (`zwlr_layer_shell_v1`) and floating transparent windows + OS click-through across Linux, macOS (`NSPanel`), and Windows (degrading gracefully when unsupported).
-- **M2b-3 (`#3`) — Native Menu Bar / System Tray indicator & Quick-Glance popover:** `NSStatusItem` (macOS), `StatusNotifierItem` over D-Bus (Linux with clean headless/no-watcher fallback), and `Shell_NotifyIcon` (Windows) with ambient peer status dot, left-click Quick-Glance GPUI popover, and context-menu actions (`Open Baro`, `Toggle HUD Overlay`, `Switch Host`, `Quit`).
-- **M2b-4 (`#4`) — Memory & GPU buffer profiling pass:** Profile and trim GUI memory footprint from the M2a baseline (`~110 MB` macOS Metal, `~178 MB` Linux Sway/Vulkan) across font atlas loading, surface buffers, snapshot storage, and idle frame throttling toward the `< 40 MB` budget.
-- **Verification:** Launch natively on Wayland/X11 and macOS Metal, verifying tray icon status shifts on host pressure, Quick-Glance popover switching, click-through overlay toggle, full GPUI interactive/visual test suite green, and profiled RSS/shader footprint.
+```sh
+cargo build --release --locked -p barod --example profile_history
+export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+scripts/profile-gui-wayland /path/to/baseline/baro-gui target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --tray target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --minimize /path/to/baseline/baro-gui target/release/baro-gui
+RUNS=1 scripts/profile-gui-wayland --accessibility target/release/baro-gui
+```
 
-### M3 — macOS Collector (Full Lens Parity)
-- Implement sudoless `IOReport` (`AppleCLPC`) + `SMC` + `IOKit` + `vm_statistics64` + `libproc` + `IOAccelerator` `AppUsage` collectors on macOS powering **Agents**, **ML & Compute** (Metal GPU + ANE + Unified Memory), and **Gaming** (opt-in Metal frame pacing without triggering Screen Recording permissions).
-- **Verification:** Test on Apple Silicon MacBook running 10–15 concurrent coding agent trees, MLX/Metal compute workloads, and Metal gaming; verify zero `sudo` or Screen Recording prompts, accurate `phys_footprint` sums, all 4 lenses working identically, and Metal GPUI + `NSPanel` HUD rendering.
+The first command after setup alternates the two builds five times without a tray. Each launch gets a fresh isolated daemon with 900 samples of 512 simulated processes. For daemon changes, build the example on both sides with the same fixture source, save each `examples/profile_history` next to its corresponding client and pass `--paired`. Record the daemon’s initial RSS and high-water mark through the visible sample separately from the window process. Their peaks can occur at different times. Check the screenshots for 14m 59s of history, the selected four-process workload and the comparison. Discard incomplete runs. Record the median and range by build and state. Startup samples the first mapped window. Visible measurements follow five seconds of settling and 15 seconds of idle CPU sampling. Use the saved `.smaps` files to attribute RSS. Report GPU memory separately and count each DRM client ID once.
 
-### M4 — Windows Collector, Linux Frame-Pacing Provider, Live Windows DX12 GUI & Cross-Host Mesh (`barod`)
-- Implement Windows Win32/Job Object/PDH + DXGI/`nvml-wrapper` + `PresentMonAPI2` FFI collector covering all 4 lenses (`Auto`, `Agents`, `ML & Compute`, `Gaming`), plus the opt-in Linux Vulkan/OpenGL present-timing provider (`baro-frame-layer` / MangoHud-compatible shm stream) for live Gaming `FrameMetrics` parity on Linux.
-- Implement `barod` delta streaming + `RequestBackfill` over SSH stdio (`barod --stdio`) and Tailscale/QUIC, wiring live peer background streams into the GUI left rail and TUI host switcher.
-- **Verification:** Run **live interactive Windows DirectX 12 verification** of `baro-gui` on Windows during active DirectX/Vulkan gaming workloads (first-paint window creation, drag-to-scrub Pressure Ribbon, `Shell_NotifyIcon` tray + Quick-Glance popover, `WS_EX_TRANSPARENT | WS_EX_TOPMOST` click-through HUD overlay, real DX12 RSS), test live Vulkan/Steam frame pacing on Linux, and stream `linux-ml` + `win-gaming` + `mbp-m4` simultaneously into any host UI confirming `< 8 ms` instant host switching and zero-gap reconnect backfill.
+**Final comparison with `466e61b`.** Five alternating pairs used the same updated fixture on Fedora 44, Radeon RX 6800 XT, RADV and headless Sway at 1280 × 800. Values are medians with ranges. The terminal ran in a 116 × 40 PTY. The GUI memory comparison ran without a tray. The host was shared, so treat small differences cautiously.
 
-### M5 — Rex-Style Automatic Updates, Channels & Packaging
-- Publish signed multi-channel builds (`stable`, `preview`, `snapshot`) with Ed25519 manifest verification and SHA-256 checksums across Linux, macOS, and Windows.
-- Implement client update automation (`notify` | `download` | `install`), channel switching (`client.update.set_channel` / `client.update.set_automation` / `baro update`), calm non-modal in-app update badge + one-click relaunch (Sparkle on macOS, atomic binary swap on Linux/Windows).
-- Add protocol revision range negotiation (`min..=max`) on `Hello`, `HistoryStore` checkpoint/reload across `barod` upgrade restarts (`0o600`), idempotent `install.sh` / `install.ps1` installers, native package recipes, and `baro server update [ssh://HOST]`.
-- **Verification:** Run an end-to-end signed staging update across channels (`snapshot` -> `preview` -> `stable`), verify a newer client streaming cleanly from an older `barod` peer during a rolling upgrade, and confirm daemon upgrade restart preserves continuous Pressure Ribbon history.
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| First mapped window RSS, MiB | 97.3 (93.7–107.7) | 90.4 (86.9–91.3) |
+| Settled visible RSS, MiB | 139.2 (139.1–146.9) | 98.4 (98.2–98.6) |
+| Visible anonymous memory, MiB | 69.1 (69.1–70.5) | 28.9 (28.9–28.9) |
+| Graphics and LLVM mappings, MiB | 48.2 (48.1–54.5) | 48.1 (48.1–48.2) |
+| Executable mappings, MiB | 18.4 (18.3–18.6) | 17.7 (17.7–18.1) |
+| Resident VRAM, MiB (separate from RSS) | 58.2 (58.2–58.2) | 58.2 (58.2–58.2) |
+| Inspector RSS, MiB | 140.2 (140.0–147.9) | 99.4 (99.2–99.8) |
+| History comparison RSS, MiB | 140.5 (140.2–148.0) | 99.6 (99.5–100.0) |
+| Idle CPU, % of one core | 0.40 (0.27–0.47) | 0.40 (0.33–0.47) |
+| TUI RSS, MiB | 50.8 (50.7–50.8) | 11.1 (11.0–11.1) |
+
+Both CLI builds returned identical JSON for the history listing and peak comparison. Both read live processes and resource counters without a display. With the tray enabled, median first paint across five pairs was 187 ms (184–262) before and 184 ms (179–188) after. The ranges overlap and the 150 ms target remains open.
+
+In a separate Sway run with the tray and AT-SPI enabled, the updated window used 108.8 MiB inactive and 108.8 MiB on a hidden workspace. Four quick reopens used 109.0–109.2 MiB. The fifth close settled at 90.2 MiB with no DRM client, then returned to 101.9 MiB when reopened. The same 21 accessibility entries were present initially, after reopening at normal scale and after dismissing Settings. Quick-Glance opened at 2× scale.
+
+In one Labwc pair, minimized and restored RSS were both 147.9 MiB before and 100.4 MiB after. Minimizing keeps the window allocated.
+
+**History compaction.** On Fedora with RADV at 1280 × 800 and comfortable density, packing the retained process rows reduced median visible RSS from 138.9 MiB (138.5–146.4) to 98.4 MiB (98.2–98.8). Anonymous memory fell from 69.1 to 28.8 MiB. Median idle CPU stayed at 0.4% of one core. Graphics and LLVM mappings accounted for about 48 MiB of RSS in both builds. The 40 MB target applies to the whole process. Graphics mappings alone exceed that on this driver, even before counting the executable and heap. Shared pages count towards RSS.
+
+**History transfer.** The daemon now shares snapshots while it encodes a new client's history. Previously each connection copied every process row. In five alternating desktop pairs on Fedora, median daemon peak RSS through the visible sample fell from 98.2 MiB (98.1–98.3) to 50.6 MiB (50.5–50.7). Median visible GUI RSS stayed at 98.5 MiB and median idle CPU stayed at 0.47% of one core. The daemon savings do not count towards the GUI budget.
+
+**Linux tray startup.** Registration runs in the background. Until a tray is available, closing the last window exits Baro. The Wayland tray check suspends its private Waybar process for a final launch and checks that the window can open and close while registration is pending. On Fedora, ten launches per build with a responsive panel took 186 ms at the median before this change and 182 ms after it. The startup budget remains open.
+
+**Tray behavior on Wayland.** After the last window closes, Baro keeps the display connection for three seconds for quick reopens. It then disconnects while the tray and history stay live. An inherited `WAYLAND_SOCKET` can only be used once, so Baro keeps that connection. The next window may take longer to open when Baro must reconnect.
+
+Across five alternating runs per build with the same packed history, settled tray RSS fell from 101.8 MiB (101.1–110.1) to 89.4 MiB (88.4–91.2). Before the change the driver reported 28.9 MiB of median resident VRAM per client. After disconnect Baro held no DRM client. Shared libraries including LLVM remained mapped.
+
+**Renderer experiment.** GPUI 0.3.0 initializes OpenGL alongside Vulkan on Linux. [GPUI #452](https://github.com/zed-industries/gpui/pull/452) tries Vulkan first and checks whether another backend could take priority. We applied only its renderer changes to a disposable copy of 0.3.0. Across five alternating launches per build on Fedora with the tray disabled, median RSS after three seconds fell from 98.6 MiB (98.4–106.2) to 79.1 MiB (78.7–79.3). LLVM still occupied 24.3 MiB. OpenGL fallback, software rendering and explicit device selection all produced usable windows.
+
+Baro keeps the published renderer. A [temporary Wayland keyboard fix](vendor/gpui_platform_linux/PATCH.md) handles modifier events before the keymap arrives. Recheck the next stable GPUI release containing #452. Repeat the full idle sample and verify hybrid GPU selection, recovery, X11, Wayland and software fallback before adopting it. Keep release builds free of experimental renderer patches and driver overrides.
+
+Measure launch to the first presented frame with Baro content separately from window mapping and history loading. On a private Sway output, capture the blank desktop before launch and use the compositor timestamp of the first frame with both the daylight background and text. Verify that the timestamps share the launch clock. Include the tray command in both quick and post-disconnect reopen measurements. Recheck on physical displays before judging the startup budget.
+
+**Accessibility.** Run `--accessibility` separately from the memory comparison. It enables AT-SPI on a private bus and exercises the full tray sequence. The script relaunches Baro with two virtual keyboards on the same seat to cover early Wayland modifier events. It checks control names at launch and after reconnect. It follows focus through both daemon settings fields, checks a draft edit, then opens About through Search and verifies that Escape restores focus. Check the saved transcripts against spoken feedback, visible focus and interaction on each supported desktop in [#21](https://github.com/mattpjohnston/baro/issues/21).
+
+**Apple Silicon sampling.** Build the same example on macOS and run this from the workspace root. On Linux use the Wayland script above so the isolated runtime directory contains a compositor socket.
+
+```sh
+(
+    set -eu
+    runtime=$(mktemp -d /tmp/baro-profile.XXXXXXXX)
+    export HOME="$runtime" XDG_RUNTIME_DIR="$runtime"
+    export XDG_CONFIG_HOME="$runtime/config" XDG_CACHE_HOME="$runtime/cache"
+    export BARO_GUI_PREFS_PATH="$runtime/gui" BARO_HOSTS_PATH="$runtime/hosts" BARO_LENSES_PATH="$runtime/lenses"
+    target/release/examples/profile_history "$runtime/baro/barod.sock" &
+    daemon=$!
+    cleanup() {
+        kill "$daemon" 2>/dev/null || true
+        wait "$daemon" 2>/dev/null || true
+        rm -rf -- "$runtime"
+    }
+    trap cleanup EXIT
+    for i in $(seq 1 100); do
+        test -S "$runtime/baro/barod.sock" && break
+        sleep .05
+    done
+    test -S "$runtime/baro/barod.sock"
+    scripts/profile-gui-mem --bin target/release/baro-gui --runs 5 --warmup 6 \
+        --json-out results.json -- --no-autostart --no-tray --density comfortable --theme daylight
+)
+```
+
+On Linux compare total RSS with `smaps_rollup`. Driver mappings are estimates and include shared pages. On Apple Silicon, five launches measured median RSS of 107.3 MiB (95.4–108.0) and median physical footprint of 107 MiB (65–108). Report these separately. Repeat with a fixed window size for comparisons between builds.
+
+For [candidate qualification](https://github.com/mattpjohnston/baro/issues/23), repeat with the downloaded executable. Check four quick reopens and a fifth after the grace period, then Quick-Glance, Enter to open the main window, and Quit from the tray. Compare `tray-5`, `tray-settled` and `reopened-5` against their DRM records. Check the selected workload and live readings after restore. Labwc exercises minimize and restore separately from Sway's hidden workspace. Verify first paint, keyboard focus and screen reader behavior on each supported desktop.
+
+## 3. Release roadmap
+
+**[Alpha 1](https://github.com/mattpjohnston/baro/milestone/5) outcome.** A new user should be able to find a stall, identify the affected work and explain the evidence from the desktop, terminal or CLI. Each interface should let them configure monitoring and recover from an interruption.
+
+The [milestones](https://github.com/mattpjohnston/baro/milestones) group product work. Candidate tags identify individual builds. The fourth unpublished candidate (`v0.1.0-alpha.4`, `1409bbf`) passed scoped checks on Linux, macOS and Windows. Those results apply only to those downloads. The sequence below is the local plan. Publication requires a separate decision.
+
+The existing foundation includes the Rust workspace, telemetry and history protocol, native collectors, terminal layouts, CLI snapshot and management commands, and desktop monitoring with tray and HUD. The earlier component milestones established these capabilities. The desktop and Windows collector work tracked by [#1](https://github.com/mattpjohnston/baro/issues/1) through [#5](https://github.com/mattpjohnston/baro/issues/5) has landed. See the platform notes above for limitations.
+
+### Investigation work in order
+
+| Order | Work | Evidence to move forward |
+| --- | --- | --- |
+| 1 | Local continuity · [#39](https://github.com/mattpjohnston/baro/issues/39), [#40](https://github.com/mattpjohnston/baro/issues/40), [#41](https://github.com/mattpjohnston/baro/issues/41), [#27](https://github.com/mattpjohnston/baro/issues/27) | Follow the [training example](README.md#investigate-a-stall) through refresh, host changes, disconnection and recovery. Check the source, exact pair, workload and missing evidence across all three interfaces. Keep the baseline period when one was selected automatically. Verify sustained network evidence and recovery separately. |
+| 2 | [Native workspace and settings](DESIGN.md#a-desktop-gui-gpui-native-window) | Reach the workload and investigation action in both short windows and a 58 × 24 split. Preserve [stable targets](DESIGN.md#visual-stability), focus and scroll position. Continue from Quick-Glance. |
+| 3 | [Portable evidence and offline replay](#portable-evidence-and-offline-replay) · [#44](https://github.com/mattpjohnston/baro/issues/44), [#45](https://github.com/mattpjohnston/baro/issues/45) | Reopen a redacted investigation in another client on a different machine. Establish the query and report format before event subscriptions or task annotations. |
+| 4 | Performance and accessibility | Repeat the [resource measurements](#2-performance-and-resource-budgets) and native interaction checks below. Keep [#21](https://github.com/mattpjohnston/baro/issues/21), [#42](https://github.com/mattpjohnston/baro/issues/42) and [#43](https://github.com/mattpjohnston/baro/issues/43) as regression references. Revisit custom shaders only for a demonstrated interaction problem within the [effects budget](#2-performance-and-resource-budgets). |
+| 5 | Candidate qualification · [#28](https://github.com/mattpjohnston/baro/issues/28), [#22](https://github.com/mattpjohnston/baro/issues/22), [#23](https://github.com/mattpjohnston/baro/issues/23), [#8](https://github.com/mattpjohnston/baro/issues/8) | Verify the exact packages, reconcile installation instructions with supported platforms and publish only after approval. |
+
+**Restart decision remains open.** Today the running clients keep investigation state per host while samples remain available. The daemon can continue recording after a client closes. Before persisting anything, decide between a fresh start and an opt-in local bookmark. Define retention, deletion and privacy first. A bookmark would need to revalidate the host, recording, exact timestamps and workload. If evidence has gone, explain the gap and offer an explicit return to live data. Export must work independently of that decision.
+
+### Portable evidence and offline replay
+
+Planned work in `baro-core` will give all three clients a versioned, read-only investigation. Include host and recording identity, source (including simulation), sample times, workload, units, coverage gaps, cadence and collector capabilities. Save the actual baseline selection, period and rationale, the observed deltas and the limits on attribution. An explicit CLI timestamp pair today identifies the samples alone. A report must also preserve why they were chosen.
+
+Preview redaction before writing. Use report-local identifiers and omit absolute paths, command lines, private identifiers and sensitive labels by default. Treat raw history JSON as private. Test export and reopening with the same incident across the GUI, TUI and CLI without a daemon, account, network or model. Keep replay offline and read-only. Identify partial evidence, leave gaps unfilled and reject corrupt or incompatible reports with a useful error. Preserve existing CLI contracts.
+
+### Native regression and qualification
+
+Use a clean machine without Paper Mono installed. Check the embedded readings, licence, alignment and clipping at native scales and in both densities. Run the same investigation by keyboard and pointer. Verify menus, shortcuts, cancellation, focus restoration, assistive technology, contrast, reduced motion, first use, About and Quick-Glance. Track the [memory comparison](#desktop-memory-verification) and [motion study](test/experiments/motion/README.md) alongside the results.
+
+During native checks, save and reset [recording preferences](#local-daemon-configuration) in each client and verify the active and saved values in the others. Confirm restart and prove the selected remote peer stayed unchanged ([#19](https://github.com/mattpjohnston/baro/issues/19), [#29](https://github.com/mattpjohnston/baro/issues/29)). Exercise lens and host editing ([#10](https://github.com/mattpjohnston/baro/issues/10), [#20](https://github.com/mattpjohnston/baro/issues/20)), Auto explanations, conflict recovery, undo versus cancellation, connection probes, preferences and CLI replay. Retain the [approved desktop study](DESIGN.md#a-desktop-gui-gpui-native-window) and [shader comparison](INTERACTION_STUDY.md#cursor-rendering-experiment) as references.
+
+**Qualify the actual downloads.** Recheck dependency decisions and record deferrals before tagging. Build the tagged revision on native runners and prepare a draft release. Include the desktop app, `baro`, matching `barod`, launchers, icons, license texts, notices, checksums, release notes and first-use, upgrade and removal instructions. Test those exact downloads on clean systems [#23](https://github.com/mattpjohnston/baro/issues/23). Restore the Windows baseline for the full [#8](https://github.com/mattpjohnston/baro/issues/8) checks. Record the digest, OS, architecture, version and results for each interface. Repeat affected checks for any rebuilt artifact. Advertise only combinations that passed.
+
+| Target | First download | Clean-machine check |
+| --- | --- | --- |
+| Linux x86-64 GNU | `.tar.gz` | Verify desktop entry, runtime libraries, terminal use and headless commands |
+| macOS Apple Silicon | `.app` in a DMG with terminal tools | Verify Finder launch, tool discovery and daemon startup outside a developer shell |
+| Windows 11 x64 MSVC | Portable ZIP | Launch from Explorer, use Windows Terminal and run scripts without a global install |
+
+Check the oldest advertised Linux runtime per executable. The fourth candidate referenced glibc symbols up to 2.34 in `barod`, 2.39 in `baro` and 2.43 in `baro-gui`. Verify launch and operation on the claimed minimum. On macOS, Gatekeeper rejected the ad hoc app during assessment. Test a quarantined download before promising a normal Finder launch.
+
+Restore the Windows disk, firmware variables and TPM together. The fourth candidate’s VM left WARP use and the rendering adapter unconfirmed. Keep physical GPU qualification separate. Record the hypervisor, display driver, adapter and Direct3D feature level where available. Check first paint, tray, Quick-Glance, focus, HUD click-through and composition. Verify the in-window fallback when detached overlays are unavailable. Document any gaps. A failed desktop launch blocks Windows qualification even if the TUI and CLI pass.
+
+### Alpha 1 acceptance checks
+
+| Interface | Evidence required for each advertised package |
+| --- | --- |
+| Desktop GUI | Launch without a shell, inspect history and workload details, open Settings, preview and save a lens, manage a host, verify persistence and recover from an unavailable daemon. Exercise pointer and keyboard access. Verify that closing Settings returns focus and that reduced motion preserves the selected time and readings. |
+| Interactive TUI | Use keyboard-only help, settings, host and lens editors. Scrub history, resize to a 58-column split, cancel and save edits, then quit with the terminal restored. |
+| Scriptable CLI | Run without a display or TTY. Parse snapshot and settings output, inspect a recorded spike, change a preference, inspect hosts and daemon status, check versions, and verify stderr and exit status on invalid input. |
+| Shared outcome | Make an edit in each interface and observe it from the others without relaunching. Edit and reset local daemon settings, check one-run overrides and verify sampling and retention after an explicit restart. Test invalid edits and active-lens fallback. With a full daemon history larger than the client cache, retrieve older samples or explain the local limit without reporting them as expired. Compare a known spike at the same host and timestamp across all three interfaces, including health, units, workload identity and partial or expired history. Test startup, stop, recovery, permissions, privacy defaults, manual upgrade and removal. |
+
+A shared workflow is complete when each applicable path has evidence. The desktop tray, terminal resize behavior and shell pipelines have distinct checks. Missing specialized game telemetry, full mesh qualification and automatic updates can follow alpha 1. State those limitations in the release notes.
+
+### Later releases
+
+| Release | Outcome and verification |
+| --- | --- |
+| [v0.1.0-alpha.2](https://github.com/mattpjohnston/baro/milestone/6) | **Understand and manage several machines.** Compare hosts [#34](https://github.com/mattpjohnston/baro/issues/34), diagnose failures [#33](https://github.com/mattpjohnston/baro/issues/33) and transfer settings [#32](https://github.com/mattpjohnston/baro/issues/32). Verify access grants [#30](https://github.com/mattpjohnston/baro/issues/30) and [remote configuration](#remote-daemon-administration) [#31](https://github.com/mattpjohnston/baro/issues/31). Test real peer connections [#7](https://github.com/mattpjohnston/baro/issues/7), GUI memory [#11](https://github.com/mattpjohnston/baro/issues/11), resource costs [#13](https://github.com/mattpjohnston/baro/issues/13) and sustained recovery [#24](https://github.com/mattpjohnston/baro/issues/24), including the Windows VM. Extend the investigation query with optional session filters and scoped events [#44](https://github.com/mattpjohnston/baro/issues/44), then add optional task markers [#45](https://github.com/mattpjohnston/baro/issues/45). |
+| [v0.1.0-beta.1](https://github.com/mattpjohnston/baro/milestone/7) | **Use Baro across devices.** Add optional settings sync [#35](https://github.com/mattpjohnston/baro/issues/35) and per-host alerts [#36](https://github.com/mattpjohnston/baro/issues/36). Verify native installers, signing and remote updates [#17](https://github.com/mattpjohnston/baro/issues/17). Test Linux [#6](https://github.com/mattpjohnston/baro/issues/6) and macOS [#12](https://github.com/mattpjohnston/baro/issues/12) game timing, then qualify physical Windows graphics, PresentMon and discrete GPU telemetry [#25](https://github.com/mattpjohnston/baro/issues/25). Verify provider-independent session attribution [#46](https://github.com/mattpjohnston/baro/issues/46), capacity advice and an optional read-only MCP adapter [#47](https://github.com/mattpjohnston/baro/issues/47). |
+| [v0.1.0-beta.2](https://github.com/mattpjohnston/baro/milestone/10) | **Compare repeated work.** Record and replay matched runs, trace delegated work across hosts and compare headroom [#48](https://github.com/mattpjohnston/baro/issues/48). Include a noisy result, a missing worker and a stale peer. |
+| [v0.1.0](https://github.com/mattpjohnston/baro/milestone/8) | **Stable distribution.** Verify signed releases [#14](https://github.com/mattpjohnston/baro/issues/14), user-controlled updates [#15](https://github.com/mattpjohnston/baro/issues/15), protocol compatibility and history across restarts [#16](https://github.com/mattpjohnston/baro/issues/16), and staged rollback [#18](https://github.com/mattpjohnston/baro/issues/18). Qualify the same Windows build in a clean VM and on physical hardware. |
+| [v1.0.0](https://github.com/mattpjohnston/baro/milestone/9) | **Process management and long-term support.** Add optional local and remote process controls [#37](https://github.com/mattpjohnston/baro/issues/37). Validate accessibility, reliability, migrations and support commitments [#26](https://github.com/mattpjohnston/baro/issues/26). |
+
+### How the workflows fit together
+
+- **Alpha 2.** A user moving to another computer can export a versioned backup, review conflicts and restore selected settings without copying credentials or grants. From the fleet overview, find a pressured or stale host, open its timeline and inspect collector failures, missing permissions or recent Baro logs. Bound and redact remote reports. A slow peer must leave the other rows usable.
+- **Beta 1 workloads.** Inspect a standalone service and two builds in the same checkout. Keep the service independently visible and count its usage once, even if both builds use it. Explain any session links for the builds. Test an explicit tag, an external session identifier, confirmed absence and unavailable metadata. A terminal, IDE or agent can consume the [shared contract](ARCHITECTURE.md#session-associations) independently. Provider-specific shortcuts and status displays remain optional experiments.
+- **Beta 1 settings and alerts.** Reuse the portable settings format for opt-in sync. Reconcile offline edits and deletions, keep machine-specific overrides local and allow devices to leave. Sync never transfers administrative rights or queues remote commands. Persist per-host pressure, temperature, memory and connectivity rules independently of the current lens. Document where rules run and which alerts remain available with the clients closed.
+- **Beta 2.** A user or orchestrator can compare two builds and inspect where the time and memory went. Show measurement error, partial attribution and differences between hosts. Leave placement and concurrency decisions to the caller.
+- **1.0.** With separate permission, review a live process and confirm a stop request. Recheck machine and process identity at execution, including PID reuse. Refuse stale, historical or disconnected targets. Verify with disposable processes and check that unrelated processes stay running.
+
+Review the [GUI, TUI and CLI workflows](DESIGN.md#three-first-class-interfaces) for each release. Compare the same hosts, permissions and data across all three.
+
+### Ecosystem boundaries
+
+Baro records machine and workload evidence. A workload can stand alone. Optional connections can align events by time and share provenance, permissions and report versions. Pace owns allowance accounting. CPU or GPU usage cannot establish token costs. OAP owns execution and approvals. Cede owns admission and enforcement. Latis retains its own analysis and revision identity. Use labelled public fixtures for website examples and keep private telemetry local. No shared account, storage service or provider integration is required.
+
+### Distribution and upgrade design
+
+For the beta, evaluate RPM, DEB and AppImage, Homebrew Cask and WinGet. Provide repeatable `install.sh` and `install.ps1` installers. Test service integration with systemd, launchd and Windows services, including local and SSH daemon installation and updates from the GUI, TUI and CLI.
+
+For stable distribution, verify Ed25519 manifests and SHA-256 artifact digests before installation. Evaluate Sparkle on macOS and atomic replacement on Linux and Windows. Recheck remote permissions and supported operations after reconnecting to a different daemon version. Test compatible `Hello` protocol ranges, private history checkpoints (0600 on Unix) and a rolling upgrade with an older daemon. Exercise the snapshot → preview → stable path in staging from the GUI, TUI and CLI. Include a remote daemon update, interrupted transfer and rollback. Confirm the administering machine and unrelated peers stay unchanged.
+
+### Ideas outside the committed release scope
+
+Optional explanations and permissioned actions [#49](https://github.com/mattpjohnston/baro/issues/49) have no assigned release. First establish reproducible incident evidence, consent, provider choice and offline alternatives. Automation needs its own authorization and audit design.
+
+Consider deeper hardware telemetry (clusters, accelerator data and broader GPU coverage), deeper workload and process inspection, richer terminal chart rendering (Kitty/Sixel) and native OS-wide shortcuts. Evaluate on-demand higher sampling frequency for frame-sensitive monitoring if achievable inside the collector budget.
 
 ---
 
-## 4. Key Technical Risks & Mitigations
+## 4. Technical risks and mitigations
 
-| Risk | Impact | Mitigation |
-| :--- | :--- | :--- |
-| **`GPUI` pre-1.0 API churn & shader builds** | Upstream `gpui` / `gpui_platform` breaking changes during active development, and CLT-only Macs lacking Xcode's `xcrun metal` compiler | Pin exact crate revisions (`0.3.0`) in `Cargo.lock` / workspace deps, keep UI helpers on pure `gpui` primitives behind view-model structs in `baro-core` and `baro-gui/src/state.rs`, and default to `runtime-shaders` (`--no-default-features` disables it for Xcode AOT `.metallib` builds). |
-| **macOS private `IOReport` / `IOAccelerator` shifts & TCC prompts** | OS updates can rename channels, while capture APIs trigger Screen Recording prompts | Resolve `IOReport` and `IOAccelerator` symbols dynamically with defensive bounds checks; avoid `CGDisplayStream` by default in favor of zero-TCC `IOAccelerator` `AppUsage` + `IOReport` / Metal diagnostics, falling back cleanly to public `mach` and `IOKit`. |
-| **Linux & Windows external frame-pacing provider availability** | Games launched without `baro-frame-layer` on Linux or `PresentMonService` on Windows lack external present events | Dynamically probe `PresentMonAPI2Loader.dll` (falling back to DXGI/`D3DKMT` + `nvml-wrapper` on Windows) and the opt-in Linux present-timing shm/pipe (falling back to DRM `fdinfo` + calm `"Waiting for active frame stream"` status row when absent). |
-| **Click-through overlay differences across compositors** | Wayland compositors without `zwlr_layer_shell_v1` restrict positioning and click-through input masks | Detect compositor capability at runtime: use layer-shell empty input region on Wayland (`zwlr_layer_shell_v1`), XShape + `_NET_WM_STATE_ABOVE` on X11, `NSPanel` (`ignoresMouseEvents`) on macOS, and `WS_EX_TRANSPARENT \| WS_EX_TOPMOST` on Windows, falling back to non-activating floating mode when compositors disallow click-through. |
-| **Multi-platform build dependencies** | Compiling OS-specific FFI (`IOReport`, `PresentMon`, `drm`, `wayland-client`) breaking cross-platform builds | Strictly gate each backend module with `#[cfg(target_os = "...")]` and zero compile-time C SDK links for optional vendor libraries (always dynamic `libloading`). |
-| **Self-update security, locked Windows binaries & version skew** | Compromised artifacts, Windows refusing in-place overwrite of running `.exe`, or mismatched client/daemon versions dropping peer streams | Enforce Ed25519 signature + SHA-256 verification before staging; use Sparkle on macOS and rename-swap with `.old` cleanup on Windows; negotiate compatible protocol revision ranges (`min..=max`) on `Hello` during rolling upgrades. |
-| **Linux desktops without an active `StatusNotifierItem` tray host** | Minimal Wayland compositors (`sway`, `hyprland`, bare `labwc`) may omit `org.kde.StatusNotifierWatcher` on D-Bus | Probe `StatusNotifierWatcher` dynamically on startup and degrade cleanly to normal window + global-hotkey Quick-Glance mode without failing launch or spamming logs. |
+| Risk | Mitigation |
+| :--- | :--- |
+| GPUI pre-1.0 API churn and shader builds | Lock dependency versions and keep platform behavior isolated. Verify Metal runtime/AOT shader builds separately. |
+| macOS private IOReport/IOAccelerator changes | Resolve optional APIs dynamically, guard failures and preserve public Mach/IOKit fallback. Evaluate Metal timing independently of Screen Recording APIs. |
+| Game frame metrics unavailable or stale | Treat external providers as optional and check freshness and target identity. Show a waiting state when unavailable. |
+| Compositor limitations | Use supported native click-through mechanisms and retain an in-window HUD fallback. Verify real interactive behavior per platform. |
+| OS-specific builds | Keep native FFI scoped to the corresponding OS backend, load optional vendor libraries dynamically, and pair native CI with the VM and hardware checks for each release. |
+| Peer transport and history | Use trusted transports, ensure bounded retention and investigate resource use under real-world process churn. Report gaps and avoid asserting complete history after expiry or incompatible versions. |
+| Self-update security and version skew | Verify artifact integrity and signatures before staging, preserve recoverability across interrupted updates and test rolling compatibility. |
+| Missing native tray host | Probe support at runtime and preserve a normal window interface when no system tray is available. |

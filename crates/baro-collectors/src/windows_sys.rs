@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{self, MaybeUninit};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,8 @@ use windows::Wdk::System::Threading::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, FILETIME, HANDLE,
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+    HANDLE_FLAG_INHERIT, HANDLE_FLAGS, NTSTATUS, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INFO_LENGTH_MISMATCH, SetHandleInformation, UNICODE_STRING,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
@@ -31,6 +33,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Environment::GetCommandLineW;
@@ -166,16 +169,11 @@ pub(crate) struct WindowsMemRaw {
     pub pagefile_used: u64,
 }
 
-/// Raw physical NIC counters keyed by stable Windows `NET_LUID` (`InterfaceLuid.Value`).
-#[derive(Debug, Clone, Copy)]
+/// Raw physical NIC counters keyed by stable Windows `NET_LUID`.
+#[derive(Debug, Clone)]
 pub(crate) struct WindowsNetIfaceRaw {
     pub luid: u64,
-    pub recv_bytes: u64,
-    pub send_bytes: u64,
-    pub recv_errs: u64,
-    pub send_errs: u64,
-    pub recv_drops: u64,
-    pub send_drops: u64,
+    pub counters: crate::parsers::NetIfaceRaw,
 }
 
 /// Snapshot of PDH scalar and WDDM GPU/disk wildcard counters from one `PdhCollectQueryData` pass.
@@ -251,6 +249,28 @@ pub(crate) enum WindowsProcMetaOutcome {
     Ok(WindowsProcMetaRaw),
     AccessDenied,
     StaleGeneration,
+}
+
+/// Null child stdio alone still lets Windows copy the caller's inheritable pipes,
+/// keeping scripts waiting for EOF until the daemon exits.
+///
+/// # Errors
+/// Returns an OS error if a redirected pipe cannot be made private.
+pub fn prevent_stdio_pipe_inheritance() -> std::io::Result<()> {
+    for raw in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        let handle = HANDLE(raw);
+        // SAFETY: Standard handles belong to the process. Neither call takes ownership.
+        unsafe {
+            if !handle.is_invalid() && GetFileType(handle) == FILE_TYPE_PIPE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns the current system wall-clock time as Windows 100-ns FILETIME ticks.
@@ -877,12 +897,22 @@ pub(crate) fn read_net_ifaces() -> Option<Vec<WindowsNetIfaceRaw>> {
         let luid = unsafe { row.InterfaceLuid.Value };
         out.push(WindowsNetIfaceRaw {
             luid,
-            recv_bytes: row.InOctets,
-            send_bytes: row.OutOctets,
-            recv_errs: row.InErrors,
-            send_errs: row.OutErrors,
-            recv_drops: row.InDiscards,
-            send_drops: row.OutDiscards,
+            counters: crate::parsers::NetIfaceRaw {
+                name: format!("{} ({luid})", utf16_z_to_string(&row.Alias)),
+                kind: match row.Type {
+                    6 => baro_core::network::InterfaceKind::Ethernet,
+                    71 => baro_core::network::InterfaceKind::Wireless,
+                    _ => baro_core::network::InterfaceKind::Physical,
+                },
+                recv_packets: Some(row.InUcastPkts.saturating_add(row.InNUcastPkts)),
+                send_packets: Some(row.OutUcastPkts.saturating_add(row.OutNUcastPkts)),
+                recv_bytes: row.InOctets,
+                send_bytes: row.OutOctets,
+                recv_errs: row.InErrors,
+                send_errs: row.OutErrors,
+                recv_drops: row.InDiscards,
+                send_drops: row.OutDiscards,
+            },
         });
     }
     Some(out)

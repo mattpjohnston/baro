@@ -1,0 +1,94 @@
+--- a/src/shaders.wgsl
++++ b/src/shaders.wgsl
+@@ -559,6 +559,69 @@
+         && !has_border(quad.border_widths);
+ }
+
++// BARO_ISSUE43_TRAIL_SHADER_V1: benchmark-only metadata transport.
++// Only the two marked, unshaped trail quads enter this path. Bounds, masks,
++// instance order/depth, and the exact cursor retain GPUI's existing machinery.
++fn baro_trail_kind(quad: Quad) -> u32 {
++    if (quad.background.tag == 1u && quad.border_color.h == -43.0) { return 1u; }
++    if (quad.background.tag == 1u && quad.border_color.h == -44.0) { return 2u; }
++    return 0u;
++}
++
++fn baro_round_device(value: f32) -> f32 {
++    return sign(value) * ceil(abs(value) - 0.5);
++}
++
++fn baro_trail_fragment(quad: Quad, position: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
++    if (baro_trail_kind(quad) == 1u) {
++        let signed_slice = quad.background.gradient_angle_or_pattern_height;
++        let slice = abs(signed_slice);
++        let to_x = quad.background.colors[0].percentage;
++        let span = quad.background.colors[1].percentage;
++        let origin = quad.border_color.s;
++        let scale = quad.border_color.l;
++        // Reproduce all eight rectangles, including independently snapped edges
++        // and repeated clamped slices at track endpoints. Equal-color over
++        // composition preserves their accumulated alpha without eight quads.
++        var remaining = 1.0;
++        for (var i = 0u; i < 8u; i = i + 1u) {
++            let offset = slice * f32(i);
++            let x = select(to_x + 1.5 + offset, to_x - offset - slice, signed_slice < 0.0);
++            let left_logical = origin + clamp(x, 0.0, span);
++            let left = baro_round_device(left_logical * scale);
++            let right = max(left, baro_round_device((left_logical + slice) * scale));
++            if (position.x >= left && position.x < right) {
++                remaining *= 1.0 - color.a * (1.0 - f32(i) / 8.0);
++            }
++        }
++        var result = color;
++        result.a = 1.0 - remaining;
++        return blend_color(result, 1.0);
++    }
++    // Specialize GPUI's uniform-width, uniform-radius border SDF. Use the
++    // original snapped bounds and scaled radius even when rounding changes
++    // width/height by a device pixel.
++    let radius = quad.background.gradient_angle_or_pattern_height;
++    let border = quad.background.colors[0].percentage;
++    let half_size = quad.bounds.size / 2.0;
++    let corner_to_point = abs(position - quad.bounds.origin - half_size) - half_size;
++    let corner_center = corner_to_point + radius;
++    let straight_inner = corner_to_point + border;
++    let near_corner = corner_center.x >= 0.0 && corner_center.y >= 0.0;
++    if (straight_inner.x < -0.5 && straight_inner.y < -0.5 && !near_corner) {
++        return blend_color(color, 0.0);
++    }
++    let outer_sdf = quad_sdf_impl(corner_center, radius);
++    var inner_sdf = -(outer_sdf + border);
++    if (corner_center.x <= 0.0 || corner_center.y <= 0.0) {
++        inner_sdf = -max(straight_inner.x, straight_inner.y);
++    } else if (straight_inner.x > 0.0 || straight_inner.y > 0.0) {
++        inner_sdf = -1.0;
++    }
++    let coverage = select(0.0, saturate(0.5 - inner_sdf), max(inner_sdf, outer_sdf) < 0.5);
++    return blend_color(color, coverage * saturate(0.5 - outer_sdf));
++}
++
+ struct QuadVarying {
+     @builtin(position) position: vec4<f32>,
+     @location(0) @interpolate(flat) border_color: vec4<f32>,
+@@ -584,6 +647,11 @@
+     out.position = to_device_position_impl(clipped.position);
+     out.position.z = quad_depth(instance_id);
+
++    if (baro_trail_kind(quad) != 0u) {
++        out.quad_id = instance_id;
++        out.background_color0 = hsla_to_rgba(quad.background.colors[0].color);
++        return out;
++    }
+     out.border_color = hsla_to_rgba(quad.border_color);
+     let simple = !is_shaped(quad) && quad.background.tag == 0u;
+     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+@@ -601,6 +669,9 @@
+     }
+
+     let quad = load_quad(input.quad_id);
++    if (baro_trail_kind(quad) != 0u) {
++        return baro_trail_fragment(quad, input.position.xy, input.background_color0);
++    }
+     let prepared = PreparedBackground(input.background_color0, input.background_color1,
+         input.background_tag);
+     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);

@@ -1,3 +1,5 @@
+mod common;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -11,53 +13,7 @@ use baro_tui::app::{AppState, InputMode, LoopAction};
 use baro_tui::theme::{ThemeKind, ThemePalette, parse_ghostty_theme};
 use baro_tui::ui;
 use barod::client::PeerUpdate;
-
-fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16, x_end: u16) -> String {
-    use unicode_width::UnicodeWidthStr;
-
-    let mut row = String::new();
-    let mut skip = 0_usize;
-    for x in 0..x_end {
-        if skip > 0 {
-            skip -= 1;
-            continue;
-        }
-        if let Some(cell) = buf.cell((x, y)) {
-            let sym = cell.symbol();
-            let w = sym.width();
-            if w > 1 {
-                skip = w - 1;
-            }
-            row.push_str(sym);
-        }
-    }
-    row
-}
-
-fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
-    let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend).expect("test backend init");
-    terminal
-        .draw(|frame| ui::render(frame, state))
-        .expect("draw succeeds");
-    let buf = terminal.backend().buffer();
-
-    let mut out = String::new();
-    for y in 0..height {
-        out.push_str(&buffer_row_text(buf, y, width));
-        out.push('\n');
-    }
-    out
-}
-
-fn assert_no_box_corners(rendered: &str) {
-    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
-        assert!(
-            !rendered.contains(corner),
-            "found forbidden box corner '{corner}' in:\n{rendered}"
-        );
-    }
-}
+use common::{assert_no_box_corners, buffer_row_text, render_to_string};
 
 fn key_press(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -83,15 +39,16 @@ fn tui_renders_healthy_spikes_and_breakpoints_without_clipping() {
     state.inspector_open = true;
     let full_spike = render_to_string(&state, 110, 32);
     assert_no_box_corners(&full_spike);
-    assert!(full_spike.contains("Dataloader I/O starvation detected"));
+    assert!(full_spike.contains("Possible I/O-limited GPU workload"));
     assert!(full_spike.contains("Inspector:"));
     assert!(full_spike.contains("Process tree"));
     assert!(full_spike.contains("(scrubbed)"));
 
-    // 3. Compact terminal (80x24) shows merged I/O & Net and unclipped Quit hint + inline Inspector.
+    // 3. Compact terminal (80x24) shows storage and network separately and unclipped Quit hint + inline Inspector.
     let compact = render_to_string(&state, 80, 24);
     assert_no_box_corners(&compact);
-    assert!(compact.contains("I/O & Net"));
+    assert!(compact.contains("Storage"));
+    assert!(compact.contains("Network"));
     assert!(compact.contains("Inspector:"));
     assert!(compact.contains("[q] Quit"));
 
@@ -124,10 +81,14 @@ fn tui_renders_gaming_lens_and_all_themes() {
     for kind in [ThemeKind::Inherit, ThemeKind::Dark, ThemeKind::Daylight] {
         let mut state = AppState::with_history(frames.clone(), ThemePalette::from_kind(kind));
         state.set_scrub_index(Some(80));
+        let default = render_to_string(&state, 110, 32);
+        assert!(default.contains("Default"));
+        assert!(!default.lines().any(|line| line.starts_with(" Frametime")));
+        state.set_lens(1);
         let rendered = render_to_string(&state, 110, 32);
         assert!(rendered.contains("Frametime"));
         assert!(rendered.contains("GPU busy"));
-        assert!(rendered.contains("CPU-bound frame pacing spike"));
+        assert!(rendered.contains("Frame pacing spike"));
         let frm_ribbon = rendered
             .lines()
             .find(|line| line.starts_with(" Frm "))
@@ -138,7 +99,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     // Overriding Gaming lens manually switches the ribbon row consistently to GPU % instead of mixing "GPU " with "ms".
     let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
     state.set_scrub_index(Some(80));
-    state.lens = Lens::MlCompute;
+    state.set_lens(3);
     let ml_override = render_to_string(&state, 110, 32);
     let gpu_ribbon = ml_override
         .lines()
@@ -155,7 +116,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     state.set_scrub_index(None);
     state.push_snapshot(exited);
 
-    state.lens = Lens::Gaming;
+    state.set_lens(4);
     let post_exit = render_to_string(&state, 110, 32);
     assert!(post_exit.contains("Waiting for active frame stream"));
     let post_exit_ribbon = post_exit
@@ -171,7 +132,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
         "ribbon line was: {post_exit_ribbon}"
     );
 
-    state.lens = Lens::MlCompute;
+    state.set_lens(3);
     let ml_post_exit = render_to_string(&state, 110, 32);
     let ml_post_exit_ribbon = ml_post_exit
         .lines()
@@ -186,7 +147,7 @@ fn tui_renders_gaming_lens_and_all_themes() {
     linux_agents.memory.compressed = None;
     let mut agent_state =
         AppState::with_history(vec![linux_agents], ThemePalette::from_kind(ThemeKind::Dark));
-    agent_state.lens = Lens::Agents;
+    agent_state.set_lens(2);
     let agents_view = render_to_string(&agent_state, 110, 32);
     assert!(agents_view.contains("Anon "));
     assert!(!agents_view.contains("Comp --"));
@@ -244,7 +205,7 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
         AttentionBucket::Pressured | AttentionBucket::Active | AttentionBucket::Idle
     )));
 
-    // Jump to spike (`s`), step forward (`]`), resume live (`Space`), switch lens (`2`), quit (`q`).
+    // Jump to spike (`s`), step forward (`]`), resume live (`Space`), switch lens (`3`), quit (`q`).
     state.handle_key(key_press(KeyCode::Char('s')));
     assert!(state.is_scrubbed());
     assert!(state.scrub_timestamp_ms().is_some());
@@ -255,17 +216,17 @@ fn handle_key_guards_repeats_modifiers_scrub_and_hover_freeze_selection() {
     assert!(state.scrub_timestamp_ms().is_none());
 
     assert_eq!(
-        state.handle_key(key_press(KeyCode::Char('2'))),
+        state.handle_key(key_press(KeyCode::Char('3'))),
         LoopAction::Redraw
     );
-    assert_eq!(state.lens, Lens::Agents);
+    assert_eq!(state.lenses.label(state.lens), "Development");
 
-    // Switching lenses (`1`-`4`) must NOT advance live hysteresis when a peak stall frame arrives (M4).
+    // Switching lenses must NOT advance live hysteresis when a peak stall frame arrives (M4).
     let mut stall_sim = SimCollector::new(7);
     let stalled_snap = stall_sim.preseed_history(81).pop().expect("peak frame");
     state.push_snapshot(stalled_snap);
     let after_one_tick = state.display_workloads().first().expect("first").bucket;
-    state.handle_key(key_press(KeyCode::Char('3')));
+    state.handle_key(key_press(KeyCode::Char('2')));
     state.handle_key(key_press(KeyCode::Char('1')));
     assert_eq!(
         state
@@ -345,7 +306,7 @@ fn wide_unicode_cjk_names_keep_columns_aligned_and_multi_gpu_renders_indexed_lab
             .expect("row found")
     };
     let cjk_y = find_row("训练");
-    let ascii_y = find_row("claude");
+    let ascii_y = find_row("Claude Code");
     let pct_x = |y: u16| -> u16 {
         (0..78_u16)
             .find(|&x| buf.cell((x, y)).is_some_and(|c| c.symbol() == "%"))
@@ -437,9 +398,8 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
     let compact80 = render_to_string(&state, 80, 26);
     assert!(compact80.contains("Filter: \"claude\""));
 
-    // With inspector_open on 120 cols, matched selection renders "Inspector:" in the right 35%
-    // (placing "VRAM" inside the left 78 cols), whereas a zero-match filter drops the split
-    // so "VRAM" shifts right past col 78 into the reclaimed width.
+    // Keep the inspector split when the filter changes, preserving the position of the workload columns.
+    state.set_lens(3); // Compute uses VRAM as its trailing column.
     state.inspector_open = true;
     state.filter_text.clear();
     let split_wide = render_to_string(&state, 120, 32);
@@ -456,16 +416,13 @@ fn footer_keeps_poll_err_with_cjk_filter_and_multi_gpu_shows_busiest_and_more() 
 
     state.filter_text = String::from("no_such_workload_xyz");
     let no_match_wide = render_to_string(&state, 120, 32);
-    assert!(!no_match_wide.contains("Inspector:"));
+    assert!(no_match_wide.contains("Inspector: No matching workload"));
     let wl_hdr = no_match_wide
         .lines()
         .find(|line| line.contains("Workload") && line.contains("Directory"))
         .expect("workload header row");
     let unsplit_vram_col = wl_hdr.find("VRAM").expect("unsplit VRAM col");
-    assert!(
-        unsplit_vram_col >= 78,
-        "expected VRAM >= col 78 when blank inspector split is dropped, got {unsplit_vram_col}: {wl_hdr}"
-    );
+    assert_eq!(unsplit_vram_col, split_vram_col);
 }
 
 fn seed_labeled_peer_frames(
@@ -481,6 +438,26 @@ fn seed_labeled_peer_frames(
         snap.host.id = id.clone();
     }
     frames
+}
+
+#[test]
+fn narrow_header_keeps_daemon_warning_visible_on_long_hostnames() {
+    let frames = seed_labeled_peer_frames(
+        11,
+        SimScenario::MlDataloader,
+        "build-machine-12345678-1234-5678-9012-123456789012",
+        1,
+    );
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_peer_status(
+        0,
+        PeerStatus::LocalFallback {
+            reason: "invalid daemon.json".into(),
+        },
+    );
+    let screen = render_to_string(&state, 58, 22);
+    assert!(screen.contains("build-machine"));
+    assert!(screen.contains("invalid daemon.json"), "{screen}");
 }
 
 #[test]
@@ -537,7 +514,7 @@ fn multi_host_switcher_and_tab_cycle_preserve_buffers() {
 
     let normal_view = render_to_string(&state, 110, 32);
     assert_no_box_corners(&normal_view);
-    assert!(normal_view.contains("ml-rig-01 (1/3) ●"));
+    assert!(normal_view.contains("ml-rig-01 (1/3) !"));
     assert!(normal_view.contains("[h] Hosts"));
 
     assert_eq!(
@@ -893,6 +870,380 @@ fn tui_compacts_aged_live_frames_consistently_and_labels_partial_scrubbed_frames
         rendered_narrow.contains("aged: top") && rendered_narrow.contains("(-"),
         "expected aged partial-frame indicator in narrow TUI:\n{rendered_narrow}"
     );
+}
+
+#[test]
+fn custom_lens_controls_metrics_workloads_and_host_selection() {
+    use baro_core::lens::ExtraWorkloadColumn;
+    use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
+
+    // Hide every shipped preset and Auto. The first ten visible profiles are custom.
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    for profile in &mut config.profiles {
+        profile.hidden = true;
+    }
+    for n in 0..10 {
+        let mut profile = Profile::preset(Lens::General);
+        profile.name = format!("Custom {n}");
+        profile.ribbon = false;
+        profile.metrics = vec![Metric::Network];
+        profile.column = ExtraWorkloadColumn::Vram;
+        profile.filter = String::from("baro-fixture");
+        profile.grouping = Grouping::Process;
+        profile.sort = SortBy::Memory;
+        config.profiles.push(profile);
+    }
+    config.hosts.insert("workstation".into(), "Custom 9".into());
+    let book = LensBook::try_from(config).expect("valid custom lenses");
+    let hosts = ["workstation", "server"]
+        .into_iter()
+        .map(|label| (HostId::new(label).expect("host label"), PeerStatus::Local))
+        .collect();
+    let mut state =
+        AppState::with_peers(hosts, 0, ThemePalette::from_kind(ThemeKind::Dark)).with_lenses(book);
+
+    let mut snap = SimCollector::new(9)
+        .preseed_history(1)
+        .pop()
+        .expect("sample");
+    let mut first = snap.processes.first().expect("process").clone();
+    first.name = "baro-fixture-a".into();
+    first.rss = baro_core::types::Bytes(256);
+    let mut second = snap.processes.get(1).expect("process").clone();
+    second.name = "baro-fixture-b".into();
+    second.rss = baro_core::types::Bytes(1024);
+    // Both rows remain active, so the selected memory sort is observable within one attention bucket.
+    first.cpu_pct = baro_core::types::NonNegF32::new(20.0);
+    second.cpu_pct = baro_core::types::NonNegF32::new(20.0);
+    let unrelated = snap.processes.get(2).expect("unrelated process").clone();
+    snap.processes = vec![first, second, unrelated];
+    state.push_peer_snapshot(0, snap);
+    let rendered = render_to_string(&state, 110, 30);
+    assert!(rendered.contains("Custom 9"));
+    assert!(rendered.contains("Network"));
+    assert!(rendered.contains("VRAM"));
+    assert!(!rendered.contains("Pressure ribbon"));
+    assert!(!rendered.contains("Frametime"));
+    assert!(!rendered.contains("Storage"));
+    let rows = state.display_workloads();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.first().expect("first workload").group.label,
+        "baro-fixture-b"
+    );
+    assert!(rows.iter().all(|row| row.group.proc_count == 1));
+
+    state.handle_key(key_press(KeyCode::Char('v')));
+    assert_eq!(state.input_mode, InputMode::LensSwitcher);
+    let picker = render_to_string(&state, 55, 16);
+    assert!(picker.contains("Custom 9"));
+    assert!(!picker.contains("Gaming"));
+    assert!(!picker.contains("Auto"));
+    state.handle_key(key_press(KeyCode::Char('k')));
+    state.handle_key(key_press(KeyCode::Enter));
+    assert_eq!(state.lenses.label(state.lens), "Custom 8");
+
+    state.switch_host(1);
+    assert_eq!(state.lenses.label(state.lens), "Default");
+    state.switch_host(0);
+    assert_eq!(state.lenses.label(state.lens), "Custom 8");
+    state.handle_key(key_press(KeyCode::Char('V')));
+    assert_eq!(state.lenses.label(state.lens), "Custom 9");
+    state.handle_key(key_press(KeyCode::Char('V')));
+    assert_eq!(state.lenses.label(state.lens), "Default");
+}
+
+#[test]
+fn frame_history_ribbon_leaves_a_gap_when_no_frame_sample_exists() {
+    let mut frames = SimCollector::with_scenario(5, SimScenario::GamingStutter).preseed_history(2);
+    let previous = frames.first_mut().expect("previous frame");
+    previous.frame = None;
+    previous.gpus.first_mut().expect("previous GPU").busy_pct = Percent::new(99.0);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_lens(4);
+    let rendered = render_to_string(&state, 110, 32);
+    let ribbon = rendered
+        .lines()
+        .find(|line| line.starts_with(" Frm "))
+        .expect("frametime ribbon");
+    let mut glyphs = ribbon.chars().skip(" Frm ".chars().count());
+    assert_eq!(glyphs.next(), Some(' '), "missing sample in {ribbon}");
+    assert!(
+        glyphs.next().is_some_and(|glyph| "⣀⠤⠒⠉".contains(glyph)),
+        "active frame sample in {ribbon}"
+    );
+}
+
+#[test]
+fn local_lens_reclassifies_the_same_sample_and_finds_only_matching_spikes() {
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+    use baro_core::types::{Bytes, PsiMetric};
+
+    let mut config = LensConfig::default();
+    let mut early = Profile::preset(Lens::General);
+    early.name = "Early".into();
+    early.memory_warning = 41;
+    config.hosts.insert("local".into(), early.name.clone());
+    config.profiles.insert(0, early);
+    let mut sample = SimCollector::new(9).preseed_history(1).remove(0);
+    sample.memory.pressure_pct = Percent::new(45.0);
+    sample.memory.psi = None;
+    sample.processes.first_mut().expect("actor").rss = Bytes(sample.memory.total.as_u64() / 4);
+    let mut state = AppState::with_history(
+        vec![sample.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(LensBook::try_from(config).expect("config"));
+    assert_eq!(state.lenses.label(state.lens), "Early");
+    state.set_lens(0);
+    assert_ne!(
+        state.display_workloads().first().expect("group").bucket,
+        AttentionBucket::Pressured
+    );
+    state.set_lens(2);
+    assert_eq!(
+        state.display_workloads().first().expect("group").bucket,
+        AttentionBucket::Pressured
+    );
+    sample.timestamp_ms += 1000;
+    sample.memory.pressure_pct = Percent::new(40.0);
+    sample.cpu.psi = Some(PsiMetric::new(Percent::new(32.0), Percent::ZERO));
+    state.push_snapshot(sample);
+    assert_eq!(
+        state.evaluated().expect("latest").health,
+        HealthState::Healthy
+    );
+    assert_eq!(state.history.find_peak_pressure_index(), Some(1));
+    state.handle_key(key_press(KeyCode::Char('s')));
+    assert_eq!(state.active_index(), Some(0));
+}
+
+#[test]
+fn live_dashboard_keeps_utilization_fields_and_geometry_stable_under_alerts() {
+    use baro_core::collector::Collector;
+    use baro_core::types::Percent;
+
+    let mut sample = SimCollector::new(19).collect().expect("sample");
+    sample.memory.used_pct = Percent::new(55.0);
+    sample.memory.pressure_pct = Percent::new(1.0);
+    sample.network.drops_per_sec = 0;
+    sample.network.errs_per_sec = 0;
+    let mut next = sample.clone();
+    next.timestamp_ms += 1_000;
+    next.memory.used_pct = Percent::new(67.0);
+    next.network.drops_per_sec = 5;
+    next.cpu.power_w = None;
+
+    let mut recovered = sample.clone();
+    recovered.timestamp_ms += 2000;
+
+    for width in [45, 58, 82, 100, 116, 148] {
+        let mut state = AppState::with_history(
+            vec![sample.clone()],
+            ThemePalette::from_kind(ThemeKind::Dark),
+        );
+        let before = render_to_string(&state, width, 32);
+        state.push_snapshot(next.clone());
+        let after = render_to_string(&state, width, 32);
+        let memory = |screen: &str, expected: &str| {
+            let (y, line) = screen
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.starts_with(" Memory"))
+                .expect("memory row");
+            assert!(
+                line.split_whitespace()
+                    .nth(1)
+                    .is_some_and(|reading| reading == expected),
+                "{screen}"
+            );
+            y
+        };
+        assert_eq!(memory(&before, "55%"), memory(&after, "67%"));
+        let workload_y = |screen: &str| {
+            screen
+                .lines()
+                .position(|line| line.contains("Workload"))
+                .expect("workload header")
+        };
+        assert_eq!(workload_y(&before), workload_y(&after));
+        state.push_snapshot(recovered.clone());
+        let stable = render_to_string(&state, width, 32);
+        assert_eq!(memory(&before, "55%"), memory(&stable, "55%"));
+        assert_eq!(workload_y(&before), workload_y(&stable));
+        if width >= 100 {
+            let trend = stable
+                .lines()
+                .find(|line| line.starts_with(" Mem "))
+                .expect("memory trace");
+            assert!(
+                trend.contains("Peak") && trend.contains("67%") && !trend.contains("55%"),
+                "{trend}"
+            );
+            let network_trace = after
+                .lines()
+                .find(|line| line.starts_with(" Net "))
+                .expect("network trace");
+            assert!(
+                network_trace.contains('•') && !network_trace.contains('!'),
+                "{network_trace}"
+            );
+            assert!(after.contains("5/s drops"));
+            assert!(after.contains("Pressure ribbon (1s)"));
+            assert!(!after.contains("Used 67%"));
+        }
+    }
+}
+
+#[test]
+fn open_inspector_does_not_jump_to_another_workload_when_selected_workload_disappears() {
+    use baro_core::collector::Collector;
+    let sample = SimCollector::new(91).collect().expect("sample");
+    let mut state = AppState::with_history(
+        vec![sample.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    assert!(state.selected_workload().is_some());
+    state.inspector_open = true;
+    let selected = state
+        .selected_workload()
+        .expect("selection")
+        .group
+        .label
+        .clone();
+    state.filter_text = String::from("does_not_match_any_workload");
+    let absent = render_to_string(&state, 116, 32);
+    assert!(absent.contains("Inspector: No matching workload"));
+    assert!(state.selected_workload().is_none());
+    let mut next = sample;
+    next.timestamp_ms += 1_000;
+    state.push_snapshot(next);
+    state.filter_text.clear();
+    assert_eq!(
+        state
+            .selected_workload()
+            .expect("restored selection")
+            .group
+            .label,
+        selected
+    );
+}
+
+#[test]
+fn wide_terminal_keeps_inline_trends_when_the_lens_hides_the_ribbon() {
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+    let mut config = LensConfig::default();
+    let mut quiet = Profile::preset(Lens::General);
+    quiet.name = "Quiet".into();
+    quiet.ribbon = false;
+    config.hosts.insert("local".into(), quiet.name.clone());
+    config.profiles.insert(0, quiet);
+    let state = AppState::with_history(
+        SimCollector::new(9).preseed_history(8),
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(LensBook::try_from(config).expect("config"));
+    let screen = render_to_string(&state, 116, 32);
+    assert!(!screen.contains("Pressure ribbon"));
+    let memory = screen
+        .lines()
+        .find(|row| row.starts_with(" Memory"))
+        .expect("memory");
+    let trend = memory
+        .split_once(']')
+        .expect("gauge")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("trend");
+    assert_eq!(trend.chars().count(), 8, "{memory}");
+    assert!(trend.chars().all(|c| "▁▂▃▄▅▆▇█".contains(c)));
+}
+
+#[test]
+fn workload_names_expose_friendly_project_context_at_wide_and_narrow_widths() {
+    use baro_core::collector::Collector;
+    use baro_core::types::{NonNegF32, Pid};
+    use std::sync::Arc;
+    let mut sample = SimCollector::new(5).collect().expect("sample");
+    let mut root = sample.processes.first().expect("process").clone();
+    root.pid = Pid::new(10).expect("pid");
+    root.ppid = 1;
+    root.name = Arc::from("codex");
+    root.cwd = Some(Arc::from("/home/matt/repos/baro/crates/baro-core"));
+    root.session_tag = Some(Arc::from("rex:block:one"));
+    root.cpu_pct = NonNegF32::new(110.0);
+    let mut vm = root.clone();
+    vm.pid = Pid::new(20).expect("pid");
+    vm.name = Arc::from("qemu-system-x86");
+    vm.cwd = Some(Arc::from("/"));
+    vm.session_tag = Some(Arc::from("baro:Windows verification"));
+    vm.cpu_pct = NonNegF32::new(40.0);
+    sample.processes = vec![root, vm];
+    let mut state = AppState::with_history(vec![sample], ThemePalette::from_kind(ThemeKind::Dark));
+    let wide = render_to_string(&state, 116, 32);
+    assert!(
+        wide.lines()
+            .any(|line| line.contains("Codex") && line.contains("Baro")),
+        "{wide}"
+    );
+    assert!(
+        wide.lines()
+            .any(|line| line.contains("QEMU") && line.contains("Windows verification")),
+        "{wide}"
+    );
+    let narrow = render_to_string(&state, 58, 32);
+    assert!(narrow.contains("Codex · Baro"), "{narrow}");
+    assert!(narrow.contains("QEMU · Windows verification"), "{narrow}");
+    state.filter_text = "codex · baro".into();
+    assert_eq!(state.display_workloads().len(), 1);
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .expect("workload")
+            .group
+            .label,
+        "codex"
+    );
+}
+
+#[test]
+fn help_keeps_recovery_reachable_when_resizing_and_restores_the_first_page() {
+    let mut state = AppState::new(ThemeKind::Inherit);
+    for (width, height) in [(38, 8), (58, 12), (82, 18), (116, 40)] {
+        state.handle_key(key_press(KeyCode::Char('?')));
+        let first = render_to_string(&state, width, height);
+        assert!(first.contains(env!("CARGO_PKG_VERSION")), "{first}");
+        assert!(first.contains("Local daemon"), "{first}");
+        assert_no_box_corners(&first);
+        state.handle_key(key_press(KeyCode::End));
+        let last = render_to_string(&state, width, height);
+        assert!(last.contains("Version"), "{last}");
+        let resized = render_to_string(&state, 80, 16);
+        if height < 40 {
+            assert!(resized.contains("Missing --"), "{resized}");
+        }
+        state.handle_key(key_press(KeyCode::Up));
+        let previous = render_to_string(&state, 80, 16);
+        if height < 40 {
+            assert_ne!(resized, previous);
+        }
+        state.handle_key(key_press(KeyCode::Esc));
+    }
+    for (shortcut, mode) in [
+        (',', InputMode::Settings),
+        ('h', InputMode::HostSwitcher),
+        ('v', InputMode::LensSwitcher),
+    ] {
+        state.handle_key(key_press(KeyCode::Char('?')));
+        state.handle_key(key_press(KeyCode::Char(shortcut)));
+        assert_eq!(state.input_mode, mode);
+        state.handle_key(key_press(KeyCode::Esc));
+    }
 }
 
 #[test]
@@ -1265,4 +1616,81 @@ fn tui_report_preview_heading_row_never_jumps_during_live_anomalies() {
             "report preview heading jumped at {w}x{h}: row {row_before} -> {row_during}"
         );
     }
+}
+
+#[test]
+fn tui_report_preserves_pinned_baseline_and_discloses_custom_lens_thresholds() {
+    use baro_core::collector::Collector as _;
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(40);
+    let mut config = LensConfig {
+        hide_auto: true,
+        ..LensConfig::default()
+    };
+    config.profiles.clear();
+    let mut custom = Profile::preset(Lens::Agents);
+    custom.name = String::from("Strict memory");
+    custom.memory_warning = 5;
+    config.profiles.push(custom);
+    let book = LensBook::try_from(config).expect("custom lens book");
+    let mut state =
+        AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark)).with_lenses(book);
+
+    // Select custom lens slot 1 ("Strict memory"), scrub back, pin baseline, step forward, and open Report.
+    state.handle_key(key_press(KeyCode::Char('2')));
+    state.handle_key(key_press(KeyCode::Char('[')));
+    state.handle_key(key_press(KeyCode::Char('[')));
+    state.handle_key(key_press(KeyCode::Char('p')));
+    let pinned_ts = state
+        .pinned_baseline()
+        .map(|pin| pin.timestamp_ms)
+        .expect("pinned baseline");
+    state.handle_key(key_press(KeyCode::Char(']')));
+    state.handle_key(key_press(KeyCode::Char('r')));
+
+    assert_eq!(state.input_mode, InputMode::ReportPreview);
+    let report = state.report_preview.as_ref().expect("report preview");
+    assert_eq!(report.requested_range.pinned_baseline_ms, Some(pinned_ts));
+    assert_eq!(report.baseline.selected_timestamp_ms, Some(pinned_ts));
+    assert!(
+        report
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "custom_lens_preset_thresholds"),
+        "expected custom threshold disclosure in TUI report: {:?}",
+        report.uncertainties
+    );
+
+    // Live playback with a pinned baseline must target the active live sample (never an earlier historical spike).
+    state.handle_key(key_press(KeyCode::Esc));
+    state.handle_key(key_press(KeyCode::Char('l')));
+    state.handle_key(key_press(KeyCode::Char('p')));
+    let live_pin_ts = state
+        .pinned_baseline()
+        .map(|pin| pin.timestamp_ms)
+        .expect("live pinned baseline");
+    let next_live = sim.collect().expect("next live sample");
+    let next_live_ts = next_live.timestamp_ms;
+    assert!(next_live_ts > live_pin_ts);
+    state.push_snapshot(next_live);
+    state.handle_key(key_press(KeyCode::Char('r')));
+    let live_report = state.report_preview.as_ref().expect("live report preview");
+    assert_eq!(live_report.requested_range.target_ms, Some(next_live_ts));
+    assert_eq!(
+        live_report.requested_range.pinned_baseline_ms,
+        Some(live_pin_ts)
+    );
+    assert_eq!(
+        live_report.baseline.selected_timestamp_ms,
+        Some(live_pin_ts)
+    );
+    assert_eq!(
+        live_report
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(next_live_ts)
+    );
 }
