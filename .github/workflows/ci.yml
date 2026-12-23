@@ -86,7 +86,7 @@ jobs:
             case "$path" in
               *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-mem|scripts/check)
                 ;;
-              scripts/check-arch|tests/test_check_arch.py)
+              scripts/check-arch|scripts/check-arch-dup-baseline.json|scripts/test-check-arch|tests/test_check_arch.py)
                 arch=true
                 ;;
               crates/baro-collectors/*|crates/barod/*|crates/baro-tui/*)
