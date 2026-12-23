@@ -1974,3 +1974,127 @@ fn round8_nanoid_colon_prefix_and_empty_simulated_window_alignment() {
     assert_eq!(empty_mid.coverage.expected_sample_count, 5);
     assert_eq!(empty_mid.coverage.status, CoverageStatus::Unavailable);
 }
+
+#[test]
+fn round9_punctuation_nested_colons_malformed_task_id_and_refresh_markers() {
+    // 1. Punctuation-wrapped NanoIDs, nested host:port, nested credential keys, and wrapped IPv6.
+    let mut store = TaskMarkerStore::new();
+    let sensitive_cases = [
+        "job #Qmxrtayp_zkjdhiVb-wyt failed",
+        "\u{201c}V1stgxr8_z5jdhi6B-myt\u{201d}",
+        "upstream:redis.default:6379:timeout",
+        "db:password:samplevalue",
+        "upstream:[2001:db8::1]:6379:timeout",
+        "upstream:2001:db8::1:timeout",
+    ];
+    for (idx, summary) in sensitive_cases.iter().enumerate() {
+        let marker = TaskMarker::new(
+            MarkerProducer::new("bench").expect("prod"),
+            MarkerScope::new(format!("case-{idx}")).expect("scope"),
+            TaskId::new(format!("r9-{idx}")).expect("id"),
+            MarkerKind::Start,
+            10_000 + u64::try_from(idx).unwrap_or(0) * 100,
+        )
+        .with_summary(MarkerText::new(*summary).expect("sum"), true);
+        let _ = store.ingest(marker);
+    }
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("bench").expect("prod"),
+            MarkerScope::new("benign").expect("scope"),
+            TaskId::new("r9-ok").expect("id"),
+            MarkerKind::Finish,
+            10_700,
+        )
+        .with_summary(
+            MarkerText::new("benign phase:eval 12:34:56").expect("ok"),
+            true,
+        ),
+    );
+    let rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 15.0, 25.0),
+            build_healthy_snap(11_000, 18.0, 28.0),
+        ],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("build r9 report");
+    for m in rep.task_markers.markers.iter().take(sensitive_cases.len()) {
+        assert!(
+            m.approved_summary.is_none(),
+            "expected sensitive summary redacted, got {:?}",
+            m.approved_summary
+        );
+    }
+    let clean_json = rep.to_json_pretty().expect("json");
+    assert!(clean_json.contains("benign phase:eval 12:34:56"));
+    for forbidden in sensitive_cases {
+        let tampered = clean_json.replace("benign phase:eval 12:34:56", forbidden);
+        assert!(
+            IncidentReport::from_json_str(&tampered).is_err(),
+            "tampered reopen with `{forbidden}` must fail"
+        );
+    }
+}
+
+#[test]
+fn round9_malformed_marker_task_id_and_refresh_markers() {
+    // 1. Malformed marker lines (e.g. 161-char summary or truncated JSON) still protect their private task_id.
+    let mut malformed_store = TaskMarkerStore::new();
+    let long_summary = "a".repeat(161);
+    let ndjson = format!(
+        "{{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"orchid-17\",\"kind\":\"start\",\"timestamp_ms\":10100,\"summary\":\"{long_summary}\",\"approved_for_export\":false}}\n\
+         {{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"saffron-42\",\"summary\":\"unterminated\n\
+         {{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"ok-1\",\"kind\":\"fail\",\"timestamp_ms\":10200,\"summary\":\"Blocked on orchid-17\",\"approved_for_export\":true}}\n\
+         {{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"ok-2\",\"kind\":\"fail\",\"timestamp_ms\":10300,\"summary\":\"Waiting for saffron-42\",\"approved_for_export\":true}}\n"
+    );
+    let summary = malformed_store.ingest_ndjson(&ndjson);
+    assert_eq!(summary.rejected_malformed, 2);
+    assert_eq!(summary.accepted, 2);
+    let mrep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 12.0, 20.0),
+            build_healthy_snap(10_500, 14.0, 22.0),
+        ],
+        Some(&malformed_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("malformed token report");
+    let mjson = mrep.to_json_pretty().expect("mjson");
+    assert!(!mjson.contains("orchid-17"), "leaked orchid-17:\n{mjson}");
+    assert!(!mjson.contains("saffron-42"), "leaked saffron-42:\n{mjson}");
+
+    // 2. `refresh_markers` preserves frozen telemetry target timestamp while updating markers/uncertainties.
+    let base_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 15.0, 25.0),
+            build_healthy_snap(11_000, 18.0, 28.0),
+        ],
+        None,
+        ReportBuildOptions::default(),
+    )
+    .expect("base rep");
+    let mut refreshed = base_rep.clone();
+    let orig_ts = refreshed
+        .target_measurements
+        .as_ref()
+        .map(|m| m.timestamp_ms);
+    refreshed
+        .refresh_markers(&malformed_store)
+        .expect("refresh markers in place");
+    assert_eq!(
+        refreshed
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        orig_ts
+    );
+    assert_eq!(refreshed.task_markers.rejected_malformed_count, 2);
+    assert!(
+        refreshed
+            .uncertainties
+            .iter()
+            .any(|u| u.code == "task_marker_drops")
+    );
+}

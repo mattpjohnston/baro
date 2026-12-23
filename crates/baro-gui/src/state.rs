@@ -602,7 +602,7 @@ impl GuiState {
         let reloaded = self.markers.refresh_attached_file();
         let changed = reloaded || self.markers.revision() != before_rev;
         if changed && self.report_modal == ReportModalState::PreviewLive {
-            self.refresh_live_report_preview();
+            let _ = self.sync_live_preview_markers();
         }
         changed
     }
@@ -623,10 +623,20 @@ impl GuiState {
         self.report_modal.is_open()
     }
 
-    /// Ensures the report modal is visible (preserving `ReopenedOffline` if already viewing a file).
-    pub const fn ensure_report_modal_open(&mut self) {
+    /// Ensures the report modal is visible (preserving `ReopenedOffline` in offline sessions or when already viewing a file).
+    pub fn ensure_report_modal_open(&mut self) {
         if !self.report_modal.is_open() {
-            self.report_modal = ReportModalState::PreviewLive;
+            if self.session_mode == GuiSessionMode::OfflineReportOnly
+                && let Some(doc) = &self.offline_document
+            {
+                if self.report_preview.is_none() {
+                    self.report_preview = Some(doc.clone());
+                }
+                self.preview_marker_revision = None;
+                self.report_modal = ReportModalState::ReopenedOffline;
+            } else {
+                self.report_modal = ReportModalState::PreviewLive;
+            }
         }
     }
 
@@ -732,26 +742,21 @@ impl GuiState {
         self.report_status = None;
     }
 
-    /// Returns the currently previewed or offline-loaded report, or builds a fresh redacted one.
-    ///
-    /// Live previews are refreshed automatically before copy or export whenever the attached
-    /// marker file changed or overflowed so fail-closed redaction is never bypassed by a cached preview.
-    ///
-    /// # Errors
-    /// Returns [`ReportError`] if no report is loaded and fresh generation fails.
-    pub fn active_or_built_report(&mut self) -> Result<IncidentReport, ReportError> {
-        if self.report_modal == ReportModalState::ReopenedOffline
-            && let Some(existing) = &self.report_preview
-        {
-            return Ok(existing.clone());
-        }
-        if self.report_modal == ReportModalState::PreviewLive {
-            let _ = self.markers.refresh_attached_file();
-            if self.preview_marker_revision == Some(self.markers.revision())
-                && let Some(existing) = &self.report_preview
-            {
-                return Ok(existing.clone());
+    fn sync_live_preview_markers(&mut self) -> Result<(), ReportError> {
+        if let Some(existing) = self.report_preview.as_mut() {
+            match existing.refresh_markers(&self.markers) {
+                Ok(()) => {
+                    self.preview_marker_revision = Some(self.markers.revision());
+                    Ok(())
+                }
+                Err(err) => {
+                    self.report_preview = None;
+                    self.preview_marker_revision = None;
+                    self.report_status = Some(format!("Unable to refresh report markers: {err}"));
+                    Err(err)
+                }
             }
+        } else {
             let rebuilt = match self.build_active_incident_report() {
                 Ok(report) => report,
                 Err(err) => {
@@ -761,10 +766,21 @@ impl GuiState {
                     return Err(err);
                 }
             };
-            self.report_preview = Some(rebuilt.clone());
+            self.report_preview = Some(rebuilt);
             self.preview_marker_revision = Some(self.markers.revision());
-            return Ok(rebuilt);
+            Ok(())
         }
+    }
+
+    /// Returns the currently previewed or offline-loaded report, or builds a fresh redacted one.
+    ///
+    /// Offline-only sessions always prioritize their loaded offline document. Live previews refresh
+    /// marker redaction in place before copy or export whenever the attached marker file changed or
+    /// overflowed, keeping the frozen telemetry window intact.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if no report is loaded and fresh generation fails.
+    pub fn active_or_built_report(&mut self) -> Result<IncidentReport, ReportError> {
         if self.session_mode == GuiSessionMode::OfflineReportOnly
             && let Some(doc) = &self.offline_document
         {
@@ -772,6 +788,20 @@ impl GuiState {
             self.preview_marker_revision = None;
             self.report_modal = ReportModalState::ReopenedOffline;
             return Ok(doc.clone());
+        }
+        if self.report_modal == ReportModalState::ReopenedOffline
+            && let Some(existing) = &self.report_preview
+        {
+            return Ok(existing.clone());
+        }
+        if self.report_modal == ReportModalState::PreviewLive {
+            let _ = self.markers.refresh_attached_file();
+            if self.preview_marker_revision != Some(self.markers.revision()) {
+                self.sync_live_preview_markers()?;
+            }
+            if let Some(existing) = &self.report_preview {
+                return Ok(existing.clone());
+            }
         }
         let _ = self.markers.refresh_attached_file();
         let report = self.build_active_incident_report()?;

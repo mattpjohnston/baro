@@ -620,6 +620,10 @@ impl TaskMarkerStore {
         if token.is_empty() {
             return;
         }
+        if token.len() > 256 {
+            self.private_tokens_overflowed = true;
+            return;
+        }
         let key = token.to_ascii_lowercase();
         if self.seen_private_token_set.contains(&key) {
             return;
@@ -630,6 +634,49 @@ impl TaskMarkerStore {
         }
         let _ = self.seen_private_token_set.insert(key);
         self.seen_private_tokens.push(token.to_owned());
+    }
+
+    fn record_private_tokens_from_malformed_line(&mut self, line: &str) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(line)
+        {
+            if let Some(raw_task) = map.get("task_id").and_then(serde_json::Value::as_str) {
+                let trimmed = raw_task.trim();
+                if !trimmed.is_empty() {
+                    self.record_private_token(trimmed);
+                }
+            }
+            if let Some(raw_prod) = map.get("producer").and_then(serde_json::Value::as_str) {
+                let trimmed = raw_prod.trim();
+                if !trimmed.is_empty() && !is_safe_identifier_label(trimmed, 48) {
+                    self.record_private_token(trimmed);
+                }
+            }
+            if let Some(raw_scope) = map.get("scope").and_then(serde_json::Value::as_str) {
+                let trimmed = raw_scope.trim();
+                if !trimmed.is_empty() && !is_safe_scope_label(trimmed, 64) {
+                    self.record_private_token(trimmed);
+                }
+            }
+            return;
+        }
+        if let Some(raw_task) = extract_raw_json_string_field(line, "task_id") {
+            let trimmed = raw_task.trim();
+            if !trimmed.is_empty() {
+                self.record_private_token(trimmed);
+            }
+        }
+        if let Some(raw_prod) = extract_raw_json_string_field(line, "producer") {
+            let trimmed = raw_prod.trim();
+            if !trimmed.is_empty() && !is_safe_identifier_label(trimmed, 48) {
+                self.record_private_token(trimmed);
+            }
+        }
+        if let Some(raw_scope) = extract_raw_json_string_field(line, "scope") {
+            let trimmed = raw_scope.trim();
+            if !trimmed.is_empty() && !is_safe_scope_label(trimmed, 64) {
+                self.record_private_token(trimmed);
+            }
+        }
     }
 
     /// Records a single validated marker with duplicate filtering, per-producer flood limiting, and bounded eviction.
@@ -783,6 +830,8 @@ impl TaskMarkerStore {
             non_empty_lines = non_empty_lines.saturating_add(1);
 
             let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
+                let lossy = String::from_utf8_lossy(trimmed_bytes);
+                self.record_private_tokens_from_malformed_line(&lossy);
                 self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
                 self.revision = self.revision.saturating_add(1);
                 summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
@@ -815,6 +864,7 @@ impl TaskMarkerStore {
                     }
                 },
                 Err(err) => {
+                    self.record_private_tokens_from_malformed_line(line);
                     self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
                     self.revision = self.revision.saturating_add(1);
                     summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
@@ -1025,4 +1075,36 @@ fn trim_ascii_line(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
+}
+
+fn extract_raw_json_string_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search = line;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = search.get(pos + needle.len()..)?.trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            search = search.get(pos + needle.len()..)?;
+            continue;
+        };
+        let after_ws = after_colon.trim_start();
+        if !after_ws.starts_with('"') {
+            search = after_ws;
+            continue;
+        }
+        let mut escaped = false;
+        for (idx, ch) in after_ws.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let raw_quoted = after_ws.get(..=idx)?;
+                return serde_json::from_str::<String>(raw_quoted).ok();
+            }
+        }
+        return None;
+    }
+    None
 }

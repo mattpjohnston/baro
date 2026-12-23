@@ -292,7 +292,7 @@ impl AppState {
         self.recompute_workloads(self.is_scrubbed());
     }
 
-    /// Polls any attached task-marker file and refreshes an open live report preview on state change.
+    /// Polls any attached task-marker file and refreshes marker redaction in an open live preview without shifting telemetry.
     pub fn refresh_markers_file(&mut self) -> bool {
         let before_rev = self.markers.revision();
         let reloaded = self.markers.refresh_attached_file();
@@ -301,7 +301,7 @@ impl AppState {
             && self.input_mode == InputMode::ReportPreview
             && self.preview_marker_revision.is_some()
         {
-            self.refresh_report_preview();
+            self.sync_live_preview_markers();
         }
         changed
     }
@@ -377,8 +377,8 @@ impl AppState {
 
     /// Exports the currently displayed frozen report preview atomically to a local neutral filename (never uploads).
     ///
-    /// Live previews are refreshed automatically before export whenever the attached marker file
-    /// changed or overflowed so fail-closed redaction is never bypassed by a cached preview.
+    /// Live previews refresh marker redaction in place before export whenever the attached marker file
+    /// changed or overflowed so fail-closed redaction is never bypassed and telemetry never shifts.
     ///
     /// # Errors
     /// Returns [`ReportError`] if no report is currently displayed or writing fails.
@@ -386,7 +386,7 @@ impl AppState {
         if self.preview_marker_revision.is_some() {
             let _ = self.markers.refresh_attached_file();
             if self.preview_marker_revision != Some(self.markers.revision()) {
-                self.refresh_report_preview();
+                self.sync_live_preview_markers();
             }
         }
         let Some(report) = self.report_preview.clone() else {
@@ -444,6 +444,23 @@ impl AppState {
                 self.report_status = Some(format!("Reopen failed: {err}"));
                 Err(err)
             }
+        }
+    }
+
+    fn sync_live_preview_markers(&mut self) {
+        if let Some(report) = self.report_preview.as_mut() {
+            match report.refresh_markers(&self.markers) {
+                Ok(()) => {
+                    self.preview_marker_revision = Some(self.markers.revision());
+                }
+                Err(err) => {
+                    self.report_preview = None;
+                    self.preview_marker_revision = None;
+                    self.report_status = Some(format!("Unable to refresh report markers: {err}"));
+                }
+            }
+        } else {
+            self.refresh_report_preview();
         }
     }
 

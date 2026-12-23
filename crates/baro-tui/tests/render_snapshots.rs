@@ -1126,3 +1126,73 @@ fn tui_live_preview_export_refreshes_when_marker_file_exceeds_size_limit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tui_live_preview_marker_refresh_preserves_frozen_telemetry_timestamp() {
+    use baro_core::markers::{
+        MarkerKind, MarkerProducer, MarkerScope, MarkerText, TaskId, TaskMarker,
+    };
+    use baro_core::report::load_incident_report_file;
+
+    let dir = std::env::temp_dir().join(format!("baro-tui-freeze-ts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let markers_path = dir.join("markers.ndjson");
+
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let mut initial_frames = sim.preseed_history(28);
+    let later_frames = initial_frames.split_off(8);
+    let frozen_ts = initial_frames.last().expect("frame").timestamp_ms;
+    let marker = TaskMarker::new(
+        MarkerProducer::new("bench-runner").expect("prod"),
+        MarkerScope::new("epoch-1").expect("scope"),
+        TaskId::new("run-1").expect("id"),
+        MarkerKind::Start,
+        frozen_ts,
+    )
+    .with_summary(MarkerText::new("initial phase").expect("sum"), true);
+    std::fs::write(
+        &markers_path,
+        format!("{}\n", serde_json::to_string(&marker).expect("line")),
+    )
+    .expect("write marker");
+
+    let mut state =
+        AppState::with_history(initial_frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.set_report_export_dir(dir.clone());
+    let _ = state
+        .markers
+        .attach_file(markers_path.clone())
+        .expect("attach");
+    state.open_report_preview();
+    assert_eq!(
+        state
+            .report_preview
+            .as_ref()
+            .and_then(|r| r.target_measurements.as_ref())
+            .map(|m| m.timestamp_ms),
+        Some(frozen_ts)
+    );
+
+    // Advance live telemetry by 20 frames while the live preview stays open, then remove the marker file.
+    for frame in later_frames {
+        state.push_snapshot(frame);
+    }
+    std::fs::remove_file(&markers_path).expect("remove markers file");
+
+    assert!(state.refresh_markers_file());
+    let exported_path = state
+        .export_frozen_report_local()
+        .expect("export frozen preview");
+    let exported = load_incident_report_file(&exported_path).expect("reload");
+    assert_eq!(
+        exported
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(frozen_ts),
+        "marker refresh must NOT shift the frozen preview telemetry timestamp"
+    );
+    assert!(exported.task_markers.stale_source);
+    let _ = std::fs::remove_dir_all(&dir);
+}

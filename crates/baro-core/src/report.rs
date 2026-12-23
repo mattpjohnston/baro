@@ -783,6 +783,70 @@ impl IncidentReport {
         validate_complete_report(self)
     }
 
+    /// Refreshes only the redacted task-marker section and marker uncertainties from `markers`
+    /// while preserving this report's frozen telemetry window, baseline, measurements, and deltas.
+    ///
+    /// # Errors
+    /// Returns [`ReportError`] if the refreshed report fails strict redaction validation.
+    pub fn refresh_markers(&mut self, markers: &TaskMarkerStore) -> Result<(), ReportError> {
+        let (marker_start, marker_end) = match (
+            self.observed_range.retained_earliest_ms,
+            self.observed_range.retained_latest_ms,
+        ) {
+            (None, None) => (
+                self.requested_range.from_ms.unwrap_or(0),
+                self.requested_range.to_ms.unwrap_or(u64::MAX),
+            ),
+            (earliest, latest) => {
+                let e = earliest.unwrap_or(0);
+                let l = latest.unwrap_or(e);
+                let req_from = self.requested_range.from_ms.unwrap_or(e);
+                let req_to = self.requested_range.to_ms.unwrap_or(l);
+                (
+                    self.observed_range
+                        .start_ms
+                        .map_or(req_from, |obs| req_from.min(obs)),
+                    self.observed_range
+                        .end_ms
+                        .map_or(req_to, |obs| req_to.max(obs)),
+                )
+            }
+        };
+        let target_ts_ms = self
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms)
+            .or(self.requested_range.target_ms);
+        let mut candidate = self.clone();
+        let base_redacted = candidate
+            .redaction
+            .redacted_items_count
+            .saturating_sub(marker_redacted_item_count(&candidate.task_markers));
+        let mut next_redacted = base_redacted;
+        candidate.task_markers = build_redacted_markers(
+            Some(markers),
+            marker_start,
+            marker_end,
+            target_ts_ms,
+            &mut next_redacted,
+        );
+        candidate.redaction.redacted_items_count = next_redacted;
+        candidate.uncertainties.retain(|note| {
+            !matches!(
+                note.code.as_str(),
+                "task_marker_drops"
+                    | "task_markers_truncated"
+                    | "task_markers_evicted"
+                    | "task_markers_lower_priority_dropped"
+                    | "task_markers_stale_source"
+            )
+        });
+        append_marker_uncertainties(&candidate.task_markers, &mut candidate.uncertainties);
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Renders a calm, sentence-case text summary for desktop preview, clipboard copy, and CLI output.
     #[must_use]
     pub fn render_text_summary(&self) -> String {
@@ -2811,6 +2875,15 @@ fn pick_bucket_peak_position(
                 .then_with(|| ia.cmp(&ib))
         })
         .unwrap_or(lo)
+}
+
+fn marker_redacted_item_count(section: &TaskMarkersSection) -> usize {
+    section.markers.iter().fold(0_usize, |acc, m| {
+        acc.saturating_add(1)
+            .saturating_add(usize::from(m.producer_redacted))
+            .saturating_add(usize::from(m.scope_redacted))
+            .saturating_add(usize::from(m.text_redacted))
+    })
 }
 
 fn build_redacted_markers(

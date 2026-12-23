@@ -398,10 +398,7 @@ fn has_windows_drive_path(text: &str) -> bool {
 fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
     for (idx, &word) in words.iter().enumerate() {
         let trimmed = word.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '*' | ',' | ';'
-            )
+            !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.' | ':')
         });
         if trimmed.starts_with("--")
             && trimmed
@@ -444,16 +441,14 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
     let mut seen: HashSet<&str> = HashSet::new();
     for raw_tok in text.split(|c: char| {
         c.is_whitespace()
-            || matches!(
-                c,
-                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '*' | '<' | '>'
-            )
+            || (!c.is_ascii_alphanumeric()
+                && !matches!(c, '.' | ':' | '/' | '\\' | '-' | '_' | '[' | ']'))
     }) {
         if raw_tok.is_empty() {
             continue;
         }
         // Check IP / IPv6 / host:port BEFORE stripping trailing colons so `fd12:3456:789a::` is never corrupted.
-        let bare = raw_tok.trim_matches(|c: char| matches!(c, '.' | '!' | '?'));
+        let bare = raw_tok.trim_matches('.');
         if is_ip_or_hostport(bare) {
             return true;
         }
@@ -476,23 +471,89 @@ fn is_sensitive_token(tok: &str) -> bool {
     if is_sensitive_atom(tok) {
         return true;
     }
-    // Check colon-delimited suffixes and segments (e.g. `upstream:redis.default:6379`,
-    // `upstream:2001:db8::1`, `job:QmXrTaYp_ZkJdHiVB-wyT`).
-    if tok.contains(':') {
-        for (idx, ch) in tok.char_indices() {
-            if ch == ':'
-                && let Some(suffix) = tok.get(idx + 1..)
-                && !suffix.is_empty()
-                && is_sensitive_atom(suffix)
-            {
-                return true;
-            }
+    if tok.contains('[') || tok.contains(']') {
+        if has_bracketed_ip(tok) {
+            return true;
         }
         if tok
-            .split(':')
-            .any(|part| !part.is_empty() && is_sensitive_atom(part))
+            .split(['[', ']'])
+            .any(|part| !part.is_empty() && part != tok && is_sensitive_token(part))
         {
             return true;
+        }
+    }
+    tok.contains(':') && has_sensitive_colon_structure(tok)
+}
+
+fn has_bracketed_ip(tok: &str) -> bool {
+    let mut rest = tok;
+    while let Some(open) = rest.find('[') {
+        let Some(after_open) = rest.get(open + 1..) else {
+            break;
+        };
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        if let Some(inner) = after_open.get(..close)
+            && inner.parse::<IpAddr>().is_ok()
+        {
+            return true;
+        }
+        rest = after_open.get(close + 1..).unwrap_or("");
+    }
+    false
+}
+
+fn has_sensitive_colon_structure(tok: &str) -> bool {
+    // Check colon-delimited suffixes (e.g. `upstream:redis.default:6379`, `peer:2001:db8::1`,
+    // `job:QmXrTaYp_ZkJdHiVB-wyT`).
+    for (idx, ch) in tok.char_indices() {
+        if ch == ':'
+            && let Some(suffix) = tok.get(idx + 1..)
+            && !suffix.is_empty()
+            && is_sensitive_atom(suffix)
+        {
+            return true;
+        }
+    }
+    let parts: Vec<&str> = tok.split(':').collect();
+    if parts
+        .iter()
+        .any(|part| !part.is_empty() && is_sensitive_atom(part))
+    {
+        return true;
+    }
+    // Check adjacent colon pairs for embedded `host:port` or nested `key:value` secrets
+    // (e.g. `upstream:redis.default:6379:timeout`, `db:password:samplevalue`).
+    for pair in parts.windows(2) {
+        let Some(&left) = pair.first() else {
+            continue;
+        };
+        let Some(&right) = pair.get(1) else {
+            continue;
+        };
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        if is_sensitive_keyword_or_id(&left.to_ascii_lowercase()) {
+            return true;
+        }
+        if is_sensitive_atom(&format!("{left}:{right}")) {
+            return true;
+        }
+    }
+    // Check embedded IPv6 slices when `::` is surrounded by colon prefixes/suffixes
+    // (e.g. `upstream:2001:db8::1:timeout`).
+    if tok.contains("::") && parts.len() >= 3 && parts.len() <= 16 {
+        for start in 0..parts.len() {
+            for end in (start + 2)..parts.len() {
+                if let Some(slice) = parts.get(start..=end) {
+                    let joined = slice.join(":");
+                    if joined.contains("::") && is_ip_or_hostport(&joined) {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false

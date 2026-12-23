@@ -2262,3 +2262,90 @@ fn gui_live_preview_copy_and_export_fail_closed_when_marker_file_overflows() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gui_offline_session_survives_close_and_failed_reopen_and_live_refresh_keeps_ts() {
+    use baro_core::markers::MAX_MARKER_INPUT_BYTES;
+    use baro_core::report::{
+        HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-r9-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    // 1. Offline-only session: close modal -> delete source file -> failed reopen must stay ReopenedOffline.
+    let saved_path = dir.join("archived.json");
+    let archived = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("offline-keep-me").expect("alias"),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("archived report");
+    let _ = save_incident_report_file(&saved_path, &archived).expect("save archived");
+
+    let mut offline_state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    offline_state.set_report_export_dir(dir.clone());
+    offline_state
+        .open_offline_report_session(&saved_path)
+        .expect("open offline session");
+    offline_state.close_report_preview();
+    std::fs::remove_file(&saved_path).expect("remove archived source");
+    assert!(offline_state.reopen_last_exported_report().is_err());
+    assert!(offline_state.is_report_modal_open());
+    assert!(
+        offline_state.is_report_reopened(),
+        "failed reopen in offline session must remain ReopenedOffline, not enter PreviewLive"
+    );
+    let active = offline_state
+        .active_or_built_report()
+        .expect("active offline report");
+    assert_eq!(active.host_alias.as_str(), "offline-keep-me");
+
+    // 2. Live preview: advancing telemetry + marker overflow must preserve the frozen telemetry timestamp.
+    let markers_path = dir.join("markers.ndjson");
+    let mut sim = SimCollector::with_scenario(13, SimScenario::MlDataloader);
+    let mut initial = sim.preseed_history(28);
+    let later = initial.split_off(8);
+    let frozen_ts = initial.last().expect("frame").timestamp_ms;
+    let line = format!(
+        "{{\"producer\":\"bench-runner\",\"scope\":\"epoch-1\",\"task_id\":\"run-1\",\"kind\":\"start\",\"timestamp_ms\":{frozen_ts},\"summary\":\"initial phase\",\"approved_for_export\":true}}\n"
+    );
+    std::fs::write(&markers_path, &line).expect("write marker");
+
+    let mut live_state = GuiState::new(GuiThemeMode::Dark, Density::Compact);
+    for frame in initial {
+        live_state.push_peer_snapshot(0, frame);
+    }
+    let _ = live_state
+        .attach_markers_file(markers_path.clone())
+        .expect("attach");
+    live_state.open_report_preview();
+    for frame in later {
+        live_state.push_peer_snapshot(0, frame);
+    }
+    let oversized = format!("{line}{}\n", "z".repeat(MAX_MARKER_INPUT_BYTES + 128));
+    std::fs::write(&markers_path, oversized).expect("write oversized");
+
+    let refreshed = live_state.active_or_built_report().expect("refreshed copy");
+    assert_eq!(
+        refreshed
+            .target_measurements
+            .as_ref()
+            .map(|m| m.timestamp_ms),
+        Some(frozen_ts),
+        "GUI live marker refresh must preserve frozen preview telemetry timestamp"
+    );
+    assert!(refreshed.task_markers.stale_source);
+    assert!(
+        refreshed
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
