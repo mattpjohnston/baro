@@ -1196,3 +1196,60 @@ fn tui_live_preview_marker_refresh_preserves_frozen_telemetry_timestamp() {
     assert!(exported.task_markers.stale_source);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tui_report_preview_heading_row_never_jumps_during_live_anomalies() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(95);
+    let healthy_frame = frames
+        .iter()
+        .find(|f| {
+            baro_core::lens::evaluate(f, baro_core::types::Lens::Auto)
+                .anomaly
+                .is_none()
+        })
+        .cloned()
+        .expect("healthy frame");
+    let mut anomaly_frame = frames
+        .iter()
+        .find(|f| {
+            baro_core::lens::evaluate(f, baro_core::types::Lens::Auto)
+                .anomaly
+                .is_some()
+        })
+        .cloned()
+        .expect("anomaly frame");
+    anomaly_frame.timestamp_ms = healthy_frame.timestamp_ms.saturating_add(1_000);
+
+    let mut state = AppState::with_history(
+        vec![healthy_frame],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.open_report_preview();
+
+    for (w, h) in [(80_u16, 24_u16), (110, 30), (64, 14)] {
+        let before = render_to_string(&state, w, h);
+        assert_no_box_corners(&before);
+        let row_before = before
+            .lines()
+            .position(|line| line.contains("Redacted incident report"))
+            .expect("heading before");
+
+        let mut anomaly_state = AppState::with_history(
+            vec![anomaly_frame.clone()],
+            ThemePalette::from_kind(ThemeKind::Dark),
+        );
+        anomaly_state.open_report_preview();
+        let during = render_to_string(&anomaly_state, w, h);
+        assert_no_box_corners(&during);
+        let row_during = during
+            .lines()
+            .position(|line| line.contains("Redacted incident report"))
+            .expect("heading during");
+
+        assert_eq!(
+            row_before, row_during,
+            "report preview heading jumped at {w}x{h}: row {row_before} -> {row_during}"
+        );
+    }
+}

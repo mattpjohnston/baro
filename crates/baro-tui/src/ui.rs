@@ -43,6 +43,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     let is_full = area.width >= 100 && area.height >= 26;
     let is_compact = !is_full && area.width >= 70 && area.height >= 16;
 
+    if state.input_mode == InputMode::ReportPreview {
+        render_report_preview_screen(
+            frame,
+            area,
+            state,
+            snap,
+            &eval,
+            palette,
+            !(is_full || is_compact),
+        );
+        return;
+    }
+
     if is_full {
         render_full(frame, area, state, snap, &eval, palette);
     } else if is_compact {
@@ -50,6 +63,56 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     } else {
         render_narrow(frame, area, state, snap, &eval, palette);
     }
+}
+
+/// Fixed-geometry borderless report preview layout anchored to constant rows so live telemetry
+/// stalls, anomalies, or auto-lens switches never shift the open preview vertically.
+fn render_report_preview_screen(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+    palette: &ThemePalette,
+    narrow: bool,
+) {
+    if narrow {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let [hdr, preview_area, ftr] = [
+            chunks.first().copied().unwrap_or(area),
+            chunks.get(1).copied().unwrap_or(area),
+            chunks.get(2).copied().unwrap_or(area),
+        ];
+        render_header(frame, hdr, state, snap, eval, palette, true);
+        render_report_preview(frame, preview_area, state, palette);
+        render_footer(frame, ftr, state, palette, true);
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let [hdr, r1, preview_area, r2, ftr] = [
+        chunks.first().copied().unwrap_or(area),
+        chunks.get(1).copied().unwrap_or(area),
+        chunks.get(2).copied().unwrap_or(area),
+        chunks.get(3).copied().unwrap_or(area),
+        chunks.get(4).copied().unwrap_or(area),
+    ];
+    render_header(frame, hdr, state, snap, eval, palette, false);
+    render_hairline(frame, r1, palette);
+    render_report_preview(frame, preview_area, state, palette);
+    render_hairline(frame, r2, palette);
+    render_footer(frame, ftr, state, palette, false);
 }
 
 fn render_full(
@@ -65,7 +128,6 @@ fn render_full(
     let ribbon_h = 5 + scrub_banner;
     let sub_rows = subsystem_line_count(snap, eval, true);
     let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.input_mode != InputMode::ReportPreview
         && state.inspector_open
         && state.selected_workload().is_some();
     let reserved = 1 + 1 + ribbon_h + u16::from(has_anomaly) + 1 + sub_rows + 1 + 1 + 1;
@@ -135,8 +197,6 @@ fn render_full(
 
     if state.input_mode == InputMode::HostSwitcher {
         render_host_switcher(frame, work_area, state, palette);
-    } else if state.input_mode == InputMode::ReportPreview {
-        render_report_preview(frame, work_area, state, palette);
     } else if show_inspector && area.width >= 112 {
         let cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
             .split(work_area);
@@ -166,7 +226,6 @@ fn render_compact(
     let has_anomaly = eval.anomaly.is_some();
     let sub_rows = subsystem_line_count(snap, eval, false);
     let show_inspector = state.input_mode != InputMode::HostSwitcher
-        && state.input_mode != InputMode::ReportPreview
         && state.inspector_open
         && state.selected_workload().is_some();
     let reserved = 1 + 1 + u16::from(has_anomaly) + sub_rows + 1 + 1 + 1;
@@ -217,8 +276,6 @@ fn render_compact(
     render_hairline(frame, r2, palette);
     if state.input_mode == InputMode::HostSwitcher {
         render_host_switcher(frame, work_area, state, palette);
-    } else if state.input_mode == InputMode::ReportPreview {
-        render_report_preview(frame, work_area, state, palette);
     } else {
         render_workloads(frame, work_area, state, eval, palette, false);
         if inline_insp_h > 0 {
@@ -237,24 +294,6 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    if state.input_mode == InputMode::ReportPreview {
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        let [hdr, preview_area, ftr] = [
-            chunks.first().copied().unwrap_or(area),
-            chunks.get(1).copied().unwrap_or(area),
-            chunks.get(2).copied().unwrap_or(area),
-        ];
-        render_header(frame, hdr, state, snap, eval, palette, true);
-        render_report_preview(frame, preview_area, state, palette);
-        render_footer(frame, ftr, state, palette, true);
-        return;
-    }
-
     let show_inspector = state.input_mode != InputMode::HostSwitcher
         && state.inspector_open
         && state.selected_workload().is_some();
@@ -290,8 +329,6 @@ fn render_narrow(
     render_hairline(frame, r2, palette);
     if state.input_mode == InputMode::HostSwitcher {
         render_host_switcher(frame, work_area, state, palette);
-    } else if state.input_mode == InputMode::ReportPreview {
-        render_report_preview(frame, work_area, state, palette);
     } else {
         render_workloads(frame, work_area, state, eval, palette, true);
         if inline_insp_h > 0 {

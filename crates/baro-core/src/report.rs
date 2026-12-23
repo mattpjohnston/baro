@@ -789,29 +789,8 @@ impl IncidentReport {
     /// # Errors
     /// Returns [`ReportError`] if the refreshed report fails strict redaction validation.
     pub fn refresh_markers(&mut self, markers: &TaskMarkerStore) -> Result<(), ReportError> {
-        let (marker_start, marker_end) = match (
-            self.observed_range.retained_earliest_ms,
-            self.observed_range.retained_latest_ms,
-        ) {
-            (None, None) => (
-                self.requested_range.from_ms.unwrap_or(0),
-                self.requested_range.to_ms.unwrap_or(u64::MAX),
-            ),
-            (earliest, latest) => {
-                let e = earliest.unwrap_or(0);
-                let l = latest.unwrap_or(e);
-                let req_from = self.requested_range.from_ms.unwrap_or(e);
-                let req_to = self.requested_range.to_ms.unwrap_or(l);
-                (
-                    self.observed_range
-                        .start_ms
-                        .map_or(req_from, |obs| req_from.min(obs)),
-                    self.observed_range
-                        .end_ms
-                        .map_or(req_to, |obs| req_to.max(obs)),
-                )
-            }
-        };
+        let (marker_start, marker_end) =
+            compute_marker_range(&self.requested_range, &self.observed_range);
         let target_ts_ms = self
             .target_measurements
             .as_ref()
@@ -1358,11 +1337,19 @@ fn build_empty_report(
     markers: Option<&TaskMarkerStore>,
     history_capacity: usize,
 ) -> IncidentReport {
+    let observed_range = ObservedRange {
+        start_ms: None,
+        end_ms: None,
+        duration_ms: 0,
+        retained_earliest_ms: None,
+        retained_latest_ms: None,
+    };
+    let (marker_start, marker_end) = compute_marker_range(&requested_range, &observed_range);
     let mut redacted_items_count = 0_usize;
     let task_markers = build_redacted_markers(
         markers,
-        options.from_ms.unwrap_or(0),
-        options.to_ms.unwrap_or(u64::MAX),
+        marker_start,
+        marker_end,
         options.target_ms,
         &mut redacted_items_count,
     );
@@ -1389,13 +1376,7 @@ fn build_empty_report(
         host_alias: options.host_alias,
         host_context: None,
         requested_range,
-        observed_range: ObservedRange {
-            start_ms: None,
-            end_ms: None,
-            duration_ms: 0,
-            retained_earliest_ms: None,
-            retained_latest_ms: None,
-        },
+        observed_range,
         coverage: HistoryCoverage {
             status: CoverageStatus::Unavailable,
             sample_count: 0,
@@ -1455,11 +1436,19 @@ fn build_expired_window_report(
     let (expired_before_retention, missing_after_retention) = retention_flags;
     let earliest = ordered.first().map(|s| s.timestamp_ms);
     let latest = ordered.last().map(|s| s.timestamp_ms);
+    let observed_range = ObservedRange {
+        start_ms: None,
+        end_ms: None,
+        duration_ms: 0,
+        retained_earliest_ms: earliest,
+        retained_latest_ms: latest,
+    };
+    let (marker_start, marker_end) = compute_marker_range(&requested_range, &observed_range);
     let mut redacted_items_count = 1_usize;
     let task_markers = build_redacted_markers(
         markers,
-        options.from_ms.unwrap_or(0),
-        options.to_ms.unwrap_or(u64::MAX),
+        marker_start,
+        marker_end,
         options.target_ms,
         &mut redacted_items_count,
     );
@@ -1496,6 +1485,8 @@ fn build_expired_window_report(
         !sampling_gaps.is_empty() || purely_before || purely_after,
     );
 
+    let provenance = build_provenance(&options, cadence_ms, history_capacity, ordered.len());
+
     IncidentReport {
         schema: String::from(REPORT_SCHEMA_ID),
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1504,13 +1495,7 @@ fn build_expired_window_report(
         host_alias: options.host_alias,
         host_context,
         requested_range,
-        observed_range: ObservedRange {
-            start_ms: None,
-            end_ms: None,
-            duration_ms: 0,
-            retained_earliest_ms: earliest,
-            retained_latest_ms: latest,
-        },
+        observed_range,
         coverage: HistoryCoverage {
             status,
             sample_count: 0,
@@ -1537,22 +1522,7 @@ fn build_expired_window_report(
         workloads: Vec::new(),
         contradictory_evidence: Vec::new(),
         uncertainties,
-        provenance: ReplayProvenance {
-            source_kind: options.source_kind,
-            reproducible_offline: true,
-            baro_version: String::from(BARO_VERSION),
-            cadence_ms,
-            history_capacity_frames: history_capacity,
-            source_history_capacity_frames: options.source_history_capacity_frames,
-            history_retained_frames: ordered.len(),
-            replay_hint: sanitize_inline_text(
-                options
-                    .replay_hint
-                    .as_deref()
-                    .unwrap_or(DEFAULT_REPLAY_HINT),
-                128,
-            ),
-        },
+        provenance,
         timeline: Vec::new(),
         task_markers,
     }
@@ -2877,6 +2847,22 @@ fn pick_bucket_peak_position(
         .unwrap_or(lo)
 }
 
+fn compute_marker_range(requested: &RequestedRange, observed: &ObservedRange) -> (u64, u64) {
+    match (observed.start_ms, observed.end_ms) {
+        (Some(obs_start), Some(obs_end)) => {
+            let earliest = observed.retained_earliest_ms.unwrap_or(obs_start);
+            let latest = observed.retained_latest_ms.unwrap_or(obs_end);
+            let req_from = requested.from_ms.unwrap_or(earliest);
+            let req_to = requested.to_ms.unwrap_or(latest);
+            (req_from.min(obs_start), req_to.max(obs_end))
+        }
+        _ => (
+            requested.from_ms.unwrap_or(0),
+            requested.to_ms.unwrap_or(u64::MAX),
+        ),
+    }
+}
+
 fn marker_redacted_item_count(section: &TaskMarkersSection) -> usize {
     section.markers.iter().fold(0_usize, |acc, m| {
         acc.saturating_add(1)
@@ -3417,10 +3403,7 @@ fn assemble_populated_report(
         retained_earliest_ms,
         retained_latest_ms,
     );
-    let marker_start = observed_range
-        .start_ms
-        .map_or(req_from, |obs| req_from.min(obs));
-    let marker_end = observed_range.end_ms.map_or(req_to, |obs| req_to.max(obs));
+    let (marker_start, marker_end) = compute_marker_range(&requested_range, &observed_range);
 
     let (target_global_idx, missing_target_note) = unpack_target_resolution(target_resolution);
 

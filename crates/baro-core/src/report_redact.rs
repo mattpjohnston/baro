@@ -452,6 +452,16 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
         if is_ip_or_hostport(bare) {
             return true;
         }
+        // Catch trailing-colon credential keys even when their value is separated by whitespace or quotes
+        // (e.g. `db:password: samplevalue`, `db:password:"samplevalue"`, `token: "abc"`).
+        if bare.ends_with(':')
+            && !bare.contains("::")
+            && let Some(last_seg) = bare.trim_end_matches(':').rsplit(':').next()
+            && !last_seg.is_empty()
+            && is_sensitive_keyword_or_id(&last_seg.to_ascii_lowercase())
+        {
+            return true;
+        }
         let tok = if bare.contains("::") {
             bare
         } else {
@@ -705,12 +715,12 @@ fn is_opaque_id_token(tok: &str) -> bool {
         return true;
     }
     if tok
-        .split(':')
+        .split([':', '.'])
         .any(|part| !part.is_empty() && (has_long_hex_run(part) || is_single_opaque_segment(part)))
     {
         return true;
     }
-    tok.split(['-', '_', ':']).any(|seg| {
+    tok.split(['-', '_', ':', '.']).any(|seg| {
         let lower = seg.to_ascii_lowercase();
         has_secret_prefix(&lower) || has_long_hex_run(seg) || is_single_opaque_segment(seg)
     })

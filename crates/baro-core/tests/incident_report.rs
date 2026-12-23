@@ -2098,3 +2098,142 @@ fn round9_malformed_marker_task_id_and_refresh_markers() {
             .any(|u| u.code == "task_marker_drops")
     );
 }
+
+#[test]
+fn round10_dotted_nanoid_spaced_colon_secret_malformed_ids_and_one_sided_refresh() {
+    // 1. Dotted opaque IDs and trailing-colon spaced/quoted secrets blocked on build & reopen.
+    let cases = [
+        "archive V1stgxr8_z5jdhi6B-myt.zip",
+        "db:password: samplevalue",
+        "db:password:\"samplevalue\"",
+    ];
+    let mut store = TaskMarkerStore::new();
+    for (idx, sum) in cases.iter().enumerate() {
+        let _ = store.ingest(
+            TaskMarker::new(
+                MarkerProducer::new("bench").expect("p"),
+                MarkerScope::new(format!("r10-{idx}")).expect("s"),
+                TaskId::new(format!("t10-{idx}")).expect("id"),
+                MarkerKind::Start,
+                10_000 + u64::try_from(idx).unwrap_or(0) * 100,
+            )
+            .with_summary(MarkerText::new(*sum).expect("sum"), true),
+        );
+    }
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("bench").expect("p"),
+            MarkerScope::new("ok").expect("s"),
+            TaskId::new("t10-ok").expect("id"),
+            MarkerKind::Finish,
+            10_400,
+        )
+        .with_summary(MarkerText::new("note: steady phase").expect("ok"), true),
+    );
+    let rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 12.0, 20.0),
+            build_healthy_snap(10_500, 15.0, 22.0),
+        ],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("r10 rep");
+    for m in rep.task_markers.markers.iter().take(cases.len()) {
+        assert!(m.approved_summary.is_none(), "expected redacted: {m:?}");
+    }
+    let json = rep.to_json_pretty().expect("json");
+    assert!(json.contains("note: steady phase"));
+    for forbidden in cases {
+        let tampered = json.replace("note: steady phase", forbidden);
+        assert!(
+            IncidentReport::from_json_str(&tampered).is_err(),
+            "tampered reopen with `{forbidden}` must fail"
+        );
+    }
+}
+
+#[test]
+fn round10_numeric_or_truncated_task_id_and_one_sided_expired_refresh() {
+    // 1. Numeric task_id on malformed JSON protects sibling approved summaries; truncated task_id fails closed.
+    let mut num_store = TaskMarkerStore::new();
+    let _ = num_store.ingest_ndjson(
+        "{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":424242,\"kind\":\"start\",\"timestamp_ms\":10100}\n\
+         {\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"ok-1\",\"kind\":\"fail\",\"timestamp_ms\":10200,\"summary\":\"Blocked on 424242\",\"approved_for_export\":true}\n",
+    );
+    let num_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 12.0, 20.0),
+            build_healthy_snap(10_500, 14.0, 22.0),
+        ],
+        Some(&num_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("num rep");
+    assert!(!num_rep.to_json_pretty().expect("j").contains("424242"));
+
+    let mut trunc_store = TaskMarkerStore::new();
+    let _ = trunc_store.ingest_ndjson(
+        "{\"task_id\":\"orchid-17\n\
+         {\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"ok-2\",\"kind\":\"fail\",\"timestamp_ms\":10200,\"summary\":\"Blocked on orchid-17\",\"approved_for_export\":true}\n",
+    );
+    let trunc_rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 12.0, 20.0),
+            build_healthy_snap(10_500, 14.0, 22.0),
+        ],
+        Some(&trunc_store),
+        ReportBuildOptions::default(),
+    )
+    .expect("trunc rep");
+    assert!(
+        trunc_rep
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+
+    // 3. One-sided expired window (`to_ms = 5_000` before retained `10_000`) selects identical markers on build and refresh.
+    let mut range_store = TaskMarkerStore::new();
+    let _ = range_store.ingest(TaskMarker::new(
+        MarkerProducer::new("ci").expect("p"),
+        MarkerScope::new("early").expect("s"),
+        TaskId::new("early-1").expect("id"),
+        MarkerKind::Start,
+        2_000,
+    ));
+    let _ = range_store.ingest(TaskMarker::new(
+        MarkerProducer::new("ci").expect("p"),
+        MarkerScope::new("gap").expect("s"),
+        TaskId::new("gap-1").expect("id"),
+        MarkerKind::Fail,
+        7_000,
+    ));
+    let mut expired = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 12.0, 20.0)],
+        Some(&range_store),
+        ReportBuildOptions {
+            to_ms: Some(5_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("one-sided expired");
+    let initial_ts: Vec<u64> = expired
+        .task_markers
+        .markers
+        .iter()
+        .map(|m| m.timestamp_ms)
+        .collect();
+    assert_eq!(initial_ts, vec![2_000]);
+    expired
+        .refresh_markers(&range_store)
+        .expect("refresh one-sided expired");
+    let refreshed_ts: Vec<u64> = expired
+        .task_markers
+        .markers
+        .iter()
+        .map(|m| m.timestamp_ms)
+        .collect();
+    assert_eq!(refreshed_ts, vec![2_000]);
+}

@@ -830,6 +830,8 @@ fn run_tui_multi(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut needs_redraw = true;
+    let marker_poll_interval = Duration::from_millis(250);
+    let mut next_marker_poll = Instant::now() + marker_poll_interval;
 
     loop {
         let updates = manager.drain_updates();
@@ -838,7 +840,13 @@ fn run_tui_multi(
                 state.apply_peer_update(upd);
             }
             let _ = state.refresh_markers_file();
+            next_marker_poll = Instant::now() + marker_poll_interval;
             needs_redraw = true;
+        } else if Instant::now() >= next_marker_poll {
+            if state.refresh_markers_file() {
+                needs_redraw = true;
+            }
+            next_marker_poll = Instant::now() + marker_poll_interval;
         }
 
         if needs_redraw {
