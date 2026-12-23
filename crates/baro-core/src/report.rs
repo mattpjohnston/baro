@@ -19,6 +19,7 @@ use crate::report_redact::{
     is_safe_identifier_label, is_safe_scope_label, open_regular_file_readonly, sanitize_json_error,
     validate_complete_report,
 };
+use crate::sim::SIM_CADENCE_MS;
 use crate::types::{AttentionBucket, DomainError, HealthState, Lens, SystemSnapshot};
 use crate::workloads::{PressureDomain, StabilizedWorkload, classify_historical, group_workloads};
 
@@ -552,6 +553,8 @@ pub struct TaskMarkersSection {
     #[serde(default)]
     pub evicted_count: usize,
     #[serde(default)]
+    pub dropped_lower_priority_count: usize,
+    #[serde(default)]
     pub stale_source: bool,
 }
 
@@ -658,7 +661,7 @@ impl IncidentReport {
         let retained_earliest_ms = ordered.first().map(|s| s.timestamp_ms);
         let retained_latest_ms = ordered.last().map(|s| s.timestamp_ms);
         let cadence_ms = if is_simulated {
-            estimate_cadence_ms(&ordered).or(Some(1_000))
+            Some(SIM_CADENCE_MS)
         } else {
             options
                 .advertised_cadence_ms
@@ -946,6 +949,14 @@ impl IncidentReport {
             } else {
                 String::new()
             };
+            let prio_drop_note = if self.task_markers.dropped_lower_priority_count > 0 {
+                format!(
+                    ", {} lower-priority dropped",
+                    self.task_markers.dropped_lower_priority_count
+                )
+            } else {
+                String::new()
+            };
             let stale_note = if self.task_markers.stale_source {
                 ", stale source"
             } else {
@@ -953,7 +964,7 @@ impl IncidentReport {
             };
             let _ = writeln!(
                 out,
-                "\nTask markers ({} shown{trunc_note}{evict_note}{stale_note}, {} text omitted, {} malformed rejected, {} flood dropped):",
+                "\nTask markers ({} shown{trunc_note}{evict_note}{prio_drop_note}{stale_note}, {} text omitted, {} malformed rejected, {} flood dropped):",
                 self.task_markers.markers.len(),
                 self.task_markers.omitted_text_count,
                 self.task_markers.rejected_malformed_count,
@@ -1299,6 +1310,11 @@ fn build_empty_report(
         ),
     }];
     append_marker_uncertainties(&task_markers, &mut uncertainties);
+    let empty_cadence = options.advertised_cadence_ms.filter(|&ms| ms > 0);
+    let expected_sample_count = match (options.from_ms, options.to_ms) {
+        (Some(from), Some(to)) => expected_empty_window_samples((from, to), empty_cadence, true),
+        _ => 0,
+    };
     IncidentReport {
         schema: String::from(REPORT_SCHEMA_ID),
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1317,7 +1333,7 @@ fn build_empty_report(
         coverage: HistoryCoverage {
             status: CoverageStatus::Unavailable,
             sample_count: 0,
-            expected_sample_count: 0,
+            expected_sample_count,
             compacted_frame_count: 0,
             total_omitted_processes: 0,
             expired_before_retention: false,
@@ -2781,14 +2797,22 @@ fn build_redacted_markers(
         let task_alias = next_deterministic_alias(&mut task_aliases, &namespaced_task_key, "task");
         *redacted_items_count = redacted_items_count.saturating_add(1);
 
-        let (producer, producer_redacted) =
-            redact_marker_producer(raw_producer, &forbidden_tokens, &mut producer_aliases);
+        let (producer, producer_redacted) = redact_marker_producer(
+            raw_producer,
+            &forbidden_tokens,
+            token_index_overflowed,
+            &mut producer_aliases,
+        );
         if producer_redacted {
             *redacted_items_count = redacted_items_count.saturating_add(1);
         }
 
-        let (scope, scope_redacted) =
-            redact_marker_scope(raw_scope, &forbidden_tokens, &mut scope_aliases);
+        let (scope, scope_redacted) = redact_marker_scope(
+            raw_scope,
+            &forbidden_tokens,
+            token_index_overflowed,
+            &mut scope_aliases,
+        );
         if scope_redacted {
             *redacted_items_count = redacted_items_count.saturating_add(1);
         }
@@ -2825,11 +2849,13 @@ fn build_redacted_markers(
     }
 
     let evicted_count = store.evicted_total();
+    let dropped_lower_priority_count = store.dropped_lower_priority_total();
     let stale_source = store.is_attached_file_stale();
     let present = !markers.is_empty()
         || store.rejected_malformed_total() > 0
         || store.dropped_flood_total() > 0
         || evicted_count > 0
+        || dropped_lower_priority_count > 0
         || stale_source;
     TaskMarkersSection {
         present,
@@ -2839,6 +2865,7 @@ fn build_redacted_markers(
         dropped_flood_count: store.dropped_flood_total(),
         truncated_count,
         evicted_count,
+        dropped_lower_priority_count,
         stale_source,
     }
 }
@@ -2934,9 +2961,11 @@ fn contains_forbidden_token(haystack: &str, needle: &str) -> bool {
 fn redact_marker_producer(
     raw: &str,
     forbidden_tokens: &[&str],
+    token_index_overflowed: bool,
     producer_aliases: &mut HashMap<String, String>,
 ) -> (String, bool) {
-    if is_safe_identifier_label(raw, 48)
+    if !token_index_overflowed
+        && is_safe_identifier_label(raw, 48)
         && !forbidden_tokens
             .iter()
             .any(|tok| contains_forbidden_token(raw, tok))
@@ -2951,9 +2980,11 @@ fn redact_marker_producer(
 fn redact_marker_scope(
     raw: &str,
     forbidden_tokens: &[&str],
+    token_index_overflowed: bool,
     scope_aliases: &mut HashMap<String, String>,
 ) -> (String, bool) {
-    if is_safe_scope_label(raw, 64)
+    if !token_index_overflowed
+        && is_safe_scope_label(raw, 64)
         && !forbidden_tokens
             .iter()
             .any(|tok| contains_forbidden_token(raw, tok))
@@ -3206,6 +3237,18 @@ fn append_marker_uncertainties(task_markers: &TaskMarkersSection, out: &mut Vec<
             detail: format!(
                 "{} earlier task marker(s) were evicted by bounded retention limits while prioritizing failure boundaries.",
                 task_markers.evicted_count
+            ),
+        });
+    }
+    if task_markers.dropped_lower_priority_count > 0 {
+        out.push(UncertaintyNote {
+            code: String::from("task_markers_lower_priority_dropped"),
+            summary: String::from(
+                "Lower-priority task markers were discarded to preserve retained failures",
+            ),
+            detail: format!(
+                "{} incoming lower-priority task marker(s) were discarded so existing failure boundaries stayed intact.",
+                task_markers.dropped_lower_priority_count
             ),
         });
     }

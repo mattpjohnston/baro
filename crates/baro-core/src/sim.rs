@@ -7,6 +7,9 @@ use crate::types::{
     SystemSnapshot, Watts,
 };
 
+/// Deterministic tick interval in milliseconds emitted by [`SimCollector`].
+pub const SIM_CADENCE_MS: u64 = 1_000;
+
 /// Selectable simulation scenario for cross-platform demos and UI verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SimScenario {
@@ -93,7 +96,7 @@ impl SimCollector {
             .saturating_sub((stall_weight * 3.0 * 1_073_741_824.0) as u64);
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Linux"),
@@ -167,7 +170,7 @@ impl SimCollector {
         let mem_press = Percent::new(14.0 + press_weight * 58.0);
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new("mbp-m4").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("macOS"),
@@ -238,7 +241,7 @@ impl SimCollector {
         let avail_mem = 13 * 1024 * 1024 * 1024_u64;
 
         SystemSnapshot {
-            timestamp_ms: self.base_timestamp_ms + tick * 1_000,
+            timestamp_ms: self.base_timestamp_ms + tick * SIM_CADENCE_MS,
             host: HostInfo {
                 id: HostId::new("win-gaming").unwrap_or_else(|_| HostId::localhost()),
                 os_name: String::from("Windows"),

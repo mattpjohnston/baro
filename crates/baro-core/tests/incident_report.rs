@@ -1482,3 +1482,174 @@ fn round4_evicted_ids_priority_and_requested_expected_coverage_hold() {
     assert_eq!(tail.coverage.sample_count, 11);
     assert_eq!(tail.coverage.expected_sample_count, 61);
 }
+
+#[test]
+fn round5_case_insensitive_opaque_digit_hosts_flood_tokens_overflow_and_empty_expected() {
+    // Lowercase KSUID and digitless hex runs rejected across aliases, labels, and text.
+    assert!(HostAlias::new("ci-3nrlkdvwtofvukkkjcnahgjegmu").is_err());
+    assert!(HostAlias::new("runnerdeadbeefdeadbeef").is_err());
+
+    // Digit-leading hostname with port (`3d-build:8443`) redacted while marker survives.
+    let mut store = TaskMarkerStore::new();
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new("net-3d").expect("id"),
+            MarkerKind::Fail,
+            10_000,
+        )
+        .with_summary(
+            MarkerText::new("Connecting to 3d-build:8443 failed").expect("sum"),
+            true,
+        ),
+    );
+    // Flood-dropped 33rd marker's task ID (`orchid-99`) still blocks another producer's summary.
+    for i in 0..32_u32 {
+        let _ = store.ingest(TaskMarker::new(
+            MarkerProducer::new("flooder").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new(format!("fl-{i}")).expect("id"),
+            MarkerKind::Start,
+            10_000,
+        ));
+    }
+    assert_eq!(
+        store.ingest(TaskMarker::new(
+            MarkerProducer::new("flooder").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new("orchid-99").expect("id"),
+            MarkerKind::Start,
+            10_000,
+        )),
+        MarkerIngestStatus::DroppedFloodLimit
+    );
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("observer").expect("p"),
+            MarkerScope::new("watch").expect("s"),
+            TaskId::new("obs-1").expect("id"),
+            MarkerKind::Fail,
+            10_100,
+        )
+        .with_summary(
+            MarkerText::new("Blocked behind orchid-99").expect("sum"),
+            true,
+        ),
+    );
+
+    let rep = IncidentReport::from_snapshots(
+        &[
+            build_healthy_snap(10_000, 10.0, 20.0),
+            build_healthy_snap(11_000, 12.0, 22.0),
+        ],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("round5 rep");
+    let json = rep.to_json_pretty().expect("json");
+    assert!(!json.contains("3d-build:8443"));
+    assert!(!json.contains("orchid-99"));
+    assert_eq!(
+        rep.task_markers
+            .markers
+            .iter()
+            .filter(|m| m.kind == MarkerKind::Fail)
+            .count(),
+        2
+    );
+
+    // Overflowing the 1,024-token private index fails closed for producer, scope, AND summary.
+    let mut ovf = TaskMarkerStore::new();
+    for i in 0..1_050_u64 {
+        let _ = ovf.ingest(TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new(format!("ovf-tok-{i}")).expect("id"),
+            MarkerKind::Start,
+            10_000 + i * 500,
+        ));
+    }
+    let ovf_rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&ovf),
+        ReportBuildOptions {
+            from_ms: Some(10_000),
+            to_ms: Some(600_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("ovf rep");
+    assert_ne!(ovf_rep.task_markers.markers.len(), 0);
+    assert!(
+        ovf_rep
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted)
+    );
+}
+
+#[test]
+fn round5_lower_priority_drop_empty_expected_and_sparse_sim_cadence_hold() {
+    // Lower-priority drop tracked separately from eviction, empty history honors requested expected count,
+    // and sparse simulated frames keep 1s simulated cadence (0s & 3s -> 4 expected, not 2).
+    let mut fail_full = TaskMarkerStore::new();
+    for batch in 0..4_u64 {
+        for i in 0..16_u64 {
+            let _ = fail_full.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("run").expect("s"),
+                TaskId::new(format!("f-{batch}-{i}")).expect("id"),
+                MarkerKind::Fail,
+                10_000 + batch * 15_000 + i * 10,
+            ));
+        }
+    }
+    assert_eq!(fail_full.evicted_total(), 0);
+    assert_eq!(
+        fail_full.ingest(TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new("low-start").expect("id"),
+            MarkerKind::Start,
+            90_000,
+        )),
+        MarkerIngestStatus::DroppedLowerPriority
+    );
+    assert_eq!(fail_full.evicted_total(), 0);
+    assert_eq!(fail_full.dropped_lower_priority_total(), 1);
+
+    let empty_rep = IncidentReport::from_snapshots(
+        &[],
+        Some(&fail_full),
+        ReportBuildOptions {
+            from_ms: Some(0),
+            to_ms: Some(60_000),
+            advertised_cadence_ms: Some(1_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("empty expected");
+    assert_eq!(empty_rep.coverage.expected_sample_count, 61);
+    assert_eq!(empty_rep.task_markers.evicted_count, 0);
+    assert_eq!(empty_rep.task_markers.dropped_lower_priority_count, 1);
+    assert!(
+        empty_rep
+            .render_text_summary()
+            .contains("lower-priority dropped")
+    );
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let four = sim.preseed_history(4);
+    let sparse_sim = vec![
+        four.first().expect("0").clone(),
+        four.get(3).expect("3").clone(),
+    ];
+    let sparse_rep =
+        IncidentReport::from_snapshots(&sparse_sim, None, ReportBuildOptions::default())
+            .expect("sparse sim");
+    assert_eq!(sparse_rep.provenance.cadence_ms, Some(1_000));
+    assert_eq!(sparse_rep.coverage.sample_count, 2);
+    assert_eq!(sparse_rep.coverage.expected_sample_count, 4);
+}

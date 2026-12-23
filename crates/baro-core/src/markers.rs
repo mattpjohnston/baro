@@ -392,6 +392,7 @@ pub struct MarkerIngestSummary {
     pub rejected_malformed: usize,
     pub dropped_flood: usize,
     pub evicted_oldest: usize,
+    pub dropped_lower_priority: usize,
     pub truncated_input_lines: usize,
     pub warnings: Vec<String>,
 }
@@ -497,6 +498,7 @@ pub struct TaskMarkerStore {
     rejected_malformed_total: usize,
     dropped_flood_total: usize,
     evicted_total: usize,
+    dropped_lower_priority_total: usize,
     seen_private_tokens: Vec<String>,
     seen_private_token_set: HashSet<String>,
     private_tokens_overflowed: bool,
@@ -537,6 +539,7 @@ impl TaskMarkerStore {
             rejected_malformed_total: 0,
             dropped_flood_total: 0,
             evicted_total: 0,
+            dropped_lower_priority_total: 0,
             seen_private_tokens: Vec::new(),
             seen_private_token_set: HashSet::new(),
             private_tokens_overflowed: false,
@@ -573,6 +576,12 @@ impl TaskMarkerStore {
     #[must_use]
     pub const fn evicted_total(&self) -> usize {
         self.evicted_total
+    }
+
+    /// Total incoming lower-priority markers discarded to preserve higher-priority retained failures.
+    #[must_use]
+    pub const fn dropped_lower_priority_total(&self) -> usize {
+        self.dropped_lower_priority_total
     }
 
     /// Whether the last refresh of an attached marker file failed (file missing, unsafe, or oversized).
@@ -628,6 +637,10 @@ impl TaskMarkerStore {
             return MarkerIngestStatus::DuplicateIgnored;
         }
 
+        // Record validated private tokens before flood-limit checks so even flood-dropped
+        // markers cannot have their private IDs leaked by later approved summaries.
+        self.record_private_tokens_for(&marker);
+
         let key = marker.producer.as_str().to_owned();
         if !self.producer_windows.contains_key(&key)
             && self.producer_windows.len() >= MAX_TRACKED_PRODUCERS
@@ -670,8 +683,6 @@ impl TaskMarkerStore {
             return MarkerIngestStatus::DroppedFloodLimit;
         }
 
-        self.record_private_tokens_for(&marker);
-
         let per_producer_cap = MAX_RETAINED_PER_PRODUCER.min(self.capacity);
         let producer_owned = self
             .markers
@@ -693,7 +704,8 @@ impl TaskMarkerStore {
                     .map_or(0, |existing| marker_kind_rank(existing.kind));
                 if marker_kind_rank(marker.kind) < victim_rank {
                     // Never allow an incoming lower-priority marker to displace higher-priority retained failures.
-                    self.evicted_total = self.evicted_total.saturating_add(1);
+                    self.dropped_lower_priority_total =
+                        self.dropped_lower_priority_total.saturating_add(1);
                     return MarkerIngestStatus::DroppedLowerPriority;
                 }
                 let _ = self.markers.remove(pos);
@@ -780,7 +792,8 @@ impl TaskMarkerStore {
                         }
                     }
                     MarkerIngestStatus::DroppedLowerPriority => {
-                        summary.evicted_oldest = summary.evicted_oldest.saturating_add(1);
+                        summary.dropped_lower_priority =
+                            summary.dropped_lower_priority.saturating_add(1);
                     }
                 },
                 Err(err) => {
@@ -897,6 +910,7 @@ impl TaskMarkerStore {
         self.rejected_malformed_total = 0;
         self.dropped_flood_total = 0;
         self.evicted_total = 0;
+        self.dropped_lower_priority_total = 0;
         self.seen_private_tokens.clear();
         self.seen_private_token_set.clear();
         self.private_tokens_overflowed = false;
