@@ -397,8 +397,12 @@ fn has_windows_drive_path(text: &str) -> bool {
 
 fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
     for (idx, &word) in words.iter().enumerate() {
-        let trimmed = word
-            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '*' | ',' | ';'
+            )
+        });
         if trimmed.starts_with("--")
             && trimmed
                 .as_bytes()
@@ -442,7 +446,7 @@ fn has_sensitive_delimited_token(text: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>'
+                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '*' | '<' | '>'
             )
     }) {
         if raw_tok.is_empty() {
@@ -633,7 +637,14 @@ fn is_single_opaque_segment(seg: &str) -> bool {
             return true;
         }
     }
-    false
+    // Preserve whole-token URL-safe opaque IDs (e.g. NanoID `V1StGXR8_Z5jdHi6B-myT`).
+    seg.len() >= 20
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && seg.bytes().any(|b| b.is_ascii_digit())
+        && seg.bytes().any(|b| b.is_ascii_uppercase())
+        && seg.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 fn contains_embedded_uuid(tok: &str) -> bool {

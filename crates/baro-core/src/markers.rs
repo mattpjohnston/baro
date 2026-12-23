@@ -578,7 +578,7 @@ impl TaskMarkerStore {
         self.evicted_total
     }
 
-    /// Total incoming lower-priority markers discarded to preserve higher-priority retained failures.
+    /// Total incoming lower-priority markers discarded to preserve higher-priority retained boundaries.
     #[must_use]
     pub const fn dropped_lower_priority_total(&self) -> usize {
         self.dropped_lower_priority_total
@@ -703,7 +703,7 @@ impl TaskMarkerStore {
                     .get(pos)
                     .map_or(0, |existing| marker_kind_rank(existing.kind));
                 if marker_kind_rank(marker.kind) < victim_rank {
-                    // Never allow an incoming lower-priority marker to displace higher-priority retained failures.
+                    // Never allow an incoming lower-priority marker to displace higher-priority retained boundaries.
                     self.dropped_lower_priority_total =
                         self.dropped_lower_priority_total.saturating_add(1);
                     return MarkerIngestStatus::DroppedLowerPriority;
@@ -736,6 +736,7 @@ impl TaskMarkerStore {
     pub fn ingest_ndjson_bytes(&mut self, raw: &[u8]) -> MarkerIngestSummary {
         let mut summary = MarkerIngestSummary::default();
         if raw.len() > MAX_MARKER_INPUT_BYTES {
+            self.private_tokens_overflowed = true;
             self.rejected_malformed_total = self.rejected_malformed_total.saturating_add(1);
             summary.rejected_malformed = summary.rejected_malformed.saturating_add(1);
             summary.push_warning(format!(
@@ -753,6 +754,8 @@ impl TaskMarkerStore {
                 continue;
             }
             if non_empty_lines >= MAX_MARKER_INPUT_LINES {
+                // Truncated lines could carry unindexed private IDs; fail closed on producer/scope/summary.
+                self.private_tokens_overflowed = true;
                 summary.truncated_input_lines = summary.truncated_input_lines.saturating_add(1);
                 self.dropped_flood_total = self.dropped_flood_total.saturating_add(1);
                 summary.dropped_flood = summary.dropped_flood.saturating_add(1);

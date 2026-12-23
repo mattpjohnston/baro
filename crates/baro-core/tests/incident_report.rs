@@ -1653,3 +1653,147 @@ fn round5_lower_priority_drop_empty_expected_and_sparse_sim_cadence_hold() {
     assert_eq!(sparse_rep.coverage.sample_count, 2);
     assert_eq!(sparse_rep.coverage.expected_sample_count, 4);
 }
+
+#[test]
+fn round6_nanoid_markdown_backticks_ndjson_truncation_sparse_sim_and_neutral_drop_wording() {
+    // URL-safe NanoID with separators rejected.
+    assert!(HostAlias::new("V1StGXR8_Z5jdHi6B-myT").is_err());
+
+    // Markdown backtick-wrapped host:port redacted on build AND rejected on tampered offline reopen.
+    let mut store = TaskMarkerStore::new();
+    let _ = store.ingest(
+        TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("build").expect("s"),
+            TaskId::new("md-1").expect("id"),
+            MarkerKind::Fail,
+            10_000,
+        )
+        .with_summary(
+            MarkerText::new("Connecting to `3d-build:8443` failed").expect("sum"),
+            true,
+        ),
+    );
+    let md_rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&store),
+        ReportBuildOptions::default(),
+    )
+    .expect("md rep");
+    let md_json = md_rep.to_json_pretty().expect("json");
+    assert!(!md_json.contains("3d-build:8443"));
+    let mut tampered: serde_json::Value = serde_json::from_str(&md_json).expect("val");
+    let mk0 = tampered
+        .pointer_mut("/task_markers/markers/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("mk0");
+    let _ = mk0.insert(String::from("text_redacted"), serde_json::json!(false));
+    let _ = mk0.insert(
+        String::from("approved_summary"),
+        serde_json::json!("Connecting to `3d-build:8443` failed"),
+    );
+    assert!(IncidentReport::from_json_str(&tampered.to_string()).is_err());
+
+    // NDJSON truncation past 2,048 lines fails closed for producer, scope, and summary.
+    let mut ndjson = String::new();
+    for i in 0..1_024_u64 {
+        let ts = 10_000 + i * 1_000;
+        let _ = writeln!(
+            ndjson,
+            "{{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"job-{i}\",\"kind\":\"start\",\"timestamp_ms\":{ts}}}"
+        );
+        let summary_field = if i == 1_023 {
+            ",\"summary\":\"Blocked behind orchid-extra\",\"approved_for_export\":true"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            ndjson,
+            "{{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"job-{i}\",\"kind\":\"finish\",\"timestamp_ms\":{}{summary_field}}}",
+            ts + 500
+        );
+    }
+    let _ = writeln!(
+        ndjson,
+        "{{\"producer\":\"ci\",\"scope\":\"build\",\"task_id\":\"orchid-extra\",\"kind\":\"start\",\"timestamp_ms\":2000000}}"
+    );
+    let mut trunc_store = TaskMarkerStore::new();
+    let _ = trunc_store.ingest_ndjson(&ndjson);
+    let trunc_rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&trunc_store),
+        ReportBuildOptions {
+            from_ms: Some(10_000),
+            to_ms: Some(2_000_000),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("trunc ndjson rep");
+    assert!(
+        !trunc_rep
+            .to_json_pretty()
+            .expect("json")
+            .contains("orchid-extra")
+    );
+    assert!(
+        trunc_rep
+            .task_markers
+            .markers
+            .iter()
+            .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
+    );
+}
+
+#[test]
+fn round6_sparse_sim_coverage_and_neutral_lower_priority_drop_wording() {
+    // Sparse simulated frames at 0s, 3s, 6s (3 observed vs 7 expected) classify as Sparse (not Complete).
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let seven = sim.preseed_history(7);
+    let sparse3 = vec![
+        seven.first().expect("0").clone(),
+        seven.get(3).expect("3").clone(),
+        seven.get(6).expect("6").clone(),
+    ];
+    let sparse_rep = IncidentReport::from_snapshots(&sparse3, None, ReportBuildOptions::default())
+        .expect("sparse3");
+    assert_eq!(sparse_rep.coverage.sample_count, 3);
+    assert_eq!(sparse_rep.coverage.expected_sample_count, 7);
+    assert_eq!(sparse_rep.coverage.status, CoverageStatus::Sparse);
+
+    // Lower-priority drop uncertainty when only Finish markers retained does NOT falsely claim failures.
+    let mut finish_full = TaskMarkerStore::new();
+    for batch in 0..4_u64 {
+        for i in 0..16_u64 {
+            let _ = finish_full.ingest(TaskMarker::new(
+                MarkerProducer::new("ci").expect("p"),
+                MarkerScope::new("run").expect("s"),
+                TaskId::new(format!("fin-{batch}-{i}")).expect("id"),
+                MarkerKind::Finish,
+                10_000 + batch * 15_000 + i * 10,
+            ));
+        }
+    }
+    assert_eq!(
+        finish_full.ingest(TaskMarker::new(
+            MarkerProducer::new("ci").expect("p"),
+            MarkerScope::new("run").expect("s"),
+            TaskId::new("late-start").expect("id"),
+            MarkerKind::Start,
+            90_000,
+        )),
+        MarkerIngestStatus::DroppedLowerPriority
+    );
+    let fin_rep = IncidentReport::from_snapshots(
+        &[build_healthy_snap(10_000, 10.0, 20.0)],
+        Some(&finish_full),
+        ReportBuildOptions::default(),
+    )
+    .expect("fin rep");
+    let drop_note = fin_rep
+        .uncertainties
+        .iter()
+        .find(|u| u.code == "task_markers_lower_priority_dropped")
+        .expect("drop note");
+    assert!(!drop_note.summary.to_ascii_lowercase().contains("failure"));
+    assert!(!drop_note.detail.to_ascii_lowercase().contains("failure"));
+}

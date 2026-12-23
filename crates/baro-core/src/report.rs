@@ -2501,11 +2501,23 @@ fn build_coverage(
         compute_expected_sample_count(ordered, window_indices, req_bounds, cadence_ms);
     let unavailable_sensors = collect_unavailable_sensors(target_snap);
 
+    let is_simulated = target_snap.host.hardware_summary.ends_with("(simulated)");
+    let missing_expected = if is_simulated {
+        window_indices.len() < expected_sample_count
+    } else {
+        let jitter_allowance = (expected_sample_count / 10).max(2);
+        expected_sample_count > window_indices.len().saturating_add(jitter_allowance)
+    };
+
     let status = if expired_before_retention {
         CoverageStatus::PartiallyExpired
     } else if compacted_frame_count > 0 {
         CoverageStatus::PartialCompacted
-    } else if window_indices.len() < 3 || !sampling_gaps.is_empty() || missing_after_retention {
+    } else if window_indices.len() < 3
+        || missing_expected
+        || !sampling_gaps.is_empty()
+        || missing_after_retention
+    {
         CoverageStatus::Sparse
     } else {
         CoverageStatus::Complete
@@ -3244,10 +3256,10 @@ fn append_marker_uncertainties(task_markers: &TaskMarkersSection, out: &mut Vec<
         out.push(UncertaintyNote {
             code: String::from("task_markers_lower_priority_dropped"),
             summary: String::from(
-                "Lower-priority task markers were discarded to preserve retained failures",
+                "Lower-priority task markers were discarded to preserve higher-priority boundaries",
             ),
             detail: format!(
-                "{} incoming lower-priority task marker(s) were discarded so existing failure boundaries stayed intact.",
+                "{} incoming lower-priority task marker(s) were discarded so existing higher-priority boundaries stayed intact.",
                 task_markers.dropped_lower_priority_count
             ),
         });
