@@ -23,6 +23,9 @@ SAMPLE_CHECKSUMS = "\n".join(
         f"{'A' * 64}  baro-v0.1.0-alpha.5-aarch64-apple-darwin.dmg",
         f"{'b' * 64} *baro-v0.1.0-alpha.5-x86_64-pc-windows-msvc.zip",
         f"{'c' * 64}  baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.tar.gz",
+        f"{'1' * 64}  baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.deb",
+        f"{'2' * 64}  baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.rpm",
+        f"{'3' * 64}  baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.AppImage",
         f"{'d' * 64}  baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.tar.gz.sha256",
         f"{'e' * 64}  SHA256SUMS.txt",
         f"{'f' * 64}  release-manifest.json",
@@ -39,7 +42,7 @@ class RenderTapTests(unittest.TestCase):
             self.assertEqual(
                 parsed["baro-v0.1.0-alpha.5-aarch64-apple-darwin.dmg"], "a" * 64
             )
-            self.assertEqual(len(parsed), 3)
+            self.assertEqual(len(parsed), 6)
 
             dotted = Path(tmp) / "dotted.txt"
             dotted.write_text(
@@ -102,7 +105,13 @@ class RenderTapTests(unittest.TestCase):
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["tag"], "v0.1.0-alpha.5")
             self.assertTrue(manifest["prerelease"])
-            self.assertEqual(len(manifest["assets"]), 3)
+            self.assertEqual(len(manifest["assets"]), 6)
+            targets = {a["name"]: a["target"] for a in manifest["assets"]}
+            for ext in (".tar.gz", ".deb", ".rpm", ".AppImage"):
+                self.assertEqual(
+                    targets[f"baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu{ext}"],
+                    "x86_64-unknown-linux-gnu",
+                )
 
             cask = (tap_out / "Casks" / "baro.rb").read_text(encoding="utf-8")
             self.assertIn('version "0.1.0-alpha.5"', cask)

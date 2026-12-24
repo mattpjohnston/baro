@@ -553,5 +553,182 @@ class TestPairBundling(unittest.TestCase):
             thread.join(timeout=2.0)
 
 
+class TestLinuxBundles(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pkg = load_package_module()
+
+    def test_linux_package_version_converts_prerelease_to_tilde(self) -> None:
+        self.assertEqual(self.pkg.linux_package_version("0.1.0"), "0.1.0")
+        self.assertEqual(
+            self.pkg.linux_package_version("0.1.0-alpha.8"), "0.1.0~alpha.8"
+        )
+        self.assertEqual(
+            self.pkg.linux_package_version("0.1.0-rc.1-hotfix"), "0.1.0~rc.1.hotfix"
+        )
+        for bad in ("", "v0.1.0", "0.1.0 alpha", "../0.1.0"):
+            with self.assertRaises(ValueError):
+                self.pkg.linux_package_version(bad)
+
+    def test_load_and_verify_appimage_runtime_pin(self) -> None:
+        import hashlib
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / "runtime-x86_64"
+            payload = b"fake-runtime-bytes"
+            rt.write_bytes(payload)
+            good_sha = hashlib.sha256(payload).hexdigest()
+            pin_path = root / "pin.json"
+            pin_path.write_text(
+                json.dumps(
+                    {
+                        "repo": "AppImage/type2-runtime",
+                        "tag": "20251108",
+                        "asset": "runtime-x86_64",
+                        "url": "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
+                        "sha256": good_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pin = self.pkg.load_appimage_runtime_pin(pin_path)
+            self.assertEqual(self.pkg.verify_appimage_runtime(rt, pin), rt.resolve())
+
+            bad_pin = dict(pin, sha256="0" * 64)
+            with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                self.pkg.verify_appimage_runtime(rt, bad_pin)
+
+            link = root / "runtime-link"
+            link.symlink_to(rt)
+            with self.assertRaisesRegex(SystemExit, "non-symlink"):
+                self.pkg.verify_appimage_runtime(link, pin)
+
+            insecure = dict(pin, url="http://example.com/runtime-x86_64")
+            pin_path.write_text(json.dumps(insecure), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "https://"):
+                self.pkg.load_appimage_runtime_pin(pin_path)
+
+    def test_render_deb_control_rpm_spec_and_apprun(self) -> None:
+        import tempfile
+
+        control = self.pkg.render_deb_control("0.1.0-alpha.8", 4096)
+        self.assertIn("Package: baro\n", control)
+        self.assertIn("Version: 0.1.0~alpha.8\n", control)
+        self.assertIn("Architecture: amd64\n", control)
+        self.assertIn("Installed-Size: 4096\n", control)
+        self.assertIn("libc6 (>= 2.39)", control)
+        self.assertIn("libxcb-xkb1", control)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "fhs"
+            (stage / "usr" / "bin").mkdir(parents=True)
+            (stage / "usr" / "libexec").mkdir(parents=True)
+            (stage / "usr" / "bin" / "baro").write_bytes(b"bin")
+            (stage / "usr" / "libexec" / "baro-net-pair").write_bytes(b"helper")
+            spec = self.pkg.render_rpm_spec("0.1.0-alpha.8", stage)
+            self.assertIn("Version: 0.1.0~alpha.8\n", spec)
+            self.assertIn("AutoReqProv: no\n", spec)
+            self.assertIn("%global debug_package %{nil}\n", spec)
+            self.assertIn("%define _build_id_links none\n", spec)
+            self.assertIn("%global __brp_strip %{nil}\n", spec)
+            self.assertIn('%dir "/usr/share/doc/baro"\n', spec)
+            self.assertIn('"/usr/bin/baro"\n', spec)
+            self.assertIn('"/usr/libexec/baro-net-pair"\n', spec)
+
+            bad = stage / "usr" / "bin" / "bad%name"
+            bad.write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "Unsafe character"):
+                self.pkg.render_rpm_spec("0.1.0-alpha.8", stage)
+
+        apprun = self.pkg.render_appimage_apprun()
+        self.assertTrue(apprun.startswith("#!/bin/sh\n"))
+        self.assertIn('basename -- "${ARGV0:-$0}"', apprun)
+        self.assertIn('exec "$HERE/usr/libexec/baro-net-pair" "$@"', apprun)
+        self.assertIn('exec "$HERE/usr/bin/baro-gui" "$@"', apprun)
+
+    def test_parse_glibc_requirements_per_soname(self) -> None:
+        sample = (
+            "Version needs section '.gnu.version_r' contains 4 entries:\n"
+            "  0x0000: Version: 1  File: libgcc_s.so.1  Cnt: 1\n"
+            "  0x0010:   Name: GCC_4.2.0  Flags: none  Version: 4\n"
+            "  0x0020: Version: 1  File: libm.so.6  Cnt: 2\n"
+            "  0x0030:   Name: GLIBC_2.2.5  Flags: none  Version: 7\n"
+            "  0x0040:   Name: GLIBC_2.43  Flags: none  Version: 14\n"
+            "  0x0050: Version: 1  File: libpthread.so.0  Cnt: 2\n"
+            "  0x0060:   Name: GLIBC_2.2.5  Flags: none  Version: 8\n"
+            "  0x0070:   Name: GLIBC_2.3.4  Flags: none  Version: 9\n"
+            "  0x0080: Version: 1  File: libc.so.6  Cnt: 2\n"
+            "  0x0090:   Name: GLIBC_2.17  Flags: none  Version: 19\n"
+            "  0x00a0:   Name: GLIBC_2.39  Flags: none  Version: 25\n"
+            "Version symbols section '.gnu.version' contains 10 entries:\n"
+            "  000: 1 (GLIBC_2.99)\n"
+        )
+        reqs = self.pkg.parse_glibc_requirements(sample)
+        self.assertEqual(
+            reqs,
+            {
+                "libm.so.6": (2, 43),
+                "libpthread.so.0": (2, 3, 4),
+                "libc.so.6": (2, 39),
+            },
+        )
+        self.assertEqual(self.pkg._glibc_sort_key((2, 39)), (2, 39, 0))
+        self.assertFalse(self.pkg._glibc_sort_key((2, 39, 0)) > self.pkg.MAX_CI_GLIBC)
+        with self.assertRaises(ValueError):
+            self.pkg.parse_glibc_requirements("no version needs section")
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "fhs"
+            (stage / "usr" / "bin").mkdir(parents=True)
+            (stage / "usr" / "bin" / "baro").write_bytes(b"bin")
+            spec = self.pkg.render_rpm_spec("0.1.0-alpha.8", stage, reqs)
+            self.assertIn("Requires: libc.so.6(GLIBC_2.39)(64bit)\n", spec)
+            self.assertIn("Requires: libm.so.6(GLIBC_2.43)(64bit)\n", spec)
+            self.assertIn("Requires: libpthread.so.0(GLIBC_2.3.4)(64bit)\n", spec)
+            self.assertNotIn("libpthread.so.0(GLIBC_2.3)", spec)
+            self.assertNotIn("libc.so.6(GLIBC_2.43)", spec)
+
+    def test_apprun_dispatches_argv0_with_unset_path(self) -> None:
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp)
+            (appdir / "usr" / "bin").mkdir(parents=True)
+            (appdir / "usr" / "libexec").mkdir(parents=True)
+            for rel in (
+                "usr/bin/baro",
+                "usr/bin/barod",
+                "usr/bin/baro-gui",
+                "usr/libexec/baro-net-pair",
+            ):
+                stub = appdir / rel
+                stub.write_text(
+                    f'#!/bin/sh\nprintf "{rel}:%s" "$*"\n', encoding="utf-8"
+                )
+                stub.chmod(0o755)
+            apprun = appdir / "AppRun"
+            apprun.write_text(self.pkg.render_appimage_apprun(), encoding="utf-8")
+            apprun.chmod(stat.S_IRWXU)
+
+            for argv0, expected in (
+                ("/tmp/baro", "usr/bin/baro:--version"),
+                ("/tmp/barod", "usr/bin/barod:--version"),
+                ("/tmp/baro-net-pair", "usr/libexec/baro-net-pair:--version"),
+                ("/tmp/Baro.AppImage", "usr/bin/baro-gui:--version"),
+            ):
+                env = {"ARGV0": argv0}
+                out = subprocess.check_output(
+                    ["/bin/sh", str(apprun), "--version"],
+                    env=env,
+                    text=True,
+                )
+                self.assertEqual(out, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

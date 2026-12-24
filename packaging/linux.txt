@@ -27,3 +27,15 @@ Scripted snapshot
 To replace or remove this build, close the clients. If the daemon is running,
 run ./baro server stop before deleting the programs and any menu entry.
 Extract updates into a new folder. Removing the programs leaves settings in place.
+
+Native Linux .deb and .rpm packages install baro, barod, and baro-gui under
+/usr/bin, baro-net-pair under /usr/libexec, the desktop entry under
+/usr/share/applications/baro.desktop, the icon under
+/usr/share/icons/hicolor/scalable/apps/baro.svg, and docs under
+/usr/share/doc/baro. Removing the package leaves settings under ~/.config/baro
+intact.
+
+The portable .AppImage carries that layout internally inside one executable
+file, dispatches baro, barod, and baro-net-pair by symlink name via AppRun
+(defaulting to baro-gui), and uses system xkbcommon, xkbcommon-x11, libxcb,
+and fontconfig libraries.

@@ -40,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh 
 
 Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon.
 
+Starting after `0.1.0-alpha.8`, Linux x86-64 releases also ship native `.deb`, `.rpm`, and `.AppImage` bundles on [GitHub Releases](https://github.com/mattpjohnston/baro/releases) (each with `baro`, `barod`, `baro-gui`, `baro-net-pair`, `baro.desktop`, and `baro.svg`, verified in `SHA256SUMS.txt`).
+
 Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut):
 
 ```powershell

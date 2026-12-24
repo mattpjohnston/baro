@@ -20,4 +20,6 @@ A Windows VM can exercise installation, interaction and software rendering. Hard
 
 In `0.1.0-alpha.8`, `baro-net-pair` is bundled in the macOS app, Linux tarball and Windows ZIP with cross-platform local IPC (including Windows loopback descriptor auth and `tcp-auth:` admin tunneling), and authenticated remote `barod` configuration and confirmed self-restart are included across the GUI, TUI and CLI (`baro server config` / `baro server restart --confirm-restart`).
 
+Starting after `0.1.0-alpha.8`, Linux x86-64 releases also ship native `.deb`, `.rpm`, and `.AppImage` desktop bundles built on Ubuntu 24.04 with the pinned `AppImage/type2-runtime` (`20251108`) and listed in `SHA256SUMS.txt` and `release-manifest.json`.
+
 License choices are in LICENSE-MIT and LICENSE-APACHE. Dependency sources and acknowledgements are in THIRD-PARTY-NOTICES.txt.

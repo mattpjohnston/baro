@@ -88,7 +88,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              install.sh|install.ps1|packaging/*|scripts/package|scripts/package-notices|tests/test_package.py|tests/test_render_tap.py)
+              install.sh|install.ps1|packaging/*|scripts/package|scripts/package-notices|scripts/verify-linux-bundles|tests/test_package.py|tests/test_render_tap.py)
                 package=true
                 ;;
               *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
@@ -236,7 +236,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
+            libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev \
+            rpm squashfs-tools desktop-file-utils cpio
+      - name: Fetch pinned AppImage Type 2 runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/appimage-runtime
+          read -r rt_url rt_sha < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          pin = json.loads(Path("packaging/appimage-runtime.json").read_text(encoding="utf-8"))
+          print(pin["url"], pin["sha256"])
+          PY
+          )
+          curl -fsSL --retry 3 "$rt_url" -o target/appimage-runtime/runtime-x86_64
+          echo "${rt_sha}  target/appimage-runtime/runtime-x86_64" | sha256sum -c -
+          chmod 0755 target/appimage-runtime/runtime-x86_64
       - name: Read pinned pair-transport revision
         id: pair_pin
         shell: bash
@@ -305,9 +322,17 @@ jobs:
             ext=".exe"
             py="python"
           fi
+          extra_args=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            extra_args+=(
+              --appimage-runtime target/appimage-runtime/runtime-x86_64
+              --linux-bundles all
+            )
+          fi
           "$py" scripts/package \
             --pair-helper-bin "vendor-pair-transport/target/${{ matrix.target }}/release/${{ steps.pair_pin.outputs.binary }}${ext}" \
-            --pair-transport-dir vendor-pair-transport
+            --pair-transport-dir vendor-pair-transport \
+            "${extra_args[@]}"
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
@@ -344,8 +369,17 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
+          for expected in \
+            "baro-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "baro-${TAG}-x86_64-unknown-linux-gnu.deb" \
+            "baro-${TAG}-x86_64-unknown-linux-gnu.rpm" \
+            "baro-${TAG}-x86_64-unknown-linux-gnu.AppImage" \
+            "baro-${TAG}-aarch64-apple-darwin.dmg" \
+            "baro-${TAG}-x86_64-pc-windows-msvc.zip"; do
+            test -f "$expected"
+          done
           sha256sum -c ./*.sha256
-          LC_ALL=C sha256sum -- *.tar.gz *.dmg *.zip | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+          LC_ALL=C sha256sum -- *.tar.gz *.deb *.rpm *.AppImage *.dmg *.zip | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
           python3 ../packaging/homebrew/render-tap.py \
             --version "${TAG#v}" \
             --tag "$TAG" \

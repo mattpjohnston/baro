@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 <packages-dir> <artifact-prefix>" >&2
+  exit 2
+fi
+
+PKG_DIR="$(cd "$1" && pwd)"
+PREFIX="$2"
+RUNTIME_BIN="${BARO_CONTAINER_RUNTIME:-}"
+if [ -z "$RUNTIME_BIN" ]; then
+  if command -v podman >/dev/null 2>&1; then
+    RUNTIME_BIN="podman"
+  elif command -v docker >/dev/null 2>&1; then
+    RUNTIME_BIN="docker"
+  else
+    echo "verify-linux-bundles: podman or docker is required" >&2
+    exit 1
+  fi
+fi
+
+DEB_NAME="${PREFIX}.deb"
+RPM_NAME="${PREFIX}.rpm"
+APPIMAGE_NAME="${PREFIX}.AppImage"
+for f in "$DEB_NAME" "$RPM_NAME" "$APPIMAGE_NAME"; do
+  if [ ! -f "$PKG_DIR/$f" ]; then
+    echo "verify-linux-bundles: missing $PKG_DIR/$f" >&2
+    exit 1
+  fi
+done
+
+run_distro_check() {
+  local label="$1"
+  local image="$2"
+  local pkg_kind="$3"
+  local pkg_name="$4"
+  echo "=== ${label} clean container (${pkg_kind} + .AppImage) ==="
+  "$RUNTIME_BIN" run --rm -i \
+    -v "$PKG_DIR:/pkgs:ro,z" \
+    -e "PKG_KIND=$pkg_kind" \
+    -e "PKG_NAME=$pkg_name" \
+    -e "APPIMAGE_NAME=$APPIMAGE_NAME" \
+    "$image" bash -euo pipefail -s <<'EOF'
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local desc="$3"
+  case "$haystack" in
+    *"$needle"*) ;;
+    *)
+      echo "verify-linux-bundles: ${desc} missing ${needle}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+assert_starts_with() {
+  local value="$1"
+  local prefix="$2"
+  local desc="$3"
+  case "$value" in
+    "${prefix}"*) ;;
+    *)
+      echo "verify-linux-bundles: ${desc} expected prefix ${prefix:?}, got ${value}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [ "$PKG_KIND" = "deb" ]; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends "/pkgs/${PKG_NAME}"
+else
+  dnf install -y -q "/pkgs/${PKG_NAME}"
+fi
+
+test -f /usr/share/applications/baro.desktop
+test -f /usr/share/icons/hicolor/scalable/apps/baro.svg
+test -x /usr/libexec/baro-net-pair
+for b in baro barod baro-gui; do
+  ver="$("$b" --version)"
+  assert_starts_with "$ver" "${b} " "${PKG_KIND} ${b} --version"
+  echo "${PKG_KIND} ${b}: ${ver}"
+done
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+export HOME="$WORK/home"
+export XDG_CONFIG_HOME="$WORK/home/.config"
+export XDG_RUNTIME_DIR="$WORK/run"
+export BARO_PAIR_STATE_DIR="$WORK/pair"
+export BARO_PAIR_HELPER_SOCK="$WORK/pair.sock"
+export BARO_DEVICE_POLICY_PATH="$WORK/absent.jsonc"
+mkdir -p "$HOME/.config/baro" "$XDG_RUNTIME_DIR"
+echo "keep=1" > "$HOME/.config/baro/user.txt"
+
+status="$(PATH=/usr/bin:/bin baro pair status --json)"
+assert_contains "$status" '"helper_available": true' "${PKG_KIND} pair status"
+baro server start
+baro server status
+snap="$(baro --once --json)"
+assert_contains "$snap" '"host"' "${PKG_KIND} snapshot"
+baro server stop
+
+if [ "$PKG_KIND" = "deb" ]; then
+  apt-get remove -y -qq baro
+else
+  dnf remove -y -q baro
+fi
+for p in /usr/bin/baro /usr/bin/barod /usr/bin/baro-gui /usr/libexec/baro-net-pair \
+  /usr/share/applications/baro.desktop /usr/share/icons/hicolor/scalable/apps/baro.svg \
+  /usr/share/doc/baro; do
+  test ! -e "$p"
+done
+test -f "$HOME/.config/baro/user.txt"
+echo "${PKG_KIND} install/daemon/remove OK"
+
+# Install only the desktop runtime libs expected on a GUI host so the AppImage
+# test runs with zero /usr/bin/baro or /usr/libexec/baro-net-pair present.
+if [ "$PKG_KIND" = "deb" ]; then
+  apt-get install -y -qq --no-install-recommends \
+    libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-xkb1 libfontconfig1
+else
+  dnf install -y -q libxkbcommon libxkbcommon-x11 libxcb fontconfig
+fi
+
+export APPIMAGE_EXTRACT_AND_RUN=1
+AI="/pkgs/${APPIMAGE_NAME}"
+ai_gui_ver="$("$AI" --version)"
+assert_starts_with "$ai_gui_ver" "baro-gui " "${PKG_KIND} appimage gui --version"
+echo "${PKG_KIND} appimage gui: ${ai_gui_ver}"
+ln -s "$AI" "$WORK/baro"
+ln -s "$AI" "$WORK/barod"
+ln -s "$AI" "$WORK/baro-net-pair"
+ai_cli_ver="$("$WORK/baro" --version)"
+assert_starts_with "$ai_cli_ver" "baro " "${PKG_KIND} appimage baro --version"
+echo "${PKG_KIND} appimage cli: ${ai_cli_ver}"
+ai_barod_ver="$("$WORK/barod" --version)"
+assert_starts_with "$ai_barod_ver" "barod " "${PKG_KIND} appimage barod --version"
+ai_helper_ver="$("$WORK/baro-net-pair" --version)"
+assert_starts_with "$ai_helper_ver" "pair-net-helper " "${PKG_KIND} appimage baro-net-pair --version"
+ai_pair="$(PATH=/usr/bin:/bin "$WORK/baro" pair status --json)"
+assert_contains "$ai_pair" '"helper_available": true' "${PKG_KIND} appimage pair status"
+mkdir -p "$WORK/ai-ext"
+(cd "$WORK/ai-ext" && "$AI" --appimage-extract >/dev/null)
+"$WORK/ai-ext/squashfs-root/usr/bin/baro" server start
+"$WORK/ai-ext/squashfs-root/usr/bin/baro" server status
+ai_snap="$("$WORK/ai-ext/squashfs-root/usr/bin/baro" --once --json)"
+assert_contains "$ai_snap" '"host"' "${PKG_KIND} appimage snapshot"
+"$WORK/ai-ext/squashfs-root/usr/bin/baro" server stop
+echo "${PKG_KIND} appimage OK"
+EOF
+}
+
+run_distro_check "Ubuntu 24.04" "docker.io/library/ubuntu:24.04" "deb" "$DEB_NAME"
+run_distro_check "Fedora 44" "registry.fedoraproject.org/fedora:44" "rpm" "$RPM_NAME"
+echo "All clean-container Linux bundle checks passed."
