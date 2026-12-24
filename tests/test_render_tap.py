@@ -110,10 +110,16 @@ class RenderTapTests(unittest.TestCase):
             self.assertIn('binary "#{appdir}/Baro.app/Contents/MacOS/barod"', cask)
 
             formula = (tap_out / "Formula" / "baro.rb").read_text(encoding="utf-8")
-            self.assertIn("baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.tar.gz", formula)
+            self.assertIn(
+                "baro-v0.1.0-alpha.5-x86_64-unknown-linux-gnu.tar.gz", formula
+            )
             self.assertNotIn('\n  version "0.1.0-alpha.5"', formula)
             self.assertIn(f'sha256 "{"c" * 64}"', formula)
             self.assertIn('bin.install "baro", "barod", "baro-gui"', formula)
+            self.assertIn('libexec.install "baro-net-pair"', formula)
+            self.assertIn(
+                'assert_predicate libexec/"baro-net-pair", :executable?', formula
+            )
 
             stable_sums = SAMPLE_CHECKSUMS.replace("v0.1.0-alpha.5", "v0.1.0")
             sums.write_text(stable_sums + "\n", encoding="utf-8")

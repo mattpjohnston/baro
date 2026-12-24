@@ -2,6 +2,8 @@ Baro preview for Apple Silicon Macs
 
 Copy Baro.app to Applications before use. This build has an ad hoc signature
 and no notarization. Gatekeeper may block launch. The desktop requires Metal.
+The bundled baro-net-pair pairing helper lives inside Baro.app and is managed
+automatically when pairing or paired peers are active.
 
 Run shasum -a 256 -c <image>.dmg.sha256 before opening the disk image.
 

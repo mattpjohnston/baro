@@ -1,3 +1,4 @@
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
@@ -8,11 +9,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::fs::{self, DirBuilder};
+use std::fs::DirBuilder;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+
+use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::history::HistoryStore;
@@ -35,6 +38,7 @@ const MIN_CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(25);
 const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ADMIN_TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Runtime configuration enabling authenticated remote daemon administration on `baro-admin`.
 #[derive(Debug, Clone)]
@@ -320,6 +324,50 @@ impl DaemonServer {
             })
     }
 
+    /// Binds a token-authenticated loopback TCP admin listener (`ClientPrivilege::RemoteAdmin`)
+    /// and atomically writes the 32-byte hex secret to `token_path` for `baro-net-pair` `tcp-auth:`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if writing the secret file, binding loopback TCP, or spawning the thread fails.
+    pub fn serve_admin_tcp_authenticated(
+        &self,
+        token_path: &Path,
+    ) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+        let mut secret = [0_u8; 32];
+        getrandom::fill(&mut secret).map_err(|err| io::Error::other(err.to_string()))?;
+        let hex = encode_hex_lower(&secret);
+        write_admin_token_file(token_path, format!("{hex}\n").as_bytes())?;
+
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = fs::remove_file(token_path);
+                return Err(err);
+            }
+        };
+        let bound = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(err) => {
+                let _ = fs::remove_file(token_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = listener.set_nonblocking(true) {
+            let _ = fs::remove_file(token_path);
+            return Err(err);
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let owned_token_path = token_path.to_path_buf();
+        let handle = thread::Builder::new()
+            .name(String::from("barod-admin-tcp-accept"))
+            .spawn(move || {
+                accept_admin_tcp_loop(&listener, &shared, secret);
+                let _ = fs::remove_file(&owned_token_path);
+            })?;
+        Ok((bound, handle))
+    }
+
     /// Serves one SSH/CLI client stream directly over standard input and output.
     ///
     /// # Errors
@@ -356,6 +404,7 @@ pub fn default_socket_path() -> PathBuf {
     }
     let raw_user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| String::from("user"));
     let sanitized: String = raw_user
         .chars()
@@ -391,6 +440,17 @@ pub fn admin_socket_path_for(socket_path: &Path) -> PathBuf {
         .filter(|s| !s.is_empty())
         .unwrap_or("barod");
     socket_path.with_file_name(format!("{stem}-admin.sock"))
+}
+
+/// Companion `baro-admin` secret token file path placed beside `socket_path` for `tcp-auth:`.
+#[must_use]
+pub fn admin_token_path_for(socket_path: &Path) -> PathBuf {
+    let stem = socket_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("barod");
+    socket_path.with_file_name(format!("{stem}-admin.token"))
 }
 
 /// Default loopback TCP address string.
@@ -469,6 +529,129 @@ fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
             Err(_) => break,
         }
     }
+}
+
+fn accept_admin_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>, secret: [u8; 32]) {
+    while !shared.shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                spawn_admin_tcp_client(stream, Arc::clone(shared), secret);
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secret: [u8; 32]) {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared), true) else {
+        return;
+    };
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
+    let _ = thread::Builder::new()
+        .name(String::from("barod-admin-tcp-client"))
+        .spawn(move || {
+            let _guard = slot;
+            let mut provided = [0_u8; 32];
+            if stream.read_exact(&mut provided).is_err() {
+                return;
+            }
+            if !bool::from(provided.ct_eq(&secret)) {
+                return;
+            }
+            let Ok(writer) = stream.try_clone() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(client_read_timeout(shared.client_idle_timeout)));
+            let idle = Some(shared.client_idle_timeout);
+            let _ = serve_stream(stream, writer, &shared, ClientPrivilege::RemoteAdmin, idle);
+        });
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&hc), Some(&lc)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(hc));
+            out.push(char::from(lc));
+        }
+    }
+    out
+}
+
+fn write_admin_token_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && existing.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write admin token on symlink {}",
+                path.display()
+            ),
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let seq = ADMIN_TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("admin.token"),
+        std::process::id(),
+    );
+    let tmp = path.with_file_name(tmp_name);
+    let mut opts = OpenOptions::new();
+    let _ = opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    let write_res = {
+        #[cfg(unix)]
+        let perm_res = file.set_permissions(fs::Permissions::from_mode(0o600));
+        #[cfg(not(unix))]
+        let perm_res: io::Result<()> = Ok(());
+        perm_res
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.sync_all())
+    };
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn request_shutdown(shared: &Arc<DaemonShared>) {

@@ -1,0 +1,7 @@
+{
+  "repo": "mattpjohnston/pair-transport",
+  "rev": "d79d9ab2c6bed7b09dee653e1cccbf3352db37e8",
+  "package": "pair-helper",
+  "binary": "pair-net-helper",
+  "installed_name": "baro-net-pair"
+}

@@ -58,8 +58,7 @@ pub enum BarodStream {
     #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
-    #[cfg(unix)]
-    Pair(UnixStream),
+    Pair(crate::pairing::PairTransportStream),
     Ssh(SshStream),
 }
 
@@ -184,7 +183,8 @@ impl Read for BarodStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) | Self::Pair(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+            Self::Pair(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
             Self::Ssh(s) => s.read_chunk(buf),
         }
@@ -195,7 +195,8 @@ impl Write for BarodStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) | Self::Pair(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+            Self::Pair(s) => s.write(buf),
             Self::Tcp(s) => s.write(buf),
             Self::Ssh(s) => s.stdin.write(buf),
         }
@@ -204,7 +205,8 @@ impl Write for BarodStream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) | Self::Pair(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+            Self::Pair(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
             Self::Ssh(s) => s.stdin.flush(),
         }
@@ -215,7 +217,8 @@ impl BarodStream {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) | Self::Pair(s) => s.set_read_timeout(timeout),
+            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Pair(s) => s.set_read_timeout(timeout),
             Self::Tcp(s) => s.set_read_timeout(timeout),
             Self::Ssh(s) => {
                 let mut guard = match s.read_timeout.lock() {
@@ -231,7 +234,8 @@ impl BarodStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) | Self::Pair(s) => s.set_write_timeout(timeout),
+            Self::Unix(s) => s.set_write_timeout(timeout),
+            Self::Pair(s) => s.set_write_timeout(timeout),
             Self::Tcp(s) => s.set_write_timeout(timeout),
             Self::Ssh(_) => Ok(()),
         }
@@ -291,7 +295,6 @@ fn connect_single(
     }
 }
 
-#[cfg(unix)]
 fn connect_pair(
     endpoint_id: &str,
     relay_url: Option<&str>,
@@ -306,18 +309,6 @@ fn connect_pair(
         String::from("pair")
     };
     Ok((BarodStream::Pair(stream), label))
-}
-
-#[cfg(not(unix))]
-fn connect_pair(
-    endpoint_id: &str,
-    _relay_url: Option<&str>,
-    _direct_addrs: &[String],
-    _shutdown: Option<&AtomicBool>,
-) -> io::Result<(BarodStream, String)> {
-    Err(crate::pairing::connect_pair_endpoint_unsupported(
-        endpoint_id,
-    ))
 }
 
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStream, String)> {
@@ -605,12 +596,20 @@ fn parse_nonzero_u32(val: u32) -> io::Result<NonZeroU32> {
 
 fn resolve_barod_binary() -> PathBuf {
     let exe_name = if cfg!(windows) { "barod.exe" } else { "barod" };
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.exists() {
-            return sibling;
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&cur)
+            && let Some(dir) = canon.parent()
+        {
+            let sibling = dir.join(exe_name);
+            if sibling.exists() {
+                return sibling;
+            }
         }
     }
     PathBuf::from(exe_name)

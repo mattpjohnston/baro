@@ -62,6 +62,10 @@ struct Cli {
     /// Simulation scenario when `--demo` is enabled.
     #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
     demo_scenario: CliScenario,
+
+    /// Internal handoff marker used solely by Windows self-restart.
+    #[arg(long, hide = true)]
+    restart_handoff: bool,
 }
 
 #[cfg(not(unix))]
@@ -86,28 +90,25 @@ impl Drop for PidFileGuard {
     }
 }
 
-#[cfg(unix)]
 struct PairTcpTargetGuard {
     client: barod::pairing::PairHelperClient,
     addr: std::net::SocketAddr,
-    admin_socket: Option<PathBuf>,
+    admin_target: Option<String>,
     restarting: bool,
 }
 
-#[cfg(unix)]
 impl Drop for PairTcpTargetGuard {
     fn drop(&mut self) {
         if self.restarting {
             return;
         }
         self.client.clear_barod_tcp_target(self.addr);
-        if let Some(ref admin_sock) = self.admin_socket {
-            self.client.clear_barod_admin_socket(admin_sock);
+        if let Some(ref target) = self.admin_target {
+            self.client.clear_barod_admin_target(target);
         }
     }
 }
 
-#[cfg(unix)]
 fn bind_pair_loopback_target(
     server: &DaemonServer,
     pair_client: &barod::pairing::PairHelperClient,
@@ -124,11 +125,10 @@ fn bind_pair_loopback_target(
     server.serve_tcp("127.0.0.1:0").ok()
 }
 
-#[cfg(unix)]
 fn init_pair_loopback_bridge(
     server: &DaemonServer,
     existing_loopback: Option<std::net::SocketAddr>,
-    admin_socket: Option<PathBuf>,
+    admin_target: Option<String>,
     accept_handles: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> Option<PairTcpTargetGuard> {
     let pair_client = barod::pairing::PairHelperClient::from_env();
@@ -144,20 +144,20 @@ fn init_pair_loopback_bridge(
         bound
     };
     let _ = pair_client.record_barod_tcp_target(addr);
-    if let Some(ref sock) = admin_socket {
-        let _ = pair_client.record_barod_admin_socket(sock);
+    if let Some(ref target) = admin_target {
+        let _ = pair_client.record_barod_admin_target(target);
     }
     let bg_client = pair_client.clone();
-    let bg_admin = admin_socket.clone();
+    let bg_admin = admin_target.clone();
     let _ = std::thread::Builder::new()
         .name(String::from("barod-pair-init"))
         .spawn(move || {
-            let _ = bg_client.reconcile_helper_for_targets(addr, bg_admin.as_deref());
+            let _ = bg_client.reconcile_helper_for_admin_target(addr, bg_admin.as_deref());
         });
     Some(PairTcpTargetGuard {
         client: pair_client,
         addr,
-        admin_socket,
+        admin_target,
         restarting: false,
     })
 }
@@ -213,61 +213,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut accept_handles = Vec::new();
-    #[cfg(unix)]
     let default_sock = barod::server::default_socket_path();
     let sock_path = cli
         .socket
         .clone()
         .unwrap_or_else(barod::server::default_socket_path);
+    let abs_sock_path = std::path::absolute(&sock_path).unwrap_or_else(|_| sock_path.clone());
+    let mut owns_default_daemon = false;
+    let mut loopback_pair_addr: Option<std::net::SocketAddr> = None;
+    let mut admin_target: Option<String> = None;
 
     // Bind the primary local Unix socket FIRST so duplicate/losing daemons fail immediately
     // with AddrInUse before touching any shared pairing target file or helper process.
     #[cfg(unix)]
-    let mut owns_default_unix = false;
-    #[cfg(unix)]
-    let mut admin_sock_path: Option<PathBuf> = None;
-    #[cfg(unix)]
     if cli.tcp.is_none() || cli.socket.is_some() {
         accept_handles.push(server.serve_unix(&sock_path)?);
         if !cli.demo {
-            let admin_sock = barod::server::admin_socket_path_for(&sock_path);
+            let admin_sock = barod::server::admin_socket_path_for(&abs_sock_path);
             accept_handles.push(server.serve_admin_unix(&admin_sock)?);
-            admin_sock_path = Some(admin_sock);
+            admin_target = Some(format!("unix:{}", admin_sock.display()));
         }
-        owns_default_unix = sock_path == default_sock;
+        owns_default_daemon = sock_path == default_sock;
     }
-
-    #[cfg(unix)]
-    let mut loopback_pair_addr: Option<std::net::SocketAddr> = None;
 
     if let Some(tcp_addr) = &cli.tcp {
         let (bound, handle) = server.serve_tcp(tcp_addr)?;
-        #[cfg(unix)]
         if bound.ip().is_loopback() {
             loopback_pair_addr = Some(bound);
         }
-        #[cfg(not(unix))]
-        let _ = bound;
         accept_handles.push(handle);
     }
 
-    #[cfg(unix)]
-    let mut pair_target_guard = if !cli.demo && owns_default_unix {
-        init_pair_loopback_bridge(
+    #[cfg(not(unix))]
+    let pid_guard = if cli.tcp.is_none() {
+        let (bound, handle) = bind_default_windows_tcp(
             &server,
-            loopback_pair_addr,
-            admin_sock_path,
-            &mut accept_handles,
-        )
+            &barod::server::default_tcp_addr(),
+            cli.restart_handoff,
+        )?;
+        if bound.ip().is_loopback() {
+            loopback_pair_addr = Some(bound);
+        }
+        accept_handles.push(handle);
+        owns_default_daemon = sock_path == default_sock;
+        PidFileGuard::write(&sock_path)
     } else {
         None
     };
 
     #[cfg(not(unix))]
-    let _pid_guard = if cli.tcp.is_none() {
-        let (_bound, handle) = server.serve_tcp(&barod::server::default_tcp_addr())?;
-        accept_handles.push(handle);
-        PidFileGuard::write(&sock_path)
+    if !cli.demo && (cli.tcp.is_none() || cli.socket.is_some()) {
+        let token_path = barod::server::admin_token_path_for(&abs_sock_path);
+        let (admin_addr, admin_handle) = server.serve_admin_tcp_authenticated(&token_path)?;
+        accept_handles.push(admin_handle);
+        admin_target = Some(format!(
+            "tcp-auth:{admin_addr};token_file={}",
+            token_path.display()
+        ));
+    }
+
+    let mut pair_target_guard = if !cli.demo && owns_default_daemon {
+        init_pair_loopback_bridge(
+            &server,
+            loopback_pair_addr,
+            admin_target,
+            &mut accept_handles,
+        )
     } else {
         None
     };
@@ -276,19 +287,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = h.join();
     }
 
-    #[cfg(unix)]
     if server.take_restart_requested() {
-        if let Some(guard) = pair_target_guard.as_mut() {
-            guard.restarting = true;
+        #[cfg(not(unix))]
+        let pid_opt = pid_guard;
+        #[cfg(unix)]
+        let pid_opt = ();
+        handle_restart_after_join(&cli, server, pair_target_guard.as_mut(), pid_opt)?;
+    }
+    Ok(())
+}
+
+fn handle_restart_after_join(
+    cli: &Cli,
+    server: DaemonServer,
+    mut pair_target_guard: Option<&mut PairTcpTargetGuard>,
+    #[cfg(not(unix))] pid_guard: Option<PidFileGuard>,
+    #[cfg(unix)] _pid_guard: (),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(g) = pair_target_guard.as_deref_mut() {
+        g.restarting = true;
+    }
+    drop(server);
+    #[cfg(not(unix))]
+    drop(pid_guard);
+    #[cfg(unix)]
+    let res = exec_self_restart(cli);
+    #[cfg(not(unix))]
+    let res = spawn_windows_self_restart(cli);
+    if let Err(err) = res {
+        if let Some(g) = pair_target_guard {
+            g.restarting = false;
         }
-        drop(server);
-        if let Err(err) = exec_self_restart(&cli) {
-            if let Some(guard) = pair_target_guard.as_mut() {
-                guard.restarting = false;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn bind_default_windows_tcp(
+    server: &DaemonServer,
+    addr: &str,
+    restart_handoff: bool,
+) -> std::io::Result<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+    if !restart_handoff {
+        return server.serve_tcp(addr);
+    }
+    for attempt in 0..40 {
+        match server.serve_tcp(addr) {
+            Ok(bound) => return Ok(bound),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            return Err(err);
+            Err(err) => return Err(err),
         }
     }
+    server.serve_tcp(addr)
+}
+
+#[cfg(not(unix))]
+fn spawn_windows_self_restart(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    // REASON(2026-12-24): Authorized remote restart spawns the replacement barod process strictly inside barod.
+    #[allow(clippy::disallowed_types)]
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--restart-handoff");
+    if let Some(ref sock) = cli.socket {
+        cmd.arg("--socket").arg(sock);
+    }
+    if let Some(ref tcp) = cli.tcp {
+        cmd.arg("--tcp").arg(tcp);
+    }
+    if cli.demo {
+        cmd.arg("--demo")
+            .arg("--demo-scenario")
+            .arg(match cli.demo_scenario {
+                CliScenario::Ml => "ml",
+                CliScenario::Agents => "agents",
+                CliScenario::Gaming => "gaming",
+            });
+    }
+    #[cfg(windows)]
+    {
+        baro_collectors::windows::prevent_stdio_pipe_inheritance()?;
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+    }
+    let _child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
     Ok(())
 }
 

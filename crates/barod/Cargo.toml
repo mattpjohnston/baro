@@ -13,8 +13,10 @@ path = "src/main.rs"
 baro-collectors.workspace = true
 baro-core.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

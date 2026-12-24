@@ -140,6 +140,10 @@
                 throw "Extracted package is missing $exe."
             }
         }
+        $PairHelperPath = Join-Path $PkgDir "baro-net-pair.exe"
+        if ((Test-Path $PairHelperPath) -and -not (Test-Path $PairHelperPath -PathType Leaf)) {
+            throw "Extracted package contains invalid baro-net-pair.exe entry."
+        }
 
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         $BackupDir = Join-Path $InstallDir (".baro-backup-" + [System.Guid]::NewGuid().ToString("N"))
@@ -168,7 +172,7 @@
                         Move-Item -Path $entry.Backup -Destination $entry.Dest -Force -ErrorAction SilentlyContinue
                     }
                 }
-                throw "Failed to replace files in $InstallDir (close running baro, baro-gui, or barod processes and retry). $($_.Exception.Message)"
+                throw "Failed to replace files in $InstallDir (close running baro, baro-gui, barod, or baro-net-pair processes and retry). $($_.Exception.Message)"
             }
         } finally {
             if (Test-Path $BackupDir) {

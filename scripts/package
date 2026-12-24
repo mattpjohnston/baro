@@ -11,6 +11,8 @@ import platform
 import plistlib
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,12 +21,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "packaging"
+PAIR_PIN_PATH = ASSETS / "pair-transport.json"
 SYSTEM = platform.system()
 WINDOWS = SYSTEM == "Windows"
 MAC = SYSTEM == "Darwin"
 TOOLS = Path("Baro.app/Contents/MacOS") if MAC else Path(".")
 SUFFIX = ".exe" if WINDOWS else ""
 PROGRAMS = ("baro-gui", "baro", "barod")
+HELPER_PROGRAM = "baro-net-pair"
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 
 
 def output(*args: str | Path) -> str:
@@ -81,10 +87,7 @@ def macos_disk_attached(disk: str, timeout_s: float = 15.0) -> bool:
     if result.returncode == 0:
         return True
     detail = f"{result.stderr}\n{result.stdout}".lower()
-    return (
-        "could not find disk" not in detail
-        and "unable to find disk" not in detail
-    )
+    return "could not find disk" not in detail and "unable to find disk" not in detail
 
 
 def detach_macos_image(
@@ -207,6 +210,218 @@ def digest(path: Path) -> str:
         return hashlib.sha256(stream.read()).hexdigest()
 
 
+def load_pair_pin(path: Path = PAIR_PIN_PATH) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"Invalid pair-transport pin file: {path}")
+    required = ("repo", "rev", "package", "binary", "installed_name")
+    pin: dict[str, str] = {}
+    for key in required:
+        val = data.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise SystemExit(f"Missing or empty {key!r} in {path}")
+        pin[key] = val.strip()
+    if not HEX40_RE.match(pin["rev"]):
+        raise SystemExit(
+            f"Expected 40-char lowercase hex rev in {path}, got {pin['rev']!r}"
+        )
+    if pin["installed_name"] != HELPER_PROGRAM:
+        raise SystemExit(
+            f"Expected installed_name={HELPER_PROGRAM!r} in {path}, got {pin['installed_name']!r}"
+        )
+    return pin
+
+
+def resolve_pair_inputs(
+    bin_dir: Path | None,
+    pair_helper_bin: Path | None,
+    pair_transport_dir: Path | None,
+    pin: dict[str, str],
+) -> tuple[Path, Path | None]:
+    helper_names = (
+        f"{pin['installed_name']}{SUFFIX}",
+        f"{pin['binary']}{SUFFIX}",
+    )
+    if bin_dir is None:
+        if pair_helper_bin is None or pair_transport_dir is None:
+            raise SystemExit(
+                "CI packaging requires --pair-helper-bin and --pair-transport-dir"
+            )
+        helper_path = pair_helper_bin.resolve()
+        pt_dir = pair_transport_dir.resolve()
+        if not helper_path.is_file():
+            raise SystemExit(f"Missing pair helper binary: {helper_path}")
+        if not (pt_dir / "Cargo.toml").is_file():
+            raise SystemExit(f"Missing pair-transport manifest under: {pt_dir}")
+        actual_rev = output("git", "-C", pt_dir, "rev-parse", "HEAD")
+        if actual_rev != pin["rev"]:
+            raise SystemExit(
+                f"pair-transport revision mismatch: expected {pin['rev']}, got {actual_rev}"
+            )
+        return helper_path, pt_dir
+
+    if pair_helper_bin is not None:
+        helper_path = pair_helper_bin.resolve()
+        if not helper_path.is_file():
+            raise SystemExit(f"Missing pair helper binary: {helper_path}")
+    else:
+        helper_path = None
+        search_dirs = [
+            bin_dir,
+            ROOT.parent / "pair-transport" / "target" / "release",
+        ]
+        for directory in search_dirs:
+            for candidate_name in helper_names:
+                candidate = directory / candidate_name
+                if candidate.is_file():
+                    helper_path = candidate.resolve()
+                    break
+            if helper_path is not None:
+                break
+        if helper_path is None:
+            raise SystemExit(
+                f"Could not find bundled {pin['installed_name']} / {pin['binary']} helper; "
+                "pass --pair-helper-bin"
+            )
+
+    if pair_transport_dir is not None:
+        pt_dir = pair_transport_dir.resolve()
+        if not (pt_dir / "Cargo.toml").is_file():
+            raise SystemExit(f"Missing pair-transport manifest under: {pt_dir}")
+        return helper_path, pt_dir
+
+    default_pt = ROOT.parent / "pair-transport"
+    if (default_pt / "Cargo.toml").is_file():
+        return helper_path, default_pt.resolve()
+    return helper_path, None
+
+
+def _parse_loopback_addr(addr: str) -> tuple[str, int]:
+    host, sep, port_str = addr.rpartition(":")
+    if not sep or host not in {"127.0.0.1", "[::1]"}:
+        raise RuntimeError(f"Non-loopback helper control descriptor: {addr!r}")
+    try:
+        port = int(port_str)
+    except ValueError as err:
+        raise RuntimeError(f"Invalid helper control port in {addr!r}") from err
+    if not (1 <= port <= 65535):
+        raise RuntimeError(f"Out-of-range helper control port in {addr!r}")
+    return ("::1" if host == "[::1]" else host), port
+
+
+def _recv_json_line(sock: socket.socket) -> dict[str, object]:
+    data = bytearray()
+    while len(data) < 4096:
+        chunk = sock.recv(4096 - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\n" in chunk:
+            break
+    line = bytes(data).split(b"\n", 1)[0].decode("utf-8").strip()
+    if not line:
+        raise RuntimeError("baro-net-pair closed control socket without shutdown reply")
+    parsed = json.loads(line)
+    if not isinstance(parsed, dict):
+        raise TypeError(f"Unexpected shutdown reply: {line!r}")
+    return parsed
+
+
+def _send_helper_shutdown(control_path: Path, timeout_s: float = 2.0) -> None:
+    try:
+        mode = os.lstat(control_path).st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        raise RuntimeError(
+            f"Refusing to connect to symlink control path {control_path}"
+        )
+
+    if hasattr(socket, "AF_UNIX") and stat.S_ISSOCK(mode):
+        payload = json.dumps({"method": "helper.shutdown", "params": {}}) + "\n"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            sock.connect(str(control_path))
+            sock.sendall(payload.encode("utf-8"))
+            reply = _recv_json_line(sock)
+        if reply.get("ok") is not True:
+            raise RuntimeError(f"baro-net-pair rejected shutdown: {reply}")
+        return
+
+    raw = json.loads(control_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != 1
+        or not isinstance(raw.get("addr"), str)
+        or not isinstance(raw.get("token"), str)
+        or not HEX64_RE.match(raw["token"])
+    ):
+        raise RuntimeError(f"Invalid helper control descriptor: {control_path}")
+    connect_host, port = _parse_loopback_addr(raw["addr"])
+    payload = (
+        json.dumps(
+            {
+                "method": "helper.shutdown",
+                "params": {},
+                "auth_token": raw["token"],
+            }
+        )
+        + "\n"
+    )
+    with socket.create_connection((connect_host, port), timeout=timeout_s) as sock:
+        sock.settimeout(timeout_s)
+        sock.sendall(payload.encode("utf-8"))
+        reply = _recv_json_line(sock)
+    if reply.get("ok") is not True:
+        raise RuntimeError(f"baro-net-pair rejected shutdown: {reply}")
+
+
+def _control_endpoint_reachable(control_path: Path) -> bool:
+    try:
+        mode = os.lstat(control_path).st_mode
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(mode):
+        return False
+    if hasattr(socket, "AF_UNIX") and stat.S_ISSOCK(mode):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            try:
+                sock.connect(str(control_path))
+                return True
+            except OSError:
+                return False
+    try:
+        raw = json.loads(control_path.read_text(encoding="utf-8"))
+        connect_host, port = _parse_loopback_addr(raw.get("addr", ""))
+        with socket.create_connection((connect_host, port), timeout=0.5):
+            return True
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def shutdown_pair_helper(control_path: Path, timeout_s: float = 5.0) -> None:
+    try:
+        os.lstat(control_path)
+    except FileNotFoundError:
+        return
+    try:
+        _send_helper_shutdown(control_path, timeout_s=min(2.0, timeout_s))
+    except OSError:
+        if not _control_endpoint_reachable(control_path):
+            return
+        raise
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        # Wait for the helper to finish endpoint teardown and remove its own socket/descriptor.
+        if not os.path.lexists(control_path):
+            return
+        time.sleep(0.05)
+    raise RuntimeError(
+        f"baro-net-pair did not remove control path after shutdown: {control_path}"
+    )
+
+
 def dependencies(binary: Path) -> str:
     if WINDOWS:
         imports = output("llvm-readobj", "--file-headers", "--coff-imports", binary)
@@ -251,6 +466,9 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
         XDG_CONFIG_HOME=str(runtime / "config"),
         BARO_HOSTS_PATH=str(runtime / "hosts.json"),
         BARO_LENSES_PATH=str(runtime / "lenses.json"),
+        BARO_PAIR_STATE_DIR=str(runtime / "pair"),
+        BARO_PAIR_HELPER_SOCK=str(runtime / "baro-net-pair.sock"),
+        BARO_DEVICE_POLICY_PATH=str(runtime / "device-policy.jsonc"),
     )
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
@@ -299,6 +517,46 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
         line != f"{name} {version}" for name, line in versions.items()
     ):
         raise SystemExit(f"Inconsistent Baro versions in package: {versions}")
+    helper_ver = run(HELPER_PROGRAM, "--version")
+    if not helper_ver:
+        raise SystemExit("Bundled baro-net-pair --version returned empty output")
+    idle_pair = json.loads(run("baro", "pair", "status", "--json"))
+    if (
+        idle_pair.get("helper_available") is not True
+        or idle_pair.get("availability", {}).get("state") != "idle"
+    ):
+        raise SystemExit(f"Bundled helper not discovered while idle: {idle_pair}")
+    pair_control = runtime / "baro-net-pair.sock"
+    try:
+        opened = json.loads(
+            run(
+                "baro",
+                "pair",
+                "open",
+                "--scope",
+                "remote-config",
+                "--ttl",
+                "60",
+                "--json",
+            )
+        )
+        invite = opened.get("invite", "")
+        host_eid = opened.get("host_endpoint_id", "")
+        if not isinstance(invite, str) or not invite.startswith("pair-invite/1:"):
+            raise SystemExit(f"Unexpected pair invite output: {opened}")
+        if not isinstance(host_eid, str) or not HEX64_RE.match(host_eid):
+            raise SystemExit(f"Unexpected host_endpoint_id output: {opened}")
+        if opened.get("scope") != "remote-config":
+            raise SystemExit(f"baro pair open did not preserve scope: {opened}")
+        online_pair = json.loads(run("baro", "pair", "status", "--json"))
+        if (
+            online_pair.get("availability", {}).get("state") != "online"
+            or online_pair.get("endpoint_online") is not True
+            or len(online_pair.get("pending_sessions", [])) != 1
+        ):
+            raise SystemExit(f"Expected online pairing session: {online_pair}")
+    finally:
+        shutdown_pair_helper(pair_control)
     run("baro-gui", "--help")
     snapshot = json.loads(run("baro", "--once", "--json"))
     if not snapshot["host"]["id"]:
@@ -406,6 +664,16 @@ def main() -> None:
     parser.add_argument(
         "--bin-dir", type=Path, help="Existing binaries of unknown revision"
     )
+    parser.add_argument(
+        "--pair-helper-bin",
+        type=Path,
+        help="Path to prebuilt pair-net-helper / baro-net-pair binary",
+    )
+    parser.add_argument(
+        "--pair-transport-dir",
+        type=Path,
+        help="Path to pinned pair-transport checkout (for revision & notice collection)",
+    )
     args = parser.parse_args()
     target = output("rustc", "--print", "host-tuple")
     revision = "prebuilt"
@@ -419,6 +687,11 @@ def main() -> None:
         ):
             raise SystemExit("CI checkout or native target mismatch")
         binaries = ROOT / "target" / target / "release"
+
+    pair_pin = load_pair_pin()
+    helper_src, pair_transport_dir = resolve_pair_inputs(
+        args.bin_dir, args.pair_helper_bin, args.pair_transport_dir, pair_pin
+    )
 
     version = output(binaries / ("baro" + SUFFIX), "--version").removeprefix("baro ")
     name = f"baro-dev-{target}-{revision}"
@@ -444,19 +717,28 @@ def main() -> None:
         programs = [tools / (exe + SUFFIX) for exe in PROGRAMS]
         for program in programs:
             shutil.copy2(binaries / program.name, program)
+        helper_dst = tools / (HELPER_PROGRAM + SUFFIX)
+        shutil.copy2(helper_src, helper_dst)
+        packaged_bins = [*programs, helper_dst]
 
-        subprocess.run(
-            [
-                sys.executable,
-                ROOT / "scripts/package-notices",
-                "--target",
-                target,
-                "--output",
-                stage,
-            ],
-            check=True,
-            timeout=360,
-        )
+        notices_cmd = [
+            sys.executable,
+            ROOT / "scripts/package-notices",
+            "--target",
+            target,
+            "--output",
+            stage,
+        ]
+        if pair_transport_dir is not None:
+            notices_cmd.extend(
+                [
+                    "--extra-manifest",
+                    pair_transport_dir / "Cargo.toml",
+                    "--extra-package",
+                    pair_pin["package"],
+                ]
+            )
+        subprocess.run(notices_cmd, check=True, timeout=360)
         shutil.copyfile(ASSETS / "RELEASE.md", stage / "RELEASE.md")
         if MAC:
             resources = tools.parent / "Resources"
@@ -469,7 +751,7 @@ def main() -> None:
                 "RELEASE.md",
             ):
                 shutil.copy2(stage / filename, resources)
-            for helper in programs[1:]:
+            for helper in packaged_bins[1:]:
                 output("codesign", "--force", "--sign", "-", helper)
             with (tools.parent / "Info.plist").open("wb") as plist:
                 plistlib.dump(
@@ -521,7 +803,12 @@ def main() -> None:
                     f"Cargo.lock SHA-256: {digest(ROOT / 'Cargo.lock')}",
                 ]
             )
-        for program in programs:
+        if pair_transport_dir is not None:
+            details.append(f"pair-transport rev: {pair_pin['rev']}")
+            pt_lock = pair_transport_dir / "Cargo.lock"
+            if pt_lock.is_file():
+                details.append(f"pair-transport Cargo.lock SHA-256: {digest(pt_lock)}")
+        for program in packaged_bins:
             details.extend(
                 [f"{digest(program)}  {program.name}", dependencies(program)]
             )

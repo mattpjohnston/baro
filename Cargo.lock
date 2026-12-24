@@ -680,8 +680,10 @@ dependencies = [
  "baro-collectors",
  "baro-core",
  "clap",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
+ "subtle",
  "windows-sys 0.61.2",
 ]
 
