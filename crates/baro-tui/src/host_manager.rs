@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+use baro_core::pairing::{AccessScope, EndpointIdHex, PairingSession, PeerGrant, SasCode};
 use baro_core::types::HostId;
+use barod::pairing::{AcceptInviteOutcome, OpenPairingOutcome, PairingStatus};
 use barod::preferences::HostEdit;
 
 const MAX_LABEL_CHARS: usize = 64;
@@ -101,7 +103,7 @@ impl HostDraft {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 let msg = if self.endpoints.len() == 1 {
-                    String::from("Enter an endpoint (unix://, tcp://, or ssh://)")
+                    String::from("Enter an endpoint (unix://, tcp://, pair://, or ssh://)")
                 } else {
                     String::from("Endpoint cannot be empty (Ctrl+D removes row)")
                 };
@@ -202,6 +204,114 @@ pub enum ProbeTarget {
     Draft,
 }
 
+/// Focused field inside [`PairSubMode::AcceptInvite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairAcceptField {
+    #[default]
+    Invite,
+    Label,
+    DirectAddr,
+    SaveHost,
+}
+
+impl PairAcceptField {
+    const fn next(self) -> Self {
+        match self {
+            Self::Invite => Self::Label,
+            Self::Label => Self::DirectAddr,
+            Self::DirectAddr => Self::SaveHost,
+            Self::SaveHost => Self::Invite,
+        }
+    }
+
+    const fn prev(self) -> Self {
+        match self {
+            Self::Invite => Self::SaveHost,
+            Self::Label => Self::Invite,
+            Self::DirectAddr => Self::Label,
+            Self::SaveHost => Self::DirectAddr,
+        }
+    }
+}
+
+/// Sub-mode inside the Pair & Access Grants view of the Host Registry Manager.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PairSubMode {
+    #[default]
+    Overview,
+    AcceptInvite {
+        invite: String,
+        label: String,
+        direct_addr: String,
+        save_host: String,
+        focus: PairAcceptField,
+    },
+    ConfirmRevoke {
+        peer_id: EndpointIdHex,
+        display_name: String,
+    },
+}
+
+/// Selectable row item in the Pair & Access Grants view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairRowItem {
+    Pending(PairingSession),
+    Grant(PeerGrant),
+}
+
+/// Pure keyboard state for pairing and access grant management inside the TUI Host Manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairViewState {
+    pub status: Option<PairingStatus>,
+    pub opened: Option<OpenPairingOutcome>,
+    pub accepted: Option<AcceptInviteOutcome>,
+    pub open_scope: AccessScope,
+    pub selected_idx: usize,
+    pub mode: PairSubMode,
+}
+
+impl PairViewState {
+    /// Combined selectable list: pending pairing requests first, followed by active grants.
+    #[must_use]
+    pub fn items(&self) -> Vec<PairRowItem> {
+        let Some(status) = &self.status else {
+            return Vec::new();
+        };
+        let mut rows = Vec::with_capacity(status.pending_sessions.len() + status.grants.len());
+        for pending in &status.pending_sessions {
+            rows.push(PairRowItem::Pending(pending.clone()));
+        }
+        for grant in &status.grants {
+            rows.push(PairRowItem::Grant(grant.clone()));
+        }
+        rows
+    }
+
+    /// Currently highlighted pending request or active grant.
+    #[must_use]
+    pub fn selected_item(&self) -> Option<PairRowItem> {
+        let items = self.items();
+        items.get(self.selected_idx).cloned()
+    }
+
+    /// Whether pairing actions can be invoked (helper supported & policy enabled).
+    #[must_use]
+    pub fn actions_allowed(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(PairingStatus::allows_pairing_actions)
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.items().len();
+        if len == 0 {
+            self.selected_idx = 0;
+        } else {
+            self.selected_idx = self.selected_idx.min(len - 1);
+        }
+    }
+}
+
 /// Active sub-view inside the keyboard Host Registry Manager.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HostManagerView {
@@ -211,6 +321,7 @@ pub enum HostManagerView {
     ConfirmRemove {
         label: String,
     },
+    Pair(Box<PairViewState>),
 }
 
 /// Severity of an inline Host Manager banner.
@@ -254,7 +365,7 @@ impl HostBanner {
     }
 }
 
-/// Non-blocking I/O or network probe command produced by [`HostManagerState`].
+/// Non-blocking I/O, network probe, or pairing helper command produced by [`HostManagerState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
     Reload,
@@ -267,6 +378,28 @@ pub enum HostCommand {
         probe_id: u64,
         target: ProbeTarget,
         endpoints: Vec<Endpoint>,
+    },
+    PairRefresh,
+    PairOpen {
+        scope: AccessScope,
+        ttl_secs: u64,
+    },
+    PairAccept {
+        invite: String,
+        peer_label: Option<String>,
+        direct_addrs: Vec<String>,
+        save_host: Option<String>,
+    },
+    PairConfirm {
+        invite_id: String,
+        peer_id: EndpointIdHex,
+        sas: SasCode,
+    },
+    PairReject {
+        invite_id: String,
+    },
+    PairRevoke {
+        peer_id: EndpointIdHex,
     },
 }
 
@@ -290,6 +423,18 @@ pub enum HostEvent {
         result: Result<HostProbeSummary, String>,
     },
     ExternalUpdated(Result<HostRegistry, String>),
+    PairStatusLoaded(Result<PairingStatus, String>),
+    PairOpened(Result<OpenPairingOutcome, String>),
+    PairAccepted {
+        outcome: Result<AcceptInviteOutcome, String>,
+        hosts: Option<HostRegistry>,
+        save_error: Option<String>,
+    },
+    PairActionDone {
+        summary: String,
+        status: Result<PairingStatus, String>,
+    },
+    PairActionFailed(String),
 }
 
 /// Compact summary returned by `barod::client::probe_endpoints`.
@@ -412,6 +557,131 @@ impl HostManagerState {
                 result,
             } => self.apply_probe_event(probe_id, target, result),
             HostEvent::ExternalUpdated(res) => self.apply_external_update(res),
+            HostEvent::PairStatusLoaded(res) => self.apply_pair_status(res),
+            HostEvent::PairOpened(res) => self.apply_pair_opened(res),
+            HostEvent::PairAccepted {
+                outcome,
+                hosts,
+                save_error,
+            } => self.apply_pair_accepted(outcome, hosts, save_error),
+            HostEvent::PairActionDone { summary, status } => {
+                self.pending_io = false;
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.mode = PairSubMode::Overview;
+                    if let Ok(st) = status {
+                        pair.status = Some(st);
+                        pair.clamp_selection();
+                    }
+                }
+                self.banner = Some(HostBanner::info(summary));
+            }
+            HostEvent::PairActionFailed(err) => {
+                self.pending_io = false;
+                if let HostManagerView::Pair(pair) = &mut self.view
+                    && matches!(pair.mode, PairSubMode::ConfirmRevoke { .. })
+                {
+                    pair.mode = PairSubMode::Overview;
+                }
+                self.banner = Some(HostBanner::error(err));
+            }
+        }
+    }
+
+    fn apply_pair_status(&mut self, result: Result<PairingStatus, String>) {
+        self.pending_io = false;
+        match result {
+            Ok(st) => {
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.status = Some(st);
+                    pair.clamp_selection();
+                }
+                if self.banner.as_ref().is_some_and(|b| {
+                    b.text.contains("Loading pairing") || b.text.contains("Refreshing")
+                }) {
+                    self.banner = None;
+                }
+            }
+            Err(err) => {
+                self.banner = Some(HostBanner::error(format!("Pairing status failed: {err}")));
+            }
+        }
+    }
+
+    fn apply_pair_opened(&mut self, result: Result<OpenPairingOutcome, String>) {
+        self.pending_io = false;
+        match result {
+            Ok(outcome) => {
+                let scope_lbl = outcome.session.scope.label();
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.opened = Some(outcome);
+                    pair.mode = PairSubMode::Overview;
+                }
+                self.banner = Some(HostBanner::info(format!(
+                    "Pairing open ({scope_lbl}). Press [g] once the peer joins to confirm SAS."
+                )));
+                self.queued_commands.push(HostCommand::PairRefresh);
+            }
+            Err(err) => {
+                self.banner = Some(HostBanner::error(err));
+            }
+        }
+    }
+
+    fn apply_pair_accepted(
+        &mut self,
+        result: Result<AcceptInviteOutcome, String>,
+        hosts: Option<HostRegistry>,
+        save_error: Option<String>,
+    ) {
+        self.pending_io = false;
+        if let Some(updated) = hosts {
+            self.loaded = true;
+            self.load_error = None;
+            let prev_label = self
+                .selected_entry()
+                .map(|entry| entry.label.as_str().to_owned());
+            self.replace_registry(updated);
+            self.reconcile_selection(prev_label.as_deref());
+        }
+        match result {
+            Ok(outcome) => {
+                let mut msg = match outcome.approved {
+                    Some(true) => format!(
+                        "Paired with {} (SAS {}).",
+                        outcome.host_endpoint_id.short_id(),
+                        outcome.sas_code.formatted()
+                    ),
+                    Some(false) => format!(
+                        "Pairing rejected by {}: {}",
+                        outcome.host_endpoint_id.short_id(),
+                        outcome.reason.as_deref().unwrap_or("rejected")
+                    ),
+                    None => format!(
+                        "Join pending on {} — verify SAS {} on host.",
+                        outcome.host_endpoint_id.short_id(),
+                        outcome.sas_code.formatted()
+                    ),
+                };
+                let is_rejected = outcome.approved == Some(false);
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.accepted = Some(outcome);
+                    pair.mode = PairSubMode::Overview;
+                }
+                if let Some(err) = save_error {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut msg, " (hosts.json not saved: {err})");
+                    self.banner = Some(HostBanner::warning(msg));
+                } else {
+                    self.banner = Some(if is_rejected {
+                        HostBanner::warning(msg)
+                    } else {
+                        HostBanner::info(msg)
+                    });
+                }
+            }
+            Err(err) => {
+                self.banner = Some(HostBanner::error(err));
+            }
         }
     }
 
@@ -607,6 +877,7 @@ impl HostManagerState {
                 outcome
             }
             HostManagerView::ConfirmRemove { .. } => self.handle_confirm_remove_key(key),
+            HostManagerView::Pair(_) => self.handle_pair_key(key),
         }
     }
 
@@ -682,6 +953,13 @@ impl HostManagerState {
                 self.conflict = false;
                 self.banner = Some(HostBanner::info("Reloading saved hosts..."));
                 self.queued_commands.push(HostCommand::Reload);
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Char('p') if is_press => {
+                self.banner = Some(HostBanner::info("Loading pairing status..."));
+                self.pending_io = true;
+                self.view = HostManagerView::Pair(Box::default());
+                self.queued_commands.push(HostCommand::PairRefresh);
                 HostKeyOutcome::Redraw
             }
             _ => HostKeyOutcome::Ignore,
@@ -920,5 +1198,333 @@ impl HostManagerState {
             target,
             endpoints,
         });
+    }
+
+    fn handle_pair_key(&mut self, key: KeyEvent) -> HostKeyOutcome {
+        let sub_mode = match &self.view {
+            HostManagerView::Pair(pair) => pair.mode.clone(),
+            _ => return HostKeyOutcome::Ignore,
+        };
+        match sub_mode {
+            PairSubMode::Overview => self.handle_pair_overview_key(key),
+            PairSubMode::AcceptInvite { .. } => self.handle_pair_accept_key(key),
+            PairSubMode::ConfirmRevoke {
+                peer_id,
+                display_name,
+            } => self.handle_pair_revoke_confirm_key(key, peer_id, &display_name),
+        }
+    }
+
+    fn handle_pair_overview_key(&mut self, key: KeyEvent) -> HostKeyOutcome {
+        let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        if !plain {
+            return HostKeyOutcome::Ignore;
+        }
+        let is_press = key.kind == KeyEventKind::Press;
+        let (len, allowed, selected) = match &self.view {
+            HostManagerView::Pair(pair) => (
+                pair.items().len(),
+                pair.actions_allowed(),
+                pair.selected_item(),
+            ),
+            _ => return HostKeyOutcome::Ignore,
+        };
+
+        match key.code {
+            KeyCode::Esc if is_press => {
+                self.view = HostManagerView::List;
+                self.banner = None;
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.selected_idx = (pair.selected_idx + 1).min(len - 1);
+                }
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.selected_idx = pair.selected_idx.saturating_sub(1);
+                }
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Char('o') if is_press => self.trigger_pair_open(allowed),
+            KeyCode::Char('i') if is_press => self.trigger_pair_accept_form(allowed),
+            KeyCode::Char('c') | KeyCode::Enter if is_press => self.trigger_pair_confirm(selected),
+            KeyCode::Char('x') if is_press => self.trigger_pair_reject(selected),
+            KeyCode::Char('r' | 'd') if is_press => self.trigger_pair_revoke(selected),
+            KeyCode::Char('g') if is_press => {
+                self.pending_io = true;
+                self.banner = Some(HostBanner::info("Refreshing pairing status..."));
+                self.queued_commands.push(HostCommand::PairRefresh);
+                HostKeyOutcome::Redraw
+            }
+            _ => HostKeyOutcome::Ignore,
+        }
+    }
+
+    fn trigger_pair_open(&mut self, allowed: bool) -> HostKeyOutcome {
+        if !allowed {
+            self.banner = Some(HostBanner::warning(
+                "Pairing is unavailable or disabled by device policy.",
+            ));
+            return HostKeyOutcome::Redraw;
+        }
+        self.pending_io = true;
+        self.banner = Some(HostBanner::info("Opening pairing window..."));
+        self.queued_commands.push(HostCommand::PairOpen {
+            scope: AccessScope::MonitoringReadOnly,
+            ttl_secs: 300,
+        });
+        HostKeyOutcome::Redraw
+    }
+
+    fn trigger_pair_accept_form(&mut self, allowed: bool) -> HostKeyOutcome {
+        if !allowed {
+            self.banner = Some(HostBanner::warning(
+                "Pairing is unavailable or disabled by device policy.",
+            ));
+            return HostKeyOutcome::Redraw;
+        }
+        if let HostManagerView::Pair(pair) = &mut self.view {
+            pair.mode = PairSubMode::AcceptInvite {
+                invite: String::new(),
+                label: String::new(),
+                direct_addr: String::new(),
+                save_host: String::new(),
+                focus: PairAcceptField::Invite,
+            };
+        }
+        self.banner = None;
+        HostKeyOutcome::Redraw
+    }
+
+    fn trigger_pair_confirm(&mut self, selected: Option<PairRowItem>) -> HostKeyOutcome {
+        if let Some(PairRowItem::Pending(pending)) = selected {
+            if let (Some(peer_id), Some(sas)) = (pending.peer_id, pending.sas_code) {
+                self.pending_io = true;
+                self.banner = Some(HostBanner::info(format!(
+                    "Confirming SAS {} for {}...",
+                    sas.formatted(),
+                    peer_id.short_id()
+                )));
+                self.queued_commands.push(HostCommand::PairConfirm {
+                    invite_id: pending.invite_id,
+                    peer_id,
+                    sas,
+                });
+            } else {
+                self.banner = Some(HostBanner::warning(
+                    "Waiting for peer to connect before confirming SAS. Press [g] to refresh.",
+                ));
+            }
+        } else {
+            self.banner = Some(HostBanner::info(
+                "Select a pending pairing request to confirm SAS.",
+            ));
+        }
+        HostKeyOutcome::Redraw
+    }
+
+    fn trigger_pair_reject(&mut self, selected: Option<PairRowItem>) -> HostKeyOutcome {
+        if let Some(PairRowItem::Pending(pending)) = selected {
+            self.pending_io = true;
+            self.banner = Some(HostBanner::info("Rejecting pending pairing request..."));
+            self.queued_commands.push(HostCommand::PairReject {
+                invite_id: pending.invite_id,
+            });
+        } else {
+            self.banner = Some(HostBanner::info(
+                "Select a pending pairing request to reject.",
+            ));
+        }
+        HostKeyOutcome::Redraw
+    }
+
+    fn trigger_pair_revoke(&mut self, selected: Option<PairRowItem>) -> HostKeyOutcome {
+        if let Some(PairRowItem::Grant(grant)) = selected {
+            let display_name = grant
+                .label
+                .clone()
+                .unwrap_or_else(|| grant.peer_id.short_id().to_owned());
+            if let HostManagerView::Pair(pair) = &mut self.view {
+                pair.mode = PairSubMode::ConfirmRevoke {
+                    peer_id: grant.peer_id,
+                    display_name,
+                };
+            }
+            self.banner = None;
+        } else {
+            self.banner = Some(HostBanner::info("Select an active access grant to revoke."));
+        }
+        HostKeyOutcome::Redraw
+    }
+
+    fn handle_pair_accept_key(&mut self, key: KeyEvent) -> HostKeyOutcome {
+        let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let is_press = key.kind == KeyEventKind::Press;
+
+        if key.code == KeyCode::Esc && plain && is_press {
+            if let HostManagerView::Pair(pair) = &mut self.view {
+                pair.mode = PairSubMode::Overview;
+            }
+            self.banner = None;
+            return HostKeyOutcome::Redraw;
+        }
+        if key.code == KeyCode::Enter && plain && is_press {
+            return self.submit_pair_accept();
+        }
+
+        let HostManagerView::Pair(pair) = &mut self.view else {
+            return HostKeyOutcome::Ignore;
+        };
+        let PairSubMode::AcceptInvite {
+            invite,
+            label,
+            direct_addr,
+            save_host,
+            focus,
+        } = &mut pair.mode
+        else {
+            return HostKeyOutcome::Ignore;
+        };
+
+        let (slot, cap) = match focus {
+            PairAcceptField::Invite => (invite, 1_024_usize),
+            PairAcceptField::Label => (label, MAX_LABEL_CHARS),
+            PairAcceptField::DirectAddr => (direct_addr, 128_usize),
+            PairAcceptField::SaveHost => (save_host, MAX_LABEL_CHARS),
+        };
+
+        if ctrl && key.code == KeyCode::Char('u') {
+            slot.clear();
+            self.banner = None;
+            return HostKeyOutcome::Redraw;
+        }
+
+        match key.code {
+            KeyCode::Tab | KeyCode::Down if plain => {
+                *focus = focus.next();
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::BackTab | KeyCode::Up if plain => {
+                *focus = focus.prev();
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Backspace => {
+                let _ = slot.pop();
+                self.banner = None;
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Char(ch) if plain && is_press && !ch.is_control() => {
+                if slot.chars().count() < cap {
+                    slot.push(ch);
+                }
+                self.banner = None;
+                HostKeyOutcome::Redraw
+            }
+            _ => HostKeyOutcome::Ignore,
+        }
+    }
+
+    fn submit_pair_accept(&mut self) -> HostKeyOutcome {
+        let (invite, label, direct_addr, save_host) = match &self.view {
+            HostManagerView::Pair(pair) => match &pair.mode {
+                PairSubMode::AcceptInvite {
+                    invite,
+                    label,
+                    direct_addr,
+                    save_host,
+                    ..
+                } => (
+                    invite.trim().to_owned(),
+                    label.trim().to_owned(),
+                    direct_addr.trim().to_owned(),
+                    save_host.trim().to_owned(),
+                ),
+                _ => return HostKeyOutcome::Ignore,
+            },
+            _ => return HostKeyOutcome::Ignore,
+        };
+        if invite.is_empty()
+            || (!invite.starts_with("pair-invite/1:")
+                && !invite.starts_with("https://")
+                && !invite.starts_with("http://"))
+        {
+            self.banner = Some(HostBanner::warning(
+                "Paste a valid `pair-invite/1:...` token before accepting.",
+            ));
+            return HostKeyOutcome::Redraw;
+        }
+        let mut direct_addrs = Vec::new();
+        if !direct_addr.is_empty() {
+            for part in direct_addr.split(',') {
+                let candidate = part.trim();
+                if candidate.is_empty() {
+                    continue;
+                }
+                match candidate.parse::<std::net::SocketAddr>() {
+                    Ok(addr) if addr.port() != 0 => direct_addrs.push(addr.to_string()),
+                    _ => {
+                        self.banner = Some(HostBanner::warning(format!(
+                            "Invalid direct address `{candidate}` (expected ip:port)."
+                        )));
+                        return HostKeyOutcome::Redraw;
+                    }
+                }
+            }
+        }
+        let save_host_opt = if save_host.is_empty() {
+            None
+        } else {
+            if let Err(err) = HostId::new(&save_host) {
+                self.banner = Some(HostBanner::warning(format!(
+                    "Invalid host label `{save_host}`: {err}"
+                )));
+                return HostKeyOutcome::Redraw;
+            }
+            Some(save_host)
+        };
+        self.pending_io = true;
+        self.banner = Some(HostBanner::info("Joining paired host..."));
+        self.queued_commands.push(HostCommand::PairAccept {
+            invite,
+            peer_label: (!label.is_empty()).then_some(label),
+            direct_addrs,
+            save_host: save_host_opt,
+        });
+        HostKeyOutcome::Redraw
+    }
+
+    fn handle_pair_revoke_confirm_key(
+        &mut self,
+        key: KeyEvent,
+        peer_id: EndpointIdHex,
+        display_name: &str,
+    ) -> HostKeyOutcome {
+        let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        if !plain || key.kind != KeyEventKind::Press {
+            return HostKeyOutcome::Ignore;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.mode = PairSubMode::Overview;
+                }
+                self.banner = Some(HostBanner::info("Revocation cancelled."));
+                HostKeyOutcome::Redraw
+            }
+            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                self.pending_io = true;
+                self.banner = Some(HostBanner::info(format!(
+                    "Revoking access for {display_name}..."
+                )));
+                self.queued_commands
+                    .push(HostCommand::PairRevoke { peer_id });
+                HostKeyOutcome::Redraw
+            }
+            _ => HostKeyOutcome::Ignore,
+        }
     }
 }

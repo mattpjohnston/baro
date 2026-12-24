@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use super::{BaroGuiView, GuiPalette};
-use crate::manage::{self, HostField, LensField, ManageJob, ManageTab};
+use crate::manage::{self, AcceptInviteField, HostField, LensField, ManageJob, ManageTab};
 
 #[derive(Debug, Clone, Copy)]
 enum Command {
@@ -27,6 +27,19 @@ enum Command {
     Preview,
     Save,
     Cancel,
+    PairOpenPanel,
+    PairRefresh,
+    PairMove(bool),
+    PairOpenWindow,
+    PairStartAccept,
+    PairAcceptField(AcceptInviteField),
+    PairSubmitAccept,
+    PairConfirmSas(usize),
+    PairConfirmSelected,
+    PairReject(usize),
+    PairRejectSelected,
+    PairRevokeGrant(usize),
+    PairRevokeSelected,
 }
 
 impl BaroGuiView {
@@ -165,8 +178,47 @@ impl BaroGuiView {
             }
             Command::Host(field) => m.focus_host_field(field),
             Command::Preview => m.submit_draft(),
+            other => self.manage_pair(other, cx),
         }
         cx.notify();
+    }
+
+    fn manage_pair(&mut self, action: Command, cx: &mut Context<Self>) {
+        let m = &mut self.manager;
+        let maybe_job = match action {
+            Command::PairOpenPanel => m.open_pair_panel(),
+            Command::PairRefresh => m.refresh_pair(),
+            Command::PairMove(down) => {
+                m.move_pair_selection(down);
+                None
+            }
+            Command::PairOpenWindow => m.open_pairing_window(),
+            Command::PairStartAccept => {
+                m.start_accept_invite();
+                None
+            }
+            Command::PairAcceptField(field) => {
+                m.focus_accept_field(field);
+                None
+            }
+            Command::PairSubmitAccept => m.submit_accept_invite(),
+            Command::PairConfirmSas(idx) => m.confirm_pending_sas(idx),
+            Command::PairConfirmSelected => m.confirm_selected_pending_sas(),
+            Command::PairReject(idx) => m.reject_pending(idx),
+            Command::PairRejectSelected => m.reject_selected_pending(),
+            Command::PairRevokeGrant(idx) => {
+                m.stage_revoke_grant(idx);
+                None
+            }
+            Command::PairRevokeSelected => {
+                m.stage_revoke_selected_grant();
+                None
+            }
+            _ => None,
+        };
+        if let Some(job) = maybe_job {
+            Self::run_management(job, cx);
+        }
     }
 
     pub(super) fn manage_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -188,49 +240,25 @@ impl BaroGuiView {
             return;
         }
         if m.editing() {
-            match key {
-                "tab" => m.focus_next(!ks.modifiers.shift),
-                "enter" => m.submit_draft(),
-                "backspace" => {
-                    m.backspace();
-                }
-                "left" | "right" => m.cycle_field(key == "right"),
-                "u" if modified => {
-                    m.clear_field();
-                }
-                "v" if modified => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        m.type_text(&text);
-                    }
-                }
-                "p" if modified => {
-                    self.manage(Command::Probe, cx);
-                    return;
-                }
-                "space"
-                    if m.lens_draft
-                        .as_ref()
-                        .is_some_and(|d| d.field == LensField::Metrics) =>
-                {
-                    m.toggle_metric(None);
-                }
-                _ if !modified && !ks.modifiers.alt => {
-                    if key == "space" {
-                        m.type_text(" ");
-                    } else if let Some(text) = ks
-                        .key_char
-                        .as_deref()
-                        .or_else(|| (key.chars().count() == 1).then_some(key))
-                    {
-                        m.type_text(text);
-                    }
-                }
-                _ => {}
-            }
-            cx.notify();
+            self.manage_editing_key(ks, modified, cx);
             return;
         }
         if modified {
+            return;
+        }
+        if m.pair.open {
+            let action = match key {
+                "up" | "k" => Command::PairMove(false),
+                "down" | "j" => Command::PairMove(true),
+                "o" => Command::PairOpenWindow,
+                "i" => Command::PairStartAccept,
+                "c" | "enter" => Command::PairConfirmSelected,
+                "x" => Command::PairRejectSelected,
+                "d" | "delete" | "backspace" => Command::PairRevokeSelected,
+                "r" => Command::PairRefresh,
+                _ => return,
+            };
+            self.manage(action, cx);
             return;
         }
         let lens = m.tab == ManageTab::Lenses;
@@ -245,11 +273,63 @@ impl BaroGuiView {
             "d" => Command::Remove,
             "r" if lens => Command::Restore,
             "p" if !lens => Command::Probe,
+            "g" if !lens => Command::PairOpenPanel,
             "p" if ks.modifiers.shift => Command::Target,
             "p" => Command::Prefer,
             _ => return,
         };
         self.manage(action, cx);
+    }
+
+    fn manage_editing_key(&mut self, ks: &gpui::Keystroke, modified: bool, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let m = &mut self.manager;
+        match key {
+            "tab" => m.focus_next(!ks.modifiers.shift),
+            "enter" => {
+                if m.pair.accept_draft.is_some() {
+                    self.manage(Command::PairSubmitAccept, cx);
+                    return;
+                }
+                m.submit_draft();
+            }
+            "backspace" => {
+                m.backspace();
+            }
+            "left" | "right" => m.cycle_field(key == "right"),
+            "u" if modified => {
+                m.clear_field();
+            }
+            "v" if modified => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    m.type_text(&text);
+                }
+            }
+            "p" if modified => {
+                self.manage(Command::Probe, cx);
+                return;
+            }
+            "space"
+                if m.lens_draft
+                    .as_ref()
+                    .is_some_and(|d| d.field == LensField::Metrics) =>
+            {
+                m.toggle_metric(None);
+            }
+            _ if !modified && !ks.modifiers.alt => {
+                if key == "space" {
+                    m.type_text(" ");
+                } else if let Some(text) = ks
+                    .key_char
+                    .as_deref()
+                    .or_else(|| (key.chars().count() == 1).then_some(key))
+                {
+                    m.type_text(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 }
 
@@ -389,6 +469,7 @@ impl BaroGuiView {
             }
         } else {
             actions.push(("Add host", Command::New));
+            actions.push(("Pair & access grants", Command::PairOpenPanel));
             if m.hosts.list().is_empty() {
                 content =
                     content.child("Add a host to save its connection details on this device.");
@@ -471,6 +552,271 @@ impl BaroGuiView {
         content
     }
 
+    fn pair_accept_fields(
+        &self,
+        mut content: Stateful<Div>,
+        pal: &GuiPalette,
+        control: &impl Fn(String, bool, Command) -> Stateful<Div>,
+    ) -> Stateful<Div> {
+        if let Some(d) = &self.manager.pair.accept_draft {
+            for (field, text) in [
+                (AcceptInviteField::Invite, &d.invite),
+                (AcceptInviteField::Label, &d.label),
+                (AcceptInviteField::DirectAddr, &d.direct_addr),
+                (AcceptInviteField::SaveHost, &d.save_host),
+            ] {
+                let focused = d.field == field;
+                let suffix = if focused { "│" } else { "" };
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(div().text_color(pal.text_secondary).child(field.label()))
+                        .child(
+                            control(
+                                format!(
+                                    "{}{suffix}",
+                                    if text.is_empty() {
+                                        field.placeholder()
+                                    } else {
+                                        text
+                                    }
+                                ),
+                                focused,
+                                Command::PairAcceptField(field),
+                            )
+                            .role(Role::TextInput)
+                            .aria_label(field.label())
+                            .aria_value(text.to_owned())
+                            .aria_description(text.to_owned())
+                            .when(
+                                focused,
+                                gpui::StatefulInteractiveElement::aria_active_descendant,
+                            ),
+                        ),
+                );
+            }
+        }
+        content
+    }
+
+    fn pair_panel_content(
+        &self,
+        mut content: Stateful<Div>,
+        mut footer: Div,
+        pal: &GuiPalette,
+        control: &impl Fn(String, bool, Command) -> Stateful<Div>,
+    ) -> (Stateful<Div>, Div) {
+        let pair = &self.manager.pair;
+        if let Some(st) = &pair.status {
+            content = Self::pair_status_section(content, pair, st, pal);
+            content = Self::pair_pending_and_grants(content, pair, st, pal, control);
+        } else {
+            content = content.child("Checking local pairing helper and policy…");
+        }
+        if pair.actions_allowed() {
+            footer = footer
+                .child(control(
+                    "Open pairing".into(),
+                    true,
+                    Command::PairOpenWindow,
+                ))
+                .child(control(
+                    "Accept invite…".into(),
+                    false,
+                    Command::PairStartAccept,
+                ));
+        }
+        footer = footer
+            .child(control("Refresh".into(), false, Command::PairRefresh))
+            .child(control("Back to hosts".into(), false, Command::Cancel));
+        (content, footer)
+    }
+
+    fn pair_status_section(
+        mut content: Stateful<Div>,
+        pair: &manage::PairPanel,
+        st: &barod::pairing::PairingStatus,
+        pal: &GuiPalette,
+    ) -> Stateful<Div> {
+        let (status_text, status_color) = match &st.availability {
+            barod::pairing::PairAvailability::Idle => (
+                String::from("Helper idle · zero outbound connections"),
+                pal.text_primary,
+            ),
+            barod::pairing::PairAvailability::Online => (
+                String::from("Helper online · post-quantum X25519MLKEM768"),
+                pal.status_color(baro_core::types::HealthState::Healthy),
+            ),
+            barod::pairing::PairAvailability::NotSupported { reason } => (
+                format!("Not supported · {reason}"),
+                pal.status_color(baro_core::types::HealthState::Pressured),
+            ),
+            barod::pairing::PairAvailability::PolicyDisabled { reason } => (
+                format!("Disabled by device policy · {reason}"),
+                pal.status_color(baro_core::types::HealthState::Stalled),
+            ),
+        };
+        content = content.child(div().text_color(status_color).child(status_text));
+        if let Some(ref eid) = st.endpoint_id {
+            content = content.child(
+                div()
+                    .text_color(pal.text_secondary)
+                    .child(format!("Device ID   {}", eid.as_str())),
+            );
+        }
+        if pair.actions_allowed() {
+            content = content.child(
+                div()
+                    .text_color(pal.text_secondary)
+                    .child("Scope   Monitoring read-only (BaroReadOnly)"),
+            );
+        }
+        if let Some(ref opened) = pair.opened
+            && let Some(ref invite) = opened.session.invite_token
+        {
+            let mut invite_box = div()
+                .border_t_1()
+                .border_color(pal.border_hairline)
+                .pt_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(pal.accent_text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!(
+                            "Open pairing invite ({})",
+                            opened.session.scope.label()
+                        )),
+                )
+                .child(div().text_color(pal.text_primary).child(invite.clone()));
+            if !opened.direct_addrs.is_empty() {
+                invite_box = invite_box.child(
+                    div()
+                        .text_color(pal.text_secondary)
+                        .child(format!("Direct addrs   {}", opened.direct_addrs.join(", "))),
+                );
+            }
+            content = content.child(invite_box);
+        }
+        if let Some(ref acc) = pair.last_accepted {
+            let decision = match acc.approved {
+                Some(true) => "Approved",
+                Some(false) => "Rejected",
+                None => "Awaiting local host confirmation",
+            };
+            content = content.child(div().text_color(pal.accent_text).child(format!(
+                "Joined {} ({}) · SAS {} · {decision}",
+                acc.host_endpoint_id.short_id(),
+                acc.host_endpoint_id.as_str(),
+                acc.sas_code.formatted()
+            )));
+        }
+        content
+    }
+
+    fn pair_pending_and_grants(
+        mut content: Stateful<Div>,
+        pair: &manage::PairPanel,
+        st: &barod::pairing::PairingStatus,
+        pal: &GuiPalette,
+        control: &impl Fn(String, bool, Command) -> Stateful<Div>,
+    ) -> Stateful<Div> {
+        if !st.pending_sessions.is_empty() {
+            content = content.child(
+                div()
+                    .border_t_1()
+                    .border_color(pal.border_hairline)
+                    .pt_2()
+                    .text_color(pal.text_secondary)
+                    .child("Pending pairing requests"),
+            );
+            for (idx, pending) in st.pending_sessions.iter().enumerate() {
+                let selected = pair.selected_pending_index() == Some(idx);
+                let peer = pending.peer_id.as_ref().map_or(
+                    "Waiting for peer",
+                    baro_core::pairing::EndpointIdHex::short_id,
+                );
+                let lbl = pending.peer_label.as_deref().unwrap_or("unnamed device");
+                let sas = pending.sas_code.as_ref().map_or_else(
+                    || String::from("SAS pending"),
+                    |code| format!("SAS {}", code.formatted()),
+                );
+                let mut btns = div().flex().items_center().gap_1();
+                if pending.sas_code.is_some() && pending.peer_id.is_some() {
+                    btns = btns.child(
+                        control("Confirm SAS".into(), true, Command::PairConfirmSas(idx))
+                            .tab_index(0),
+                    );
+                }
+                btns = btns
+                    .child(control("Reject".into(), false, Command::PairReject(idx)).tab_index(0));
+                content = content.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_1()
+                        .rounded_sm()
+                        .when(selected, |el| el.bg(pal.accent_soft))
+                        .child(div().child(format!(
+                            "{peer} ({lbl}) · {sas} · {}",
+                            pending.scope.short_label()
+                        )))
+                        .child(btns),
+                );
+            }
+        }
+        content = content.child(
+            div()
+                .border_t_1()
+                .border_color(pal.border_hairline)
+                .pt_2()
+                .text_color(pal.text_secondary)
+                .child("Access grants"),
+        );
+        if st.grants.is_empty() {
+            return content.child(
+                div()
+                    .text_color(pal.text_secondary)
+                    .child("No active paired access grants on this machine."),
+            );
+        }
+        for (idx, grant) in st.grants.iter().enumerate() {
+            let selected = pair.selected_grant_index() == Some(idx);
+            let lbl = grant.label.as_deref().unwrap_or("unnamed peer");
+            let verified = grant
+                .verified_host_id
+                .as_ref()
+                .map_or("", baro_core::types::HostId::as_str);
+            let id_detail = if verified.is_empty() || verified == lbl {
+                format!("{} ({lbl})", grant.peer_id.short_id())
+            } else {
+                format!("{} ({lbl} · {verified})", grant.peer_id.short_id())
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_1()
+                    .rounded_sm()
+                    .when(selected, |el| el.bg(pal.accent_soft))
+                    .child(div().child(format!("{id_detail} · {}", grant.scope.label())))
+                    .child(
+                        control("Revoke".into(), false, Command::PairRevokeGrant(idx)).tab_index(0),
+                    ),
+            );
+        }
+        content
+    }
+
     fn management_control(
         pal: &GuiPalette,
         cx: &Context<Self>,
@@ -507,6 +853,34 @@ impl BaroGuiView {
             .on_click(cx.listener(move |this, _, _, cx| this.manage(action, cx)))
     }
 
+    fn management_editing_content(
+        &self,
+        mut content: Stateful<Div>,
+        mut footer: Div,
+        pal: &GuiPalette,
+        control: &impl Fn(String, bool, Command) -> Stateful<Div>,
+    ) -> (Stateful<Div>, Div) {
+        let m = &self.manager;
+        if m.pair.accept_draft.is_some() {
+            content = self.pair_accept_fields(content, pal, control);
+            footer = footer
+                .child(control("Back".into(), false, Command::Cancel))
+                .child(control("Join host".into(), true, Command::PairSubmitAccept));
+        } else if m.host_draft.is_some() {
+            content = self.host_fields(content, pal, control);
+            footer = footer
+                .child(control("Test connection".into(), false, Command::Probe))
+                .child(control("Discard".into(), false, Command::Cancel))
+                .child(control("Review".into(), true, Command::Preview));
+        } else {
+            content = self.lens_fields(content, pal, control);
+            footer = footer
+                .child(control("Discard".into(), false, Command::Cancel))
+                .child(control("Review".into(), true, Command::Preview));
+        }
+        (content, footer)
+    }
+
     pub(super) fn management_sheet(
         &self,
         pal: &GuiPalette,
@@ -538,15 +912,9 @@ impl BaroGuiView {
                 .child(control("Cancel".into(), false, Command::Cancel))
                 .child(control("Confirm".into(), true, Command::Save));
         } else if m.editing() {
-            if m.host_draft.is_some() {
-                content = self.host_fields(content, pal, &control);
-                footer = footer.child(control("Test connection".into(), false, Command::Probe));
-            } else {
-                content = self.lens_fields(content, pal, &control);
-            }
-            footer = footer
-                .child(control("Discard".into(), false, Command::Cancel))
-                .child(control("Review".into(), true, Command::Preview));
+            (content, footer) = self.management_editing_content(content, footer, pal, &control);
+        } else if m.pair.open {
+            (content, footer) = self.pair_panel_content(content, footer, pal, &control);
         } else {
             let lenses = m.tab == ManageTab::Lenses;
             header = header.child(control(

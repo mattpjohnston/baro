@@ -218,3 +218,32 @@ fn manage_opens_from_toolbar_and_keeps_drafts_out_of_the_workspace() -> gpui::Re
     assert_eq!(cx.read_entity(&view, |gui, _| gui.state.lens), 0);
     Ok(())
 }
+
+#[test]
+fn manage_hosts_pair_and_grants_renders_cleanly_and_restores_focus() -> gpui::Result<()> {
+    let (view, mut cx) = open_view()?;
+    cx.simulate_accessibility_activation();
+    assert!(click(&mut cx, "manage-btn"));
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(click(&mut cx, "management-PairOpenPanel"));
+    cx.run_until_parked();
+
+    let tree = cx
+        .update(|w, _| w.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(
+        tree.contains("Pair & access grants"),
+        "expected Pair & access grants dialog in a11y tree: {tree}"
+    );
+
+    // Escape backs out of Pair & access grants to Hosts list, second Escape closes sheet
+    // and restores keyboard focus to the workspace!
+    cx.simulate_keystrokes("escape escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("baro-management").is_none());
+    cx.simulate_keystrokes("v down enter");
+    cx.run_until_parked();
+    assert_eq!(cx.read_entity(&view, |gui, _| gui.state.lens), 1);
+    Ok(())
+}

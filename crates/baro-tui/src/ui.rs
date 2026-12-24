@@ -738,6 +738,45 @@ fn narrow_subsystem_count(eval: &EvaluatedView) -> u16 {
     .count() as u16
 }
 
+fn header_offset_label(
+    state: &AppState,
+    latest_ts_ms: u64,
+    disconnected: bool,
+    scrubbed: bool,
+    width: u16,
+) -> (String, bool) {
+    let recent_gap = state.active_stale_gaps().last().filter(|g| {
+        g.is_recent(
+            latest_ts_ms,
+            baro_core::pairing::StaleGapMarker::RECENT_DISPLAY_WINDOW_MS,
+        )
+    });
+    match (scrubbed, state.active_index()) {
+        _ if disconnected => (String::from("Stale"), false),
+        (true, Some(idx)) => {
+            let secs = state.history.offset_secs(idx).unwrap_or(0);
+            let txt = if width < 60 {
+                format!("-{secs}s")
+            } else {
+                format!("Paused -{secs}s")
+            };
+            (txt, false)
+        }
+        _ if recent_gap.is_some() => {
+            let secs = recent_gap
+                .map_or(0, |g| g.duration_ms().div_ceil(1_000))
+                .max(1);
+            let txt = if width < 60 {
+                format!("Gap {secs}s")
+            } else {
+                format!("Live · gap {secs}s")
+            };
+            (txt, true)
+        }
+        _ => (String::from("Live"), false),
+    }
+}
+
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -753,18 +792,8 @@ fn render_header(
         || state
             .active_host_status()
             .is_some_and(PeerStatus::is_waiting);
-    let offset_str = match (scrubbed, state.active_index()) {
-        _ if disconnected => String::from("Stale"),
-        (true, Some(idx)) => {
-            let secs = state.history.offset_secs(idx).unwrap_or(0);
-            if area.width < 60 {
-                format!("-{secs}s")
-            } else {
-                format!("Paused -{secs}s")
-            }
-        }
-        _ => String::from("Live"),
-    };
+    let (offset_str, has_live_gap) =
+        header_offset_label(state, snap.timestamp_ms, disconnected, scrubbed, area.width);
     let power_str = power_label(snap);
     let display_host = state.active_host_label().unwrap_or(snap.host.id.as_str());
     let width = usize::from(area.width);
@@ -807,7 +836,13 @@ fn render_header(
         };
         let show_lens = width >= 43 && (state.host_count() <= 1 || width >= 55);
         let health_width = if compact { 12 } else { 13 };
-        let offset_width = if compact { 9 } else { 13 };
+        let offset_width = if compact {
+            9
+        } else if has_live_gap {
+            16
+        } else {
+            13
+        };
         let suffix = if show_lens { lens_width } else { 0 } + health_width + offset_width;
         let actual_host_width = width.saturating_sub(7 + suffix).clamp(4, host_width);
         spans.extend(header_host_spans(

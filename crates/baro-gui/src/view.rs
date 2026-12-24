@@ -1948,11 +1948,23 @@ impl BaroGuiView {
                     .truncate()
                     .text_xs()
                     .text_color(pal.text_secondary)
-                    .child(format!(
-                        "{} · {}",
-                        self.state.lens_label(),
-                        format_peer_status(view.peer_status)
-                    )),
+                    .child({
+                        let status = format_peer_status(view.peer_status);
+                        let latest_ts = self.state.history().latest().map(|s| s.timestamp_ms);
+                        let gap_suffix = latest_ts
+                            .and_then(|ts| {
+                                self.state.active_stale_gaps().last().filter(|g| {
+                                    g.is_recent(
+                                        ts,
+                                        baro_core::pairing::StaleGapMarker::RECENT_DISPLAY_WINDOW_MS,
+                                    )
+                                })
+                            })
+                            .map_or_default(|g| {
+                                format!(" · gap {}s", g.duration_ms().div_ceil(1_000).max(1))
+                            });
+                        format!("{} · {status}{gap_suffix}", self.state.lens_label())
+                    }),
             );
 
         div()

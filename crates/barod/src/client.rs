@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -23,6 +23,10 @@ use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
+use baro_core::pairing::{
+    ConnectionSupervisorState, RouteKind, StaleGapMarker, SupervisorAction, SupervisorConfig,
+    SupervisorEvent,
+};
 use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
@@ -48,12 +52,14 @@ static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 type ChildSlot = Arc<Mutex<Option<Child>>>;
 type ChildRegistry = Arc<Mutex<Vec<ChildSlot>>>;
 
-/// Bidirectional transport stream over Unix socket, TCP socket, or SSH stdio subprocess.
+/// Bidirectional transport stream over Unix socket, TCP socket, `baro-net-pair` tunnel, or SSH stdio.
 #[derive(Debug)]
 pub enum BarodStream {
     #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
+    #[cfg(unix)]
+    Pair(UnixStream),
     Ssh(SshStream),
 }
 
@@ -178,7 +184,7 @@ impl Read for BarodStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) => s.read(buf),
+            Self::Unix(s) | Self::Pair(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
             Self::Ssh(s) => s.read_chunk(buf),
         }
@@ -189,7 +195,7 @@ impl Write for BarodStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) => s.write(buf),
+            Self::Unix(s) | Self::Pair(s) => s.write(buf),
             Self::Tcp(s) => s.write(buf),
             Self::Ssh(s) => s.stdin.write(buf),
         }
@@ -198,7 +204,7 @@ impl Write for BarodStream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) => s.flush(),
+            Self::Unix(s) | Self::Pair(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
             Self::Ssh(s) => s.stdin.flush(),
         }
@@ -209,7 +215,7 @@ impl BarodStream {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Unix(s) | Self::Pair(s) => s.set_read_timeout(timeout),
             Self::Tcp(s) => s.set_read_timeout(timeout),
             Self::Ssh(s) => {
                 let mut guard = match s.read_timeout.lock() {
@@ -225,7 +231,7 @@ impl BarodStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Self::Unix(s) => s.set_write_timeout(timeout),
+            Self::Unix(s) | Self::Pair(s) => s.set_write_timeout(timeout),
             Self::Tcp(s) => s.set_write_timeout(timeout),
             Self::Ssh(_) => Ok(()),
         }
@@ -244,7 +250,7 @@ pub struct EndpointProbe {
     pub history_capacity: usize,
 }
 
-/// Connects to the first reachable endpoint in declared preference order (`unix://` -> `tcp://` -> `ssh://`).
+/// Connects to the first reachable endpoint in declared preference order (`unix://` -> `tcp://` -> `pair://` -> `ssh://`).
 ///
 /// # Errors
 /// Returns [`CollectError`] summarizing attempted failures if no endpoint connects.
@@ -271,12 +277,47 @@ fn connect_single(
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
         Endpoint::Tcp { host, port } => connect_tcp(host, *port, CONNECT_TIMEOUT),
+        Endpoint::Pair {
+            endpoint_id,
+            relay_url,
+            host_id: _,
+            direct_addrs,
+        } => connect_pair(endpoint_id, relay_url.as_deref(), direct_addrs, shutdown),
         Endpoint::Ssh {
             target,
             port,
             remote_bin,
         } => connect_ssh(target, *port, remote_bin.as_deref(), children, shutdown),
     }
+}
+
+#[cfg(unix)]
+fn connect_pair(
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+    direct_addrs: &[String],
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
+    let stream =
+        crate::pairing::connect_pair_endpoint(endpoint_id, relay_url, direct_addrs, shutdown)?;
+    let label = if relay_url.is_some() {
+        String::from("pair-relay")
+    } else {
+        String::from("pair")
+    };
+    Ok((BarodStream::Pair(stream), label))
+}
+
+#[cfg(not(unix))]
+fn connect_pair(
+    endpoint_id: &str,
+    _relay_url: Option<&str>,
+    _direct_addrs: &[String],
+    _shutdown: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
+    Err(crate::pairing::connect_pair_endpoint_unsupported(
+        endpoint_id,
+    ))
 }
 
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStream, String)> {
@@ -1254,8 +1295,22 @@ fn disambiguate_label(labels: &[HostId], base: &HostId) -> Result<HostId, String
 }
 
 fn derive_label_from_endpoint(endpoint: &Endpoint) -> Result<HostId, String> {
+    let owned: String;
     let raw = match endpoint {
         Endpoint::Tcp { host, .. } => host.as_str(),
+        Endpoint::Pair {
+            endpoint_id,
+            host_id,
+            ..
+        } => {
+            if let Some(hid) = host_id.as_deref() {
+                hid
+            } else {
+                let short = endpoint_id.get(..10).unwrap_or(endpoint_id.as_str());
+                owned = format!("pair-{short}");
+                owned.as_str()
+            }
+        }
         Endpoint::Ssh { target, .. } => target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h),
         Endpoint::Unix(path) => path
             .file_stem()
@@ -1288,6 +1343,44 @@ pub enum PeerUpdate {
         history_capacity: Option<usize>,
         tick_ms: Option<u64>,
     },
+    /// Explicit unbridged telemetry gap emitted by [`ConnectionSupervisorState`] across disconnect/wake.
+    StaleGap {
+        host_idx: usize,
+        gap: StaleGapMarker,
+    },
+}
+
+/// Shared suspend/wake, consumer-attachment, and network-change signals broadcast to all peer
+/// supervisor threads (`#24`).
+#[derive(Debug)]
+struct SupervisorSignals {
+    suspended: AtomicBool,
+    consumer_active: AtomicBool,
+    network_epoch: AtomicU64,
+}
+
+impl Default for SupervisorSignals {
+    fn default() -> Self {
+        Self {
+            suspended: AtomicBool::new(false),
+            consumer_active: AtomicBool::new(true),
+            network_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SupervisorSignals {
+    fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    fn is_consumer_active(&self) -> bool {
+        self.consumer_active.load(Ordering::Acquire)
+    }
+
+    fn network_epoch(&self) -> u64 {
+        self.network_epoch.load(Ordering::Acquire)
+    }
 }
 
 /// Timeout configuration for [`MultiHostManager`] peer streams.
@@ -1295,6 +1388,12 @@ pub enum PeerUpdate {
 pub struct ManagerConfig {
     pub handshake_timeout: Duration,
     pub stream_read_timeout: Duration,
+    /// Minimum interval between make-before-break route upgrade probes while on a suboptimal route.
+    pub upgrade_probe_interval: Duration,
+    /// Minimum sample timestamp delta across disconnect/wake that records an explicit stale-gap marker.
+    pub gap_threshold_ms: u64,
+    /// Whether peers remain connected without an active local consumer (`false` = laptop-friendly quiet sleep).
+    pub always_on: bool,
 }
 
 impl Default for ManagerConfig {
@@ -1302,6 +1401,22 @@ impl Default for ManagerConfig {
         Self {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             stream_read_timeout: STREAM_READ_TIMEOUT,
+            upgrade_probe_interval: Duration::from_secs(15),
+            gap_threshold_ms: 3_000,
+            always_on: false,
+        }
+    }
+}
+
+impl ManagerConfig {
+    /// Builds default [`ManagerConfig`] honoring `BARO_SUPERVISOR_ALWAYS_ON` (`1`/`true`/`yes`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let always_on = std::env::var("BARO_SUPERVISOR_ALWAYS_ON")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        Self {
+            always_on,
+            ..Self::default()
         }
     }
 }
@@ -1310,16 +1425,17 @@ impl Default for ManagerConfig {
 #[derive(Debug)]
 pub struct MultiHostManager {
     shutdown: Arc<AtomicBool>,
+    signals: Arc<SupervisorSignals>,
     children: ChildRegistry,
     handles: Vec<JoinHandle<()>>,
     rx: mpsc::Receiver<PeerUpdate>,
 }
 
 impl MultiHostManager {
-    /// Launches one background worker thread per host in `specs` using default timeouts.
+    /// Launches one background worker thread per host in `specs` using default/env timeouts.
     #[must_use]
     pub fn start(specs: Vec<PeerSpec>) -> Self {
-        Self::start_with_config(specs, ManagerConfig::default())
+        Self::start_with_config(specs, ManagerConfig::from_env())
     }
 
     /// Launches one background worker thread per host in `specs` with custom [`ManagerConfig`].
@@ -1327,12 +1443,14 @@ impl MultiHostManager {
     pub fn start_with_config(specs: Vec<PeerSpec>, config: ManagerConfig) -> Self {
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(SupervisorSignals::default());
         let children: ChildRegistry = Arc::default();
         let mut handles = Vec::with_capacity(specs.len());
 
         for (host_idx, spec) in specs.into_iter().enumerate() {
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&shutdown);
+            let worker_signals = Arc::clone(&signals);
             let worker_children = Arc::clone(&children);
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("baro-peer-{host_idx}"))
@@ -1342,6 +1460,7 @@ impl MultiHostManager {
                         spec,
                         &worker_tx,
                         &worker_stop,
+                        &worker_signals,
                         &worker_children,
                         config,
                     );
@@ -1353,10 +1472,45 @@ impl MultiHostManager {
 
         Self {
             shutdown,
+            signals,
             children,
             handles,
             rx,
         }
+    }
+
+    /// Notifies all peer supervisors that the local host is entering sleep/suspend (`#24`),
+    /// disconnecting cleanly to avoid reconnect storms on sleeping laptops.
+    pub fn notify_system_suspend(&self) {
+        self.signals.suspended.store(true, Ordering::Release);
+    }
+
+    /// Notifies all peer supervisors that the local host woke from sleep (`#24`),
+    /// forwarding `network.change` to any running `baro-net-pair` helper and triggering
+    /// probe-before-reconnect (last working route first).
+    pub fn notify_system_wake(&self) {
+        self.signals.suspended.store(false, Ordering::Release);
+        let _ = self.signals.network_epoch.fetch_add(1, Ordering::AcqRel);
+        crate::pairing::PairHelperClient::from_env().notify_network_change();
+    }
+
+    /// Notifies peer supervisors whether a local viewer/consumer is actively attached (`#24`).
+    /// When `active == false` and `always_on == false`, workers disconnect cleanly and stay idle
+    /// with zero outbound network until a viewer attaches again.
+    pub fn set_consumer_active(&self, active: bool) {
+        self.signals
+            .consumer_active
+            .store(active, Ordering::Release);
+        if active {
+            let _ = self.signals.network_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Notifies all peer supervisors of an OS network interface change so suboptimal routes
+    /// can probe and make-before-break upgrade cleanly.
+    pub fn notify_network_change(&self) {
+        let _ = self.signals.network_epoch.fetch_add(1, Ordering::AcqRel);
+        crate::pairing::PairHelperClient::from_env().notify_network_change();
     }
 
     /// Drains all currently queued updates without blocking the UI thread.
@@ -1399,7 +1553,8 @@ fn run_peer_worker(
     host_idx: usize,
     spec: PeerSpec,
     tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
+    shutdown: &Arc<AtomicBool>,
+    signals: &SupervisorSignals,
     children: &ChildRegistry,
     config: ManagerConfig,
 ) {
@@ -1425,7 +1580,9 @@ fn run_peer_worker(
             label: _,
             endpoints,
         } => {
-            run_remote_worker(host_idx, &endpoints, tx, shutdown, children, None, config);
+            run_remote_worker(
+                host_idx, &endpoints, tx, shutdown, signals, children, None, config,
+            );
         }
         PeerSpec::LocalDaemonOrFallback {
             label: _,
@@ -1457,6 +1614,7 @@ fn run_peer_worker(
                 &endpoints,
                 tx,
                 shutdown,
+                signals,
                 children,
                 Some((tick_ms, &fallback)),
                 config,
@@ -1592,6 +1750,12 @@ fn collect_until_retry(
 
 enum StreamOutcome {
     ChannelClosed,
+    Suspended,
+    Upgraded {
+        endpoint_idx: usize,
+        stream: BarodStream,
+        transport: String,
+    },
     HandshakeFailed(CollectError),
     Disconnected(CollectError),
 }
@@ -1599,24 +1763,414 @@ enum StreamOutcome {
 struct StreamCtx<'a> {
     host_idx: usize,
     tx: &'a mpsc::Sender<PeerUpdate>,
+    shutdown_arc: &'a Arc<AtomicBool>,
     shutdown: &'a AtomicBool,
+    signals: &'a SupervisorSignals,
+    children: &'a ChildRegistry,
+    endpoints: &'a [Endpoint],
     is_local: bool,
     handshake_timeout: Duration,
+    stream_read_timeout: Duration,
+    upgrade_probe_interval: Duration,
 }
 
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
+const MAX_UPGRADE_BACKOFF_MULT: u32 = 8;
+
+/// Cross-platform OS sleep/wake detector comparing wall-clock vs monotonic elapsed duration.
+struct WallClockWatch {
+    last_mono: Instant,
+    last_wall: SystemTime,
+}
+
+impl WallClockWatch {
+    fn now() -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall: SystemTime::now(),
+        }
+    }
+
+    /// Returns `true` if wall-clock jumped ahead of monotonic time by at least [`SLEEP_JUMP_THRESHOLD`],
+    /// indicating an OS sleep/suspend-wake transition.
+    fn detect_sleep_wake(&mut self) -> bool {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        let wall_elapsed = now_wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        wall_elapsed.saturating_sub(mono_elapsed) >= SLEEP_JUMP_THRESHOLD
+    }
+}
+
+enum UpgradeProbeResult {
+    Ready {
+        endpoint_idx: usize,
+        route: RouteKind,
+        stream: BarodStream,
+        transport: String,
+    },
+    Failed {
+        routes: Vec<RouteKind>,
+    },
+}
+
+struct UpgradeProbeSlot {
+    in_flight: Option<mpsc::Receiver<UpgradeProbeResult>>,
+    backoff_mult: u32,
+    next_allowed_probe: Instant,
+}
+
+impl UpgradeProbeSlot {
+    fn new() -> Self {
+        Self {
+            in_flight: None,
+            backoff_mult: 1,
+            next_allowed_probe: Instant::now(),
+        }
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff_mult = 1;
+        self.next_allowed_probe = Instant::now();
+    }
+
+    fn poll_ready(
+        &mut self,
+        supervisor: &mut ConnectionSupervisorState,
+        base_interval: Duration,
+    ) -> Option<StreamOutcome> {
+        let rx = self.in_flight.as_ref()?;
+        match rx.try_recv() {
+            Ok(UpgradeProbeResult::Ready {
+                endpoint_idx,
+                route,
+                stream,
+                transport,
+            }) => {
+                self.in_flight = None;
+                self.reset_backoff();
+                let _ = supervisor.step(SupervisorEvent::ProbeResult {
+                    route,
+                    reachable: true,
+                });
+                let _ = supervisor.step(SupervisorEvent::StandbyReady { route });
+                Some(StreamOutcome::Upgraded {
+                    endpoint_idx,
+                    stream,
+                    transport,
+                })
+            }
+            Ok(UpgradeProbeResult::Failed { routes }) => {
+                self.in_flight = None;
+                for route in routes {
+                    let _ = supervisor.step(SupervisorEvent::ProbeResult {
+                        route,
+                        reachable: false,
+                    });
+                    let _ = supervisor.step(SupervisorEvent::StandbyFailed { route });
+                }
+                self.backoff_mult = self
+                    .backoff_mult
+                    .saturating_mul(2)
+                    .min(MAX_UPGRADE_BACKOFF_MULT);
+                self.next_allowed_probe =
+                    Instant::now() + base_interval.saturating_mul(self.backoff_mult);
+                None
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = None;
+                None
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    fn maybe_spawn(
+        &mut self,
+        ctx: &StreamCtx<'_>,
+        current_idx: usize,
+        active_route: RouteKind,
+        actions: &[SupervisorAction],
+    ) {
+        if self.in_flight.is_some() || Instant::now() < self.next_allowed_probe {
+            return;
+        }
+        let Some(probe_routes) = actions.iter().find_map(|action| match action {
+            SupervisorAction::ProbeRoutes(routes) => Some(routes.as_slice()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let mut candidates: Vec<(usize, RouteKind, Endpoint)> = Vec::new();
+        for &candidate_route in probe_routes {
+            if !candidate_route.is_better_than(active_route) {
+                continue;
+            }
+            for (idx, ep) in ctx.endpoints.iter().enumerate() {
+                if idx != current_idx && RouteKind::from_endpoint(ep) == candidate_route {
+                    candidates.push((idx, candidate_route, ep.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let shutdown = Arc::clone(ctx.shutdown_arc);
+        let children = Arc::clone(ctx.children);
+        let probe_timeout = ctx.handshake_timeout.min(Duration::from_secs(3));
+        if thread::Builder::new()
+            .name(format!("baro-probe-{}", ctx.host_idx))
+            .spawn(move || {
+                let mut failed_routes = Vec::new();
+                for (idx, route, ep) in candidates {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let conn = match &ep {
+                        Endpoint::Tcp { host, port } => connect_tcp(host, *port, probe_timeout),
+                        _ => connect_single(&ep, Some(&children), Some(&shutdown)),
+                    };
+                    let Ok((mut standby, transport)) = conn else {
+                        failed_routes.push(route);
+                        continue;
+                    };
+                    let _ = standby.set_read_timeout(Some(probe_timeout));
+                    let _ = standby.set_write_timeout(Some(probe_timeout));
+                    let ok = write_frame(&mut standby, &ClientRequest::Ping { nonce: 0x5041_4952 })
+                        .is_ok()
+                        && matches!(
+                            read_frame_bounded::<_, ServerMessage>(
+                                &mut standby,
+                                probe_timeout,
+                                Some(&shutdown),
+                            ),
+                            Ok(Some(ServerMessage::Pong {
+                                nonce: 0x5041_4952,
+                                ..
+                            }))
+                        );
+                    if ok {
+                        let _ = tx.send(UpgradeProbeResult::Ready {
+                            endpoint_idx: idx,
+                            route,
+                            stream: standby,
+                            transport,
+                        });
+                        return;
+                    }
+                    failed_routes.push(route);
+                }
+                let _ = tx.send(UpgradeProbeResult::Failed {
+                    routes: failed_routes,
+                });
+            })
+            .is_ok()
+        {
+            self.in_flight = Some(rx);
+        }
+    }
+}
+
+fn supervisor_now_ms(origin: Instant) -> u64 {
+    origin.elapsed().as_millis() as u64
+}
+
+fn ordered_endpoint_indices(endpoints: &[Endpoint], last_working_idx: Option<usize>) -> Vec<usize> {
+    let mut order = Vec::with_capacity(endpoints.len());
+    if let Some(idx) = last_working_idx
+        && idx < endpoints.len()
+    {
+        order.push(idx);
+    }
+    for idx in 0..endpoints.len() {
+        if !order.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    order
+}
+
+fn emit_supervisor_gaps(
+    host_idx: usize,
+    tx: &mpsc::Sender<PeerUpdate>,
+    actions: Vec<SupervisorAction>,
+) -> bool {
+    for action in actions {
+        if let SupervisorAction::RecordGap(gap) = action
+            && tx.send(PeerUpdate::StaleGap { host_idx, gap }).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct WorkerLoopState {
+    origin: Instant,
+    clock_watch: WallClockWatch,
+    supervisor: ConnectionSupervisorState,
+    last_seen_ts: Option<u64>,
+    backoff_ms: u64,
+    ever_connected: bool,
+    collector: Option<NativeCollector>,
+    last_working_idx: Option<usize>,
+    promoted_stream: Option<(usize, BarodStream, String)>,
+    observed_epoch: u64,
+}
+
+impl WorkerLoopState {
+    fn new(endpoints: &[Endpoint], signals: &SupervisorSignals, config: ManagerConfig) -> Self {
+        let candidate_routes = endpoints.iter().map(RouteKind::from_endpoint).collect();
+        let mut supervisor = ConnectionSupervisorState::new(SupervisorConfig {
+            always_on: config.always_on,
+            candidate_routes,
+            upgrade_probe_interval_ms: config.upgrade_probe_interval.as_millis() as u64,
+            stale_threshold_ms: 5_000,
+            gap_threshold_ms: config.gap_threshold_ms,
+        });
+        let _ = supervisor.step(SupervisorEvent::ConsumerAttached);
+        Self {
+            origin: Instant::now(),
+            clock_watch: WallClockWatch::now(),
+            supervisor,
+            last_seen_ts: None,
+            backoff_ms: 500,
+            ever_connected: false,
+            collector: None,
+            last_working_idx: None,
+            promoted_stream: None,
+            observed_epoch: signals.network_epoch(),
+        }
+    }
+
+    fn wait_while_detached(&mut self, ctx: &StreamCtx<'_>) -> bool {
+        let _ = self.supervisor.step(SupervisorEvent::ConsumerDetached);
+        while !ctx.signals.is_consumer_active() && !ctx.shutdown.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        self.observed_epoch = ctx.signals.network_epoch();
+        let _ = self.supervisor.step(SupervisorEvent::ConsumerAttached);
+        self.backoff_ms = 500;
+        true
+    }
+
+    fn wait_through_suspend(&mut self, ctx: &StreamCtx<'_>) -> bool {
+        let _ = self.supervisor.step(SupervisorEvent::SystemSuspend {
+            now_ms: supervisor_now_ms(self.origin),
+        });
+        if ctx
+            .tx
+            .send(PeerUpdate::Status {
+                host_idx: ctx.host_idx,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(String::from("system suspended")),
+                },
+            })
+            .is_err()
+        {
+            return false;
+        }
+        while ctx.signals.is_suspended() && !ctx.shutdown.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        self.observed_epoch = ctx.signals.network_epoch();
+        let _ = self.supervisor.step(SupervisorEvent::SystemWake {
+            now_ms: supervisor_now_ms(self.origin),
+        });
+        self.backoff_ms = 500;
+        true
+    }
+
+    fn run_stream_attempt(
+        &mut self,
+        ctx: &StreamCtx<'_>,
+        idx: usize,
+        ep: &Endpoint,
+        mut stream: BarodStream,
+        transport: &str,
+        t0: Instant,
+    ) -> AttemptControl {
+        let route = RouteKind::from_endpoint(ep);
+        if let Err(err) = stream.set_read_timeout(Some(ctx.stream_read_timeout)) {
+            return AttemptControl::TryNext(format!("{ep}: {err}"));
+        }
+        if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
+            return AttemptControl::TryNext(format!("{ep}: {err}"));
+        }
+        match stream_endpoint(
+            ctx,
+            idx,
+            route,
+            &mut stream,
+            transport,
+            t0,
+            self.origin,
+            &mut self.clock_watch,
+            &mut self.supervisor,
+            &mut self.last_seen_ts,
+            &mut self.backoff_ms,
+            &mut self.collector,
+            &mut self.observed_epoch,
+        ) {
+            StreamOutcome::ChannelClosed => AttemptControl::ExitWorker,
+            StreamOutcome::Suspended => {
+                self.last_working_idx = Some(idx);
+                AttemptControl::RestartCycle
+            }
+            StreamOutcome::Upgraded {
+                endpoint_idx,
+                stream: next_stream,
+                transport: next_transport,
+            } => {
+                self.last_working_idx = Some(endpoint_idx);
+                self.promoted_stream = Some((endpoint_idx, next_stream, next_transport));
+                AttemptControl::RestartCycle
+            }
+            StreamOutcome::HandshakeFailed(err) => AttemptControl::TryNext(format!("{ep}: {err}")),
+            StreamOutcome::Disconnected(err) => {
+                self.ever_connected = self.collector.is_none();
+                self.last_working_idx = Some(idx);
+                let _ = self.supervisor.step(SupervisorEvent::ConnectionLost {
+                    now_ms: supervisor_now_ms(self.origin),
+                    reason: err.to_string(),
+                });
+                AttemptControl::Backoff(format!("{ep}: {err}"))
+            }
+        }
+    }
+}
+
+enum AttemptControl {
+    ExitWorker,
+    RestartCycle,
+    TryNext(String),
+    Backoff(String),
+}
+
+// REASON(2026-12-23): Worker loop coordinates endpoints, supervisor signals, and fallback state cleanly.
+#[allow(clippy::too_many_arguments)]
 fn run_remote_worker(
     host_idx: usize,
     endpoints: &[Endpoint],
     tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &AtomicBool,
+    shutdown: &Arc<AtomicBool>,
+    signals: &SupervisorSignals,
     children: &ChildRegistry,
     local_fallback: Option<(u64, &PeerStatus)>,
     config: ManagerConfig,
 ) {
-    let mut last_seen_ts: Option<u64> = None;
-    let mut backoff_ms = 500_u64;
-    let mut ever_connected = false;
-    let mut collector = None;
+    let mut state = WorkerLoopState::new(endpoints, signals, config);
     let handshake_timeout = config.handshake_timeout.max(Duration::from_millis(50));
     let stream_read_timeout = config
         .stream_read_timeout
@@ -1626,100 +2180,168 @@ fn run_remote_worker(
     let ctx = StreamCtx {
         host_idx,
         tx,
-        shutdown,
+        shutdown_arc: shutdown,
+        shutdown: shutdown.as_ref(),
+        signals,
+        children,
+        endpoints,
         is_local: local_fallback.is_some(),
         handshake_timeout,
+        stream_read_timeout,
+        upgrade_probe_interval: config.upgrade_probe_interval,
     };
 
     while !shutdown.load(Ordering::Acquire) {
-        let mut last_err = String::from("no endpoints configured");
-
-        for ep in endpoints {
-            if shutdown.load(Ordering::Acquire) {
+        if state.clock_watch.detect_sleep_wake() {
+            let now_ms = supervisor_now_ms(state.origin);
+            let _ = state
+                .supervisor
+                .step(SupervisorEvent::SystemSuspend { now_ms });
+            let _ = state
+                .supervisor
+                .step(SupervisorEvent::SystemWake { now_ms });
+            crate::pairing::PairHelperClient::from_env().notify_network_change();
+            state.backoff_ms = 250;
+        }
+        if !signals.is_consumer_active() && !state.supervisor.always_on() {
+            if !state.wait_while_detached(&ctx) {
                 return;
             }
-            let t0 = Instant::now();
-            let connection = match ep {
-                Endpoint::Tcp { host, port } if collector.is_some() => {
-                    connect_tcp(host, *port, STREAM_READ_TIMEOUT)
-                }
-                _ => connect_single(ep, Some(children), Some(shutdown)),
-            };
-            let (mut stream, transport) = match connection {
-                Ok(pair) => pair,
-                Err(err) => {
-                    last_err = format!("{ep}: {err}");
-                    continue;
-                }
-            };
-            if let Err(err) = stream.set_read_timeout(Some(stream_read_timeout)) {
-                last_err = format!("{ep}: {err}");
-                continue;
-            }
-            if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
-                last_err = format!("{ep}: {err}");
-                continue;
-            }
-
-            match stream_endpoint(
-                &ctx,
-                &mut stream,
-                &transport,
-                t0,
-                &mut last_seen_ts,
-                &mut backoff_ms,
-                &mut collector,
-            ) {
-                StreamOutcome::ChannelClosed => return,
-                StreamOutcome::HandshakeFailed(err) => {
-                    last_err = format!("{ep}: {err}");
-                }
-                StreamOutcome::Disconnected(err) => {
-                    ever_connected = collector.is_none();
-                    last_err = format!("{ep}: {err}");
-                    break;
-                }
-            }
+            continue;
         }
-
+        if signals.is_suspended() {
+            if !state.wait_through_suspend(&ctx) {
+                return;
+            }
+            continue;
+        }
+        let Some(last_err) = run_worker_cycle(&ctx, &mut state) else {
+            continue;
+        };
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        if !ever_connected && let Some((tick_ms, status)) = local_fallback {
+        if !state.ever_connected
+            && let Some((tick_ms, status)) = local_fallback
+        {
             collect_until_retry(
                 &ctx,
-                &mut collector,
-                &mut last_seen_ts,
+                &mut state.collector,
+                &mut state.last_seen_ts,
                 tick_ms,
                 status,
-                backoff_ms,
+                state.backoff_ms,
             );
-        } else {
-            if tx
-                .send(PeerUpdate::Status {
-                    host_idx,
-                    status: PeerStatus::Reconnecting {
-                        last_error: Some(last_err),
-                    },
-                })
-                .is_err()
-            {
-                return;
-            }
-            sleep_with_stop(Duration::from_millis(backoff_ms), shutdown);
+        } else if !wait_worker_backoff(&ctx, &mut state, last_err) {
+            return;
         }
-        backoff_ms = (backoff_ms * 2).min(5_000);
+        state.backoff_ms = (state.backoff_ms * 2).min(5_000);
     }
 }
 
+fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<String> {
+    let mut last_err = String::from("no endpoints configured");
+    let mut try_indices = ordered_endpoint_indices(ctx.endpoints, state.last_working_idx);
+
+    if let Some((promoted_idx, stream, transport)) = state.promoted_stream.take() {
+        try_indices.retain(|&i| i != promoted_idx);
+        if let Some(ep) = ctx.endpoints.get(promoted_idx) {
+            match state.run_stream_attempt(
+                ctx,
+                promoted_idx,
+                ep,
+                stream,
+                &transport,
+                Instant::now(),
+            ) {
+                AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
+                AttemptControl::TryNext(err) => last_err = err,
+                AttemptControl::Backoff(err) => return Some(err),
+            }
+        }
+    }
+
+    for idx in try_indices {
+        let Some(ep) = ctx.endpoints.get(idx) else {
+            continue;
+        };
+        if ctx.shutdown.load(Ordering::Acquire) || ctx.signals.is_suspended() {
+            return None;
+        }
+        let t0 = Instant::now();
+        let route = RouteKind::from_endpoint(ep);
+        let connection = match ep {
+            Endpoint::Tcp { host, port } if state.collector.is_some() => {
+                connect_tcp(host, *port, STREAM_READ_TIMEOUT)
+            }
+            _ => connect_single(ep, Some(ctx.children), Some(ctx.shutdown)),
+        };
+        let (stream, transport) = match connection {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = state.supervisor.step(SupervisorEvent::ProbeResult {
+                    route,
+                    reachable: false,
+                });
+                last_err = format!("{ep}: {err}");
+                continue;
+            }
+        };
+        match state.run_stream_attempt(ctx, idx, ep, stream, &transport, t0) {
+            AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
+            AttemptControl::TryNext(err) => last_err = err,
+            AttemptControl::Backoff(err) => return Some(err),
+        }
+    }
+    Some(last_err)
+}
+
+fn wait_worker_backoff(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState, last_err: String) -> bool {
+    if ctx
+        .tx
+        .send(PeerUpdate::Status {
+            host_idx: ctx.host_idx,
+            status: PeerStatus::Reconnecting {
+                last_error: Some(last_err),
+            },
+        })
+        .is_err()
+    {
+        return false;
+    }
+    sleep_with_stop_or_wake(
+        Duration::from_millis(state.backoff_ms),
+        ctx.shutdown,
+        ctx.signals,
+        state.observed_epoch,
+    );
+    let current_epoch = ctx.signals.network_epoch();
+    if current_epoch != state.observed_epoch {
+        state.observed_epoch = current_epoch;
+        let _ = state.supervisor.step(SupervisorEvent::NetworkChanged {
+            now_ms: supervisor_now_ms(state.origin),
+        });
+        state.backoff_ms = 250;
+    }
+    true
+}
+
+// REASON(2026-12-23): Streaming handshake coordinates supervisor transitions, backfill, and live handover explicitly.
+#[allow(clippy::too_many_arguments)]
 fn stream_endpoint(
     ctx: &StreamCtx<'_>,
+    endpoint_idx: usize,
+    route: RouteKind,
     stream: &mut BarodStream,
     transport: &str,
     connect_started: Instant,
+    origin: Instant,
+    clock_watch: &mut WallClockWatch,
+    supervisor: &mut ConnectionSupervisorState,
     last_seen_ts: &mut Option<u64>,
     backoff_ms: &mut u64,
     collector: &mut Option<NativeCollector>,
+    observed_epoch: &mut u64,
 ) -> StreamOutcome {
     if let Err(err) = write_frame(
         stream,
@@ -1745,6 +2367,12 @@ fn stream_endpoint(
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
 
+    supervisor.set_sample_interval_ms(tick_ms);
+    let _ = supervisor.step(SupervisorEvent::Connected {
+        route,
+        now_ms: supervisor_now_ms(origin),
+    });
+
     let rtt_ms = Some(connect_started.elapsed().as_millis() as u32);
     let status = if ctx.is_local {
         PeerStatus::Local
@@ -1767,49 +2395,85 @@ fn stream_endpoint(
         Err(err) => return StreamOutcome::HandshakeFailed(err),
     };
 
-    let pending_provenance = if collector.is_some() && batch.is_empty() {
+    let Ok(pending_provenance) = emit_backfill_and_provenance(
+        ctx,
+        origin,
+        supervisor,
+        batch,
+        &status,
+        collector.is_some(),
+        history_capacity,
+        tick_ms,
+    ) else {
+        return StreamOutcome::ChannelClosed;
+    };
+    *backoff_ms = 500;
+    *last_seen_ts = batch_last_ts;
+
+    stream_live_ticks(
+        ctx,
+        endpoint_idx,
+        route,
+        stream,
+        &status,
+        &mut decoder,
+        origin,
+        clock_watch,
+        supervisor,
+        last_seen_ts,
+        tick_ms,
+        collector,
+        pending_provenance,
+        observed_epoch,
+    )
+}
+
+// REASON(2026-12-23): Backfill handover passes stream context, supervisor state, and provenance metadata explicitly.
+#[allow(clippy::too_many_arguments)]
+fn emit_backfill_and_provenance(
+    ctx: &StreamCtx<'_>,
+    origin: Instant,
+    supervisor: &mut ConnectionSupervisorState,
+    batch: Vec<SystemSnapshot>,
+    status: &PeerStatus,
+    has_local_collector: bool,
+    history_capacity: usize,
+    tick_ms: u64,
+) -> Result<Option<(usize, u64)>, ()> {
+    for snap in &batch {
+        let actions = supervisor.step(SupervisorEvent::SampleReceived {
+            sample_ts_ms: snap.timestamp_ms,
+            now_ms: supervisor_now_ms(origin),
+            from_backfill: true,
+        });
+        if !emit_supervisor_gaps(ctx.host_idx, ctx.tx, actions) {
+            return Err(());
+        }
+    }
+
+    let pending_provenance = if has_local_collector && batch.is_empty() {
         // Defer LiveDaemon provenance during fallback handover until the daemon delivers a live tick,
         // so a daemon that disconnects before sampling leaves LocalCollector provenance intact.
         Some((history_capacity, tick_ms))
     } else {
-        if ctx
-            .tx
+        ctx.tx
             .send(PeerUpdate::Provenance {
                 host_idx: ctx.host_idx,
                 source_kind: ReplaySourceKind::LiveDaemon,
                 history_capacity: Some(history_capacity),
                 tick_ms: Some(tick_ms),
             })
-            .is_err()
-        {
-            return StreamOutcome::ChannelClosed;
-        }
+            .map_err(|_| ())?;
         None
     };
-    if ctx
-        .tx
+    ctx.tx
         .send(PeerUpdate::Backfill {
             host_idx: ctx.host_idx,
             frames: batch,
             status: status.clone(),
         })
-        .is_err()
-    {
-        return StreamOutcome::ChannelClosed;
-    }
-    *backoff_ms = 500;
-    *last_seen_ts = batch_last_ts;
-
-    stream_live_ticks(
-        ctx,
-        stream,
-        &status,
-        &mut decoder,
-        last_seen_ts,
-        tick_ms,
-        collector,
-        pending_provenance,
-    )
+        .map_err(|_| ())?;
+    Ok(pending_provenance)
 }
 
 fn read_backfill_batch(
@@ -1864,30 +2528,87 @@ fn live_idle_timeout_for(tick_ms: u64) -> Duration {
     )
 }
 
-// REASON(2026-12-23): Live streaming keeps handover state explicit without introducing an extra wrapper struct.
+// REASON(2026-12-23): Live streaming keeps handover, suspend, and off-stream make-before-break upgrade state explicit.
 #[allow(clippy::too_many_arguments)]
 fn stream_live_ticks(
     ctx: &StreamCtx<'_>,
+    endpoint_idx: usize,
+    active_route: RouteKind,
     stream: &mut BarodStream,
     status: &PeerStatus,
     decoder: &mut DeltaDecoder,
+    origin: Instant,
+    clock_watch: &mut WallClockWatch,
+    supervisor: &mut ConnectionSupervisorState,
     last_seen_ts: &mut Option<u64>,
     tick_ms: u64,
     collector: &mut Option<NativeCollector>,
     mut pending_provenance: Option<(usize, u64)>,
+    observed_epoch: &mut u64,
 ) -> StreamOutcome {
     let live_idle_timeout = live_idle_timeout_for(tick_ms);
+    let mut probe_slot = UpgradeProbeSlot::new();
     while !ctx.shutdown.load(Ordering::Acquire) {
+        if clock_watch.detect_sleep_wake() {
+            let now_ms = supervisor_now_ms(origin);
+            let _ = supervisor.step(SupervisorEvent::SystemSuspend { now_ms });
+            let _ = supervisor.step(SupervisorEvent::SystemWake { now_ms });
+            crate::pairing::PairHelperClient::from_env().notify_network_change();
+            return StreamOutcome::Disconnected(CollectError::Io(String::from(
+                "system resumed from sleep; re-probing routes",
+            )));
+        }
+        if ctx.signals.is_suspended()
+            || (!ctx.signals.is_consumer_active() && !supervisor.always_on())
+        {
+            return StreamOutcome::Suspended;
+        }
+        if let Some(upgraded) = probe_slot.poll_ready(supervisor, ctx.upgrade_probe_interval) {
+            return upgraded;
+        }
+        let current_epoch = ctx.signals.network_epoch();
+        let upgrade_actions = if current_epoch == *observed_epoch {
+            supervisor.step(SupervisorEvent::Tick {
+                now_ms: supervisor_now_ms(origin),
+            })
+        } else {
+            *observed_epoch = current_epoch;
+            probe_slot.reset_backoff();
+            supervisor.step(SupervisorEvent::NetworkChanged {
+                now_ms: supervisor_now_ms(origin),
+            })
+        };
+        probe_slot.maybe_spawn(ctx, endpoint_idx, active_route, &upgrade_actions);
+
         let dl = Instant::now().checked_add(live_idle_timeout);
-        let msg = match read_msg_with_deadline(stream, ctx.shutdown, dl) {
-            Ok(Some(msg)) => msg,
-            Ok(None) => {
+        let msg = match read_msg_with_deadline_or_suspend(
+            stream,
+            ctx.shutdown,
+            ctx.signals,
+            supervisor.always_on(),
+            dl,
+        ) {
+            Ok(ReadPoll::Message(msg)) => msg,
+            Ok(ReadPoll::Suspended) => return StreamOutcome::Suspended,
+            Ok(ReadPoll::Eof) => {
                 return StreamOutcome::Disconnected(CollectError::Io(String::from(
                     "peer disconnected",
                 )));
             }
             Err(err) => return StreamOutcome::Disconnected(err),
         };
+        // Check wall-clock sleep jump BEFORE recording any surviving-socket Tick so a post-wake
+        // gap is labelled `SystemSuspendWake` rather than `Disconnect`.
+        if clock_watch.detect_sleep_wake() {
+            let now_ms = supervisor_now_ms(origin);
+            let _ = supervisor.step(SupervisorEvent::SystemSuspend { now_ms });
+            let _ = supervisor.step(SupervisorEvent::SystemWake { now_ms });
+            let _ = supervisor.step(SupervisorEvent::Connected {
+                route: active_route,
+                now_ms,
+            });
+            crate::pairing::PairHelperClient::from_env().notify_network_change();
+        }
         match msg {
             ServerMessage::Tick(frame) => {
                 let snap = match decoder.decode(frame) {
@@ -1896,31 +2617,16 @@ fn stream_live_ticks(
                         return StreamOutcome::Disconnected(CollectError::Parse(e.to_string()));
                     }
                 };
-                // An empty backfill alone does not establish that the daemon is sampling.
                 *collector = None;
                 *last_seen_ts = Some(snap.timestamp_ms);
-                if let Some((history_capacity, daemon_tick_ms)) = pending_provenance.take()
-                    && ctx
-                        .tx
-                        .send(PeerUpdate::Provenance {
-                            host_idx: ctx.host_idx,
-                            source_kind: ReplaySourceKind::LiveDaemon,
-                            history_capacity: Some(history_capacity),
-                            tick_ms: Some(daemon_tick_ms),
-                        })
-                        .is_err()
-                {
-                    return StreamOutcome::ChannelClosed;
-                }
-                if ctx
-                    .tx
-                    .send(PeerUpdate::Tick {
-                        host_idx: ctx.host_idx,
-                        snapshot: Box::new(snap),
-                        status: status.clone(),
-                    })
-                    .is_err()
-                {
+                if !emit_live_tick_snap(
+                    ctx,
+                    origin,
+                    supervisor,
+                    &mut pending_provenance,
+                    status,
+                    snap,
+                ) {
                     return StreamOutcome::ChannelClosed;
                 }
             }
@@ -1934,6 +2640,129 @@ fn stream_live_ticks(
         }
     }
     StreamOutcome::ChannelClosed
+}
+
+fn emit_live_tick_snap(
+    ctx: &StreamCtx<'_>,
+    origin: Instant,
+    supervisor: &mut ConnectionSupervisorState,
+    pending_provenance: &mut Option<(usize, u64)>,
+    status: &PeerStatus,
+    snap: SystemSnapshot,
+) -> bool {
+    let actions = supervisor.step(SupervisorEvent::SampleReceived {
+        sample_ts_ms: snap.timestamp_ms,
+        now_ms: supervisor_now_ms(origin),
+        from_backfill: false,
+    });
+    if !emit_supervisor_gaps(ctx.host_idx, ctx.tx, actions) {
+        return false;
+    }
+    if let Some((history_capacity, daemon_tick_ms)) = pending_provenance.take()
+        && ctx
+            .tx
+            .send(PeerUpdate::Provenance {
+                host_idx: ctx.host_idx,
+                source_kind: ReplaySourceKind::LiveDaemon,
+                history_capacity: Some(history_capacity),
+                tick_ms: Some(daemon_tick_ms),
+            })
+            .is_err()
+    {
+        return false;
+    }
+    ctx.tx
+        .send(PeerUpdate::Tick {
+            host_idx: ctx.host_idx,
+            snapshot: Box::new(snap),
+            status: status.clone(),
+        })
+        .is_ok()
+}
+
+enum ReadPoll {
+    Message(ServerMessage),
+    Suspended,
+    Eof,
+}
+
+fn read_msg_with_deadline_or_suspend<R: Read>(
+    stream: &mut R,
+    shutdown: &AtomicBool,
+    signals: &SupervisorSignals,
+    always_on: bool,
+    deadline: Option<Instant>,
+) -> Result<ReadPoll, CollectError> {
+    while !shutdown.load(Ordering::Acquire) {
+        if signals.is_suspended() || (!signals.is_consumer_active() && !always_on) {
+            return Ok(ReadPoll::Suspended);
+        }
+        let mid_timeout = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+                MID_FRAME_TIMEOUT.min(remaining)
+            }
+            None => MID_FRAME_TIMEOUT,
+        };
+        let mut reader = DeadlineReader {
+            inner: stream,
+            shutdown,
+            deadline,
+        };
+        match read_frame_bounded::<_, ServerMessage>(&mut reader, mid_timeout, Some(shutdown)) {
+            Ok(Some(msg)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(ReadPoll::Eof);
+                }
+                if deadline.is_some_and(|dl| Instant::now() > dl) {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+                return Ok(ReadPoll::Message(msg));
+            }
+            Ok(None) => return Ok(ReadPoll::Eof),
+            Err(ProtocolError::TimedOut) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(ReadPoll::Eof);
+                }
+                if signals.is_suspended() || (!signals.is_consumer_active() && !always_on) {
+                    return Ok(ReadPoll::Suspended);
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(CollectError::Io(String::from(
+                        "timed out waiting for peer response",
+                    )));
+                }
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        }
+    }
+    Ok(ReadPoll::Eof)
+}
+
+fn sleep_with_stop_or_wake(
+    duration: Duration,
+    shutdown: &AtomicBool,
+    signals: &SupervisorSignals,
+    observed_epoch: u64,
+) {
+    let step = Duration::from_millis(50);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < duration
+        && !shutdown.load(Ordering::Acquire)
+        && !signals.is_suspended()
+        && signals.network_epoch() == observed_epoch
+    {
+        let chunk = step.min(duration.saturating_sub(elapsed));
+        thread::sleep(chunk);
+        elapsed += chunk;
+    }
 }
 
 fn read_hello_with_timeout(
@@ -2224,6 +3053,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let manager = MultiHostManager {
             shutdown: Arc::new(AtomicBool::new(false)),
+            signals: Arc::new(SupervisorSignals::default()),
             children,
             handles: vec![handle],
             rx,

@@ -3,8 +3,13 @@ use std::io::{self, ErrorKind};
 
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::lens::ExtraWorkloadColumn;
+use baro_core::pairing::{AccessScope, EndpointIdHex, SasCode};
 use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy, Trigger};
 use baro_core::types::{HostId, Lens};
+use barod::pairing::{
+    AcceptInviteOutcome, AcceptInviteRequest, OpenPairingOutcome, OpenPairingRequest,
+    PairHelperClient, PairingStatus,
+};
 use barod::preferences::{HostEdit, LensEdit, preview_lens};
 
 const BASES: [Lens; 5] = [
@@ -365,6 +370,135 @@ impl HostDraft {
     }
 }
 
+/// Editable field inside the Accept pairing invite form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcceptInviteField {
+    #[default]
+    Invite,
+    Label,
+    DirectAddr,
+    SaveHost,
+}
+
+impl AcceptInviteField {
+    pub const ALL: [Self; 4] = [Self::Invite, Self::Label, Self::DirectAddr, Self::SaveHost];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Invite => "Invite token",
+            Self::Label => "Device label (optional)",
+            Self::DirectAddr => "Direct address ip:port (optional)",
+            Self::SaveHost => "Save as host label (optional)",
+        }
+    }
+
+    #[must_use]
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Invite => "Paste pair-invite/1:...",
+            Self::Label => "Optional device name",
+            Self::DirectAddr => "e.g. 192.168.1.20:51234",
+            Self::SaveHost => "e.g. workstation (adds to hosts.json)",
+        }
+    }
+}
+
+/// Unsaved form draft for joining a remote host with an out-of-band pairing invite.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AcceptInviteDraft {
+    pub invite: String,
+    pub label: String,
+    pub direct_addr: String,
+    pub save_host: String,
+    pub field: AcceptInviteField,
+}
+
+impl AcceptInviteDraft {
+    const fn text_mut(&mut self) -> &mut String {
+        match self.field {
+            AcceptInviteField::Invite => &mut self.invite,
+            AcceptInviteField::Label => &mut self.label,
+            AcceptInviteField::DirectAddr => &mut self.direct_addr,
+            AcceptInviteField::SaveHost => &mut self.save_host,
+        }
+    }
+}
+
+/// Pairing and access-grant sub-view state inside `Manage hosts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairPanel {
+    pub open: bool,
+    pub status: Option<PairingStatus>,
+    pub opened: Option<OpenPairingOutcome>,
+    pub accept_draft: Option<AcceptInviteDraft>,
+    pub last_accepted: Option<AcceptInviteOutcome>,
+    pub selected_row: usize,
+}
+
+impl PairPanel {
+    /// Whether pairing operations can run (helper available and enabled by `device-policy.jsonc`).
+    #[must_use]
+    pub fn actions_allowed(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(PairingStatus::allows_pairing_actions)
+    }
+
+    /// Total selectable rows (pending requests followed by active grants).
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        self.status
+            .as_ref()
+            .map_or(0, |st| st.pending_sessions.len() + st.grants.len())
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.row_count();
+        self.selected_row = if len == 0 {
+            0
+        } else {
+            self.selected_row.min(len - 1)
+        };
+    }
+
+    pub fn move_selection(&mut self, down: bool) {
+        let len = self.row_count();
+        if len == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        self.selected_row = if down {
+            (self.selected_row + 1).min(len - 1)
+        } else {
+            self.selected_row.saturating_sub(1)
+        };
+    }
+
+    #[must_use]
+    pub fn selected_pending_index(&self) -> Option<usize> {
+        let st = self.status.as_ref()?;
+        (self.selected_row < st.pending_sessions.len()).then_some(self.selected_row)
+    }
+
+    #[must_use]
+    pub fn selected_grant_index(&self) -> Option<usize> {
+        let st = self.status.as_ref()?;
+        let pending_len = st.pending_sessions.len();
+        if self.selected_row >= pending_len && self.selected_row < pending_len + st.grants.len() {
+            Some(self.selected_row - pending_len)
+        } else {
+            None
+        }
+    }
+
+    fn close_and_clear_secrets(&mut self) {
+        self.open = false;
+        self.opened = None;
+        self.accept_draft = None;
+    }
+}
+
 /// One row in the lens list; presets that were deleted appear as restorable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LensRow {
@@ -376,15 +510,27 @@ pub struct LensRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staged {
-    Lens { edit: LensEdit, summary: String },
-    Host { edit: HostEdit, summary: String },
+    Lens {
+        edit: LensEdit,
+        summary: String,
+    },
+    Host {
+        edit: HostEdit,
+        summary: String,
+    },
+    RevokeGrant {
+        peer_id: EndpointIdHex,
+        summary: String,
+    },
 }
 
 impl Staged {
     #[must_use]
     pub fn summary(&self) -> &str {
         match self {
-            Self::Lens { summary, .. } | Self::Host { summary, .. } => summary,
+            Self::Lens { summary, .. }
+            | Self::Host { summary, .. }
+            | Self::RevokeGrant { summary, .. } => summary,
         }
     }
 }
@@ -403,6 +549,28 @@ pub enum ManageJob {
     Probe {
         label: String,
         endpoints: Vec<Endpoint>,
+    },
+    PairStatus,
+    PairOpen {
+        scope: AccessScope,
+        ttl_secs: u64,
+    },
+    PairAccept {
+        invite: String,
+        peer_label: Option<String>,
+        direct_addrs: Vec<String>,
+        save_host: Option<String>,
+    },
+    PairConfirm {
+        invite_id: String,
+        peer_id: EndpointIdHex,
+        sas: SasCode,
+    },
+    PairReject {
+        invite_id: String,
+    },
+    PairRevoke {
+        peer_id: EndpointIdHex,
     },
 }
 
@@ -425,6 +593,7 @@ pub struct ManageEditor {
     pub selected: usize,
     pub lens_draft: Option<LensDraft>,
     pub host_draft: Option<HostDraft>,
+    pub pair: PairPanel,
     pub staged: Option<Staged>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -565,7 +734,7 @@ impl ManageEditor {
     }
 
     pub fn switch_tab(&mut self) {
-        if self.editing() {
+        if self.editing() || self.pair.open {
             return;
         }
         self.notice = None;
@@ -580,7 +749,7 @@ impl ManageEditor {
 
     #[must_use]
     pub const fn editing(&self) -> bool {
-        self.lens_draft.is_some() || self.host_draft.is_some()
+        self.lens_draft.is_some() || self.host_draft.is_some() || self.pair.accept_draft.is_some()
     }
 
     pub fn select(&mut self, index: usize) {
@@ -642,6 +811,12 @@ impl ManageEditor {
             };
             return format!("{verb} · {}", d.field.label());
         }
+        if let Some(d) = &self.pair.accept_draft {
+            return format!("Accept pairing invite · {}", d.field.label());
+        }
+        if self.pair.open {
+            return String::from("Hosts · Pair & access grants");
+        }
         match self.tab {
             ManageTab::Lenses => self
                 .selected_lens()
@@ -661,12 +836,18 @@ impl ManageEditor {
             "Tab next field · ←/→ change · Space toggle metric · Enter preview · Esc discard"
         } else if self.host_draft.is_some() {
             "Tab next field · Enter preview · Ctrl+P probe · Esc discard"
+        } else if self.pair.accept_draft.is_some() {
+            "Tab next field · Cmd/Ctrl+V paste · Enter join · Esc back"
+        } else if self.pair.open {
+            "↑/↓ select · O open · I accept · C/Enter confirm SAS · X reject · D revoke · R refresh · Esc back"
         } else {
             match self.tab {
                 ManageTab::Lenses => {
                     "N new · E edit · H hide/show · Alt+↑/↓ reorder · D delete · R restore · P prefer for host · Tab hosts"
                 }
-                ManageTab::Hosts => "A add · E edit · D remove · P probe · Tab lenses",
+                ManageTab::Hosts => {
+                    "A add · E edit · D remove · P probe · G pair & grants · Tab lenses"
+                }
             }
         }
     }
@@ -854,6 +1035,8 @@ impl ManageEditor {
             d.field = step(&LensField::ALL, d.field, forward);
         } else if let Some(d) = &mut self.host_draft {
             d.field = step(&HostField::ALL, d.field, forward);
+        } else if let Some(d) = &mut self.pair.accept_draft {
+            d.field = step(&AcceptInviteField::ALL, d.field, forward);
         }
     }
 
@@ -869,14 +1052,25 @@ impl ManageEditor {
         }
     }
 
+    pub fn focus_accept_field(&mut self, field: AcceptInviteField) {
+        if let Some(d) = &mut self.pair.accept_draft {
+            d.field = field;
+        }
+    }
+
     fn edit_text(&mut self, change: impl FnOnce(&mut String) -> bool) -> bool {
         if self.staged.is_some() || self.busy {
             return false;
         }
         let target = if let Some(d) = &mut self.lens_draft {
             d.text_mut()
+        } else if let Some(d) = &mut self.host_draft {
+            Some(d.text_mut())
         } else {
-            self.host_draft.as_mut().map(HostDraft::text_mut)
+            self.pair
+                .accept_draft
+                .as_mut()
+                .map(AcceptInviteDraft::text_mut)
         };
         if target.is_some_and(change) {
             self.error = None;
@@ -980,9 +1174,253 @@ impl ManageEditor {
         }
     }
 
+    /// Opens the Pair & Access Grants panel inside `Manage hosts` and queues a status check.
+    pub fn open_pair_panel(&mut self) -> Option<ManageJob> {
+        if self.busy || self.tab != ManageTab::Hosts || self.editing() || self.staged.is_some() {
+            return None;
+        }
+        self.pair.open = true;
+        self.pair.accept_draft = None;
+        self.error = None;
+        self.notice = Some(String::from("Checking pairing status…"));
+        self.busy = true;
+        Some(ManageJob::PairStatus)
+    }
+
+    /// Refreshes pairing status, pending SAS requests, and active grants off the UI thread.
+    pub fn refresh_pair(&mut self) -> Option<ManageJob> {
+        if self.busy || !self.pair.open {
+            return None;
+        }
+        self.error = None;
+        self.notice = Some(String::from("Refreshing pairing status…"));
+        self.busy = true;
+        Some(ManageJob::PairStatus)
+    }
+
+    /// Moves keyboard selection inside the Pair & Access Grants list.
+    pub fn move_pair_selection(&mut self, down: bool) {
+        if !self.busy && self.pair.open && self.pair.accept_draft.is_none() {
+            self.pair.move_selection(down);
+        }
+    }
+
+    /// Confirms the 6-digit SAS code for the currently selected pending pairing row.
+    pub fn confirm_selected_pending_sas(&mut self) -> Option<ManageJob> {
+        if let Some(idx) = self.pair.selected_pending_index() {
+            self.confirm_pending_sas(idx)
+        } else {
+            self.error = Some(String::from(
+                "Select a pending pairing request first to confirm SAS.",
+            ));
+            None
+        }
+    }
+
+    /// Rejects the currently selected pending pairing row.
+    pub fn reject_selected_pending(&mut self) -> Option<ManageJob> {
+        if let Some(idx) = self.pair.selected_pending_index() {
+            self.reject_pending(idx)
+        } else {
+            self.error = Some(String::from(
+                "Select a pending pairing request first to reject.",
+            ));
+            None
+        }
+    }
+
+    /// Stages revocation confirmation for the currently selected active grant row.
+    pub fn stage_revoke_selected_grant(&mut self) {
+        if let Some(idx) = self.pair.selected_grant_index() {
+            self.stage_revoke_grant(idx);
+        } else {
+            self.error = Some(String::from(
+                "Select an active access grant first to revoke.",
+            ));
+        }
+    }
+
+    /// Queues opening a single-use pairing window on the local helper (`MonitoringReadOnly`).
+    pub fn open_pairing_window(&mut self) -> Option<ManageJob> {
+        if self.busy || !self.pair.open {
+            return None;
+        }
+        if !self.pair.actions_allowed() {
+            self.error = Some(String::from(
+                "Pairing is unavailable or disabled by device policy.",
+            ));
+            return None;
+        }
+        self.error = None;
+        self.notice = Some(String::from("Opening pairing window…"));
+        self.busy = true;
+        Some(ManageJob::PairOpen {
+            scope: AccessScope::MonitoringReadOnly,
+            ttl_secs: 300,
+        })
+    }
+
+    /// Opens the inline form to paste an invite token from a remote host.
+    pub fn start_accept_invite(&mut self) {
+        if self.busy || !self.pair.open || self.pair.accept_draft.is_some() {
+            return;
+        }
+        if !self.pair.actions_allowed() {
+            self.error = Some(String::from(
+                "Pairing is unavailable or disabled by device policy.",
+            ));
+            return;
+        }
+        self.error = None;
+        self.notice = None;
+        self.pair.accept_draft = Some(AcceptInviteDraft::default());
+    }
+
+    /// Validates and dispatches the pending Accept Invite form.
+    pub fn submit_accept_invite(&mut self) -> Option<ManageJob> {
+        if self.busy {
+            return None;
+        }
+        let draft = self.pair.accept_draft.as_ref()?;
+        let invite = draft.invite.trim();
+        if invite.is_empty()
+            || (!invite.starts_with("pair-invite/1:")
+                && !invite.starts_with("https://")
+                && !invite.starts_with("http://"))
+        {
+            self.error = Some(String::from(
+                "Enter a valid `pair-invite/1:...` invite token.",
+            ));
+            return None;
+        }
+        let mut direct_addrs = Vec::new();
+        for raw in draft.direct_addr.split(',') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.parse::<std::net::SocketAddr>() {
+                Ok(addr) if addr.port() != 0 => direct_addrs.push(addr.to_string()),
+                _ => {
+                    self.error = Some(format!(
+                        "Invalid direct address `{trimmed}` (expected ip:port)."
+                    ));
+                    return None;
+                }
+            }
+        }
+        let save_raw = draft.save_host.trim();
+        let save_host = if save_raw.is_empty() {
+            None
+        } else {
+            if let Err(err) = HostId::new(save_raw) {
+                self.error = Some(format!("Invalid host label `{save_raw}`: {err}"));
+                return None;
+            }
+            Some(save_raw.to_owned())
+        };
+        let label = draft.label.trim();
+        let peer_label = (!label.is_empty()).then(|| label.to_owned());
+        let invite_owned = invite.to_owned();
+        self.busy = true;
+        self.error = None;
+        self.notice = Some(String::from("Joining paired host…"));
+        Some(ManageJob::PairAccept {
+            invite: invite_owned,
+            peer_label,
+            direct_addrs,
+            save_host,
+        })
+    }
+
+    /// Confirms the 6-digit SAS code for pending request `index` strictly locally.
+    pub fn confirm_pending_sas(&mut self, index: usize) -> Option<ManageJob> {
+        if self.busy || !self.pair.open {
+            return None;
+        }
+        let session = self
+            .pair
+            .status
+            .as_ref()?
+            .pending_sessions
+            .get(index)?
+            .clone();
+        let (Some(peer_id), Some(sas)) = (session.peer_id, session.sas_code) else {
+            self.error = Some(String::from(
+                "Waiting for remote peer to connect before confirming SAS.",
+            ));
+            return None;
+        };
+        self.busy = true;
+        self.error = None;
+        self.notice = Some(format!(
+            "Confirming SAS {} for {}…",
+            sas.formatted(),
+            peer_id.short_id()
+        ));
+        Some(ManageJob::PairConfirm {
+            invite_id: session.invite_id,
+            peer_id,
+            sas,
+        })
+    }
+
+    /// Rejects pending pairing request `index` locally.
+    pub fn reject_pending(&mut self, index: usize) -> Option<ManageJob> {
+        if self.busy || !self.pair.open {
+            return None;
+        }
+        let session = self
+            .pair
+            .status
+            .as_ref()?
+            .pending_sessions
+            .get(index)?
+            .clone();
+        self.busy = true;
+        self.error = None;
+        self.notice = Some(String::from("Rejecting pending pairing request…"));
+        Some(ManageJob::PairReject {
+            invite_id: session.invite_id,
+        })
+    }
+
+    /// Stages explicit confirmation before revoking active access grant `index`.
+    pub fn stage_revoke_grant(&mut self, index: usize) {
+        if self.busy || !self.pair.open || self.staged.is_some() {
+            return;
+        }
+        let Some(grant) = self.pair.status.as_ref().and_then(|s| s.grants.get(index)) else {
+            return;
+        };
+        let label = grant
+            .label
+            .as_deref()
+            .unwrap_or_else(|| grant.peer_id.short_id());
+        self.error = None;
+        self.staged = Some(Staged::RevokeGrant {
+            peer_id: grant.peer_id.clone(),
+            summary: format!(
+                "Revoke access for {label} ({}) — active paired connections will drop immediately",
+                grant.peer_id.short_id()
+            ),
+        });
+    }
+
     /// Esc: back out one level, never saving.
     pub fn cancel(&mut self) {
         if self.busy || self.staged.take().is_some() {
+            return;
+        }
+        if self.pair.accept_draft.take().is_some() {
+            self.notice = None;
+            self.error = None;
+            return;
+        }
+        if self.pair.open {
+            self.pair.close_and_clear_secrets();
+            self.notice = None;
+            self.error = None;
             return;
         }
         if self.lens_draft.take().is_some() || self.host_draft.take().is_some() {
@@ -1009,6 +1447,7 @@ impl ManageEditor {
                 expected: self.hosts.clone(),
                 edit,
             },
+            Staged::RevokeGrant { peer_id, .. } => ManageJob::PairRevoke { peer_id },
         };
         self.busy = true;
         Some(job)
@@ -1089,7 +1528,8 @@ impl ManageEditor {
     }
 }
 
-/// Runs a job against real storage. Call from a background executor, never the UI thread.
+/// Runs a job against real storage or the local `baro-net-pair` UDS helper.
+/// Call from a background executor, never the UI thread.
 #[must_use]
 pub fn run_job(job: ManageJob) -> JobOutcome {
     match job {
@@ -1112,6 +1552,110 @@ pub fn run_job(job: ManageJob) -> JobOutcome {
                 })
                 .map_err(|e| e.to_string()),
         },
+        other => run_pair_job(other),
+    }
+}
+
+fn run_pair_job(job: ManageJob) -> JobOutcome {
+    let client = PairHelperClient::from_env();
+    match job {
+        ManageJob::PairStatus => {
+            JobOutcome::PairStatus(client.status().map(Box::new).map_err(|e| e.to_string()))
+        }
+        ManageJob::PairOpen { scope, ttl_secs } => {
+            let outcome = client
+                .open_pairing(&OpenPairingRequest {
+                    scope,
+                    ttl_secs,
+                    ..OpenPairingRequest::default()
+                })
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let status = client.status().map(Box::new).map_err(|e| e.to_string());
+            JobOutcome::PairOpened { outcome, status }
+        }
+        ManageJob::PairAccept {
+            invite,
+            peer_label,
+            direct_addrs,
+            save_host,
+        } => {
+            let mut updated_hosts = None;
+            let mut save_error = None;
+            let result = client
+                .accept_invite(&AcceptInviteRequest {
+                    invite,
+                    peer_label,
+                    direct_addrs: direct_addrs.clone(),
+                    wait_for_decision: false,
+                })
+                .map_err(|e| e.to_string())
+                .map(|outcome| {
+                    if let Some(save_label) = save_host
+                        && outcome.approved != Some(false)
+                    {
+                        match HostId::new(&save_label)
+                            .map_err(|e| e.to_string())
+                            .and_then(|host_id| {
+                                let ep = Endpoint::Pair {
+                                    endpoint_id: outcome.host_endpoint_id.as_str().to_owned(),
+                                    relay_url: client.config().relay_url.clone(),
+                                    host_id: Some(host_id.as_str().to_owned()),
+                                    direct_addrs,
+                                };
+                                barod::preferences::upsert_paired_host(&host_id, ep)
+                                    .map_err(|e| e.to_string())
+                            }) {
+                            Ok(reg) => updated_hosts = Some(reg),
+                            Err(err) => save_error = Some(err),
+                        }
+                    }
+                    Box::new(outcome)
+                });
+            JobOutcome::PairAccepted {
+                outcome: result,
+                hosts: updated_hosts,
+                save_error,
+            }
+        }
+        ManageJob::PairConfirm {
+            invite_id,
+            peer_id,
+            sas,
+        } => match client.confirm_pairing(&invite_id, &peer_id, &sas) {
+            Ok(grant) => JobOutcome::PairAction {
+                summary: format!(
+                    "Confirmed pairing for {} ({})",
+                    grant.peer_id.short_id(),
+                    grant.scope.label()
+                ),
+                status: client.status().map(Box::new).map_err(|e| e.to_string()),
+            },
+            Err(err) => JobOutcome::PairError(err.to_string()),
+        },
+        ManageJob::PairReject { invite_id } => {
+            match client.reject_pairing(&invite_id, Some("rejected locally in GUI")) {
+                Ok(()) => JobOutcome::PairAction {
+                    summary: String::from("Rejected pending pairing request"),
+                    status: client.status().map(Box::new).map_err(|e| e.to_string()),
+                },
+                Err(err) => JobOutcome::PairError(err.to_string()),
+            }
+        }
+        ManageJob::PairRevoke { peer_id } => match client.revoke_peer(&peer_id) {
+            Ok(true) => JobOutcome::PairAction {
+                summary: format!("Revoked access grant for {}", peer_id.short_id()),
+                status: client.status().map(Box::new).map_err(|e| e.to_string()),
+            },
+            Ok(false) => JobOutcome::PairAction {
+                summary: format!("Grant {} was already revoked", peer_id.short_id()),
+                status: client.status().map(Box::new).map_err(|e| e.to_string()),
+            },
+            Err(err) => JobOutcome::PairError(err.to_string()),
+        },
+        ManageJob::SaveLens { .. } | ManageJob::SaveHost { .. } | ManageJob::Probe { .. } => {
+            JobOutcome::PairError(String::from("unexpected non-pair job"))
+        }
     }
 }
 
@@ -1131,6 +1675,21 @@ pub enum JobOutcome {
         label: String,
         result: Result<String, String>,
     },
+    PairStatus(Result<Box<PairingStatus>, String>),
+    PairOpened {
+        outcome: Result<Box<OpenPairingOutcome>, String>,
+        status: Result<Box<PairingStatus>, String>,
+    },
+    PairAccepted {
+        outcome: Result<Box<AcceptInviteOutcome>, String>,
+        hosts: Option<HostRegistry>,
+        save_error: Option<String>,
+    },
+    PairAction {
+        summary: String,
+        status: Result<Box<PairingStatus>, String>,
+    },
+    PairError(String),
 }
 
 impl ManageEditor {
@@ -1139,6 +1698,112 @@ impl ManageEditor {
             JobOutcome::Lens(r) => self.finish_lens(r),
             JobOutcome::Host(r) => self.finish_host(r),
             JobOutcome::Probe { label, result } => self.finish_probe(&label, result),
+            JobOutcome::PairStatus(res) => {
+                self.busy = false;
+                match res {
+                    Ok(st) => {
+                        self.pair.status = Some(*st);
+                        self.pair.clamp_selection();
+                        self.error = None;
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = None;
+                        self.error = Some(err);
+                    }
+                }
+            }
+            JobOutcome::PairOpened { outcome, status } => {
+                self.busy = false;
+                if let Ok(st) = status {
+                    self.pair.status = Some(*st);
+                    self.pair.clamp_selection();
+                }
+                match outcome {
+                    Ok(opened) => {
+                        let scope_lbl = opened.session.scope.label();
+                        self.pair.opened = Some(*opened);
+                        self.error = None;
+                        self.notice = Some(format!(
+                            "Pairing open ({scope_lbl}). Refresh once the peer joins to confirm SAS."
+                        ));
+                    }
+                    Err(err) => {
+                        self.notice = None;
+                        self.error = Some(err);
+                    }
+                }
+            }
+            JobOutcome::PairAccepted {
+                outcome: res,
+                hosts,
+                save_error,
+            } => self.finish_pair_accepted(res, hosts, save_error),
+            JobOutcome::PairAction { summary, status } => {
+                self.busy = false;
+                if let Ok(st) = status {
+                    self.pair.status = Some(*st);
+                    self.pair.clamp_selection();
+                }
+                self.error = None;
+                self.notice = Some(summary);
+            }
+            JobOutcome::PairError(err) => {
+                self.busy = false;
+                self.notice = None;
+                self.error = Some(err);
+            }
+        }
+    }
+
+    fn finish_pair_accepted(
+        &mut self,
+        res: Result<Box<AcceptInviteOutcome>, String>,
+        hosts: Option<HostRegistry>,
+        save_error: Option<String>,
+    ) {
+        self.busy = false;
+        if let Some(updated) = hosts {
+            self.hosts = updated;
+        }
+        match res {
+            Ok(acc) => {
+                let acc = *acc;
+                let msg = match acc.approved {
+                    Some(true) => format!(
+                        "Paired with {} (SAS {})",
+                        acc.host_endpoint_id.short_id(),
+                        acc.sas_code.formatted()
+                    ),
+                    Some(false) => format!(
+                        "Rejected by {}: {}",
+                        acc.host_endpoint_id.short_id(),
+                        acc.reason.as_deref().unwrap_or("rejected")
+                    ),
+                    None => format!(
+                        "Pending host confirmation on {} · verify SAS {}",
+                        acc.host_endpoint_id.short_id(),
+                        acc.sas_code.formatted()
+                    ),
+                };
+                let rejected = acc.approved == Some(false);
+                self.pair.last_accepted = Some(acc);
+                self.pair.accept_draft = None;
+                if rejected {
+                    self.notice = None;
+                    self.error = Some(msg);
+                } else if let Some(err) = save_error {
+                    self.notice = Some(msg);
+                    self.error = Some(format!("hosts.json not saved: {err}"));
+                } else {
+                    self.error = None;
+                    self.notice = Some(msg);
+                }
+            }
+            Err(err) => {
+                self.notice = None;
+                self.error = Some(err);
+            }
         }
     }
 

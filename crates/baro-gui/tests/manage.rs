@@ -1,8 +1,13 @@
 //! Lens and host management against real files, driven through the public editor workflow.
 use std::path::PathBuf;
 
+use baro_core::pairing::{AccessScope, EndpointIdHex, PairingSession, PeerGrant, SasCode};
 use baro_core::profiles::{SortBy, Trigger};
-use baro_gui::manage::{LensField, ManageEditor, ManageJob, ManageTab, load_all, run_job};
+use baro_core::types::HostId;
+use baro_gui::manage::{
+    JobOutcome, LensField, ManageEditor, ManageJob, ManageTab, load_all, run_job,
+};
+use barod::pairing::{AcceptInviteOutcome, OpenPairingOutcome, PairAvailability, PairingStatus};
 
 fn confirm(editor: &mut ManageEditor) {
     let job = editor.confirm();
@@ -309,4 +314,258 @@ fn delete_restore_and_prefer(ed: &mut ManageEditor) {
     confirm(ed);
     let (disk, _) = load_all();
     assert!(disk.is_ok_and(|b| !b.config().hosts.contains_key("workstation")));
+}
+
+fn gui_live_pair_status(
+    host_eid: EndpointIdHex,
+    peer_eid: EndpointIdHex,
+    sas: SasCode,
+) -> PairingStatus {
+    let grant = PeerGrant {
+        peer_id: peer_eid.clone(),
+        label: Some(String::from("mbp-gui")),
+        scope: AccessScope::MonitoringReadOnly,
+        created_at_unix: 1_700_000_000,
+        expires_at_unix: Some(1_900_000_000),
+        verified_host_id: HostId::new("mbp-m4").ok(),
+        revoked: false,
+    };
+    let pending = PairingSession {
+        invite_id: String::from("inv-77"),
+        invite_token: None,
+        scope: AccessScope::MonitoringReadOnly,
+        peer_id: Some(peer_eid),
+        peer_label: Some(String::from("viewer")),
+        sas_code: Some(sas),
+        expires_at_unix: 2_000_000_000,
+        relay_url: Some(String::from("https://relay.example.com/")),
+        qr_text: None,
+        qr_error: None,
+    };
+    PairingStatus {
+        availability: PairAvailability::Online,
+        policy_enabled: true,
+        policy_path: String::from("/etc/baro/device-policy.jsonc"),
+        policy_error: None,
+        helper_available: true,
+        endpoint_online: true,
+        endpoint_id: Some(host_eid),
+        relay_url: Some(String::from("https://relay.example.com/")),
+        direct_addrs: vec![String::from("127.0.0.1:4444")],
+        grants: vec![grant],
+        pending_sessions: vec![pending],
+    }
+}
+
+fn disabled_pair_status(
+    availability: PairAvailability,
+    policy_enabled: bool,
+    helper_available: bool,
+) -> PairingStatus {
+    PairingStatus {
+        availability,
+        policy_enabled,
+        policy_path: String::from("/etc/baro/device-policy.jsonc"),
+        policy_error: None,
+        helper_available,
+        endpoint_online: false,
+        endpoint_id: None,
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        grants: Vec::new(),
+        pending_sessions: Vec::new(),
+    }
+}
+
+#[test]
+fn pair_editor_handles_not_supported_policy_disabled_and_open_accept() {
+    let host_eid = EndpointIdHex::new("a".repeat(64)).expect("host eid");
+    let peer_eid = EndpointIdHex::new("b".repeat(64)).expect("peer eid");
+    let sas = SasCode::parse("482913").expect("sas");
+
+    let mut ed = ManageEditor::default();
+    ed.open();
+    ed.switch_tab();
+    assert_eq!(ed.tab, ManageTab::Hosts);
+    assert_eq!(ed.open_pair_panel(), Some(ManageJob::PairStatus));
+    assert!(ed.pair.open);
+    assert_eq!(ed.focus_label(), "Hosts · Pair & access grants");
+
+    for (avail, pol, hlp) in [
+        (
+            PairAvailability::NotSupported {
+                reason: String::from("baro-net-pair not installed"),
+            },
+            true,
+            false,
+        ),
+        (
+            PairAvailability::PolicyDisabled {
+                reason: String::from("remote_pairing_enabled is false"),
+            },
+            false,
+            true,
+        ),
+    ] {
+        ed.finish(JobOutcome::PairStatus(Ok(Box::new(disabled_pair_status(
+            avail, pol, hlp,
+        )))));
+        assert!(!ed.pair.actions_allowed());
+        assert_eq!(ed.open_pairing_window(), None);
+        assert!(ed.error.is_some());
+    }
+
+    let live_status = gui_live_pair_status(host_eid.clone(), peer_eid, sas.clone());
+    ed.finish(JobOutcome::PairStatus(Ok(Box::new(live_status.clone()))));
+    assert!(ed.pair.actions_allowed());
+
+    assert_eq!(
+        ed.open_pairing_window(),
+        Some(ManageJob::PairOpen {
+            scope: AccessScope::MonitoringReadOnly,
+            ttl_secs: 300,
+        })
+    );
+    ed.finish(JobOutcome::PairOpened {
+        outcome: Ok(Box::new(OpenPairingOutcome {
+            session: PairingSession {
+                invite_id: String::from("inv-78"),
+                invite_token: Some(String::from("pair-invite/1:GUISECRET")),
+                scope: AccessScope::MonitoringReadOnly,
+                peer_id: None,
+                peer_label: None,
+                sas_code: None,
+                expires_at_unix: 2_000_000_000,
+                relay_url: None,
+                qr_text: None,
+                qr_error: None,
+            },
+            host_endpoint_id: host_eid.clone(),
+            direct_addrs: vec![String::from("192.168.1.20:51234")],
+        })),
+        status: Ok(Box::new(live_status)),
+    });
+    assert!(ed.pair.opened.is_some());
+}
+
+#[test]
+fn pair_editor_handles_accept_invite_and_preserves_sas_on_save_error() {
+    let host_eid = EndpointIdHex::new("a".repeat(64)).expect("host eid");
+    let peer_eid = EndpointIdHex::new("b".repeat(64)).expect("peer eid");
+    let sas = SasCode::parse("482913").expect("sas");
+    let live_status = gui_live_pair_status(host_eid.clone(), peer_eid, sas.clone());
+
+    let mut ed = ManageEditor::default();
+    ed.open();
+    ed.switch_tab();
+    let _ = ed.open_pair_panel();
+    ed.finish(JobOutcome::PairStatus(Ok(Box::new(live_status))));
+
+    ed.start_accept_invite();
+    assert!(ed.editing());
+    ed.type_text("invalid-invite");
+    assert_eq!(ed.submit_accept_invite(), None);
+    assert!(ed.error.is_some());
+    ed.clear_field();
+    ed.type_text("pair-invite/1:VALIDINVITE");
+    ed.focus_next(true);
+    ed.type_text("desktop-gui");
+    ed.focus_next(true);
+    ed.type_text("192.168.1.20:51234");
+    ed.focus_next(true);
+    ed.type_text("ws-paired");
+    assert_eq!(
+        ed.submit_accept_invite(),
+        Some(ManageJob::PairAccept {
+            invite: String::from("pair-invite/1:VALIDINVITE"),
+            peer_label: Some(String::from("desktop-gui")),
+            direct_addrs: vec![String::from("192.168.1.20:51234")],
+            save_host: Some(String::from("ws-paired")),
+        })
+    );
+    ed.finish(JobOutcome::PairAccepted {
+        outcome: Ok(Box::new(AcceptInviteOutcome {
+            invite_id: String::from("inv-join"),
+            host_endpoint_id: host_eid,
+            sas_code: sas,
+            idempotent_retry: false,
+            approved: None,
+            scope: None,
+            reason: None,
+        })),
+        hosts: None,
+        save_error: Some(String::from("disk full")),
+    });
+    assert!(ed.pair.accept_draft.is_none());
+    assert!(ed.pair.last_accepted.is_some());
+    assert!(ed.notice.as_deref().is_some_and(|n| n.contains("482 913")));
+    assert!(ed.error.as_deref().is_some_and(|e| e.contains("disk full")));
+}
+
+#[test]
+fn pair_editor_handles_sas_confirm_reject_revoke_and_esc() {
+    let host_eid =
+        EndpointIdHex::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .expect("host eid");
+    let peer_eid =
+        EndpointIdHex::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .expect("peer eid");
+    let sas = SasCode::parse("482913").expect("sas");
+    let live_status = gui_live_pair_status(host_eid, peer_eid.clone(), sas.clone());
+
+    let mut ed = ManageEditor::default();
+    ed.open();
+    ed.switch_tab();
+    let _ = ed.open_pair_panel();
+    ed.finish(JobOutcome::PairStatus(Ok(Box::new(live_status.clone()))));
+
+    // Row 0 is pending request -> keyboard confirm/reject selected.
+    assert_eq!(
+        ed.confirm_selected_pending_sas(),
+        Some(ManageJob::PairConfirm {
+            invite_id: String::from("inv-77"),
+            peer_id: peer_eid.clone(),
+            sas,
+        })
+    );
+    ed.finish(JobOutcome::PairAction {
+        summary: String::from("Confirmed"),
+        status: Ok(Box::new(live_status.clone())),
+    });
+
+    assert_eq!(
+        ed.reject_selected_pending(),
+        Some(ManageJob::PairReject {
+            invite_id: String::from("inv-77"),
+        })
+    );
+    ed.finish(JobOutcome::PairAction {
+        summary: String::from("Rejected"),
+        status: Ok(Box::new(live_status)),
+    });
+
+    // Move selection down to row 1 (active grant) -> keyboard revoke selected!
+    ed.move_pair_selection(true);
+    ed.stage_revoke_selected_grant();
+    assert!(ed.staged.is_some());
+    ed.cancel();
+    assert!(ed.staged.is_none());
+    assert!(ed.pair.open);
+
+    ed.stage_revoke_selected_grant();
+    assert_eq!(
+        ed.confirm(),
+        Some(ManageJob::PairRevoke { peer_id: peer_eid })
+    );
+    ed.finish(JobOutcome::PairAction {
+        summary: String::from("Revoked"),
+        status: Err(String::new()),
+    });
+
+    ed.cancel();
+    assert!(!ed.pair.open);
+    assert!(ed.pair.opened.is_none());
+    assert!(ed.open);
+    ed.cancel();
+    assert!(!ed.open);
 }

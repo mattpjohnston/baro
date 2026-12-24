@@ -118,6 +118,15 @@ pub struct DaemonServer {
     collector_thread: Option<JoinHandle<()>>,
 }
 
+/// Authorization privilege bound to the transport listener serving a `barod` client stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientPrivilege {
+    /// Local OS-protected `0600` Unix domain socket: allows local `Shutdown` and telemetry.
+    LocalUnix,
+    /// Remote TCP, paired `BaroReadOnly` tunnel, or SSH stdio stream: read-only telemetry & backfill.
+    RemoteReadOnly,
+}
+
 impl DaemonServer {
     /// Spawns a daemon collector loop seeding either `config.preseed` or one immediate live snapshot.
     ///
@@ -251,7 +260,13 @@ impl DaemonServer {
     pub fn serve_stdio(&self) -> Result<(), ProtocolError> {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        serve_stream(stdin.lock(), stdout.lock(), &self.shared, false, None)
+        serve_stream(
+            stdin.lock(),
+            stdout.lock(),
+            &self.shared,
+            ClientPrivilege::RemoteReadOnly,
+            None,
+        )
     }
 }
 
@@ -405,7 +420,13 @@ fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
         .name(String::from("barod-tcp-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, false, idle);
+            let _ = serve_stream(
+                stream,
+                writer,
+                &shared,
+                ClientPrivilege::RemoteReadOnly,
+                idle,
+            );
         });
 }
 
@@ -521,7 +542,7 @@ fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
         .name(String::from("barod-unix-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, true, idle);
+            let _ = serve_stream(stream, writer, &shared, ClientPrivilege::LocalUnix, idle);
         });
 }
 
@@ -529,7 +550,7 @@ fn serve_stream<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     shared: &Arc<DaemonShared>,
-    allow_shutdown: bool,
+    privilege: ClientPrivilege,
     idle_timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
     let mut last_activity = Instant::now();
@@ -567,22 +588,16 @@ fn serve_stream<R: Read, W: Write>(
                 )?;
             }
             ClientRequest::Shutdown => {
-                if !allow_shutdown {
-                    write_frame(
-                        &mut writer,
-                        &ServerMessage::Error {
-                            message: String::from("shutdown requires local unix socket"),
-                        },
-                    )?;
-                    return Ok(());
-                }
+                return handle_shutdown_request(&mut writer, shared, privilege);
+            }
+            ClientRequest::PairingMutation { .. } | ClientRequest::RemoteConfigMutation { .. } => {
+                let msg = restricted_mutation_error(&req, privilege);
                 write_frame(
                     &mut writer,
-                    &ServerMessage::ShutdownAck {
-                        pid: std::process::id(),
+                    &ServerMessage::Error {
+                        message: String::from(msg),
                     },
                 )?;
-                request_shutdown(shared);
                 return Ok(());
             }
             ClientRequest::RequestBackfill {
@@ -620,6 +635,51 @@ fn serve_stream<R: Read, W: Write>(
         }
     }
     Ok(())
+}
+
+fn handle_shutdown_request<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    privilege: ClientPrivilege,
+) -> Result<(), ProtocolError> {
+    if privilege != ClientPrivilege::LocalUnix {
+        write_frame(
+            writer,
+            &ServerMessage::Error {
+                message: String::from("shutdown requires local unix socket"),
+            },
+        )?;
+        return Ok(());
+    }
+    write_frame(
+        writer,
+        &ServerMessage::ShutdownAck {
+            pid: std::process::id(),
+        },
+    )?;
+    request_shutdown(shared);
+    Ok(())
+}
+
+const fn restricted_mutation_error(
+    req: &ClientRequest,
+    privilege: ClientPrivilege,
+) -> &'static str {
+    match (req, privilege) {
+        (ClientRequest::PairingMutation { .. }, ClientPrivilege::LocalUnix) => {
+            "pairing mutations are handled via local baro-net-pair UDS"
+        }
+        (ClientRequest::PairingMutation { .. }, ClientPrivilege::RemoteReadOnly) => {
+            "permission_denied: pairing and grant mutations require local unix socket"
+        }
+        (ClientRequest::RemoteConfigMutation { .. }, ClientPrivilege::LocalUnix) => {
+            "local daemon configuration is managed via daemon.json"
+        }
+        (_, ClientPrivilege::RemoteReadOnly) => {
+            "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations"
+        }
+        (_, ClientPrivilege::LocalUnix) => "unsupported local request",
+    }
 }
 
 fn send_hello_and_backfill<W: Write>(
@@ -737,13 +797,25 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
             use baro_core::protocol::read_frame;
             let mut stdin = io::stdin().lock();
             while let Ok(Some(req)) = read_frame::<_, ClientRequest>(&mut stdin) {
-                if matches!(req, ClientRequest::Shutdown) {
+                let blocked_msg = match req {
+                    ClientRequest::Shutdown => Some("shutdown is disabled over stdio proxy"),
+                    ClientRequest::PairingMutation { .. } => {
+                        Some("permission_denied: pairing and grant mutations are disabled over stdio proxy")
+                    }
+                    ClientRequest::RemoteConfigMutation { .. } => {
+                        Some("permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations over stdio proxy")
+                    }
+                    ClientRequest::Ping { .. }
+                    | ClientRequest::RequestBackfill { .. }
+                    | ClientRequest::Subscribe { .. } => None,
+                };
+                if let Some(message) = blocked_msg {
                     let _guard = in_stdout_lock.lock();
                     let mut stdout = io::stdout().lock();
                     let write_res = write_frame(
                         &mut stdout,
                         &ServerMessage::Error {
-                            message: String::from("shutdown is disabled over stdio proxy"),
+                            message: String::from(message),
                         },
                     );
                     if write_res.is_err() {

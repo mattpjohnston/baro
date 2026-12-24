@@ -86,6 +86,67 @@ impl Drop for PidFileGuard {
     }
 }
 
+#[cfg(unix)]
+struct PairTcpTargetGuard {
+    client: barod::pairing::PairHelperClient,
+    addr: std::net::SocketAddr,
+}
+
+#[cfg(unix)]
+impl Drop for PairTcpTargetGuard {
+    fn drop(&mut self) {
+        self.client.clear_barod_tcp_target(self.addr);
+    }
+}
+
+#[cfg(unix)]
+fn bind_pair_loopback_target(
+    server: &DaemonServer,
+    pair_client: &barod::pairing::PairHelperClient,
+) -> Option<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+    if let Some(preferred) = pair_client.preferred_barod_tcp_target() {
+        let addr_str = preferred.to_string();
+        for _ in 0..8 {
+            if let Ok(bound) = server.serve_tcp(&addr_str) {
+                return Some(bound);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    server.serve_tcp("127.0.0.1:0").ok()
+}
+
+#[cfg(unix)]
+fn init_pair_loopback_bridge(
+    server: &DaemonServer,
+    existing_loopback: Option<std::net::SocketAddr>,
+    accept_handles: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Option<PairTcpTargetGuard> {
+    let pair_client = barod::pairing::PairHelperClient::from_env();
+    let policy = pair_client.evaluate_policy();
+    if !policy.effective.remote_pairing_enabled || pair_client.config().helper_bin.is_none() {
+        return None;
+    }
+    let addr = if let Some(a) = existing_loopback {
+        a
+    } else {
+        let (bound, handle) = bind_pair_loopback_target(server, &pair_client)?;
+        accept_handles.push(handle);
+        bound
+    };
+    let _ = pair_client.record_barod_tcp_target(addr);
+    let bg_client = pair_client.clone();
+    let _ = std::thread::Builder::new()
+        .name(String::from("barod-pair-init"))
+        .spawn(move || {
+            let _ = bg_client.reconcile_helper_for_target(addr);
+        });
+    Some(PairTcpTargetGuard {
+        client: pair_client,
+        addr,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     #[cfg(unix)]
@@ -127,20 +188,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut accept_handles = Vec::new();
-    if let Some(tcp_addr) = &cli.tcp {
-        let (_bound, handle) = server.serve_tcp(tcp_addr)?;
-        accept_handles.push(handle);
-    }
-
+    #[cfg(unix)]
+    let default_sock = barod::server::default_socket_path();
     let sock_path = cli
         .socket
         .clone()
         .unwrap_or_else(barod::server::default_socket_path);
 
+    // Bind the primary local Unix socket FIRST so duplicate/losing daemons fail immediately
+    // with AddrInUse before touching any shared pairing target file or helper process.
+    #[cfg(unix)]
+    let mut owns_default_unix = false;
     #[cfg(unix)]
     if cli.tcp.is_none() || cli.socket.is_some() {
         accept_handles.push(server.serve_unix(&sock_path)?);
+        owns_default_unix = sock_path == default_sock;
     }
+
+    #[cfg(unix)]
+    let mut loopback_pair_addr: Option<std::net::SocketAddr> = None;
+
+    if let Some(tcp_addr) = &cli.tcp {
+        let (bound, handle) = server.serve_tcp(tcp_addr)?;
+        #[cfg(unix)]
+        if bound.ip().is_loopback() {
+            loopback_pair_addr = Some(bound);
+        }
+        #[cfg(not(unix))]
+        let _ = bound;
+        accept_handles.push(handle);
+    }
+
+    #[cfg(unix)]
+    let _pair_target_guard = if !cli.demo && owns_default_unix {
+        init_pair_loopback_bridge(&server, loopback_pair_addr, &mut accept_handles)
+    } else {
+        None
+    };
 
     #[cfg(not(unix))]
     let _pid_guard = if cli.tcp.is_none() {
