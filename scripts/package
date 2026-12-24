@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "packaging"
 PAIR_PIN_PATH = ASSETS / "pair-transport.json"
+APPIMAGE_PIN_PATH = ASSETS / "appimage-runtime.json"
 SYSTEM = platform.system()
 WINDOWS = SYSTEM == "Windows"
 MAC = SYSTEM == "Darwin"
@@ -29,8 +30,21 @@ TOOLS = Path("Baro.app/Contents/MacOS") if MAC else Path(".")
 SUFFIX = ".exe" if WINDOWS else ""
 PROGRAMS = ("baro-gui", "baro", "barod")
 HELPER_PROGRAM = "baro-net-pair"
+LINUX_DOC_FILES = (
+    "README.txt",
+    "RELEASE.md",
+    "build.txt",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD-PARTY-NOTICES.txt",
+)
 HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+GLIBC_FILE_RE = re.compile(r"\bFile:\s*(\S+)")
+GLIBC_NAME_RE = re.compile(r"\bName:\s*GLIBC_([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\b")
+LINUX_PKG_VER_RE = re.compile(r"\A[0-9][0-9A-Za-z._+~]*\Z")
+SEMVER_INPUT_RE = re.compile(r"\A[0-9][0-9A-Za-z._+-]*\Z")
+MAX_CI_GLIBC = (2, 39, 0)
 
 
 def output(*args: str | Path) -> str:
@@ -208,6 +222,668 @@ def detach_macos_image(
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.sha256(stream.read()).hexdigest()
+
+
+def load_appimage_runtime_pin(path: Path = APPIMAGE_PIN_PATH) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"Invalid AppImage runtime pin file: {path}")
+    required = ("repo", "tag", "asset", "url", "sha256")
+    pin: dict[str, str] = {}
+    for key in required:
+        val = data.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise SystemExit(f"Missing or empty {key!r} in {path}")
+        pin[key] = val.strip()
+    if not pin["url"].startswith("https://"):
+        raise SystemExit(f"Expected https:// URL in {path}, got {pin['url']!r}")
+    if not HEX64_RE.match(pin["sha256"]):
+        raise SystemExit(
+            f"Expected 64-char lowercase hex sha256 in {path}, got {pin['sha256']!r}"
+        )
+    return pin
+
+
+def verify_appimage_runtime(runtime_path: Path, pin: dict[str, str]) -> Path:
+    try:
+        mode = os.lstat(runtime_path).st_mode
+    except FileNotFoundError as err:
+        raise SystemExit(f"Missing AppImage runtime binary: {runtime_path}") from err
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        raise SystemExit(
+            f"AppImage runtime must be a regular non-symlink file: {runtime_path}"
+        )
+    actual = digest(runtime_path)
+    if actual != pin["sha256"]:
+        raise SystemExit(
+            f"AppImage runtime SHA-256 mismatch: expected {pin['sha256']}, got {actual}"
+        )
+    return runtime_path.resolve()
+
+
+def linux_package_version(version: str) -> str:
+    """Convert SemVer prereleases (0.1.0-alpha.8) to dpkg/rpm tilde form (0.1.0~alpha.8)."""
+    if not SEMVER_INPUT_RE.match(version):
+        raise ValueError(f"Invalid version for Linux package: {version!r}")
+    base_and_pre, plus, build = version.partition("+")
+    core, dash, pre = base_and_pre.partition("-")
+    if dash:
+        normalized = f"{core}~{pre.replace('-', '.')}"
+    else:
+        normalized = core
+    if plus:
+        normalized = f"{normalized}+{build}"
+    if not LINUX_PKG_VER_RE.match(normalized):
+        raise ValueError(f"Normalized Linux package version is invalid: {normalized!r}")
+    return normalized
+
+
+def directory_size_kib(root: Path) -> int:
+    total = 0
+    for path in root.rglob("*"):
+        if not path.is_symlink() and path.is_file():
+            total += path.stat().st_size
+    return max(1, (total + 1023) // 1024)
+
+
+def _glibc_sort_key(ver: tuple[int, ...]) -> tuple[int, int, int]:
+    return (ver[0], ver[1], ver[2] if len(ver) > 2 else 0)
+
+
+def _format_glibc_ver(ver: tuple[int, ...]) -> str:
+    return ".".join(str(part) for part in ver)
+
+
+def parse_glibc_requirements(version_info_output: str) -> dict[str, tuple[int, ...]]:
+    """Parse per-SONAME max GLIBC_X.Y[.Z] requirements from `readelf --version-info --wide`."""
+    reqs: dict[str, tuple[int, ...]] = {}
+    current_file: str | None = None
+    in_version_r = False
+    for line in version_info_output.splitlines():
+        if "Version needs section" in line:
+            in_version_r = True
+            current_file = None
+            continue
+        if in_version_r and line and not line.startswith((" ", "\t")):
+            in_version_r = False
+            current_file = None
+            continue
+        if not in_version_r:
+            continue
+        file_match = GLIBC_FILE_RE.search(line)
+        if file_match:
+            current_file = file_match.group(1)
+            continue
+        if current_file is None:
+            continue
+        name_match = GLIBC_NAME_RE.search(line)
+        if name_match:
+            candidate: tuple[int, ...] = (
+                (
+                    int(name_match.group(1)),
+                    int(name_match.group(2)),
+                    int(name_match.group(3)),
+                )
+                if name_match.group(3) is not None
+                else (int(name_match.group(1)), int(name_match.group(2)))
+            )
+            prev = reqs.get(current_file)
+            if prev is None or _glibc_sort_key(candidate) > _glibc_sort_key(prev):
+                reqs[current_file] = candidate
+    if "libc.so.6" not in reqs:
+        raise ValueError("No libc.so.6 GLIBC_* requirements found in readelf output")
+    return reqs
+
+
+def collect_glibc_requirements(binaries: list[Path]) -> dict[str, tuple[int, ...]]:
+    merged: dict[str, tuple[int, ...]] = {}
+    for binary in binaries:
+        ver_out = output("readelf", "--version-info", "--wide", binary)
+        for soname, ver in parse_glibc_requirements(ver_out).items():
+            prev = merged.get(soname)
+            if prev is None or _glibc_sort_key(ver) > _glibc_sort_key(prev):
+                merged[soname] = ver
+    if "libc.so.6" not in merged:
+        raise ValueError("No libc.so.6 GLIBC_* requirements found across binaries")
+    return merged
+
+
+def render_deb_control(
+    version: str, installed_size_kib: int, glibc_floor: str = "2.39"
+) -> str:
+    deb_ver = linux_package_version(version)
+    if installed_size_kib < 1:
+        raise ValueError(f"Installed size must be >= 1 KiB, got {installed_size_kib}")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+", glibc_floor):
+        raise ValueError(f"Invalid glibc floor: {glibc_floor!r}")
+    return "\n".join(
+        [
+            "Package: baro",
+            f"Version: {deb_ver}",
+            "Architecture: amd64",
+            "Section: utils",
+            "Priority: optional",
+            f"Installed-Size: {installed_size_kib}",
+            "Maintainer: Matt Johnston <mattpjohnston@users.noreply.github.com>",
+            "Homepage: https://github.com/mattpjohnston/baro",
+            f"Depends: libc6 (>= {glibc_floor}), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libxcb-xkb1, libfontconfig1",
+            "Recommends: libwayland-client0, libvulkan1 | libgl1",
+            "Description: Cross-platform system and workload monitor",
+            " Baro provides a desktop GUI (baro-gui), interactive terminal UI (baro),",
+            " scriptable CLI, local daemon (barod), and bundled pairing helper",
+            " (baro-net-pair) sharing one Rust monitoring engine.",
+            "",
+        ]
+    )
+
+
+def render_rpm_spec(
+    version: str,
+    stage_root: Path,
+    glibc_reqs: dict[str, tuple[int, ...]] | None = None,
+) -> str:
+    rpm_ver = linux_package_version(version)
+    reqs: dict[str, tuple[int, ...]] = (
+        glibc_reqs if glibc_reqs is not None else {"libc.so.6": (2, 39)}
+    )
+    if "libc.so.6" not in reqs:
+        raise ValueError("RPM glibc requirements must include libc.so.6")
+    glibc_require_lines = [
+        f"Requires: {soname}(GLIBC_{_format_glibc_ver(ver)})(64bit)"
+        for soname, ver in sorted(reqs.items())
+    ]
+    files: list[str] = ['%dir "/usr/share/doc/baro"']
+    for path in sorted(stage_root.rglob("*")):
+        if path.is_file() or path.is_symlink():
+            rel = path.relative_to(stage_root).as_posix()
+            if any(ch in rel for ch in ("\n", "\r", "%", '"')):
+                raise ValueError(f"Unsafe character in RPM file path: {rel!r}")
+            files.append(f'"/{rel}"')
+    if len(files) == 1:
+        raise ValueError(f"No files staged for RPM under {stage_root}")
+    stage_str = str(stage_root.resolve())
+    if any(ch in stage_str for ch in ("\n", "\r", "%", '"')):
+        raise ValueError(f"Unsafe character in RPM stage root: {stage_str!r}")
+    return "\n".join(
+        [
+            "%global debug_package %{nil}",
+            "%define _build_id_links none",
+            "%global __brp_strip %{nil}",
+            "%global __brp_strip_comment_note %{nil}",
+            "%global __brp_strip_static_archive %{nil}",
+            "%global __brp_check_rpaths %{nil}",
+            "",
+            "Name: baro",
+            f"Version: {rpm_ver}",
+            "Release: 1",
+            "Summary: Cross-platform system and workload monitor",
+            "License: MIT OR Apache-2.0",
+            "URL: https://github.com/mattpjohnston/baro",
+            "AutoReqProv: no",
+            *glibc_require_lines,
+            "Requires: libgcc_s.so.1()(64bit)",
+            "Requires: libxkbcommon.so.0()(64bit)",
+            "Requires: libxkbcommon-x11.so.0()(64bit)",
+            "Requires: libxcb.so.1()(64bit)",
+            "Requires: libfontconfig.so.1()(64bit)",
+            "",
+            "%description",
+            "Baro provides a desktop GUI (baro-gui), interactive terminal UI (baro),",
+            "scriptable CLI, local daemon (barod), and bundled pairing helper",
+            "(baro-net-pair) sharing one Rust monitoring engine.",
+            "",
+            "%install",
+            "rm -rf %{buildroot}",
+            "mkdir -p %{buildroot}",
+            f'cp -a "{stage_str}/." "%{{buildroot}}/"',
+            "",
+            "%files",
+            *files,
+            "",
+        ]
+    )
+
+
+def render_appimage_apprun() -> str:
+    return """#!/bin/sh
+set -eu
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PATH="$HERE/usr/bin${PATH:+:$PATH}"
+export PATH
+NAME="$(basename -- "${ARGV0:-$0}")"
+case "$NAME" in
+  baro)
+    exec "$HERE/usr/bin/baro" "$@"
+    ;;
+  barod)
+    exec "$HERE/usr/bin/barod" "$@"
+    ;;
+  baro-net-pair)
+    exec "$HERE/usr/libexec/baro-net-pair" "$@"
+    ;;
+  *)
+    exec "$HERE/usr/bin/baro-gui" "$@"
+    ;;
+esac
+"""
+
+
+def stage_linux_fhs(stage: Path, fhs_root: Path) -> None:
+    bin_dir = fhs_root / "usr" / "bin"
+    libexec_dir = fhs_root / "usr" / "libexec"
+    apps_dir = fhs_root / "usr" / "share" / "applications"
+    icon_dir = fhs_root / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+    doc_dir = fhs_root / "usr" / "share" / "doc" / "baro"
+    for directory in (bin_dir, libexec_dir, apps_dir, icon_dir, doc_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    for program in PROGRAMS:
+        dst = bin_dir / program
+        shutil.copy2(stage / program, dst)
+        dst.chmod(0o755)
+    helper_dst = libexec_dir / HELPER_PROGRAM
+    shutil.copy2(stage / HELPER_PROGRAM, helper_dst)
+    helper_dst.chmod(0o755)
+    desktop_dst = apps_dir / "baro.desktop"
+    shutil.copy2(stage / "baro.desktop", desktop_dst)
+    desktop_dst.chmod(0o644)
+    icon_dst = icon_dir / "baro.svg"
+    shutil.copy2(stage / "baro.svg", icon_dst)
+    icon_dst.chmod(0o644)
+    for doc_name in LINUX_DOC_FILES:
+        doc_dst = doc_dir / doc_name
+        shutil.copy2(stage / doc_name, doc_dst)
+        doc_dst.chmod(0o644)
+
+
+def build_deb_package(
+    fhs_root: Path, version: str, out_path: Path, glibc_floor: str = "2.39"
+) -> None:
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        pkg_root = Path(tmp) / "deb-root"
+        shutil.copytree(fhs_root, pkg_root, symlinks=True)
+        debian_dir = pkg_root / "DEBIAN"
+        debian_dir.mkdir(mode=0o755)
+        control_text = render_deb_control(
+            version, directory_size_kib(fhs_root), glibc_floor
+        )
+        control_path = debian_dir / "control"
+        control_path.write_text(control_text, encoding="utf-8")
+        control_path.chmod(0o644)
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "--build", str(pkg_root), str(out_path)],
+            check=True,
+            timeout=180,
+        )
+
+
+def build_rpm_package(
+    fhs_root: Path,
+    version: str,
+    out_path: Path,
+    glibc_reqs: dict[str, tuple[int, ...]] | None = None,
+) -> None:
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        topdir = Path(tmp) / "rpmbuild"
+        for sub in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS"):
+            (topdir / sub).mkdir(parents=True)
+        spec_path = topdir / "SPECS" / "baro.spec"
+        spec_path.write_text(
+            render_rpm_spec(version, fhs_root, glibc_reqs), encoding="utf-8"
+        )
+        subprocess.run(
+            [
+                "rpmbuild",
+                "-bb",
+                "--target",
+                "x86_64",
+                "--define",
+                f"_topdir {topdir}",
+                "--define",
+                f"_rpmdir {topdir / 'RPMS'}",
+                str(spec_path),
+            ],
+            check=True,
+            timeout=180,
+        )
+        rpms = sorted((topdir / "RPMS").rglob("*.rpm"))
+        if len(rpms) != 1:
+            raise RuntimeError(f"Expected 1 built RPM, found: {rpms}")
+        shutil.copy2(rpms[0], out_path)
+
+
+def build_appimage_package(
+    fhs_root: Path,
+    runtime_bin: Path,
+    out_path: Path,
+    *,
+    expected_runtime_sha256: str | None = None,
+    compression: str = "zstd",
+) -> None:
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        appdir = Path(tmp) / "AppDir"
+        appdir.mkdir()
+        shutil.copytree(fhs_root / "usr", appdir / "usr", symlinks=True)
+        license_src = ASSETS / "LICENSE-APPIMAGE-RUNTIME.txt"
+        if not license_src.is_file():
+            raise SystemExit(f"Missing AppImage runtime license: {license_src}")
+        license_dst = (
+            appdir / "usr" / "share" / "doc" / "baro" / "LICENSE-APPIMAGE-RUNTIME.txt"
+        )
+        shutil.copy2(license_src, license_dst)
+        license_dst.chmod(0o644)
+        apprun = appdir / "AppRun"
+        apprun.write_text(render_appimage_apprun(), encoding="utf-8")
+        apprun.chmod(0o755)
+        shutil.copy2(
+            fhs_root / "usr" / "share" / "applications" / "baro.desktop",
+            appdir / "baro.desktop",
+        )
+        (appdir / "baro.desktop").chmod(0o644)
+        shutil.copy2(
+            fhs_root
+            / "usr"
+            / "share"
+            / "icons"
+            / "hicolor"
+            / "scalable"
+            / "apps"
+            / "baro.svg",
+            appdir / "baro.svg",
+        )
+        (appdir / "baro.svg").chmod(0o644)
+        (appdir / ".DirIcon").symlink_to("baro.svg")
+        sqfs = Path(tmp) / "baro.squashfs"
+        subprocess.run(
+            [
+                "mksquashfs",
+                str(appdir),
+                str(sqfs),
+                "-root-owned",
+                "-noappend",
+                "-comp",
+                compression,
+            ],
+            check=True,
+            timeout=180,
+        )
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        rt_fd = os.open(runtime_bin, flags)
+        try:
+            rt_stat = os.fstat(rt_fd)
+            if not stat.S_ISREG(rt_stat.st_mode):
+                raise SystemExit(
+                    f"AppImage runtime must be a regular non-symlink file: {runtime_bin}"
+                )
+            hasher = hashlib.sha256()
+            with os.fdopen(rt_fd, "rb") as rt:
+                rt_fd = -1
+                with out_path.open("wb") as dst:
+                    while chunk := rt.read(1024 * 1024):
+                        hasher.update(chunk)
+                        dst.write(chunk)
+                    if (
+                        expected_runtime_sha256 is not None
+                        and hasher.hexdigest() != expected_runtime_sha256
+                    ):
+                        out_path.unlink(missing_ok=True)
+                        raise SystemExit(
+                            f"AppImage runtime SHA-256 mismatch during copy: "
+                            f"expected {expected_runtime_sha256}, got {hasher.hexdigest()}"
+                        )
+                    with sqfs.open("rb") as fs:
+                        shutil.copyfileobj(fs, dst)
+        finally:
+            if rt_fd != -1:
+                os.close(rt_fd)
+        out_path.chmod(0o755)
+
+
+def _isolated_linux_env(runtime: Path) -> dict[str, str]:
+    env = dict(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("BARO_")
+        },
+        HOME=str(runtime),
+        PATH="/usr/bin:/bin",
+        XDG_RUNTIME_DIR=str(runtime),
+        XDG_CONFIG_HOME=str(runtime / "config"),
+        BARO_HOSTS_PATH=str(runtime / "hosts.json"),
+        BARO_LENSES_PATH=str(runtime / "lenses.json"),
+        BARO_PAIR_STATE_DIR=str(runtime / "pair"),
+        BARO_PAIR_HELPER_SOCK=str(runtime / "baro-net-pair.sock"),
+        BARO_DEVICE_POLICY_PATH=str(runtime / "device-policy.jsonc"),
+    )
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    return env
+
+
+def _verify_extracted_fhs_tree(
+    extracted_root: Path, fhs_root: Path, label: str, runtime: Path
+) -> None:
+    expected_bins = (
+        *(f"usr/bin/{name}" for name in PROGRAMS),
+        f"usr/libexec/{HELPER_PROGRAM}",
+    )
+    for rel in expected_bins:
+        src = fhs_root / rel
+        dst = extracted_root / rel
+        if not dst.is_file():
+            raise SystemExit(f"{label}: missing extracted binary {rel}")
+        if digest(src) != digest(dst):
+            raise SystemExit(f"{label}: digest mismatch for {rel}")
+    env = _isolated_linux_env(runtime)
+    res = subprocess.run(
+        [extracted_root / "usr" / "bin" / "baro", "pair", "status", "--json"],
+        cwd=runtime,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    status = json.loads(res.stdout)
+    if (
+        status.get("helper_available") is not True
+        or status.get("availability", {}).get("state") != "idle"
+    ):
+        raise SystemExit(f"{label}: bundled helper not discovered: {status}")
+
+
+def smoke_linux_bundles(
+    fhs_root: Path,
+    version: str,
+    *,
+    deb_path: Path | None,
+    rpm_path: Path | None,
+    appimage_path: Path | None,
+    runtime_base: Path,
+) -> None:
+    expected_ver = linux_package_version(version)
+    expected_paths = (
+        *(f"/usr/bin/{name}" for name in PROGRAMS),
+        f"/usr/libexec/{HELPER_PROGRAM}",
+        "/usr/share/applications/baro.desktop",
+        "/usr/share/icons/hicolor/scalable/apps/baro.svg",
+        *(f"/usr/share/doc/baro/{doc}" for doc in LINUX_DOC_FILES),
+    )
+
+    if deb_path is not None:
+        print("Checking deb", deb_path.name, flush=True)
+        pkg_name = output("dpkg-deb", "-f", deb_path, "Package")
+        pkg_ver = output("dpkg-deb", "-f", deb_path, "Version")
+        if pkg_name != "baro" or pkg_ver != expected_ver:
+            raise SystemExit(
+                f".deb metadata mismatch: got Package={pkg_name!r} Version={pkg_ver!r}"
+            )
+        contents = output("dpkg-deb", "--contents", deb_path)
+        deb_paths = {
+            line.rsplit(None, 1)[-1] for line in contents.splitlines() if line.strip()
+        }
+        for rel in expected_paths:
+            if f".{rel}" not in deb_paths:
+                raise SystemExit(f".deb missing expected path: {rel}")
+        with tempfile.TemporaryDirectory(dir=runtime_base) as tmp:
+            ext = Path(tmp) / "deb-ext"
+            ext.mkdir()
+            subprocess.run(
+                ["dpkg-deb", "--extract", str(deb_path), str(ext)],
+                check=True,
+                timeout=60,
+            )
+            _verify_extracted_fhs_tree(ext, fhs_root, ".deb", Path(tmp))
+
+    if rpm_path is not None:
+        print("Checking rpm", rpm_path.name, flush=True)
+        rpm_meta = output(
+            "rpm", "-qp", "--queryformat", "%{NAME}\t%{VERSION}\n", rpm_path
+        )
+        if rpm_meta != f"baro\t{expected_ver}":
+            raise SystemExit(f".rpm metadata mismatch: got {rpm_meta!r}")
+        contents_lines = set(output("rpm", "-qpl", rpm_path).splitlines())
+        for rel in expected_paths:
+            if rel not in contents_lines:
+                raise SystemExit(f".rpm missing expected path: {rel}")
+        with tempfile.TemporaryDirectory(dir=runtime_base) as tmp:
+            ext = Path(tmp) / "rpm-ext"
+            ext.mkdir()
+            rpm2cpio = subprocess.Popen(
+                ["rpm2cpio", str(rpm_path)], stdout=subprocess.PIPE
+            )
+            cpio_rc = 1
+            try:
+                assert rpm2cpio.stdout is not None
+                cpio = subprocess.run(
+                    ["cpio", "-idm", "--quiet"],
+                    cwd=ext,
+                    stdin=rpm2cpio.stdout,
+                    check=False,
+                    timeout=60,
+                )
+                cpio_rc = cpio.returncode
+            finally:
+                if rpm2cpio.stdout is not None:
+                    rpm2cpio.stdout.close()
+                try:
+                    r2c_rc = rpm2cpio.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    rpm2cpio.kill()
+                    r2c_rc = rpm2cpio.wait(timeout=15)
+            if r2c_rc != 0 or cpio_rc != 0:
+                raise SystemExit(f"Failed to extract RPM: {rpm_path}")
+            _verify_extracted_fhs_tree(ext, fhs_root, ".rpm", Path(tmp))
+
+    if appimage_path is not None:
+        print("Checking AppImage", appimage_path.name, flush=True)
+        with tempfile.TemporaryDirectory(dir=runtime_base) as tmp:
+            tmp_path = Path(tmp)
+            env = dict(
+                _isolated_linux_env(tmp_path),
+                APPIMAGE_EXTRACT_AND_RUN="1",
+            )
+            gui_ver = subprocess.run(
+                [appimage_path, "--version"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout.strip()
+            if gui_ver != f"baro-gui {version}":
+                raise SystemExit(f"AppImage GUI --version mismatch: {gui_ver!r}")
+            baro_link = tmp_path / "baro"
+            baro_link.symlink_to(appimage_path)
+            cli_ver = subprocess.run(
+                [baro_link, "--version"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout.strip()
+            if cli_ver != f"baro {version}":
+                raise SystemExit(
+                    f"AppImage symlink baro --version mismatch: {cli_ver!r}"
+                )
+            barod_link = tmp_path / "barod"
+            barod_link.symlink_to(appimage_path)
+            barod_ver = subprocess.run(
+                [barod_link, "--version"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout.strip()
+            if barod_ver != f"barod {version}":
+                raise SystemExit(
+                    f"AppImage symlink barod --version mismatch: {barod_ver!r}"
+                )
+            helper_link = tmp_path / HELPER_PROGRAM
+            helper_link.symlink_to(appimage_path)
+            helper_ver = subprocess.run(
+                [helper_link, "--version"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout.strip()
+            if not helper_ver.startswith("pair-net-helper "):
+                raise SystemExit(
+                    f"AppImage symlink {HELPER_PROGRAM} --version mismatch: {helper_ver!r}"
+                )
+            pair_out = subprocess.run(
+                [baro_link, "pair", "status", "--json"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout
+            pair_status = json.loads(pair_out)
+            if (
+                pair_status.get("helper_available") is not True
+                or pair_status.get("availability", {}).get("state") != "idle"
+            ):
+                raise SystemExit(f"AppImage helper not discovered: {pair_status}")
+            ext_cwd = tmp_path / "ext"
+            ext_cwd.mkdir()
+            subprocess.run(
+                [appimage_path, "--appimage-extract"],
+                cwd=ext_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+            squash_root = ext_cwd / "squashfs-root"
+            for rel in (
+                "AppRun",
+                "baro.desktop",
+                "baro.svg",
+                "usr/share/doc/baro/LICENSE-APPIMAGE-RUNTIME.txt",
+            ):
+                if not (squash_root / rel).is_file():
+                    raise SystemExit(f"AppImage missing {rel}")
+            dir_icon = squash_root / ".DirIcon"
+            if not dir_icon.is_symlink() or os.readlink(dir_icon) != "baro.svg":
+                raise SystemExit("AppImage .DirIcon symlink missing or wrong")
+            _verify_extracted_fhs_tree(squash_root, fhs_root, ".AppImage", tmp_path)
 
 
 def load_pair_pin(path: Path = PAIR_PIN_PATH) -> dict[str, str]:
@@ -674,6 +1350,16 @@ def main() -> None:
         type=Path,
         help="Path to pinned pair-transport checkout (for revision & notice collection)",
     )
+    parser.add_argument(
+        "--appimage-runtime",
+        type=Path,
+        help="Path to pinned AppImage type2-runtime binary (runtime-x86_64)",
+    )
+    parser.add_argument(
+        "--linux-bundles",
+        choices=("auto", "all", "none"),
+        help="Build Linux .deb, .rpm, and .AppImage bundles (default: all in CI, auto locally)",
+    )
     args = parser.parse_args()
     target = output("rustc", "--print", "host-tuple")
     revision = "prebuilt"
@@ -815,6 +1501,7 @@ def main() -> None:
         (stage / "build.txt").write_text("\n".join(details) + "\n", encoding="utf-8")
 
         unpacked = base / "test extraction"
+        artifacts: list[Path] = []
         if MAC:
             unpacked.mkdir()
             archive = stage.with_name(name + ".dmg")
@@ -876,6 +1563,7 @@ def main() -> None:
                 smoke(unpacked, Path(runtime), version)
             finally:
                 detach_macos_image(unpacked, disk_hint=attach_out)
+            artifacts.append(archive)
         else:
             archive = Path(
                 shutil.make_archive(
@@ -884,16 +1572,118 @@ def main() -> None:
             )
             shutil.unpack_archive(archive, unpacked)
             smoke(unpacked / name, Path(runtime), version)
+            artifacts.append(archive)
 
-        checksum = f"{digest(archive)}  {archive.name}\n"
-        archive.replace(dest / archive.name)
-        (dest / (archive.name + ".sha256")).write_text(checksum, encoding="ascii")
+        if not MAC and not WINDOWS:
+            bundle_mode = args.linux_bundles or (
+                "all" if args.bin_dir is None else "auto"
+            )
+            if bundle_mode != "none" and target != "x86_64-unknown-linux-gnu":
+                if bundle_mode == "all":
+                    raise SystemExit(
+                        f"Linux desktop bundles only support x86_64-unknown-linux-gnu, got {target}"
+                    )
+                print(
+                    f"Skipping Linux desktop bundles (unsupported target {target})",
+                    flush=True,
+                )
+                bundle_mode = "none"
+            if bundle_mode != "none":
+                glibc_reqs = collect_glibc_requirements(packaged_bins)
+                max_glibc = max(glibc_reqs.values(), key=_glibc_sort_key)
+                if args.bin_dir is None and _glibc_sort_key(max_glibc) > MAX_CI_GLIBC:
+                    raise SystemExit(
+                        f"CI Linux binaries exceed GLIBC_{_format_glibc_ver(MAX_CI_GLIBC)}: "
+                        f"found GLIBC_{_format_glibc_ver(max_glibc)}"
+                    )
+                deb_glibc_floor = f"{max_glibc[0]}.{max_glibc[1]}"
+                has_dfv = shutil.which("desktop-file-validate") is not None
+                if bundle_mode == "all" and not has_dfv:
+                    raise SystemExit(
+                        "desktop-file-validate is required for --linux-bundles all"
+                    )
+                if has_dfv:
+                    subprocess.run(
+                        ["desktop-file-validate", str(ASSETS / "baro.desktop")],
+                        check=True,
+                        timeout=30,
+                    )
+                fhs_root = base / "fhs-root"
+                stage_linux_fhs(stage, fhs_root)
+                deb_path: Path | None = None
+                rpm_path: Path | None = None
+                appimage_path: Path | None = None
+
+                if shutil.which("dpkg-deb"):
+                    deb_path = stage.with_name(name + ".deb")
+                    build_deb_package(fhs_root, version, deb_path, deb_glibc_floor)
+                    artifacts.append(deb_path)
+                elif bundle_mode == "all":
+                    raise SystemExit("dpkg-deb is required for --linux-bundles all")
+                else:
+                    print("Skipping .deb (dpkg-deb not installed)", flush=True)
+
+                if (
+                    shutil.which("rpmbuild")
+                    and shutil.which("rpm2cpio")
+                    and shutil.which("cpio")
+                ):
+                    rpm_path = stage.with_name(name + ".rpm")
+                    build_rpm_package(fhs_root, version, rpm_path, glibc_reqs)
+                    artifacts.append(rpm_path)
+                elif bundle_mode == "all":
+                    raise SystemExit(
+                        "rpmbuild, rpm2cpio, and cpio are required for --linux-bundles all"
+                    )
+                else:
+                    print(
+                        "Skipping .rpm (rpmbuild/rpm2cpio/cpio not installed)",
+                        flush=True,
+                    )
+
+                if args.appimage_runtime is not None and shutil.which("mksquashfs"):
+                    ai_pin = load_appimage_runtime_pin()
+                    verified_rt = verify_appimage_runtime(args.appimage_runtime, ai_pin)
+                    appimage_path = stage.with_name(name + ".AppImage")
+                    build_appimage_package(
+                        fhs_root,
+                        verified_rt,
+                        appimage_path,
+                        expected_runtime_sha256=ai_pin["sha256"],
+                    )
+                    artifacts.append(appimage_path)
+                elif bundle_mode == "all":
+                    raise SystemExit(
+                        "--appimage-runtime and mksquashfs are required for --linux-bundles all"
+                    )
+                else:
+                    print(
+                        "Skipping .AppImage (pass --appimage-runtime and install mksquashfs)",
+                        flush=True,
+                    )
+
+                smoke_linux_bundles(
+                    fhs_root,
+                    version,
+                    deb_path=deb_path,
+                    rpm_path=rpm_path,
+                    appimage_path=appimage_path,
+                    runtime_base=Path(runtime),
+                )
+
+        checksum_lines: list[str] = []
+        for art in artifacts:
+            checksum = f"{digest(art)}  {art.name}\n"
+            moved = art.replace(dest / art.name)
+            (dest / (moved.name + ".sha256")).write_text(checksum, encoding="ascii")
+            checksum_lines.append(checksum)
         if args.bin_dir is None and "GITHUB_OUTPUT" in os.environ:
             with Path(os.environ["GITHUB_OUTPUT"]).open(
                 "a", encoding="utf-8"
             ) as stream:
                 print(f"name={name}", file=stream)
-        print(checksum, end="")
+        for line in checksum_lines:
+            print(line, end="")
 
 
 if __name__ == "__main__":

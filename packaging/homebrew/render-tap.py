@@ -11,6 +11,9 @@ from pathlib import Path
 REPO_URL = "https://github.com/mattpjohnston/baro"
 ARCHIVE_TARGETS = (
     ("x86_64-unknown-linux-gnu", ".tar.gz"),
+    ("x86_64-unknown-linux-gnu", ".deb"),
+    ("x86_64-unknown-linux-gnu", ".rpm"),
+    ("x86_64-unknown-linux-gnu", ".AppImage"),
     ("aarch64-apple-darwin", ".dmg"),
     ("x86_64-pc-windows-msvc", ".zip"),
 )
