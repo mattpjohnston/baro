@@ -5,29 +5,21 @@
 //! falling back to the local daemon.
 
 use std::fmt;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use baro_core::hosts::{Endpoint, HostRegistry};
 use baro_core::pairing::{AccessScope, EndpointIdHex};
-#[cfg(unix)]
 use baro_core::protocol::{
-    ClientRequest, PROTOCOL_VERSION, ProtocolError, RemoteConfigReply, ServerMessage,
-    read_frame_bounded, write_frame,
+    ClientRequest, PROTOCOL_VERSION, ProtocolError, RemoteConfigCommand, RemoteConfigReply,
+    RemoteConfigState, ServerMessage, read_frame_bounded, write_frame,
 };
-use baro_core::protocol::{RemoteConfigCommand, RemoteConfigState};
 use baro_core::settings::DaemonSettings;
 use baro_core::types::HostId;
 
-use crate::pairing::PairHelperClient;
-#[cfg(unix)]
-use crate::pairing::PairHelperError;
+use crate::pairing::{PairHelperClient, PairHelperError};
 
-#[cfg(unix)]
 const ADMIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
 const RESTART_RECONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-#[cfg(unix)]
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Resolved authenticated remote daemon target (`pair://` only).
@@ -245,36 +237,25 @@ pub fn inspect_remote(
     client: &PairHelperClient,
     target: &RemoteTarget,
 ) -> Result<RemoteConfigInspect, RemoteConfigError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (client, target);
-        Err(RemoteConfigError::NotSupported(String::from(
-            "baro-net-pair remote configuration is not yet available on this platform",
-        )))
-    }
-
-    #[cfg(unix)]
-    {
-        match call_admin_rpc(client, target, RemoteConfigCommand::Inspect) {
-            Ok(RemoteConfigReply::State(state)) => {
-                verify_identity(target.expected_host_id.as_ref(), &state.host_id)?;
-                Ok(RemoteConfigInspect::Authorized(state))
-            }
-            Ok(RemoteConfigReply::Denied { message }) => {
-                probe_readonly_fallback(client, target, message)
-            }
-            Ok(RemoteConfigReply::Rejected { message }) => Err(map_rejected_message(&message)),
-            Ok(RemoteConfigReply::Conflict { message, current }) => {
-                Err(RemoteConfigError::Conflict { message, current })
-            }
-            Ok(RemoteConfigReply::Restarting { .. }) => Err(RemoteConfigError::NotSupported(
-                String::from("unexpected restart reply while inspecting"),
-            )),
-            Err(RemoteConfigError::PermissionDenied(reason)) => {
-                probe_readonly_fallback(client, target, reason)
-            }
-            Err(err) => Err(err),
+    match call_admin_rpc(client, target, RemoteConfigCommand::Inspect) {
+        Ok(RemoteConfigReply::State(state)) => {
+            verify_identity(target.expected_host_id.as_ref(), &state.host_id)?;
+            Ok(RemoteConfigInspect::Authorized(state))
         }
+        Ok(RemoteConfigReply::Denied { message }) => {
+            probe_readonly_fallback(client, target, message)
+        }
+        Ok(RemoteConfigReply::Rejected { message }) => Err(map_rejected_message(&message)),
+        Ok(RemoteConfigReply::Conflict { message, current }) => {
+            Err(RemoteConfigError::Conflict { message, current })
+        }
+        Ok(RemoteConfigReply::Restarting { .. }) => Err(RemoteConfigError::NotSupported(
+            String::from("unexpected restart reply while inspecting"),
+        )),
+        Err(RemoteConfigError::PermissionDenied(reason)) => {
+            probe_readonly_fallback(client, target, reason)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -327,43 +308,32 @@ fn send_remote_mutation(
     command: RemoteConfigCommand,
     op_label: &str,
 ) -> Result<RemoteConfigState, RemoteConfigError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (client, target, expected_host_id, command, op_label);
-        Err(RemoteConfigError::NotSupported(String::from(
-            "baro-net-pair remote configuration is not yet available on this platform",
-        )))
-    }
-
-    #[cfg(unix)]
-    {
-        verify_target_expected_host(target, expected_host_id)?;
-        match call_admin_rpc_after_send(client, target, command) {
-            Ok(RemoteConfigReply::State(state)) => {
-                verify_identity(Some(expected_host_id), &state.host_id)?;
-                Ok(state)
-            }
-            Ok(RemoteConfigReply::Conflict { message, current }) => {
-                verify_identity(Some(expected_host_id), &current.host_id)?;
-                Err(RemoteConfigError::Conflict { message, current })
-            }
-            Ok(RemoteConfigReply::Denied { message }) => {
-                Err(RemoteConfigError::PermissionDenied(message))
-            }
-            Ok(RemoteConfigReply::Rejected { message }) => Err(map_rejected_message(&message)),
-            Ok(RemoteConfigReply::Restarting { .. }) => Err(RemoteConfigError::UnknownOutcome {
-                message: format!("unexpected restart reply during remote {op_label}"),
-                reconciled: None,
-            }),
-            Err(AdminRpcFailure::AfterSend(msg)) => {
-                let reconciled = reconcile_after_send(client, target, expected_host_id)?;
-                Err(RemoteConfigError::UnknownOutcome {
-                    message: format!("lost reply after sending remote {op_label}: {msg}"),
-                    reconciled,
-                })
-            }
-            Err(AdminRpcFailure::BeforeSend(err)) => Err(*err),
+    verify_target_expected_host(target, expected_host_id)?;
+    match call_admin_rpc_after_send(client, target, command) {
+        Ok(RemoteConfigReply::State(state)) => {
+            verify_identity(Some(expected_host_id), &state.host_id)?;
+            Ok(state)
         }
+        Ok(RemoteConfigReply::Conflict { message, current }) => {
+            verify_identity(Some(expected_host_id), &current.host_id)?;
+            Err(RemoteConfigError::Conflict { message, current })
+        }
+        Ok(RemoteConfigReply::Denied { message }) => {
+            Err(RemoteConfigError::PermissionDenied(message))
+        }
+        Ok(RemoteConfigReply::Rejected { message }) => Err(map_rejected_message(&message)),
+        Ok(RemoteConfigReply::Restarting { .. }) => Err(RemoteConfigError::UnknownOutcome {
+            message: format!("unexpected restart reply during remote {op_label}"),
+            reconciled: None,
+        }),
+        Err(AdminRpcFailure::AfterSend(msg)) => {
+            let reconciled = reconcile_after_send(client, target, expected_host_id)?;
+            Err(RemoteConfigError::UnknownOutcome {
+                message: format!("lost reply after sending remote {op_label}: {msg}"),
+                reconciled,
+            })
+        }
+        Err(AdminRpcFailure::BeforeSend(err)) => Err(*err),
     }
 }
 
@@ -378,67 +348,55 @@ pub fn restart_remote(
     expected_host_id: &HostId,
     expected: DaemonSettings,
 ) -> Result<RemoteRestartOutcome, RemoteConfigError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (client, target, expected_host_id, expected);
-        Err(RemoteConfigError::NotSupported(String::from(
-            "baro-net-pair remote restart is not yet available on this platform",
-        )))
-    }
+    verify_target_expected_host(target, expected_host_id)?;
+    let prev_instance = match call_admin_rpc_after_send(
+        client,
+        target,
+        RemoteConfigCommand::Restart { expected },
+    ) {
+        Ok(RemoteConfigReply::Restarting {
+            host_id,
+            previous_instance_id,
+            ..
+        }) => {
+            verify_identity(Some(expected_host_id), &host_id)?;
+            Some(previous_instance_id)
+        }
+        Ok(RemoteConfigReply::Conflict { message, current }) => {
+            verify_identity(Some(expected_host_id), &current.host_id)?;
+            return Err(RemoteConfigError::Conflict { message, current });
+        }
+        Ok(RemoteConfigReply::Denied { message }) => {
+            return Err(RemoteConfigError::PermissionDenied(message));
+        }
+        Ok(RemoteConfigReply::Rejected { message }) => {
+            return Err(map_rejected_message(&message));
+        }
+        Ok(RemoteConfigReply::State(_)) => {
+            return Err(RemoteConfigError::RestartFailed {
+                message: String::from("unexpected state reply during remote restart"),
+                current: None,
+            });
+        }
+        Err(AdminRpcFailure::BeforeSend(err)) => return Err(*err),
+        Err(AdminRpcFailure::AfterSend(msg)) => {
+            let reconciled = reconcile_after_send(client, target, expected_host_id)?;
+            return Err(RemoteConfigError::UnknownOutcome {
+                message: format!("lost reply after sending remote restart: {msg}"),
+                reconciled,
+            });
+        }
+    };
 
-    #[cfg(unix)]
-    {
-        verify_target_expected_host(target, expected_host_id)?;
-        let prev_instance = match call_admin_rpc_after_send(
-            client,
-            target,
-            RemoteConfigCommand::Restart { expected },
-        ) {
-            Ok(RemoteConfigReply::Restarting {
-                host_id,
-                previous_instance_id,
-                ..
-            }) => {
-                verify_identity(Some(expected_host_id), &host_id)?;
-                Some(previous_instance_id)
-            }
-            Ok(RemoteConfigReply::Conflict { message, current }) => {
-                verify_identity(Some(expected_host_id), &current.host_id)?;
-                return Err(RemoteConfigError::Conflict { message, current });
-            }
-            Ok(RemoteConfigReply::Denied { message }) => {
-                return Err(RemoteConfigError::PermissionDenied(message));
-            }
-            Ok(RemoteConfigReply::Rejected { message }) => {
-                return Err(map_rejected_message(&message));
-            }
-            Ok(RemoteConfigReply::State(_)) => {
-                return Err(RemoteConfigError::RestartFailed {
-                    message: String::from("unexpected state reply during remote restart"),
-                    current: None,
-                });
-            }
-            Err(AdminRpcFailure::BeforeSend(err)) => return Err(*err),
-            Err(AdminRpcFailure::AfterSend(msg)) => {
-                let reconciled = reconcile_after_send(client, target, expected_host_id)?;
-                return Err(RemoteConfigError::UnknownOutcome {
-                    message: format!("lost reply after sending remote restart: {msg}"),
-                    reconciled,
-                });
-            }
-        };
-
-        wait_for_restarted_daemon(
-            client,
-            target,
-            expected_host_id,
-            expected,
-            prev_instance.unwrap_or(0),
-        )
-    }
+    wait_for_restarted_daemon(
+        client,
+        target,
+        expected_host_id,
+        expected,
+        prev_instance.unwrap_or(0),
+    )
 }
 
-#[cfg(unix)]
 fn reconcile_after_send(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -454,7 +412,6 @@ fn reconcile_after_send(
     }
 }
 
-#[cfg(unix)]
 fn wait_for_restarted_daemon(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -518,13 +475,11 @@ fn wait_for_restarted_daemon(
     })
 }
 
-#[cfg(unix)]
 enum AdminRpcFailure {
     BeforeSend(Box<RemoteConfigError>),
     AfterSend(String),
 }
 
-#[cfg(unix)]
 fn call_admin_rpc(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -537,7 +492,6 @@ fn call_admin_rpc(
     }
 }
 
-#[cfg(unix)]
 fn call_admin_rpc_after_send(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -573,7 +527,6 @@ fn call_admin_rpc_after_send(
     }
 }
 
-#[cfg(unix)]
 fn probe_readonly_fallback(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -620,7 +573,6 @@ fn probe_readonly_fallback(
     }
 }
 
-#[cfg(unix)]
 fn wait_for_resumed_samples(
     client: &PairHelperClient,
     target: &RemoteTarget,
@@ -666,7 +618,6 @@ fn wait_for_resumed_samples(
     }
 }
 
-#[cfg(unix)]
 fn verify_target_expected_host(
     target: &RemoteTarget,
     expected_host_id: &HostId,
@@ -674,7 +625,6 @@ fn verify_target_expected_host(
     verify_identity(target.expected_host_id.as_ref(), expected_host_id)
 }
 
-#[cfg(unix)]
 fn verify_identity(expected: Option<&HostId>, observed: &HostId) -> Result<(), RemoteConfigError> {
     if let Some(exp) = expected
         && exp != observed
@@ -687,7 +637,6 @@ fn verify_identity(expected: Option<&HostId>, observed: &HostId) -> Result<(), R
     Ok(())
 }
 
-#[cfg(unix)]
 fn map_pair_error(err: PairHelperError) -> RemoteConfigError {
     match err {
         PairHelperError::PermissionDenied(msg) => RemoteConfigError::PermissionDenied(msg),
@@ -707,7 +656,6 @@ fn map_pair_error(err: PairHelperError) -> RemoteConfigError {
     }
 }
 
-#[cfg(unix)]
 fn map_protocol_error(err: &ProtocolError) -> RemoteConfigError {
     match err {
         ProtocolError::VersionMismatch { .. } => {
@@ -717,7 +665,6 @@ fn map_protocol_error(err: &ProtocolError) -> RemoteConfigError {
     }
 }
 
-#[cfg(unix)]
 fn map_server_error(message: &str) -> RemoteConfigError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("permission_denied") || lower.contains("forbids") {
@@ -729,7 +676,6 @@ fn map_server_error(message: &str) -> RemoteConfigError {
     }
 }
 
-#[cfg(unix)]
 fn map_rejected_message(message: &str) -> RemoteConfigError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("protocol") && lower.contains("version") {

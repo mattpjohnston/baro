@@ -51,9 +51,7 @@ def parse_checksums(path: Path) -> dict[str, str]:
                 f"{path}:{line_no}: expected bare filename in checksums, got {parts[1]!r}"
             )
         if not SHA256_RE.match(digest):
-            raise ValueError(
-                f"{path}:{line_no}: invalid SHA-256 hex digest {digest!r}"
-            )
+            raise ValueError(f"{path}:{line_no}: invalid SHA-256 hex digest {digest!r}")
         if name in {"SHA256SUMS.txt", "release-manifest.json"}:
             continue
         if name.endswith(".sha256"):
@@ -159,10 +157,12 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
 
   def install
     bin.install "baro", "barod", "baro-gui"
+    libexec.install "baro-net-pair"
   end
 
   test do
     assert_match version.to_s, shell_output("#{{bin}}/baro --version")
+    assert_predicate libexec/"baro-net-pair", :executable?
   end
 end
 '''

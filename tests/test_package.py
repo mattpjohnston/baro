@@ -362,5 +362,196 @@ class TestMacosDetach(unittest.TestCase):
             )
 
 
+class TestPairBundling(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pkg = load_package_module()
+
+    def test_load_pair_pin_validates_fields_and_rev(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path = Path(tmp) / "pair-transport.json"
+            valid_rev = "a" * 40
+            pin_path.write_text(
+                json.dumps(
+                    {
+                        "repo": "mattpjohnston/pair-transport",
+                        "rev": valid_rev,
+                        "package": "pair-helper",
+                        "binary": "pair-net-helper",
+                        "installed_name": "baro-net-pair",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pin = self.pkg.load_pair_pin(pin_path)
+            self.assertEqual(pin["rev"], valid_rev)
+
+            pin_path.write_text(
+                json.dumps(
+                    {
+                        "repo": "mattpjohnston/pair-transport",
+                        "rev": "short",
+                        "package": "pair-helper",
+                        "binary": "pair-net-helper",
+                        "installed_name": "baro-net-pair",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                self.pkg.load_pair_pin(pin_path)
+
+    def test_resolve_pair_inputs_rejects_ci_rev_mismatch(self) -> None:
+        import tempfile
+
+        pin = {
+            "repo": "mattpjohnston/pair-transport",
+            "rev": "a" * 40,
+            "package": "pair-helper",
+            "binary": "pair-net-helper",
+            "installed_name": "baro-net-pair",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = root / "pair-net-helper"
+            helper.write_bytes(b"bin")
+            pt_dir = root / "pt"
+            pt_dir.mkdir()
+            (pt_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(self.pkg, "output", return_value="b" * 40),
+                self.assertRaisesRegex(SystemExit, "revision mismatch"),
+            ):
+                self.pkg.resolve_pair_inputs(None, helper, pt_dir, pin)
+
+            with mock.patch.object(self.pkg, "output", return_value="a" * 40):
+                resolved_helper, resolved_pt = self.pkg.resolve_pair_inputs(
+                    None, helper, pt_dir, pin
+                )
+            self.assertEqual(resolved_helper, helper.resolve())
+            self.assertEqual(resolved_pt, pt_dir.resolve())
+
+    def test_shutdown_pair_helper_handles_unix_and_loopback_descriptor(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+
+        # Windows-style JSON descriptor loopback shutdown.
+        with tempfile.TemporaryDirectory() as tmp:
+            desc_path = Path(tmp) / "baro-net-pair.sock"
+            token = "ab" * 32
+            received: list[dict[str, object]] = []
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+            desc_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "addr": f"127.0.0.1:{port}",
+                        "token": token,
+                        "pid": 1234,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def serve_once() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    line = conn.recv(4096).decode("utf-8").strip()
+                    received.append(json.loads(line))
+                    conn.sendall(b'{"ok":true,"status":200}\n')
+                srv.close()
+                desc_path.unlink(missing_ok=True)
+
+            thread = threading.Thread(target=serve_once, daemon=True)
+            thread.start()
+            self.pkg.shutdown_pair_helper(desc_path, timeout_s=3.0)
+            thread.join(timeout=2.0)
+            self.assertEqual(received[0]["method"], "helper.shutdown")
+            self.assertEqual(received[0]["auth_token"], token)
+            self.assertFalse(desc_path.exists())
+
+        # Unix AF_UNIX shutdown.
+        if hasattr(socket, "AF_UNIX"):
+            with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                sock_path = Path(tmp) / "pair.sock"
+                received_uds: list[dict[str, object]] = []
+                uds_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                uds_srv.bind(str(sock_path))
+                uds_srv.listen(1)
+
+                def serve_uds_once() -> None:
+                    conn, _ = uds_srv.accept()
+                    with conn:
+                        line = conn.recv(4096).decode("utf-8").strip()
+                        received_uds.append(json.loads(line))
+                        conn.sendall(b'{"ok":true,"status":200}\n')
+                    uds_srv.close()
+                    sock_path.unlink(missing_ok=True)
+
+                thread = threading.Thread(target=serve_uds_once, daemon=True)
+                thread.start()
+                self.pkg.shutdown_pair_helper(sock_path, timeout_s=3.0)
+                thread.join(timeout=2.0)
+                self.assertEqual(received_uds[0]["method"], "helper.shutdown")
+                self.assertNotIn("auth_token", received_uds[0])
+                self.assertFalse(sock_path.exists())
+
+    def test_shutdown_pair_helper_rejects_bad_addr_dangling_symlink_and_error_reply(
+        self,
+    ) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+
+        for bad in ("::1:4000", "127.0.0.1:0", "127.0.0.1:70000", "0.0.0.0:4000"):
+            with self.assertRaises(RuntimeError):
+                self.pkg._parse_loopback_addr(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dangling = Path(tmp) / "dangling.sock"
+            dangling.symlink_to(Path(tmp) / "missing")
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                self.pkg.shutdown_pair_helper(dangling, timeout_s=1.0)
+
+            desc_path = Path(tmp) / "err.sock"
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+            desc_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "addr": f"127.0.0.1:{port}",
+                        "token": "cd" * 32,
+                        "pid": 1234,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def reject_once() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b'{"ok":false,"status":403,"error":"denied"}\n')
+                srv.close()
+
+            thread = threading.Thread(target=reject_once, daemon=True)
+            thread.start()
+            with self.assertRaisesRegex(RuntimeError, "rejected shutdown"):
+                self.pkg.shutdown_pair_helper(desc_path, timeout_s=1.0)
+            thread.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

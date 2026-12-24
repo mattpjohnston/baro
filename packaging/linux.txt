@@ -1,15 +1,19 @@
 Baro preview for x86-64 GNU/Linux
 
-Extract the whole archive. Keep the three programs together.
+Extract the whole archive. Keep all four programs together.
 This build is unsigned. It needs glibc and libgcc. See build.txt for linked
 libraries. The desktop needs X11 or Wayland, xkbcommon, xkbcommon-x11,
 XCB, fonts and a Vulkan or OpenGL driver.
 
 Verify the archive before extracting it with sha256sum -c <archive>.sha256.
 
+Bundled pairing helper
+    baro-net-pair ships inside the archive and is started automatically by
+    barod only when pairing or a paired peer is active. Do not delete it.
+
 Desktop
     Open baro-gui in a file manager that allows executable files.
-    For an application menu entry, put the three programs in ~/.local/bin
+    For an application menu entry, put all four programs in ~/.local/bin
     on your desktop session's PATH and copy baro.desktop to
     ~/.local/share/applications/. Copy baro.svg to
     ~/.local/share/icons/hicolor/scalable/apps/.

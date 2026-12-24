@@ -13,11 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "packaging"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", required=True)
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
+def collect_manifest_packages(
+    manifest_path: Path, target: str, root_package_names: set[str] | None = None
+) -> list[tuple[dict[str, object], Path]]:
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -26,16 +24,35 @@ def main() -> None:
                 "--locked",
                 "--format-version",
                 "1",
+                "--manifest-path",
+                str(manifest_path),
                 "--filter-platform",
-                args.target,
+                target,
             ],
-            cwd=ROOT,
+            cwd=manifest_path.parent,
             timeout=300,
         )
     )
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    pending = list(metadata["workspace_members"])
-    included = set()
+    workspace_members = set(metadata["workspace_members"])
+    packages_by_id = {pkg["id"]: pkg for pkg in metadata["packages"]}
+
+    if root_package_names:
+        pending = [
+            pkg_id
+            for pkg_id in workspace_members
+            if packages_by_id[pkg_id]["name"] in root_package_names
+        ]
+        found_names = {packages_by_id[pkg_id]["name"] for pkg_id in pending}
+        missing_roots = sorted(root_package_names - found_names)
+        if missing_roots:
+            raise SystemExit(
+                f"Package(s) not found in {manifest_path}: {', '.join(missing_roots)}"
+            )
+    else:
+        pending = list(workspace_members)
+
+    included: set[str] = set()
     while pending:
         package_id = pending.pop()
         if package_id in included:
@@ -46,29 +63,69 @@ def main() -> None:
             for dependency in nodes[package_id]["deps"]
             if any(kind["kind"] != "dev" for kind in dependency["dep_kinds"])
         )
+
+    workspace_root = manifest_path.parent.resolve()
+    return [
+        (pkg, workspace_root)
+        for pkg in metadata["packages"]
+        if pkg["id"] in included and pkg["id"] not in workspace_members
+    ]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--extra-manifest",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional Cargo.toml manifest bundled in the package (repeatable)",
+    )
+    parser.add_argument(
+        "--extra-package",
+        action="append",
+        default=[],
+        help="Root package name(s) to traverse inside --extra-manifest",
+    )
+    args = parser.parse_args()
+
+    collected = collect_manifest_packages(ROOT / "Cargo.toml", args.target)
+    extra_roots = set(args.extra_package) if args.extra_package else None
+    for manifest in args.extra_manifest:
+        collected.extend(
+            collect_manifest_packages(
+                manifest.resolve(), args.target, root_package_names=extra_roots
+            )
+        )
+
+    deduped: dict[tuple[str, str], tuple[dict[str, object], Path]] = {}
+    for pkg, ws_root in collected:
+        key = (str(pkg["name"]), str(pkg["version"]))
+        deduped.setdefault(key, (pkg, ws_root))
+
     sections = [
         "Baro third-party notices",
         f"Target: {args.target}",
         (
-            "Includes the resolved normal and build dependencies of all Baro interfaces. "
+            "Includes the resolved normal and build dependencies of all Baro interfaces"
+            " and bundled helper binaries. "
             "Cargo feature unification may include unused optional dependencies. "
             "System libraries supplied by the operating system are not redistributed."
         ),
         "Paper Mono Regular and Medium (embedded in baro-gui)",
         (ROOT / "crates/baro-gui/fonts/PaperMono/OFL.txt").read_text(encoding="utf-8"),
     ]
-    missing = []
-    packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"]))
-    for package in packages:
-        if (
-            package["id"] not in included
-            or package["id"] in metadata["workspace_members"]
-        ):
-            continue
-        root = Path(package["manifest_path"]).parent
+    missing: list[str] = []
+    for _key in sorted(deduped):
+        package, ws_root = deduped[_key]
+        name = str(package["name"])
+        version = str(package["version"])
+        pkg_root = Path(str(package["manifest_path"])).parent
         files = {
             path
-            for path in root.rglob("*")
+            for path in pkg_root.rglob("*")
             if path.is_file()
             and not path.is_symlink()
             and any(
@@ -83,47 +140,51 @@ def main() -> None:
                         "authors",
                     )
                 )
-                for part in path.relative_to(root).parts
+                for part in path.relative_to(pkg_root).parts
             )
         }
-        if package["license_file"]:
-            files.add(root / package["license_file"])
-        supplement = (
-            ASSETS
-            / "NOTICE-supplements"
-            / f"{package['name']}-{package['version']}.txt"
-        )
+        license_file = package["license_file"]
+        if isinstance(license_file, str) and license_file:
+            files.add(pkg_root / license_file)
+        supplement = ASSETS / "NOTICE-supplements" / f"{name}-{version}.txt"
         if supplement.is_file():
             files.add(supplement)
         if not files:
-            missing.append(f"{package['name']} {package['version']}")
+            missing.append(f"{name} {version}")
             continue
         sections.extend(
             [
                 "=" * 72,
-                f"{package['name']} {package['version']}",
+                f"{name} {version}",
                 f"Declared license: {package['license'] or 'see license file'}",
                 f"Repository: {package['repository'] or 'not declared'}",
             ]
         )
-        if package["source"] and package["source"].startswith("registry+"):
+        source = package["source"]
+        if isinstance(source, str) and source.startswith("registry+"):
             sections.append(
                 "Corresponding source: https://crates.io/api/v1/crates/"
-                f"{package['name']}/{package['version']}/download"
+                f"{name}/{version}/download"
             )
         for path in sorted(
             files,
             key=lambda item: (
-                str(item.relative_to(root)) if item.is_relative_to(root) else item.name
+                str(item.relative_to(pkg_root))
+                if item.is_relative_to(pkg_root)
+                else item.name
             ),
         ):
-            label = path.relative_to(root) if path.is_relative_to(root) else path.name
+            label = (
+                path.relative_to(pkg_root)
+                if path.is_relative_to(pkg_root)
+                else path.name
+            )
             sections.extend([f"--- {label} ---", path.read_text(encoding="utf-8")])
-        if root == ROOT / "vendor/gpui_platform_linux":
+        if ws_root == ROOT and pkg_root == ROOT / "vendor/gpui_platform_linux":
             sections.extend(
                 [
                     "--- Baro modifications ---",
-                    (root / "PATCH.md").read_text(encoding="utf-8"),
+                    (pkg_root / "PATCH.md").read_text(encoding="utf-8"),
                 ]
             )
     if missing:

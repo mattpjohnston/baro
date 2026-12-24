@@ -237,6 +237,43 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
+      - name: Read pinned pair-transport revision
+        id: pair_pin
+        shell: bash
+        run: |
+          py="python3"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py="python"
+          fi
+          "$py" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          pin = json.loads(Path("packaging/pair-transport.json").read_text(encoding="utf-8"))
+          for key in ("repo", "rev", "package", "binary", "installed_name"):
+              print(f"{key}={pin[key]}")
+          PY
+      - name: Checkout pinned pair-transport
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.pair_pin.outputs.repo }}
+          ref: ${{ steps.pair_pin.outputs.rev }}
+          path: vendor-pair-transport
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vendor-pair-transport -> target
+          prefix-key: v1-pair-transport
+          key: pair-transport-${{ matrix.os }}
+      - name: Build bundled baro-net-pair helper
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --manifest-path vendor-pair-transport/Cargo.toml \
+            --release --locked \
+            -p "${{ steps.pair_pin.outputs.package }}" \
+            --bin "${{ steps.pair_pin.outputs.binary }}" \
+            --target "${{ matrix.target }}"
       - name: Build native release binaries
         shell: bash
         run: |
@@ -262,11 +299,15 @@ jobs:
         timeout-minutes: 10
         shell: bash
         run: |
+          ext=""
+          py="python3"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            python scripts/package
-          else
-            python3 scripts/package
+            ext=".exe"
+            py="python"
           fi
+          "$py" scripts/package \
+            --pair-helper-bin "vendor-pair-transport/target/${{ matrix.target }}/release/${{ steps.pair_pin.outputs.binary }}${ext}" \
+            --pair-transport-dir vendor-pair-transport
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:

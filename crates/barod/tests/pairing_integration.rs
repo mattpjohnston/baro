@@ -109,6 +109,7 @@ fn missing_helper_degrades_cleanly_to_not_supported() -> TestResult {
         relay_only: false,
         baro_tcp_target: None,
         baro_admin_socket: None,
+        baro_admin_target: None,
         direct_addrs: Vec::new(),
     });
 
@@ -180,6 +181,7 @@ fn device_policy_file_fails_closed_on_disabled_invalid_symlink_and_writable_mode
         relay_only: false,
         baro_tcp_target: None,
         baro_admin_socket: None,
+        baro_admin_target: None,
         direct_addrs: Vec::new(),
     });
     let err = client
@@ -829,6 +831,7 @@ mod fake_helper_tests {
             relay_only: false,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
 
@@ -940,6 +943,7 @@ mod fake_helper_tests {
             relay_only: false,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
 
@@ -987,6 +991,7 @@ mod fake_helper_tests {
             relay_only: false,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
         let scope_err = readonly_client
@@ -1221,6 +1226,7 @@ mod live_pq_e2e {
             relay_only: true,
             baro_tcp_target: Some(barod_tcp.to_string()),
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
         let peer_client = PairHelperClient::new(PairHelperConfig {
@@ -1234,6 +1240,7 @@ mod live_pq_e2e {
             relay_only: true,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
 
@@ -1498,6 +1505,7 @@ mod live_pq_e2e {
             relay_only: true,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
         let peer_client = PairHelperClient::new(PairHelperConfig {
@@ -1511,6 +1519,7 @@ mod live_pq_e2e {
             relay_only: true,
             baro_tcp_target: None,
             baro_admin_socket: None,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         });
         Ok(ReconcileCluster {
@@ -1962,6 +1971,7 @@ mod live_pq_e2e {
             relay_only: true,
             baro_tcp_target: None,
             baro_admin_socket: admin_path,
+            baro_admin_target: None,
             direct_addrs: Vec::new(),
         })
     }
@@ -2221,6 +2231,186 @@ mod live_pq_e2e {
         )?;
         verify_revocation(&cluster, &target)
     }
+
+    struct TcpAuthHarness {
+        dir: PathBuf,
+        host_eid: String,
+        relay_url: String,
+        host_client: PairHelperClient,
+        admin_client: PairHelperClient,
+        tcp_addr: SocketAddr,
+        admin_target: String,
+        children: Vec<std::process::Child>,
+        server: DaemonServer,
+        threads: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl TcpAuthHarness {
+        fn shutdown(mut self) {
+            for mut child in self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.server.shutdown();
+            for handle in self.threads.drain(..) {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn spawn_tcp_auth_harness(helper_bin: &Path, relay_bin: &Path) -> TestResult<TcpAuthHarness> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_test_dir("pq-tcp-auth")?;
+        let policy_path = dir.join("device-policy.jsonc");
+        let (host_state, admin_state) = (dir.join("hs"), dir.join("adm"));
+        fs::create_dir_all(&host_state)?;
+        fs::create_dir_all(&admin_state)?;
+        fs::write(
+            &policy_path,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "baro_remote_config"]}"#,
+        )?;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+
+        let server = DaemonServer::spawn(
+            SimCollector::with_scenario(19, SimScenario::MlDataloader),
+            DaemonConfig {
+                tick_ms: 1_000,
+                history_capacity: NonZeroUsize::MIN.saturating_add(899),
+                remote_config: Some(barod::server::RemoteConfigRuntime {
+                    settings_path: dir.join("daemon.json"),
+                    persistent: true,
+                    allow_restart: false,
+                    policy_path: Some(policy_path.clone()),
+                }),
+                ..DaemonConfig::default()
+            },
+        )?;
+        let (tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0")?;
+        let token_path = barod::server::admin_token_path_for(&dir.join("barod.sock"));
+        let (admin_addr, admin_h) = server.serve_admin_tcp_authenticated(&token_path)?;
+        let admin_target = format!("tcp-auth:{admin_addr};token_file={}", token_path.display());
+
+        let (signer_pem, signer_pub_hex) = openssl_gen_ed25519(&dir)?;
+        let host_eid = bootstrap_helper_identity(helper_bin, &dir.join("bh.sock"), &host_state)?;
+        let admin_eid = bootstrap_helper_identity(helper_bin, &dir.join("ba.sock"), &admin_state)?;
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(3_600);
+        let host_rat = mint_rat_v1(&dir, &signer_pem, "k-ta", &host_eid, exp)?;
+        let admin_rat = mint_rat_v1(&dir, &signer_pem, "k-ta", &admin_eid, exp)?;
+        let cert_der = dir.join("relay-ta.der");
+        let (relay_child, relay_url) =
+            spawn_live_pair_relay(relay_bin, &cert_der, &format!("k-ta:{signer_pub_hex}"))?;
+
+        let (host_sock, admin_sock) = (dir.join("h.sock"), dir.join("a.sock"));
+        let env = RcEnv {
+            rt_dir: dir.clone(),
+            cfg_dir: dir.join("cfg"),
+            host_state: host_state.clone(),
+            host_sock: host_sock.clone(),
+            policy_path,
+            cert_der: cert_der.clone(),
+            helper_bin: helper_bin.to_path_buf(),
+            relay_url: relay_url.clone(),
+            host_rat: host_rat.clone(),
+        };
+        let host_helper = spawn_live_pair_helper(
+            helper_bin,
+            &host_sock,
+            &host_state,
+            &relay_url,
+            &host_rat,
+            &cert_der,
+            Some(tcp_addr),
+        )?;
+        let admin_helper = spawn_live_pair_helper(
+            helper_bin,
+            &admin_sock,
+            &admin_state,
+            &relay_url,
+            &admin_rat,
+            &cert_der,
+            None,
+        )?;
+        Ok(TcpAuthHarness {
+            dir,
+            host_eid,
+            relay_url,
+            host_client: mk_rc_client(&env, host_sock, host_state, host_rat, None),
+            admin_client: mk_rc_client(&env, admin_sock, admin_state, admin_rat, None),
+            tcp_addr,
+            admin_target,
+            children: vec![host_helper, admin_helper, relay_child],
+            server,
+            threads: vec![tcp_h, admin_h],
+        })
+    }
+
+    #[test]
+    fn live_pq_tcp_auth_remote_config_inspect_and_save() -> TestResult {
+        use baro_core::settings::DaemonSettings;
+        use barod::remote_config::{
+            RemoteConfigInspect, RemoteTarget, inspect_remote, save_remote,
+        };
+
+        let (Some(helper_bin), Some(relay_bin)) = (
+            std::env::var_os("BARO_LIVE_PAIR_HELPER").map(PathBuf::from),
+            std::env::var_os("BARO_LIVE_PAIR_RELAY").map(PathBuf::from),
+        ) else {
+            return Ok(());
+        };
+        if !helper_bin.is_file() || !relay_bin.is_file() {
+            return Ok(());
+        }
+
+        let harness = spawn_tcp_auth_harness(&helper_bin, &relay_bin)?;
+        let res = (|| -> TestResult {
+            let _ = harness
+                .host_client
+                .reconcile_helper_for_admin_target(harness.tcp_addr, Some(&harness.admin_target))?;
+            pair_with_scope(
+                &harness.host_client,
+                &harness.admin_client,
+                AccessScope::RemoteConfig,
+                "tcp-auth-admin",
+            )?;
+            let target = RemoteTarget {
+                label: String::from("tcp-auth-host"),
+                endpoint_id: EndpointIdHex::new(&harness.host_eid)?,
+                relay_url: Some(harness.relay_url.clone()),
+                direct_addrs: Vec::new(),
+                expected_host_id: None,
+            };
+            let state = match inspect_remote(&harness.admin_client, &target)? {
+                RemoteConfigInspect::Authorized(s) => s,
+                other @ RemoteConfigInspect::ReadOnly { .. } => {
+                    return Err(format!("expected Authorized, got {other:?}").into());
+                }
+            };
+            let initial = DaemonSettings::default();
+            let updated = DaemonSettings::new(500, 120)?;
+            assert_eq!((state.saved, state.active), (initial, initial));
+            let after_save = save_remote(
+                &harness.admin_client,
+                &target,
+                &state.host_id,
+                initial,
+                updated,
+            )?;
+            assert!(
+                after_save.saved == updated
+                    && after_save.active == initial
+                    && after_save.restart_required
+            );
+            Ok(())
+        })();
+        harness.shutdown();
+        res
+    }
 }
 
 #[cfg(unix)]
@@ -2339,4 +2529,177 @@ mod remote_admin_unit_tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+}
+
+fn decode_admin_token_hex(raw: &str) -> TestResult<[u8; 32]> {
+    let trimmed = raw.trim();
+    assert_eq!(trimmed.len(), 64, "token file must contain 64 hex chars");
+    let mut secret = [0_u8; 32];
+    let (chunks, rem) = trimmed.as_bytes().as_chunks::<2>();
+    assert_eq!(rem, [] as [u8; 0]);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let pair = std::str::from_utf8(chunk)?;
+        if let Some(slot) = secret.get_mut(idx) {
+            *slot = u8::from_str_radix(pair, 16)?;
+        }
+    }
+    Ok(secret)
+}
+
+#[test]
+fn serve_admin_tcp_authenticated_enforces_token_and_privilege() -> TestResult<()> {
+    use baro_core::protocol::{RemoteConfigCommand, RemoteConfigReply};
+    use baro_core::settings::DaemonSettings;
+    use barod::server::{DaemonConfig, DaemonServer, RemoteConfigRuntime, admin_token_path_for};
+    use std::io::Write as _;
+
+    let dir = unique_test_dir("admin-tcp-auth")?;
+    let settings_path = dir.join("daemon.json");
+    let policy_path = dir.join("device-policy.jsonc");
+    let fake_sock = dir.join("barod.sock");
+    let token_path = admin_token_path_for(&fake_sock);
+    fs::write(
+        &policy_path,
+        r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "baro_remote_config"]}"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let config = DaemonConfig {
+        preseed: sim.preseed_history(2),
+        remote_config: Some(RemoteConfigRuntime {
+            settings_path,
+            persistent: true,
+            allow_restart: false,
+            policy_path: Some(policy_path),
+        }),
+        ..DaemonConfig::default()
+    };
+    let server = DaemonServer::spawn(sim, config)?;
+    let (admin_addr, admin_h) = server.serve_admin_tcp_authenticated(&token_path)?;
+    assert!(
+        token_path.is_file(),
+        "admin token file must exist while running"
+    );
+    let secret = decode_admin_token_hex(&fs::read_to_string(&token_path)?)?;
+
+    let inspect = ClientRequest::RemoteConfig {
+        protocol_version: baro_core::protocol::PROTOCOL_VERSION,
+        command: RemoteConfigCommand::Inspect,
+    };
+
+    // Wrong 32-byte token must disconnect before replying.
+    let mut wrong = std::net::TcpStream::connect(admin_addr)?;
+    wrong.set_read_timeout(Some(Duration::from_secs(2)))?;
+    wrong.write_all(&[0_u8; 32])?;
+    wrong.flush()?;
+    let _ = write_frame(&mut wrong, &inspect);
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut wrong, Duration::from_secs(2), None),
+        Ok(None) | Err(_)
+    ));
+
+    // Short token must disconnect cleanly.
+    let mut short = std::net::TcpStream::connect(admin_addr)?;
+    short.set_read_timeout(Some(Duration::from_secs(2)))?;
+    short.write_all(&[1_u8; 8])?;
+    short.flush()?;
+    short.shutdown(std::net::Shutdown::Write)?;
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut short, Duration::from_secs(2), None),
+        Ok(None) | Err(_)
+    ));
+
+    // Valid token allows RemoteConfig::Inspect, still forbids Shutdown and PairingMutation.
+    let mut authed = std::net::TcpStream::connect(admin_addr)?;
+    authed.set_read_timeout(Some(Duration::from_secs(2)))?;
+    authed.write_all(&secret)?;
+    authed.flush()?;
+    write_frame(&mut authed, &inspect)?;
+    let reply = read_frame_bounded::<_, ServerMessage>(&mut authed, Duration::from_secs(2), None)?;
+    assert!(matches!(
+        reply,
+        Some(ServerMessage::RemoteConfig(RemoteConfigReply::State(ref st)))
+            if st.saved == DaemonSettings::default()
+    ));
+
+    write_frame(&mut authed, &ClientRequest::Shutdown)?;
+    let sd_reply =
+        read_frame_bounded::<_, ServerMessage>(&mut authed, Duration::from_secs(2), None)?;
+    assert!(matches!(sd_reply, Some(ServerMessage::Error { .. })));
+
+    let mut authed2 = std::net::TcpStream::connect(admin_addr)?;
+    authed2.set_read_timeout(Some(Duration::from_secs(2)))?;
+    authed2.write_all(&secret)?;
+    authed2.flush()?;
+    write_frame(
+        &mut authed2,
+        &ClientRequest::PairingMutation {
+            action: String::from("confirm"),
+        },
+    )?;
+    let pm_reply =
+        read_frame_bounded::<_, ServerMessage>(&mut authed2, Duration::from_secs(2), None)?;
+    assert!(matches!(pm_reply, Some(ServerMessage::Error { .. })));
+
+    server.shutdown();
+    let _ = admin_h.join();
+    assert!(
+        !token_path.exists(),
+        "admin token file must be cleaned up on shutdown"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn resolve_helper_binary_handles_symlink_and_libexec() -> TestResult<()> {
+    let dir = unique_test_dir("resolve-helper")?;
+    let helper_name = if cfg!(windows) {
+        "baro-net-pair.exe"
+    } else {
+        "baro-net-pair"
+    };
+    let barod_name = if cfg!(windows) { "barod.exe" } else { "barod" };
+
+    // Direct sibling layout.
+    let sibling_dir = dir.join("direct");
+    fs::create_dir_all(&sibling_dir)?;
+    let direct_barod = sibling_dir.join(barod_name);
+    let direct_helper = sibling_dir.join(helper_name);
+    fs::write(&direct_barod, b"barod")?;
+    fs::write(&direct_helper, b"helper")?;
+    assert_eq!(
+        barod::pairing::resolve_helper_binary_from(&direct_barod, None),
+        Some(direct_helper)
+    );
+
+    // Homebrew-style `bin/barod` + `libexec/baro-net-pair` layout (via symlinked bin dir).
+    #[cfg(unix)]
+    {
+        let cellar = dir.join("cellar");
+        let bin_dir = cellar.join("bin");
+        let libexec_dir = cellar.join("libexec");
+        let link_dir = dir.join("opt-bin");
+        fs::create_dir_all(&bin_dir)?;
+        fs::create_dir_all(&libexec_dir)?;
+        fs::create_dir_all(&link_dir)?;
+        let real_barod = bin_dir.join(barod_name);
+        let libexec_helper = libexec_dir.join(helper_name);
+        let linked_barod = link_dir.join(barod_name);
+        fs::write(&real_barod, b"barod")?;
+        fs::write(&libexec_helper, b"helper")?;
+        std::os::unix::fs::symlink(&real_barod, &linked_barod)?;
+        assert_eq!(
+            barod::pairing::resolve_helper_binary_from(&linked_barod, None),
+            Some(fs::canonicalize(&libexec_helper)?)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }

@@ -1,43 +1,40 @@
 //! Process-isolated `baro-net-pair` (`pair-net-helper`) UDS JSON-RPC client, fail-closed OS
 //! `device-policy.jsonc` evaluator, and raw bidirectional stream-splicing bridge (`#30`).
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-#[cfg(not(unix))]
-use std::io::{self, Read as _};
-#[cfg(unix)]
 use std::io::{self, Read as _, Write as _};
-#[cfg(unix)]
 use std::net::SocketAddr;
+#[cfg(not(unix))]
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
-use std::process::Stdio;
 
-#[cfg(unix)]
-use baro_core::pairing::sanitize_untrusted_display_text;
 use baro_core::pairing::{
     AccessScope, DevicePolicy, EndpointIdHex, PairingSession, PeerGrant, SasCode,
+    sanitize_untrusted_display_text,
 };
-#[cfg(unix)]
 use baro_core::types::HostId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::config_dir;
-#[cfg(unix)]
-use crate::client::lock_config;
+use crate::client::{config_dir, lock_config};
 use crate::server::default_socket_path;
+
+/// Local stream type spliced by `baro-net-pair` (`UnixStream` on Unix, loopback `TcpStream` on Windows).
+#[cfg(unix)]
+pub type PairTransportStream = UnixStream;
+/// Local stream type spliced by `baro-net-pair` (`UnixStream` on Unix, loopback `TcpStream` on Windows).
+#[cfg(not(unix))]
+pub type PairTransportStream = TcpStream;
 
 /// Logical service name registered on `baro-net-pair` for framed `barod` telemetry tunneling.
 pub const BARO_PAIR_SERVICE_NAME: &str = "baro-telemetry";
@@ -46,23 +43,14 @@ pub const BARO_PAIR_SERVICE_NAME: &str = "baro-telemetry";
 pub const BARO_PAIR_ADMIN_SERVICE_NAME: &str = "baro-admin";
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
-#[cfg(unix)]
 const MAX_GRANT_META_BYTES: u64 = 1024 * 1024;
-#[cfg(unix)]
 const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
-#[cfg(unix)]
 const MAX_PEER_LABEL_CHARS: usize = 64;
-#[cfg(unix)]
 const MAX_REASON_CHARS: usize = 160;
-#[cfg(unix)]
 const HELPER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
 const HELPER_JOIN_TIMEOUT: Duration = Duration::from_secs(310);
-#[cfg(unix)]
 const HELPER_START_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(unix)]
 const HELPER_POLL_SLICE: Duration = Duration::from_millis(200);
-#[cfg(unix)]
 static PAIR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Result of evaluating an OS-protected `device-policy.jsonc` file with fail-closed semantics.
@@ -224,7 +212,7 @@ pub struct BaroHelperReply {
     pub error: Option<String>,
 }
 
-/// Configuration for locating `baro-net-pair`, its local UDS control socket, and `device-policy.jsonc`.
+/// Configuration for locating `baro-net-pair`, its local control socket/descriptor, and `device-policy.jsonc`.
 #[derive(Debug, Clone)]
 pub struct PairHelperConfig {
     pub socket_path: PathBuf,
@@ -237,6 +225,7 @@ pub struct PairHelperConfig {
     pub relay_only: bool,
     pub baro_tcp_target: Option<String>,
     pub baro_admin_socket: Option<PathBuf>,
+    pub baro_admin_target: Option<String>,
     pub direct_addrs: Vec<String>,
 }
 
@@ -272,6 +261,10 @@ impl PairHelperConfig {
         let baro_admin_socket = std::env::var_os("BARO_PAIR_BARO_ADMIN_SOCK")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let baro_admin_target = std::env::var("BARO_PAIR_BARO_ADMIN_TARGET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let direct_addrs = std::env::var("BARO_PAIR_DIRECT_ADDRS").map_or_default(|raw| {
             raw.split(',')
                 .map(str::trim)
@@ -291,8 +284,17 @@ impl PairHelperConfig {
             relay_only,
             baro_tcp_target,
             baro_admin_socket,
+            baro_admin_target,
             direct_addrs,
         }
+    }
+
+    fn resolved_admin_target(&self) -> Option<String> {
+        self.baro_admin_target.clone().or_else(|| {
+            self.baro_admin_socket
+                .as_deref()
+                .map(|p| format!("unix:{}", p.display()))
+        })
     }
 }
 
@@ -541,13 +543,22 @@ impl PairHelperClient {
             return Ok(self.status_when_policy_disabled(&policy, policy_path));
         }
 
-        #[cfg(not(unix))]
-        {
-            Ok(PairingStatus {
+        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path) {
+            let wire: HelperStatusWire = send_rpc_on_stream(
+                &mut conn.stream,
+                conn.auth_token.as_deref(),
+                "status",
+                serde_json::json!({}),
+                HELPER_RPC_TIMEOUT,
+                None,
+            )?;
+            return Ok(self.assemble_live_status(&policy, wire));
+        }
+
+        let Some(_) = self.config.helper_bin.as_ref() else {
+            return Ok(PairingStatus {
                 availability: PairAvailability::NotSupported {
-                    reason: String::from(
-                        "baro-net-pair local helper transport is not yet available on this platform",
-                    ),
+                    reason: String::from("baro-net-pair helper is not installed on this machine"),
                 },
                 policy_enabled: true,
                 policy_path,
@@ -559,79 +570,37 @@ impl PairHelperClient {
                 direct_addrs: Vec::new(),
                 grants: Vec::new(),
                 pending_sessions: Vec::new(),
-            })
-        }
+            });
+        };
 
-        #[cfg(unix)]
-        {
-            if let Ok(mut stream) = connect_existing_uds(&self.config.socket_path) {
-                let wire: HelperStatusWire = send_rpc_on_stream(
-                    &mut stream,
-                    "status",
-                    serde_json::json!({}),
-                    HELPER_RPC_TIMEOUT,
-                    None,
-                )?;
-                return Ok(self.assemble_live_status(&policy, wire));
-            }
-
-            let Some(_) = self.config.helper_bin.as_ref() else {
-                return Ok(PairingStatus {
-                    availability: PairAvailability::NotSupported {
-                        reason: String::from(
-                            "baro-net-pair helper is not installed on this machine",
-                        ),
-                    },
-                    policy_enabled: true,
-                    policy_path,
-                    policy_error: None,
-                    helper_available: false,
-                    endpoint_online: false,
-                    endpoint_id: None,
-                    relay_url: self.config.relay_url.clone(),
-                    direct_addrs: Vec::new(),
-                    grants: Vec::new(),
-                    pending_sessions: Vec::new(),
-                });
-            };
-
-            let idle_grants = self.load_local_grants(None);
-            Ok(PairingStatus {
-                availability: PairAvailability::Idle,
-                policy_enabled: true,
-                policy_path,
-                policy_error: None,
-                helper_available: true,
-                endpoint_online: false,
-                endpoint_id: None,
-                relay_url: self.config.relay_url.clone(),
-                direct_addrs: Vec::new(),
-                grants: idle_grants,
-                pending_sessions: Vec::new(),
-            })
-        }
+        let idle_grants = self.load_local_grants(None);
+        Ok(PairingStatus {
+            availability: PairAvailability::Idle,
+            policy_enabled: true,
+            policy_path,
+            policy_error: None,
+            helper_available: true,
+            endpoint_online: false,
+            endpoint_id: None,
+            relay_url: self.config.relay_url.clone(),
+            direct_addrs: Vec::new(),
+            grants: idle_grants,
+            pending_sessions: Vec::new(),
+        })
     }
 
     /// Returns true if persisted `trusted_peers.json` currently contains at least one active grant.
     #[must_use]
     pub fn has_active_persisted_grants(&self) -> bool {
-        #[cfg(unix)]
-        {
-            !self.load_local_grants(None).is_empty()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        !self.load_local_grants(None).is_empty()
     }
 
     /// Records the running `barod` daemon's loopback `RemoteReadOnly` TCP target in a private
-    /// `0600` file inside `state_dir` (and remembers the preferred port for restarts) so
+    /// file inside `state_dir` (and remembers the preferred port for restarts) so
     /// `baro-net-pair` automatically bridges `baro-telemetry`.
     ///
     /// # Errors
     /// Returns an `io::Error` if `addr` is not a loopback address or the target file cannot be written.
-    #[cfg(unix)]
     pub fn record_barod_tcp_target(&self, addr: SocketAddr) -> io::Result<()> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(io::Error::new(
@@ -646,14 +615,12 @@ impl PairHelperClient {
     }
 
     /// Returns the loopback address most recently bound by `barod` so restarts can rebind the same port.
-    #[cfg(unix)]
     #[must_use]
     pub fn preferred_barod_tcp_target(&self) -> Option<SocketAddr> {
         read_loopback_addr_file(&self.barod_last_port_path())
     }
 
     /// Removes the recorded `barod` loopback target file on daemon shutdown if it still matches `addr`.
-    #[cfg(unix)]
     pub fn clear_barod_tcp_target(&self, addr: SocketAddr) {
         if self
             .read_recorded_barod_tcp_target()
@@ -667,7 +634,6 @@ impl PairHelperClient {
     ///
     /// # Errors
     /// Returns an `io::Error` if `admin_sock` is not absolute or the file cannot be written.
-    #[cfg(unix)]
     pub fn record_barod_admin_socket(&self, admin_sock: &Path) -> io::Result<()> {
         if !admin_sock.is_absolute() {
             return Err(io::Error::new(
@@ -675,77 +641,122 @@ impl PairHelperClient {
                 "barod admin socket path must be absolute",
             ));
         }
-        let payload = format!("{}\n", admin_sock.display());
-        write_private_0600(&self.barod_admin_socket_path(), payload.as_bytes())
+        self.record_barod_admin_target(&format!("unix:{}", admin_sock.display()))
+    }
+
+    /// Records the running `barod` daemon's canonical `baro-admin` target string
+    /// (`unix:/abs/path` or `tcp-auth:<addr>;token_file=<abs_path>`).
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `admin_target` is invalid or cannot be written.
+    pub fn record_barod_admin_target(&self, admin_target: &str) -> io::Result<()> {
+        if admin_target.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "barod admin target must not contain NUL bytes",
+            ));
+        }
+        let valid_unix = cfg!(unix)
+            && admin_target
+                .strip_prefix("unix:")
+                .is_some_and(|p| Path::new(p).is_absolute());
+        let valid_tcp_auth = admin_target
+            .strip_prefix("tcp-auth:")
+            .and_then(|rest| rest.split_once(";token_file="))
+            .is_some_and(|(addr, token)| {
+                addr.parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+                    && Path::new(token).is_absolute()
+            });
+        if !valid_unix && !valid_tcp_auth {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "barod admin target must be unix:<abs> or tcp-auth:<loopback:port>;token_file=<abs>",
+            ));
+        }
+        let payload = format!("{admin_target}\n");
+        write_private_0600(&self.barod_admin_target_path(), payload.as_bytes())
     }
 
     /// Removes the recorded `barod` admin socket path if it still matches `admin_sock`.
-    #[cfg(unix)]
     pub fn clear_barod_admin_socket(&self, admin_sock: &Path) {
+        self.clear_barod_admin_target(&format!("unix:{}", admin_sock.display()));
+    }
+
+    /// Removes the recorded `barod` admin target if it still matches `admin_target`.
+    pub fn clear_barod_admin_target(&self, admin_target: &str) {
         if self
-            .read_recorded_barod_admin_socket()
-            .is_some_and(|saved| saved == admin_sock)
+            .read_recorded_barod_admin_target()
+            .is_some_and(|saved| saved == admin_target)
         {
-            let _ = fs::remove_file(self.barod_admin_socket_path());
+            let _ = fs::remove_file(self.barod_admin_target_path());
         }
     }
 
-    #[cfg(unix)]
-    fn read_recorded_barod_admin_socket(&self) -> Option<PathBuf> {
+    fn read_recorded_barod_admin_target(&self) -> Option<String> {
         let bytes =
-            read_verified_regular_file(&self.barod_admin_socket_path(), true, 4_096).ok()?;
+            read_verified_regular_file(&self.barod_admin_target_path(), true, 4_096).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?.trim();
         if text.is_empty() {
-            return None;
+            None
+        } else {
+            Some(text.to_owned())
         }
-        let path = PathBuf::from(text);
-        path.is_absolute().then_some(path)
     }
 
     /// Reconciles any already-running `baro-net-pair` helper against `new_target` (and optional
-    /// `admin_socket`). Prefers live UDS `service.retarget` so active PQ endpoints stay up across
-    /// `barod` self-restarts; falls back to verified helper restart when `service.retarget` fails.
+    /// configured admin target). Prefers live `service.retarget` so active PQ endpoints stay up
+    /// across `barod` self-restarts; falls back to verified helper restart when `service.retarget` fails.
     ///
     /// # Errors
     /// Returns [`PairHelperError`] if reconciliation or startup fails.
-    #[cfg(unix)]
     pub fn reconcile_helper_for_target(
         &self,
         new_target: SocketAddr,
     ) -> Result<bool, PairHelperError> {
-        self.reconcile_helper_for_targets(new_target, self.config.baro_admin_socket.as_deref())
+        let admin_target = self.config.resolved_admin_target();
+        self.reconcile_helper_for_admin_target(new_target, admin_target.as_deref())
     }
 
-    /// Reconciles `baro-telemetry` and `baro-admin` service registrations on `baro-net-pair`.
+    /// Reconciles `baro-telemetry` and `baro-admin` Unix socket registrations on `baro-net-pair`.
     ///
     /// # Errors
     /// Returns [`PairHelperError`] if reconciliation or startup fails.
-    #[cfg(unix)]
     pub fn reconcile_helper_for_targets(
         &self,
         new_target: SocketAddr,
         admin_socket: Option<&Path>,
+    ) -> Result<bool, PairHelperError> {
+        let admin_target = admin_socket.map(|sock| format!("unix:{}", sock.display()));
+        self.reconcile_helper_for_admin_target(new_target, admin_target.as_deref())
+    }
+
+    /// Reconciles `baro-telemetry` and canonical `baro-admin` service registrations on `baro-net-pair`.
+    ///
+    /// # Errors
+    /// Returns [`PairHelperError`] if reconciliation or startup fails.
+    pub fn reconcile_helper_for_admin_target(
+        &self,
+        new_target: SocketAddr,
+        admin_target: Option<&str>,
     ) -> Result<bool, PairHelperError> {
         let policy = self.evaluate_policy();
         if !policy.effective.remote_pairing_enabled || self.config.helper_bin.is_none() {
             return Ok(false);
         }
         let target_str = new_target.to_string();
-        let admin_str = admin_socket.map(Path::to_path_buf);
-        let admin_lossy = admin_str
-            .as_deref()
-            .map(|p| p.to_string_lossy().into_owned());
+        let admin_owned = admin_target.map(ToOwned::to_owned);
         let _lock = self.acquire_helper_lock()?;
-        if connect_existing_uds(&self.config.socket_path).is_ok() {
+        if connect_existing_control(&self.config.socket_path).is_ok() {
             let prev_runtime = self.load_helper_runtime();
             let retarget_ok = self
                 .retarget_service(BARO_PAIR_SERVICE_NAME, &target_str, "baro_read_telemetry")
                 .is_ok()
-                && match admin_str.as_deref() {
-                    Some(sock) => self
+                && match admin_owned.as_deref() {
+                    Some(target) => self
                         .retarget_service(
                             BARO_PAIR_ADMIN_SERVICE_NAME,
-                            &format!("unix:{}", sock.display()),
+                            target,
                             "baro_remote_config",
                         )
                         .is_ok(),
@@ -754,7 +765,7 @@ impl PairHelperClient {
             if retarget_ok {
                 if let Some(mut rt) = prev_runtime {
                     rt.target = Some(target_str);
-                    rt.admin_socket = admin_lossy;
+                    rt.admin_target = admin_owned;
                     let _ = self.save_helper_runtime(&rt);
                 }
                 return Ok(true);
@@ -775,7 +786,7 @@ impl PairHelperClient {
             self.spawn_helper_under_lock(
                 prev_relay.as_deref(),
                 Some(&target_str),
-                admin_str.as_deref(),
+                admin_owned.as_deref(),
                 None,
             )?;
             return Ok(true);
@@ -783,11 +794,10 @@ impl PairHelperClient {
         if !self.has_active_persisted_grants() {
             return Ok(false);
         }
-        self.spawn_helper_under_lock(None, Some(&target_str), admin_str.as_deref(), None)?;
+        self.spawn_helper_under_lock(None, Some(&target_str), admin_owned.as_deref(), None)?;
         Ok(true)
     }
 
-    #[cfg(unix)]
     fn retarget_service(
         &self,
         name: &str,
@@ -808,7 +818,6 @@ impl PairHelperClient {
     ///
     /// # Errors
     /// Returns [`PairHelperError`] if spawning fails while active grants exist.
-    #[cfg(unix)]
     pub fn start_helper_if_active_grants(&self) -> Result<bool, PairHelperError> {
         let policy = self.evaluate_policy();
         if !policy.effective.remote_pairing_enabled
@@ -851,52 +860,40 @@ impl PairHelperClient {
         }
         let effective_grant_ttl = policy.effective_grant_ttl(req.grant_ttl_secs);
 
-        #[cfg(not(unix))]
-        {
-            let _ = effective_grant_ttl;
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
-        }
+        self.ensure_helper_running_locked(&policy, None, None)?;
+        let params = serde_json::json!({
+            "scope": req.scope.to_helper_wire_scope(),
+            "ttl_secs": req.ttl_secs,
+            "grant_ttl_secs": effective_grant_ttl,
+            "host_label": req.host_label,
+            "terminal_cols": req.terminal_cols,
+            "terminal_rows": req.terminal_rows,
+        });
+        let wire: OpenPairingWire = self.call_rpc("pairing.open", params, HELPER_RPC_TIMEOUT)?;
+        let host_eid = EndpointIdHex::new(&wire.host_eid)
+            .map_err(|err| PairHelperError::Transport(err.to_string()))?;
+        let now = now_unix_secs();
+        let expires_at_unix = now.saturating_add(req.ttl_secs);
 
-        #[cfg(unix)]
-        {
-            self.ensure_helper_running_locked(&policy, None, None)?;
-            let params = serde_json::json!({
-                "scope": req.scope.to_helper_wire_scope(),
-                "ttl_secs": req.ttl_secs,
-                "grant_ttl_secs": effective_grant_ttl,
-                "host_label": req.host_label,
-                "terminal_cols": req.terminal_cols,
-                "terminal_rows": req.terminal_rows,
-            });
-            let wire: OpenPairingWire =
-                self.call_rpc("pairing.open", params, HELPER_RPC_TIMEOUT)?;
-            let host_eid = EndpointIdHex::new(&wire.host_eid)
-                .map_err(|err| PairHelperError::Transport(err.to_string()))?;
-            let now = now_unix_secs();
-            let expires_at_unix = now.saturating_add(req.ttl_secs);
-
-            let session = PairingSession {
-                invite_id: wire.invite_id,
-                invite_token: Some(wire.invite),
-                scope: AccessScope::MonitoringReadOnly,
-                peer_id: None,
-                peer_label: None,
-                sas_code: None,
-                expires_at_unix,
-                relay_url: Some(wire.relay_url),
-                qr_text: wire.qr,
-                qr_error: wire
-                    .qr_error
-                    .map(|e| sanitize_untrusted_display_text(&e, MAX_REASON_CHARS)),
-            };
-            Ok(OpenPairingOutcome {
-                session,
-                host_endpoint_id: host_eid,
-                direct_addrs: wire.direct_addrs,
-            })
-        }
+        let session = PairingSession {
+            invite_id: wire.invite_id,
+            invite_token: Some(wire.invite),
+            scope: req.scope,
+            peer_id: None,
+            peer_label: None,
+            sas_code: None,
+            expires_at_unix,
+            relay_url: Some(wire.relay_url),
+            qr_text: wire.qr,
+            qr_error: wire
+                .qr_error
+                .map(|e| sanitize_untrusted_display_text(&e, MAX_REASON_CHARS)),
+        };
+        Ok(OpenPairingOutcome {
+            session,
+            host_endpoint_id: host_eid,
+            direct_addrs: wire.direct_addrs,
+        })
     }
 
     /// Joins a remote host using an out-of-band pairing invite string (lazily spawns helper if idle).
@@ -919,60 +916,49 @@ impl PairHelperClient {
         }
         let policy = self.enforce_policy_enabled()?;
 
-        #[cfg(not(unix))]
-        {
-            let _ = policy;
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
+        self.ensure_helper_running_locked(&policy, None, None)?;
+        let mut direct_addrs = req.direct_addrs.clone();
+        if direct_addrs.is_empty() {
+            direct_addrs.clone_from(&self.config.direct_addrs);
         }
+        let sanitized_label = req
+            .peer_label
+            .as_deref()
+            .map(|s| sanitize_untrusted_display_text(s, MAX_PEER_LABEL_CHARS))
+            .filter(|s| !s.is_empty());
+        let params = serde_json::json!({
+            "invite": trimmed,
+            "peer_label": sanitized_label,
+            "direct_addrs": direct_addrs,
+            "wait_for_decision": req.wait_for_decision,
+        });
+        let timeout = if req.wait_for_decision {
+            HELPER_JOIN_TIMEOUT
+        } else {
+            HELPER_RPC_TIMEOUT
+        };
+        let wire: JoinWire = self.call_rpc("join", params, timeout)?;
+        let host_endpoint_id = EndpointIdHex::new(&wire.host_eid)
+            .map_err(|err| PairHelperError::Transport(err.to_string()))?;
+        let sas_code =
+            SasCode::parse(&wire.sas).map_err(|err| PairHelperError::Transport(err.to_string()))?;
+        let scope = wire.scope.as_deref().and_then(AccessScope::from_wire_scope);
 
-        #[cfg(unix)]
-        {
-            self.ensure_helper_running_locked(&policy, None, None)?;
-            let mut direct_addrs = req.direct_addrs.clone();
-            if direct_addrs.is_empty() {
-                direct_addrs.clone_from(&self.config.direct_addrs);
-            }
-            let sanitized_label = req
-                .peer_label
-                .as_deref()
-                .map(|s| sanitize_untrusted_display_text(s, MAX_PEER_LABEL_CHARS))
-                .filter(|s| !s.is_empty());
-            let params = serde_json::json!({
-                "invite": trimmed,
-                "peer_label": sanitized_label,
-                "direct_addrs": direct_addrs,
-                "wait_for_decision": req.wait_for_decision,
-            });
-            let timeout = if req.wait_for_decision {
-                HELPER_JOIN_TIMEOUT
-            } else {
-                HELPER_RPC_TIMEOUT
-            };
-            let wire: JoinWire = self.call_rpc("join", params, timeout)?;
-            let host_endpoint_id = EndpointIdHex::new(&wire.host_eid)
-                .map_err(|err| PairHelperError::Transport(err.to_string()))?;
-            let sas_code = SasCode::parse(&wire.sas)
-                .map_err(|err| PairHelperError::Transport(err.to_string()))?;
-            let scope = wire.scope.as_deref().and_then(AccessScope::from_wire_scope);
-
-            Ok(AcceptInviteOutcome {
-                invite_id: sanitize_untrusted_display_text(&wire.invite_id, MAX_PEER_LABEL_CHARS),
-                host_endpoint_id,
-                sas_code,
-                idempotent_retry: wire.idempotent_retry,
-                approved: wire.approved,
-                scope,
-                reason: wire
-                    .reason
-                    .map(|r| sanitize_untrusted_display_text(&r, MAX_REASON_CHARS))
-                    .filter(|r| !r.is_empty()),
-            })
-        }
+        Ok(AcceptInviteOutcome {
+            invite_id: sanitize_untrusted_display_text(&wire.invite_id, MAX_PEER_LABEL_CHARS),
+            host_endpoint_id,
+            sas_code,
+            idempotent_retry: wire.idempotent_retry,
+            approved: wire.approved,
+            scope,
+            reason: wire
+                .reason
+                .map(|r| sanitize_untrusted_display_text(&r, MAX_REASON_CHARS))
+                .filter(|r| !r.is_empty()),
+        })
     }
 
-    /// Confirms a reserved pending pairing session strictly over the local helper UDS after SAS check.
+    /// Confirms a reserved pending pairing session strictly over the local helper control channel after SAS check.
     ///
     /// # Errors
     /// Returns [`PairHelperError`] on policy denial, SAS mismatch, or helper failure.
@@ -988,43 +974,30 @@ impl PairHelperClient {
                 "invite_id cannot be empty",
             )));
         }
-        let policy = self.enforce_policy_enabled()?;
+        let _policy = self.enforce_policy_enabled()?;
 
-        #[cfg(not(unix))]
-        {
-            let _ = (policy, peer_id, sas);
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
-        }
-
-        #[cfg(unix)]
-        {
-            let _ = policy;
-            let params = serde_json::json!({
-                "invite_id": trimmed_id,
-                "peer_eid": peer_id.as_str(),
-                "sas": sas.digits(),
-            });
-            let wire: HelperGrantWire =
-                self.call_rpc("pairing.confirm", params, HELPER_RPC_TIMEOUT)?;
-            let scope = AccessScope::from_wire_scope(&wire.scope)
-                .unwrap_or(AccessScope::MonitoringReadOnly);
-            let verified_host_id = wire
-                .verified_host_id
-                .as_deref()
-                .and_then(|hid| HostId::new(hid).ok());
-            Ok(PeerGrant {
-                peer_id: EndpointIdHex::new(&wire.peer_eid)
-                    .map_err(|err| PairHelperError::Transport(err.to_string()))?,
-                label: sanitize_optional_label(wire.label),
-                scope,
-                created_at_unix: wire.created_at_unix,
-                expires_at_unix: wire.expires_at_unix,
-                verified_host_id,
-                revoked: wire.revoked,
-            })
-        }
+        let params = serde_json::json!({
+            "invite_id": trimmed_id,
+            "peer_eid": peer_id.as_str(),
+            "sas": sas.digits(),
+        });
+        let wire: HelperGrantWire = self.call_rpc("pairing.confirm", params, HELPER_RPC_TIMEOUT)?;
+        let scope =
+            AccessScope::from_wire_scope(&wire.scope).unwrap_or(AccessScope::MonitoringReadOnly);
+        let verified_host_id = wire
+            .verified_host_id
+            .as_deref()
+            .and_then(|hid| HostId::new(hid).ok());
+        Ok(PeerGrant {
+            peer_id: EndpointIdHex::new(&wire.peer_eid)
+                .map_err(|err| PairHelperError::Transport(err.to_string()))?,
+            label: sanitize_optional_label(wire.label),
+            scope,
+            created_at_unix: wire.created_at_unix,
+            expires_at_unix: wire.expires_at_unix,
+            verified_host_id,
+            revoked: wire.revoked,
+        })
     }
 
     /// Rejects a pending pairing session locally.
@@ -1043,23 +1016,12 @@ impl PairHelperClient {
             )));
         }
 
-        #[cfg(not(unix))]
-        {
-            let _ = reason;
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
-        }
-
-        #[cfg(unix)]
-        {
-            let params = serde_json::json!({
-                "invite_id": trimmed_id,
-                "reason": reason,
-            });
-            let _: Value = self.call_rpc("pairing.reject", params, HELPER_RPC_TIMEOUT)?;
-            Ok(())
-        }
+        let params = serde_json::json!({
+            "invite_id": trimmed_id,
+            "reason": reason,
+        });
+        let _: Value = self.call_rpc("pairing.reject", params, HELPER_RPC_TIMEOUT)?;
+        Ok(())
     }
 
     /// Revokes an active peer grant locally, dropping live connections and returning to idle when none remain.
@@ -1071,39 +1033,29 @@ impl PairHelperClient {
     /// # Errors
     /// Returns [`PairHelperError`] when the helper is unavailable or rejects revocation.
     pub fn revoke_peer(&self, peer_id: &EndpointIdHex) -> Result<bool, PairHelperError> {
-        #[cfg(not(unix))]
-        {
-            let _ = peer_id;
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
+        let params = serde_json::json!({
+            "peer_eid": peer_id.as_str(),
+        });
+        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path) {
+            let resp: RevokeWire = send_rpc_on_stream(
+                &mut conn.stream,
+                conn.auth_token.as_deref(),
+                "pairing.revoke",
+                params,
+                HELPER_RPC_TIMEOUT,
+                None,
+            )?;
+            return Ok(resp.revoked);
         }
 
-        #[cfg(unix)]
-        {
-            let params = serde_json::json!({
-                "peer_eid": peer_id.as_str(),
-            });
-            if let Ok(mut stream) = connect_existing_uds(&self.config.socket_path) {
-                let resp: RevokeWire = send_rpc_on_stream(
-                    &mut stream,
-                    "pairing.revoke",
-                    params,
-                    HELPER_RPC_TIMEOUT,
-                    None,
-                )?;
-                return Ok(resp.revoked);
-            }
-
-            let persisted = self.load_local_grants(None);
-            if !persisted.iter().any(|g| &g.peer_id == peer_id) {
-                return Ok(false);
-            }
-            let _lock = self.acquire_helper_lock()?;
-            self.spawn_helper_under_lock(None, None, None, None)?;
-            let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
-            Ok(resp.revoked)
+        let persisted = self.load_local_grants(None);
+        if !persisted.iter().any(|g| &g.peer_id == peer_id) {
+            return Ok(false);
         }
+        let _lock = self.acquire_helper_lock()?;
+        self.spawn_helper_under_lock(None, None, None, None)?;
+        let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
+        Ok(resp.revoked)
     }
 
     /// Sends a capability-checked Baro control frame (`snapshot`, `request_backfill`, `shutdown`)
@@ -1119,47 +1071,35 @@ impl PairHelperClient {
     ) -> Result<BaroHelperReply, PairHelperError> {
         let policy = self.enforce_policy_enabled()?;
 
-        #[cfg(not(unix))]
-        {
-            let _ = (policy, peer_id, op, direct_addrs);
-            Err(PairHelperError::NotSupported(String::from(
-                "baro-net-pair local helper transport is unavailable on this platform",
-            )))
-        }
-
-        #[cfg(unix)]
-        {
-            self.ensure_helper_running_locked(&policy, None, None)?;
-            let addrs = if direct_addrs.is_empty() {
-                &self.config.direct_addrs
-            } else {
-                direct_addrs
-            };
-            let params = serde_json::json!({
-                "peer_eid": peer_id.as_str(),
-                "op": op,
-                "direct_addrs": addrs,
-            });
-            let mut reply: BaroHelperReply =
-                self.call_rpc("baro.request", params, HELPER_RPC_TIMEOUT)?;
-            reply.error = reply
-                .error
-                .map(|e| sanitize_untrusted_display_text(&e, MAX_REASON_CHARS));
-            Ok(reply)
-        }
+        self.ensure_helper_running_locked(&policy, None, None)?;
+        let addrs = if direct_addrs.is_empty() {
+            &self.config.direct_addrs
+        } else {
+            direct_addrs
+        };
+        let params = serde_json::json!({
+            "peer_eid": peer_id.as_str(),
+            "op": op,
+            "direct_addrs": addrs,
+        });
+        let mut reply: BaroHelperReply =
+            self.call_rpc("baro.request", params, HELPER_RPC_TIMEOUT)?;
+        reply.error = reply
+            .error
+            .map(|e| sanitize_untrusted_display_text(&e, MAX_REASON_CHARS));
+        Ok(reply)
     }
 
     /// Opens a raw bidirectional stream spliced to the remote peer's `baro-telemetry` service via `dial`.
     ///
     /// # Errors
     /// Returns [`PairHelperError`] when policy disables pairing/relay, helper is absent, or dialing fails.
-    #[cfg(unix)]
     pub fn dial_baro_stream(
         &self,
         peer_id: &EndpointIdHex,
         relay_url: Option<&str>,
         direct_addrs: &[String],
-    ) -> Result<UnixStream, PairHelperError> {
+    ) -> Result<PairTransportStream, PairHelperError> {
         self.dial_baro_stream_cancellable(peer_id, relay_url, direct_addrs, None)
     }
 
@@ -1167,13 +1107,12 @@ impl PairHelperClient {
     ///
     /// # Errors
     /// Returns [`PairHelperError`] when policy disables pairing/relay, helper is absent, access is denied, or dialing fails.
-    #[cfg(unix)]
     pub fn dial_baro_admin_stream(
         &self,
         peer_id: &EndpointIdHex,
         relay_url: Option<&str>,
         direct_addrs: &[String],
-    ) -> Result<UnixStream, PairHelperError> {
+    ) -> Result<PairTransportStream, PairHelperError> {
         self.dial_named_service_stream(
             BARO_PAIR_ADMIN_SERVICE_NAME,
             peer_id,
@@ -1187,14 +1126,13 @@ impl PairHelperClient {
     ///
     /// # Errors
     /// Returns [`PairHelperError`] when cancelled, disabled by policy, helper is absent, or dialing fails.
-    #[cfg(unix)]
     pub fn dial_baro_stream_cancellable(
         &self,
         peer_id: &EndpointIdHex,
         relay_url: Option<&str>,
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
-    ) -> Result<UnixStream, PairHelperError> {
+    ) -> Result<PairTransportStream, PairHelperError> {
         self.dial_named_service_stream(
             BARO_PAIR_SERVICE_NAME,
             peer_id,
@@ -1204,7 +1142,6 @@ impl PairHelperClient {
         )
     }
 
-    #[cfg(unix)]
     fn dial_named_service_stream(
         &self,
         service_name: &str,
@@ -1212,7 +1149,7 @@ impl PairHelperClient {
         relay_url: Option<&str>,
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
-    ) -> Result<UnixStream, PairHelperError> {
+    ) -> Result<PairTransportStream, PairHelperError> {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PairHelperError::Transport(String::from("dial cancelled")));
         }
@@ -1233,9 +1170,10 @@ impl PairHelperClient {
         }
         self.ensure_helper_running_locked(&policy, relay_url, shutdown)?;
         if let Some(relay) = relay_url
-            && let Ok(mut check_stream) = connect_existing_uds(&self.config.socket_path)
+            && let Ok(mut check_conn) = connect_existing_control(&self.config.socket_path)
             && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
-                &mut check_stream,
+                &mut check_conn.stream,
+                check_conn.auth_token.as_deref(),
                 "status",
                 serde_json::json!({}),
                 Duration::from_secs(2),
@@ -1249,9 +1187,9 @@ impl PairHelperClient {
             )));
         }
 
-        let mut stream = connect_existing_uds(&self.config.socket_path)
-            .map_err(|err| PairHelperError::Transport(format!("connect helper uds: {err}")))?;
-        let _ = stream.set_write_timeout(Some(HELPER_RPC_TIMEOUT));
+        let mut conn = connect_existing_control(&self.config.socket_path)
+            .map_err(|err| PairHelperError::Transport(format!("connect helper control: {err}")))?;
+        let _ = conn.stream.set_write_timeout(Some(HELPER_RPC_TIMEOUT));
 
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
@@ -1265,10 +1203,11 @@ impl PairHelperClient {
                 "service": service_name,
                 "direct_addrs": addrs,
             }),
+            auth_token: conn.auth_token,
         };
-        write_json_line(&mut stream, &req)?;
+        write_json_line(&mut conn.stream, &req)?;
         let resp: UdsRpcResponse =
-            read_json_line_unbuffered(&mut stream, HELPER_RPC_TIMEOUT, shutdown)?;
+            read_json_line_unbuffered(&mut conn.stream, HELPER_RPC_TIMEOUT, shutdown)?;
         if !resp.ok {
             let clean_err = resp.error.map_or_else(
                 || String::from("dial rejected by helper"),
@@ -1276,16 +1215,16 @@ impl PairHelperClient {
             );
             return Err(map_helper_error(resp.status, clean_err));
         }
-        Ok(stream)
+        Ok(conn.stream)
     }
 
     /// Notifies a running `baro-net-pair` helper of an OS network or suspend/wake transition.
     /// Does nothing when the helper is idle (never wakes an offline helper).
     pub fn notify_network_change(&self) {
-        #[cfg(unix)]
-        if let Ok(mut stream) = connect_existing_uds(&self.config.socket_path) {
+        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path) {
             let _: Result<Value, _> = send_rpc_on_stream(
-                &mut stream,
+                &mut conn.stream,
+                conn.auth_token.as_deref(),
                 "network.change",
                 serde_json::json!({}),
                 Duration::from_secs(2),
@@ -1303,10 +1242,10 @@ impl PairHelperClient {
             .error
             .clone()
             .unwrap_or_else(|| String::from("remote_pairing_enabled is false"));
-        #[cfg(unix)]
-        if let Ok(mut stream) = connect_existing_uds(&self.config.socket_path)
+        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path)
             && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
-                &mut stream,
+                &mut conn.stream,
+                conn.auth_token.as_deref(),
                 "status",
                 serde_json::json!({}),
                 HELPER_RPC_TIMEOUT,
@@ -1326,10 +1265,7 @@ impl PairHelperClient {
             return live;
         }
 
-        #[cfg(unix)]
         let persisted_grants = self.load_local_grants(None);
-        #[cfg(not(unix))]
-        let persisted_grants = Vec::new();
         PairingStatus {
             availability: PairAvailability::PolicyDisabled {
                 reason: base_reason,
@@ -1365,14 +1301,12 @@ impl PairHelperClient {
         Ok(eval.effective)
     }
 
-    #[cfg(unix)]
     fn acquire_helper_lock(&self) -> Result<File, PairHelperError> {
         let lock_base = self.config.state_dir.join("helper_spawn");
         lock_config(&lock_base, "lock")
             .map_err(|err| PairHelperError::Transport(format!("acquire helper lock: {err}")))
     }
 
-    #[cfg(unix)]
     fn ensure_helper_running_locked(
         &self,
         policy: &DevicePolicy,
@@ -1391,29 +1325,25 @@ impl PairHelperClient {
             .or_else(|| self.read_recorded_barod_tcp_target());
         let desired_admin = self
             .config
-            .baro_admin_socket
-            .clone()
-            .or_else(|| self.read_recorded_barod_admin_socket());
-        let desired_admin_str = desired_admin
-            .as_deref()
-            .map(|p| p.to_string_lossy().into_owned());
+            .resolved_admin_target()
+            .or_else(|| self.read_recorded_barod_admin_target());
         let runtime_stale = |rt: &HelperRuntimeMeta| {
             desired_target
                 .as_deref()
                 .is_some_and(|wanted| rt.target.as_deref() != Some(wanted))
-                || desired_admin_str
+                || desired_admin
                     .as_deref()
-                    .is_some_and(|wanted| rt.admin_socket.as_deref() != Some(wanted))
+                    .is_some_and(|wanted| rt.admin_target.as_deref() != Some(wanted))
         };
         let needs_target_reconcile = self
             .load_helper_runtime()
             .is_some_and(|rt| runtime_stale(&rt));
-        if connect_existing_uds(&self.config.socket_path).is_ok() && !needs_target_reconcile {
+        if connect_existing_control(&self.config.socket_path).is_ok() && !needs_target_reconcile {
             return Ok(());
         }
         let _lock = self.acquire_helper_lock()?;
         let mut preserved_relay: Option<String> = None;
-        if connect_existing_uds(&self.config.socket_path).is_ok() {
+        if connect_existing_control(&self.config.socket_path).is_ok() {
             let prev_runtime = self.load_helper_runtime();
             let stale_target = prev_runtime.as_ref().is_some_and(runtime_stale);
             if !stale_target {
@@ -1435,15 +1365,14 @@ impl PairHelperClient {
         )
     }
 
-    #[cfg(unix)]
     fn spawn_helper_under_lock(
         &self,
         relay_override: Option<&str>,
         target_override: Option<&str>,
-        admin_override: Option<&Path>,
+        admin_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), PairHelperError> {
-        if connect_existing_uds(&self.config.socket_path).is_ok() {
+        if connect_existing_control(&self.config.socket_path).is_ok() {
             return Ok(());
         }
         let Some(bin) = self.config.helper_bin.as_ref() else {
@@ -1462,11 +1391,11 @@ impl PairHelperClient {
         } else if effective_cfg.baro_tcp_target.is_none() {
             effective_cfg.baro_tcp_target = self.read_recorded_barod_tcp_target();
         }
-        if let Some(admin_sock) = admin_override {
-            effective_cfg.baro_admin_socket = Some(admin_sock.to_path_buf());
-        } else if effective_cfg.baro_admin_socket.is_none() {
-            effective_cfg.baro_admin_socket = self.read_recorded_barod_admin_socket();
-        }
+        let effective_admin = admin_override
+            .map(ToOwned::to_owned)
+            .or_else(|| effective_cfg.resolved_admin_target())
+            .or_else(|| self.read_recorded_barod_admin_target());
+        effective_cfg.baro_admin_target.clone_from(&effective_admin);
 
         let mut child = spawn_pair_helper_command(bin, &effective_cfg)?;
         let pid = child.id();
@@ -1479,14 +1408,11 @@ impl PairHelperClient {
                     "helper startup cancelled",
                 )));
             }
-            if connect_existing_uds(&self.config.socket_path).is_ok() {
+            if connect_existing_control(&self.config.socket_path).is_ok() {
                 let _ = self.save_helper_runtime(&HelperRuntimeMeta {
                     pid,
                     target: effective_cfg.baro_tcp_target.clone(),
-                    admin_socket: effective_cfg
-                        .baro_admin_socket
-                        .as_deref()
-                        .map(|p| p.to_string_lossy().into_owned()),
+                    admin_target: effective_admin,
                     relay_url: effective_cfg.relay_url.clone(),
                 });
                 reap_child_in_background(child);
@@ -1508,75 +1434,91 @@ impl PairHelperClient {
         }
     }
 
-    #[cfg(unix)]
     fn barod_target_path(&self) -> PathBuf {
         self.config.state_dir.join("barod_tcp_target")
     }
 
-    #[cfg(unix)]
     fn barod_last_port_path(&self) -> PathBuf {
         self.config.state_dir.join("barod_last_port")
     }
 
-    #[cfg(unix)]
-    fn barod_admin_socket_path(&self) -> PathBuf {
-        self.config.state_dir.join("barod_admin_socket")
+    fn barod_admin_target_path(&self) -> PathBuf {
+        self.config.state_dir.join("barod_admin_target")
     }
 
-    #[cfg(unix)]
     fn helper_runtime_path(&self) -> PathBuf {
         self.config.state_dir.join("helper_runtime.json")
     }
 
-    #[cfg(unix)]
     fn load_helper_runtime(&self) -> Option<HelperRuntimeMeta> {
         let bytes = read_verified_regular_file(&self.helper_runtime_path(), true, 4_096).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
-    #[cfg(unix)]
     fn save_helper_runtime(&self, meta: &HelperRuntimeMeta) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(meta)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         write_private_0600(&self.helper_runtime_path(), &bytes)
     }
 
-    #[cfg(unix)]
     fn stop_verified_helper_under_lock(&self) -> bool {
-        let Some(runtime) = self.load_helper_runtime() else {
-            return false;
-        };
-        if !pid_matches_helper_socket(runtime.pid, &self.config.socket_path) {
-            return false;
-        }
-        send_sigint_to_pid(runtime.pid);
-        let deadline = Instant::now() + HELPER_START_TIMEOUT;
-        while Instant::now() < deadline {
-            if !pid_matches_helper_socket(runtime.pid, &self.config.socket_path)
-                && connect_existing_uds(&self.config.socket_path).is_err()
-            {
-                let _ = fs::remove_file(&self.config.socket_path);
-                let _ = fs::remove_file(self.helper_runtime_path());
-                return true;
+        let shutdown_sent = self
+            .call_rpc::<Value>(
+                "helper.shutdown",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+            )
+            .is_ok();
+        if shutdown_sent {
+            let deadline = Instant::now() + HELPER_START_TIMEOUT;
+            while Instant::now() < deadline {
+                // `pair-net-helper` removes its own socket/descriptor only after shutting down its endpoint.
+                if !self.config.socket_path.exists() {
+                    let _ = fs::remove_file(self.helper_runtime_path());
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
-        false
+        #[cfg(unix)]
+        {
+            let Some(runtime) = self.load_helper_runtime() else {
+                return false;
+            };
+            if !pid_matches_helper_socket(runtime.pid, &self.config.socket_path) {
+                return false;
+            }
+            send_sigint_to_pid(runtime.pid);
+            let deadline = Instant::now() + HELPER_START_TIMEOUT;
+            while Instant::now() < deadline {
+                if !pid_matches_helper_socket(runtime.pid, &self.config.socket_path)
+                    && connect_existing_control(&self.config.socket_path).is_err()
+                {
+                    let _ = fs::remove_file(&self.config.socket_path);
+                    let _ = fs::remove_file(self.helper_runtime_path());
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
-    #[cfg(unix)]
     fn read_recorded_barod_tcp_target(&self) -> Option<String> {
         read_loopback_addr_file(&self.barod_target_path()).map(|addr| addr.to_string())
     }
 
-    #[cfg(unix)]
     fn call_rpc<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<T, PairHelperError> {
-        let mut stream = connect_existing_uds(&self.config.socket_path).map_err(|err| {
+        let mut conn = connect_existing_control(&self.config.socket_path).map_err(|err| {
             if self.config.helper_bin.is_none() {
                 PairHelperError::NotSupported(String::from(
                     "baro-net-pair helper is not installed or not running",
@@ -1585,10 +1527,16 @@ impl PairHelperClient {
                 PairHelperError::Transport(format!("helper control socket unavailable: {err}"))
             }
         })?;
-        send_rpc_on_stream(&mut stream, method, params, timeout, None)
+        send_rpc_on_stream(
+            &mut conn.stream,
+            conn.auth_token.as_deref(),
+            method,
+            params,
+            timeout,
+            None,
+        )
     }
 
-    #[cfg(unix)]
     fn assemble_live_status(
         &self,
         policy: &PolicyEvaluation,
@@ -1683,7 +1631,6 @@ impl PairHelperClient {
         }
     }
 
-    #[cfg(unix)]
     fn load_local_grants(&self, active_filter: Option<&[EndpointIdHex]>) -> Vec<PeerGrant> {
         let now = now_unix_secs();
         let mut by_peer: BTreeMap<EndpointIdHex, PeerGrant> = BTreeMap::new();
@@ -1736,13 +1683,12 @@ impl PairHelperClient {
 }
 
 /// Connects to a `pair://<endpoint_id>` endpoint via [`PairHelperClient::dial_baro_stream_cancellable`].
-#[cfg(unix)]
 pub(crate) fn connect_pair_endpoint(
     endpoint_id: &str,
     relay_url: Option<&str>,
     direct_addrs: &[String],
     shutdown: Option<&AtomicBool>,
-) -> io::Result<UnixStream> {
+) -> io::Result<PairTransportStream> {
     let eid = EndpointIdHex::new(endpoint_id)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let client = PairHelperClient::from_env();
@@ -1751,17 +1697,6 @@ pub(crate) fn connect_pair_endpoint(
         .map_err(pair_error_to_io)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn connect_pair_endpoint_unsupported(endpoint_id: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "pair://{endpoint_id} requires baro-net-pair local UDS helper (unavailable on this platform)"
-        ),
-    )
-}
-
-#[cfg(unix)]
 fn pair_error_to_io(err: PairHelperError) -> io::Error {
     match err {
         PairHelperError::NotSupported(msg) => io::Error::new(io::ErrorKind::Unsupported, msg),
@@ -1788,15 +1723,24 @@ fn resolve_helper_binary() -> Option<PathBuf> {
         }
     }
 
+    let cur = std::env::current_exe().ok()?;
+    resolve_helper_binary_from(&cur, std::env::var_os("PATH").as_deref())
+}
+
+/// Resolves the bundled `baro-net-pair` binary relative to `cur_exe` (including canonicalized
+/// symlink targets and Homebrew-style `../libexec`), then falls back to `path_var`.
+#[must_use]
+pub fn resolve_helper_binary_from(
+    cur_exe: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["baro-net-pair.exe", "pair-net-helper.exe"]
     } else {
         &["baro-net-pair", "pair-net-helper"]
     };
 
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
+    if let Some(dir) = cur_exe.parent() {
         for name in names {
             let sibling = dir.join(name);
             if sibling.is_file() {
@@ -1805,8 +1749,28 @@ fn resolve_helper_binary() -> Option<PathBuf> {
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Ok(canon) = fs::canonicalize(cur_exe)
+        && let Some(canon_dir) = canon.parent()
+    {
+        for name in names {
+            let sibling = canon_dir.join(name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        if let Some(prefix_dir) = canon_dir.parent() {
+            let libexec = prefix_dir.join("libexec");
+            for name in names {
+                let candidate = libexec.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
             for name in names {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
@@ -1816,6 +1780,73 @@ fn resolve_helper_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+struct LocalControlConn {
+    stream: PairTransportStream,
+    auth_token: Option<String>,
+}
+
+#[cfg(unix)]
+fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
+    Ok(LocalControlConn {
+        stream: connect_existing_uds(path)?,
+        auth_token: None,
+    })
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Deserialize)]
+struct ControlDescriptorWire {
+    version: u32,
+    addr: String,
+    token: String,
+    pid: u32,
+}
+
+#[cfg(not(unix))]
+fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
+    let _ = fs::symlink_metadata(path)?;
+    let raw = read_verified_regular_file(path, true, 4_096)
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+    let desc: ControlDescriptorWire = serde_json::from_slice(&raw)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if desc.version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported helper control descriptor version {}",
+                desc.version
+            ),
+        ));
+    }
+    if desc.pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "helper control descriptor pid must be non-zero",
+        ));
+    }
+    let addr: SocketAddr = desc
+        .addr
+        .parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper control descriptor address must be loopback with non-zero port",
+        ));
+    }
+    if desc.token.len() != 64 || !desc.token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "helper control descriptor token must be 64 hex characters",
+        ));
+    }
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
+    Ok(LocalControlConn {
+        stream,
+        auth_token: Some(desc.token),
+    })
 }
 
 #[cfg(unix)]
@@ -1830,7 +1861,6 @@ fn connect_existing_uds(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path)
 }
 
-#[cfg(unix)]
 // REASON(2026-12-23): Process-isolated `baro-net-pair` helper is spawned lazily strictly inside `barod` only when pairing or a `pair://` peer is active.
 #[allow(clippy::disallowed_types)]
 fn spawn_pair_helper_command(
@@ -1838,7 +1868,18 @@ fn spawn_pair_helper_command(
     cfg: &PairHelperConfig,
 ) -> Result<std::process::Child, PairHelperError> {
     let mut cmd = std::process::Command::new(bin);
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    {
+        baro_collectors::windows::prevent_stdio_pipe_inheritance().map_err(|err| {
+            PairHelperError::Transport(format!("prevent stdio pipe inheritance: {err}"))
+        })?;
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+    }
     cmd.arg("--uds-path")
         .arg(&cfg.socket_path)
         .arg("--state-dir")
@@ -1863,10 +1904,9 @@ fn spawn_pair_helper_command(
             "{BARO_PAIR_SERVICE_NAME}=baro_read_telemetry={target}"
         ));
     }
-    if let Some(ref admin_sock) = cfg.baro_admin_socket {
+    if let Some(admin_target) = cfg.resolved_admin_target() {
         cmd.arg("--service").arg(format!(
-            "{BARO_PAIR_ADMIN_SERVICE_NAME}=baro_remote_config=unix:{}",
-            admin_sock.display()
+            "{BARO_PAIR_ADMIN_SERVICE_NAME}=baro_remote_config={admin_target}"
         ));
     }
     cmd.stdin(Stdio::null())
@@ -1876,14 +1916,14 @@ fn spawn_pair_helper_command(
         .map_err(|err| PairHelperError::Transport(format!("spawn {}: {err}", bin.display())))
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct UdsRpcRequest {
     method: String,
     params: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_token: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct UdsRpcResponse {
     ok: bool,
@@ -1894,7 +1934,6 @@ struct UdsRpcResponse {
     error: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct HelperStatusWire {
     endpoint_id: String,
@@ -1912,7 +1951,6 @@ struct HelperStatusWire {
     grants: Option<Vec<HelperGrantWire>>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct HelperPendingInviteWire {
     invite_id: String,
@@ -1926,7 +1964,6 @@ struct HelperPendingInviteWire {
     expires_at_unix: u64,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct OpenPairingWire {
     invite_id: String,
@@ -1941,7 +1978,6 @@ struct OpenPairingWire {
     qr_error: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct JoinWire {
     invite_id: String,
@@ -1957,7 +1993,6 @@ struct JoinWire {
     reason: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct HelperGrantWire {
     peer_eid: String,
@@ -1973,32 +2008,28 @@ struct HelperGrantWire {
     verified_host_id: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct HelperTrustedPeersFile {
     #[serde(default)]
     peers: Vec<HelperGrantWire>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct RevokeWire {
     revoked: bool,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct HelperRuntimeMeta {
     pid: u32,
     #[serde(default)]
     target: Option<String>,
-    #[serde(default)]
-    admin_socket: Option<String>,
+    #[serde(default, alias = "admin_socket")]
+    admin_target: Option<String>,
     #[serde(default)]
     relay_url: Option<String>,
 }
 
-#[cfg(unix)]
 fn write_private_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Ok(existing) = fs::symlink_metadata(path)
         && existing.file_type().is_symlink()
@@ -2010,19 +2041,24 @@ fn write_private_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let seq = PAIR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let res = file
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .and_then(|()| file.write_all(bytes))
-        .and_then(|()| file.sync_all());
+    let mut opts = OpenOptions::new();
+    let _ = opts.write(true).create_new(true);
+    #[cfg(unix)]
+    let _ = opts.mode(0o600);
+    let mut file = opts.open(&tmp)?;
+    let res = {
+        #[cfg(unix)]
+        let perm = file.set_permissions(fs::Permissions::from_mode(0o600));
+        #[cfg(not(unix))]
+        let perm: io::Result<()> = Ok(());
+        perm.and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.sync_all())
+    };
     drop(file);
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp);
@@ -2035,7 +2071,6 @@ fn write_private_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn read_loopback_addr_file(path: &Path) -> Option<SocketAddr> {
     let bytes = read_verified_regular_file(path, true, 128).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?.trim();
@@ -2080,13 +2115,11 @@ fn send_sigint_to_pid(pid: u32) {
         .status();
 }
 
-#[cfg(unix)]
 fn sanitize_optional_label(raw: Option<String>) -> Option<String> {
     raw.map(|s| sanitize_untrusted_display_text(&s, MAX_PEER_LABEL_CHARS))
         .filter(|s| !s.is_empty())
 }
 
-#[cfg(unix)]
 fn canonical_relay_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
@@ -2110,7 +2143,6 @@ fn canonical_relay_url(raw: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
-#[cfg(unix)]
 fn reap_child_in_background(mut child: std::process::Child) {
     let _ = std::thread::Builder::new()
         .name(String::from("barod-pair-reap"))
@@ -2119,9 +2151,9 @@ fn reap_child_in_background(mut child: std::process::Child) {
         });
 }
 
-#[cfg(unix)]
 fn send_rpc_on_stream<T: serde::de::DeserializeOwned>(
-    stream: &mut UnixStream,
+    stream: &mut PairTransportStream,
+    auth_token: Option<&str>,
     method: &str,
     params: Value,
     timeout: Duration,
@@ -2131,6 +2163,7 @@ fn send_rpc_on_stream<T: serde::de::DeserializeOwned>(
     let req = UdsRpcRequest {
         method: method.to_owned(),
         params,
+        auth_token: auth_token.map(ToOwned::to_owned),
     };
     write_json_line(stream, &req)?;
     let resp: UdsRpcResponse = read_json_line_unbuffered(stream, timeout, shutdown)?;
@@ -2147,7 +2180,6 @@ fn send_rpc_on_stream<T: serde::de::DeserializeOwned>(
     })
 }
 
-#[cfg(unix)]
 fn write_json_line<W: io::Write, T: Serialize>(
     writer: &mut W,
     value: &T,
@@ -2161,9 +2193,8 @@ fn write_json_line<W: io::Write, T: Serialize>(
         .map_err(|err| PairHelperError::Transport(format!("write rpc: {err}")))
 }
 
-#[cfg(unix)]
 fn read_json_line_unbuffered<T: serde::de::DeserializeOwned>(
-    stream: &mut UnixStream,
+    stream: &mut PairTransportStream,
     timeout: Duration,
     shutdown: Option<&AtomicBool>,
 ) -> Result<T, PairHelperError> {
@@ -2221,7 +2252,6 @@ fn read_json_line_unbuffered<T: serde::de::DeserializeOwned>(
         .map_err(|err| PairHelperError::Transport(format!("invalid json reply: {err}")))
 }
 
-#[cfg(unix)]
 fn map_helper_error(status: u16, message: String) -> PairHelperError {
     if status == 403 {
         let lower = message.to_ascii_lowercase();
@@ -2237,7 +2267,6 @@ fn map_helper_error(status: u16, message: String) -> PairHelperError {
     }
 }
 
-#[cfg(unix)]
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

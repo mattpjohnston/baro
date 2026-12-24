@@ -32,7 +32,7 @@ xattr -dr com.apple.quarantine /Applications/Baro.app
 
 ### Installer scripts
 
-Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `barod`, and the desktop app):
+Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `barod`, `baro-gui`, and the bundled `baro-net-pair` pairing helper):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh | sh
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh 
 
 Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon.
 
-Windows 11 x64 (verifies SHA-256, installs to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut):
+Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut):
 
 ```powershell
 irm https://raw.githubusercontent.com/mattpjohnston/baro/main/install.ps1 | iex
@@ -132,7 +132,16 @@ Direct `barod --tick-ms` and `--history-frames` arguments override the saved val
 
 All four host commands accept `--json`. The registry listing and add response include the configured endpoints. Treat them as private. Run `baro hosts check lab --json` to see the responding host ID, transport, round-trip time and retained sample count. Omit the label to check all saved hosts. If a probe fails, the command still prints the results and returns exit 1. Invalid arguments return exit 2.
 
-[Alpha 2](PLAN.md#remote-daemon-administration) will let an authorized user configure and restart an already installed remote daemon from the GUI, TUI or CLI. The host owner controls access. Beta 1 adds remote installation and updates. Host lists and lenses are local by default.
+Post-quantum peer pairing (`baro pair`) and remote daemon configuration (`#31`) work across Linux, macOS, and Windows using the bundled `baro-net-pair` helper managed automatically by `barod` (zero outbound connections when idle). Grants default to read-only monitoring; opt into `remote-config` explicitly when pairing to manage a remote daemon:
+
+```sh
+baro pair open --scope remote-config
+baro server status --host lab --json
+baro server config set --host lab --tick-ms 500 --history-frames 900 --json
+baro server restart --host lab --confirm-restart --json
+```
+
+In the desktop app, choose **Manage hosts -> Daemon settings** (or press `c` in the TUI host switcher `h`) and toggle scope with `t` under Pair & access grants. Unauthenticated `tcp://` and `ssh://` endpoints remain read-only and reject remote configuration. Beta 1 adds remote installation and updates. Host lists and lenses are local by default.
 
 ## Planned workflows
 

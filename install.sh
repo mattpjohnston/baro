@@ -101,6 +101,7 @@ mount_point=""
 staged_baro=""
 staged_barod=""
 staged_gui=""
+staged_pair=""
 staged_desktop=""
 staged_icon=""
 staged_app=""
@@ -110,7 +111,7 @@ cleanup() {
   if [ -n "${mount_point:-}" ] && [ -d "$mount_point" ]; then
     hdiutil detach "$mount_point" >/dev/null 2>&1 || hdiutil detach -force "$mount_point" >/dev/null 2>&1 || true
   fi
-  for tmp_item in "$staged_baro" "$staged_barod" "$staged_gui" "$staged_desktop" "$staged_icon"; do
+  for tmp_item in "$staged_baro" "$staged_barod" "$staged_gui" "$staged_pair" "$staged_desktop" "$staged_icon"; do
     if [ -n "$tmp_item" ] && [ -e "$tmp_item" ]; then
       rm -f "$tmp_item" || true
     fi
@@ -209,7 +210,8 @@ if [ "$os" = "Linux" ]; then
     pkg_dir="$extract_dir"
   fi
 
-  # Validate all three binaries before modifying INSTALL_DIR.
+  # Validate core binaries before modifying INSTALL_DIR; bundle baro-net-pair when present
+  # (releases prior to v0.1.0-alpha.8 shipped only baro, barod, and baro-gui).
   for bin in baro barod baro-gui; do
     src="${pkg_dir}/${bin}"
     if [ -L "$src" ] || [ ! -f "$src" ]; then
@@ -217,18 +219,32 @@ if [ "$os" = "Linux" ]; then
       exit 1
     fi
   done
+  has_pair_helper=0
+  if [ -e "${pkg_dir}/baro-net-pair" ] || [ -L "${pkg_dir}/baro-net-pair" ]; then
+    if [ -L "${pkg_dir}/baro-net-pair" ] || [ ! -f "${pkg_dir}/baro-net-pair" ]; then
+      printf "error: extracted archive contains invalid 'baro-net-pair' entry\n" >&2
+      exit 1
+    fi
+    has_pair_helper=1
+  fi
 
   staged_baro="$(mktemp "${INSTALL_DIR}/.baro.tmp.XXXXXX")"
   staged_barod="$(mktemp "${INSTALL_DIR}/.barod.tmp.XXXXXX")"
   staged_gui="$(mktemp "${INSTALL_DIR}/.baro-gui.tmp.XXXXXX")"
-
   cp "${pkg_dir}/baro" "$staged_baro" && chmod 755 "$staged_baro"
   cp "${pkg_dir}/barod" "$staged_barod" && chmod 755 "$staged_barod"
   cp "${pkg_dir}/baro-gui" "$staged_gui" && chmod 755 "$staged_gui"
+  if [ "$has_pair_helper" -eq 1 ]; then
+    staged_pair="$(mktemp "${INSTALL_DIR}/.baro-net-pair.tmp.XXXXXX")"
+    cp "${pkg_dir}/baro-net-pair" "$staged_pair" && chmod 755 "$staged_pair"
+  fi
 
   mv -f "$staged_baro" "${INSTALL_DIR}/baro" && staged_baro=""
   mv -f "$staged_barod" "${INSTALL_DIR}/barod" && staged_barod=""
   mv -f "$staged_gui" "${INSTALL_DIR}/baro-gui" && staged_gui=""
+  if [ "$has_pair_helper" -eq 1 ]; then
+    mv -f "$staged_pair" "${INSTALL_DIR}/baro-net-pair" && staged_pair=""
+  fi
 
   if [ "$INSTALL_DESKTOP" -eq 1 ]; then
     data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
@@ -251,7 +267,11 @@ if [ "$os" = "Linux" ]; then
   fi
 
   installed_ver="$("${INSTALL_DIR}/baro" --version)"
-  printf 'Installed %s (baro, barod, baro-gui) to %s\n' "$installed_ver" "$INSTALL_DIR"
+  if [ "$has_pair_helper" -eq 1 ]; then
+    printf 'Installed %s (baro, barod, baro-gui, baro-net-pair) to %s\n' "$installed_ver" "$INSTALL_DIR"
+  else
+    printf 'Installed %s (baro, barod, baro-gui) to %s\n' "$installed_ver" "$INSTALL_DIR"
+  fi
 else
   mount_point="${tmpdir}/mount"
   mkdir -p "$mount_point"
@@ -259,6 +279,12 @@ else
   if [ -L "${mount_point}/Baro.app" ] || [ ! -d "${mount_point}/Baro.app" ]; then
     printf 'error: Baro.app directory not found in disk image\n' >&2
     exit 1
+  fi
+  if [ -e "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
+    if [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ ! -f "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
+      printf 'error: Baro.app contains invalid baro-net-pair entry\n' >&2
+      exit 1
+    fi
   fi
 
   if [ -d "/Applications" ] && [ -w "/Applications" ]; then
