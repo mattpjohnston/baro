@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
-use baro_core::hosts::{HostRegistry, PeerStatus, PeerSummary};
+use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::markers::TaskMarkerStore;
 use baro_core::pairing::StaleGapMarker;
@@ -25,7 +25,10 @@ use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerSta
 use crate::lens_manager::{
     LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
 };
-use crate::settings::{DaemonSettingsEditor, SettingsCommand, SettingsEvent, SettingsKeyOutcome};
+use crate::settings::{
+    DaemonSettingsEditor, SettingsCommand, SettingsEvent, SettingsKeyOutcome, SettingsRequest,
+    SettingsResponse, SettingsTarget,
+};
 use crate::theme::{ThemeKind, ThemePalette};
 
 /// Outcome of handling a keyboard event in the TUI loop.
@@ -101,6 +104,7 @@ pub enum ComparisonState {
 #[derive(Debug)]
 struct PeerSlot {
     label: HostId,
+    endpoints: Vec<Endpoint>,
     lens: usize,
     status: PeerStatus,
     source_kind: Option<ReplaySourceKind>,
@@ -126,6 +130,7 @@ impl PeerSlot {
     fn new(label: HostId, status: PeerStatus, cap: NonZeroUsize) -> Self {
         Self {
             label,
+            endpoints: Vec::new(),
             lens: 0,
             status,
             source_kind: None,
@@ -333,14 +338,93 @@ impl AppState {
         self
     }
 
+    /// Attaches resolved endpoints for each peer slot so remote daemon settings reuse live routes.
+    #[must_use]
+    pub fn with_peer_endpoints(mut self, endpoints: Vec<Vec<Endpoint>>) -> Self {
+        for (slot, eps) in self.peers.iter_mut().zip(endpoints) {
+            slot.endpoints = eps;
+        }
+        self
+    }
+
+    /// Resolves the locked [`SettingsTarget`] for the peer slot at `idx`.
+    #[must_use]
+    pub fn settings_target_for_peer(&self, idx: usize) -> SettingsTarget {
+        let Some(slot) = self.peers.get(idx) else {
+            return SettingsTarget::Local;
+        };
+        if matches!(
+            slot.status,
+            PeerStatus::Local | PeerStatus::LocalFallback { .. }
+        ) {
+            return SettingsTarget::Local;
+        }
+        let endpoints: &[Endpoint] = if slot.endpoints.is_empty() {
+            self.host_manager
+                .registry
+                .get(slot.label.as_str())
+                .map_or(&[], |entry| entry.endpoints.as_slice())
+        } else {
+            slot.endpoints.as_slice()
+        };
+        if endpoints.is_empty() {
+            if self.settings.demo_mode {
+                return SettingsTarget::UnsupportedRemote {
+                    label: slot.label.as_str().to_owned(),
+                    transport: String::from("demo"),
+                    reason: String::from(
+                        "Demo peer is simulated; remote daemon configuration is unavailable.",
+                    ),
+                };
+            }
+            return SettingsTarget::UnsupportedRemote {
+                label: slot.label.as_str().to_owned(),
+                transport: String::from("unknown"),
+                reason: String::from("No authenticated pair:// route is configured for this host."),
+            };
+        }
+        match barod::remote_config::resolve_remote_target_from_endpoints(
+            slot.label.as_str(),
+            endpoints,
+        ) {
+            Ok(target) => SettingsTarget::remote(target),
+            Err(err) => {
+                let transport = endpoints.first().map_or_else(
+                    || String::from("unknown"),
+                    |ep| match ep {
+                        Endpoint::Tcp { .. } => String::from("tcp://"),
+                        Endpoint::Ssh { .. } => String::from("ssh://"),
+                        Endpoint::Unix(_) => String::from("unix://"),
+                        Endpoint::Pair { .. } => String::from("pair://"),
+                    },
+                );
+                SettingsTarget::UnsupportedRemote {
+                    label: slot.label.as_str().to_owned(),
+                    transport,
+                    reason: err.to_string(),
+                }
+            }
+        }
+    }
+
     /// Takes the next non-blocking settings command requested by the editor, if any.
     pub fn take_settings_command(&mut self) -> Option<SettingsCommand> {
         self.settings.take_command()
     }
 
+    /// Takes the next generation-stamped settings request for the background worker.
+    pub fn take_settings_request(&mut self) -> Option<SettingsRequest> {
+        self.settings.take_request()
+    }
+
     /// Applies one background settings worker event back into the editor state.
     pub fn apply_settings_event(&mut self, event: SettingsEvent) {
         self.settings.apply_event(event);
+    }
+
+    /// Applies one generation-stamped settings worker response, dropping stale events.
+    pub fn apply_settings_response(&mut self, response: SettingsResponse) {
+        self.settings.apply_response(response);
     }
 
     /// Seeds the saved host registry displayed inside the Host Manager.
@@ -1440,7 +1524,8 @@ impl AppState {
         match code {
             KeyCode::Char('q') => return LoopAction::Quit,
             KeyCode::Char(',') => {
-                self.settings.open();
+                let target = self.settings_target_for_peer(self.active_host);
+                self.settings.open_for_target(target);
                 self.input_mode = InputMode::Settings;
                 return LoopAction::Redraw;
             }
@@ -1649,6 +1734,12 @@ impl AppState {
                 let target = self.host_picker_idx;
                 self.input_mode = InputMode::Normal;
                 self.switch_host(target);
+                LoopAction::Redraw
+            }
+            KeyCode::Char('c' | 'C') if plain_mod && is_press => {
+                let target = self.settings_target_for_peer(self.host_picker_idx);
+                self.settings.open_for_target(target);
+                self.input_mode = InputMode::Settings;
                 LoopAction::Redraw
             }
             KeyCode::Char('m') if plain_mod && is_press => {

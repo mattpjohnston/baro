@@ -42,6 +42,9 @@ use crate::server::default_socket_path;
 /// Logical service name registered on `baro-net-pair` for framed `barod` telemetry tunneling.
 pub const BARO_PAIR_SERVICE_NAME: &str = "baro-telemetry";
 
+/// Logical service name registered on `baro-net-pair` for `BaroRemoteConfig` administration.
+pub const BARO_PAIR_ADMIN_SERVICE_NAME: &str = "baro-admin";
+
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 #[cfg(unix)]
 const MAX_GRANT_META_BYTES: u64 = 1024 * 1024;
@@ -233,6 +236,7 @@ pub struct PairHelperConfig {
     pub relay_ca_cert_der: Option<PathBuf>,
     pub relay_only: bool,
     pub baro_tcp_target: Option<String>,
+    pub baro_admin_socket: Option<PathBuf>,
     pub direct_addrs: Vec<String>,
 }
 
@@ -265,6 +269,9 @@ impl PairHelperConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let baro_admin_socket = std::env::var_os("BARO_PAIR_BARO_ADMIN_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let direct_addrs = std::env::var("BARO_PAIR_DIRECT_ADDRS").map_or_default(|raw| {
             raw.split(',')
                 .map(str::trim)
@@ -283,6 +290,7 @@ impl PairHelperConfig {
             relay_ca_cert_der,
             relay_only,
             baro_tcp_target,
+            baro_admin_socket,
             direct_addrs,
         }
     }
@@ -655,9 +663,48 @@ impl PairHelperClient {
         }
     }
 
-    /// Reconciles any already-running `baro-net-pair` helper against `new_target` (restarting the
-    /// verified helper under `helper_spawn.lock` if it was launched before `barod` or on a stale
-    /// port) and starts the helper when idle ONLY if active persisted grants exist.
+    /// Records the running `barod` daemon's `baro-admin` Unix socket path in `0600` metadata.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `admin_sock` is not absolute or the file cannot be written.
+    #[cfg(unix)]
+    pub fn record_barod_admin_socket(&self, admin_sock: &Path) -> io::Result<()> {
+        if !admin_sock.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "barod admin socket path must be absolute",
+            ));
+        }
+        let payload = format!("{}\n", admin_sock.display());
+        write_private_0600(&self.barod_admin_socket_path(), payload.as_bytes())
+    }
+
+    /// Removes the recorded `barod` admin socket path if it still matches `admin_sock`.
+    #[cfg(unix)]
+    pub fn clear_barod_admin_socket(&self, admin_sock: &Path) {
+        if self
+            .read_recorded_barod_admin_socket()
+            .is_some_and(|saved| saved == admin_sock)
+        {
+            let _ = fs::remove_file(self.barod_admin_socket_path());
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_recorded_barod_admin_socket(&self) -> Option<PathBuf> {
+        let bytes =
+            read_verified_regular_file(&self.barod_admin_socket_path(), true, 4_096).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(text);
+        path.is_absolute().then_some(path)
+    }
+
+    /// Reconciles any already-running `baro-net-pair` helper against `new_target` (and optional
+    /// `admin_socket`). Prefers live UDS `service.retarget` so active PQ endpoints stay up across
+    /// `barod` self-restarts; falls back to verified helper restart when `service.retarget` fails.
     ///
     /// # Errors
     /// Returns [`PairHelperError`] if reconciliation or startup fails.
@@ -666,34 +713,94 @@ impl PairHelperClient {
         &self,
         new_target: SocketAddr,
     ) -> Result<bool, PairHelperError> {
+        self.reconcile_helper_for_targets(new_target, self.config.baro_admin_socket.as_deref())
+    }
+
+    /// Reconciles `baro-telemetry` and `baro-admin` service registrations on `baro-net-pair`.
+    ///
+    /// # Errors
+    /// Returns [`PairHelperError`] if reconciliation or startup fails.
+    #[cfg(unix)]
+    pub fn reconcile_helper_for_targets(
+        &self,
+        new_target: SocketAddr,
+        admin_socket: Option<&Path>,
+    ) -> Result<bool, PairHelperError> {
         let policy = self.evaluate_policy();
         if !policy.effective.remote_pairing_enabled || self.config.helper_bin.is_none() {
             return Ok(false);
         }
         let target_str = new_target.to_string();
+        let admin_str = admin_socket.map(Path::to_path_buf);
+        let admin_lossy = admin_str
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned());
         let _lock = self.acquire_helper_lock()?;
         if connect_existing_uds(&self.config.socket_path).is_ok() {
             let prev_runtime = self.load_helper_runtime();
-            let needs_restart = prev_runtime
-                .as_ref()
-                .is_some_and(|rt| rt.target.as_deref() != Some(target_str.as_str()));
-            if !needs_restart {
+            let retarget_ok = self
+                .retarget_service(BARO_PAIR_SERVICE_NAME, &target_str, "baro_read_telemetry")
+                .is_ok()
+                && match admin_str.as_deref() {
+                    Some(sock) => self
+                        .retarget_service(
+                            BARO_PAIR_ADMIN_SERVICE_NAME,
+                            &format!("unix:{}", sock.display()),
+                            "baro_remote_config",
+                        )
+                        .is_ok(),
+                    None => true,
+                };
+            if retarget_ok {
+                if let Some(mut rt) = prev_runtime {
+                    rt.target = Some(target_str);
+                    rt.admin_socket = admin_lossy;
+                    let _ = self.save_helper_runtime(&rt);
+                }
                 return Ok(true);
             }
-            let prev_relay = prev_runtime
-                .and_then(|rt| rt.relay_url)
+            let Some(prev_rt) = prev_runtime else {
+                return Err(PairHelperError::Transport(String::from(
+                    "running baro-net-pair rejected service.retarget and helper_runtime.json is unavailable",
+                )));
+            };
+            let prev_relay = prev_rt
+                .relay_url
                 .filter(|u| policy.effective.allows_relay_url(u));
             if !self.stop_verified_helper_under_lock() {
-                return Ok(false);
+                return Err(PairHelperError::Transport(String::from(
+                    "running baro-net-pair rejected service.retarget and could not be stopped for restart",
+                )));
             }
-            self.spawn_helper_under_lock(prev_relay.as_deref(), Some(&target_str), None)?;
+            self.spawn_helper_under_lock(
+                prev_relay.as_deref(),
+                Some(&target_str),
+                admin_str.as_deref(),
+                None,
+            )?;
             return Ok(true);
         }
         if !self.has_active_persisted_grants() {
             return Ok(false);
         }
-        self.spawn_helper_under_lock(None, Some(&target_str), None)?;
+        self.spawn_helper_under_lock(None, Some(&target_str), admin_str.as_deref(), None)?;
         Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn retarget_service(
+        &self,
+        name: &str,
+        target: &str,
+        required_capability: &str,
+    ) -> Result<(), PairHelperError> {
+        let params = serde_json::json!({
+            "name": name,
+            "target": target,
+            "required_capability": required_capability,
+        });
+        let _: Value = self.call_rpc("service.retarget", params, HELPER_RPC_TIMEOUT)?;
+        Ok(())
     }
 
     /// Lazily starts `baro-net-pair` at `barod` boot ONLY when policy allows pairing AND at least
@@ -733,11 +840,6 @@ impl PairHelperClient {
         if req.ttl_secs < 10 || req.ttl_secs > 3_600 {
             return Err(PairHelperError::InvalidArgument(String::from(
                 "pairing TTL must be between 10 and 3600 seconds",
-            )));
-        }
-        if req.scope != AccessScope::MonitoringReadOnly {
-            return Err(PairHelperError::NotSupported(String::from(
-                "remote_config scope is not yet supported by baro-net-pair; use monitoring-read-only (baro_read_only)",
             )));
         }
         let policy = self.enforce_policy_enabled()?;
@@ -998,7 +1100,7 @@ impl PairHelperClient {
                 return Ok(false);
             }
             let _lock = self.acquire_helper_lock()?;
-            self.spawn_helper_under_lock(None, None, None)?;
+            self.spawn_helper_under_lock(None, None, None, None)?;
             let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
             Ok(resp.revoked)
         }
@@ -1061,6 +1163,26 @@ impl PairHelperClient {
         self.dial_baro_stream_cancellable(peer_id, relay_url, direct_addrs, None)
     }
 
+    /// Opens a raw bidirectional stream spliced to the remote peer's `baro-admin` service via `dial`.
+    ///
+    /// # Errors
+    /// Returns [`PairHelperError`] when policy disables pairing/relay, helper is absent, access is denied, or dialing fails.
+    #[cfg(unix)]
+    pub fn dial_baro_admin_stream(
+        &self,
+        peer_id: &EndpointIdHex,
+        relay_url: Option<&str>,
+        direct_addrs: &[String],
+    ) -> Result<UnixStream, PairHelperError> {
+        self.dial_named_service_stream(
+            BARO_PAIR_ADMIN_SERVICE_NAME,
+            peer_id,
+            relay_url,
+            direct_addrs,
+            None,
+        )
+    }
+
     /// Opens a raw bidirectional stream spliced to `baro-telemetry`, aborting promptly if `shutdown` triggers.
     ///
     /// # Errors
@@ -1068,6 +1190,24 @@ impl PairHelperClient {
     #[cfg(unix)]
     pub fn dial_baro_stream_cancellable(
         &self,
+        peer_id: &EndpointIdHex,
+        relay_url: Option<&str>,
+        direct_addrs: &[String],
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<UnixStream, PairHelperError> {
+        self.dial_named_service_stream(
+            BARO_PAIR_SERVICE_NAME,
+            peer_id,
+            relay_url,
+            direct_addrs,
+            shutdown,
+        )
+    }
+
+    #[cfg(unix)]
+    fn dial_named_service_stream(
+        &self,
+        service_name: &str,
         peer_id: &EndpointIdHex,
         relay_url: Option<&str>,
         direct_addrs: &[String],
@@ -1122,7 +1262,7 @@ impl PairHelperClient {
             method: String::from("dial"),
             params: serde_json::json!({
                 "peer_eid": peer_id.as_str(),
-                "service": BARO_PAIR_SERVICE_NAME,
+                "service": service_name,
                 "direct_addrs": addrs,
             }),
         };
@@ -1249,10 +1389,25 @@ impl PairHelperClient {
             .baro_tcp_target
             .clone()
             .or_else(|| self.read_recorded_barod_tcp_target());
-        let needs_target_reconcile = desired_target.as_deref().is_some_and(|wanted| {
-            self.load_helper_runtime()
-                .is_some_and(|rt| rt.target.as_deref() != Some(wanted))
-        });
+        let desired_admin = self
+            .config
+            .baro_admin_socket
+            .clone()
+            .or_else(|| self.read_recorded_barod_admin_socket());
+        let desired_admin_str = desired_admin
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let runtime_stale = |rt: &HelperRuntimeMeta| {
+            desired_target
+                .as_deref()
+                .is_some_and(|wanted| rt.target.as_deref() != Some(wanted))
+                || desired_admin_str
+                    .as_deref()
+                    .is_some_and(|wanted| rt.admin_socket.as_deref() != Some(wanted))
+        };
+        let needs_target_reconcile = self
+            .load_helper_runtime()
+            .is_some_and(|rt| runtime_stale(&rt));
         if connect_existing_uds(&self.config.socket_path).is_ok() && !needs_target_reconcile {
             return Ok(());
         }
@@ -1260,11 +1415,7 @@ impl PairHelperClient {
         let mut preserved_relay: Option<String> = None;
         if connect_existing_uds(&self.config.socket_path).is_ok() {
             let prev_runtime = self.load_helper_runtime();
-            let stale_target = desired_target.as_deref().is_some_and(|wanted| {
-                prev_runtime
-                    .as_ref()
-                    .is_some_and(|rt| rt.target.as_deref() != Some(wanted))
-            });
+            let stale_target = prev_runtime.as_ref().is_some_and(runtime_stale);
             if !stale_target {
                 return Ok(());
             }
@@ -1276,7 +1427,12 @@ impl PairHelperClient {
             }
         }
         let effective_relay = relay_override.or(preserved_relay.as_deref());
-        self.spawn_helper_under_lock(effective_relay, desired_target.as_deref(), shutdown)
+        self.spawn_helper_under_lock(
+            effective_relay,
+            desired_target.as_deref(),
+            desired_admin.as_deref(),
+            shutdown,
+        )
     }
 
     #[cfg(unix)]
@@ -1284,6 +1440,7 @@ impl PairHelperClient {
         &self,
         relay_override: Option<&str>,
         target_override: Option<&str>,
+        admin_override: Option<&Path>,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), PairHelperError> {
         if connect_existing_uds(&self.config.socket_path).is_ok() {
@@ -1305,6 +1462,11 @@ impl PairHelperClient {
         } else if effective_cfg.baro_tcp_target.is_none() {
             effective_cfg.baro_tcp_target = self.read_recorded_barod_tcp_target();
         }
+        if let Some(admin_sock) = admin_override {
+            effective_cfg.baro_admin_socket = Some(admin_sock.to_path_buf());
+        } else if effective_cfg.baro_admin_socket.is_none() {
+            effective_cfg.baro_admin_socket = self.read_recorded_barod_admin_socket();
+        }
 
         let mut child = spawn_pair_helper_command(bin, &effective_cfg)?;
         let pid = child.id();
@@ -1321,6 +1483,10 @@ impl PairHelperClient {
                 let _ = self.save_helper_runtime(&HelperRuntimeMeta {
                     pid,
                     target: effective_cfg.baro_tcp_target.clone(),
+                    admin_socket: effective_cfg
+                        .baro_admin_socket
+                        .as_deref()
+                        .map(|p| p.to_string_lossy().into_owned()),
                     relay_url: effective_cfg.relay_url.clone(),
                 });
                 reap_child_in_background(child);
@@ -1350,6 +1516,11 @@ impl PairHelperClient {
     #[cfg(unix)]
     fn barod_last_port_path(&self) -> PathBuf {
         self.config.state_dir.join("barod_last_port")
+    }
+
+    #[cfg(unix)]
+    fn barod_admin_socket_path(&self) -> PathBuf {
+        self.config.state_dir.join("barod_admin_socket")
     }
 
     #[cfg(unix)]
@@ -1692,6 +1863,12 @@ fn spawn_pair_helper_command(
             "{BARO_PAIR_SERVICE_NAME}=baro_read_telemetry={target}"
         ));
     }
+    if let Some(ref admin_sock) = cfg.baro_admin_socket {
+        cmd.arg("--service").arg(format!(
+            "{BARO_PAIR_ADMIN_SERVICE_NAME}=baro_remote_config=unix:{}",
+            admin_sock.display()
+        ));
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1815,6 +1992,8 @@ struct HelperRuntimeMeta {
     pid: u32,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
+    admin_socket: Option<String>,
     #[serde(default)]
     relay_url: Option<String>,
 }

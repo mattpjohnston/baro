@@ -42,7 +42,10 @@ use baro_tui::pair_cli::{
 use baro_tui::report_cli::{
     ReportExportArgs, ReportMarkerArgs, run_report_export, run_report_inspect, run_report_marker,
 };
-use baro_tui::settings::{ActiveDaemonState, SettingsCommand, SettingsEvent};
+use baro_tui::settings::{
+    ActiveDaemonState, RemoteSettingsMeta, SettingsCommand, SettingsEvent, SettingsRequest,
+    SettingsResponse, SettingsTarget,
+};
 use baro_tui::theme::{ThemeKind, ThemePalette, load_ghostty_theme_file};
 use baro_tui::ui;
 use barod::client::{
@@ -52,8 +55,40 @@ use barod::client::{
 };
 use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
 use barod::preferences::{HostEdit, edit_hosts, save_host, save_lens};
+use barod::remote_config::{
+    RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, reset_remote,
+    resolve_remote_target, restart_remote, save_remote,
+};
 use barod::server::{default_socket_path, default_tcp_addr};
 use barod::settings as daemon_settings;
+
+#[derive(Debug)]
+struct CliExitError {
+    exit_code: u8,
+    message: String,
+}
+
+impl std::fmt::Display for CliExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
+
+fn cli_usage_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(CliExitError {
+        exit_code: 2,
+        message: msg.into(),
+    })
+}
+
+fn cli_runtime_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(CliExitError {
+        exit_code: 1,
+        message: msg.into(),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum CliScenario {
@@ -451,25 +486,37 @@ enum ServerAction {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Probe the local `barod` daemon status.
+    /// Probe the local or paired remote `barod` daemon status.
     Status {
-        #[arg(long, conflicts_with = "tcp")]
+        #[arg(long, conflicts_with_all = ["tcp", "host"])]
         socket: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "host")]
         tcp: Option<String>,
+        /// Target paired host label or `pair://` endpoint URI.
+        #[arg(long)]
+        host: Option<String>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Stop the local `barod` daemon.
     Stop {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Inspect, change, or reset persistent local `barod` settings.
+    /// Inspect, change, or reset persistent local or paired remote `barod` settings.
     Config {
         #[command(subcommand)]
         action: ServerConfigAction,
     },
-    /// Explicitly restart the local `barod` daemon to apply saved settings (clears buffered history).
+    /// Explicitly restart a local or paired remote `barod` daemon to apply saved settings (clears buffered history).
     Restart {
+        /// Target paired host label or `pair://` endpoint URI.
+        #[arg(long)]
+        host: Option<String>,
+        /// Required explicit confirmation when restarting a remote host (discards buffered history).
+        #[arg(long)]
+        confirm_restart: bool,
         /// Print structured JSON output to stdout.
         #[arg(long)]
         json: bool,
@@ -478,13 +525,16 @@ enum ServerAction {
 
 #[derive(Debug, Subcommand)]
 enum ServerConfigAction {
-    /// Show saved and active local `barod` settings.
+    /// Show saved and active local or paired remote `barod` settings.
     Show {
+        /// Target paired host label or `pair://` endpoint URI.
+        #[arg(long)]
+        host: Option<String>,
         /// Print structured JSON output to stdout.
         #[arg(long)]
         json: bool,
     },
-    /// Save persistent local `barod` settings without restarting the daemon.
+    /// Save persistent local or paired remote `barod` settings without restarting the daemon.
     #[command(group(
         ArgGroup::new("settings_update")
             .required(true)
@@ -492,6 +542,9 @@ enum ServerConfigAction {
             .args(["tick_ms", "history_frames"])
     ))]
     Set {
+        /// Target paired host label or `pair://` endpoint URI.
+        #[arg(long)]
+        host: Option<String>,
         /// Sampling interval in milliseconds (minimum 50).
         #[arg(long)]
         tick_ms: Option<u64>,
@@ -502,8 +555,11 @@ enum ServerConfigAction {
         #[arg(long)]
         json: bool,
     },
-    /// Reset persistent local `barod` settings to defaults without restarting the daemon.
+    /// Reset persistent local or paired remote `barod` settings to defaults without restarting the daemon.
     Reset {
+        /// Target paired host label or `pair://` endpoint URI.
+        #[arg(long)]
+        host: Option<String>,
         /// Print structured JSON output to stdout.
         #[arg(long)]
         json: bool,
@@ -536,6 +592,9 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr(), "baro: {err}");
             if let Some(pair_err) = err.downcast_ref::<PairCliError>() {
                 return ExitCode::from(pair_err.exit_code);
+            }
+            if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
+                return ExitCode::from(cli_err.exit_code);
             }
             ExitCode::FAILURE
         }
@@ -895,7 +954,19 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             )?;
             Ok(())
         }
-        ServerAction::Status { socket, tcp } => {
+        ServerAction::Status {
+            socket,
+            tcp,
+            host,
+            json,
+        } => {
+            if let Some(target_spec) = host {
+                let target = resolve_cli_remote_target(target_spec)?;
+                let client = PairHelperClient::from_env();
+                let inspected = inspect_remote(&client, &target)
+                    .map_err(|err| cli_runtime_err(err.to_string()))?;
+                return emit_remote_config_report(&mut out, &target, &inspected, *json);
+            }
             let endpoint = if let Some(raw_tcp) = tcp {
                 let normalized = if raw_tcp.contains("://") {
                     raw_tcp.clone()
@@ -911,15 +982,30 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
                 Endpoint::parse(&format!("tcp://{}", default_tcp_addr()))?
             };
             let probe = probe_endpoints(&[endpoint])?;
-            writeln!(
-                out,
-                "barod running: host={} transport={} rtt={}ms history={}/{}",
-                probe.host_id.as_str(),
-                probe.transport,
-                probe.rtt_ms,
-                probe.history_len,
-                probe.history_capacity
-            )?;
+            if *json {
+                let payload = serde_json::json!({
+                    "target": "local",
+                    "host_id": probe.host_id.as_str(),
+                    "transport": probe.transport,
+                    "rtt_ms": probe.rtt_ms,
+                    "tick_ms": probe.tick_ms,
+                    "history_len": probe.history_len,
+                    "history_capacity": probe.history_capacity,
+                    "daemon_running": true,
+                });
+                serde_json::to_writer_pretty(&mut out, &payload)?;
+                writeln!(out)?;
+            } else {
+                writeln!(
+                    out,
+                    "barod running: host={} transport={} rtt={}ms history={}/{}",
+                    probe.host_id.as_str(),
+                    probe.transport,
+                    probe.rtt_ms,
+                    probe.history_len,
+                    probe.history_capacity
+                )?;
+            }
             Ok(())
         }
         ServerAction::Stop { socket } => {
@@ -930,8 +1016,138 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             Ok(())
         }
         ServerAction::Config { action } => handle_server_config_cmd(action, &mut out),
-        ServerAction::Restart { json } => handle_server_restart_cmd(*json, &mut out),
+        ServerAction::Restart {
+            host,
+            confirm_restart,
+            json,
+        } => handle_server_restart_cmd(host.as_deref(), *confirm_restart, *json, &mut out),
     }
+}
+
+fn resolve_cli_remote_target(spec: &str) -> Result<RemoteTarget, Box<dyn std::error::Error>> {
+    let registry = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
+    resolve_remote_target(spec, &registry).map_err(|err| match err {
+        RemoteConfigError::InvalidTarget(_) => cli_usage_err(err.to_string()),
+        other => cli_runtime_err(other.to_string()),
+    })
+}
+
+fn remote_config_json(target: &RemoteTarget, inspected: &RemoteConfigInspect) -> serde_json::Value {
+    match inspected {
+        RemoteConfigInspect::Authorized(state) => serde_json::json!({
+            "target": "remote",
+            "label": target.label,
+            "host_id": state.host_id.as_str(),
+            "endpoint_id": target.endpoint_id.as_str(),
+            "transport": target.transport_label(),
+            "access_scope": state.access_scope.cli_name(),
+            "persistent_daemon": state.persistent_daemon,
+            "supported_operations": state.supported_operations,
+            "saved": daemon_settings_json(state.saved),
+            "active": daemon_settings_json(state.active),
+            "restart_required": state.restart_required,
+            "instance_id": state.instance_id,
+            "read_only_reason": serde_json::Value::Null,
+        }),
+        RemoteConfigInspect::ReadOnly {
+            host_id,
+            active,
+            access_scope,
+            reason,
+        } => serde_json::json!({
+            "target": "remote",
+            "label": target.label,
+            "host_id": host_id.as_str(),
+            "endpoint_id": target.endpoint_id.as_str(),
+            "transport": target.transport_label(),
+            "access_scope": access_scope.cli_name(),
+            "persistent_daemon": serde_json::Value::Null,
+            "supported_operations": ["inspect_readonly"],
+            "saved": serde_json::Value::Null,
+            "active": daemon_settings_json(*active),
+            "restart_required": serde_json::Value::Null,
+            "instance_id": serde_json::Value::Null,
+            "read_only_reason": reason,
+        }),
+    }
+}
+
+fn emit_remote_config_report(
+    out: &mut io::StdoutLock<'_>,
+    target: &RemoteTarget,
+    inspected: &RemoteConfigInspect,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        let payload = remote_config_json(target, inspected);
+        serde_json::to_writer_pretty(&mut *out, &payload)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    match inspected {
+        RemoteConfigInspect::Authorized(state) => {
+            writeln!(
+                out,
+                "Target: {} ({} via {})",
+                target.label,
+                state.host_id.as_str(),
+                target.transport_label()
+            )?;
+            writeln!(out, "Access: {}", state.access_scope.label())?;
+            writeln!(out, "Instance: {}", state.instance_id)?;
+            writeln!(
+                out,
+                "Saved:  {} ms interval, {} frames (estimated retention {})",
+                state.saved.tick_ms(),
+                state.saved.history_frames(),
+                state.saved.retention_label()
+            )?;
+            writeln!(
+                out,
+                "Active: {} ms interval, {} frames (estimated retention {})",
+                state.active.tick_ms(),
+                state.active.history_frames(),
+                state.active.retention_label()
+            )?;
+            if state.restart_required {
+                writeln!(
+                    out,
+                    "Status: restart required (run `baro server restart --host {} --confirm-restart`)",
+                    target.label
+                )?;
+            } else {
+                writeln!(out, "Status: up to date (active matches saved)")?;
+            }
+        }
+        RemoteConfigInspect::ReadOnly {
+            host_id,
+            active,
+            access_scope,
+            reason,
+        } => {
+            writeln!(
+                out,
+                "Target: {} ({} via {})",
+                target.label,
+                host_id.as_str(),
+                target.transport_label()
+            )?;
+            writeln!(out, "Access: {} ({reason})", access_scope.label())?;
+            writeln!(
+                out,
+                "Active: {} ms interval, {} frames (estimated retention {})",
+                active.tick_ms(),
+                active.history_frames(),
+                active.retention_label()
+            )?;
+            writeln!(
+                out,
+                "Status: read-only (remote config grant required for edits)"
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn daemon_settings_json(settings: DaemonSettings) -> serde_json::Value {
@@ -1012,10 +1228,77 @@ fn handle_server_config_cmd(
     action: &ServerConfigAction,
     out: &mut io::StdoutLock<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ServerConfigAction::Show {
+            host: Some(target_spec),
+            json,
+        } => {
+            let target = resolve_cli_remote_target(target_spec)?;
+            let client = PairHelperClient::from_env();
+            let inspected =
+                inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
+            return emit_remote_config_report(out, &target, &inspected, *json);
+        }
+        ServerConfigAction::Set {
+            host: Some(target_spec),
+            tick_ms,
+            history_frames,
+            json,
+        } => {
+            let target = resolve_cli_remote_target(target_spec)?;
+            let client = PairHelperClient::from_env();
+            let inspected =
+                inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
+            let state = match inspected {
+                RemoteConfigInspect::Authorized(state) => state,
+                RemoteConfigInspect::ReadOnly { reason, .. } => {
+                    return Err(cli_runtime_err(format!("permission denied: {reason}")));
+                }
+            };
+            let updated = DaemonSettings::new(
+                tick_ms.unwrap_or(state.saved.tick_ms()),
+                history_frames.unwrap_or(state.saved.history_frames()),
+            )
+            .map_err(|err| cli_usage_err(err.to_string()))?;
+            let saved_state = save_remote(&client, &target, &state.host_id, state.saved, updated)
+                .map_err(|err| cli_runtime_err(err.to_string()))?;
+            return emit_remote_config_report(
+                out,
+                &target,
+                &RemoteConfigInspect::Authorized(saved_state),
+                *json,
+            );
+        }
+        ServerConfigAction::Reset {
+            host: Some(target_spec),
+            json,
+        } => {
+            let target = resolve_cli_remote_target(target_spec)?;
+            let client = PairHelperClient::from_env();
+            let inspected =
+                inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
+            let state = match inspected {
+                RemoteConfigInspect::Authorized(state) => state,
+                RemoteConfigInspect::ReadOnly { reason, .. } => {
+                    return Err(cli_runtime_err(format!("permission denied: {reason}")));
+                }
+            };
+            let saved_state = reset_remote(&client, &target, &state.host_id, state.saved)
+                .map_err(|err| cli_runtime_err(err.to_string()))?;
+            return emit_remote_config_report(
+                out,
+                &target,
+                &RemoteConfigInspect::Authorized(saved_state),
+                *json,
+            );
+        }
+        _ => {}
+    }
+
     let path = daemon_settings::default_path();
     let expected = daemon_settings::load(&path)?;
     match action {
-        ServerConfigAction::Show { json } => {
+        ServerConfigAction::Show { json, .. } => {
             let active = daemon_settings::active();
             emit_server_config_report(out, &path, expected, &active, *json)
         }
@@ -1023,16 +1306,18 @@ fn handle_server_config_cmd(
             tick_ms,
             history_frames,
             json,
+            ..
         } => {
             let updated = DaemonSettings::new(
                 tick_ms.unwrap_or(expected.tick_ms()),
                 history_frames.unwrap_or(expected.history_frames()),
-            )?;
+            )
+            .map_err(|err| cli_usage_err(err.to_string()))?;
             daemon_settings::save(&path, expected, updated)?;
             let active = daemon_settings::active();
             emit_server_config_report(out, &path, updated, &active, *json)
         }
-        ServerConfigAction::Reset { json } => {
+        ServerConfigAction::Reset { json, .. } => {
             let updated = DaemonSettings::default();
             daemon_settings::save(&path, expected, updated)?;
             let active = daemon_settings::active();
@@ -1042,9 +1327,62 @@ fn handle_server_config_cmd(
 }
 
 fn handle_server_restart_cmd(
+    host: Option<&str>,
+    confirm_restart: bool,
     json: bool,
     out: &mut io::StdoutLock<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(target_spec) = host {
+        if !confirm_restart {
+            return Err(cli_usage_err(
+                "remote restart discards buffered history; pass --confirm-restart to proceed",
+            ));
+        }
+        let target = resolve_cli_remote_target(target_spec)?;
+        let client = PairHelperClient::from_env();
+        let inspected =
+            inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
+        let state = match inspected {
+            RemoteConfigInspect::Authorized(state) => state,
+            RemoteConfigInspect::ReadOnly { reason, .. } => {
+                return Err(cli_runtime_err(format!("permission denied: {reason}")));
+            }
+        };
+        let outcome = restart_remote(&client, &target, &state.host_id, state.saved)
+            .map_err(|err| cli_runtime_err(err.to_string()))?;
+        if json {
+            let payload = serde_json::json!({
+                "target": "remote",
+                "label": target.label,
+                "host_id": outcome.state.host_id.as_str(),
+                "endpoint_id": target.endpoint_id.as_str(),
+                "transport": target.transport_label(),
+                "access_scope": outcome.state.access_scope.cli_name(),
+                "restarted": true,
+                "previous_instance_id": outcome.previous_instance_id,
+                "instance_id": outcome.state.instance_id,
+                "history_discarded": outcome.history_discarded,
+                "samples_resumed": outcome.samples_resumed,
+                "saved": daemon_settings_json(outcome.state.saved),
+                "active": daemon_settings_json(outcome.state.active),
+                "restart_required": outcome.state.restart_required,
+            });
+            serde_json::to_writer_pretty(&mut *out, &payload)?;
+            writeln!(out)?;
+            return Ok(());
+        }
+        writeln!(
+            out,
+            "Restarted {} ({}): instance {} -> {}, buffered history cleared, samples_resumed={}",
+            target.label,
+            outcome.state.host_id.as_str(),
+            outcome.previous_instance_id,
+            outcome.state.instance_id,
+            outcome.samples_resumed
+        )?;
+        return Ok(());
+    }
+
     let path = daemon_settings::default_path();
     let saved = daemon_settings::load(&path)?;
     let active = daemon_settings::restart(saved)?;
@@ -1130,7 +1468,16 @@ fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::e
     } else {
         baro_core::report::ReplaySourceKind::LiveDaemon
     };
-    let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette);
+    let peer_endpoints: Vec<Vec<Endpoint>> = plan
+        .specs
+        .iter()
+        .map(|spec| match spec {
+            PeerSpec::Remote { endpoints, .. } => endpoints.clone(),
+            PeerSpec::LocalDaemonOrFallback { .. } | PeerSpec::DemoSimulated { .. } => Vec::new(),
+        })
+        .collect();
+    let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette)
+        .with_peer_endpoints(peer_endpoints);
     state.set_report_source_kind(source_kind);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(plan.specs);
@@ -1318,25 +1665,168 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
 }
 
 struct SettingsWorker {
-    cmd_tx: mpsc::Sender<SettingsCommand>,
-    ev_rx: mpsc::Receiver<SettingsEvent>,
+    cmd_tx: mpsc::Sender<SettingsRequest>,
+    ev_rx: mpsc::Receiver<SettingsResponse>,
 }
 
 impl SettingsWorker {
     fn spawn() -> io::Result<Self> {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SettingsCommand>();
-        let (ev_tx, ev_rx) = mpsc::channel::<SettingsEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SettingsRequest>();
+        let (ev_tx, ev_rx) = mpsc::channel::<SettingsResponse>();
         thread::Builder::new()
             .name(String::from("baro-tui-settings"))
             .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    let event = execute_settings_command(cmd);
-                    if ev_tx.send(event).is_err() {
+                while let Ok(req) = cmd_rx.recv() {
+                    let event = match &req.target {
+                        SettingsTarget::Local => execute_settings_command(req.command),
+                        SettingsTarget::Remote {
+                            target,
+                            verified_host_id,
+                            ..
+                        } => execute_remote_settings_command(
+                            target,
+                            verified_host_id.as_ref(),
+                            req.command,
+                        ),
+                        SettingsTarget::UnsupportedRemote { reason, .. } => {
+                            SettingsEvent::RemoteFailed {
+                                message: reason.clone(),
+                                active: None,
+                            }
+                        }
+                    };
+                    if ev_tx
+                        .send(SettingsResponse {
+                            generation: req.generation,
+                            event,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             })?;
         Ok(Self { cmd_tx, ev_rx })
+    }
+}
+
+fn remote_meta_from_state(state: &baro_core::protocol::RemoteConfigState) -> RemoteSettingsMeta {
+    RemoteSettingsMeta {
+        host_id: state.host_id.clone(),
+        access_scope: state.access_scope,
+        instance_id: Some(state.instance_id),
+        persistent_daemon: state.persistent_daemon,
+        can_edit: state.persistent_daemon
+            && state.supported_operations.iter().any(|op| op == "save"),
+        can_restart: state.persistent_daemon
+            && state.supported_operations.iter().any(|op| op == "restart"),
+        read_only_reason: None,
+    }
+}
+
+fn execute_remote_settings_command(
+    target: &RemoteTarget,
+    expected_host_id: Option<&HostId>,
+    cmd: SettingsCommand,
+) -> SettingsEvent {
+    let client = PairHelperClient::from_env();
+    let map_err = |err: RemoteConfigError| match err {
+        RemoteConfigError::Conflict { message, current } => SettingsEvent::RemoteConflict {
+            message,
+            meta: remote_meta_from_state(&current),
+            latest_saved: current.saved,
+            active: ActiveDaemonState::Running(current.active),
+        },
+        RemoteConfigError::UnknownOutcome {
+            message,
+            reconciled,
+        } => SettingsEvent::RemoteUnknownOutcome {
+            message,
+            reconciled: reconciled.map(|state| {
+                (
+                    remote_meta_from_state(&state),
+                    state.saved,
+                    ActiveDaemonState::Running(state.active),
+                )
+            }),
+        },
+        RemoteConfigError::Offline(msg) => SettingsEvent::RemoteFailed {
+            message: msg.clone(),
+            active: Some(ActiveDaemonState::Offline(msg)),
+        },
+        other => SettingsEvent::RemoteFailed {
+            message: other.to_string(),
+            active: None,
+        },
+    };
+
+    match cmd {
+        SettingsCommand::Refresh { overwrite_draft } => match inspect_remote(&client, target) {
+            Ok(RemoteConfigInspect::Authorized(state)) => SettingsEvent::RemoteRefreshed {
+                meta: remote_meta_from_state(&state),
+                saved: Some(state.saved),
+                active: ActiveDaemonState::Running(state.active),
+                overwrite_draft,
+            },
+            Ok(RemoteConfigInspect::ReadOnly {
+                host_id,
+                active,
+                access_scope,
+                reason,
+            }) => SettingsEvent::RemoteRefreshed {
+                meta: RemoteSettingsMeta {
+                    host_id,
+                    access_scope,
+                    instance_id: None,
+                    persistent_daemon: false,
+                    can_edit: false,
+                    can_restart: false,
+                    read_only_reason: Some(reason),
+                },
+                saved: None,
+                active: ActiveDaemonState::Running(active),
+                overwrite_draft,
+            },
+            Err(err) => map_err(err),
+        },
+        SettingsCommand::Save { expected, updated } => {
+            let Some(host_id) = expected_host_id else {
+                return SettingsEvent::RemoteFailed {
+                    message: String::from("Reload remote host identity before saving."),
+                    active: None,
+                };
+            };
+            match save_remote(&client, target, host_id, expected, updated) {
+                Ok(state) => SettingsEvent::RemoteSaved {
+                    meta: remote_meta_from_state(&state),
+                    saved: state.saved,
+                    active: ActiveDaemonState::Running(state.active),
+                },
+                Err(err) => map_err(err),
+            }
+        }
+        SettingsCommand::Restart { expected } => {
+            let Some(host_id) = expected_host_id else {
+                return SettingsEvent::RemoteFailed {
+                    message: String::from("Reload remote host identity before restarting."),
+                    active: None,
+                };
+            };
+            match restart_remote(&client, target, host_id, expected) {
+                Ok(outcome) => SettingsEvent::RemoteRestarted {
+                    meta: remote_meta_from_state(&outcome.state),
+                    saved: outcome.state.saved,
+                    active: ActiveDaemonState::Running(outcome.state.active),
+                    previous_instance_id: outcome.previous_instance_id,
+                    samples_resumed: outcome.samples_resumed,
+                },
+                Err(err) => map_err(err),
+            }
+        }
+        SettingsCommand::Start { .. } | SettingsCommand::Stop => SettingsEvent::RemoteFailed {
+            message: String::from("Start and Stop are local-only."),
+            active: None,
+        },
     }
 }
 
@@ -1407,15 +1897,15 @@ fn execute_settings_command(cmd: SettingsCommand) -> SettingsEvent {
 
 fn pump_settings_worker(state: &mut AppState, worker: Option<&SettingsWorker>) -> bool {
     let Some(worker) = worker else {
-        let _ = state.take_settings_command();
+        let _ = state.take_settings_request();
         return false;
     };
-    if let Some(cmd) = state.take_settings_command() {
-        let _ = worker.cmd_tx.send(cmd);
+    if let Some(req) = state.take_settings_request() {
+        let _ = worker.cmd_tx.send(req);
     }
     let mut changed = false;
-    while let Ok(event) = worker.ev_rx.try_recv() {
-        state.apply_settings_event(event);
+    while let Ok(response) = worker.ev_rx.try_recv() {
+        state.apply_settings_response(response);
         changed = true;
     }
     changed

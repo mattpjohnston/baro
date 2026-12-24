@@ -569,3 +569,165 @@ fn pair_editor_handles_sas_confirm_reject_revoke_and_esc() {
     ed.cancel();
     assert!(!ed.open);
 }
+
+#[test]
+fn pair_editor_toggles_open_scope_defaulting_to_read_only() {
+    let host_eid = EndpointIdHex::new("a".repeat(64)).expect("host eid");
+    let peer_eid = EndpointIdHex::new("b".repeat(64)).expect("peer eid");
+    let sas = SasCode::parse("482913").expect("sas");
+    let live_status = gui_live_pair_status(host_eid, peer_eid, sas);
+
+    let mut ed = ManageEditor::default();
+    ed.open();
+    ed.switch_tab();
+    let _ = ed.open_pair_panel();
+    ed.finish(JobOutcome::PairStatus(Ok(Box::new(live_status))));
+    assert_eq!(ed.pair.open_scope, AccessScope::MonitoringReadOnly);
+
+    ed.toggle_pair_open_scope();
+    assert_eq!(ed.pair.open_scope, AccessScope::RemoteConfig);
+    assert_eq!(
+        ed.open_pairing_window(),
+        Some(ManageJob::PairOpen {
+            scope: AccessScope::RemoteConfig,
+            ttl_secs: 300,
+        })
+    );
+}
+
+fn gui_remote_outcome(
+    host_id: baro_core::types::HostId,
+    scope: AccessScope,
+    saved: Option<baro_core::settings::DaemonSettings>,
+    active: baro_core::settings::DaemonSettings,
+) -> baro_gui::settings::SettingsLoadOutcome {
+    let editable = scope == AccessScope::RemoteConfig;
+    baro_gui::settings::SettingsLoadOutcome {
+        saved,
+        active: Ok(active),
+        remote: Some(baro_gui::settings::RemoteTargetInfo {
+            host_id,
+            access_scope: scope,
+            instance_id: editable.then_some(11),
+            can_edit: editable,
+            can_restart: editable,
+            read_only_reason: (!editable).then(|| String::from("read-only grant")),
+        }),
+        notice: None,
+    }
+}
+
+#[test]
+fn settings_editor_locks_remote_target_guards_generation_and_unknown_outcome() {
+    use baro_core::settings::DaemonSettings;
+    use baro_core::types::HostId;
+    use baro_gui::settings::{
+        RestartSuccess, SaveError, SettingsBusy, SettingsConfirm, SettingsEditor,
+    };
+
+    let mut ed = SettingsEditor::default();
+    let initial = DaemonSettings::new(1000, 900).expect("defaults");
+    let updated = DaemonSettings::new(500, 120).expect("updated");
+    let host_id = HostId::new("lab-box").expect("host id");
+
+    assert!(ed.open_for_target(
+        true,
+        false,
+        String::from("lab"),
+        Some(String::from("pair://abcdef..")),
+        None,
+    ));
+    let remote_gen = ed.generation;
+
+    // Stale reply from an earlier generation must be ignored.
+    ed.apply_loaded_gen(
+        remote_gen.wrapping_sub(1),
+        Ok(gui_remote_outcome(
+            host_id.clone(),
+            AccessScope::RemoteConfig,
+            Some(updated),
+            updated,
+        )),
+    );
+    assert_eq!(ed.saved, None);
+
+    // Read-only remote inspection disables edits, start/stop, and restart.
+    ed.apply_loaded_gen(
+        remote_gen,
+        Ok(gui_remote_outcome(
+            host_id.clone(),
+            AccessScope::MonitoringReadOnly,
+            None,
+            initial,
+        )),
+    );
+    assert!(!ed.can_edit && !ed.type_text("5"));
+    assert!(ed.begin_save().is_none() && ed.begin_start().is_none());
+    assert!(!ed.request_stop() && !ed.request_restart());
+
+    // Authorized remote inspection allows save and confirmed restart, still rejects start/stop.
+    ed.apply_loaded_gen(
+        remote_gen,
+        Ok(gui_remote_outcome(
+            host_id.clone(),
+            AccessScope::RemoteConfig,
+            Some(initial),
+            initial,
+        )),
+    );
+    assert!(ed.begin_start().is_none() && !ed.request_stop());
+    ed.interval_draft = String::from("500");
+    ed.history_draft = String::from("120");
+    assert_eq!(ed.begin_save(), Some((initial, updated)));
+    assert!(!ed.finish_save_gen(
+        remote_gen,
+        updated,
+        Err(SaveError::UnknownOutcome(String::from("EOF")))
+    ));
+    assert!(ed.unknown_outcome && ed.begin_save().is_none() && !ed.request_restart());
+
+    // Reload clears unknown outcome and allows explicit restart confirmation.
+    ed.apply_loaded_gen(
+        remote_gen,
+        Ok(gui_remote_outcome(
+            host_id,
+            AccessScope::RemoteConfig,
+            Some(updated),
+            initial,
+        )),
+    );
+    assert!(!ed.unknown_outcome && ed.request_restart());
+    assert!(!ed.begin_reload());
+    assert_eq!(ed.confirm, Some(SettingsConfirm::Restart));
+    assert_eq!(ed.confirm_restart(), Some(updated));
+    assert!(!ed.begin_reload());
+    assert!(ed.finish_restart_gen(
+        remote_gen,
+        Err(SaveError::Failed(String::from("exec failed")))
+    ));
+    assert_eq!(ed.busy, SettingsBusy::Loading);
+    ed.busy = SettingsBusy::Idle;
+    assert!(!ed.finish_restart_gen(
+        remote_gen,
+        Ok(RestartSuccess {
+            active: updated,
+            saved: updated,
+            instance_id: Some(99),
+            previous_instance_id: Some(11),
+            samples_resumed: Some(true),
+        })
+    ));
+    assert_eq!(ed.active.as_ref(), Some(&Ok(updated)));
+    assert_eq!(ed.instance_id, Some(99));
+    assert!(ed.begin_reload());
+
+    // Unsupported transport refuses editing and never triggers load.
+    assert!(!ed.open_for_target(
+        true,
+        true,
+        String::from("tcp-box"),
+        Some(String::from("tcp://")),
+        Some(String::from("unsupported transport")),
+    ));
+    assert!(!ed.type_text("1") && ed.begin_save().is_none() && !ed.request_restart());
+}

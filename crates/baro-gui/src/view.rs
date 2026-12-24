@@ -302,9 +302,10 @@ impl MotionRuntime {
 
 pub struct BaroGuiView {
     pub state: GuiState,
-    /// Local daemon settings dialog; pinned to this machine whichever host is viewed.
+    /// Daemon settings dialog; locked to its target when opened until closed.
     pub settings: SettingsEditor,
     settings_backend: SettingsBackend,
+    active_settings_backend: SettingsBackend,
     source: TelemetrySource,
     prefs_ui: PrefsUi,
     manager: crate::manage::ManageEditor,
@@ -420,19 +421,20 @@ impl BaroGuiView {
             })
         };
 
+        let init_backend = settings_backend_for(&source);
+        let init_display = crate::overlay_sys::DisplayPreferences::default();
         let mut view = Self {
             state,
             settings: SettingsEditor::default(),
-            settings_backend: settings_backend_for(&source),
+            active_settings_backend: init_backend.clone(),
+            settings_backend: init_backend,
             source,
             prefs_ui: PrefsUi::default(),
             manager: crate::manage::ManageEditor::default(),
             last_preferences_check: Instant::now(),
             refreshing_lenses: false,
             os_appearance: init_os_appearance,
-            display: crate::overlay_sys::display_preferences(
-                crate::overlay_sys::DisplayPreferences::default(),
-            ),
+            display: crate::overlay_sys::display_preferences(init_display),
             text_size_override: None,
             display_refresh: None,
             motion: MotionRuntime::default(),
@@ -4593,31 +4595,120 @@ impl BaroGuiView {
     pub fn demo_settings(&self) -> Option<SimulatedBackend> {
         match &self.settings_backend {
             SettingsBackend::Demo(demo) => Some(demo.clone()),
-            SettingsBackend::Local => None,
+            _ => None,
         }
     }
 
-    /// Opens local daemon settings and loads them off the UI thread.
+    fn backend_for_active_host(&self) -> SettingsBackend {
+        if matches!(self.settings_backend, SettingsBackend::Demo(_)) {
+            return self.settings_backend.clone();
+        }
+        let active_idx = self.state.active_host_index();
+        let summaries = self.state.peer_summaries();
+        let Some(summary) = summaries.get(active_idx) else {
+            return SettingsBackend::Local;
+        };
+        if matches!(
+            summary.status,
+            baro_core::hosts::PeerStatus::Local
+                | baro_core::hosts::PeerStatus::LocalFallback { .. }
+        ) {
+            return SettingsBackend::Local;
+        }
+        let live_eps = match &self.source {
+            TelemetrySource::LiveMulti(manager) => manager.peer_endpoints(active_idx),
+            _ => &[],
+        };
+        let eps = if live_eps.is_empty() {
+            self.manager
+                .hosts
+                .get(summary.label.as_str())
+                .map_or(&[] as &[baro_core::hosts::Endpoint], |h| {
+                    h.endpoints.as_slice()
+                })
+        } else {
+            live_eps
+        };
+        Self::remote_backend_for_endpoints(summary.label.as_str(), eps)
+    }
+
+    fn remote_backend_for_endpoints(
+        label: &str,
+        endpoints: &[baro_core::hosts::Endpoint],
+    ) -> SettingsBackend {
+        match barod::remote_config::resolve_remote_target_from_endpoints(label, endpoints) {
+            Ok(target) => SettingsBackend::Remote(target),
+            Err(err) => {
+                let transport = endpoints.first().map_or_else(
+                    || String::from("unknown"),
+                    |ep| match ep {
+                        baro_core::hosts::Endpoint::Tcp { .. } => String::from("tcp://"),
+                        baro_core::hosts::Endpoint::Ssh { .. } => String::from("ssh://"),
+                        baro_core::hosts::Endpoint::Unix(_) => String::from("unix://"),
+                        baro_core::hosts::Endpoint::Pair { .. } => String::from("pair://"),
+                    },
+                );
+                SettingsBackend::UnsupportedRemote {
+                    label: label.to_owned(),
+                    transport,
+                    reason: err.to_string(),
+                }
+            }
+        }
+    }
+
+    /// Opens daemon settings locked to the currently selected host and loads off the UI thread.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         if self.manager.open || self.settings.open {
             return;
         }
+        let backend = self.backend_for_active_host();
+        self.open_settings_with_backend(backend, cx);
+    }
+
+    /// Opens daemon settings locked to a specific saved host entry from `Manage hosts`.
+    pub(super) fn open_settings_for_endpoints(
+        &mut self,
+        label: &str,
+        endpoints: &[baro_core::hosts::Endpoint],
+        cx: &mut Context<Self>,
+    ) {
+        let backend = if matches!(self.settings_backend, SettingsBackend::Demo(_)) {
+            self.settings_backend.clone()
+        } else {
+            Self::remote_backend_for_endpoints(label, endpoints)
+        };
+        self.open_settings_with_backend(backend, cx);
+    }
+
+    fn open_settings_with_backend(&mut self, backend: SettingsBackend, cx: &mut Context<Self>) {
         self.close_palette_view();
         self.close_report_modal();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
-        if self.settings.open() {
+        let is_remote = backend.is_remote();
+        let is_unsupported = backend.is_unsupported();
+        let label = backend.label();
+        let transport = backend.transport();
+        let reason = backend.unsupported_reason();
+        self.active_settings_backend = backend;
+        if self
+            .settings
+            .open_for_target(is_remote, is_unsupported, label, transport, reason)
+        {
             self.reload_settings(cx);
         }
+        cx.notify();
     }
 
     fn reload_settings(&self, cx: &mut Context<Self>) {
-        let backend = self.settings_backend.clone();
-        let load = cx.background_spawn(async move { backend.load() });
+        let backend = self.active_settings_backend.clone();
+        let generation = self.settings.generation;
+        let load = cx.background_spawn(async move { backend.load_outcome() });
         cx.spawn(async move |this, cx| {
-            let readout = load.await;
+            let outcome = load.await;
             let _ = this.update(cx, |view, cx| {
-                view.settings.apply_loaded(readout);
+                view.settings.apply_loaded_gen(generation, outcome);
                 cx.notify();
             });
         })
@@ -4628,12 +4719,16 @@ impl BaroGuiView {
         let Some((expected, updated)) = self.settings.begin_save() else {
             return;
         };
-        let backend = self.settings_backend.clone();
-        let save = cx.background_spawn(async move { backend.save(expected, updated) });
+        let backend = self.active_settings_backend.clone();
+        let generation = self.settings.generation;
+        let expected_host_id = self.settings.verified_host_id.clone();
+        let save = cx.background_spawn(async move {
+            backend.save(expected_host_id.as_ref(), expected, updated)
+        });
         cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |view, cx| {
-                if view.settings.finish_save(updated, result) {
+                if view.settings.finish_save_gen(generation, updated, result) {
                     view.reload_settings(cx);
                 }
                 cx.notify();
@@ -4661,11 +4756,23 @@ impl BaroGuiView {
 
     fn confirm_settings_restart(&mut self, cx: &mut Context<Self>) {
         if let Some(expected) = self.settings.confirm_restart() {
-            self.run_lifecycle(
-                cx,
-                move |backend| backend.restart(expected),
-                SettingsEditor::finish_restart,
-            );
+            let backend = self.active_settings_backend.clone();
+            let generation = self.settings.generation;
+            let expected_host_id = self.settings.verified_host_id.clone();
+            let task =
+                cx.background_spawn(
+                    async move { backend.restart(expected_host_id.as_ref(), expected) },
+                );
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.settings.finish_restart_gen(generation, result) {
+                        view.reload_settings(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -4675,11 +4782,15 @@ impl BaroGuiView {
         action: impl FnOnce(&SettingsBackend) -> Result<T, String> + Send + 'static,
         finish: fn(&mut SettingsEditor, Result<T, String>),
     ) {
-        let backend = self.settings_backend.clone();
+        let backend = self.active_settings_backend.clone();
+        let generation = self.settings.generation;
         let task = cx.background_spawn(async move { action(&backend) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.settings.generation != generation {
+                    return;
+                }
                 let failed = result.is_err();
                 finish(&mut view.settings, result);
                 if failed {
@@ -4723,6 +4834,9 @@ impl BaroGuiView {
                 self.settings.request_restart();
             }
             "d" if plain => self.settings.reset_to_defaults(),
+            "g" if plain && self.settings.begin_reload() => {
+                self.reload_settings(cx);
+            }
             _ => {
                 let Some(text) = ks.key_char.as_deref() else {
                     return;
@@ -4842,23 +4956,84 @@ impl BaroGuiView {
             )
     }
 
-    fn daemon_lifecycle_status(&self, pal: &GuiPalette) -> (&'static str, Hsla) {
+    fn daemon_lifecycle_status(&self, pal: &GuiPalette) -> (String, Hsla) {
         let ed = &self.settings;
-        match ed.busy {
-            SettingsBusy::Loading => ("Local daemon · Checking...", pal.text_muted),
-            SettingsBusy::Starting => ("Local daemon · Starting...", pal.text_muted),
-            SettingsBusy::Stopping => ("Local daemon · Stopping...", pal.text_muted),
-            SettingsBusy::Restarting => ("Local daemon · Restarting...", pal.text_muted),
+        let prefix = if ed.is_remote {
+            format!("{} daemon", ed.target_label)
+        } else {
+            String::from("Local daemon")
+        };
+        let (state, color) = match ed.busy {
+            SettingsBusy::Loading => ("Checking...", pal.text_muted),
+            SettingsBusy::Starting => ("Starting...", pal.text_muted),
+            SettingsBusy::Stopping => ("Stopping...", pal.text_muted),
+            SettingsBusy::Restarting => ("Restarting...", pal.text_muted),
             SettingsBusy::Idle | SettingsBusy::Saving => match &ed.active {
-                Some(Ok(_)) => ("Local daemon · Running", pal.text_secondary),
-                Some(Err(_)) => ("Local daemon · Unavailable", pal.text_secondary),
-                None => ("Local daemon · Unknown", pal.text_muted),
+                Some(Ok(_)) => ("Running", pal.text_secondary),
+                Some(Err(_)) => ("Unavailable", pal.text_secondary),
+                None => ("Unknown", pal.text_muted),
             },
-        }
+        };
+        (format!("{prefix} · {state}"), color)
     }
 
     fn render_daemon_controls(&self, pal: &GuiPalette, radius: f32, cx: &mut Context<Self>) -> Div {
+        let ed = &self.settings;
         let (status_text, status_color) = self.daemon_lifecycle_status(pal);
+        let mut btns = div().flex().flex_row().gap_2();
+        if !ed.is_remote {
+            btns = btns
+                .child(toolbar_btn(
+                    "settings-start-btn",
+                    "Start  S",
+                    false,
+                    pal,
+                    radius,
+                    cx.listener(|this, _, _, cx| {
+                        this.start_settings_daemon(cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(toolbar_btn(
+                    "settings-stop-btn",
+                    "Stop  X",
+                    false,
+                    pal,
+                    radius,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.request_stop();
+                        cx.notify();
+                    }),
+                ));
+        }
+        if !ed.is_unsupported && (!ed.is_remote || ed.can_restart) {
+            btns = btns.child(toolbar_btn(
+                "settings-restart-btn",
+                "Restart  R",
+                false,
+                pal,
+                radius,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.request_restart();
+                    cx.notify();
+                }),
+            ));
+        }
+        if ed.is_remote && !ed.is_unsupported {
+            btns = btns.child(toolbar_btn(
+                "settings-reload-btn",
+                "Reload  G",
+                false,
+                pal,
+                radius,
+                cx.listener(|this, _, _, cx| {
+                    if this.settings.begin_reload() {
+                        this.reload_settings(cx);
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
         div()
             .flex()
             .flex_row()
@@ -4870,52 +5045,14 @@ impl BaroGuiView {
                 div()
                     .id("settings-daemon-status")
                     .role(gpui::Role::Status)
-                    .aria_value(status_text.to_owned())
+                    .aria_value(status_text.clone())
                     .debug_selector(|| String::from("baro-settings-daemon-status"))
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(status_color)
                     .child(status_text),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(toolbar_btn(
-                        "settings-start-btn",
-                        "Start  S",
-                        false,
-                        pal,
-                        radius,
-                        cx.listener(|this, _, _, cx| {
-                            this.start_settings_daemon(cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "settings-stop-btn",
-                        "Stop  X",
-                        false,
-                        pal,
-                        radius,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings.request_stop();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "settings-restart-btn",
-                        "Restart  R",
-                        false,
-                        pal,
-                        radius,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings.request_restart();
-                            cx.notify();
-                        }),
-                    )),
-            )
+            .child(btns)
     }
 
     fn render_settings_actions(
@@ -4926,9 +5063,14 @@ impl BaroGuiView {
     ) -> Div {
         let ed = &self.settings;
         if let Some(confirm) = ed.confirm {
-            Self::render_settings_confirm(confirm, pal, radius, cx)
+            Self::render_settings_confirm(confirm, ed, pal, radius, cx)
         } else {
             let draft = ed.draft();
+            let can_save = ed.can_edit
+                && !ed.is_unsupported
+                && !ed.unknown_outcome
+                && ed.is_dirty()
+                && draft.is_ok();
             div()
                 .flex()
                 .flex_col()
@@ -4974,7 +5116,7 @@ impl BaroGuiView {
                                 .child(toolbar_btn(
                                     "settings-save-btn",
                                     "Save  Enter",
-                                    ed.is_dirty() && draft.is_ok(),
+                                    can_save,
                                     pal,
                                     radius,
                                     cx.listener(|this, _, _, cx| {
@@ -4989,6 +5131,7 @@ impl BaroGuiView {
 
     fn render_settings_confirm(
         confirm: SettingsConfirm,
+        ed: &SettingsEditor,
         pal: &GuiPalette,
         radius: f32,
         cx: &mut Context<Self>,
@@ -4997,19 +5140,43 @@ impl BaroGuiView {
             SettingsConfirm::Stop => (
                 "stop-warning",
                 "baro-settings-stop-warning",
-                "Stop local daemon?",
-                "Stopping clears the local daemon's in-memory history and pauses local recording. Peer connections are not affected.",
+                String::from("Stop local daemon?"),
+                String::from(
+                    "Stopping clears the local daemon's in-memory history and pauses local recording. Peer connections are not affected.",
+                ),
                 "settings-confirm-stop-btn",
                 "Stop and clear history  Enter",
             ),
-            SettingsConfirm::Restart => (
-                "restart-warning",
-                "baro-settings-restart-warning",
-                "Restart local daemon?",
-                "Restarting clears the local daemon's in-memory history. Peer connections are not affected.",
-                "settings-confirm-restart-btn",
-                "Restart and clear history  Enter",
-            ),
+            SettingsConfirm::Restart => {
+                if ed.is_remote {
+                    let hid = ed
+                        .verified_host_id
+                        .as_ref()
+                        .map_or("unverified", baro_core::types::HostId::as_str);
+                    (
+                        "restart-warning",
+                        "baro-settings-restart-warning",
+                        format!("Restart {}?", ed.target_label),
+                        format!(
+                            "Restarting {} ({hid}) clears its in-memory history while keeping the pairing endpoint live.",
+                            ed.target_label
+                        ),
+                        "settings-confirm-restart-btn",
+                        "Restart and clear history  Enter",
+                    )
+                } else {
+                    (
+                        "restart-warning",
+                        "baro-settings-restart-warning",
+                        String::from("Restart local daemon?"),
+                        String::from(
+                            "Restarting clears the local daemon's in-memory history. Peer connections are not affected.",
+                        ),
+                        "settings-confirm-restart-btn",
+                        "Restart and clear history  Enter",
+                    )
+                }
+            }
         };
         div()
             .flex()
@@ -5020,7 +5187,7 @@ impl BaroGuiView {
                     .id(warning_id)
                     .role(gpui::Role::AlertDialog)
                     .aria_label(aria_label)
-                    .aria_description(warning)
+                    .aria_description(warning.clone())
                     .aria_active_descendant()
                     .debug_selector(move || String::from(selector))
                     .text_xs()
@@ -5061,7 +5228,12 @@ impl BaroGuiView {
             )
     }
 
-    fn render_settings_header(target: &str, pal: &GuiPalette) -> Div {
+    fn render_settings_header(
+        target: &str,
+        scope: &str,
+        host_label: &str,
+        pal: &GuiPalette,
+    ) -> Div {
         div()
             .px_3()
             .py_2p5()
@@ -5080,7 +5252,7 @@ impl BaroGuiView {
                         div()
                             .text_xs()
                             .text_color(pal.text_secondary)
-                            .child("Local machine"),
+                            .child(format!("{host_label} · {scope}")),
                     ),
             )
             .child(
@@ -5104,7 +5276,11 @@ impl BaroGuiView {
                 Some((String::from("Stopping the local daemon..."), pal.text_muted))
             }
             SettingsBusy::Restarting => Some((
-                String::from("Restarting the local daemon..."),
+                if ed.is_remote {
+                    format!("Restarting {}...", ed.target_label)
+                } else {
+                    String::from("Restarting the local daemon...")
+                },
                 pal.text_muted,
             )),
             SettingsBusy::Idle => match (&ed.notice, &ed.active) {
@@ -5122,21 +5298,68 @@ impl BaroGuiView {
 
     fn settings_summary(&self, pal: &GuiPalette) -> (String, Hsla) {
         let ed = &self.settings;
+        if ed.is_unsupported {
+            return (
+                String::from("Unsupported transport (authenticated pair:// route required)"),
+                pal.text_muted,
+            );
+        }
+        if ed.is_remote && !ed.can_edit && ed.saved.is_none() && ed.busy != SettingsBusy::Loading {
+            return (
+                String::from("Read-only access (remote-config grant required to edit)"),
+                pal.text_muted,
+            );
+        }
         match (&ed.draft(), ed.saved) {
             (_, None) if ed.busy == SettingsBusy::Loading => {
                 (String::from("Loading saved settings..."), pal.text_muted)
             }
             (_, None) => (String::from("Saved settings unavailable"), pal.text_muted),
-            (Ok(d), _) => (
-                format!(
-                    "Daemon estimate {} · Current view {} of {} samples",
-                    d.retention_label(),
-                    self.state.history().len(),
-                    self.state.history().capacity()
-                ),
-                pal.text_secondary,
-            ),
+            (Ok(d), saved) => {
+                let delta = saved.filter(|s| *s != *d).map_or_default(|s| {
+                    format!(" ({} -> {})", s.retention_label(), d.retention_label())
+                });
+                (
+                    format!(
+                        "Daemon estimate {}{delta} · Current view {} of {} samples",
+                        d.retention_label(),
+                        self.state.history().len(),
+                        self.state.history().capacity()
+                    ),
+                    pal.text_secondary,
+                )
+            }
             (Err(e), _) => (capitalize(e), pal.stall),
+        }
+    }
+
+    fn settings_target_copy(&self, simulated: bool, viewing: &str) -> (String, &str) {
+        let ed = &self.settings;
+        if simulated {
+            (
+                String::from("Demo session: changes stay in memory and no daemon is touched"),
+                "Local machine",
+            )
+        } else if ed.is_remote {
+            let transport = ed.transport.as_deref().unwrap_or("pair://");
+            let hid = ed
+                .verified_host_id
+                .as_ref()
+                .map_or("unverified", baro_core::types::HostId::as_str);
+            (
+                format!(
+                    "Locked to {} ({hid} · {transport}). Switching hosts in the background does not change this target.",
+                    ed.target_label
+                ),
+                ed.target_label.as_str(),
+            )
+        } else {
+            (
+                format!(
+                    "Applies to barod on this machine. Viewing {viewing} does not change the target."
+                ),
+                "Local machine",
+            )
         }
     }
 
@@ -5147,21 +5370,15 @@ impl BaroGuiView {
         viewing: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let simulated = matches!(self.settings_backend, SettingsBackend::Demo(_));
+        let simulated = matches!(self.active_settings_backend, SettingsBackend::Demo(_));
         let radius = chrome.control_radius_px;
         let fields = [SettingsField::Interval, SettingsField::History]
             .map(|field| self.render_settings_field(field, pal, radius, cx));
 
         let summary = self.settings_summary(pal);
         let actions = self.render_settings_actions(pal, radius, cx);
-
-        let target = if simulated {
-            String::from("Demo session: changes stay in memory and no daemon is touched")
-        } else {
-            format!(
-                "Applies to barod on this machine. Viewing {viewing} does not change the target."
-            )
-        };
+        let ed = &self.settings;
+        let (target, host_label) = self.settings_target_copy(simulated, viewing);
 
         div()
             .id("settings-backdrop")
@@ -5193,7 +5410,12 @@ impl BaroGuiView {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .child(Self::render_settings_header(&target, pal))
+                    .child(Self::render_settings_header(
+                        &target,
+                        ed.scope_label(),
+                        host_label,
+                        pal,
+                    ))
                     .child(
                         div()
                             .px_3()

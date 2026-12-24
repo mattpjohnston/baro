@@ -602,6 +602,7 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
             max_tcp_clients: test_cap,
+            remote_config: None,
         },
     )
     .expect("spawn saturation cap server");
@@ -636,6 +637,7 @@ fn idle_tcp_clients_expire_and_release_pool_cap() {
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_millis(300),
             max_tcp_clients: NonZeroUsize::MIN,
+            remote_config: None,
         },
     )
     .expect("spawn single-slot expiry server");

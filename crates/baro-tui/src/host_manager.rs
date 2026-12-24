@@ -1248,6 +1248,19 @@ impl HostManagerState {
                 }
                 HostKeyOutcome::Redraw
             }
+            KeyCode::Char('t') if is_press => {
+                if let HostManagerView::Pair(pair) = &mut self.view {
+                    pair.open_scope = match pair.open_scope {
+                        AccessScope::MonitoringReadOnly => AccessScope::RemoteConfig,
+                        AccessScope::RemoteConfig => AccessScope::MonitoringReadOnly,
+                    };
+                    self.banner = Some(HostBanner::info(format!(
+                        "New pairing invite scope set to {}.",
+                        pair.open_scope.label()
+                    )));
+                }
+                HostKeyOutcome::Redraw
+            }
             KeyCode::Char('o') if is_press => self.trigger_pair_open(allowed),
             KeyCode::Char('i') if is_press => self.trigger_pair_accept_form(allowed),
             KeyCode::Char('c') | KeyCode::Enter if is_press => self.trigger_pair_confirm(selected),
@@ -1270,10 +1283,17 @@ impl HostManagerState {
             ));
             return HostKeyOutcome::Redraw;
         }
+        let scope = match &self.view {
+            HostManagerView::Pair(pair) => pair.open_scope,
+            _ => AccessScope::MonitoringReadOnly,
+        };
         self.pending_io = true;
-        self.banner = Some(HostBanner::info("Opening pairing window..."));
+        self.banner = Some(HostBanner::info(format!(
+            "Opening pairing window ({})...",
+            scope.label()
+        )));
         self.queued_commands.push(HostCommand::PairOpen {
-            scope: AccessScope::MonitoringReadOnly,
+            scope,
             ttl_secs: 300,
         });
         HostKeyOutcome::Redraw

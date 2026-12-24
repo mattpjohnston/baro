@@ -90,12 +90,20 @@ impl Drop for PidFileGuard {
 struct PairTcpTargetGuard {
     client: barod::pairing::PairHelperClient,
     addr: std::net::SocketAddr,
+    admin_socket: Option<PathBuf>,
+    restarting: bool,
 }
 
 #[cfg(unix)]
 impl Drop for PairTcpTargetGuard {
     fn drop(&mut self) {
+        if self.restarting {
+            return;
+        }
         self.client.clear_barod_tcp_target(self.addr);
+        if let Some(ref admin_sock) = self.admin_socket {
+            self.client.clear_barod_admin_socket(admin_sock);
+        }
     }
 }
 
@@ -120,6 +128,7 @@ fn bind_pair_loopback_target(
 fn init_pair_loopback_bridge(
     server: &DaemonServer,
     existing_loopback: Option<std::net::SocketAddr>,
+    admin_socket: Option<PathBuf>,
     accept_handles: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> Option<PairTcpTargetGuard> {
     let pair_client = barod::pairing::PairHelperClient::from_env();
@@ -135,16 +144,52 @@ fn init_pair_loopback_bridge(
         bound
     };
     let _ = pair_client.record_barod_tcp_target(addr);
+    if let Some(ref sock) = admin_socket {
+        let _ = pair_client.record_barod_admin_socket(sock);
+    }
     let bg_client = pair_client.clone();
+    let bg_admin = admin_socket.clone();
     let _ = std::thread::Builder::new()
         .name(String::from("barod-pair-init"))
         .spawn(move || {
-            let _ = bg_client.reconcile_helper_for_target(addr);
+            let _ = bg_client.reconcile_helper_for_targets(addr, bg_admin.as_deref());
         });
     Some(PairTcpTargetGuard {
         client: pair_client,
         addr,
+        admin_socket,
+        restarting: false,
     })
+}
+
+fn build_daemon_server(cli: &Cli) -> Result<DaemonServer, Box<dyn std::error::Error>> {
+    let saved = if cli.tick_ms.is_some() && cli.history_frames.is_some() {
+        DaemonSettings::default()
+    } else {
+        settings::load(&settings::default_path())?
+    };
+    let effective = DaemonSettings::new(
+        cli.tick_ms.unwrap_or(saved.tick_ms()),
+        cli.history_frames.unwrap_or(saved.history_frames()),
+    )?;
+    let mut config = DaemonConfig {
+        tick_ms: effective.tick_ms(),
+        history_capacity: effective.capacity(),
+        remote_config: (!cli.stdio && !cli.demo).then(|| barod::server::RemoteConfigRuntime {
+            settings_path: settings::default_path(),
+            persistent: true,
+            allow_restart: true,
+            policy_path: None,
+        }),
+        ..DaemonConfig::default()
+    };
+    if cli.demo {
+        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
+        config.preseed = sim.preseed_history(effective.history_frames().min(120));
+        Ok(DaemonServer::spawn(sim, config)?)
+    } else {
+        Ok(DaemonServer::spawn(NativeCollector::new(), config)?)
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -160,27 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let saved = if cli.tick_ms.is_some() && cli.history_frames.is_some() {
-        DaemonSettings::default()
-    } else {
-        settings::load(&settings::default_path())?
-    };
-    let effective = DaemonSettings::new(
-        cli.tick_ms.unwrap_or(saved.tick_ms()),
-        cli.history_frames.unwrap_or(saved.history_frames()),
-    )?;
-    let mut config = DaemonConfig {
-        tick_ms: effective.tick_ms(),
-        history_capacity: effective.capacity(),
-        ..DaemonConfig::default()
-    };
-    let server = if cli.demo {
-        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
-        config.preseed = sim.preseed_history(effective.history_frames().min(120));
-        DaemonServer::spawn(sim, config)?
-    } else {
-        DaemonServer::spawn(NativeCollector::new(), config)?
-    };
+    let server = build_daemon_server(&cli)?;
 
     if cli.stdio {
         server.serve_stdio()?;
@@ -200,8 +225,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let mut owns_default_unix = false;
     #[cfg(unix)]
+    let mut admin_sock_path: Option<PathBuf> = None;
+    #[cfg(unix)]
     if cli.tcp.is_none() || cli.socket.is_some() {
         accept_handles.push(server.serve_unix(&sock_path)?);
+        if !cli.demo {
+            let admin_sock = barod::server::admin_socket_path_for(&sock_path);
+            accept_handles.push(server.serve_admin_unix(&admin_sock)?);
+            admin_sock_path = Some(admin_sock);
+        }
         owns_default_unix = sock_path == default_sock;
     }
 
@@ -220,8 +252,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(unix)]
-    let _pair_target_guard = if !cli.demo && owns_default_unix {
-        init_pair_loopback_bridge(&server, loopback_pair_addr, &mut accept_handles)
+    let mut pair_target_guard = if !cli.demo && owns_default_unix {
+        init_pair_loopback_bridge(
+            &server,
+            loopback_pair_addr,
+            admin_sock_path,
+            &mut accept_handles,
+        )
     } else {
         None
     };
@@ -238,5 +275,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for h in accept_handles {
         let _ = h.join();
     }
+
+    #[cfg(unix)]
+    if server.take_restart_requested() {
+        if let Some(guard) = pair_target_guard.as_mut() {
+            guard.restarting = true;
+        }
+        drop(server);
+        if let Err(err) = exec_self_restart(&cli) {
+            if let Some(guard) = pair_target_guard.as_mut() {
+                guard.restarting = false;
+            }
+            return Err(err);
+        }
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn exec_self_restart(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    // REASON(2026-12-24): Authorized remote restart replaces the current barod process via exec strictly inside barod.
+    #[allow(clippy::disallowed_types)]
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(ref sock) = cli.socket {
+        cmd.arg("--socket").arg(sock);
+    }
+    if let Some(ref tcp) = cli.tcp {
+        cmd.arg("--tcp").arg(tcp);
+    }
+    if cli.demo {
+        cmd.arg("--demo")
+            .arg("--demo-scenario")
+            .arg(match cli.demo_scenario {
+                CliScenario::Ml => "ml",
+                CliScenario::Agents => "agents",
+                CliScenario::Gaming => "gaming",
+            });
+    }
+    let err = std::os::unix::process::CommandExt::exec(&mut cmd);
+    Err(err.into())
 }

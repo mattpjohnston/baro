@@ -21,6 +21,7 @@ use baro_core::workloads::StabilizedWorkload;
 use crate::app::{AppState, ComparisonNotice, ComparisonState, InputMode};
 use crate::settings::{
     ActiveDaemonState, ConfirmDaemonAction, PendingSettingsOp, SettingsBannerKind, SettingsField,
+    SettingsTarget,
 };
 use crate::theme::ThemePalette;
 
@@ -2184,12 +2185,12 @@ fn render_footer(
             ),
         ])
     } else if state.input_mode == InputMode::HostSwitcher {
-        let hint = if width >= 78 {
-            "[j/k] Select  [Enter] Switch  [m] Manage  [Tab] Next  [Esc/h] Close"
+        let hint = if width >= 92 {
+            "[j/k] Select  [Enter] Switch  [c] Config  [m] Manage  [Tab] Next  [Esc/h] Close"
         } else if width >= 56 {
-            "[j/k] Select [Enter] Switch [m] Manage [Esc] Close"
+            "[j/k]Sel [Enter]Use [c]Cfg [m] Manage [Esc]"
         } else {
-            "[j/k]Sel [Enter]Use [m]Manage [Esc]"
+            "[j/k] [Enter] [c]Cfg [m]Mgr [Esc]"
         };
         Line::from(vec![
             Span::styled(" Hosts: ", Style::default().fg(palette.accent)),
@@ -2866,8 +2867,17 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette:
     let mut lines = Vec::new();
     push_settings_field_lines(&mut lines, state, narrow, width, palette);
     push_settings_status_lines(&mut lines, state, body_area.height, width, palette);
-    if !state.settings.demo_mode && state.settings.confirm_action.is_none() {
-        let actions = if width >= 54 {
+    let editor = &state.settings;
+    if !(editor.target.is_unsupported() || editor.demo_mode && editor.target.is_local())
+        && editor.confirm_action.is_none()
+    {
+        let actions = if editor.target.is_remote() {
+            if editor.target.can_restart() && !editor.unknown_outcome {
+                " Daemon: [r] Restart  [g] Reload"
+            } else {
+                " Daemon: [g] Reload (read-only)"
+            }
+        } else if width >= 54 {
             " Daemon: [s] Start  [x] Stop  [r] Restart  [g] Reload"
         } else {
             " Daemon: [s]Start [x]Stop [r]Restart [g]Reload"
@@ -2897,10 +2907,17 @@ fn render_settings_header(
     palette: &ThemePalette,
 ) {
     let editor = &state.settings;
-    let title = if narrow {
-        "Local daemon settings"
-    } else {
-        "Settings — Local daemon"
+    let title = match &editor.target {
+        SettingsTarget::Local if narrow => String::from("Local daemon settings"),
+        SettingsTarget::Local => String::from("Settings — Local daemon"),
+        SettingsTarget::Remote { label, .. } | SettingsTarget::UnsupportedRemote { label, .. }
+            if narrow =>
+        {
+            format!("Daemon: {label}")
+        }
+        SettingsTarget::Remote { label, .. } | SettingsTarget::UnsupportedRemote { label, .. } => {
+            format!("Settings — Remote daemon ({label})")
+        }
     };
     let mut spans = vec![
         Span::styled(
@@ -2909,9 +2926,12 @@ fn render_settings_header(
                 .fg(palette.text_primary)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(title, Style::default().fg(palette.accent)),
+        Span::styled(
+            truncate(&title, usize::from(area.width).saturating_sub(18)),
+            Style::default().fg(palette.accent),
+        ),
     ];
-    if editor.demo_mode {
+    if editor.demo_mode && editor.target.is_local() {
         spans.push(Span::styled(
             "  (demo)",
             Style::default().fg(palette.text_secondary),
@@ -2938,29 +2958,53 @@ fn push_settings_field_lines(
 ) {
     let editor = &state.settings;
     let validation = editor.validate();
-    let target_text = if editor.demo_mode {
-        String::from(" Target: local daemon (disabled in demo mode)")
-    } else if state.host_count() > 1 {
-        let peer_label = state.active_host_label().unwrap_or("peer");
-        let is_remote = !matches!(
-            state.active_host_status(),
-            Some(PeerStatus::Local | PeerStatus::LocalFallback { .. })
-        );
-        if is_remote {
-            format!(" Target: local daemon (viewing peer: {peer_label})")
-        } else {
-            format!(" Target: local daemon (this machine · viewing {peer_label})")
+    let target_text = match &editor.target {
+        SettingsTarget::Local if editor.demo_mode => {
+            String::from(" Target: local daemon (disabled in demo mode)")
         }
-    } else {
-        String::from(" Target: local daemon (this machine)")
+        SettingsTarget::Local if state.host_count() > 1 => {
+            let peer_label = state.active_host_label().unwrap_or("peer");
+            let is_remote = !matches!(
+                state.active_host_status(),
+                Some(PeerStatus::Local | PeerStatus::LocalFallback { .. })
+            );
+            if is_remote {
+                format!(" Target: local daemon (viewing peer: {peer_label})")
+            } else {
+                format!(" Target: local daemon (this machine · viewing {peer_label})")
+            }
+        }
+        SettingsTarget::Local => String::from(" Target: local daemon (this machine)"),
+        SettingsTarget::Remote {
+            label,
+            target,
+            verified_host_id,
+            ..
+        } => {
+            let hid = verified_host_id
+                .as_ref()
+                .map_or("unverified", baro_core::types::HostId::as_str);
+            format!(" Target: {label} ({hid} · {})", target.transport_label())
+        }
+        SettingsTarget::UnsupportedRemote {
+            label, transport, ..
+        } => format!(" Target: {label} ({transport} · unsupported)"),
     };
     lines.push(Line::from(Span::styled(
         truncate(&target_text, width),
         Style::default().fg(palette.text_secondary),
     )));
+    let scope_line = match editor.target.instance_id() {
+        Some(id) => format!(" Access: {} (instance {id})", editor.target.scope_label()),
+        None => format!(" Access: {}", editor.target.scope_label()),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&scope_line, width),
+        Style::default().fg(palette.text_secondary),
+    )));
 
     let confirming = editor.confirm_action.is_some();
-    let editable = !editor.demo_mode && editor.pending_op.is_none() && !confirming;
+    let editable = editor.can_edit_target() && editor.pending_op.is_none() && !confirming;
     lines.push(settings_field_line(
         &SettingsFieldRow {
             focused: editor.focused == SettingsField::TickMs && !confirming,
@@ -3044,6 +3088,10 @@ fn push_settings_status_lines(
             saved.history_frames(),
             saved.retention_label()
         ),
+        None if editor.target.is_remote() && !editor.can_edit_target() => {
+            String::from(" Saved:  requires remote-config grant")
+        }
+        None if editor.target.is_unsupported() => String::from(" Saved:  unavailable"),
         None if editor.load_error.is_some() => String::from(" Saved:  unreadable daemon.json"),
         None => String::from(" Saved:  loading…"),
     };
@@ -3080,29 +3128,14 @@ fn push_settings_status_lines(
         Style::default().fg(active_color),
     )));
 
-    let (draft_line, draft_color) = match validation.parsed {
-        Some(draft) => {
-            let dirty = if !editor.demo_mode && editor.is_dirty() {
-                " · unsaved"
-            } else {
-                ""
-            };
-            (
-                format!(" Draft:  est. retention {}{dirty}", draft.retention_label()),
-                palette.text_secondary,
-            )
-        }
-        None => (
-            String::from(" Draft:  invalid (fix highlighted field)"),
-            palette.pressure,
-        ),
-    };
+    let (draft_line, draft_color) = format_settings_draft_line(editor, validation.parsed, palette);
     lines.push(Line::from(Span::styled(
         truncate(&draft_line, width),
         Style::default().fg(draft_color),
     )));
 
-    if let Some(local_frames) = state.local_buffer_frames()
+    if editor.target.is_local()
+        && let Some(local_frames) = state.local_buffer_frames()
         && local_frames > 0
     {
         lines.push(Line::from(Span::styled(
@@ -3125,6 +3158,48 @@ fn push_settings_status_lines(
     }
 }
 
+fn format_settings_draft_line(
+    editor: &crate::settings::DaemonSettingsEditor,
+    parsed: Option<baro_core::settings::DaemonSettings>,
+    palette: &ThemePalette,
+) -> (String, Color) {
+    match parsed {
+        Some(draft) => {
+            let dirty = !(editor.demo_mode && editor.target.is_local())
+                && editor.can_edit_target()
+                && editor.is_dirty();
+            let baseline = editor.saved.or(match &editor.active {
+                ActiveDaemonState::Running(live) => Some(*live),
+                _ => None,
+            });
+            let delta = baseline
+                .filter(|base| *base != draft)
+                .map_or_default(|base| {
+                    format!(
+                        " ({} -> {})",
+                        base.retention_label(),
+                        draft.retention_label()
+                    )
+                });
+            let dirty_note = if dirty { " · unsaved" } else { "" };
+            (
+                format!(
+                    " Draft:  est. retention {}{delta}{dirty_note}",
+                    draft.retention_label()
+                ),
+                palette.text_secondary,
+            )
+        }
+        None if editor.target.is_unsupported() => {
+            (String::from(" Draft:  unavailable"), palette.text_secondary)
+        }
+        None => (
+            String::from(" Draft:  invalid (fix highlighted field)"),
+            palette.pressure,
+        ),
+    }
+}
+
 fn push_settings_notice_lines(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -3138,15 +3213,24 @@ fn push_settings_notice_lines(
             if body_height >= 12 {
                 lines.push(Line::from(""));
             }
+            let heading = if editor.target.is_remote() {
+                format!(" Confirm restart of {}", editor.target.label())
+            } else {
+                String::from(" Confirm local daemon restart")
+            };
             lines.push(Line::from(Span::styled(
-                truncate(" Confirm local daemon restart", width),
+                truncate(&heading, width),
                 Style::default()
                     .fg(palette.pressure)
                     .add_modifier(Modifier::BOLD),
             )));
             if let Some(saved) = editor.saved {
+                let target_desc = match editor.target.verified_host_id() {
+                    Some(hid) => format!("on {} ({})", editor.target.label(), hid.as_str()),
+                    None => String::from("on this machine"),
+                };
                 let summary = format!(
-                    "Applies {} ms interval and {} frames (est. {}) on this machine.",
+                    "Applies {} ms interval and {} frames (est. {}) {target_desc}.",
                     saved.tick_ms(),
                     saved.history_frames(),
                     saved.retention_label()
@@ -3228,7 +3312,22 @@ fn render_settings_footer(
     let hint = match editor.confirm_action {
         Some(ConfirmDaemonAction::Restart) => " [y/Enter] Confirm restart  [n/Esc] Cancel",
         Some(ConfirmDaemonAction::Stop) => " [y/Enter] Confirm stop  [n/Esc] Cancel",
-        None if editor.demo_mode => " Demo mode (read-only)  [Esc] Close",
+        None if editor.demo_mode && editor.target.is_local() => {
+            " Demo mode (read-only)  [Esc] Close"
+        }
+        None if editor.target.is_unsupported() => " Unsupported transport  [Esc] Close",
+        None if editor.target.is_remote() && !editor.target.can_restart() => {
+            " Read-only  [g] Reload  [Esc] Close"
+        }
+        None if editor.target.is_remote() && editor.unknown_outcome => {
+            " Unknown outcome  [g] Reload  [Esc] Close"
+        }
+        None if editor.target.is_remote() && width >= 96 => {
+            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [r] Restart  [g] Reload  [Esc] Close"
+        }
+        None if editor.target.is_remote() => {
+            " [Enter]Save [d]Reset [r]Restart [g]Reload [Esc]Close"
+        }
         None if width >= 116 => {
             " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [g] Reload  [Esc] Close"
         }

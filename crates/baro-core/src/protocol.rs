@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pairing::AccessScope;
+use crate::settings::DaemonSettings;
 use crate::types::{
     Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, NetworkMetrics,
     NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
@@ -134,6 +136,63 @@ pub enum ClientRequest {
     RemoteConfigMutation {
         action: String,
     },
+    /// Authenticated remote daemon configuration and confirmed restart (`baro-admin` UDS only).
+    RemoteConfig {
+        protocol_version: u32,
+        command: RemoteConfigCommand,
+    },
+}
+
+/// Command sent over the capability-gated `baro-admin` remote configuration channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteConfigCommand {
+    Inspect,
+    Save {
+        expected: DaemonSettings,
+        updated: DaemonSettings,
+    },
+    Reset {
+        expected: DaemonSettings,
+    },
+    Restart {
+        expected: DaemonSettings,
+    },
+}
+
+/// Verified configuration snapshot returned by a persistent `barod` daemon over `baro-admin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConfigState {
+    pub host_id: HostId,
+    pub instance_id: u64,
+    pub protocol_version: u32,
+    pub access_scope: AccessScope,
+    pub persistent_daemon: bool,
+    pub saved: DaemonSettings,
+    pub active: DaemonSettings,
+    pub restart_required: bool,
+    pub supported_operations: Vec<String>,
+}
+
+/// Structured reply to [`ClientRequest::RemoteConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteConfigReply {
+    State(RemoteConfigState),
+    Restarting {
+        host_id: HostId,
+        previous_instance_id: u64,
+        expected: DaemonSettings,
+        history_discarded: bool,
+    },
+    Conflict {
+        message: String,
+        current: RemoteConfigState,
+    },
+    Denied {
+        message: String,
+    },
+    Rejected {
+        message: String,
+    },
 }
 
 /// Server-to-client RPC response / stream message.
@@ -161,6 +220,8 @@ pub enum ServerMessage {
     Error {
         message: String,
     },
+    /// Reply to [`ClientRequest::RemoteConfig`] (appended to preserve v3 discriminants).
+    RemoteConfig(RemoteConfigReply),
 }
 
 /// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.

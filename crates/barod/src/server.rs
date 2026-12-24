@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,9 +16,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::history::HistoryStore;
+use baro_core::pairing::AccessScope;
 use baro_core::protocol::{
     ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
-    ServerMessage, check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
+    RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage,
+    check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
 use baro_core::settings::DaemonSettings;
 use baro_core::types::{HostId, SystemSnapshot};
@@ -32,6 +34,16 @@ const CLIENT_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(150);
 const MIN_CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(25);
 const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime configuration enabling authenticated remote daemon administration on `baro-admin`.
+#[derive(Debug, Clone)]
+pub struct RemoteConfigRuntime {
+    pub settings_path: PathBuf,
+    pub persistent: bool,
+    pub allow_restart: bool,
+    pub policy_path: Option<PathBuf>,
+}
 
 /// Configuration for [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -42,6 +54,7 @@ pub struct DaemonConfig {
     pub max_backfill_batch_bytes: usize,
     pub client_idle_timeout: Duration,
     pub max_tcp_clients: NonZeroUsize,
+    pub remote_config: Option<RemoteConfigRuntime>,
 }
 
 impl Default for DaemonConfig {
@@ -53,6 +66,7 @@ impl Default for DaemonConfig {
             max_backfill_batch_bytes: MAX_BACKFILL_BATCH_BYTES,
             client_idle_timeout: Duration::from_secs(10),
             max_tcp_clients: DEFAULT_MAX_TCP_CLIENTS,
+            remote_config: None,
         }
     }
 }
@@ -69,12 +83,16 @@ struct DaemonShared {
     state: Mutex<DaemonState>,
     changed: Condvar,
     shutdown: AtomicBool,
+    restart_requested: AtomicBool,
+    instance_id: u64,
     active_tcp_clients: AtomicUsize,
     active_unix_clients: AtomicUsize,
     tick_ms: u64,
+    history_capacity: NonZeroUsize,
     max_backfill_batch_bytes: usize,
     client_idle_timeout: Duration,
     max_tcp_clients: usize,
+    remote_config: Option<RemoteConfigRuntime>,
 }
 
 struct ClientSlotGuard {
@@ -123,6 +141,9 @@ pub struct DaemonServer {
 enum ClientPrivilege {
     /// Local OS-protected `0600` Unix domain socket: allows local `Shutdown` and telemetry.
     LocalUnix,
+    /// Capability-gated `baro-admin` Unix socket bridged solely for `BaroRemoteConfig`:
+    /// allows `RemoteConfig` inspection/save/reset/restart, still forbids `Shutdown` and pairing admin.
+    RemoteAdmin,
     /// Remote TCP, paired `BaroReadOnly` tunnel, or SSH stdio stream: read-only telemetry & backfill.
     RemoteReadOnly,
 }
@@ -156,6 +177,12 @@ impl DaemonServer {
         };
 
         let tick_ms = config.tick_ms.max(DaemonSettings::MIN_TICK_MS);
+        let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let instance_id = (now_nanos ^ (u64::from(std::process::id()) << 32) ^ seq) | 1;
         let shared = Arc::new(DaemonShared {
             state: Mutex::new(DaemonState {
                 history,
@@ -164,12 +191,16 @@ impl DaemonServer {
             }),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            restart_requested: AtomicBool::new(false),
+            instance_id,
             active_tcp_clients: AtomicUsize::new(0),
             active_unix_clients: AtomicUsize::new(0),
             tick_ms,
+            history_capacity: config.history_capacity,
             max_backfill_batch_bytes: config.max_backfill_batch_bytes,
             client_idle_timeout: config.client_idle_timeout,
             max_tcp_clients: config.max_tcp_clients.get(),
+            remote_config: config.remote_config,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -200,6 +231,18 @@ impl DaemonServer {
             Ok(guard) => guard.history.len(),
             Err(poisoned) => poisoned.into_inner().history.len(),
         }
+    }
+
+    /// Monotonic non-zero instance identifier unique to this daemon process lifetime.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.shared.instance_id
+    }
+
+    /// Consumes whether an authorized remote restart request initiated shutdown.
+    #[must_use]
+    pub fn take_restart_requested(&self) -> bool {
+        self.shared.restart_requested.swap(false, Ordering::AcqRel)
     }
 
     /// Requests graceful shutdown and notifies blocked subscribers.
@@ -247,9 +290,33 @@ impl DaemonServer {
         thread::Builder::new()
             .name(String::from("barod-unix-accept"))
             .spawn(move || {
-                accept_unix_loop(&listener, &shared);
+                accept_unix_loop(&listener, &shared, ClientPrivilege::LocalUnix);
                 let _ = fs::remove_file(&sock_path);
                 let _ = fs::remove_file(&pid_path);
+            })
+    }
+
+    /// Binds the dedicated `0o600` admin Unix domain socket bridged solely for `BaroRemoteConfig`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::AddrInUse`] if an active listener already serves `path`, or any bind/I/O error.
+    #[cfg(unix)]
+    pub fn serve_admin_unix(&self, path: &Path) -> io::Result<JoinHandle<()>> {
+        prepare_unix_socket_path(path)?;
+        let listener = UnixListener::bind(path)?;
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        listener.set_nonblocking(true)?;
+
+        let shared = Arc::clone(&self.shared);
+        let sock_path = path.to_path_buf();
+        thread::Builder::new()
+            .name(String::from("barod-admin-accept"))
+            .spawn(move || {
+                accept_unix_loop(&listener, &shared, ClientPrivilege::RemoteAdmin);
+                let _ = fs::remove_file(&sock_path);
             })
     }
 
@@ -306,6 +373,24 @@ pub fn default_socket_path() -> PathBuf {
 #[must_use]
 pub fn pid_path_for_socket(socket_path: &Path) -> PathBuf {
     socket_path.with_extension("pid")
+}
+
+/// Default per-user Unix socket location for `baro-admin`.
+#[cfg(unix)]
+#[must_use]
+pub fn default_admin_socket_path() -> PathBuf {
+    admin_socket_path_for(&default_socket_path())
+}
+
+/// Companion `baro-admin` Unix socket path placed beside `socket_path` in the same private directory.
+#[must_use]
+pub fn admin_socket_path_for(socket_path: &Path) -> PathBuf {
+    let stem = socket_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("barod");
+    socket_path.with_file_name(format!("{stem}-admin.sock"))
 }
 
 /// Default loopback TCP address string.
@@ -498,10 +583,14 @@ fn prepare_unix_socket_path_with_default(
 }
 
 #[cfg(unix)]
-fn accept_unix_loop(listener: &UnixListener, shared: &Arc<DaemonShared>) {
+fn accept_unix_loop(
+    listener: &UnixListener,
+    shared: &Arc<DaemonShared>,
+    privilege: ClientPrivilege,
+) {
     while !shared.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _addr)) => spawn_unix_client(stream, Arc::clone(shared)),
+            Ok((stream, _addr)) => spawn_unix_client(stream, Arc::clone(shared), privilege),
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
             }
@@ -518,7 +607,11 @@ fn accept_unix_loop(listener: &UnixListener, shared: &Arc<DaemonShared>) {
 }
 
 #[cfg(unix)]
-fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
+fn spawn_unix_client(
+    mut stream: UnixStream,
+    shared: Arc<DaemonShared>,
+    privilege: ClientPrivilege,
+) {
     let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared), true) else {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -542,7 +635,7 @@ fn spawn_unix_client(mut stream: UnixStream, shared: Arc<DaemonShared>) {
         .name(String::from("barod-unix-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, ClientPrivilege::LocalUnix, idle);
+            let _ = serve_stream(stream, writer, &shared, privilege, idle);
         });
 }
 
@@ -599,6 +692,21 @@ fn serve_stream<R: Read, W: Write>(
                     },
                 )?;
                 return Ok(());
+            }
+            ClientRequest::RemoteConfig {
+                protocol_version,
+                command,
+            } => {
+                let should_shutdown = handle_remote_config_request(
+                    &mut writer,
+                    shared,
+                    privilege,
+                    protocol_version,
+                    &command,
+                )?;
+                if should_shutdown {
+                    return Ok(());
+                }
             }
             ClientRequest::RequestBackfill {
                 protocol_version,
@@ -669,17 +777,260 @@ const fn restricted_mutation_error(
         (ClientRequest::PairingMutation { .. }, ClientPrivilege::LocalUnix) => {
             "pairing mutations are handled via local baro-net-pair UDS"
         }
-        (ClientRequest::PairingMutation { .. }, ClientPrivilege::RemoteReadOnly) => {
-            "permission_denied: pairing and grant mutations require local unix socket"
-        }
+        (
+            ClientRequest::PairingMutation { .. },
+            ClientPrivilege::RemoteAdmin | ClientPrivilege::RemoteReadOnly,
+        ) => "permission_denied: pairing and grant mutations require local unix socket",
         (ClientRequest::RemoteConfigMutation { .. }, ClientPrivilege::LocalUnix) => {
             "local daemon configuration is managed via daemon.json"
+        }
+        (_, ClientPrivilege::RemoteAdmin) => {
+            "permission_denied: use RemoteConfig over baro-admin for daemon settings"
         }
         (_, ClientPrivilege::RemoteReadOnly) => {
             "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations"
         }
         (_, ClientPrivilege::LocalUnix) => "unsupported local request",
     }
+}
+
+fn current_active_settings(shared: &DaemonShared) -> Result<DaemonSettings, String> {
+    DaemonSettings::new(shared.tick_ms, shared.history_capacity.get()).map_err(String::from)
+}
+
+fn current_host_id(shared: &DaemonShared) -> HostId {
+    match shared.state.lock() {
+        Ok(guard) => guard.host_id.clone(),
+        Err(poisoned) => poisoned.into_inner().host_id.clone(),
+    }
+}
+
+fn build_remote_config_state(
+    shared: &DaemonShared,
+    runtime: &RemoteConfigRuntime,
+) -> Result<RemoteConfigState, String> {
+    let saved = crate::settings::load(&runtime.settings_path)
+        .map_err(|err| format!("failed to read daemon settings: {err}"))?;
+    let active = current_active_settings(shared)?;
+    let mut supported_operations = vec![
+        String::from("inspect"),
+        String::from("save"),
+        String::from("reset"),
+    ];
+    if runtime.allow_restart {
+        supported_operations.push(String::from("restart"));
+    }
+    Ok(RemoteConfigState {
+        host_id: current_host_id(shared),
+        instance_id: shared.instance_id,
+        protocol_version: PROTOCOL_VERSION,
+        access_scope: AccessScope::RemoteConfig,
+        persistent_daemon: runtime.persistent,
+        saved,
+        active,
+        restart_required: active != saved,
+        supported_operations,
+    })
+}
+
+fn handle_remote_config_request<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    privilege: ClientPrivilege,
+    protocol_version: u32,
+    command: &RemoteConfigCommand,
+) -> Result<bool, ProtocolError> {
+    if privilege != ClientPrivilege::RemoteAdmin {
+        let msg = match privilege {
+            ClientPrivilege::LocalUnix => "local daemon configuration is managed via daemon.json",
+            ClientPrivilege::RemoteReadOnly => {
+                "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations"
+            }
+            ClientPrivilege::RemoteAdmin => "permission_denied",
+        };
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Denied {
+                message: String::from(msg),
+            }),
+        )?;
+        return Ok(false);
+    }
+
+    if let Err(err) = check_protocol_version(protocol_version) {
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Rejected {
+                message: err.to_string(),
+            }),
+        )?;
+        return Ok(false);
+    }
+
+    let Some(runtime) = shared.remote_config.as_ref().filter(|r| r.persistent) else {
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Denied {
+                message: String::from("remote configuration requires a persistent daemon"),
+            }),
+        )?;
+        return Ok(false);
+    };
+
+    let policy_path = runtime
+        .policy_path
+        .clone()
+        .unwrap_or_else(crate::pairing::default_policy_path);
+    let policy = crate::pairing::evaluate_policy_file(&policy_path);
+    if !policy.effective.remote_pairing_enabled
+        || !policy.effective.allows_scope(AccessScope::RemoteConfig)
+    {
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Denied {
+                message: String::from(
+                    "permission_denied: remote_config is disabled by device-policy.jsonc",
+                ),
+            }),
+        )?;
+        return Ok(false);
+    }
+
+    match *command {
+        RemoteConfigCommand::Inspect => {
+            let reply = match build_remote_config_state(shared, runtime) {
+                Ok(state) => RemoteConfigReply::State(state),
+                Err(message) => RemoteConfigReply::Rejected { message },
+            };
+            write_frame(writer, &ServerMessage::RemoteConfig(reply))?;
+            Ok(false)
+        }
+        RemoteConfigCommand::Save { expected, updated } => {
+            let reply = apply_remote_config_save(shared, runtime, expected, updated);
+            write_frame(writer, &ServerMessage::RemoteConfig(reply))?;
+            Ok(false)
+        }
+        RemoteConfigCommand::Reset { expected } => {
+            let reply =
+                apply_remote_config_save(shared, runtime, expected, DaemonSettings::default());
+            write_frame(writer, &ServerMessage::RemoteConfig(reply))?;
+            Ok(false)
+        }
+        RemoteConfigCommand::Restart { expected } => {
+            handle_remote_restart(writer, shared, runtime, expected)
+        }
+    }
+}
+
+fn apply_remote_config_save(
+    shared: &DaemonShared,
+    runtime: &RemoteConfigRuntime,
+    expected: DaemonSettings,
+    updated: DaemonSettings,
+) -> RemoteConfigReply {
+    match crate::settings::save(&runtime.settings_path, expected, updated) {
+        Ok(()) => match build_remote_config_state(shared, runtime) {
+            Ok(state) => RemoteConfigReply::State(state),
+            Err(message) => RemoteConfigReply::Rejected { message },
+        },
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            match build_remote_config_state(shared, runtime) {
+                Ok(current) => RemoteConfigReply::Conflict {
+                    message: err.to_string(),
+                    current,
+                },
+                Err(message) => RemoteConfigReply::Rejected { message },
+            }
+        }
+        Err(err) => RemoteConfigReply::Rejected {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn handle_remote_restart<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    runtime: &RemoteConfigRuntime,
+    expected: DaemonSettings,
+) -> Result<bool, ProtocolError> {
+    if !runtime.allow_restart {
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Rejected {
+                message: String::from("remote restart is disabled on this daemon"),
+            }),
+        )?;
+        return Ok(false);
+    }
+
+    let lock = match crate::client::lock_config(&runtime.settings_path, "lock") {
+        Ok(lock) => lock,
+        Err(err) => {
+            write_frame(
+                writer,
+                &ServerMessage::RemoteConfig(RemoteConfigReply::Rejected {
+                    message: format!("failed to lock daemon settings: {err}"),
+                }),
+            )?;
+            return Ok(false);
+        }
+    };
+    let latest = match crate::settings::load(&runtime.settings_path) {
+        Ok(saved) => saved,
+        Err(err) => {
+            write_frame(
+                writer,
+                &ServerMessage::RemoteConfig(RemoteConfigReply::Rejected {
+                    message: format!("failed to read daemon settings: {err}"),
+                }),
+            )?;
+            return Ok(false);
+        }
+    };
+    if latest != expected {
+        let reply = match build_remote_config_state(shared, runtime) {
+            Ok(current) => RemoteConfigReply::Conflict {
+                message: String::from(
+                    "daemon settings changed in another client, reload before restarting",
+                ),
+                current,
+            },
+            Err(message) => RemoteConfigReply::Rejected { message },
+        };
+        drop(lock);
+        write_frame(writer, &ServerMessage::RemoteConfig(reply))?;
+        return Ok(false);
+    }
+
+    let exe_ok = std::env::current_exe().is_ok_and(|path| path.is_file());
+    if !exe_ok {
+        drop(lock);
+        write_frame(
+            writer,
+            &ServerMessage::RemoteConfig(RemoteConfigReply::Rejected {
+                message: String::from(
+                    "cannot restart daemon: current executable path is unavailable",
+                ),
+            }),
+        )?;
+        return Ok(false);
+    }
+    drop(lock);
+
+    write_frame(
+        writer,
+        &ServerMessage::RemoteConfig(RemoteConfigReply::Restarting {
+            host_id: current_host_id(shared),
+            previous_instance_id: shared.instance_id,
+            expected,
+            history_discarded: true,
+        }),
+    )?;
+    let _ = writer.flush();
+    shared.restart_requested.store(true, Ordering::Release);
+    request_shutdown(shared);
+    Ok(true)
 }
 
 fn send_hello_and_backfill<W: Write>(
@@ -802,7 +1153,8 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     ClientRequest::PairingMutation { .. } => {
                         Some("permission_denied: pairing and grant mutations are disabled over stdio proxy")
                     }
-                    ClientRequest::RemoteConfigMutation { .. } => {
+                    ClientRequest::RemoteConfigMutation { .. }
+                    | ClientRequest::RemoteConfig { .. } => {
                         Some("permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations over stdio proxy")
                     }
                     ClientRequest::Ping { .. }

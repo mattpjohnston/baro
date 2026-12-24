@@ -1522,12 +1522,12 @@ fn render_host_pair_overview(
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = chrome.ftr {
-        let hint = if width >= 92 {
-            " [o] Open  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
-        } else if width >= 56 {
-            " [o]Open [i]Join [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
+        let hint = if width >= 104 {
+            " [o] Open  [t] Scope  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
+        } else if width >= 62 {
+            " [o]Open [t]Scope [i]Join [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
         } else {
-            " [o]Open [c]SAS [r]Rev [g]Ref [Esc]"
+            " [o]Open [t]Scope [c]SAS [r]Rev [Esc]"
         };
         render_modal_footer(frame, ftr, hint, palette);
     }
@@ -1576,8 +1576,9 @@ fn build_pair_header_lines(
                 }
             }
             if pair.actions_allowed() {
+                let scope_line = format!(" Invite scope: {} ([t] toggle)", pair.open_scope.label());
                 top_lines.push(Line::from(Span::styled(
-                    truncate(" Scope: Monitoring read-only (BaroReadOnly)", width),
+                    truncate(&scope_line, width),
                     Style::default().fg(palette.text_secondary),
                 )));
             }

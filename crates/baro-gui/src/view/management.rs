@@ -24,12 +24,14 @@ enum Command {
     Host(HostField),
     Metric(baro_core::profiles::Metric),
     Probe,
+    HostSettings,
     Preview,
     Save,
     Cancel,
     PairOpenPanel,
     PairRefresh,
     PairMove(bool),
+    PairToggleScope,
     PairOpenWindow,
     PairStartAccept,
     PairAcceptField(AcceptInviteField),
@@ -139,6 +141,14 @@ impl BaroGuiView {
                     Self::run_management(job, cx);
                 }
             }
+            Command::HostSettings => {
+                if let Some(host) = m.hosts.list().get(m.selected).cloned() {
+                    let label = host.label.as_str().to_owned();
+                    let endpoints = host.endpoints;
+                    m.close();
+                    self.open_settings_for_endpoints(&label, &endpoints, cx);
+                }
+            }
             Command::Tab => m.switch_tab(),
             Command::Select(i) => m.select(i),
             Command::Move(down) => m.move_selection(down),
@@ -190,6 +200,10 @@ impl BaroGuiView {
             Command::PairRefresh => m.refresh_pair(),
             Command::PairMove(down) => {
                 m.move_pair_selection(down);
+                None
+            }
+            Command::PairToggleScope => {
+                m.toggle_pair_open_scope();
                 None
             }
             Command::PairOpenWindow => m.open_pairing_window(),
@@ -250,6 +264,7 @@ impl BaroGuiView {
             let action = match key {
                 "up" | "k" => Command::PairMove(false),
                 "down" | "j" => Command::PairMove(true),
+                "t" => Command::PairToggleScope,
                 "o" => Command::PairOpenWindow,
                 "i" => Command::PairStartAccept,
                 "c" | "enter" => Command::PairConfirmSelected,
@@ -273,6 +288,7 @@ impl BaroGuiView {
             "d" => Command::Remove,
             "r" if lens => Command::Restore,
             "p" if !lens => Command::Probe,
+            "c" if !lens => Command::HostSettings,
             "g" if !lens => Command::PairOpenPanel,
             "p" if ks.modifiers.shift => Command::Target,
             "p" => Command::Prefer,
@@ -476,6 +492,7 @@ impl BaroGuiView {
             } else {
                 actions.extend([
                     ("Edit", Command::Edit),
+                    ("Daemon settings", Command::HostSettings),
                     ("Test connection", Command::Probe),
                     ("Remove", Command::Remove),
                 ]);
@@ -619,6 +636,11 @@ impl BaroGuiView {
         if pair.actions_allowed() {
             footer = footer
                 .child(control(
+                    format!("Scope: {} (T)", pair.open_scope.label()),
+                    false,
+                    Command::PairToggleScope,
+                ))
+                .child(control(
                     "Open pairing".into(),
                     true,
                     Command::PairOpenWindow,
@@ -668,11 +690,10 @@ impl BaroGuiView {
             );
         }
         if pair.actions_allowed() {
-            content = content.child(
-                div()
-                    .text_color(pal.text_secondary)
-                    .child("Scope   Monitoring read-only (BaroReadOnly)"),
-            );
+            content = content.child(div().text_color(pal.text_secondary).child(format!(
+                "Invite scope   {} (press T to toggle)",
+                pair.open_scope.label()
+            )));
         }
         if let Some(ref opened) = pair.opened
             && let Some(ref invite) = opened.session.invite_token

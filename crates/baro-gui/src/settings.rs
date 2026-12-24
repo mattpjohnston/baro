@@ -1,10 +1,15 @@
-//! Local daemon settings editor: pure draft state plus the I/O backends it drives.
-//!
-//! The editor always targets this machine's daemon, whichever host the workspace views.
+//! Local and paired remote daemon settings editor: pure draft state plus I/O backends.
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use baro_core::pairing::AccessScope;
 use baro_core::settings::DaemonSettings;
+use baro_core::types::HostId;
+use barod::pairing::PairHelperClient;
+use barod::remote_config::{
+    RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, restart_remote,
+    save_remote,
+};
 
 /// Saved file values and the running daemon's values, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,11 +18,43 @@ pub struct SettingsReadout {
     pub active: Result<DaemonSettings, String>,
 }
 
+/// Verified metadata for a remote paired daemon settings target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTargetInfo {
+    pub host_id: HostId,
+    pub access_scope: AccessScope,
+    pub instance_id: Option<u64>,
+    pub can_edit: bool,
+    pub can_restart: bool,
+    pub read_only_reason: Option<String>,
+}
+
+/// Target-aware readout returned by [`SettingsBackend::load_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsLoadOutcome {
+    pub saved: Option<DaemonSettings>,
+    pub active: Result<DaemonSettings, String>,
+    pub remote: Option<RemoteTargetInfo>,
+    pub notice: Option<SettingsNotice>,
+}
+
+/// Verified result of restarting a local or paired remote daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartSuccess {
+    pub active: DaemonSettings,
+    pub saved: DaemonSettings,
+    pub instance_id: Option<u64>,
+    pub previous_instance_id: Option<u64>,
+    pub samples_resumed: Option<bool>,
+}
+
 /// Why a save did not land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
     /// Another client changed the file since this editor last read it.
     Conflict,
+    /// Write may have landed before the transport dropped; reload before retrying.
+    UnknownOutcome(String),
     Failed(String),
 }
 
@@ -26,6 +63,51 @@ pub enum SaveError {
 pub(crate) enum SettingsBackend {
     Local,
     Demo(SimulatedBackend),
+    Remote(RemoteTarget),
+    UnsupportedRemote {
+        label: String,
+        transport: String,
+        reason: String,
+    },
+}
+
+impl SettingsBackend {
+    #[must_use]
+    pub(crate) const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_) | Self::UnsupportedRemote { .. })
+    }
+
+    #[must_use]
+    pub(crate) const fn is_unsupported(&self) -> bool {
+        matches!(self, Self::UnsupportedRemote { .. })
+    }
+
+    #[must_use]
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Local => String::from("local"),
+            Self::Demo(_) => String::from("local (demo)"),
+            Self::Remote(t) => t.label.clone(),
+            Self::UnsupportedRemote { label, .. } => label.clone(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn transport(&self) -> Option<String> {
+        match self {
+            Self::Local | Self::Demo(_) => None,
+            Self::Remote(t) => Some(t.transport_label()),
+            Self::UnsupportedRemote { transport, .. } => Some(transport.clone()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unsupported_reason(&self) -> Option<String> {
+        match self {
+            Self::UnsupportedRemote { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,72 +170,205 @@ impl SettingsBackend {
         Ok(SettingsReadout { saved, active })
     }
 
+    pub(crate) fn load_outcome(&self) -> Result<SettingsLoadOutcome, String> {
+        match self {
+            Self::Local | Self::Demo(_) => self.load().map(|r| SettingsLoadOutcome {
+                saved: Some(r.saved),
+                active: r.active,
+                remote: None,
+                notice: None,
+            }),
+            Self::UnsupportedRemote { reason, .. } => Err(reason.clone()),
+            Self::Remote(target) => {
+                let client = PairHelperClient::from_env();
+                match inspect_remote(&client, target).map_err(|e| e.to_string())? {
+                    RemoteConfigInspect::Authorized(state) => Ok(SettingsLoadOutcome {
+                        saved: Some(state.saved),
+                        active: Ok(state.active),
+                        remote: Some(RemoteTargetInfo {
+                            host_id: state.host_id,
+                            access_scope: state.access_scope,
+                            instance_id: Some(state.instance_id),
+                            can_edit: state.persistent_daemon
+                                && state.supported_operations.iter().any(|op| op == "save"),
+                            can_restart: state.persistent_daemon
+                                && state.supported_operations.iter().any(|op| op == "restart"),
+                            read_only_reason: None,
+                        }),
+                        notice: None,
+                    }),
+                    RemoteConfigInspect::ReadOnly {
+                        host_id,
+                        active,
+                        access_scope,
+                        reason,
+                    } => Ok(SettingsLoadOutcome {
+                        saved: None,
+                        active: Ok(active),
+                        remote: Some(RemoteTargetInfo {
+                            host_id,
+                            access_scope,
+                            instance_id: None,
+                            can_edit: false,
+                            can_restart: false,
+                            read_only_reason: Some(reason.clone()),
+                        }),
+                        notice: Some(SettingsNotice::Error(format!("read-only: {reason}"))),
+                    }),
+                }
+            }
+        }
+    }
+
     pub(crate) fn save(
         &self,
+        expected_host_id: Option<&HostId>,
         expected: DaemonSettings,
         updated: DaemonSettings,
     ) -> Result<(), SaveError> {
-        if let Self::Demo(demo) = self {
-            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.saved != expected {
-                return Err(SaveError::Conflict);
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.saved != expected {
+                    return Err(SaveError::Conflict);
+                }
+                state.saved = updated;
+                Ok(())
             }
-            state.saved = updated;
-            return Ok(());
+            Self::Local => {
+                barod::settings::save(&barod::settings::default_path(), expected, updated).map_err(
+                    |e| {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            SaveError::Conflict
+                        } else {
+                            SaveError::Failed(e.to_string())
+                        }
+                    },
+                )
+            }
+            Self::Remote(target) => {
+                let Some(host_id) = expected_host_id else {
+                    return Err(SaveError::Failed(String::from(
+                        "reload remote host identity before saving",
+                    )));
+                };
+                let client = PairHelperClient::from_env();
+                match save_remote(&client, target, host_id, expected, updated) {
+                    Ok(_) => Ok(()),
+                    Err(RemoteConfigError::Conflict { .. }) => Err(SaveError::Conflict),
+                    Err(RemoteConfigError::UnknownOutcome { message, .. }) => {
+                        Err(SaveError::UnknownOutcome(message))
+                    }
+                    Err(err) => Err(SaveError::Failed(err.to_string())),
+                }
+            }
+            Self::UnsupportedRemote { reason, .. } => Err(SaveError::Failed(reason.clone())),
         }
-        barod::settings::save(&barod::settings::default_path(), expected, updated).map_err(|e| {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                SaveError::Conflict
-            } else {
-                SaveError::Failed(e.to_string())
-            }
-        })
     }
 
     pub(crate) fn start(&self, expected: DaemonSettings) -> Result<DaemonSettings, String> {
-        if let Self::Demo(demo) = self {
-            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.saved != expected {
-                return Err(String::from(
-                    "settings changed in another client, reopen Settings",
-                ));
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.saved != expected {
+                    return Err(String::from(
+                        "settings changed in another client, reopen Settings",
+                    ));
+                }
+                if state.active.is_some() {
+                    return Err(String::from("local daemon is already running"));
+                }
+                state.active = Some(state.saved);
+                Ok(state.saved)
             }
-            if state.active.is_some() {
-                return Err(String::from("local daemon is already running"));
+            Self::Local => barod::settings::start(expected).map_err(|e| e.to_string()),
+            Self::Remote(_) | Self::UnsupportedRemote { .. } => {
+                Err(String::from("start is local-only"))
             }
-            state.active = Some(state.saved);
-            return Ok(state.saved);
         }
-        barod::settings::start(expected).map_err(|e| e.to_string())
     }
 
     pub(crate) fn stop(&self) -> Result<(), String> {
-        if let Self::Demo(demo) = self {
-            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.active.is_none() {
-                return Err(String::from("local daemon is unavailable"));
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.active.is_none() {
+                    return Err(String::from("local daemon is unavailable"));
+                }
+                state.active = None;
+                Ok(())
             }
-            state.active = None;
-            return Ok(());
+            Self::Local => barod::settings::stop().map_err(|e| e.to_string()),
+            Self::Remote(_) | Self::UnsupportedRemote { .. } => {
+                Err(String::from("stop is local-only"))
+            }
         }
-        barod::settings::stop().map_err(|e| e.to_string())
     }
 
-    pub(crate) fn restart(&self, expected: DaemonSettings) -> Result<DaemonSettings, String> {
-        if let Self::Demo(demo) = self {
-            let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.saved != expected {
-                return Err(String::from(
-                    "settings changed in another client, reopen Settings",
-                ));
+    pub(crate) fn restart(
+        &self,
+        expected_host_id: Option<&HostId>,
+        expected: DaemonSettings,
+    ) -> Result<RestartSuccess, SaveError> {
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.saved != expected {
+                    return Err(SaveError::Conflict);
+                }
+                if state.active.is_none() {
+                    return Err(SaveError::Failed(String::from(
+                        "local daemon is unavailable, try Start",
+                    )));
+                }
+                state.active = Some(state.saved);
+                Ok(RestartSuccess {
+                    active: state.saved,
+                    saved: state.saved,
+                    instance_id: None,
+                    previous_instance_id: None,
+                    samples_resumed: None,
+                })
             }
-            if state.active.is_none() {
-                return Err(String::from("local daemon is unavailable, try Start"));
+            Self::Local => barod::settings::restart(expected)
+                .map(|active| RestartSuccess {
+                    active,
+                    saved: expected,
+                    instance_id: None,
+                    previous_instance_id: None,
+                    samples_resumed: None,
+                })
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        SaveError::Conflict
+                    } else {
+                        SaveError::Failed(e.to_string())
+                    }
+                }),
+            Self::Remote(target) => {
+                let Some(host_id) = expected_host_id else {
+                    return Err(SaveError::Failed(String::from(
+                        "reload remote host identity before restarting",
+                    )));
+                };
+                let client = PairHelperClient::from_env();
+                match restart_remote(&client, target, host_id, expected) {
+                    Ok(outcome) => Ok(RestartSuccess {
+                        active: outcome.state.active,
+                        saved: outcome.state.saved,
+                        instance_id: Some(outcome.state.instance_id),
+                        previous_instance_id: Some(outcome.previous_instance_id),
+                        samples_resumed: Some(outcome.samples_resumed),
+                    }),
+                    Err(RemoteConfigError::Conflict { .. }) => Err(SaveError::Conflict),
+                    Err(RemoteConfigError::UnknownOutcome { message, .. }) => {
+                        Err(SaveError::UnknownOutcome(message))
+                    }
+                    Err(err) => Err(SaveError::Failed(err.to_string())),
+                }
             }
-            state.active = Some(state.saved);
-            return Ok(state.saved);
+            Self::UnsupportedRemote { reason, .. } => Err(SaveError::Failed(reason.clone())),
         }
-        barod::settings::restart(expected).map_err(|e| e.to_string())
     }
 }
 
@@ -191,10 +406,23 @@ pub enum SettingsNotice {
 
 const MAX_DIGITS: usize = 20;
 
-/// Draft and status for the local daemon settings dialog.
+/// Draft and status for the local or paired remote daemon settings dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// REASON(2026-12-24): Independent modal capability/state flags mirror the verified remote target contract without nested enum boilerplate.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SettingsEditor {
     pub open: bool,
+    pub generation: u64,
+    pub is_remote: bool,
+    pub is_unsupported: bool,
+    pub target_label: String,
+    pub transport: Option<String>,
+    pub verified_host_id: Option<HostId>,
+    pub access_scope: Option<AccessScope>,
+    pub instance_id: Option<u64>,
+    pub can_edit: bool,
+    pub can_restart: bool,
+    pub unknown_outcome: bool,
     pub focus: SettingsField,
     pub interval_draft: String,
     pub history_draft: String,
@@ -210,6 +438,17 @@ impl Default for SettingsEditor {
     fn default() -> Self {
         Self {
             open: false,
+            generation: 0,
+            is_remote: false,
+            is_unsupported: false,
+            target_label: String::from("local"),
+            transport: None,
+            verified_host_id: None,
+            access_scope: None,
+            instance_id: None,
+            can_edit: true,
+            can_restart: true,
+            unknown_outcome: false,
             focus: SettingsField::Interval,
             interval_draft: String::new(),
             history_draft: String::new(),
@@ -223,19 +462,41 @@ impl Default for SettingsEditor {
 }
 
 impl SettingsEditor {
-    /// Returns true when the dialog needs a fresh readout.
+    /// Returns true when the dialog needs a fresh readout for the local daemon.
     #[must_use]
     pub fn open(&mut self) -> bool {
-        if self.busy != SettingsBusy::Idle {
-            self.open = true;
-            return false;
-        }
+        self.open_for_target(false, false, String::from("local"), None, None)
+    }
+
+    /// Opens the dialog locked to one target, returning `true` when an async load is needed.
+    #[must_use]
+    pub fn open_for_target(
+        &mut self,
+        is_remote: bool,
+        is_unsupported: bool,
+        target_label: String,
+        transport: Option<String>,
+        unsupported_reason: Option<String>,
+    ) -> bool {
+        let next_gen = self.generation.wrapping_add(1);
         *self = Self {
             open: true,
-            busy: SettingsBusy::Loading,
+            generation: next_gen,
+            is_remote,
+            is_unsupported,
+            target_label,
+            transport,
+            can_edit: !is_remote && !is_unsupported,
+            can_restart: !is_remote && !is_unsupported,
+            busy: if is_unsupported {
+                SettingsBusy::Idle
+            } else {
+                SettingsBusy::Loading
+            },
+            notice: unsupported_reason.map(SettingsNotice::Error),
             ..Self::default()
         };
-        true
+        !is_unsupported
     }
 
     /// Closes the dialog and drops the draft; an in-flight operation still reports back.
@@ -276,18 +537,71 @@ impl SettingsEditor {
         self.history_draft = settings.history_frames().to_string();
     }
 
+    /// Human-readable access scope label for the bound target.
+    #[must_use]
+    pub const fn scope_label(&self) -> &'static str {
+        if !self.is_remote {
+            return "Local owner";
+        }
+        if self.is_unsupported {
+            return "Unsupported transport";
+        }
+        match self.access_scope {
+            Some(AccessScope::RemoteConfig) => "Remote config",
+            Some(AccessScope::MonitoringReadOnly) => "Monitoring (read-only)",
+            None => "Checking access...",
+        }
+    }
+
     /// Applies a readout; a dirty draft survives so a conflict never discards typing.
     pub fn apply_loaded(&mut self, readout: Result<SettingsReadout, String>) {
+        let mapped = readout.map(|r| SettingsLoadOutcome {
+            saved: Some(r.saved),
+            active: r.active,
+            remote: None,
+            notice: None,
+        });
+        self.apply_loaded_outcome(mapped);
+    }
+
+    /// Applies a generation-guarded target-aware readout, ignoring stale replies.
+    pub fn apply_loaded_gen(
+        &mut self,
+        generation: u64,
+        outcome: Result<SettingsLoadOutcome, String>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        self.apply_loaded_outcome(outcome);
+    }
+
+    fn apply_loaded_outcome(&mut self, outcome: Result<SettingsLoadOutcome, String>) {
         if self.busy == SettingsBusy::Loading {
             self.busy = SettingsBusy::Idle;
         }
-        match readout {
-            Ok(readout) => {
+        match outcome {
+            Ok(outcome) => {
                 let keep_draft = self.saved.is_some() && self.is_dirty();
-                self.saved = Some(readout.saved);
-                self.active = Some(readout.active);
-                if !keep_draft {
-                    self.fill_from(readout.saved);
+                if let Some(info) = outcome.remote {
+                    self.verified_host_id = Some(info.host_id);
+                    self.access_scope = Some(info.access_scope);
+                    self.instance_id = info.instance_id;
+                    self.can_edit = info.can_edit;
+                    self.can_restart = info.can_restart;
+                }
+                self.unknown_outcome = false;
+                self.saved = outcome.saved;
+                self.active = Some(outcome.active);
+                if let Some(saved) = outcome.saved {
+                    if !keep_draft {
+                        self.fill_from(saved);
+                    }
+                } else if let Some(Ok(active)) = self.active {
+                    self.fill_from(active);
+                }
+                if let Some(notice) = outcome.notice {
+                    self.notice = Some(notice);
                 }
             }
             Err(e) => {
@@ -307,6 +621,9 @@ impl SettingsEditor {
             && self.busy == SettingsBusy::Idle
             && self.saved.is_some()
             && self.confirm.is_none()
+            && !self.is_unsupported
+            && self.can_edit
+            && !self.unknown_outcome
     }
 
     pub fn focus_field(&mut self, field: SettingsField) {
@@ -390,14 +707,32 @@ impl SettingsEditor {
         }
     }
 
+    /// Records a save result, ignoring stale replies from an earlier modal target.
+    pub fn finish_save_gen(
+        &mut self,
+        generation: u64,
+        updated: DaemonSettings,
+        result: Result<(), SaveError>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.finish_save(updated, result)
+    }
+
     /// Records a save result. A conflict keeps the draft and asks the caller to reload.
     pub fn finish_save(&mut self, updated: DaemonSettings, result: Result<(), SaveError>) -> bool {
         self.busy = SettingsBusy::Idle;
         match result {
             Ok(()) => {
                 self.saved = Some(updated);
+                self.unknown_outcome = false;
                 self.notice = Some(SettingsNotice::Info(if self.restart_pending() {
-                    String::from("saved, restart the daemon to apply")
+                    if self.is_remote {
+                        String::from("saved remotely, restart the remote daemon to apply")
+                    } else {
+                        String::from("saved, restart the daemon to apply")
+                    }
                 } else if matches!(self.active, Some(Err(_))) {
                     String::from("saved, start the local daemon to apply")
                 } else {
@@ -412,6 +747,13 @@ impl SettingsEditor {
                 )));
                 true
             }
+            Err(SaveError::UnknownOutcome(msg)) => {
+                self.unknown_outcome = true;
+                self.notice = Some(SettingsNotice::Error(format!(
+                    "unknown outcome: {msg}. Reload before retrying"
+                )));
+                false
+            }
             Err(SaveError::Failed(e)) => {
                 self.notice = Some(SettingsNotice::Error(format!("save failed: {e}")));
                 false
@@ -423,8 +765,14 @@ impl SettingsEditor {
         if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
             return false;
         }
-        let reason = if self.saved.is_none() {
-            "repair the daemon settings file and reopen Settings"
+        let reason = if self.is_unsupported {
+            "this host lacks an authenticated pair:// route"
+        } else if self.unknown_outcome {
+            "reload first to reconcile the previous unknown outcome"
+        } else if self.is_remote && !self.can_restart && action == "restart" {
+            "remote restart requires a remote-config pairing grant"
+        } else if self.saved.is_none() {
+            "repair or reload daemon settings first"
         } else if self.is_dirty() {
             "save or cancel the draft first"
         } else {
@@ -436,6 +784,10 @@ impl SettingsEditor {
 
     /// Returns the saved settings for startup when the draft is clean and the daemon is offline.
     pub fn begin_start(&mut self) -> Option<DaemonSettings> {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from("start is local-only")));
+            return None;
+        }
         if !self.ready_to_apply("start") {
             return None;
         }
@@ -469,6 +821,10 @@ impl SettingsEditor {
 
     /// An unavailable daemon cannot confirm shutdown.
     pub fn request_stop(&mut self) -> bool {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from("stop is local-only")));
+            return false;
+        }
         if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
             return false;
         }
@@ -484,7 +840,8 @@ impl SettingsEditor {
     }
 
     pub fn confirm_stop(&mut self) -> bool {
-        if !self.open
+        if self.is_remote
+            || !self.open
             || self.confirm != Some(SettingsConfirm::Stop)
             || self.busy != SettingsBusy::Idle
         {
@@ -516,9 +873,11 @@ impl SettingsEditor {
             return false;
         }
         if matches!(self.active, Some(Err(_))) {
-            self.notice = Some(SettingsNotice::Error(String::from(
-                "local daemon is unavailable, try Start",
-            )));
+            self.notice = Some(SettingsNotice::Error(if self.is_remote {
+                String::from("remote daemon is unavailable")
+            } else {
+                String::from("local daemon is unavailable, try Start")
+            }));
             return false;
         }
         self.confirm = Some(SettingsConfirm::Restart);
@@ -548,6 +907,7 @@ impl SettingsEditor {
         self.busy = SettingsBusy::Idle;
         match result {
             Ok(active) => {
+                self.unknown_outcome = false;
                 self.active = Some(Ok(active));
                 self.notice = Some(SettingsNotice::Info(String::from(
                     "daemon restarted with the saved settings",
@@ -556,6 +916,81 @@ impl SettingsEditor {
             Err(e) => {
                 self.active = None;
                 self.notice = Some(SettingsNotice::Error(format!("restart failed: {e}")));
+            }
+        }
+    }
+
+    /// Starts a manual reload only when the dialog is idle with no pending confirmation.
+    pub fn begin_reload(&mut self) -> bool {
+        if !self.open
+            || self.is_unsupported
+            || self.busy != SettingsBusy::Idle
+            || self.confirm.is_some()
+        {
+            return false;
+        }
+        self.busy = SettingsBusy::Loading;
+        self.notice = None;
+        true
+    }
+
+    pub fn finish_restart_gen(
+        &mut self,
+        generation: u64,
+        result: Result<RestartSuccess, SaveError>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.busy = SettingsBusy::Idle;
+        match result {
+            Ok(res) => {
+                self.unknown_outcome = false;
+                self.saved = Some(res.saved);
+                self.active = Some(Ok(res.active));
+                if let Some(id) = res.instance_id {
+                    self.instance_id = Some(id);
+                }
+                let message = match (
+                    res.previous_instance_id,
+                    res.instance_id,
+                    res.samples_resumed,
+                ) {
+                    (Some(prev), Some(next), Some(resumed)) => {
+                        let sample_note = if resumed {
+                            "samples resumed"
+                        } else {
+                            "waiting for first sample"
+                        };
+                        format!(
+                            "restarted {} (instance {prev} -> {next}, {sample_note})",
+                            self.target_label
+                        )
+                    }
+                    _ => String::from("daemon restarted with the saved settings"),
+                };
+                self.notice = Some(SettingsNotice::Info(message));
+                false
+            }
+            Err(SaveError::Conflict) => {
+                self.busy = SettingsBusy::Loading;
+                self.notice = Some(SettingsNotice::Error(String::from(
+                    "settings changed in another client, reload before restarting",
+                )));
+                true
+            }
+            Err(SaveError::UnknownOutcome(msg)) => {
+                self.unknown_outcome = true;
+                self.notice = Some(SettingsNotice::Error(format!(
+                    "unknown restart outcome: {msg}. Reload before retrying"
+                )));
+                false
+            }
+            Err(SaveError::Failed(e)) => {
+                self.active = None;
+                self.busy = SettingsBusy::Loading;
+                self.notice = Some(SettingsNotice::Error(format!("restart failed: {e}")));
+                true
             }
         }
     }

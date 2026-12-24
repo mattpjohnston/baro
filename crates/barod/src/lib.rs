@@ -4,5 +4,6 @@
 pub mod client;
 pub mod pairing;
 pub mod preferences;
+pub mod remote_config;
 pub mod server;
 pub mod settings;

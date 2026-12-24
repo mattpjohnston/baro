@@ -256,7 +256,6 @@ fn server_config_and_restart_reject_remote_selectors_and_missing_args()
     ])?;
     sb.assert_usage_rejected(&["--peer", "lab", "server", "config", "reset"])?;
     sb.assert_usage_rejected(&["-S", "lab", "server", "restart"])?;
-    sb.assert_usage_rejected(&["server", "config", "show", "--host", "lab"])?;
     sb.assert_usage_rejected(&[
         "server",
         "config",
@@ -268,7 +267,53 @@ fn server_config_and_restart_reject_remote_selectors_and_missing_args()
     ])?;
     sb.assert_usage_rejected(&["server", "restart", "--tcp", "127.0.0.1:47621"])?;
     sb.assert_usage_rejected(&["server", "restart", "--socket", "/tmp/other.sock"])?;
+    sb.assert_usage_rejected(&[
+        "server",
+        "status",
+        "--host",
+        "lab",
+        "--tcp",
+        "127.0.0.1:47621",
+    ])?;
+    sb.assert_usage_rejected(&[
+        "server",
+        "status",
+        "--host",
+        "lab",
+        "--socket",
+        "/tmp/other.sock",
+    ])?;
     assert!(!sb.config_path().exists());
+
+    // Remote restart without --confirm-restart must fail with usage exit code 2.
+    let missing_confirm = sb.run(&["server", "restart", "--host", "lab"])?;
+    assert_eq!(missing_confirm.status.code(), Some(2));
+    assert_eq!(missing_confirm.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&missing_confirm.stderr).contains("--confirm-restart"),
+        "{}",
+        String::from_utf8_lossy(&missing_confirm.stderr)
+    );
+
+    // Remote config targeting unauthenticated tcp:// or ssh:// or unknown label fails cleanly.
+    let unknown_host = sb.run(&["server", "config", "show", "--host", "missing-lab"])?;
+    assert_eq!(unknown_host.status.code(), Some(2));
+    assert_eq!(unknown_host.stdout, b"");
+
+    let local_host = sb.run(&["server", "config", "show", "--host", "local"])?;
+    assert_eq!(local_host.status.code(), Some(2));
+    assert_eq!(local_host.stdout, b"");
+
+    for bad_uri in ["tcp://10.0.0.5:47621", "ssh://user@example.com"] {
+        let out = sb.run(&["server", "config", "show", "--host", bad_uri])?;
+        assert_eq!(out.status.code(), Some(1), "{bad_uri}: {out:?}");
+        assert!(out.stdout.is_empty(), "{bad_uri} wrote stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unsupported transport"),
+            "{bad_uri}: {stderr}"
+        );
+    }
 
     // Offline restart fails cleanly with empty stdout and actionable stderr.
     let offline_restart = sb.run(&["server", "restart", "--json"])?;
