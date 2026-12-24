@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod pairing;
 pub mod preferences;
 pub mod server;
 pub mod settings;

@@ -1,0 +1,1795 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use baro_core::hosts::Endpoint;
+use baro_core::pairing::GapReason;
+#[cfg(unix)]
+use baro_core::pairing::{AccessScope, EndpointIdHex};
+use baro_core::protocol::{ClientRequest, ServerMessage, read_frame_bounded, write_frame};
+#[cfg(unix)]
+use baro_core::protocol::{DeltaDecoder, PROTOCOL_VERSION};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::HostId;
+#[cfg(unix)]
+use barod::client::{BarodStream, connect_ordered, fetch_backfill_snapshots};
+use barod::client::{ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate};
+#[cfg(unix)]
+use barod::pairing::AcceptInviteRequest;
+use barod::pairing::{
+    OpenPairingRequest, PairAvailability, PairHelperClient, PairHelperConfig, PairHelperError,
+    evaluate_policy_file,
+};
+use barod::server::{DaemonConfig, DaemonServer};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+const HOST_EID_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+#[cfg(unix)]
+const PEER_EID_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn unique_test_dir(tag: &str) -> io::Result<PathBuf> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bp-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+struct TaggedSimCollector {
+    inner: SimCollector,
+    host_id: HostId,
+}
+
+impl baro_core::collector::Collector for TaggedSimCollector {
+    fn collect(
+        &mut self,
+    ) -> Result<baro_core::types::SystemSnapshot, baro_core::collector::CollectError> {
+        let mut snap = self.inner.collect()?;
+        snap.host.id = self.host_id.clone();
+        Ok(snap)
+    }
+}
+
+fn spawn_sim_tcp_daemon(
+    host_label: &str,
+    tick_ms: u64,
+    preseed_count: usize,
+) -> TestResult<(DaemonServer, SocketAddr, thread::JoinHandle<()>)> {
+    let mut sim = SimCollector::with_scenario(17, SimScenario::MlDataloader);
+    let mut preseed = sim.preseed_history(preseed_count);
+    let host_id = HostId::new(host_label)?;
+    for snap in &mut preseed {
+        snap.host.id = host_id.clone();
+    }
+    let cfg = DaemonConfig {
+        tick_ms,
+        history_capacity: NonZeroUsize::MIN.saturating_add(63),
+        preseed,
+        ..DaemonConfig::default()
+    };
+    let tagged = TaggedSimCollector {
+        inner: sim,
+        host_id,
+    };
+    let server = DaemonServer::spawn(tagged, cfg)?;
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0")?;
+    Ok((server, addr, accept_h))
+}
+
+#[test]
+fn missing_helper_degrades_cleanly_to_not_supported() -> TestResult {
+    let dir = unique_test_dir("not-supported")?;
+    let client = PairHelperClient::new(PairHelperConfig {
+        socket_path: dir.join("missing.sock"),
+        state_dir: dir.join("state"),
+        policy_path: dir.join("missing-policy.jsonc"),
+        helper_bin: None,
+        relay_url: None,
+        relay_auth_token: None,
+        relay_ca_cert_der: None,
+        relay_only: false,
+        baro_tcp_target: None,
+        direct_addrs: Vec::new(),
+    });
+
+    let status = client.status()?;
+    assert!(matches!(
+        status.availability,
+        PairAvailability::NotSupported { .. }
+    ));
+    assert!(!status.helper_available);
+    assert!(!status.endpoint_online);
+    assert_eq!(status.grants.len(), 0);
+
+    let open_err = client
+        .open_pairing(&OpenPairingRequest::default())
+        .expect_err("open must fail cleanly when helper is absent");
+    assert!(matches!(open_err, PairHelperError::NotSupported(_)));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn device_policy_file_fails_closed_on_disabled_invalid_symlink_and_writable_modes() -> TestResult {
+    let dir = unique_test_dir("policy-fs")?;
+
+    let absent = evaluate_policy_file(&dir.join("absent.jsonc"));
+    assert!(absent.effective.remote_pairing_enabled);
+    assert!(!absent.file_present);
+    assert!(absent.error.is_none());
+
+    let disabled_path = dir.join("disabled.jsonc");
+    fs::write(
+        &disabled_path,
+        "// Org policy\n{\"remote_pairing_enabled\": false}\n",
+    )?;
+    #[cfg(unix)]
+    set_mode(&disabled_path, 0o644)?;
+    let disabled_eval = evaluate_policy_file(&disabled_path);
+    assert!(!disabled_eval.effective.remote_pairing_enabled);
+    assert!(disabled_eval.file_present);
+    assert!(disabled_eval.error.is_none());
+
+    let unknown_path = dir.join("unknown.jsonc");
+    fs::write(
+        &unknown_path,
+        "{\"remote_pairing_enabled\": true, \"mystery_field\": 1}",
+    )?;
+    #[cfg(unix)]
+    set_mode(&unknown_path, 0o644)?;
+    let unknown_eval = evaluate_policy_file(&unknown_path);
+    assert!(!unknown_eval.effective.remote_pairing_enabled);
+    assert!(unknown_eval.error.is_some());
+
+    let allowlist_path = dir.join("allowlist.jsonc");
+    fs::write(
+        &allowlist_path,
+        "{\"remote_pairing_enabled\": true, \"relay_urls\": [\"https://approved.relay.example.com/\"]}",
+    )?;
+    #[cfg(unix)]
+    set_mode(&allowlist_path, 0o644)?;
+    let client = PairHelperClient::new(PairHelperConfig {
+        socket_path: dir.join("unused.sock"),
+        state_dir: dir.join("state"),
+        policy_path: allowlist_path,
+        helper_bin: None,
+        relay_url: Some(String::from("https://rogue.relay.example.com/")),
+        relay_auth_token: None,
+        relay_ca_cert_der: None,
+        relay_only: false,
+        baro_tcp_target: None,
+        direct_addrs: Vec::new(),
+    });
+    let err = client
+        .open_pairing(&OpenPairingRequest::default())
+        .expect_err("rogue relay rejected");
+    assert!(matches!(err, PairHelperError::PolicyDisabled(_)));
+
+    #[cfg(unix)]
+    verify_unix_policy_symlink_and_permissions(&dir)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(unix)]
+fn verify_unix_policy_symlink_and_permissions(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let real_valid = dir.join("real-valid.jsonc");
+    fs::write(&real_valid, "{\"remote_pairing_enabled\": true}")?;
+    set_mode(&real_valid, 0o644)?;
+    let link_path = dir.join("symlink-policy.jsonc");
+    symlink(&real_valid, &link_path)?;
+    let link_eval = evaluate_policy_file(&link_path);
+    assert!(!link_eval.effective.remote_pairing_enabled);
+    assert!(
+        link_eval
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("symlink"))
+    );
+
+    for (name, mode) in [
+        ("group-writable.jsonc", 0o664),
+        ("world-writable.jsonc", 0o666),
+    ] {
+        let p = dir.join(name);
+        fs::write(&p, "{\"remote_pairing_enabled\": true}")?;
+        set_mode(&p, mode)?;
+        let eval = evaluate_policy_file(&p);
+        assert!(!eval.effective.remote_pairing_enabled);
+        assert!(
+            eval.error
+                .as_deref()
+                .is_some_and(|e| e.contains("insecure file permissions"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_tcp_and_stdio_streams_hard_reject_grant_mutations_config_and_shutdown() -> TestResult {
+    let (server, tcp_addr, accept_h) = spawn_sim_tcp_daemon("sec-guard", 200, 4)?;
+
+    for req in [
+        ClientRequest::PairingMutation {
+            action: String::from("confirm"),
+        },
+        ClientRequest::RemoteConfigMutation {
+            action: String::from("set_tick_ms=50"),
+        },
+        ClientRequest::Shutdown,
+    ] {
+        let mut stream = std::net::TcpStream::connect(tcp_addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write_frame(&mut stream, &req)?;
+        let reply: Option<ServerMessage> =
+            read_frame_bounded(&mut stream, Duration::from_secs(2), None)?;
+        assert!(
+            matches!(reply, Some(ServerMessage::Error { .. })),
+            "TCP stream must hard-reject {req:?}, got {reply:?}"
+        );
+    }
+
+    let mut ok_stream = std::net::TcpStream::connect(tcp_addr)?;
+    write_frame(&mut ok_stream, &ClientRequest::Ping { nonce: 42 })?;
+    let pong: Option<ServerMessage> =
+        read_frame_bounded(&mut ok_stream, Duration::from_secs(2), None)?;
+    assert!(matches!(pong, Some(ServerMessage::Pong { nonce: 42, .. })));
+
+    #[cfg(unix)]
+    verify_stdio_proxy_rejects_mutations(&server)?;
+
+    server.shutdown();
+    let _ = accept_h.join();
+    Ok(())
+}
+
+#[cfg(unix)]
+// REASON(2026-12-23): Black-box integration test exercises `barod --stdio` security boundary.
+#[allow(clippy::disallowed_types)]
+fn verify_stdio_proxy_rejects_mutations(server: &DaemonServer) -> TestResult {
+    let dir = unique_test_dir("stdio-guard")?;
+    let sock_path = dir.join("barod.sock");
+    let unix_h = server.serve_unix(&sock_path)?;
+    let barod_bin = env!("CARGO_BIN_EXE_barod");
+
+    let mut child = std::process::Command::new(barod_bin)
+        .arg("--stdio")
+        .arg("--socket")
+        .arg(&sock_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+
+    let mut child_in = child.stdin.take().ok_or("missing stdin")?;
+    let mut child_out = child.stdout.take().ok_or("missing stdout")?;
+
+    for req in [
+        ClientRequest::PairingMutation {
+            action: String::from("revoke"),
+        },
+        ClientRequest::RemoteConfigMutation {
+            action: String::from("set_history=10"),
+        },
+        ClientRequest::Shutdown,
+    ] {
+        write_frame(&mut child_in, &req)?;
+        let reply: Option<ServerMessage> =
+            read_frame_bounded(&mut child_out, Duration::from_secs(2), None)?;
+        assert!(
+            matches!(reply, Some(ServerMessage::Error { .. })),
+            "stdio proxy must hard-reject {req:?}, got {reply:?}"
+        );
+    }
+
+    write_frame(&mut child_in, &ClientRequest::Ping { nonce: 99 })?;
+    let pong: Option<ServerMessage> =
+        read_frame_bounded(&mut child_out, Duration::from_secs(2), None)?;
+    assert!(matches!(pong, Some(ServerMessage::Pong { nonce: 99, .. })));
+
+    drop(child_in);
+    let _ = child.wait();
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct JumpSimCollector {
+    inner: SimCollector,
+    host_id: HostId,
+    offset_ms: std::sync::Arc<AtomicU64>,
+}
+
+impl baro_core::collector::Collector for JumpSimCollector {
+    fn collect(
+        &mut self,
+    ) -> Result<baro_core::types::SystemSnapshot, baro_core::collector::CollectError> {
+        let mut snap = self.inner.collect()?;
+        snap.host.id = self.host_id.clone();
+        snap.timestamp_ms = snap
+            .timestamp_ms
+            .saturating_add(self.offset_ms.load(Ordering::Acquire));
+        Ok(snap)
+    }
+}
+
+fn spawn_jump_sim_daemon(
+    host_label: &str,
+    offset_ms: std::sync::Arc<AtomicU64>,
+) -> TestResult<(DaemonServer, SocketAddr, thread::JoinHandle<()>)> {
+    let mut sim = SimCollector::with_scenario(17, SimScenario::MlDataloader);
+    let mut preseed = sim.preseed_history(3);
+    let host_id = HostId::new(host_label)?;
+    for snap in &mut preseed {
+        snap.host.id = host_id.clone();
+    }
+    let server = DaemonServer::spawn(
+        JumpSimCollector {
+            inner: sim,
+            host_id,
+            offset_ms,
+        },
+        DaemonConfig {
+            tick_ms: 100,
+            history_capacity: NonZeroUsize::MIN.saturating_add(1),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0")?;
+    Ok((server, addr, accept_h))
+}
+
+#[test]
+fn supervisor_recovers_after_suspend_wake_with_explicit_gap_and_upgrades_route() -> TestResult {
+    let offset_ms = std::sync::Arc::new(AtomicU64::new(0));
+    let (server, addr, accept_h) =
+        spawn_jump_sim_daemon("wake-host", std::sync::Arc::clone(&offset_ms))?;
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("wake-host")?,
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: addr.port(),
+            }],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            upgrade_probe_interval: Duration::from_millis(150),
+            gap_threshold_ms: 3_000,
+            always_on: false,
+        },
+    );
+
+    let mut initial_ts = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && initial_ts.is_none() {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Tick { snapshot, .. } => {
+                    initial_ts = Some(snapshot.timestamp_ms);
+                }
+                PeerUpdate::StaleGap { gap, .. } => {
+                    return Err(format!("unexpected false gap before suspend: {gap:?}").into());
+                }
+                PeerUpdate::Backfill { .. }
+                | PeerUpdate::Status { .. }
+                | PeerUpdate::Provenance { .. } => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(initial_ts.is_some());
+
+    manager.notify_system_suspend();
+    let mut saw_suspended = false;
+    let susp_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < susp_deadline && !saw_suspended {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Status {
+                status: baro_core::hosts::PeerStatus::Reconnecting { last_error },
+                ..
+            } = upd
+                && last_error.as_deref() == Some("system suspended")
+            {
+                saw_suspended = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_suspended);
+
+    // Simulate a 30-second sleep jump that exceeds history depth so wake produces an unbridged gap.
+    offset_ms.store(30_000, Ordering::Release);
+    thread::sleep(Duration::from_millis(250));
+    manager.notify_system_wake();
+
+    let mut post_wake_tick = None;
+    let mut saw_gaps = Vec::new();
+    let wake_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wake_deadline && (post_wake_tick.is_none() || saw_gaps.is_empty()) {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Tick { snapshot, .. } => {
+                    if initial_ts.is_some_and(|prev| snapshot.timestamp_ms > prev + 10_000) {
+                        post_wake_tick = Some(snapshot.timestamp_ms);
+                    }
+                }
+                PeerUpdate::StaleGap { gap, .. } => saw_gaps.push(gap),
+                PeerUpdate::Backfill { .. }
+                | PeerUpdate::Status { .. }
+                | PeerUpdate::Provenance { .. } => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(post_wake_tick.is_some());
+    assert_eq!(saw_gaps.len(), 1);
+    let gap = saw_gaps
+        .first()
+        .ok_or("expected explicit SystemSuspendWake StaleGap marker after wake")?;
+    assert_eq!(gap.reason, GapReason::SystemSuspendWake);
+    assert!(gap.duration_ms() >= 25_000);
+
+    drop(manager);
+    server.shutdown();
+    let _ = accept_h.join();
+    Ok(())
+}
+
+#[cfg(unix)]
+mod fake_helper_tests {
+    use super::*;
+    use std::net::TcpStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    struct FakeHelperState {
+        online: bool,
+        granted_peers: Vec<String>,
+        active_splices: Vec<UnixStream>,
+    }
+
+    struct FakePairHelper {
+        socket_path: PathBuf,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakePairHelper {
+        fn spawn(socket_path: PathBuf, barod_tcp: SocketAddr) -> io::Result<Self> {
+            let listener = UnixListener::bind(&socket_path)?;
+            listener.set_nonblocking(true)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(Mutex::new(FakeHelperState {
+                online: true,
+                granted_peers: vec![PEER_EID_HEX.to_owned()],
+                active_splices: Vec::new(),
+            }));
+            let stop_c = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let st = Arc::clone(&state);
+                            thread::spawn(move || handle_fake_uds_client(stream, &st, barod_tcp));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Self {
+                socket_path,
+                stop,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for FakePairHelper {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+
+    fn read_line_unbuf(stream: &mut UnixStream) -> io::Result<String> {
+        let mut buf = Vec::new();
+        let mut b = [0_u8; 1];
+        loop {
+            match stream.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    buf.push(b[0]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn send_json(stream: &mut UnixStream, val: &serde_json::Value) {
+        if let Ok(mut line) = serde_json::to_vec(val) {
+            line.push(b'\n');
+            let _ = stream.write_all(&line);
+            let _ = stream.flush();
+        }
+    }
+
+    fn lock_fake(state: &Mutex<FakeHelperState>) -> std::sync::MutexGuard<'_, FakeHelperState> {
+        match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn handle_fake_uds_client(
+        mut stream: UnixStream,
+        state: &Mutex<FakeHelperState>,
+        barod_tcp: SocketAddr,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let Ok(line) = read_line_unbuf(&mut stream) else {
+            return;
+        };
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+            return;
+        };
+        let method = req
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let params = req
+            .get("params")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        match method {
+            "status" => reply_fake_status(&mut stream, state),
+            "baro.request" => reply_fake_baro_request(&mut stream, state, &params),
+            "pairing.revoke" => reply_fake_revoke(&mut stream, state, &params),
+            "dial" => splice_fake_dial(stream, state, &params, barod_tcp),
+            _ => send_json(
+                &mut stream,
+                &serde_json::json!({ "ok": false, "status": 404, "error": "unknown method" }),
+            ),
+        }
+    }
+
+    fn reply_fake_status(stream: &mut UnixStream, state: &Mutex<FakeHelperState>) {
+        let guard = lock_fake(state);
+        let grants: Vec<_> = guard
+            .granted_peers
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "peer_eid": p,
+                    "label": "\x1b[2Jmbp-gui\u{202E}",
+                    "scope": "baro_read_only",
+                    "created_at_unix": 1_700_000_000_u64,
+                    "expires_at_unix": null,
+                    "revoked": false,
+                })
+            })
+            .collect();
+        send_json(
+            stream,
+            &serde_json::json!({
+                "ok": true,
+                "status": 200,
+                "result": {
+                    "endpoint_id": HOST_EID_HEX,
+                    "endpoint_online": guard.online,
+                    "relay_url": "https://relay.example.com/",
+                    "direct_addrs": [],
+                    "policy_enabled": true,
+                    "active_peers": guard.granted_peers,
+                    "pending_invites": [],
+                    "grants": grants,
+                }
+            }),
+        );
+    }
+
+    fn reply_fake_baro_request(
+        stream: &mut UnixStream,
+        state: &Mutex<FakeHelperState>,
+        params: &serde_json::Value,
+    ) {
+        let peer = params
+            .get("peer_eid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let op = params
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let granted = lock_fake(state).granted_peers.iter().any(|p| p == peer);
+        if !granted {
+            send_json(
+                stream,
+                &serde_json::json!({
+                    "ok": false,
+                    "status": 403,
+                    "error": "permission_denied: peer revoked",
+                }),
+            );
+            return;
+        }
+        let reply = match op {
+            "snapshot" | "request_backfill" => serde_json::json!({
+                "ok": true,
+                "status": 200,
+                "result": { "ok": true, "status": 200, "payload": { "op": op } }
+            }),
+            _ => serde_json::json!({
+                "ok": true,
+                "status": 200,
+                "result": {
+                    "ok": false,
+                    "status": 403,
+                    "error": "permission_denied: BaroReadOnly scope forbids Shutdown"
+                }
+            }),
+        };
+        send_json(stream, &reply);
+    }
+
+    fn reply_fake_revoke(
+        stream: &mut UnixStream,
+        state: &Mutex<FakeHelperState>,
+        params: &serde_json::Value,
+    ) {
+        let peer = params
+            .get("peer_eid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut guard = lock_fake(state);
+        let before = guard.granted_peers.len();
+        guard.granted_peers.retain(|p| p != peer);
+        let revoked = guard.granted_peers.len() != before;
+        if guard.granted_peers.is_empty() {
+            guard.online = false;
+        }
+        for sock in guard.active_splices.drain(..) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+        send_json(
+            stream,
+            &serde_json::json!({
+                "ok": true,
+                "status": 200,
+                "result": { "revoked": revoked }
+            }),
+        );
+    }
+
+    fn splice_fake_dial(
+        mut stream: UnixStream,
+        state: &Mutex<FakeHelperState>,
+        params: &serde_json::Value,
+        barod_tcp: SocketAddr,
+    ) {
+        let peer = params
+            .get("peer_eid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut guard = lock_fake(state);
+        if !guard.granted_peers.iter().any(|p| p == peer) {
+            send_json(
+                &mut stream,
+                &serde_json::json!({
+                    "ok": false,
+                    "status": 403,
+                    "error": "permission_denied: peer grant revoked"
+                }),
+            );
+            return;
+        }
+        let Ok(mut tcp) = TcpStream::connect(barod_tcp) else {
+            send_json(
+                &mut stream,
+                &serde_json::json!({
+                    "ok": false,
+                    "status": 502,
+                    "error": "failed to reach local barod"
+                }),
+            );
+            return;
+        };
+        if let Ok(track_copy) = stream.try_clone() {
+            guard.active_splices.push(track_copy);
+        }
+        drop(guard);
+
+        send_json(
+            &mut stream,
+            &serde_json::json!({ "ok": true, "status": 200, "result": {} }),
+        );
+
+        let Ok(mut u_read) = stream.try_clone() else {
+            return;
+        };
+        let Ok(mut t_write) = tcp.try_clone() else {
+            return;
+        };
+        let t1 = thread::spawn(move || {
+            let _ = io::copy(&mut u_read, &mut t_write);
+            let _ = t_write.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = io::copy(&mut tcp, &mut stream);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = t1.join();
+    }
+
+    fn verify_backfill_and_blocked_shutdown(
+        client: &PairHelperClient,
+        peer_eid: &EndpointIdHex,
+    ) -> TestResult {
+        let uds_stream =
+            client.dial_baro_stream(peer_eid, Some("https://relay.example.com/"), &[])?;
+        let mut baro_stream = BarodStream::Pair(uds_stream);
+        write_frame(
+            &mut baro_stream,
+            &ClientRequest::RequestBackfill {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms: None,
+            },
+        )?;
+        let hello: Option<ServerMessage> =
+            read_frame_bounded(&mut baro_stream, Duration::from_secs(2), None)?;
+        assert!(matches!(
+            hello,
+            Some(ServerMessage::Hello { ref host_id, .. }) if host_id.as_str() == "paired-box"
+        ));
+        let mut decoder = DeltaDecoder::new();
+        let mut decoded_count = 0_usize;
+        loop {
+            let msg: Option<ServerMessage> =
+                read_frame_bounded(&mut baro_stream, Duration::from_secs(2), None)?;
+            match msg {
+                Some(ServerMessage::Backfill { frames, done }) => {
+                    for f in frames {
+                        let _ = decoder.decode(f)?;
+                        decoded_count += 1;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                other => return Err(format!("unexpected backfill frame: {other:?}").into()),
+            }
+        }
+        assert!(decoded_count >= 6);
+
+        write_frame(&mut baro_stream, &ClientRequest::Shutdown)?;
+        let sd_reply: Option<ServerMessage> =
+            read_frame_bounded(&mut baro_stream, Duration::from_secs(2), None)?;
+        assert!(matches!(sd_reply, Some(ServerMessage::Error { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn fake_helper_streams_readonly_snapshots_blocks_shutdown_and_drops_on_revoke() -> TestResult {
+        let dir = unique_test_dir("fake-helper")?;
+        let sock_path = dir.join("baro-net-pair.sock");
+        let (server, tcp_addr, accept_h) = spawn_sim_tcp_daemon("paired-box", 100, 6)?;
+        let _helper = FakePairHelper::spawn(sock_path.clone(), tcp_addr)?;
+
+        let client = PairHelperClient::new(PairHelperConfig {
+            socket_path: sock_path,
+            state_dir: dir.join("state"),
+            policy_path: dir.join("absent-policy.jsonc"),
+            helper_bin: None,
+            relay_url: Some(String::from("https://relay.example.com/")),
+            relay_auth_token: None,
+            relay_ca_cert_der: None,
+            relay_only: false,
+            baro_tcp_target: None,
+            direct_addrs: Vec::new(),
+        });
+
+        let st = client.status()?;
+        assert_eq!(st.availability, PairAvailability::Online);
+        assert_eq!(st.grants.len(), 1);
+        assert_eq!(
+            st.grants.first().map(|g| g.scope),
+            Some(AccessScope::MonitoringReadOnly)
+        );
+
+        let peer_eid = EndpointIdHex::new(PEER_EID_HEX)?;
+        assert!(client.baro_request(&peer_eid, "snapshot", &[])?.ok);
+        assert!(client.baro_request(&peer_eid, "request_backfill", &[])?.ok);
+        let sd_r = client.baro_request(&peer_eid, "shutdown", &[])?;
+        assert!(!sd_r.ok && sd_r.status == 403);
+
+        verify_backfill_and_blocked_shutdown(&client, &peer_eid)?;
+
+        let mut sub_stream = BarodStream::Pair(client.dial_baro_stream(&peer_eid, None, &[])?);
+        write_frame(
+            &mut sub_stream,
+            &ClientRequest::Subscribe {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms: None,
+            },
+        )?;
+        let _ =
+            read_frame_bounded::<_, ServerMessage>(&mut sub_stream, Duration::from_secs(2), None)?;
+
+        assert!(client.revoke_peer(&peer_eid)?);
+        let post_revoke = client.status()?;
+        assert_eq!(post_revoke.availability, PairAvailability::Idle);
+        assert!(!post_revoke.endpoint_online);
+        assert_eq!(post_revoke.grants.len(), 0);
+
+        let redial_err = client
+            .dial_baro_stream(&peer_eid, None, &[])
+            .expect_err("revoked peer cannot dial");
+        assert!(matches!(redial_err, PairHelperError::PermissionDenied(_)));
+
+        let mut drain_buf = [0_u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut dropped = false;
+        while Instant::now() < deadline {
+            match sub_stream.read(&mut drain_buf) {
+                Ok(0) | Err(_) => {
+                    dropped = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(dropped);
+
+        server.shutdown();
+        let _ = accept_h.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    // REASON(2026-12-23): Isolated child process sets BARO_PAIR_HELPER_SOCK cleanly without unsafe `set_var`.
+    #[allow(clippy::disallowed_types)]
+    fn connect_ordered_and_fetch_backfill_support_endpoint_pair() -> TestResult {
+        let dir = unique_test_dir("pair-ordered-parent")?;
+        let sock_path = dir.join("pair.sock");
+        let (server, tcp_addr, accept_h) = spawn_sim_tcp_daemon("ordered-pair", 100, 5)?;
+        let _helper = FakePairHelper::spawn(sock_path.clone(), tcp_addr)?;
+
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "fake_helper_tests::connect_ordered_pair_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BARO_PAIR_HELPER_SOCK", &sock_path)
+            .env("BARO_DEVICE_POLICY_PATH", dir.join("absent-policy.jsonc"))
+            .status()?;
+        assert!(status.success());
+
+        server.shutdown();
+        let _ = accept_h.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_disable_reports_live_helper_truthfully_and_sanitizes_untrusted_labels() -> TestResult
+    {
+        let dir = unique_test_dir("truthful-policy")?;
+        let sock_path = dir.join("helper.sock");
+        let (server, tcp_addr, accept_h) = spawn_sim_tcp_daemon("policy-box", 100, 3)?;
+        let _helper = FakePairHelper::spawn(sock_path.clone(), tcp_addr)?;
+
+        // Write a policy disabling remote pairing while the fake helper is ALREADY online!
+        let disabled_policy = dir.join("disabled.jsonc");
+        fs::write(&disabled_policy, r#"{"remote_pairing_enabled": false}"#)?;
+
+        let client = PairHelperClient::new(PairHelperConfig {
+            socket_path: sock_path,
+            state_dir: dir.join("state"),
+            policy_path: disabled_policy,
+            helper_bin: None,
+            relay_url: None,
+            relay_auth_token: None,
+            relay_ca_cert_der: None,
+            relay_only: false,
+            baro_tcp_target: None,
+            direct_addrs: Vec::new(),
+        });
+
+        // H3: status() MUST truthfully report live helper online + active grants rather than hiding them.
+        let st = client.status()?;
+        assert!(matches!(
+            st.availability,
+            PairAvailability::PolicyDisabled { ref reason } if reason.contains("still online")
+        ));
+        assert!(!st.policy_enabled);
+        assert!(st.endpoint_online);
+        assert_eq!(st.grants.len(), 1);
+        // M8 & M9: verified_host_id is not fabricated from untrusted label, and ANSI/bidi escapes are stripped!
+        assert_eq!(
+            st.grants.first().and_then(|g| g.verified_host_id.as_ref()),
+            None
+        );
+        assert_eq!(
+            st.grants.first().and_then(|g| g.label.as_deref()),
+            Some("mbp-gui")
+        );
+
+        // M7: RemoteConfig scope is honestly rejected as NotSupported instead of silently downgraded.
+        let rc_err = client
+            .open_pairing(&OpenPairingRequest {
+                scope: AccessScope::RemoteConfig,
+                ..OpenPairingRequest::default()
+            })
+            .expect_err("remote_config must fail honestly");
+        assert!(matches!(rc_err, PairHelperError::NotSupported(_)));
+
+        // H1: record_barod_tcp_target writes 0600 loopback file and rejects non-loopback targets.
+        assert!(
+            client
+                .record_barod_tcp_target("10.0.0.5:47621".parse()?)
+                .is_err()
+        );
+        client.record_barod_tcp_target(tcp_addr)?;
+        let recorded = fs::read_to_string(dir.join("state").join("barod_tcp_target"))?;
+        assert_eq!(recorded.trim(), tcp_addr.to_string());
+        client.clear_barod_tcp_target(tcp_addr);
+        assert!(!dir.join("state").join("barod_tcp_target").exists());
+        // Preferred port persists across restarts even after active target file is cleared.
+        assert_eq!(client.preferred_barod_tcp_target(), Some(tcp_addr));
+
+        server.shutdown();
+        let _ = accept_h.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    // REASON(2026-12-23): Spawns real `barod` processes in an isolated XDG_RUNTIME_DIR to verify default-socket target publishing and duplicate/standalone --tcp isolation.
+    #[allow(clippy::disallowed_types)]
+    fn duplicate_barod_start_never_clobbers_live_pair_target() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_test_dir("dup-barod")?;
+        let runtime_dir = dir.join("rt");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&runtime_dir)?;
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))?;
+        let default_sock = runtime_dir.join("baro").join("barod.sock");
+        // Dummy executable so `barod` recognizes pairing helper availability without spawning network traffic.
+        let dummy_helper = dir.join("baro-net-pair");
+        fs::write(&dummy_helper, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&dummy_helper, fs::Permissions::from_mode(0o755))?;
+        let target_file = state_dir.join("barod_tcp_target");
+
+        // 1. Primary `barod` launched via `--socket <default_sock>` (exact autostart / `baro server start` form)
+        // MUST publish `barod_tcp_target`.
+        let primary = ChildGuard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_barod"))
+                .arg("--socket")
+                .arg(&default_sock)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("BARO_PAIR_STATE_DIR", &state_dir)
+                .env("BARO_PAIR_HELPER_BIN", &dummy_helper)
+                .env("BARO_DEVICE_POLICY_PATH", dir.join("absent-policy.jsonc"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut primary_target = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(&target_file)
+                && !raw.trim().is_empty()
+            {
+                primary_target = Some(raw.trim().to_owned());
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let primary_target = primary_target
+            .ok_or("primary barod --socket <default> did not write barod_tcp_target")?;
+
+        // 2. Duplicate `barod --socket <default_sock>` fails AddrInUse and preserves primary_target.
+        let dup_status = std::process::Command::new(env!("CARGO_BIN_EXE_barod"))
+            .arg("--socket")
+            .arg(&default_sock)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("BARO_PAIR_STATE_DIR", &state_dir)
+            .env("BARO_PAIR_HELPER_BIN", &dummy_helper)
+            .env("BARO_DEVICE_POLICY_PATH", dir.join("absent-policy.jsonc"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(!dup_status.success());
+        assert_eq!(fs::read_to_string(&target_file)?.trim(), primary_target);
+
+        // 3. Standalone `barod --tcp 127.0.0.1:0` (does NOT hold default Unix socket) MUST NOT clobber primary_target.
+        let tcp_only = ChildGuard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_barod"))
+                .arg("--tcp")
+                .arg("127.0.0.1:0")
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("BARO_PAIR_STATE_DIR", &state_dir)
+                .env("BARO_PAIR_HELPER_BIN", &dummy_helper)
+                .env("BARO_DEVICE_POLICY_PATH", dir.join("absent-policy.jsonc"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fs::read_to_string(&target_file)?.trim(), primary_target);
+
+        drop(tcp_only);
+        drop(primary);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "invoked by connect_ordered_and_fetch_backfill_support_endpoint_pair with env vars"]
+    fn connect_ordered_pair_child() -> TestResult {
+        let ep = Endpoint::parse(&format!(
+            "pair://{PEER_EID_HEX}?host_id=ordered-pair&addr=127.0.0.1:41234"
+        ))?;
+        let (_stream, transport) = connect_ordered(std::slice::from_ref(&ep))?;
+        assert_eq!(transport, "pair");
+
+        let snaps = fetch_backfill_snapshots(&[ep], None)?;
+        assert!(snaps.len() >= 5);
+        assert_eq!(
+            snaps.last().map(|s| s.host.id.as_str()),
+            Some("ordered-pair")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod live_pq_e2e {
+    use super::*;
+
+    struct LiveCluster {
+        dir: PathBuf,
+        server: DaemonServer,
+        accept_h: Option<thread::JoinHandle<()>>,
+        relay_child: std::process::Child,
+        host_helper: std::process::Child,
+        client_helper: std::process::Child,
+        host_client: PairHelperClient,
+        peer_client: PairHelperClient,
+        host_eid: String,
+        client_eid: String,
+        relay_url: String,
+    }
+
+    impl Drop for LiveCluster {
+        fn drop(&mut self) {
+            let _ = self.client_helper.kill();
+            let _ = self.client_helper.wait();
+            let _ = self.host_helper.kill();
+            let _ = self.host_helper.wait();
+            let _ = self.relay_child.kill();
+            let _ = self.relay_child.wait();
+            self.server.shutdown();
+            if let Some(h) = self.accept_h.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup_live_cluster(helper_bin: &Path, relay_bin: &Path) -> TestResult<LiveCluster> {
+        let dir = unique_test_dir("pq")?;
+        let host_state = dir.join("hs");
+        let client_state = dir.join("cs");
+        fs::create_dir_all(&host_state)?;
+        fs::create_dir_all(&client_state)?;
+
+        let (server, barod_tcp, accept_h) = spawn_sim_tcp_daemon("live-pq-host", 100, 6)?;
+        let (signer_pem, signer_pub_hex) = openssl_gen_ed25519(&dir)?;
+        let host_eid = bootstrap_helper_identity(helper_bin, &dir.join("bh.sock"), &host_state)?;
+        let client_eid =
+            bootstrap_helper_identity(helper_bin, &dir.join("bc.sock"), &client_state)?;
+
+        let exp_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(3_600);
+        let host_rat = mint_rat_v1(&dir, &signer_pem, "k-live", &host_eid, exp_unix)?;
+        let client_rat = mint_rat_v1(&dir, &signer_pem, "k-live", &client_eid, exp_unix)?;
+
+        let cert_der = dir.join("relay-dev-cert.der");
+        let (relay_child, relay_url) =
+            spawn_live_pair_relay(relay_bin, &cert_der, &format!("k-live:{signer_pub_hex}"))?;
+
+        let host_sock = dir.join("h.sock");
+        let client_sock = dir.join("c.sock");
+        let host_helper = spawn_live_pair_helper(
+            helper_bin,
+            &host_sock,
+            &host_state,
+            &relay_url,
+            &host_rat,
+            &cert_der,
+            Some(barod_tcp),
+        )?;
+        let client_helper = spawn_live_pair_helper(
+            helper_bin,
+            &client_sock,
+            &client_state,
+            &relay_url,
+            &client_rat,
+            &cert_der,
+            None,
+        )?;
+
+        let host_client = PairHelperClient::new(PairHelperConfig {
+            socket_path: host_sock,
+            state_dir: host_state,
+            policy_path: dir.join("absent-policy.jsonc"),
+            helper_bin: Some(helper_bin.to_path_buf()),
+            relay_url: Some(relay_url.clone()),
+            relay_auth_token: Some(host_rat),
+            relay_ca_cert_der: Some(cert_der.clone()),
+            relay_only: true,
+            baro_tcp_target: Some(barod_tcp.to_string()),
+            direct_addrs: Vec::new(),
+        });
+        let peer_client = PairHelperClient::new(PairHelperConfig {
+            socket_path: client_sock,
+            state_dir: client_state,
+            policy_path: dir.join("absent-policy.jsonc"),
+            helper_bin: Some(helper_bin.to_path_buf()),
+            relay_url: Some(relay_url.clone()),
+            relay_auth_token: Some(client_rat),
+            relay_ca_cert_der: Some(cert_der),
+            relay_only: true,
+            baro_tcp_target: None,
+            direct_addrs: Vec::new(),
+        });
+
+        Ok(LiveCluster {
+            dir,
+            server,
+            accept_h: Some(accept_h),
+            relay_child,
+            host_helper,
+            client_helper,
+            host_client,
+            peer_client,
+            host_eid,
+            client_eid,
+            relay_url,
+        })
+    }
+
+    fn verify_live_pq_stream(
+        peer_client: &PairHelperClient,
+        host_eid_hex: &EndpointIdHex,
+        relay_url: &str,
+    ) -> TestResult<BarodStream> {
+        let spliced_uds = peer_client.dial_baro_stream(host_eid_hex, Some(relay_url), &[])?;
+        let mut live_stream = BarodStream::Pair(spliced_uds);
+        write_frame(
+            &mut live_stream,
+            &ClientRequest::Subscribe {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms: None,
+            },
+        )?;
+        let hello: Option<ServerMessage> =
+            read_frame_bounded(&mut live_stream, Duration::from_secs(5), None)?;
+        assert!(matches!(
+            hello,
+            Some(ServerMessage::Hello { ref host_id, .. }) if host_id.as_str() == "live-pq-host"
+        ));
+
+        let mut decoder = DeltaDecoder::new();
+        let mut live_snaps = Vec::new();
+        loop {
+            let msg: Option<ServerMessage> =
+                read_frame_bounded(&mut live_stream, Duration::from_secs(5), None)?;
+            match msg {
+                Some(ServerMessage::Backfill { frames, done }) => {
+                    for f in frames {
+                        live_snaps.push(decoder.decode(f)?);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                other => return Err(format!("unexpected live PQ frame: {other:?}").into()),
+            }
+        }
+        assert!(live_snaps.len() >= 6);
+
+        let tick_msg: Option<ServerMessage> =
+            read_frame_bounded(&mut live_stream, Duration::from_secs(5), None)?;
+        let Some(ServerMessage::Tick(tick_frame)) = tick_msg else {
+            return Err(format!("expected live Tick over PQ tunnel, got {tick_msg:?}").into());
+        };
+        let tick_snap = decoder.decode(tick_frame)?;
+        assert_eq!(tick_snap.host.id.as_str(), "live-pq-host");
+        Ok(live_stream)
+    }
+
+    /// LIVE LOCAL POST-QUANTUM E2E INTEGRATION TEST against REAL `pair-net-helper` (`iroh 1.7`,
+    /// strict `X25519MLKEM768`) and REAL `pair-relay` (`iroh-relay-v3`).
+    #[test]
+    fn live_pq_pairing_stream_readonly_and_revoke() -> TestResult {
+        let Ok(helper_bin_raw) = std::env::var("BARO_LIVE_PAIR_HELPER") else {
+            return Ok(());
+        };
+        let Ok(relay_bin_raw) = std::env::var("BARO_LIVE_PAIR_RELAY") else {
+            return Ok(());
+        };
+        let helper_bin = PathBuf::from(helper_bin_raw);
+        let relay_bin = PathBuf::from(relay_bin_raw);
+        assert!(helper_bin.is_file());
+        assert!(relay_bin.is_file());
+
+        let cluster = setup_live_cluster(&helper_bin, &relay_bin)?;
+
+        let opened = cluster.host_client.open_pairing(&OpenPairingRequest {
+            scope: AccessScope::MonitoringReadOnly,
+            ttl_secs: 120,
+            grant_ttl_secs: None,
+            host_label: Some(String::from("live-pq-host")),
+            terminal_cols: None,
+            terminal_rows: None,
+        })?;
+        let invite_token = opened.session.invite_token.ok_or("missing invite")?;
+        let invite_id = opened.session.invite_id;
+
+        let join_client = cluster.peer_client.clone();
+        let join_handle = thread::spawn(move || {
+            join_client.accept_invite(&AcceptInviteRequest {
+                invite: invite_token,
+                peer_label: Some(String::from("live-pq-viewer")),
+                direct_addrs: Vec::new(),
+                wait_for_decision: true,
+            })
+        });
+
+        let (pending_peer, pending_sas) = wait_for_pending_sas(&cluster.host_client, &invite_id)?;
+        assert_eq!(pending_peer.as_str(), cluster.client_eid);
+
+        let grant = cluster
+            .host_client
+            .confirm_pairing(&invite_id, &pending_peer, &pending_sas)?;
+        assert_eq!(grant.scope, AccessScope::MonitoringReadOnly);
+
+        let join_res = join_handle.join().map_err(|_| "join thread panicked")??;
+        assert_eq!(join_res.approved, Some(true));
+        assert_eq!(join_res.sas_code, pending_sas);
+
+        let host_eid_hex = EndpointIdHex::new(&cluster.host_eid)?;
+        let snap_ok = cluster
+            .peer_client
+            .baro_request(&host_eid_hex, "snapshot", &[])?;
+        assert!(snap_ok.ok && snap_ok.status == 200);
+        let sd_blocked = cluster
+            .peer_client
+            .baro_request(&host_eid_hex, "shutdown", &[])?;
+        assert!(!sd_blocked.ok && sd_blocked.status == 403);
+
+        let mut live_stream =
+            verify_live_pq_stream(&cluster.peer_client, &host_eid_hex, &cluster.relay_url)?;
+
+        let mut sd_stream = BarodStream::Pair(cluster.peer_client.dial_baro_stream(
+            &host_eid_hex,
+            Some(&cluster.relay_url),
+            &[],
+        )?);
+        write_frame(&mut sd_stream, &ClientRequest::Shutdown)?;
+        let sd_err: Option<ServerMessage> =
+            read_frame_bounded(&mut sd_stream, Duration::from_secs(5), None)?;
+        assert!(matches!(sd_err, Some(ServerMessage::Error { .. })));
+        drop(sd_stream);
+
+        let peer_eid_hex = EndpointIdHex::new(&cluster.client_eid)?;
+        assert!(cluster.host_client.revoke_peer(&peer_eid_hex)?);
+        let post_status = cluster.host_client.status()?;
+        assert!(!post_status.endpoint_online);
+        assert_eq!(post_status.grants.len(), 0);
+
+        let mut eof_buf = [0_u8; 64];
+        let teardown_deadline = Instant::now() + Duration::from_secs(5);
+        let mut torn_down = false;
+        while Instant::now() < teardown_deadline {
+            match live_stream.read(&mut eof_buf) {
+                Ok(0) | Err(_) => {
+                    torn_down = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(torn_down);
+        assert!(
+            cluster
+                .peer_client
+                .dial_baro_stream(&host_eid_hex, Some(&cluster.relay_url), &[])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn verify_live_pq_hello_host(
+        peer_client: &PairHelperClient,
+        host_eid_hex: &EndpointIdHex,
+        relay_url: &str,
+        expected_host: &str,
+    ) -> TestResult {
+        let spliced = peer_client.dial_baro_stream(host_eid_hex, Some(relay_url), &[])?;
+        let mut stream = BarodStream::Pair(spliced);
+        write_frame(
+            &mut stream,
+            &ClientRequest::RequestBackfill {
+                protocol_version: PROTOCOL_VERSION,
+                since_ts_ms: None,
+            },
+        )?;
+        let hello: Option<ServerMessage> =
+            read_frame_bounded(&mut stream, Duration::from_secs(5), None)?;
+        assert!(matches!(
+            hello,
+            Some(ServerMessage::Hello { ref host_id, .. }) if host_id.as_str() == expected_host
+        ));
+        Ok(())
+    }
+
+    // REASON(2026-12-23): Cleans up the detached helper PID recorded in helper_runtime.json at the end of the live reconcile test.
+    #[allow(clippy::disallowed_types)]
+    fn cleanup_runtime_helper(state_dir: &Path) {
+        if let Ok(bytes) = fs::read(state_dir.join("helper_runtime.json"))
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(pid) = val.get("pid").and_then(serde_json::Value::as_u64)
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-INT", &pid.to_string()])
+                .status();
+        }
+    }
+
+    struct ReconcileCluster {
+        dir: PathBuf,
+        host_state: PathBuf,
+        client_state: PathBuf,
+        relay_child: std::process::Child,
+        relay_url: String,
+        host_eid: String,
+        host_client: PairHelperClient,
+        peer_client: PairHelperClient,
+    }
+
+    impl Drop for ReconcileCluster {
+        fn drop(&mut self) {
+            cleanup_runtime_helper(&self.host_state);
+            cleanup_runtime_helper(&self.client_state);
+            let _ = self.relay_child.kill();
+            let _ = self.relay_child.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup_reconcile_cluster(
+        helper_bin: &Path,
+        relay_bin: &Path,
+    ) -> TestResult<ReconcileCluster> {
+        let dir = unique_test_dir("pqr")?;
+        let host_state = dir.join("hs");
+        let client_state = dir.join("cs");
+        fs::create_dir_all(&host_state)?;
+        fs::create_dir_all(&client_state)?;
+
+        let (signer_pem, signer_pub_hex) = openssl_gen_ed25519(&dir)?;
+        let host_eid = bootstrap_helper_identity(helper_bin, &dir.join("bh.sock"), &host_state)?;
+        let client_eid =
+            bootstrap_helper_identity(helper_bin, &dir.join("bc.sock"), &client_state)?;
+        let exp_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(3_600);
+        let host_rat = mint_rat_v1(&dir, &signer_pem, "k-rec", &host_eid, exp_unix)?;
+        let client_rat = mint_rat_v1(&dir, &signer_pem, "k-rec", &client_eid, exp_unix)?;
+        let cert_der = dir.join("relay-dev-cert.der");
+        let (relay_child, relay_url) =
+            spawn_live_pair_relay(relay_bin, &cert_der, &format!("k-rec:{signer_pub_hex}"))?;
+
+        let host_client = PairHelperClient::new(PairHelperConfig {
+            socket_path: dir.join("h.sock"),
+            state_dir: host_state.clone(),
+            policy_path: dir.join("absent-policy.jsonc"),
+            helper_bin: Some(helper_bin.to_path_buf()),
+            relay_url: Some(relay_url.clone()),
+            relay_auth_token: Some(host_rat),
+            relay_ca_cert_der: Some(cert_der.clone()),
+            relay_only: true,
+            baro_tcp_target: None,
+            direct_addrs: Vec::new(),
+        });
+        let peer_client = PairHelperClient::new(PairHelperConfig {
+            socket_path: dir.join("c.sock"),
+            state_dir: client_state.clone(),
+            policy_path: dir.join("absent-policy.jsonc"),
+            helper_bin: Some(helper_bin.to_path_buf()),
+            relay_url: Some(relay_url.clone()),
+            relay_auth_token: Some(client_rat),
+            relay_ca_cert_der: Some(cert_der),
+            relay_only: true,
+            baro_tcp_target: None,
+            direct_addrs: Vec::new(),
+        });
+        Ok(ReconcileCluster {
+            dir,
+            host_state,
+            client_state,
+            relay_child,
+            relay_url,
+            host_eid,
+            host_client,
+            peer_client,
+        })
+    }
+
+    /// LIVE PQ REGRESSION TEST (Round 2 Finding 1): proves both (a) helper started BEFORE `barod`
+    /// reconciles once `barod` binds its loopback target, and (b) restarting `barod` on a new port
+    /// reconciles the live helper so subsequent `pair://` dials stream from the restarted daemon.
+    #[test]
+    fn live_pq_helper_first_and_barod_restart_reconcile() -> TestResult {
+        let Ok(helper_bin_raw) = std::env::var("BARO_LIVE_PAIR_HELPER") else {
+            return Ok(());
+        };
+        let Ok(relay_bin_raw) = std::env::var("BARO_LIVE_PAIR_RELAY") else {
+            return Ok(());
+        };
+        let cluster = setup_reconcile_cluster(
+            &PathBuf::from(helper_bin_raw),
+            &PathBuf::from(relay_bin_raw),
+        )?;
+
+        // 1. Helper starts FIRST (before any barod exists) via `open_pairing` + join + confirm.
+        let opened = cluster
+            .host_client
+            .open_pairing(&OpenPairingRequest::default())?;
+        let invite = opened.session.invite_token.ok_or("missing invite")?;
+        let invite_id = opened.session.invite_id;
+        let join_res = cluster.peer_client.accept_invite(&AcceptInviteRequest {
+            invite,
+            peer_label: Some(String::from("reconcile-viewer")),
+            direct_addrs: Vec::new(),
+            wait_for_decision: false,
+        })?;
+        let (peer_eid, sas) = wait_for_pending_sas(&cluster.host_client, &invite_id)?;
+        assert_eq!(join_res.sas_code, sas);
+        let _ = cluster
+            .host_client
+            .confirm_pairing(&invite_id, &peer_eid, &sas)?;
+
+        let host_eid_hex = EndpointIdHex::new(&cluster.host_eid)?;
+        assert!(
+            cluster
+                .peer_client
+                .dial_baro_stream(&host_eid_hex, Some(&cluster.relay_url), &[])
+                .is_err(),
+            "dial before barod exists should fail with unknown service"
+        );
+
+        // 2. barod #1 boots on port A -> reconcile restarts helper with --service=port A -> dial succeeds!
+        let (server1, addr1, accept1) = spawn_sim_tcp_daemon("reconcile-host-1", 100, 3)?;
+        cluster.host_client.record_barod_tcp_target(addr1)?;
+        assert!(cluster.host_client.reconcile_helper_for_target(addr1)?);
+        verify_live_pq_hello_host(
+            &cluster.peer_client,
+            &host_eid_hex,
+            &cluster.relay_url,
+            "reconcile-host-1",
+        )?;
+
+        // 3. barod #1 stops and barod #2 boots on a NEW port B -> reconcile retargets helper -> redial succeeds!
+        cluster.host_client.clear_barod_tcp_target(addr1);
+        server1.shutdown();
+        let _ = accept1.join();
+
+        let (server2, addr2, accept2) = spawn_sim_tcp_daemon("reconcile-host-2", 100, 3)?;
+        cluster.host_client.record_barod_tcp_target(addr2)?;
+        assert!(cluster.host_client.reconcile_helper_for_target(addr2)?);
+        verify_live_pq_hello_host(
+            &cluster.peer_client,
+            &host_eid_hex,
+            &cluster.relay_url,
+            "reconcile-host-2",
+        )?;
+
+        server2.shutdown();
+        let _ = accept2.join();
+        Ok(())
+    }
+
+    fn wait_for_pending_sas(
+        host_client: &PairHelperClient,
+        invite_id: &str,
+    ) -> TestResult<(EndpointIdHex, baro_core::pairing::SasCode)> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let st = host_client.status()?;
+            if let Some(sess) = st
+                .pending_sessions
+                .iter()
+                .find(|s| s.invite_id == invite_id && s.peer_id.is_some() && s.sas_code.is_some())
+                && let (Some(peer), Some(sas)) = (sess.peer_id.clone(), sess.sas_code.clone())
+            {
+                return Ok((peer, sas));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err("timed out waiting for live PQ TLS EKM SAS".into())
+    }
+
+    // REASON(2026-12-23): Live PQ test uses system OpenSSL CLI to mint Ed25519 rat_v1 relay tokens without adding crypto deps to barod.
+    #[allow(clippy::disallowed_types)]
+    fn openssl_gen_ed25519(dir: &Path) -> TestResult<(PathBuf, String)> {
+        let pem = dir.join("rat_signer.pem");
+        let st = std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&pem)
+            .status()?;
+        if !st.success() {
+            return Err("openssl genpkey failed".into());
+        }
+        let out = std::process::Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&pem)
+            .args(["-pubout", "-outform", "DER"])
+            .output()?;
+        if !out.status.success() {
+            return Err("openssl pubout failed".into());
+        }
+        let pub_raw = out
+            .stdout
+            .get(out.stdout.len().saturating_sub(32)..)
+            .ok_or("missing 32-byte ed25519 pubkey")?;
+        let mut hex = String::with_capacity(64);
+        for b in pub_raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok((pem, hex))
+    }
+
+    // REASON(2026-12-23): Live PQ test invokes system OpenSSL CLI to sign Ed25519 rat_v1 relay access tokens.
+    #[allow(clippy::disallowed_types)]
+    fn mint_rat_v1(dir: &Path, pem: &Path, kid: &str, eid: &str, exp: u64) -> TestResult<String> {
+        let claims = serde_json::json!({
+            "v": 1,
+            "kid": kid,
+            "eid": eid,
+            "rgn": "local",
+            "exp": exp,
+            "tier": "paired",
+            "kbps": 2048,
+        });
+        let payload_b64 = base64url_nopad(&serde_json::to_vec(&claims)?);
+        let signing_input = format!("rat_v1.{payload_b64}");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let msg_path = dir.join(format!("rat-msg-{seq}.bin"));
+        let sig_path = dir.join(format!("rat-sig-{seq}.bin"));
+        fs::write(&msg_path, signing_input.as_bytes())?;
+        let st = std::process::Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-inkey"])
+            .arg(pem)
+            .args(["-rawin", "-in"])
+            .arg(&msg_path)
+            .arg("-out")
+            .arg(&sig_path)
+            .status()?;
+        if !st.success() {
+            return Err("openssl ed25519 sign failed".into());
+        }
+        let sig = fs::read(&sig_path)?;
+        if sig.len() != 64 {
+            return Err("unexpected ed25519 signature length".into());
+        }
+        Ok(format!("{signing_input}.{}", base64url_nopad(&sig)))
+    }
+
+    fn base64url_nopad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            if let Some(&c) = TABLE.get(((n >> 18) & 0x3f) as usize) {
+                out.push(char::from(c));
+            }
+            if let Some(&c) = TABLE.get(((n >> 12) & 0x3f) as usize) {
+                out.push(char::from(c));
+            }
+            if chunk.len() > 1
+                && let Some(&c) = TABLE.get(((n >> 6) & 0x3f) as usize)
+            {
+                out.push(char::from(c));
+            }
+            if chunk.len() > 2
+                && let Some(&c) = TABLE.get((n & 0x3f) as usize)
+            {
+                out.push(char::from(c));
+            }
+        }
+        out
+    }
+
+    // REASON(2026-12-23): Live PQ test spawns real `pair-net-helper` once to initialize identity.key and read its EndpointId.
+    #[allow(clippy::disallowed_types)]
+    fn bootstrap_helper_identity(
+        helper_bin: &Path,
+        sock: &Path,
+        state_dir: &Path,
+    ) -> TestResult<String> {
+        let mut child = std::process::Command::new(helper_bin)
+            .arg("--uds-path")
+            .arg(sock)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("--print-ready-json")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("missing helper stdout")?;
+        let mut reader = io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = io::BufRead::read_line(&mut reader, &mut line)?;
+        let val: serde_json::Value = serde_json::from_str(&line)?;
+        let eid = val
+            .get("endpoint_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing endpoint_id")?
+            .to_owned();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(sock);
+        Ok(eid)
+    }
+
+    // REASON(2026-12-23): Live PQ test spawns real `pair-relay` binary.
+    #[allow(clippy::disallowed_types)]
+    fn spawn_live_pair_relay(
+        relay_bin: &Path,
+        cert_der: &Path,
+        token_key: &str,
+    ) -> TestResult<(std::process::Child, String)> {
+        let mut child = std::process::Command::new(relay_bin)
+            .arg("--dev-localhost")
+            .arg("--dev-cert-out")
+            .arg(cert_der)
+            .arg("--token-key")
+            .arg(token_key)
+            .arg("--print-ready-json")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("missing relay stdout")?;
+        let mut reader = io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = io::BufRead::read_line(&mut reader, &mut line)?;
+        let val: serde_json::Value = serde_json::from_str(&line)?;
+        let relay_url = val
+            .get("relay_url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing relay_url")?
+            .to_owned();
+        Ok((child, relay_url))
+    }
+
+    // REASON(2026-12-23): Live PQ test spawns real `pair-net-helper` binary.
+    #[allow(clippy::disallowed_types)]
+    fn spawn_live_pair_helper(
+        helper_bin: &Path,
+        uds_path: &Path,
+        state_dir: &Path,
+        relay_url: &str,
+        auth_token: &str,
+        ca_cert_der: &Path,
+        baro_service_tcp: Option<SocketAddr>,
+    ) -> TestResult<std::process::Child> {
+        let mut cmd = std::process::Command::new(helper_bin);
+        cmd.arg("--uds-path")
+            .arg(uds_path)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("--relay-url")
+            .arg(relay_url)
+            .arg("--relay-auth-token")
+            .arg(auth_token)
+            .arg("--relay-ca-cert-der")
+            .arg(ca_cert_der)
+            .arg("--relay-only")
+            .arg("--print-ready-json")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(addr) = baro_service_tcp {
+            cmd.arg("--service")
+                .arg(format!("baro-telemetry=baro_read_telemetry={addr}"));
+        }
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take().ok_or("missing helper stdout")?;
+        let mut reader = io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = io::BufRead::read_line(&mut reader, &mut line)?;
+        if !line.contains("endpoint_id") {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            return Err(
+                format!("unexpected helper ready banner: `{line}` stderr: `{err_buf}`").into(),
+            );
+        }
+        Ok(child)
+    }
+}

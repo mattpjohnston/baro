@@ -10,6 +10,7 @@ use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, Hi
 use baro_core::hosts::{HostRegistry, PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::markers::TaskMarkerStore;
+use baro_core::pairing::StaleGapMarker;
 use baro_core::profiles::LensBook;
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
@@ -118,6 +119,7 @@ struct PeerSlot {
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
     live_lens: usize,
+    stale_gaps: Vec<StaleGapMarker>,
 }
 
 impl PeerSlot {
@@ -142,6 +144,7 @@ impl PeerSlot {
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
             live_lens: 0,
+            stale_gaps: Vec::new(),
         }
     }
 }
@@ -993,7 +996,23 @@ impl AppState {
                     slot.reported_tick_ms = tick_ms;
                 }
             }
+            PeerUpdate::StaleGap { host_idx, gap } => {
+                if let Some(slot) = self.peers.get_mut(host_idx) {
+                    if slot.stale_gaps.len() >= 64 {
+                        let _ = slot.stale_gaps.remove(0);
+                    }
+                    slot.stale_gaps.push(gap);
+                }
+            }
         }
+    }
+
+    /// Explicit reconnect/wake stale-gap markers recorded for the active host (`#24`).
+    #[must_use]
+    pub fn active_stale_gaps(&self) -> &[StaleGapMarker] {
+        self.peers
+            .get(self.active_host)
+            .map_or(&[], |slot| slot.stale_gaps.as_slice())
     }
 
     /// Summaries of all configured peers for header indicators and Host Switcher rendering.

@@ -126,6 +126,14 @@ pub enum ClientRequest {
         nonce: u64,
     },
     Shutdown,
+    /// Pairing or grant mutation request — strictly local Unix socket / pipe only.
+    PairingMutation {
+        action: String,
+    },
+    /// Remote daemon configuration mutation — denied under default `MonitoringReadOnly` (`BaroReadOnly`).
+    RemoteConfigMutation {
+        action: String,
+    },
 }
 
 /// Server-to-client RPC response / stream message.

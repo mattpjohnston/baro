@@ -220,3 +220,30 @@ pub fn edit_hosts(
     save_config(&path, &current)?;
     Ok(current)
 }
+
+/// Atomically upserts a paired `Endpoint::Pair` entry by stable `host_id` under `hosts.lock`.
+///
+/// # Errors
+/// Returns an `io::Error` if the lock, read, validation, or atomic rename fails.
+pub fn upsert_paired_host_at(
+    path: &std::path::Path,
+    stable_host_id: &HostId,
+    endpoint: Endpoint,
+) -> io::Result<HostRegistry> {
+    endpoint
+        .validate()
+        .map_err(|err| io::Error::new(ErrorKind::InvalidInput, err.to_string()))?;
+    let _lock = lock_config(path, "hosts.lock")?;
+    let mut current = load_host_registry(path)?;
+    current.upsert_by_host_id(stable_host_id, stable_host_id.clone(), vec![endpoint], None);
+    save_config(path, &current)?;
+    Ok(current)
+}
+
+/// Atomically upserts a paired `Endpoint::Pair` entry into the default host registry under `hosts.lock`.
+///
+/// # Errors
+/// Returns an `io::Error` if the lock, read, validation, or atomic rename fails.
+pub fn upsert_paired_host(stable_host_id: &HostId, endpoint: Endpoint) -> io::Result<HostRegistry> {
+    upsert_paired_host_at(&default_hosts_registry_path(), stable_host_id, endpoint)
+}

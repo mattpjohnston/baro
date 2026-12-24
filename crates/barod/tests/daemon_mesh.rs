@@ -311,7 +311,9 @@ fn multi_host_manager_streams_backfill_and_live_ticks_from_multiple_daemons() {
                     let _ = got_tick.insert(host_idx);
                     seen_frames.push((host_idx, *snapshot));
                 }
-                PeerUpdate::Status { .. } | PeerUpdate::Provenance { .. } => {}
+                PeerUpdate::Status { .. }
+                | PeerUpdate::Provenance { .. }
+                | PeerUpdate::StaleGap { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -483,6 +485,7 @@ fn multi_host_manager_drop_unblocks_promptly_when_peer_blackholed() {
         ManagerConfig {
             handshake_timeout: Duration::from_secs(30),
             stream_read_timeout: Duration::from_secs(30),
+            ..ManagerConfig::default()
         },
     );
 
@@ -550,6 +553,7 @@ fn multi_host_manager_fails_over_past_silent_blackhole_endpoint() {
         ManagerConfig {
             handshake_timeout: Duration::from_millis(250),
             stream_read_timeout: Duration::from_millis(25),
+            ..ManagerConfig::default()
         },
     );
 
@@ -821,6 +825,7 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
         ManagerConfig {
             handshake_timeout: Duration::from_millis(350),
             stream_read_timeout: Duration::from_millis(30),
+            ..ManagerConfig::default()
         },
     );
 
@@ -925,6 +930,7 @@ fn multi_host_manager_rejects_slow_trickle_hello_past_handshake_deadline() {
         ManagerConfig {
             handshake_timeout: Duration::from_millis(200),
             stream_read_timeout: Duration::from_millis(200),
+            ..ManagerConfig::default()
         },
     );
 

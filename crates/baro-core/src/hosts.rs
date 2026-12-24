@@ -1,9 +1,10 @@
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::pairing::{EndpointIdHex, validate_relay_url_syntax};
 use crate::types::{HealthState, HostId, Percent, Watts};
 
 /// Failure validating a peer endpoint URI at the configuration or CLI boundary.
@@ -20,9 +21,9 @@ impl fmt::Display for EndpointParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("endpoint cannot be empty"),
-            Self::MissingScheme => {
-                f.write_str("endpoint must specify a scheme (`unix://`, `tcp://`, or `ssh://`)")
-            }
+            Self::MissingScheme => f.write_str(
+                "endpoint must specify a scheme (`unix://`, `tcp://`, `pair://`, or `ssh://`)",
+            ),
             Self::UnsupportedScheme(s) => write!(f, "unsupported endpoint scheme `{s}`"),
             Self::InvalidTarget(msg) => write!(f, "invalid endpoint target: {msg}"),
             Self::InvalidPort(raw) => write!(f, "invalid port `{raw}`"),
@@ -39,6 +40,16 @@ pub enum Endpoint {
     Unix(PathBuf),
     /// Direct TCP endpoint (`host:port`).
     Tcp { host: String, port: u16 },
+    /// Authenticated post-quantum `baro-net-pair` endpoint (`pair://<endpoint_id>[?relay=...&host_id=...&addr=...]`).
+    Pair {
+        endpoint_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        direct_addrs: Vec<String>,
+    },
     /// SSH stdio tunnel (`ssh://[user@]host[:port][?bin=/path/to/barod]`).
     Ssh {
         target: String,
@@ -54,6 +65,15 @@ enum RawEndpoint {
         host: String,
         port: u16,
     },
+    Pair {
+        endpoint_id: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        #[serde(default)]
+        host_id: Option<String>,
+        #[serde(default)]
+        direct_addrs: Vec<String>,
+    },
     Ssh {
         target: String,
         port: Option<u16>,
@@ -67,6 +87,17 @@ impl<'de> Deserialize<'de> for Endpoint {
         let endpoint = match raw {
             RawEndpoint::Unix(path) => Self::Unix(path),
             RawEndpoint::Tcp { host, port } => Self::Tcp { host, port },
+            RawEndpoint::Pair {
+                endpoint_id,
+                relay_url,
+                host_id,
+                direct_addrs,
+            } => Self::Pair {
+                endpoint_id: endpoint_id.trim().to_ascii_lowercase(),
+                relay_url,
+                host_id,
+                direct_addrs,
+            },
             RawEndpoint::Ssh {
                 target,
                 port,
@@ -105,6 +136,17 @@ impl Endpoint {
                 }
                 Ok(())
             }
+            Self::Pair {
+                endpoint_id,
+                relay_url,
+                host_id,
+                direct_addrs,
+            } => validate_pair_components(
+                endpoint_id,
+                relay_url.as_deref(),
+                host_id.as_deref(),
+                direct_addrs,
+            ),
             Self::Ssh {
                 target,
                 port,
@@ -138,11 +180,103 @@ impl Endpoint {
         let ep = match scheme {
             "unix" => parse_unix(rest)?,
             "tcp" => parse_tcp(rest)?,
+            "pair" => parse_pair(rest)?,
             "ssh" => parse_ssh(rest)?,
             other => return Err(EndpointParseError::UnsupportedScheme(other.to_string())),
         };
         ep.validate()?;
         Ok(ep)
+    }
+
+    /// Returns true if `host` refers to a loopback, private LAN, or Tailscale tailnet address.
+    #[must_use]
+    pub fn is_tailnet_or_lan_host(host: &str) -> bool {
+        let stripped = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if stripped == "localhost"
+            || stripped.ends_with(".ts.net")
+            || stripped
+                .rsplit_once('.')
+                .is_some_and(|(_, tld)| matches!(tld, "local" | "lan"))
+        {
+            return true;
+        }
+        match stripped.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => {
+                let [a, b, ..] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (a == 100 && (64..=127).contains(&b))
+            }
+            Ok(IpAddr::V6(v6)) => {
+                let segs = v6.segments();
+                let first = segs.first().copied().unwrap_or(0);
+                v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Canonical transport preference rank (`unix://` -> `tailnet/LAN` -> `pair://` -> `tcp://` -> `ssh://`).
+    #[must_use]
+    pub fn route_priority(&self) -> u8 {
+        match self {
+            Self::Unix(_) => 0,
+            Self::Tcp { host, .. } if Self::is_tailnet_or_lan_host(host) => 1,
+            Self::Pair { .. } => 2,
+            Self::Tcp { .. } => 3,
+            Self::Ssh { .. } => 4,
+        }
+    }
+
+    /// Sorts and deduplicates endpoints in canonical preference order (`unix://` -> `tailnet/LAN` -> `pair://` -> `ssh://`).
+    pub fn sort_by_route_priority(endpoints: &mut Vec<Self>) {
+        endpoints.sort_by_key(Self::route_priority);
+        let mut unique: Vec<Self> = Vec::with_capacity(endpoints.len());
+        for ep in endpoints.drain(..) {
+            if let Self::Pair {
+                endpoint_id,
+                relay_url,
+                host_id,
+                direct_addrs,
+            } = ep
+            {
+                if let Some(Self::Pair {
+                    relay_url: existing_relay,
+                    host_id: existing_host,
+                    direct_addrs: existing_addrs,
+                    ..
+                }) = unique.iter_mut().find(
+                    |item| matches!(item, Self::Pair { endpoint_id: id, .. } if id == &endpoint_id),
+                ) {
+                    if existing_relay.is_none() {
+                        *existing_relay = relay_url;
+                    }
+                    if existing_host.is_none() {
+                        *existing_host = host_id;
+                    }
+                    for addr in direct_addrs {
+                        if !existing_addrs.contains(&addr) {
+                            existing_addrs.push(addr);
+                        }
+                    }
+                } else {
+                    unique.push(Self::Pair {
+                        endpoint_id,
+                        relay_url,
+                        host_id,
+                        direct_addrs,
+                    });
+                }
+            } else if !unique.contains(&ep) {
+                unique.push(ep);
+            }
+        }
+        *endpoints = unique;
     }
 }
 
@@ -151,6 +285,28 @@ impl fmt::Display for Endpoint {
         match self {
             Self::Unix(path) => write!(f, "unix://{}", path.display()),
             Self::Tcp { host, port } => write!(f, "tcp://{host}:{port}"),
+            Self::Pair {
+                endpoint_id,
+                relay_url,
+                host_id,
+                direct_addrs,
+            } => {
+                write!(f, "pair://{endpoint_id}")?;
+                let mut sep = '?';
+                if let Some(relay) = relay_url {
+                    write!(f, "{sep}relay={relay}")?;
+                    sep = '&';
+                }
+                if let Some(hid) = host_id {
+                    write!(f, "{sep}host_id={hid}")?;
+                    sep = '&';
+                }
+                for addr in direct_addrs {
+                    write!(f, "{sep}addr={addr}")?;
+                    sep = '&';
+                }
+                Ok(())
+            }
             Self::Ssh {
                 target,
                 port,
@@ -227,6 +383,113 @@ fn parse_tcp(rest: &str) -> Result<Endpoint, EndpointParseError> {
         host: host_raw.to_string(),
         port,
     })
+}
+
+fn parse_pair(rest: &str) -> Result<Endpoint, EndpointParseError> {
+    let (eid_part, query_part) = match rest.split_once('?') {
+        Some((e, q)) => (e, Some(q)),
+        None => (rest, None),
+    };
+    let eid = EndpointIdHex::new(eid_part)
+        .map_err(|err| EndpointParseError::InvalidTarget(err.to_string()))?;
+    let mut relay_url: Option<String> = None;
+    let mut host_id: Option<String> = None;
+    let mut direct_addrs: Vec<String> = Vec::new();
+
+    if let Some(query) = query_part {
+        if query.is_empty() {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "pair:// query string cannot be empty",
+            )));
+        }
+        for param in query.split('&') {
+            let Some((key, val)) = param.split_once('=') else {
+                return Err(EndpointParseError::InvalidTarget(String::from(
+                    "pair:// query parameters must use key=value syntax",
+                )));
+            };
+            match key {
+                "relay" => {
+                    if relay_url.is_some() {
+                        return Err(EndpointParseError::InvalidTarget(String::from(
+                            "duplicate `relay` query parameter on pair:// endpoint",
+                        )));
+                    }
+                    validate_relay_url_syntax(val).map_err(EndpointParseError::InvalidTarget)?;
+                    relay_url = Some(val.to_owned());
+                }
+                "host_id" => {
+                    if host_id.is_some() {
+                        return Err(EndpointParseError::InvalidTarget(String::from(
+                            "duplicate `host_id` query parameter on pair:// endpoint",
+                        )));
+                    }
+                    let valid_id = HostId::new(val)
+                        .map_err(|err| EndpointParseError::InvalidTarget(err.to_string()))?;
+                    host_id = Some(valid_id.as_str().to_owned());
+                }
+                "addr" => {
+                    let parsed: SocketAddr = val.parse().map_err(|_| {
+                        EndpointParseError::InvalidTarget(format!(
+                            "invalid direct socket address `{val}` on pair:// endpoint"
+                        ))
+                    })?;
+                    if parsed.port() == 0 {
+                        return Err(EndpointParseError::InvalidPort(String::from("0")));
+                    }
+                    let canonical = parsed.to_string();
+                    if !direct_addrs.contains(&canonical) {
+                        direct_addrs.push(canonical);
+                    }
+                }
+                other => {
+                    return Err(EndpointParseError::InvalidTarget(format!(
+                        "unsupported query parameter `{other}` on pair:// endpoint"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(Endpoint::Pair {
+        endpoint_id: eid.as_str().to_owned(),
+        relay_url,
+        host_id,
+        direct_addrs,
+    })
+}
+
+fn validate_pair_components(
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+    host_id: Option<&str>,
+    direct_addrs: &[String],
+) -> Result<(), EndpointParseError> {
+    let valid = EndpointIdHex::new(endpoint_id)
+        .map_err(|err| EndpointParseError::InvalidTarget(err.to_string()))?;
+    if valid.as_str() != endpoint_id {
+        return Err(EndpointParseError::InvalidTarget(String::from(
+            "pair endpoint_id must be canonical 64-character lowercase hex",
+        )));
+    }
+    if let Some(relay) = relay_url {
+        validate_relay_url_syntax(relay).map_err(EndpointParseError::InvalidTarget)?;
+    }
+    if let Some(hid) = host_id {
+        let _ =
+            HostId::new(hid).map_err(|err| EndpointParseError::InvalidTarget(err.to_string()))?;
+    }
+    for addr in direct_addrs {
+        let parsed: SocketAddr = addr.parse().map_err(|_| {
+            EndpointParseError::InvalidTarget(format!(
+                "invalid direct socket address `{addr}` on pair:// endpoint"
+            ))
+        })?;
+        if parsed.port() == 0 {
+            return Err(EndpointParseError::InvalidPort(String::from("0")));
+        }
+    }
+    Ok(())
 }
 
 fn parse_ssh(rest: &str) -> Result<Endpoint, EndpointParseError> {
@@ -391,6 +654,23 @@ pub struct HostEntry {
     pub icon: Option<String>,
 }
 
+impl HostEntry {
+    /// Returns the verified stable `host_id` carried by a `pair://` endpoint when present,
+    /// falling back to `self.label`.
+    #[must_use]
+    pub fn stable_host_id(&self) -> &str {
+        self.endpoints
+            .iter()
+            .find_map(|ep| match ep {
+                Endpoint::Pair {
+                    host_id: Some(hid), ..
+                } => Some(hid.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.label.as_str())
+    }
+}
+
 /// Ordered collection of configured peer hosts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRegistry {
@@ -405,6 +685,63 @@ impl HostRegistry {
         } else {
             self.hosts.push(entry);
         }
+    }
+
+    /// Merges endpoints for a verified `stable_host_id` into one deduplicated entry, ordering routes
+    /// canonically (`unix://` -> `tailnet/LAN` -> `pair://` -> `ssh://`).
+    pub fn upsert_by_host_id(
+        &mut self,
+        stable_host_id: &HostId,
+        label: HostId,
+        mut endpoints: Vec<Endpoint>,
+        icon: Option<String>,
+    ) {
+        let target_id = stable_host_id.as_str();
+        for ep in &mut endpoints {
+            if let Endpoint::Pair { host_id, .. } = ep
+                && host_id.is_none()
+            {
+                *host_id = Some(target_id.to_owned());
+            }
+        }
+        if let Some(existing) = self
+            .hosts
+            .iter_mut()
+            .find(|entry| entry.stable_host_id() == target_id || entry.label == label)
+        {
+            existing.endpoints.extend(endpoints);
+            Endpoint::sort_by_route_priority(&mut existing.endpoints);
+            if existing.icon.is_none() {
+                existing.icon = icon;
+            }
+        } else {
+            Endpoint::sort_by_route_priority(&mut endpoints);
+            self.hosts.push(HostEntry {
+                label,
+                endpoints,
+                icon,
+            });
+        }
+        self.deduplicate_by_host_id();
+    }
+
+    /// Collapses entries sharing the same verified `stable_host_id`, merging and sorting routes
+    /// (`unix://` -> `tailnet/LAN` -> `pair://` -> `ssh://`).
+    pub fn deduplicate_by_host_id(&mut self) {
+        let mut merged: Vec<HostEntry> = Vec::with_capacity(self.hosts.len());
+        for entry in self.hosts.drain(..) {
+            let key = entry.stable_host_id().to_owned();
+            if let Some(existing) = merged.iter_mut().find(|item| item.stable_host_id() == key) {
+                existing.endpoints.extend(entry.endpoints);
+                Endpoint::sort_by_route_priority(&mut existing.endpoints);
+                if existing.icon.is_none() {
+                    existing.icon = entry.icon;
+                }
+            } else {
+                merged.push(entry);
+            }
+        }
+        self.hosts = merged;
     }
 
     /// Removes a host entry by label, returning `true` when present.

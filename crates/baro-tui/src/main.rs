@@ -24,6 +24,7 @@ use baro_core::collector::{Collector, HostSource, LocalHostSource};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
 use baro_core::lens::evaluate;
 use baro_core::markers::MarkerKind;
+use baro_core::pairing::AccessScope;
 use baro_core::presentation::{network_rate, power_label};
 use baro_core::profiles::LensBook;
 use baro_core::report::load_incident_report_file;
@@ -33,6 +34,11 @@ use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
+use baro_tui::pair_cli::{
+    PairAcceptArgs, PairCliError, PairConfirmArgs, PairOpenArgs, PairRejectArgs, run_pair_accept,
+    run_pair_confirm, run_pair_grants, run_pair_open, run_pair_reject, run_pair_revoke,
+    run_pair_status,
+};
 use baro_tui::report_cli::{
     ReportExportArgs, ReportMarkerArgs, run_report_export, run_report_inspect, run_report_marker,
 };
@@ -44,6 +50,7 @@ use barod::client::{
     ensure_local_daemon, fetch_latest_snapshot, load_host_registry, load_lenses, probe_endpoints,
     resolve_target_endpoints, stop_local_daemon,
 };
+use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
 use barod::preferences::{HostEdit, edit_hosts, save_host, save_lens};
 use barod::server::{default_socket_path, default_tcp_addr};
 use barod::settings as daemon_settings;
@@ -109,6 +116,24 @@ impl From<CliMarkerKind> for MarkerKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum CliPairScope {
+    #[default]
+    #[value(name = "monitoring-read-only")]
+    MonitoringReadOnly,
+    #[value(name = "remote-config")]
+    RemoteConfig,
+}
+
+impl From<CliPairScope> for AccessScope {
+    fn from(val: CliPairScope) -> Self {
+        match val {
+            CliPairScope::MonitoringReadOnly => Self::MonitoringReadOnly,
+            CliPairScope::RemoteConfig => Self::RemoteConfig,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -124,7 +149,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Target host label or endpoint URI (`unix://`, `tcp://`, `ssh://`) to inspect or focus.
+    /// Target host label or endpoint URI (`unix://`, `tcp://`, `pair://`, `ssh://`) to inspect or focus.
     #[arg(short = 'S', long = "host")]
     host: Option<String>,
 
@@ -190,6 +215,14 @@ enum Command {
     Hosts {
         #[command(subcommand)]
         action: HostsAction,
+    },
+    /// Manage post-quantum peer pairing and access grants via `baro-net-pair`.
+    #[command(
+        after_help = "Exit codes:\n  0  Command succeeded\n  1  Runtime failure, policy disabled, permission denied, or helper unavailable\n  2  Invalid arguments"
+    )]
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
     },
     /// Manage the local `barod` telemetry daemon.
     Server {
@@ -280,6 +313,96 @@ enum ReportAction {
         /// Safely append the validated JSON line to a local NDJSON markers file.
         #[arg(long)]
         append: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PairAction {
+    /// Inspect pairing helper availability, policy state, pending requests, and active grants.
+    Status {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a single-use local pairing window and display an out-of-band invite token.
+    Open {
+        /// Access scope granted upon local confirmation.
+        #[arg(long, value_enum, default_value_t = CliPairScope::MonitoringReadOnly)]
+        scope: CliPairScope,
+        /// Pairing window expiration in seconds (10..=3600).
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        /// Optional grant lifetime cap in seconds (clamped by device-policy.jsonc).
+        #[arg(long)]
+        grant_ttl: Option<u64>,
+        /// Optional human-readable host label included in the invite.
+        #[arg(long)]
+        label: Option<String>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join a remote host using a `pair-invite/1:...` token, `#fragment` URL, or `-` for stdin.
+    Accept {
+        /// Out-of-band pairing invite string, or `-` to read from stdin (never echoed).
+        invite: String,
+        /// Optional device label shown to the host during local SAS confirmation.
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional direct socket address hint (repeatable, e.g. `127.0.0.1:12345`).
+        #[arg(long = "direct-addr")]
+        direct_addrs: Vec<String>,
+        /// Block waiting for the host to approve/reject (default returns immediately with the 6-digit SAS).
+        #[arg(long)]
+        wait: bool,
+        /// Save the paired `pair://` endpoint under this label in `hosts.json`.
+        #[arg(long)]
+        save_host: Option<String>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Confirm a pending pairing request locally after verifying the 6-digit SAS code.
+    Confirm {
+        /// Peer 64-character hex device ID (or unique 6+ char hex prefix).
+        device_id: String,
+        /// Explicit pending invite ID (auto-resolved when only one invite matches `device_id`).
+        #[arg(long)]
+        invite_id: Option<String>,
+        /// 6-digit Short Authentication String displayed on both devices.
+        #[arg(long)]
+        sas: String,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject a pending pairing request locally.
+    Reject {
+        /// Peer 64-character hex device ID (or unique 6+ char hex prefix).
+        device_id: String,
+        /// Explicit pending invite ID (auto-resolved when only one invite matches `device_id`).
+        #[arg(long)]
+        invite_id: Option<String>,
+        /// Optional rejection reason sent to the waiting peer.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active paired peer access grants.
+    Grants {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an active peer access grant immediately.
+    Revoke {
+        /// Peer 64-character hex device ID (or unique 6+ char hex prefix).
+        device_id: String,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -411,6 +534,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(io::stderr(), "baro: {err}");
+            if let Some(pair_err) = err.downcast_ref::<PairCliError>() {
+                return ExitCode::from(pair_err.exit_code);
+            }
             ExitCode::FAILURE
         }
     }
@@ -425,6 +551,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::History(args) => return history::run(&args),
             Command::Lenses { action } => return Ok(lenses::run(action)?),
             Command::Hosts { action } => return handle_hosts_cmd(&action),
+            Command::Pair { action } => return handle_pair_cmd(&action),
             Command::Server { action } => return handle_server_cmd(&action),
             Command::Report { action } => return handle_report_cmd(&action),
         }
@@ -498,6 +625,108 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     run_live_multi(&cli, palette)
+}
+
+fn handle_pair_cmd(action: &PairAction) -> Result<(), Box<dyn std::error::Error>> {
+    let client = PairHelperClient::from_env();
+    let mut out = io::stdout().lock();
+    match action {
+        PairAction::Status { json } => {
+            let _ = run_pair_status(&client, *json, &mut out)?;
+        }
+        PairAction::Open {
+            scope,
+            ttl,
+            grant_ttl,
+            label,
+            json,
+        } => {
+            let (terminal_cols, terminal_rows) = if !json && io::stdout().is_terminal() {
+                crossterm::terminal::size()
+                    .ok()
+                    .map_or((None, None), |(c, r)| {
+                        (Some(usize::from(c)), Some(usize::from(r)))
+                    })
+            } else {
+                (None, None)
+            };
+            run_pair_open(
+                &client,
+                &PairOpenArgs {
+                    scope: (*scope).into(),
+                    ttl_secs: *ttl,
+                    grant_ttl_secs: *grant_ttl,
+                    host_label: label.clone(),
+                    terminal_cols,
+                    terminal_rows,
+                    json: *json,
+                },
+                &mut out,
+            )?;
+        }
+        PairAction::Accept {
+            invite,
+            label,
+            direct_addrs,
+            wait,
+            save_host,
+            json,
+        } => {
+            run_pair_accept(
+                &client,
+                &PairAcceptArgs {
+                    invite: invite.clone(),
+                    peer_label: label.clone(),
+                    direct_addrs: direct_addrs.clone(),
+                    wait_for_decision: *wait,
+                    save_host: save_host.clone(),
+                    json: *json,
+                },
+                &mut out,
+            )?;
+        }
+        PairAction::Confirm {
+            device_id,
+            invite_id,
+            sas,
+            json,
+        } => {
+            let _ = run_pair_confirm(
+                &client,
+                &PairConfirmArgs {
+                    device_id: device_id.clone(),
+                    invite_id: invite_id.clone(),
+                    sas: sas.clone(),
+                    json: *json,
+                },
+                &mut out,
+            )?;
+        }
+        PairAction::Reject {
+            device_id,
+            invite_id,
+            reason,
+            json,
+        } => {
+            run_pair_reject(
+                &client,
+                &PairRejectArgs {
+                    device_id: device_id.clone(),
+                    invite_id: invite_id.clone(),
+                    reason: reason.clone(),
+                    json: *json,
+                },
+                &mut out,
+            )?;
+        }
+        PairAction::Grants { json } => {
+            let _ = run_pair_grants(&client, *json, &mut out)?;
+        }
+        PairAction::Revoke { device_id, json } => {
+            let _ = run_pair_revoke(&client, device_id, *json, &mut out)?;
+        }
+    }
+    Ok(())
 }
 
 fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -1409,6 +1638,108 @@ fn execute_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEv
             target,
             result: Err(String::from("probe dispatched separately")),
         },
+        other => execute_pair_host_command(other),
+    }
+}
+
+fn execute_pair_host_command(cmd: HostCommand) -> HostEvent {
+    let client = PairHelperClient::from_env();
+    match cmd {
+        HostCommand::PairRefresh => {
+            HostEvent::PairStatusLoaded(client.status().map_err(|err| err.to_string()))
+        }
+        HostCommand::PairOpen { scope, ttl_secs } => {
+            let res = client
+                .open_pairing(&OpenPairingRequest {
+                    scope,
+                    ttl_secs,
+                    ..OpenPairingRequest::default()
+                })
+                .map_err(|err| err.to_string());
+            HostEvent::PairOpened(res)
+        }
+        HostCommand::PairAccept {
+            invite,
+            peer_label,
+            direct_addrs,
+            save_host,
+        } => {
+            let mut updated_hosts = None;
+            let mut save_error = None;
+            let outcome = client
+                .accept_invite(&AcceptInviteRequest {
+                    invite,
+                    peer_label,
+                    direct_addrs: direct_addrs.clone(),
+                    wait_for_decision: false,
+                })
+                .map_err(|err| err.to_string())
+                .inspect(|outcome| {
+                    // Never drop the 6-digit SAS if persisting hosts.json fails.
+                    if let Some(ref save_label) = save_host
+                        && outcome.approved != Some(false)
+                    {
+                        match HostId::new(save_label)
+                            .map_err(|err| err.to_string())
+                            .and_then(|host_id| {
+                                let ep = Endpoint::Pair {
+                                    endpoint_id: outcome.host_endpoint_id.as_str().to_owned(),
+                                    relay_url: client.config().relay_url.clone(),
+                                    host_id: Some(host_id.as_str().to_owned()),
+                                    direct_addrs: direct_addrs.clone(),
+                                };
+                                barod::preferences::upsert_paired_host(&host_id, ep)
+                                    .map_err(|err| err.to_string())
+                            }) {
+                            Ok(reg) => updated_hosts = Some(reg),
+                            Err(err) => save_error = Some(err),
+                        }
+                    }
+                });
+            HostEvent::PairAccepted {
+                outcome,
+                hosts: updated_hosts,
+                save_error,
+            }
+        }
+        HostCommand::PairConfirm {
+            invite_id,
+            peer_id,
+            sas,
+        } => match client.confirm_pairing(&invite_id, &peer_id, &sas) {
+            Ok(grant) => HostEvent::PairActionDone {
+                summary: format!(
+                    "Confirmed pairing for {} ({}).",
+                    grant.peer_id.short_id(),
+                    grant.scope.label()
+                ),
+                status: client.status().map_err(|err| err.to_string()),
+            },
+            Err(err) => HostEvent::PairActionFailed(err.to_string()),
+        },
+        HostCommand::PairReject { invite_id } => {
+            match client.reject_pairing(&invite_id, Some("rejected locally in TUI")) {
+                Ok(()) => HostEvent::PairActionDone {
+                    summary: String::from("Rejected pending pairing request."),
+                    status: client.status().map_err(|err| err.to_string()),
+                },
+                Err(err) => HostEvent::PairActionFailed(err.to_string()),
+            }
+        }
+        HostCommand::PairRevoke { peer_id } => match client.revoke_peer(&peer_id) {
+            Ok(true) => HostEvent::PairActionDone {
+                summary: format!("Revoked access grant for {}.", peer_id.short_id()),
+                status: client.status().map_err(|err| err.to_string()),
+            },
+            Ok(false) => HostEvent::PairActionDone {
+                summary: format!("Grant {} was already revoked.", peer_id.short_id()),
+                status: client.status().map_err(|err| err.to_string()),
+            },
+            Err(err) => HostEvent::PairActionFailed(err.to_string()),
+        },
+        HostCommand::Reload | HostCommand::Save { .. } | HostCommand::Probe { .. } => {
+            HostEvent::PairActionFailed(String::from("unexpected non-pair command"))
+        }
     }
 }
 

@@ -7,7 +7,10 @@ use ratatui::widgets::Paragraph;
 use baro_core::types::Lens;
 
 use crate::app::AppState;
-use crate::host_manager::{HostBannerKind, HostDraft, HostField, HostManagerView, HostProbeState};
+use crate::host_manager::{
+    HostBannerKind, HostDraft, HostField, HostManagerView, HostProbeState, PairRowItem,
+    PairSubMode, PairViewState,
+};
 use crate::lens_manager::{
     ALL_EDIT_FIELDS, ALL_METRICS, CreateLensDraft, CreateLensField, LensBannerKind, LensCatalogRow,
     LensEditDraft, LensEditField, LensManagerView, catalog_rows, grouping_label, metric_label,
@@ -58,6 +61,7 @@ pub(crate) fn render_host_manager(
         HostManagerView::ConfirmRemove { label } => {
             render_host_confirm_remove(frame, area, state, label, palette);
         }
+        HostManagerView::Pair(pair) => render_host_pair(frame, area, state, pair, palette),
     }
 }
 
@@ -1023,12 +1027,12 @@ fn render_host_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = chrome.ftr {
-        let hint = if width >= 88 {
-            " [j/k] Select  [a] Add  [e/Enter] Edit  [t] Probe  [d] Remove  [g] Reload  [Esc] Close"
+        let hint = if width >= 96 {
+            " [j/k] Select  [a] Add  [e/Enter] Edit  [t] Probe  [p] Pair  [d] Remove  [g] Reload  [Esc] Close"
         } else if width >= 56 {
-            " [a]Add [e]Edit [t]Probe [d]Remove [g]Reload [Esc]Back"
+            " [a]Add [e]Edit [t]Probe [p]Pair [d]Del [g]Rel [Esc]"
         } else {
-            " [a]Add [e]Edit [t]Probe [d]Del [Esc]"
+            " [a]Add [e]Edit [p]Pair [d]Del [Esc]"
         };
         render_modal_footer(frame, ftr, hint, palette);
     }
@@ -1312,7 +1316,7 @@ fn build_host_edit_rows(
                     label: &lbl,
                     label_width: label_w,
                     value: ep,
-                    placeholder: "unix:// | tcp:// | ssh://",
+                    placeholder: "unix:// | tcp:// | pair:// | ssh://",
                     is_text: true,
                     has_error: show_ep_err,
                 },
@@ -1425,6 +1429,434 @@ fn render_host_confirm_remove(
             frame,
             ftr,
             " [y/Enter] Confirm remove  [n/Esc] Cancel",
+            palette,
+        );
+    }
+}
+
+fn render_host_pair(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    pair: &PairViewState,
+    palette: &ThemePalette,
+) {
+    match &pair.mode {
+        PairSubMode::Overview => render_host_pair_overview(frame, area, state, pair, palette),
+        PairSubMode::AcceptInvite {
+            invite,
+            label,
+            direct_addr,
+            save_host,
+            focus,
+        } => render_host_pair_accept(
+            frame,
+            area,
+            state,
+            PairAcceptFormView {
+                invite,
+                label,
+                direct_addr,
+                save_host,
+                focus: *focus,
+            },
+            palette,
+        ),
+        PairSubMode::ConfirmRevoke {
+            peer_id,
+            display_name,
+        } => {
+            render_host_pair_confirm_revoke(frame, area, peer_id.short_id(), display_name, palette);
+        }
+    }
+}
+
+fn render_host_pair_overview(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    pair: &PairViewState,
+    palette: &ThemePalette,
+) {
+    let chrome = split_modal_chrome(area);
+    let width = usize::from(area.width);
+    let hm = &state.host_manager;
+
+    if let Some(hdr) = chrome.hdr {
+        let suffix = hm.pending_io.then_some("  syncing…");
+        render_modal_header(frame, hdr, "Pair & access grants", suffix, palette);
+    }
+    if let Some(rule) = chrome.top_rule {
+        render_hairline(frame, rule, palette);
+    }
+
+    let mut out = build_pair_header_lines(pair, width, palette);
+    let mut banner_lines = Vec::new();
+    push_host_banner(&mut banner_lines, hm, width, palette);
+
+    let items = pair.items();
+    let body_h = usize::from(chrome.body.height);
+    if !items.is_empty() && out.len() + 1 < body_h {
+        out.push(Line::from(Span::styled(
+            "─".repeat(width),
+            Style::default().fg(palette.hairline),
+        )));
+        let selected = pair.selected_idx.min(items.len() - 1);
+        let row_lines = build_pair_row_lines(&items, selected, width, palette);
+        let cap = body_h.saturating_sub(out.len() + banner_lines.len()).max(2);
+        out.extend(windowed_body_lines(row_lines, Some(selected), cap));
+    } else if pair.status.is_some() && pair.actions_allowed() && out.len() + 1 < body_h {
+        out.push(Line::from(Span::styled(
+            truncate(
+                " No pending requests or active grants. Press [o] to open or [i] to accept.",
+                width,
+            ),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+    out.extend(banner_lines);
+    out.truncate(body_h);
+    frame.render_widget(Paragraph::new(out), chrome.body);
+
+    if let Some(rule) = chrome.bot_rule {
+        render_hairline(frame, rule, palette);
+    }
+    if let Some(ftr) = chrome.ftr {
+        let hint = if width >= 92 {
+            " [o] Open  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
+        } else if width >= 56 {
+            " [o]Open [i]Join [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
+        } else {
+            " [o]Open [c]SAS [r]Rev [g]Ref [Esc]"
+        };
+        render_modal_footer(frame, ftr, hint, palette);
+    }
+}
+
+fn build_pair_header_lines(
+    pair: &PairViewState,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut top_lines: Vec<Line<'static>> = Vec::new();
+    match &pair.status {
+        None => {
+            top_lines.push(Line::from(Span::styled(
+                truncate(" Checking baro-net-pair helper and device policy...", width),
+                Style::default().fg(palette.text_secondary),
+            )));
+        }
+        Some(st) => {
+            let (state_label, state_color) = match &st.availability {
+                barod::pairing::PairAvailability::Idle => {
+                    (String::from("Idle (zero outbound)"), palette.text_primary)
+                }
+                barod::pairing::PairAvailability::Online => {
+                    (String::from("Online (PQ QUIC)"), palette.healthy)
+                }
+                barod::pairing::PairAvailability::NotSupported { reason } => {
+                    (format!("Not supported: {reason}"), palette.pressure)
+                }
+                barod::pairing::PairAvailability::PolicyDisabled { reason } => {
+                    (format!("Disabled by policy: {reason}"), palette.stall)
+                }
+            };
+            for wrapped in wrap_lines(" Status: ", &state_label, width) {
+                top_lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(state_color),
+                )));
+            }
+            if let Some(ref eid) = st.endpoint_id {
+                for wrapped in wrap_lines(" Device ID: ", eid.as_str(), width) {
+                    top_lines.push(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(palette.text_secondary),
+                    )));
+                }
+            }
+            if pair.actions_allowed() {
+                top_lines.push(Line::from(Span::styled(
+                    truncate(" Scope: Monitoring read-only (BaroReadOnly)", width),
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+        }
+    }
+
+    if let Some(ref opened) = pair.opened
+        && let Some(ref invite) = opened.session.invite_token
+    {
+        top_lines.push(Line::from(Span::styled(
+            "─".repeat(width),
+            Style::default().fg(palette.hairline),
+        )));
+        top_lines.push(Line::from(Span::styled(
+            truncate(
+                &format!(
+                    " Open invite ({}, {}):",
+                    opened.session.invite_id,
+                    opened.session.scope.short_label()
+                ),
+                width,
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for wrapped in wrap_lines(" ", invite, width) {
+            top_lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(palette.text_primary),
+            )));
+        }
+        if !opened.direct_addrs.is_empty() {
+            for wrapped in wrap_lines(" Direct: ", &opened.direct_addrs.join(", "), width) {
+                top_lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+        }
+    }
+
+    if let Some(ref acc) = pair.accepted {
+        let decision = match acc.approved {
+            Some(true) => "approved",
+            Some(false) => "rejected",
+            None => "waiting for host confirmation",
+        };
+        top_lines.push(Line::from(Span::styled(
+            truncate(
+                &format!(
+                    " Last join: {}  SAS {}  ({decision})",
+                    acc.host_endpoint_id.short_id(),
+                    acc.sas_code.formatted()
+                ),
+                width,
+            ),
+            Style::default().fg(palette.accent),
+        )));
+    }
+    top_lines
+}
+
+fn build_pair_row_lines(
+    items: &[PairRowItem],
+    selected: usize,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<(Option<usize>, Line<'static>)> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let focused = idx == selected;
+            let cursor = if focused { '▸' } else { ' ' };
+            let bg = if focused {
+                palette.surface_hover
+            } else {
+                palette.bg
+            };
+            let (text, color) = match item {
+                PairRowItem::Pending(session) => {
+                    let peer = session
+                        .peer_id
+                        .as_ref()
+                        .map_or("waiting", |id| id.short_id());
+                    let sas = session.sas_code.as_ref().map_or_else(
+                        || String::from("pending"),
+                        |s| format!("SAS {}", s.formatted()),
+                    );
+                    let lbl = session.peer_label.as_deref().unwrap_or("-");
+                    (
+                        format!(
+                            " {cursor} Pending  {peer} ({lbl})  {sas}  [{}]",
+                            session.scope.short_label()
+                        ),
+                        if session.sas_code.is_some() {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        },
+                    )
+                }
+                PairRowItem::Grant(grant) => {
+                    let lbl = grant.label.as_deref().unwrap_or("-");
+                    let host = grant.verified_host_id.as_ref().map_or("", |h| h.as_str());
+                    let host_part = if host.is_empty() || host == lbl {
+                        String::new()
+                    } else {
+                        format!(" · {host}")
+                    };
+                    (
+                        format!(
+                            " {cursor} Grant    {} ({lbl}{host_part})  [{}]",
+                            grant.peer_id.short_id(),
+                            grant.scope.short_label()
+                        ),
+                        palette.text_primary,
+                    )
+                }
+            };
+            (
+                Some(idx),
+                Line::from(Span::styled(
+                    truncate(&text, width),
+                    Style::default().fg(color).bg(bg),
+                )),
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct PairAcceptFormView<'a> {
+    invite: &'a str,
+    label: &'a str,
+    direct_addr: &'a str,
+    save_host: &'a str,
+    focus: crate::host_manager::PairAcceptField,
+}
+
+fn render_host_pair_accept(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    form: PairAcceptFormView<'_>,
+    palette: &ThemePalette,
+) {
+    use crate::host_manager::PairAcceptField;
+    let chrome = split_modal_chrome(area);
+    let width = usize::from(area.width);
+    let label_w = if width < 70 { 11 } else { 14 };
+
+    if let Some(hdr) = chrome.hdr {
+        let suffix = state.host_manager.pending_io.then_some("  joining…");
+        render_modal_header(frame, hdr, "Accept pairing invite", suffix, palette);
+    }
+    if let Some(rule) = chrome.top_rule {
+        render_hairline(frame, rule, palette);
+    }
+
+    let mut lines = vec![
+        form_text_line(
+            &FormFieldRow {
+                focused: form.focus == PairAcceptField::Invite,
+                label: "Invite:",
+                label_width: label_w,
+                value: form.invite,
+                placeholder: "pair-invite/1:...",
+                is_text: true,
+                has_error: false,
+            },
+            width,
+            palette,
+        ),
+        form_text_line(
+            &FormFieldRow {
+                focused: form.focus == PairAcceptField::Label,
+                label: "Device name:",
+                label_width: label_w,
+                value: form.label,
+                placeholder: "(optional label)",
+                is_text: true,
+                has_error: false,
+            },
+            width,
+            palette,
+        ),
+        form_text_line(
+            &FormFieldRow {
+                focused: form.focus == PairAcceptField::DirectAddr,
+                label: "Direct addr:",
+                label_width: label_w,
+                value: form.direct_addr,
+                placeholder: "(optional ip:port)",
+                is_text: true,
+                has_error: false,
+            },
+            width,
+            palette,
+        ),
+        form_text_line(
+            &FormFieldRow {
+                focused: form.focus == PairAcceptField::SaveHost,
+                label: "Save host:",
+                label_width: label_w,
+                value: form.save_host,
+                placeholder: "(optional host label)",
+                is_text: true,
+                has_error: false,
+            },
+            width,
+            palette,
+        ),
+    ];
+    push_host_banner(&mut lines, &state.host_manager, width, palette);
+    lines.truncate(usize::from(chrome.body.height));
+    frame.render_widget(Paragraph::new(lines), chrome.body);
+
+    if let Some(rule) = chrome.bot_rule {
+        render_hairline(frame, rule, palette);
+    }
+    if let Some(ftr) = chrome.ftr {
+        let hint = if width >= 66 {
+            " [Tab] Field  [Ctrl+U] Clear  [Enter] Join host  [Esc] Cancel"
+        } else {
+            " [Tab]Fld [^U]Clr [Enter]Join [Esc]"
+        };
+        render_modal_footer(frame, ftr, hint, palette);
+    }
+}
+
+fn render_host_pair_confirm_revoke(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    short_id: &str,
+    display_name: &str,
+    palette: &ThemePalette,
+) {
+    let chrome = split_modal_chrome(area);
+    let width = usize::from(area.width);
+
+    if let Some(hdr) = chrome.hdr {
+        render_modal_header(frame, hdr, "Revoke access grant", None, palette);
+    }
+    if let Some(rule) = chrome.top_rule {
+        render_hairline(frame, rule, palette);
+    }
+
+    let mut lines = vec![Line::from(Span::styled(
+        truncate(
+            &format!(" Revoke access for '{display_name}' ({short_id})?"),
+            width,
+        ),
+        Style::default()
+            .fg(palette.pressure)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    for wrapped in wrap_lines(
+        " ",
+        "Active paired connections from this device are dropped immediately.",
+        width,
+    ) {
+        lines.push(Line::from(Span::styled(
+            wrapped,
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+    lines.truncate(usize::from(chrome.body.height));
+    frame.render_widget(Paragraph::new(lines), chrome.body);
+
+    if let Some(rule) = chrome.bot_rule {
+        render_hairline(frame, rule, palette);
+    }
+    if let Some(ftr) = chrome.ftr {
+        render_modal_footer(
+            frame,
+            ftr,
+            " [y/Enter] Confirm revoke  [n/Esc] Cancel",
             palette,
         );
     }
