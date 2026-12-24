@@ -279,7 +279,13 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [verify, cross-platform-check, native-packages]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.verify.result == 'success' &&
+      needs.cross-platform-check.result == 'success' &&
+      needs.native-packages.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -323,7 +329,11 @@ jobs:
   homebrew-tap:
     name: Update Homebrew Tap
     needs: [publish-release]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.publish-release.result == 'success'
     runs-on: ubuntu-latest
     concurrency:
       group: baro-homebrew-tap-update

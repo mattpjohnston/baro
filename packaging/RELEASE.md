@@ -18,6 +18,6 @@ This preview targets GNU/Linux x86-64, Apple Silicon macOS and Windows 11 x64. T
 
 A Windows VM can exercise installation, interaction and software rendering. Hardware graphics performance, physical GPU counters and gaming workloads require separate physical testing. Missing sensors can leave gaps in all three interfaces. Optional graphics tools and drivers are not included.
 
-In `0.1.0-alpha.6`, Linux release binaries are built on Ubuntu 24.04 (`glibc 2.39`), the macOS DMG includes an `/Applications` shortcut, `install.sh` and `install.ps1` plus `mattpjohnston/tap/baro` Homebrew installs are available, and optional local-first post-quantum pairing (`baro pair`) is included (read-only monitoring scope by default; requires `baro-net-pair` when enabled).
+In `0.1.0-alpha.7`, Linux release binaries are built on Ubuntu 24.04 (`glibc 2.39`), the macOS DMG includes an `/Applications` shortcut, `install.sh` and `install.ps1` plus `mattpjohnston/tap/baro` Homebrew installs are available, and optional local-first post-quantum pairing (`baro pair`) is included (read-only monitoring scope by default; requires `baro-net-pair` when enabled).
 
 License choices are in LICENSE-MIT and LICENSE-APACHE. Dependency sources and acknowledgements are in THIRD-PARTY-NOTICES.txt.
