@@ -256,6 +256,7 @@ jobs:
           name: profile-history-windows-${{ github.sha }}
           path: target/${{ matrix.target }}/release/examples/profile_history.exe
           if-no-files-found: error
+          retention-days: 3
       - name: Package and smoke test
         id: package
         timeout-minutes: 10
@@ -267,11 +268,13 @@ jobs:
             python3 scripts/package
           fi
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
           name: ${{ steps.package.outputs.name }}
           path: target/packages/${{ steps.package.outputs.name }}.*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 1
 
   publish-release:
     name: Publish GitHub Release
