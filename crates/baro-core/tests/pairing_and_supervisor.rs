@@ -610,3 +610,65 @@ proptest! {
         prop_assert!(lost_acts.is_empty());
     }
 }
+
+#[test]
+fn remote_config_protocol_round_trips_and_policy_defaults_allow_remote_config() {
+    use baro_core::protocol::{
+        ClientRequest, PROTOCOL_VERSION, RemoteConfigCommand, RemoteConfigReply, RemoteConfigState,
+        ServerMessage,
+    };
+    use baro_core::settings::DaemonSettings;
+
+    assert_eq!(PROTOCOL_VERSION, 3);
+    let default_policy = DevicePolicy::default_workstation();
+    assert!(default_policy.allows_scope(AccessScope::MonitoringReadOnly));
+    assert!(default_policy.allows_scope(AccessScope::RemoteConfig));
+
+    let restricted = DevicePolicy::parse_jsonc(
+        r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only"]}"#,
+    )
+    .expect("restricted policy");
+    assert!(restricted.allows_scope(AccessScope::MonitoringReadOnly));
+    assert!(!restricted.allows_scope(AccessScope::RemoteConfig));
+
+    let saved = DaemonSettings::new(500, 120).expect("saved");
+    let active = DaemonSettings::new(1000, 900).expect("active");
+    let host_id = HostId::new("lab-box").expect("host id");
+
+    let req = ClientRequest::RemoteConfig {
+        protocol_version: PROTOCOL_VERSION,
+        command: RemoteConfigCommand::Save {
+            expected: active,
+            updated: saved,
+        },
+    };
+    let req_bytes = postcard::to_allocvec(&req).expect("encode req");
+    let decoded_req: ClientRequest = postcard::from_bytes(&req_bytes).expect("decode req");
+    assert_eq!(decoded_req, req);
+
+    let reply = ServerMessage::RemoteConfig(RemoteConfigReply::State(RemoteConfigState {
+        host_id,
+        instance_id: 42,
+        protocol_version: PROTOCOL_VERSION,
+        access_scope: AccessScope::RemoteConfig,
+        persistent_daemon: true,
+        saved,
+        active,
+        restart_required: true,
+        supported_operations: vec![
+            String::from("inspect"),
+            String::from("save"),
+            String::from("reset"),
+            String::from("restart"),
+        ],
+    }));
+    let reply_bytes = postcard::to_allocvec(&reply).expect("encode reply");
+    let decoded_reply: ServerMessage = postcard::from_bytes(&reply_bytes).expect("decode reply");
+    assert_eq!(decoded_reply, reply);
+
+    // Existing v3 Ping/Pong frames remain binary-identical.
+    let ping = ClientRequest::Ping { nonce: 99 };
+    let ping_bytes = postcard::to_allocvec(&ping).expect("encode ping");
+    let decoded_ping: ClientRequest = postcard::from_bytes(&ping_bytes).expect("decode ping");
+    assert_eq!(decoded_ping, ping);
+}

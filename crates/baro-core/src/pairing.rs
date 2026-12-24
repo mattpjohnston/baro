@@ -298,11 +298,12 @@ impl AccessScope {
         }
     }
 
-    /// Wire scope string expected by `pair-net-helper` (`baro_read_only`).
+    /// Wire scope string expected by `pair-net-helper` (`baro_read_only` | `baro_remote_config`).
     #[must_use]
     pub const fn to_helper_wire_scope(self) -> &'static str {
         match self {
-            Self::MonitoringReadOnly | Self::RemoteConfig => "baro_read_only",
+            Self::MonitoringReadOnly => "baro_read_only",
+            Self::RemoteConfig => "baro_remote_config",
         }
     }
 
@@ -537,6 +538,7 @@ pub struct DevicePolicy {
 fn default_policy_scopes() -> Vec<PolicyScope> {
     vec![
         PolicyScope::BaroReadOnly,
+        PolicyScope::RemoteConfig,
         PolicyScope::OapViewer,
         PolicyScope::OapOperator,
         PolicyScope::OapWorker,

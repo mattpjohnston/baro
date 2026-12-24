@@ -108,6 +108,7 @@ fn missing_helper_degrades_cleanly_to_not_supported() -> TestResult {
         relay_ca_cert_der: None,
         relay_only: false,
         baro_tcp_target: None,
+        baro_admin_socket: None,
         direct_addrs: Vec::new(),
     });
 
@@ -178,6 +179,7 @@ fn device_policy_file_fails_closed_on_disabled_invalid_symlink_and_writable_mode
         relay_ca_cert_der: None,
         relay_only: false,
         baro_tcp_target: None,
+        baro_admin_socket: None,
         direct_addrs: Vec::new(),
     });
     let err = client
@@ -826,6 +828,7 @@ mod fake_helper_tests {
             relay_ca_cert_der: None,
             relay_only: false,
             baro_tcp_target: None,
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
 
@@ -927,7 +930,7 @@ mod fake_helper_tests {
         fs::write(&disabled_policy, r#"{"remote_pairing_enabled": false}"#)?;
 
         let client = PairHelperClient::new(PairHelperConfig {
-            socket_path: sock_path,
+            socket_path: sock_path.clone(),
             state_dir: dir.join("state"),
             policy_path: disabled_policy,
             helper_bin: None,
@@ -936,6 +939,7 @@ mod fake_helper_tests {
             relay_ca_cert_der: None,
             relay_only: false,
             baro_tcp_target: None,
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
 
@@ -958,14 +962,40 @@ mod fake_helper_tests {
             Some("mbp-gui")
         );
 
-        // M7: RemoteConfig scope is honestly rejected as NotSupported instead of silently downgraded.
+        // M7: RemoteConfig scope is enforced against device-policy.jsonc (disabled policy rejects it).
         let rc_err = client
             .open_pairing(&OpenPairingRequest {
                 scope: AccessScope::RemoteConfig,
                 ..OpenPairingRequest::default()
             })
-            .expect_err("remote_config must fail honestly");
-        assert!(matches!(rc_err, PairHelperError::NotSupported(_)));
+            .expect_err("remote_config must be rejected when pairing is disabled");
+        assert!(matches!(rc_err, PairHelperError::PolicyDisabled(_)));
+
+        let readonly_policy = dir.join("readonly.jsonc");
+        fs::write(
+            &readonly_policy,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only"]}"#,
+        )?;
+        let readonly_client = PairHelperClient::new(PairHelperConfig {
+            socket_path: sock_path,
+            state_dir: dir.join("state"),
+            policy_path: readonly_policy,
+            helper_bin: None,
+            relay_url: None,
+            relay_auth_token: None,
+            relay_ca_cert_der: None,
+            relay_only: false,
+            baro_tcp_target: None,
+            baro_admin_socket: None,
+            direct_addrs: Vec::new(),
+        });
+        let scope_err = readonly_client
+            .open_pairing(&OpenPairingRequest {
+                scope: AccessScope::RemoteConfig,
+                ..OpenPairingRequest::default()
+            })
+            .expect_err("remote_config must be rejected when allowed_scopes omits it");
+        assert!(matches!(scope_err, PairHelperError::PolicyDisabled(_)));
 
         // H1: record_barod_tcp_target writes 0600 loopback file and rejects non-loopback targets.
         assert!(
@@ -1029,7 +1059,7 @@ mod fake_helper_tests {
                 .spawn()?,
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut primary_target = None;
         while Instant::now() < deadline {
             if let Ok(raw) = fs::read_to_string(&target_file)
@@ -1190,6 +1220,7 @@ mod live_pq_e2e {
             relay_ca_cert_der: Some(cert_der.clone()),
             relay_only: true,
             baro_tcp_target: Some(barod_tcp.to_string()),
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
         let peer_client = PairHelperClient::new(PairHelperConfig {
@@ -1202,6 +1233,7 @@ mod live_pq_e2e {
             relay_ca_cert_der: Some(cert_der),
             relay_only: true,
             baro_tcp_target: None,
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
 
@@ -1465,6 +1497,7 @@ mod live_pq_e2e {
             relay_ca_cert_der: Some(cert_der.clone()),
             relay_only: true,
             baro_tcp_target: None,
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
         let peer_client = PairHelperClient::new(PairHelperConfig {
@@ -1477,6 +1510,7 @@ mod live_pq_e2e {
             relay_ca_cert_der: Some(cert_der),
             relay_only: true,
             baro_tcp_target: None,
+            baro_admin_socket: None,
             direct_addrs: Vec::new(),
         });
         Ok(ReconcileCluster {
@@ -1756,6 +1790,30 @@ mod live_pq_e2e {
         ca_cert_der: &Path,
         baro_service_tcp: Option<SocketAddr>,
     ) -> TestResult<std::process::Child> {
+        spawn_live_pair_helper_with_admin(
+            helper_bin,
+            uds_path,
+            state_dir,
+            relay_url,
+            auth_token,
+            ca_cert_der,
+            baro_service_tcp,
+            None,
+        )
+    }
+
+    // REASON(2026-12-24): Live PQ E2E test spawns real `pair-net-helper` with both telemetry and admin sockets.
+    #[allow(clippy::disallowed_types, clippy::too_many_arguments)]
+    fn spawn_live_pair_helper_with_admin(
+        helper_bin: &Path,
+        uds_path: &Path,
+        state_dir: &Path,
+        relay_url: &str,
+        auth_token: &str,
+        ca_cert_der: &Path,
+        baro_service_tcp: Option<SocketAddr>,
+        baro_admin_sock: Option<&Path>,
+    ) -> TestResult<std::process::Child> {
         let mut cmd = std::process::Command::new(helper_bin);
         cmd.arg("--uds-path")
             .arg(uds_path)
@@ -1776,6 +1834,12 @@ mod live_pq_e2e {
             cmd.arg("--service")
                 .arg(format!("baro-telemetry=baro_read_telemetry={addr}"));
         }
+        if let Some(admin_sock) = baro_admin_sock {
+            cmd.arg("--service").arg(format!(
+                "baro-admin=baro_remote_config=unix:{}",
+                admin_sock.display()
+            ));
+        }
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().ok_or("missing helper stdout")?;
         let mut reader = io::BufReader::new(stdout);
@@ -1791,5 +1855,488 @@ mod live_pq_e2e {
             );
         }
         Ok(child)
+    }
+
+    struct RcCluster {
+        dir: PathBuf,
+        admin_sock: PathBuf,
+        host_state: PathBuf,
+        tcp_target: SocketAddr,
+        host_eid: String,
+        admin_eid: String,
+        relay_url: String,
+        host_client: PairHelperClient,
+        admin_client: PairHelperClient,
+        viewer_client: PairHelperClient,
+        barod_child: std::process::Child,
+        admin_helper: std::process::Child,
+        viewer_helper: std::process::Child,
+        relay_child: std::process::Child,
+    }
+
+    impl Drop for RcCluster {
+        fn drop(&mut self) {
+            let _ = self.barod_child.kill();
+            let _ = self.barod_child.wait();
+            let _ = self.admin_helper.kill();
+            let _ = self.admin_helper.wait();
+            let _ = self.viewer_helper.kill();
+            let _ = self.viewer_helper.wait();
+            let _ = self.relay_child.kill();
+            let _ = self.relay_child.wait();
+            if let Ok(raw) = fs::read_to_string(self.host_state.join("helper_runtime.json"))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(pid) = val.get("pid").and_then(serde_json::Value::as_u64)
+            {
+                // REASON(2026-12-24): Test cleanup terminates the isolated helper spawned by `barod` inside `self.dir`.
+                #[allow(clippy::disallowed_types)]
+                let _ = std::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .status();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct RcEnv {
+        rt_dir: PathBuf,
+        cfg_dir: PathBuf,
+        host_state: PathBuf,
+        host_sock: PathBuf,
+        policy_path: PathBuf,
+        cert_der: PathBuf,
+        helper_bin: PathBuf,
+        relay_url: String,
+        host_rat: String,
+    }
+
+    // REASON(2026-12-24): Spawns isolated real `barod` process pointing at test `RcEnv`.
+    #[allow(clippy::disallowed_types)]
+    fn spawn_rc_barod(env: &RcEnv) -> TestResult<(std::process::Child, PathBuf, SocketAddr)> {
+        let default_sock = env.rt_dir.join("baro").join("barod.sock");
+        let admin_sock = barod::server::admin_socket_path_for(&default_sock);
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_barod"))
+            .env("XDG_RUNTIME_DIR", &env.rt_dir)
+            .env("XDG_CONFIG_HOME", &env.cfg_dir)
+            .env("BARO_PAIR_HELPER_SOCK", &env.host_sock)
+            .env("BARO_PAIR_STATE_DIR", &env.host_state)
+            .env("BARO_DEVICE_POLICY_PATH", &env.policy_path)
+            .env("BARO_PAIR_HELPER_BIN", &env.helper_bin)
+            .env("BARO_PAIR_RELAY_URL", &env.relay_url)
+            .env("BARO_PAIR_RELAY_AUTH_TOKEN", &env.host_rat)
+            .env("BARO_PAIR_RELAY_CA_CERT_DER", &env.cert_der)
+            .env("BARO_PAIR_RELAY_ONLY", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+
+        let target_file = env.host_state.join("barod_tcp_target");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (!default_sock.exists() || !admin_sock.exists() || !target_file.exists())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(default_sock.exists() && admin_sock.exists() && target_file.exists());
+        let tcp_target: SocketAddr = fs::read_to_string(&target_file)?.trim().parse()?;
+        Ok((child, admin_sock, tcp_target))
+    }
+
+    fn mk_rc_client(
+        env: &RcEnv,
+        sock: PathBuf,
+        state: PathBuf,
+        rat: String,
+        admin_path: Option<PathBuf>,
+    ) -> PairHelperClient {
+        PairHelperClient::new(PairHelperConfig {
+            socket_path: sock,
+            state_dir: state,
+            policy_path: env.policy_path.clone(),
+            helper_bin: Some(env.helper_bin.clone()),
+            relay_url: Some(env.relay_url.clone()),
+            relay_auth_token: Some(rat),
+            relay_ca_cert_der: Some(env.cert_der.clone()),
+            relay_only: true,
+            baro_tcp_target: None,
+            baro_admin_socket: admin_path,
+            direct_addrs: Vec::new(),
+        })
+    }
+
+    fn spawn_rc_cluster(helper_bin: &Path, relay_bin: &Path) -> TestResult<RcCluster> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_test_dir("pq-rc")?;
+        let rt_dir = dir.join("rt");
+        let cfg_dir = dir.join("cfg");
+        let host_state = dir.join("hs");
+        let admin_state = dir.join("adm");
+        let viewer_state = dir.join("view");
+        for p in [&rt_dir, &cfg_dir, &host_state, &admin_state, &viewer_state] {
+            fs::create_dir_all(p)?;
+        }
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700))?;
+        let policy_path = dir.join("device-policy.jsonc");
+        fs::write(
+            &policy_path,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "baro_remote_config"]}"#,
+        )?;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+
+        let (signer_pem, signer_pub_hex) = openssl_gen_ed25519(&dir)?;
+        let host_eid = bootstrap_helper_identity(helper_bin, &dir.join("bh.sock"), &host_state)?;
+        let admin_eid = bootstrap_helper_identity(helper_bin, &dir.join("ba.sock"), &admin_state)?;
+        let viewer_eid =
+            bootstrap_helper_identity(helper_bin, &dir.join("bv.sock"), &viewer_state)?;
+        let exp_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(3_600);
+        let host_rat = mint_rat_v1(&dir, &signer_pem, "k-rc", &host_eid, exp_unix)?;
+        let admin_rat = mint_rat_v1(&dir, &signer_pem, "k-rc", &admin_eid, exp_unix)?;
+        let viewer_rat = mint_rat_v1(&dir, &signer_pem, "k-rc", &viewer_eid, exp_unix)?;
+        let cert_der = dir.join("relay-rc.der");
+        let (relay_child, relay_url) =
+            spawn_live_pair_relay(relay_bin, &cert_der, &format!("k-rc:{signer_pub_hex}"))?;
+
+        let admin_uds = dir.join("a.sock");
+        let viewer_uds = dir.join("v.sock");
+        let admin_helper = spawn_live_pair_helper(
+            helper_bin,
+            &admin_uds,
+            &admin_state,
+            &relay_url,
+            &admin_rat,
+            &cert_der,
+            None,
+        )?;
+        let viewer_helper = spawn_live_pair_helper(
+            helper_bin,
+            &viewer_uds,
+            &viewer_state,
+            &relay_url,
+            &viewer_rat,
+            &cert_der,
+            None,
+        )?;
+        let env = RcEnv {
+            rt_dir,
+            cfg_dir,
+            host_state: host_state.clone(),
+            host_sock: dir.join("h.sock"),
+            policy_path,
+            cert_der,
+            helper_bin: helper_bin.to_path_buf(),
+            relay_url: relay_url.clone(),
+            host_rat: host_rat.clone(),
+        };
+        let (barod_child, admin_sock, tcp_target) = spawn_rc_barod(&env)?;
+        Ok(RcCluster {
+            dir,
+            admin_sock: admin_sock.clone(),
+            host_state: host_state.clone(),
+            tcp_target,
+            host_eid,
+            admin_eid,
+            relay_url,
+            host_client: mk_rc_client(
+                &env,
+                env.host_sock.clone(),
+                host_state,
+                host_rat,
+                Some(admin_sock),
+            ),
+            admin_client: mk_rc_client(&env, admin_uds, admin_state, admin_rat, None),
+            viewer_client: mk_rc_client(&env, viewer_uds, viewer_state, viewer_rat, None),
+            barod_child,
+            admin_helper,
+            viewer_helper,
+            relay_child,
+        })
+    }
+
+    fn pair_with_scope(
+        host_client: &PairHelperClient,
+        peer_client: &PairHelperClient,
+        scope: AccessScope,
+        label: &str,
+    ) -> TestResult {
+        let opened = host_client.open_pairing(&OpenPairingRequest {
+            scope,
+            ttl_secs: 60,
+            grant_ttl_secs: None,
+            host_label: Some(String::from("rc-host")),
+            terminal_cols: None,
+            terminal_rows: None,
+        })?;
+        let invite_id = opened.session.invite_id.clone();
+        let token = opened.session.invite_token.ok_or("missing invite")?;
+        let cloned = peer_client.clone();
+        let lbl = label.to_owned();
+        let jh = thread::spawn(move || {
+            cloned.accept_invite(&AcceptInviteRequest {
+                invite: token,
+                peer_label: Some(lbl),
+                direct_addrs: Vec::new(),
+                wait_for_decision: true,
+            })
+        });
+        let (pid, sas) = wait_for_pending_sas(host_client, &invite_id)?;
+        let grant = host_client.confirm_pairing(&invite_id, &pid, &sas)?;
+        assert_eq!(grant.scope, scope);
+        let acc = jh.join().map_err(|_| "accept thread panicked")??;
+        assert_eq!(acc.approved, Some(true));
+        Ok(())
+    }
+
+    fn verify_revocation(
+        cluster: &RcCluster,
+        target: &barod::remote_config::RemoteTarget,
+    ) -> TestResult {
+        assert!(
+            cluster
+                .host_client
+                .revoke_peer(&EndpointIdHex::new(&cluster.admin_eid)?)?
+        );
+        let rev_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rev_deadline {
+            if cluster
+                .admin_client
+                .dial_baro_admin_stream(&target.endpoint_id, Some(&cluster.relay_url), &[])
+                .is_err()
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err("revoked admin peer still dialed baro-admin".into())
+    }
+
+    #[test]
+    fn live_pq_remote_config_self_restart_and_peer_isolation() -> TestResult {
+        use baro_core::settings::DaemonSettings;
+        use barod::remote_config::{
+            RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, restart_remote,
+            save_remote,
+        };
+
+        let (Some(helper_bin), Some(relay_bin)) = (
+            std::env::var_os("BARO_LIVE_PAIR_HELPER").map(PathBuf::from),
+            std::env::var_os("BARO_LIVE_PAIR_RELAY").map(PathBuf::from),
+        ) else {
+            return Ok(());
+        };
+        if !helper_bin.is_file() || !relay_bin.is_file() {
+            return Ok(());
+        }
+
+        let cluster = spawn_rc_cluster(&helper_bin, &relay_bin)?;
+        let _ = cluster
+            .host_client
+            .reconcile_helper_for_targets(cluster.tcp_target, Some(&cluster.admin_sock))?;
+        pair_with_scope(
+            &cluster.host_client,
+            &cluster.admin_client,
+            AccessScope::RemoteConfig,
+            "admin-peer",
+        )?;
+        pair_with_scope(
+            &cluster.host_client,
+            &cluster.viewer_client,
+            AccessScope::MonitoringReadOnly,
+            "viewer-peer",
+        )?;
+        let _ = cluster
+            .host_client
+            .reconcile_helper_for_targets(cluster.tcp_target, Some(&cluster.admin_sock))?;
+
+        let target = RemoteTarget {
+            label: String::from("rc-host"),
+            endpoint_id: EndpointIdHex::new(&cluster.host_eid)?,
+            relay_url: Some(cluster.relay_url.clone()),
+            direct_addrs: Vec::new(),
+            expected_host_id: None,
+        };
+        let state_a = match inspect_remote(&cluster.admin_client, &target)? {
+            RemoteConfigInspect::Authorized(s) => s,
+            other @ RemoteConfigInspect::ReadOnly { .. } => {
+                return Err(format!("expected Authorized for admin peer, got {other:?}").into());
+            }
+        };
+        let initial = DaemonSettings::default();
+        assert_eq!((state_a.saved, state_a.active), (initial, initial));
+        let instance_1 = state_a.instance_id;
+
+        assert!(matches!(
+            inspect_remote(&cluster.viewer_client, &target)?,
+            RemoteConfigInspect::ReadOnly { .. }
+        ));
+        let updated = DaemonSettings::new(500, 120)?;
+        assert!(matches!(
+            save_remote(
+                &cluster.viewer_client,
+                &target,
+                &state_a.host_id,
+                initial,
+                updated
+            ),
+            Err(RemoteConfigError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            save_remote(
+                &cluster.admin_client,
+                &target,
+                &state_a.host_id,
+                DaemonSettings::new(750, 300)?,
+                updated
+            ),
+            Err(RemoteConfigError::Conflict { .. })
+        ));
+        let after_save = save_remote(
+            &cluster.admin_client,
+            &target,
+            &state_a.host_id,
+            initial,
+            updated,
+        )?;
+        assert!(
+            after_save.saved == updated
+                && after_save.active == initial
+                && after_save.restart_required
+        );
+
+        let restarted = restart_remote(&cluster.admin_client, &target, &state_a.host_id, updated)?;
+        assert_ne!(restarted.state.instance_id, instance_1);
+        assert_eq!(restarted.state.active, updated);
+        assert!(restarted.history_discarded && restarted.samples_resumed);
+        verify_live_pq_hello_host(
+            &cluster.viewer_client,
+            &target.endpoint_id,
+            &cluster.relay_url,
+            state_a.host_id.as_str(),
+        )?;
+        verify_revocation(&cluster, &target)
+    }
+}
+
+#[cfg(unix)]
+mod remote_admin_unit_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+
+    use baro_core::protocol::{RemoteConfigCommand, RemoteConfigReply};
+    use baro_core::settings::DaemonSettings;
+    use barod::server::{DaemonConfig, RemoteConfigRuntime};
+
+    fn roundtrip_rc<S: io::Read + io::Write>(
+        stream: &mut S,
+        req: &ClientRequest,
+    ) -> TestResult<Option<ServerMessage>> {
+        write_frame(stream, req)?;
+        Ok(read_frame_bounded(stream, Duration::from_secs(3), None)?)
+    }
+
+    fn rc_req(command: RemoteConfigCommand) -> ClientRequest {
+        ClientRequest::RemoteConfig {
+            protocol_version: PROTOCOL_VERSION,
+            command,
+        }
+    }
+
+    #[test]
+    fn remote_admin_socket_enforces_policy_conflict_and_disables_shutdown() -> TestResult {
+        let dir = unique_test_dir("rc-unit")?;
+        let settings_path = dir.join("daemon.json");
+        let policy_path = dir.join("device-policy.jsonc");
+        let admin_sock = dir.join("barod-admin.sock");
+        fs::write(
+            &policy_path,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "baro_remote_config"]}"#,
+        )?;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+
+        let server = DaemonServer::spawn(
+            SimCollector::with_scenario(13, SimScenario::MlDataloader),
+            DaemonConfig {
+                tick_ms: 1_000,
+                history_capacity: NonZeroUsize::MIN.saturating_add(899),
+                remote_config: Some(RemoteConfigRuntime {
+                    settings_path,
+                    persistent: true,
+                    allow_restart: false,
+                    policy_path: Some(policy_path.clone()),
+                }),
+                ..DaemonConfig::default()
+            },
+        )?;
+        let admin_h = server.serve_admin_unix(&admin_sock)?;
+        let (tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0")?;
+        let inspect = rc_req(RemoteConfigCommand::Inspect);
+
+        let mut tcp = std::net::TcpStream::connect(tcp_addr)?;
+        assert!(matches!(
+            roundtrip_rc(&mut tcp, &inspect)?,
+            Some(ServerMessage::RemoteConfig(
+                RemoteConfigReply::Denied { .. }
+            ))
+        ));
+
+        let mut adm = UnixStream::connect(&admin_sock)?;
+        assert!(matches!(
+            roundtrip_rc(&mut adm, &ClientRequest::Shutdown)?,
+            Some(ServerMessage::Error { .. })
+        ));
+        let mut adm = UnixStream::connect(&admin_sock)?;
+        let initial = DaemonSettings::default();
+        let updated = DaemonSettings::new(500, 120)?;
+        assert!(
+            matches!(roundtrip_rc(&mut adm, &inspect)?, Some(ServerMessage::RemoteConfig(RemoteConfigReply::State(ref st))) if st.saved == initial)
+        );
+        let stale = rc_req(RemoteConfigCommand::Save {
+            expected: DaemonSettings::new(750, 200)?,
+            updated,
+        });
+        assert!(matches!(
+            roundtrip_rc(&mut adm, &stale)?,
+            Some(ServerMessage::RemoteConfig(
+                RemoteConfigReply::Conflict { .. }
+            ))
+        ));
+        let save = rc_req(RemoteConfigCommand::Save {
+            expected: initial,
+            updated,
+        });
+        assert!(
+            matches!(roundtrip_rc(&mut adm, &save)?, Some(ServerMessage::RemoteConfig(RemoteConfigReply::State(ref st))) if st.saved == updated && st.active == initial && st.restart_required)
+        );
+        let restart = rc_req(RemoteConfigCommand::Restart { expected: updated });
+        assert!(matches!(
+            roundtrip_rc(&mut adm, &restart)?,
+            Some(ServerMessage::RemoteConfig(
+                RemoteConfigReply::Rejected { .. }
+            ))
+        ));
+
+        fs::write(
+            &policy_path,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only"]}"#,
+        )?;
+        assert!(matches!(
+            roundtrip_rc(&mut adm, &inspect)?,
+            Some(ServerMessage::RemoteConfig(
+                RemoteConfigReply::Denied { .. }
+            ))
+        ));
+
+        server.shutdown();
+        let _ = admin_h.join();
+        let _ = tcp_h.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

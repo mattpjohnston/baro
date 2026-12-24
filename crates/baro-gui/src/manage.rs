@@ -433,6 +433,7 @@ pub struct PairPanel {
     pub opened: Option<OpenPairingOutcome>,
     pub accept_draft: Option<AcceptInviteDraft>,
     pub last_accepted: Option<AcceptInviteOutcome>,
+    pub open_scope: AccessScope,
     pub selected_row: usize,
 }
 
@@ -1240,7 +1241,20 @@ impl ManageEditor {
         }
     }
 
-    /// Queues opening a single-use pairing window on the local helper (`MonitoringReadOnly`).
+    /// Toggles the scope requested by new pairing invites (default `MonitoringReadOnly`).
+    pub fn toggle_pair_open_scope(&mut self) {
+        self.pair.open_scope = match self.pair.open_scope {
+            AccessScope::MonitoringReadOnly => AccessScope::RemoteConfig,
+            AccessScope::RemoteConfig => AccessScope::MonitoringReadOnly,
+        };
+        self.error = None;
+        self.notice = Some(format!(
+            "New pairing invite scope set to {}.",
+            self.pair.open_scope.label()
+        ));
+    }
+
+    /// Queues opening a single-use pairing window on the local helper using `open_scope`.
     pub fn open_pairing_window(&mut self) -> Option<ManageJob> {
         if self.busy || !self.pair.open {
             return None;
@@ -1251,11 +1265,12 @@ impl ManageEditor {
             ));
             return None;
         }
+        let scope = self.pair.open_scope;
         self.error = None;
-        self.notice = Some(String::from("Opening pairing window…"));
+        self.notice = Some(format!("Opening pairing window ({})…", scope.label()));
         self.busy = true;
         Some(ManageJob::PairOpen {
-            scope: AccessScope::MonitoringReadOnly,
+            scope,
             ttl_secs: 300,
         })
     }

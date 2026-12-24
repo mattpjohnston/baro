@@ -1429,6 +1429,7 @@ pub struct MultiHostManager {
     children: ChildRegistry,
     handles: Vec<JoinHandle<()>>,
     rx: mpsc::Receiver<PeerUpdate>,
+    peer_endpoints: Vec<Vec<Endpoint>>,
 }
 
 impl MultiHostManager {
@@ -1446,6 +1447,15 @@ impl MultiHostManager {
         let signals = Arc::new(SupervisorSignals::default());
         let children: ChildRegistry = Arc::default();
         let mut handles = Vec::with_capacity(specs.len());
+        let peer_endpoints: Vec<Vec<Endpoint>> = specs
+            .iter()
+            .map(|spec| match spec {
+                PeerSpec::Remote { endpoints, .. } => endpoints.clone(),
+                PeerSpec::LocalDaemonOrFallback { .. } | PeerSpec::DemoSimulated { .. } => {
+                    Vec::new()
+                }
+            })
+            .collect();
 
         for (host_idx, spec) in specs.into_iter().enumerate() {
             let worker_tx = tx.clone();
@@ -1476,7 +1486,14 @@ impl MultiHostManager {
             children,
             handles,
             rx,
+            peer_endpoints,
         }
+    }
+
+    /// Configured endpoints for the peer slot at `host_idx` (empty for local or demo slots).
+    #[must_use]
+    pub fn peer_endpoints(&self, host_idx: usize) -> &[Endpoint] {
+        self.peer_endpoints.get(host_idx).map_or(&[], Vec::as_slice)
     }
 
     /// Notifies all peer supervisors that the local host is entering sleep/suspend (`#24`),
@@ -2636,7 +2653,8 @@ fn stream_live_ticks(
             ServerMessage::Pong { .. }
             | ServerMessage::Hello { .. }
             | ServerMessage::Backfill { .. }
-            | ServerMessage::ShutdownAck { .. } => {}
+            | ServerMessage::ShutdownAck { .. }
+            | ServerMessage::RemoteConfig(_) => {}
         }
     }
     StreamOutcome::ChannelClosed
@@ -3057,6 +3075,7 @@ mod tests {
             children,
             handles: vec![handle],
             rx,
+            peer_endpoints: Vec::new(),
         };
 
         let t0 = Instant::now();

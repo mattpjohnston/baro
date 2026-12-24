@@ -1,8 +1,159 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use baro_core::pairing::AccessScope;
 use baro_core::settings::DaemonSettings;
+use baro_core::types::HostId;
+use barod::remote_config::RemoteTarget;
 
 const MAX_DRAFT_DIGITS: usize = 20;
+
+/// Target daemon bound to an open [`DaemonSettingsEditor`] session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SettingsTarget {
+    #[default]
+    Local,
+    Remote {
+        label: String,
+        target: RemoteTarget,
+        verified_host_id: Option<HostId>,
+        access_scope: Option<AccessScope>,
+        instance_id: Option<u64>,
+        persistent_daemon: Option<bool>,
+        can_edit: bool,
+        can_restart: bool,
+        read_only_reason: Option<String>,
+    },
+    UnsupportedRemote {
+        label: String,
+        transport: String,
+        reason: String,
+    },
+}
+
+impl SettingsTarget {
+    /// Creates an initial locked target for a remote `pair://` peer before first inspect completes.
+    #[must_use]
+    pub fn remote(target: RemoteTarget) -> Self {
+        let label = target.label.clone();
+        let verified_host_id = target.expected_host_id.clone();
+        Self::Remote {
+            label,
+            target,
+            verified_host_id,
+            access_scope: None,
+            instance_id: None,
+            persistent_daemon: None,
+            can_edit: false,
+            can_restart: false,
+            read_only_reason: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+
+    #[must_use]
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(self, Self::UnsupportedRemote { .. })
+    }
+
+    #[must_use]
+    pub const fn can_edit(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Remote { can_edit, .. } => *can_edit,
+            Self::UnsupportedRemote { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn can_restart(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Remote { can_restart, .. } => *can_restart,
+            Self::UnsupportedRemote { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::Remote { label, .. } | Self::UnsupportedRemote { label, .. } => label,
+        }
+    }
+
+    #[must_use]
+    pub const fn scope_label(&self) -> &'static str {
+        match self {
+            Self::Local => "Local owner",
+            Self::Remote {
+                access_scope: Some(AccessScope::RemoteConfig),
+                ..
+            } => "Remote config",
+            Self::Remote {
+                access_scope: Some(AccessScope::MonitoringReadOnly),
+                ..
+            } => "Monitoring (read-only)",
+            Self::Remote {
+                access_scope: None, ..
+            } => "Checking access...",
+            Self::UnsupportedRemote { .. } => "Unsupported transport",
+        }
+    }
+
+    #[must_use]
+    pub const fn verified_host_id(&self) -> Option<&HostId> {
+        match self {
+            Self::Remote {
+                verified_host_id, ..
+            } => verified_host_id.as_ref(),
+            Self::Local | Self::UnsupportedRemote { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn instance_id(&self) -> Option<u64> {
+        match self {
+            Self::Remote { instance_id, .. } => *instance_id,
+            Self::Local | Self::UnsupportedRemote { .. } => None,
+        }
+    }
+}
+
+/// Verified metadata returned by a remote `baro-admin` or read-only telemetry inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSettingsMeta {
+    pub host_id: HostId,
+    pub access_scope: AccessScope,
+    pub instance_id: Option<u64>,
+    pub persistent_daemon: bool,
+    pub can_edit: bool,
+    pub can_restart: bool,
+    pub read_only_reason: Option<String>,
+}
+
+/// Non-blocking worker envelope stamped with the modal target and session generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsRequest {
+    pub generation: u64,
+    pub target: SettingsTarget,
+    pub command: SettingsCommand,
+}
+
+/// Background worker reply stamped with the originating modal generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsResponse {
+    pub generation: u64,
+    pub event: SettingsEvent,
+}
 
 /// Editable field focused inside the local daemon settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,6 +315,38 @@ pub enum SettingsEvent {
         message: String,
         active: ActiveDaemonState,
     },
+    RemoteRefreshed {
+        meta: RemoteSettingsMeta,
+        saved: Option<DaemonSettings>,
+        active: ActiveDaemonState,
+        overwrite_draft: bool,
+    },
+    RemoteSaved {
+        meta: RemoteSettingsMeta,
+        saved: DaemonSettings,
+        active: ActiveDaemonState,
+    },
+    RemoteConflict {
+        message: String,
+        meta: RemoteSettingsMeta,
+        latest_saved: DaemonSettings,
+        active: ActiveDaemonState,
+    },
+    RemoteRestarted {
+        meta: RemoteSettingsMeta,
+        saved: DaemonSettings,
+        active: ActiveDaemonState,
+        previous_instance_id: u64,
+        samples_resumed: bool,
+    },
+    RemoteUnknownOutcome {
+        message: String,
+        reconciled: Option<(RemoteSettingsMeta, DaemonSettings, ActiveDaemonState)>,
+    },
+    RemoteFailed {
+        message: String,
+        active: Option<ActiveDaemonState>,
+    },
 }
 
 /// Outcome of handling one key event while Settings is open.
@@ -174,10 +357,12 @@ pub enum SettingsKeyOutcome {
     Close,
 }
 
-/// Pure state machine for inspecting and editing persistent local `barod` settings.
+/// Pure state machine for inspecting and editing local or paired remote `barod` settings.
 #[derive(Debug, Clone)]
 pub struct DaemonSettingsEditor {
     pub demo_mode: bool,
+    pub target: SettingsTarget,
+    generation: u64,
     pub focused: SettingsField,
     pub tick_draft: String,
     pub frames_draft: String,
@@ -187,6 +372,7 @@ pub struct DaemonSettingsEditor {
     pub pending_op: Option<PendingSettingsOp>,
     pub confirm_action: Option<ConfirmDaemonAction>,
     pub conflict: bool,
+    pub unknown_outcome: bool,
     pub banner: Option<SettingsBanner>,
     queued_command: Option<SettingsCommand>,
 }
@@ -196,6 +382,8 @@ impl Default for DaemonSettingsEditor {
         let defaults = DaemonSettings::default();
         Self {
             demo_mode: false,
+            target: SettingsTarget::Local,
+            generation: 0,
             focused: SettingsField::TickMs,
             tick_draft: defaults.tick_ms().to_string(),
             frames_draft: defaults.history_frames().to_string(),
@@ -205,6 +393,7 @@ impl Default for DaemonSettingsEditor {
             pending_op: None,
             confirm_action: None,
             conflict: false,
+            unknown_outcome: false,
             banner: None,
             queued_command: None,
         }
@@ -212,17 +401,26 @@ impl Default for DaemonSettingsEditor {
 }
 
 impl DaemonSettingsEditor {
-    /// Opens the settings view and queues an async refresh unless in demo mode.
+    /// Opens the settings view for the local daemon and queues an async refresh unless in demo mode.
     pub fn open(&mut self) {
+        self.open_for_target(SettingsTarget::Local);
+    }
+
+    /// Opens the settings view locked to `target` until the modal closes.
+    pub fn open_for_target(&mut self, target: SettingsTarget) {
+        self.generation = self.generation.wrapping_add(1);
+        self.target = target;
         self.focused = SettingsField::TickMs;
         self.confirm_action = None;
         self.conflict = false;
+        self.unknown_outcome = false;
         self.banner = None;
+        self.saved = None;
+        self.load_error = None;
 
-        if self.demo_mode {
+        if self.demo_mode && self.target.is_local() {
             let defaults = DaemonSettings::default();
             self.saved = Some(defaults);
-            self.load_error = None;
             self.tick_draft = defaults.tick_ms().to_string();
             self.frames_draft = defaults.history_frames().to_string();
             self.active = ActiveDaemonState::Offline(String::from("simulated session"));
@@ -234,7 +432,22 @@ impl DaemonSettingsEditor {
             return;
         }
 
-        let seed = self.saved.unwrap_or_default();
+        if let SettingsTarget::UnsupportedRemote {
+            ref transport,
+            ref reason,
+            ..
+        } = self.target
+        {
+            self.tick_draft.clear();
+            self.frames_draft.clear();
+            self.active = ActiveDaemonState::Offline(format!("{transport} (unsupported)"));
+            self.pending_op = None;
+            self.queued_command = None;
+            self.banner = Some(SettingsBanner::warning(reason.clone()));
+            return;
+        }
+
+        let seed = DaemonSettings::default();
         self.tick_draft = seed.tick_ms().to_string();
         self.frames_draft = seed.history_frames().to_string();
         self.active = ActiveDaemonState::Loading;
@@ -248,6 +461,7 @@ impl DaemonSettingsEditor {
     pub fn cancel(&mut self) {
         self.confirm_action = None;
         self.conflict = false;
+        self.unknown_outcome = false;
         self.banner = None;
         let base = self.saved.unwrap_or_default();
         self.tick_draft = base.tick_ms().to_string();
@@ -256,11 +470,28 @@ impl DaemonSettingsEditor {
 
     /// Takes the next queued background command, if any.
     pub fn take_command(&mut self) -> Option<SettingsCommand> {
-        if self.demo_mode {
+        if (self.demo_mode && self.target.is_local()) || self.target.is_unsupported() {
             self.queued_command = None;
             return None;
         }
         self.queued_command.take()
+    }
+
+    /// Takes the next generation-stamped background request for the live worker.
+    pub fn take_request(&mut self) -> Option<SettingsRequest> {
+        self.take_command().map(|command| SettingsRequest {
+            generation: self.generation,
+            target: self.target.clone(),
+            command,
+        })
+    }
+
+    /// Applies one generation-stamped worker reply, ignoring stale replies from closed modals.
+    pub fn apply_response(&mut self, response: SettingsResponse) {
+        if response.generation != self.generation {
+            return;
+        }
+        self.apply_event(response.event);
     }
 
     /// Validates both text drafts against [`DaemonSettings::new`].
@@ -287,9 +518,17 @@ impl DaemonSettingsEditor {
         )
     }
 
+    /// Returns whether mutating controls are currently enabled for the bound target.
+    #[must_use]
+    pub fn can_edit_target(&self) -> bool {
+        !(self.demo_mode && self.target.is_local())
+            && self.target.can_edit()
+            && !self.unknown_outcome
+    }
+
     /// Applies one background worker event back into the editor state.
     pub fn apply_event(&mut self, event: SettingsEvent) {
-        if self.demo_mode {
+        if self.demo_mode && self.target.is_local() {
             return;
         }
         match event {
@@ -378,7 +617,177 @@ impl DaemonSettingsEditor {
                 self.active = active;
                 self.banner = Some(SettingsBanner::error(format!("Restart failed: {message}")));
             }
+            SettingsEvent::RemoteRefreshed { .. }
+            | SettingsEvent::RemoteSaved { .. }
+            | SettingsEvent::RemoteConflict { .. }
+            | SettingsEvent::RemoteRestarted { .. }
+            | SettingsEvent::RemoteUnknownOutcome { .. }
+            | SettingsEvent::RemoteFailed { .. } => self.apply_remote_event(event),
         }
+    }
+
+    fn apply_remote_event(&mut self, event: SettingsEvent) {
+        match event {
+            SettingsEvent::RemoteRefreshed {
+                meta,
+                saved,
+                active,
+                overwrite_draft,
+            } => self.apply_remote_refreshed(meta, saved, active, overwrite_draft),
+            SettingsEvent::RemoteSaved {
+                meta,
+                saved,
+                active,
+            } => self.apply_remote_saved(meta, saved, active),
+            SettingsEvent::RemoteConflict {
+                message,
+                meta,
+                latest_saved,
+                active,
+            } => {
+                self.update_remote_meta(meta);
+                self.unknown_outcome = false;
+                self.apply_conflict(
+                    "Conflict",
+                    "Draft kept; [Enter] save over latest or [g] reload.",
+                    &message,
+                    Ok(latest_saved),
+                    active,
+                );
+            }
+            SettingsEvent::RemoteRestarted {
+                meta,
+                saved,
+                active,
+                previous_instance_id,
+                samples_resumed,
+            } => {
+                let new_id = meta.instance_id.unwrap_or(0);
+                self.update_remote_meta(meta);
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.conflict = false;
+                self.unknown_outcome = false;
+                self.saved = Some(saved);
+                self.load_error = None;
+                self.active = active;
+                self.tick_draft = saved.tick_ms().to_string();
+                self.frames_draft = saved.history_frames().to_string();
+                let resumed = if samples_resumed {
+                    "samples resumed"
+                } else {
+                    "waiting for first sample"
+                };
+                self.banner = Some(SettingsBanner::info(format!(
+                    "Restarted {} (instance {previous_instance_id} -> {new_id}, {resumed}). History cleared.",
+                    self.target.label()
+                )));
+            }
+            SettingsEvent::RemoteUnknownOutcome {
+                message,
+                reconciled,
+            } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.unknown_outcome = true;
+                if let Some((meta, saved, active)) = reconciled {
+                    self.update_remote_meta(meta);
+                    self.saved = Some(saved);
+                    self.active = active;
+                }
+                self.banner = Some(SettingsBanner::warning(format!(
+                    "Unknown outcome: {message}. Press [g] to reconcile before retrying."
+                )));
+            }
+            SettingsEvent::RemoteFailed { message, active } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                if let Some(a) = active {
+                    self.active = a;
+                }
+                self.banner = Some(SettingsBanner::error(message));
+            }
+            _ => {}
+        }
+    }
+
+    fn update_remote_meta(&mut self, meta: RemoteSettingsMeta) {
+        if let SettingsTarget::Remote {
+            verified_host_id,
+            access_scope,
+            instance_id,
+            persistent_daemon,
+            can_edit,
+            can_restart,
+            read_only_reason,
+            ..
+        } = &mut self.target
+        {
+            *verified_host_id = Some(meta.host_id);
+            *access_scope = Some(meta.access_scope);
+            *instance_id = meta.instance_id;
+            *persistent_daemon = Some(meta.persistent_daemon);
+            *can_edit = meta.can_edit;
+            *can_restart = meta.can_restart;
+            *read_only_reason = meta.read_only_reason;
+        }
+    }
+
+    fn apply_remote_refreshed(
+        &mut self,
+        meta: RemoteSettingsMeta,
+        saved: Option<DaemonSettings>,
+        active: ActiveDaemonState,
+        overwrite_draft: bool,
+    ) {
+        let ro_note = meta.read_only_reason.clone();
+        self.update_remote_meta(meta);
+        self.pending_op = None;
+        self.conflict = false;
+        self.unknown_outcome = false;
+        self.load_error = None;
+        self.active = active;
+        if let Some(s) = saved {
+            self.saved = Some(s);
+            if overwrite_draft {
+                self.tick_draft = s.tick_ms().to_string();
+                self.frames_draft = s.history_frames().to_string();
+            }
+            self.banner = None;
+        } else {
+            self.saved = None;
+            if let ActiveDaemonState::Running(live) = &self.active {
+                self.tick_draft = live.tick_ms().to_string();
+                self.frames_draft = live.history_frames().to_string();
+            }
+            let detail = ro_note.unwrap_or_else(|| {
+                String::from("Peer holds read-only monitoring access; edits are disabled.")
+            });
+            self.banner = Some(SettingsBanner::warning(format!("Read-only: {detail}")));
+        }
+    }
+
+    fn apply_remote_saved(
+        &mut self,
+        meta: RemoteSettingsMeta,
+        saved: DaemonSettings,
+        active: ActiveDaemonState,
+    ) {
+        self.update_remote_meta(meta);
+        self.pending_op = None;
+        self.conflict = false;
+        self.unknown_outcome = false;
+        self.saved = Some(saved);
+        self.load_error = None;
+        self.active = active;
+        self.tick_draft = saved.tick_ms().to_string();
+        self.frames_draft = saved.history_frames().to_string();
+        let msg = if self.restart_required() {
+            "Saved remotely. Press [r] to restart remote barod and apply changes."
+        } else {
+            "Saved remotely. Running remote daemon already matches these settings."
+        };
+        self.banner = Some(SettingsBanner::info(msg));
     }
 
     fn apply_daemon_running(&mut self, active: DaemonSettings, msg: String) {
@@ -484,13 +893,17 @@ impl DaemonSettingsEditor {
             self.cancel();
             return SettingsKeyOutcome::Close;
         }
-        if self.demo_mode {
+        if self.demo_mode && self.target.is_local() {
             return self.handle_demo_key(key.code, plain_mod, is_press);
         }
         if self.pending_op.is_some() {
             return SettingsKeyOutcome::Ignore;
         }
+        if self.target.is_unsupported() {
+            return self.handle_unsupported_key(key.code, plain_mod, is_press);
+        }
 
+        let edit_allowed = self.can_edit_target();
         match key.code {
             KeyCode::Up
             | KeyCode::Down
@@ -502,49 +915,19 @@ impl DaemonSettingsEditor {
                 self.focused = self.focused.toggle();
                 SettingsKeyOutcome::Redraw
             }
-            KeyCode::Char(d @ '0'..='9') if plain_mod => {
-                let target = self.focused_draft_mut();
-                if target.len() < MAX_DRAFT_DIGITS {
-                    target.push(d);
-                    if !self.conflict {
-                        self.banner = None;
-                    }
+            KeyCode::Char(d @ '0'..='9') if plain_mod => self.apply_draft_edit(edit_allowed, |t| {
+                if t.len() < MAX_DRAFT_DIGITS {
+                    t.push(d);
                 }
-                SettingsKeyOutcome::Redraw
-            }
-            KeyCode::Backspace => {
-                let _ = self.focused_draft_mut().pop();
-                if !self.conflict {
-                    self.banner = None;
-                }
-                SettingsKeyOutcome::Redraw
-            }
+            }),
+            KeyCode::Backspace => self.apply_draft_edit(edit_allowed, |t| {
+                let _ = t.pop();
+            }),
             KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                self.focused_draft_mut().clear();
-                if !self.conflict {
-                    self.banner = None;
-                }
-                SettingsKeyOutcome::Redraw
+                self.apply_draft_edit(edit_allowed, String::clear)
             }
-            KeyCode::Char('d' | 'D') if plain_mod && is_press => {
-                let defaults = DaemonSettings::default();
-                self.tick_draft = defaults.tick_ms().to_string();
-                self.frames_draft = defaults.history_frames().to_string();
-                self.banner = Some(SettingsBanner::info(
-                    "Defaults loaded (1000 ms, 900 frames). Press [Enter] to save.",
-                ));
-                SettingsKeyOutcome::Redraw
-            }
-            KeyCode::Char('g' | 'G') if plain_mod && is_press => {
-                self.conflict = false;
-                self.active = ActiveDaemonState::Loading;
-                self.pending_op = Some(PendingSettingsOp::Loading);
-                self.banner = Some(SettingsBanner::info("Reloading local daemon settings..."));
-                self.queued_command = Some(SettingsCommand::Refresh {
-                    overwrite_draft: true,
-                });
-                SettingsKeyOutcome::Redraw
-            }
+            KeyCode::Char('d' | 'D') if plain_mod && is_press => self.load_defaults(edit_allowed),
+            KeyCode::Char('g' | 'G') if plain_mod && is_press => self.request_reload(),
             KeyCode::Enter if plain_mod && is_press => {
                 self.request_save();
                 SettingsKeyOutcome::Redraw
@@ -565,6 +948,86 @@ impl DaemonSettingsEditor {
         }
     }
 
+    fn apply_draft_edit(
+        &mut self,
+        edit_allowed: bool,
+        edit: impl FnOnce(&mut String),
+    ) -> SettingsKeyOutcome {
+        if !edit_allowed {
+            self.banner = Some(SettingsBanner::warning(self.edit_blocked_message()));
+            return SettingsKeyOutcome::Redraw;
+        }
+        edit(self.focused_draft_mut());
+        if !self.conflict {
+            self.banner = None;
+        }
+        SettingsKeyOutcome::Redraw
+    }
+
+    fn load_defaults(&mut self, edit_allowed: bool) -> SettingsKeyOutcome {
+        if !edit_allowed {
+            self.banner = Some(SettingsBanner::warning(self.edit_blocked_message()));
+            return SettingsKeyOutcome::Redraw;
+        }
+        let defaults = DaemonSettings::default();
+        self.tick_draft = defaults.tick_ms().to_string();
+        self.frames_draft = defaults.history_frames().to_string();
+        self.banner = Some(SettingsBanner::info(
+            "Defaults loaded (1000 ms, 900 frames). Press [Enter] to save.",
+        ));
+        SettingsKeyOutcome::Redraw
+    }
+
+    fn request_reload(&mut self) -> SettingsKeyOutcome {
+        self.conflict = false;
+        self.active = ActiveDaemonState::Loading;
+        self.pending_op = Some(PendingSettingsOp::Loading);
+        let msg = if self.target.is_remote() {
+            format!("Reloading {} settings...", self.target.label())
+        } else {
+            String::from("Reloading local daemon settings...")
+        };
+        self.banner = Some(SettingsBanner::info(msg));
+        self.queued_command = Some(SettingsCommand::Refresh {
+            overwrite_draft: true,
+        });
+        SettingsKeyOutcome::Redraw
+    }
+
+    fn edit_blocked_message(&self) -> &'static str {
+        if self.unknown_outcome {
+            "Previous action outcome is unknown. Press [g] to reconcile before editing."
+        } else if !self.target.can_edit() {
+            "Remote edits are disabled (requires remote-config pairing grant)."
+        } else {
+            "Editing is disabled."
+        }
+    }
+
+    fn handle_unsupported_key(
+        &mut self,
+        code: KeyCode,
+        plain_mod: bool,
+        is_press: bool,
+    ) -> SettingsKeyOutcome {
+        if !is_press || !plain_mod {
+            return SettingsKeyOutcome::Ignore;
+        }
+        match code {
+            KeyCode::Enter
+            | KeyCode::Backspace
+            | KeyCode::Char(
+                '0'..='9' | 'd' | 'D' | 's' | 'S' | 'x' | 'X' | 'r' | 'R' | 'g' | 'G',
+            ) => {
+                if let SettingsTarget::UnsupportedRemote { ref reason, .. } = self.target {
+                    self.banner = Some(SettingsBanner::warning(reason.clone()));
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            _ => SettingsKeyOutcome::Ignore,
+        }
+    }
+
     fn handle_confirm_key(
         &mut self,
         action: ConfirmDaemonAction,
@@ -579,22 +1042,30 @@ impl DaemonSettingsEditor {
             KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                 self.confirm_action = None;
                 let msg = match action {
-                    ConfirmDaemonAction::Restart => "Local daemon restart cancelled.",
-                    ConfirmDaemonAction::Stop => "Local daemon stop cancelled.",
+                    ConfirmDaemonAction::Restart if self.target.is_remote() => {
+                        format!("Restart of {} cancelled.", self.target.label())
+                    }
+                    ConfirmDaemonAction::Restart => String::from("Local daemon restart cancelled."),
+                    ConfirmDaemonAction::Stop => String::from("Local daemon stop cancelled."),
                 };
                 self.banner = Some(SettingsBanner::info(msg));
                 SettingsKeyOutcome::Redraw
             }
             KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                 self.confirm_action = None;
-                if self.demo_mode {
+                if self.demo_mode && self.target.is_local() {
                     return SettingsKeyOutcome::Redraw;
                 }
                 match action {
                     ConfirmDaemonAction::Restart => {
                         if let Some(expected) = self.saved {
                             self.pending_op = Some(PendingSettingsOp::Restarting);
-                            self.banner = Some(SettingsBanner::info("Restarting local barod..."));
+                            let msg = if self.target.is_remote() {
+                                format!("Restarting {}...", self.target.label())
+                            } else {
+                                String::from("Restarting local barod...")
+                            };
+                            self.banner = Some(SettingsBanner::info(msg));
                             self.queued_command = Some(SettingsCommand::Restart { expected });
                         } else {
                             self.banner = Some(SettingsBanner::error(
@@ -660,6 +1131,10 @@ impl DaemonSettingsEditor {
     }
 
     fn request_save(&mut self) {
+        if !self.can_edit_target() {
+            self.banner = Some(SettingsBanner::warning(self.edit_blocked_message()));
+            return;
+        }
         let validation = self.validate();
         let Some(updated) = validation.parsed else {
             self.banner = Some(SettingsBanner::warning(
@@ -669,7 +1144,7 @@ impl DaemonSettingsEditor {
         };
         let Some(expected) = self.saved else {
             self.banner = Some(SettingsBanner::error(
-                "Cannot save while daemon.json is unreadable. Fix the file and press [g] to reload.",
+                "Cannot save until saved settings load cleanly. Press [g] to reload.",
             ));
             return;
         };
@@ -680,11 +1155,22 @@ impl DaemonSettingsEditor {
             return;
         }
         self.pending_op = Some(PendingSettingsOp::Saving);
-        self.banner = Some(SettingsBanner::info("Saving local daemon settings..."));
+        let msg = if self.target.is_remote() {
+            format!("Saving {} daemon settings...", self.target.label())
+        } else {
+            String::from("Saving local daemon settings...")
+        };
+        self.banner = Some(SettingsBanner::info(msg));
         self.queued_command = Some(SettingsCommand::Save { expected, updated });
     }
 
     fn request_start(&mut self) {
+        if self.target.is_remote() {
+            self.banner = Some(SettingsBanner::info(
+                "Start is local-only; remote barod must already be running.",
+            ));
+            return;
+        }
         let Some(expected) = self.saved else {
             self.banner = Some(SettingsBanner::error(
                 "Cannot start until saved settings load cleanly.",
@@ -715,6 +1201,12 @@ impl DaemonSettingsEditor {
     }
 
     fn request_stop(&mut self) {
+        if self.target.is_remote() {
+            self.banner = Some(SettingsBanner::info(
+                "Stop is local-only; use [r] Restart to apply saved remote changes.",
+            ));
+            return;
+        }
         if self.conflict {
             self.banner = Some(SettingsBanner::warning(
                 "Resolve the conflict ([g] reload or [Enter] save) before stopping.",
@@ -732,6 +1224,16 @@ impl DaemonSettingsEditor {
     }
 
     fn request_restart(&mut self) {
+        if self.unknown_outcome {
+            self.banner = Some(SettingsBanner::warning(self.edit_blocked_message()));
+            return;
+        }
+        if !self.target.can_restart() {
+            self.banner = Some(SettingsBanner::warning(
+                "Remote restart is disabled (requires remote-config pairing grant).",
+            ));
+            return;
+        }
         if self.saved.is_none() {
             self.banner = Some(SettingsBanner::error(
                 "Cannot restart until saved settings load cleanly.",
@@ -751,9 +1253,12 @@ impl DaemonSettingsEditor {
             return;
         }
         if matches!(self.active, ActiveDaemonState::Offline(_)) {
-            self.banner = Some(SettingsBanner::warning(
-                "Local daemon is offline. Press [s] to start or [g] to recheck.",
-            ));
+            let msg = if self.target.is_remote() {
+                "Remote daemon is offline. Press [g] to recheck."
+            } else {
+                "Local daemon is offline. Press [s] to start or [g] to recheck."
+            };
+            self.banner = Some(SettingsBanner::warning(msg));
             return;
         }
         self.confirm_action = Some(ConfirmDaemonAction::Restart);
