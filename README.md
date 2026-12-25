@@ -163,7 +163,7 @@ See the [technology and target policy](PLAN.md#technology-choices-and-release-ta
 
 ## Documents
 
-- [DESIGN.md](DESIGN.md) — Product principles, visual system, layouts, and interaction design.
+- [docs/DESIGN.md](docs/DESIGN.md) — Product principles, visual system, layouts, and interaction design.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Workload identity, evidence, agent integration and privacy boundaries.
 - [PLAN.md](PLAN.md) — Architecture, implementation status, outstanding milestones and verification goals.
 - [LENSES.md](LENSES.md) — View configuration and management.

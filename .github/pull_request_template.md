@@ -14,7 +14,7 @@ Describe the result and the check you ran for each affected interface. For an in
 
 For shared changes, verify that settings, units, errors and missing data agree across clients. For host actions, verify which machine changed and that unrelated machines stayed untouched. Check denied access and disconnects. List any platform or workflow still untested.
 
-For live views, record how you checked [visual stability](../DESIGN.md#visual-stability) through updates and recovery. Include control positions, complete readings, selection and focus. For session or incident features, identify the attribution source, coverage gaps and any data that leaves the machine.
+For live views, record how you checked [visual stability](../docs/DESIGN.md#visual-stability) through updates and recovery. Include control positions, complete readings, selection and focus. For session or incident features, identify the attribution source, coverage gaps and any data that leaves the machine.
 
 ## Verification
 
