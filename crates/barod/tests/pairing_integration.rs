@@ -2411,6 +2411,226 @@ mod live_pq_e2e {
         harness.shutdown();
         res
     }
+
+    struct DirectUxHarness {
+        dir: PathBuf,
+        host_state: PathBuf,
+        peer_state: PathBuf,
+        host_client: PairHelperClient,
+        peer_client: PairHelperClient,
+        server: DaemonServer,
+        tcp_h: thread::JoinHandle<()>,
+        admin_h: thread::JoinHandle<()>,
+    }
+
+    impl DirectUxHarness {
+        fn shutdown(self) {
+            cleanup_runtime_helper(&self.host_state);
+            cleanup_runtime_helper(&self.peer_state);
+            self.server.shutdown();
+            let _ = self.tcp_h.join();
+            let _ = self.admin_h.join();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup_direct_ux_harness(helper_bin: &Path) -> TestResult<DirectUxHarness> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_test_dir("pq-ux-direct")?;
+        let policy_path = dir.join("device-policy.jsonc");
+        let (host_state, peer_state) = (dir.join("hs"), dir.join("ps"));
+        fs::create_dir_all(&host_state)?;
+        fs::create_dir_all(&peer_state)?;
+        fs::write(
+            &policy_path,
+            r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "baro_remote_config"]}"#,
+        )?;
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+
+        let server = DaemonServer::spawn(
+            SimCollector::with_scenario(23, SimScenario::MlDataloader),
+            DaemonConfig {
+                tick_ms: 1_000,
+                history_capacity: NonZeroUsize::MIN.saturating_add(899),
+                remote_config: Some(barod::server::RemoteConfigRuntime {
+                    settings_path: dir.join("daemon.json"),
+                    persistent: true,
+                    allow_restart: false,
+                    policy_path: Some(policy_path.clone()),
+                }),
+                ..DaemonConfig::default()
+            },
+        )?;
+        let (tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0")?;
+        let token_path = barod::server::admin_token_path_for(&dir.join("barod.sock"));
+        let (admin_addr, admin_h) = server.serve_admin_tcp_authenticated(&token_path)?;
+        let admin_target = format!("tcp-auth:{admin_addr};token_file={}", token_path.display());
+
+        let mk_direct =
+            |sock: PathBuf, state: PathBuf, admin: Option<String>, tcp: Option<SocketAddr>| {
+                PairHelperClient::new(PairHelperConfig {
+                    socket_path: sock,
+                    state_dir: state,
+                    policy_path: policy_path.clone(),
+                    helper_bin: Some(helper_bin.to_path_buf()),
+                    relay_url: None,
+                    relay_auth_token: None,
+                    relay_ca_cert_der: None,
+                    relay_only: false,
+                    baro_tcp_target: tcp.map(|a| a.to_string()),
+                    baro_admin_socket: None,
+                    baro_admin_target: admin,
+                    direct_addrs: Vec::new(),
+                })
+            };
+
+        let host_client = mk_direct(
+            dir.join("h.sock"),
+            host_state.clone(),
+            Some(admin_target),
+            Some(tcp_addr),
+        );
+        let peer_client = mk_direct(dir.join("p.sock"), peer_state.clone(), None, None);
+        Ok(DirectUxHarness {
+            dir,
+            host_state,
+            peer_state,
+            host_client,
+            peer_client,
+            server,
+            tcp_h,
+            admin_h,
+        })
+    }
+
+    #[test]
+    fn live_pq_invite_direct_addrs_friendly_label_and_revoked_inspect() -> TestResult {
+        use baro_core::settings::DaemonSettings;
+        use baro_core::types::HostId;
+        use barod::preferences::{build_paired_host_endpoint, save_accepted_pair_host_at};
+        use barod::remote_config::{
+            RemoteConfigInspect, inspect_remote, resolve_remote_target, save_remote,
+        };
+
+        let Some(helper_bin) = std::env::var_os("BARO_LIVE_PAIR_HELPER").map(PathBuf::from) else {
+            return Ok(());
+        };
+        if !helper_bin.is_file() {
+            return Ok(());
+        }
+
+        let h = setup_direct_ux_harness(&helper_bin)?;
+        let res = (|| -> TestResult {
+            let opened = h.host_client.open_pairing(&OpenPairingRequest {
+                scope: AccessScope::RemoteConfig,
+                ttl_secs: 60,
+                grant_ttl_secs: None,
+                host_label: Some(String::from("real-daemon-host")),
+                terminal_cols: None,
+                terminal_rows: None,
+            })?;
+            let invite_id = opened.session.invite_id.clone();
+            let invite = opened.session.invite_token.ok_or("missing invite")?;
+
+            // Accept using ONLY the encoded invite (ZERO --direct-addr overrides).
+            let peer_cloned = h.peer_client.clone();
+            let jh = thread::spawn(move || {
+                peer_cloned.accept_invite(&AcceptInviteRequest {
+                    invite,
+                    peer_label: Some(String::from("ux-viewer")),
+                    direct_addrs: Vec::new(),
+                    wait_for_decision: true,
+                })
+            });
+            let (pid, sas) = wait_for_pending_sas(&h.host_client, &invite_id)?;
+            let _ = h.host_client.confirm_pairing(&invite_id, &pid, &sas)?;
+            let outcome = jh.join().map_err(|_| "accept thread panicked")??;
+            assert_eq!(outcome.approved, Some(true));
+            assert!(
+                !outcome.direct_addrs.is_empty(),
+                "invite must carry direct_addrs in direct mode"
+            );
+            assert!(
+                outcome.relay_url.is_none(),
+                "placeholder localhost relay must be omitted, got {:?}",
+                outcome.relay_url
+            );
+
+            // Save under a friendly alias != actual daemon host_id.
+            let hosts_path = h.dir.join("hosts.json");
+            let alias = HostId::new("friendly-alias")?;
+            let ep = build_paired_host_endpoint(&h.peer_client, &outcome, &[]);
+            assert!(matches!(
+                ep,
+                Endpoint::Pair {
+                    host_id: None,
+                    relay_url: None,
+                    ..
+                }
+            ));
+            let reg = save_accepted_pair_host_at(&hosts_path, &alias, ep)?;
+            let target = resolve_remote_target("friendly-alias", &reg)?;
+            assert_eq!(target.expected_host_id, None);
+
+            // Inspect and save succeed despite alias != daemon host_id.
+            let state = match inspect_remote(&h.peer_client, &target)? {
+                RemoteConfigInspect::Authorized(s) => s,
+                other @ RemoteConfigInspect::ReadOnly { .. } => {
+                    return Err(format!("expected Authorized, got {other:?}").into());
+                }
+            };
+            assert_ne!(state.host_id.as_str(), "friendly-alias");
+            let initial = DaemonSettings::default();
+            let updated = DaemonSettings::new(500, 120)?;
+            let saved = save_remote(&h.peer_client, &target, &state.host_id, initial, updated)?;
+            assert!(saved.saved == updated && saved.restart_required);
+
+            assert_revoked_inspect_fails_fast(&h, &target, &pid)
+        })();
+        h.shutdown();
+        res
+    }
+
+    fn assert_revoked_inspect_fails_fast(
+        h: &DirectUxHarness,
+        target: &barod::remote_config::RemoteTarget,
+        pid: &EndpointIdHex,
+    ) -> TestResult {
+        use barod::remote_config::{RemoteConfigError, inspect_remote};
+
+        // Keep a live stream open so the peer helper caches the revocation close frame,
+        // revoke on host, wait for EOF, and verify inspect_remote fails fast with PermissionDenied.
+        let mut live_stream =
+            h.peer_client
+                .dial_baro_stream(&target.endpoint_id, None, &target.direct_addrs)?;
+        let _ = live_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        assert!(h.host_client.revoke_peer(pid)?);
+        let mut drain = [0_u8; 64];
+        while matches!(live_stream.read(&mut drain), Ok(n) if n > 0) {}
+        drop(live_stream);
+
+        let started = Instant::now();
+        match inspect_remote(&h.peer_client, target) {
+            Err(err @ RemoteConfigError::PermissionDenied(_)) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                assert!(
+                    !msg.contains("helper rpc timed out"),
+                    "revoked inspect timed out: {msg}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "revoked inspect took too long: {:?}",
+                    started.elapsed()
+                );
+                Ok(())
+            }
+            Err(err) => Err(format!("expected PermissionDenied after revoke, got {err}").into()),
+            Ok(other) => {
+                Err(format!("expected PermissionDenied after revoke, got {other:?}").into())
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

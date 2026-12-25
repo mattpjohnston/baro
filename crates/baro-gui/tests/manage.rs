@@ -492,6 +492,8 @@ fn pair_editor_handles_accept_invite_and_preserves_sas_on_save_error() {
             approved: None,
             scope: None,
             reason: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
         })),
         hosts: None,
         save_error: Some(String::from("disk full")),
@@ -730,4 +732,42 @@ fn settings_editor_locks_remote_target_guards_generation_and_unknown_outcome() {
         Some(String::from("unsupported transport")),
     ));
     assert!(!ed.type_text("1") && ed.begin_save().is_none() && !ed.request_restart());
+}
+
+#[test]
+fn save_accepted_pair_host_keeps_friendly_label_out_of_host_id() {
+    use baro_core::hosts::Endpoint;
+    use barod::pairing::{PairHelperClient, PairHelperConfig};
+    use barod::preferences::{build_paired_host_endpoint, save_accepted_pair_host_at};
+
+    let dir = sandbox("friendly-pair-label");
+    let hosts_path = dir.join("hosts.json");
+    let mut cfg = PairHelperConfig::from_env();
+    cfg.relay_url = None;
+    let client = PairHelperClient::new(cfg);
+    let outcome = AcceptInviteOutcome {
+        invite_id: String::from("inv-gui"),
+        host_endpoint_id: EndpointIdHex::new("c".repeat(64)).expect("eid"),
+        sas_code: SasCode::parse("123456").expect("sas"),
+        idempotent_retry: false,
+        approved: Some(true),
+        scope: Some(AccessScope::RemoteConfig),
+        reason: None,
+        direct_addrs: vec![String::from("192.168.1.44:51234")],
+        relay_url: None,
+    };
+    let label = HostId::new("mac-peer").expect("label");
+    let ep = build_paired_host_endpoint(&client, &outcome, &[]);
+    let reg = save_accepted_pair_host_at(&hosts_path, &label, ep).expect("save");
+    let entry = reg.get("mac-peer").expect("mac-peer");
+    assert!(matches!(
+        entry.endpoints.as_slice(),
+        [Endpoint::Pair {
+            host_id: None,
+            relay_url: None,
+            direct_addrs,
+            ..
+        }] if direct_addrs == &vec![String::from("192.168.1.44:51234")]
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -9,7 +9,6 @@ use std::fmt;
 use std::io::{self, Read as _};
 use std::net::SocketAddr;
 
-use baro_core::hosts::Endpoint;
 use baro_core::pairing::{
     AccessScope, EndpointIdHex, PeerGrant, SasCode, sanitize_untrusted_display_text,
 };
@@ -18,7 +17,7 @@ use barod::pairing::{
     AcceptInviteRequest, OpenPairingRequest, PairAvailability, PairHelperClient, PairHelperError,
     PairingStatus,
 };
-use barod::preferences::upsert_paired_host;
+use barod::preferences::{build_paired_host_endpoint, save_accepted_pair_host};
 
 /// Exit code for runtime errors, policy denials, and unavailable helper states.
 pub const EXIT_RUNTIME: u8 = 1;
@@ -340,13 +339,8 @@ pub fn run_pair_accept(
     {
         let label =
             HostId::new(save_label).map_err(|err| PairCliError::invalid_args(err.to_string()))?;
-        let ep = Endpoint::Pair {
-            endpoint_id: outcome.host_endpoint_id.as_str().to_owned(),
-            relay_url: client.config().relay_url.clone(),
-            host_id: Some(label.as_str().to_owned()),
-            direct_addrs: validated_addrs,
-        };
-        match upsert_paired_host(&label, ep) {
+        let ep = build_paired_host_endpoint(client, &outcome, &validated_addrs);
+        match save_accepted_pair_host(&label, ep) {
             Ok(_) => saved_host = Some(label.as_str().to_owned()),
             Err(err) => save_error = Some(err.to_string()),
         }
@@ -362,6 +356,7 @@ pub fn run_pair_accept(
             "approved": outcome.approved,
             "scope": outcome.scope.map(AccessScope::cli_name),
             "reason": outcome.reason,
+            "direct_addrs": outcome.direct_addrs,
             "saved_host": saved_host,
             "save_error": save_error,
         });
