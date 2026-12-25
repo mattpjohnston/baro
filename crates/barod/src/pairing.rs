@@ -84,13 +84,66 @@ pub enum PairHelperError {
     Transport(String),
 }
 
+pub(crate) const PERMISSION_DENIED_PREFIXES: &[&str] =
+    &["permission denied:", "permission_denied:"];
+pub(crate) const POLICY_DISABLED_PREFIXES: &[&str] = &[
+    "remote pairing disabled by policy:",
+    "pairing disabled by device policy:",
+    "permission denied:",
+    "permission_denied:",
+    "policy_disabled:",
+];
+const INVALID_ARGUMENT_PREFIXES: &[&str] = &["invalid argument:"];
+
+pub(crate) fn strip_redundant_prefixes(raw: &str, prefixes: &[&str]) -> String {
+    let mut cur = raw.trim();
+    loop {
+        let mut matched = false;
+        for prefix in prefixes {
+            if let Some(head) = cur.get(..prefix.len())
+                && head.eq_ignore_ascii_case(prefix)
+            {
+                cur = cur.get(prefix.len()..).unwrap_or("").trim_start();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return cur.to_owned();
+        }
+    }
+}
+
+pub(crate) fn format_prefixed_error(
+    f: &mut fmt::Formatter<'_>,
+    label: &str,
+    raw: &str,
+    redundant_prefixes: &[&str],
+) -> fmt::Result {
+    let inner = strip_redundant_prefixes(raw, redundant_prefixes);
+    if inner.is_empty() {
+        f.write_str(label)
+    } else {
+        write!(f, "{label}: {inner}")
+    }
+}
+
 impl fmt::Display for PairHelperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotSupported(msg) => write!(f, "pairing not supported: {msg}"),
-            Self::PolicyDisabled(msg) => write!(f, "pairing disabled by device policy: {msg}"),
-            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
-            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::PolicyDisabled(msg) => format_prefixed_error(
+                f,
+                "pairing disabled by device policy",
+                msg,
+                POLICY_DISABLED_PREFIXES,
+            ),
+            Self::PermissionDenied(msg) => {
+                format_prefixed_error(f, "permission denied", msg, PERMISSION_DENIED_PREFIXES)
+            }
+            Self::InvalidArgument(msg) => {
+                format_prefixed_error(f, "invalid argument", msg, INVALID_ARGUMENT_PREFIXES)
+            }
             Self::HelperRejected { status, message } => {
                 write!(f, "pairing helper rejected request ({status}): {message}")
             }
@@ -888,7 +941,7 @@ impl PairHelperClient {
             peer_label: None,
             sas_code: None,
             expires_at_unix,
-            relay_url: Some(wire.relay_url),
+            relay_url: sanitize_wire_relay_url(&wire.relay_url),
             qr_text: wire.qr,
             qr_error: wire
                 .qr_error
@@ -949,11 +1002,7 @@ impl PairHelperClient {
             SasCode::parse(&wire.sas).map_err(|err| PairHelperError::Transport(err.to_string()))?;
         let scope = wire.scope.as_deref().and_then(AccessScope::from_wire_scope);
         let outcome_direct_addrs = sanitize_direct_addrs(&wire.direct_addrs);
-        let outcome_relay_url = wire.relay_url.and_then(|raw| {
-            let trimmed = raw.trim();
-            (validate_relay_url_syntax(trimmed).is_ok() && !is_placeholder_relay_url(trimmed))
-                .then(|| trimmed.to_owned())
-        });
+        let outcome_relay_url = wire.relay_url.as_deref().and_then(sanitize_wire_relay_url);
 
         Ok(AcceptInviteOutcome {
             invite_id: sanitize_untrusted_display_text(&wire.invite_id, MAX_PEER_LABEL_CHARS),
@@ -1589,6 +1638,8 @@ impl PairHelperClient {
             self.load_local_grants(Some(&active_set))
         };
 
+        let status_relay_url = wire.relay_url.as_deref().and_then(sanitize_wire_relay_url);
+
         let pending_sessions = wire
             .pending_invites
             .into_iter()
@@ -1612,7 +1663,7 @@ impl PairHelperClient {
                         .as_deref()
                         .and_then(|raw| SasCode::parse(raw).ok()),
                     expires_at_unix: inv.expires_at_unix,
-                    relay_url: wire.relay_url.clone(),
+                    relay_url: status_relay_url.clone(),
                     qr_text: None,
                     qr_error: None,
                 }
@@ -1637,7 +1688,7 @@ impl PairHelperClient {
             helper_available: true,
             endpoint_online: wire.endpoint_online,
             endpoint_id,
-            relay_url: wire.relay_url,
+            relay_url: status_relay_url,
             direct_addrs: wire.direct_addrs,
             grants,
             pending_sessions,
@@ -2152,6 +2203,12 @@ pub(crate) fn sanitize_direct_addrs(raw: &[String]) -> Vec<String> {
     out
 }
 
+fn sanitize_wire_relay_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (validate_relay_url_syntax(trimmed).is_ok() && !is_placeholder_relay_url(trimmed))
+        .then(|| trimmed.to_owned())
+}
+
 fn is_placeholder_relay_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -2341,6 +2398,107 @@ fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_wire_relay_url_omits_placeholders_and_keeps_real_relays() {
+        for placeholder in [
+            "https://localhost/",
+            "http://127.0.0.1/",
+            "https://[::1]/",
+            "   https://LOCALHOST:443/   ",
+        ] {
+            assert_eq!(sanitize_wire_relay_url(placeholder), None, "{placeholder}");
+        }
+        assert_eq!(
+            sanitize_wire_relay_url("https://relay.example.com/"),
+            Some(String::from("https://relay.example.com/"))
+        );
+        assert_eq!(
+            sanitize_wire_relay_url(" https://localhost:34221/ "),
+            Some(String::from("https://localhost:34221/"))
+        );
+        assert_eq!(sanitize_wire_relay_url("not-a-url"), None);
+    }
+
+    #[test]
+    fn map_helper_error_deduplicates_prefixes_and_handles_empty_remainder() {
+        for (status, raw, expected) in [
+            (
+                403,
+                "permission denied: peer_revoked: access was revoked by host",
+                "permission denied: peer_revoked: access was revoked by host",
+            ),
+            (
+                403,
+                "permission denied: permission denied: revoked",
+                "permission denied: revoked",
+            ),
+            (
+                403,
+                "permission denied: permission_denied: scope baro_read_only lacks capability baro_remote_config for service baro-admin",
+                "permission denied: scope baro_read_only lacks capability baro_remote_config for service baro-admin",
+            ),
+            (
+                403,
+                "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations",
+                "permission denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations",
+            ),
+            (403, "permission denied:", "permission denied"),
+            (
+                403,
+                "remote pairing disabled by policy: org lock",
+                "pairing disabled by device policy: org lock",
+            ),
+            (
+                403,
+                "permission denied: policy_disabled: remote pairing off",
+                "pairing disabled by device policy: remote pairing off",
+            ),
+            (
+                403,
+                "remote pairing disabled by policy:",
+                "pairing disabled by device policy",
+            ),
+            (
+                403,
+                "permission_denied: policy_disabled:",
+                "pairing disabled by device policy",
+            ),
+            (
+                400,
+                "invalid argument: bad ttl",
+                "invalid argument: bad ttl",
+            ),
+            (400, "invalid argument:", "invalid argument"),
+        ] {
+            assert_eq!(
+                map_helper_error(status, String::from(raw)).to_string(),
+                expected,
+                "status={status} raw={raw}"
+            );
+        }
+        assert_eq!(
+            strip_redundant_prefixes("éé", PERMISSION_DENIED_PREFIXES),
+            "éé"
+        );
+    }
+
+    #[test]
+    fn pair_error_to_io_preserves_denial_and_policy_context() {
+        let policy_err = pair_error_to_io(map_helper_error(
+            403,
+            String::from("permission denied: policy_disabled: remote pairing off"),
+        ));
+        assert_eq!(policy_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            policy_err.to_string(),
+            "permission denied: policy_disabled: remote pairing off"
+        );
+
+        let bare_err = pair_error_to_io(map_helper_error(403, String::from("permission denied:")));
+        assert_eq!(bare_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(bare_err.to_string(), "permission denied:");
+    }
 
     #[test]
     fn placeholder_relay_url_matches_only_default_port_loopback() {

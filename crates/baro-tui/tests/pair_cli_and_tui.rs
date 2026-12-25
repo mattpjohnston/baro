@@ -129,7 +129,7 @@ mod cli_flow_unix {
     use std::thread;
     use std::time::Duration;
 
-    fn handle_cli_mock_request(stream: &mut UnixStream, granted: &Mutex<bool>) {
+    fn handle_cli_mock_request(stream: &mut UnixStream, granted: &Mutex<bool>, relay_url: &str) {
         let _ = stream.set_nonblocking(false);
         let mut buf = Vec::new();
         let mut b = [0_u8; 1];
@@ -149,7 +149,7 @@ mod cli_flow_unix {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let resp = build_cli_mock_response(method, &mut is_granted);
+        let resp = build_cli_mock_response(method, &mut is_granted, relay_url);
         if let Ok(mut out) = serde_json::to_vec(&resp) {
             out.push(b'\n');
             let _ = stream.write_all(&out);
@@ -157,7 +157,11 @@ mod cli_flow_unix {
         }
     }
 
-    fn build_cli_mock_response(method: &str, is_granted: &mut bool) -> serde_json::Value {
+    fn build_cli_mock_response(
+        method: &str,
+        is_granted: &mut bool,
+        relay_url: &str,
+    ) -> serde_json::Value {
         match method {
             "status" => {
                 let grants = if *is_granted {
@@ -191,7 +195,7 @@ mod cli_flow_unix {
                     "result": {
                         "endpoint_id": EID_HOST,
                         "endpoint_online": true,
-                        "relay_url": "https://relay.example.com/",
+                        "relay_url": relay_url,
                         "direct_addrs": [],
                         "policy_enabled": true,
                         "active_peers": if *is_granted { vec![EID_PEER] } else { Vec::new() },
@@ -207,7 +211,7 @@ mod cli_flow_unix {
                     "invite_id": "inv-42",
                     "invite": "pair-invite/1:SUPER_SECRET_TOKEN_999",
                     "host_eid": EID_HOST,
-                    "relay_url": "https://relay.example.com/",
+                    "relay_url": relay_url,
                     "direct_addrs": []
                 }
             }),
@@ -325,6 +329,26 @@ mod cli_flow_unix {
         Ok(())
     }
 
+    fn assert_status_pending_relay(
+        status_out: &std::process::Output,
+        expected: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(status_out.status.code(), Some(0));
+        let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout)?;
+        let expected_val = expected.map(|url| serde_json::Value::String(String::from(url)));
+        assert_eq!(status_json.get("relay_url"), expected_val.as_ref());
+        let pending = status_json
+            .get("pending_sessions")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing pending_sessions array")?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending.first().and_then(|s| s.get("relay_url")),
+            expected_val.as_ref()
+        );
+        Ok(())
+    }
+
     #[test]
     // REASON(2026-12-23): Black-box CLI test exercises full `baro pair` JSON flow against an isolated local fake UDS helper.
     #[allow(clippy::disallowed_types)]
@@ -341,7 +365,9 @@ mod cli_flow_unix {
         let server_thread = thread::spawn(move || {
             while !stop_t.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut s, _)) => handle_cli_mock_request(&mut s, &granted_t),
+                    Ok((mut s, _)) => {
+                        handle_cli_mock_request(&mut s, &granted_t, "https://relay.example.com/");
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -372,6 +398,15 @@ mod cli_flow_unix {
                 .and_then(serde_json::Value::as_str),
             Some("inv-42")
         );
+        assert_eq!(
+            open_json
+                .get("relay_url")
+                .and_then(serde_json::Value::as_str),
+            Some("https://relay.example.com/")
+        );
+        let status_before = run_cli(&["pair", "status", "--json"]);
+        assert_status_pending_relay(&status_before, Some("https://relay.example.com/"))
+            .expect("status relay");
 
         let accept = run_cli(&[
             "pair",
@@ -419,6 +454,65 @@ mod cli_flow_unix {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+
+        stop.store(true, Ordering::Release);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // REASON(2026-12-25): Black-box CLI regression test verifies placeholder localhost relays are omitted on open and status.
+    #[allow(clippy::disallowed_types)]
+    fn cli_omits_placeholder_localhost_relay_on_open_and_status() {
+        let dir = temp_dir("cli-placeholder-relay").expect("mkdir");
+        let sock_path = dir.join("fake-helper.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind uds");
+        listener.set_nonblocking(true).expect("nonblock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let granted = Arc::new(Mutex::new(false));
+        let granted_t = Arc::clone(&granted);
+
+        let server_thread = thread::spawn(move || {
+            while !stop_t.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        handle_cli_mock_request(&mut s, &granted_t, "https://localhost/");
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bin = env!("CARGO_BIN_EXE_baro");
+        let cfg_home = dir.join("cfg");
+        let run_cli = |args: &[&str]| {
+            std::process::Command::new(bin)
+                .args(args)
+                .env("BARO_PAIR_HELPER_SOCK", &sock_path)
+                .env("BARO_PAIR_STATE_DIR", dir.join("state"))
+                .env("BARO_DEVICE_POLICY_PATH", dir.join("absent-policy.jsonc"))
+                .env("XDG_CONFIG_HOME", &cfg_home)
+                .output()
+                .expect("run baro")
+        };
+
+        let open = run_cli(&["pair", "open", "--ttl", "120", "--json"]);
+        assert_eq!(open.status.code(), Some(0));
+        let open_json: serde_json::Value = serde_json::from_slice(&open.stdout).expect("open json");
+        assert_eq!(open_json.get("relay_url"), Some(&serde_json::Value::Null));
+
+        let status_json_out = run_cli(&["pair", "status", "--json"]);
+        assert_status_pending_relay(&status_json_out, None).expect("status placeholder relay");
+
+        let status_text = run_cli(&["pair", "status"]);
+        assert_eq!(status_text.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&status_text.stdout);
+        assert!(!text.contains("https://localhost/"), "{text}");
+        assert!(!text.contains("Relay:"), "{text}");
 
         stop.store(true, Ordering::Release);
         let _ = server_thread.join();

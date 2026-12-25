@@ -16,7 +16,10 @@ use baro_core::protocol::{
 use baro_core::settings::DaemonSettings;
 use baro_core::types::HostId;
 
-use crate::pairing::{PairHelperClient, PairHelperError};
+use crate::pairing::{
+    PERMISSION_DENIED_PREFIXES, POLICY_DISABLED_PREFIXES, PairHelperClient, PairHelperError,
+    format_prefixed_error, strip_redundant_prefixes,
+};
 
 const ADMIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_RECONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -73,8 +76,15 @@ pub enum RemoteConfigError {
 impl fmt::Display for RemoteConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
-            Self::PolicyDisabled(msg) => write!(f, "pairing disabled by device policy: {msg}"),
+            Self::PermissionDenied(msg) => {
+                format_prefixed_error(f, "permission denied", msg, PERMISSION_DENIED_PREFIXES)
+            }
+            Self::PolicyDisabled(msg) => format_prefixed_error(
+                f,
+                "pairing disabled by device policy",
+                msg,
+                POLICY_DISABLED_PREFIXES,
+            ),
             Self::NotSupported(msg) => write!(f, "remote configuration not supported: {msg}"),
             Self::UnsupportedTransport(msg) => write!(f, "unsupported transport: {msg}"),
             Self::UnsupportedVersion(msg) => write!(f, "unsupported version: {msg}"),
@@ -574,10 +584,19 @@ fn probe_readonly_fallback(
                 host_id,
                 active,
                 access_scope: AccessScope::MonitoringReadOnly,
-                reason,
+                reason: clean_readonly_reason(&reason),
             })
         }
         _ => Err(RemoteConfigError::PermissionDenied(reason)),
+    }
+}
+
+fn clean_readonly_reason(raw: &str) -> String {
+    let cleaned = strip_redundant_prefixes(raw, PERMISSION_DENIED_PREFIXES);
+    if cleaned.is_empty() {
+        String::from("remote configuration requires remote-config access")
+    } else {
+        cleaned
     }
 }
 
@@ -704,6 +723,68 @@ fn map_rejected_message(message: &str) -> RemoteConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_and_policy_errors_do_not_duplicate_prefixes() {
+        for (raw, expected) in [
+            (
+                "permission denied: peer_revoked: access was revoked by host",
+                "permission denied: peer_revoked: access was revoked by host",
+            ),
+            (
+                "permission denied: permission_denied: scope baro_read_only lacks capability baro_remote_config for service baro-admin",
+                "permission denied: scope baro_read_only lacks capability baro_remote_config for service baro-admin",
+            ),
+            (
+                "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations",
+                "permission denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations",
+            ),
+            ("permission denied:", "permission denied"),
+        ] {
+            assert_eq!(
+                map_pair_error(PairHelperError::PermissionDenied(String::from(raw))).to_string(),
+                expected,
+                "map_pair_error raw={raw}"
+            );
+            assert_eq!(
+                RemoteConfigError::PermissionDenied(String::from(raw)).to_string(),
+                expected,
+                "RemoteConfigError::PermissionDenied raw={raw}"
+            );
+        }
+        assert_eq!(
+            map_server_error("permission_denied: remote_config is disabled by device-policy.jsonc")
+                .to_string(),
+            "permission denied: remote_config is disabled by device-policy.jsonc"
+        );
+        assert_eq!(
+            RemoteConfigError::PolicyDisabled(String::from(
+                "permission denied: policy_disabled: remote pairing off",
+            ))
+            .to_string(),
+            "pairing disabled by device policy: remote pairing off"
+        );
+        assert_eq!(
+            RemoteConfigError::PolicyDisabled(String::from(
+                "remote pairing disabled by policy: org lock",
+            ))
+            .to_string(),
+            "pairing disabled by device policy: org lock"
+        );
+        assert_eq!(
+            RemoteConfigError::PolicyDisabled(String::from("pairing disabled by device policy:"))
+                .to_string(),
+            "pairing disabled by device policy"
+        );
+        assert_eq!(
+            clean_readonly_reason("permission_denied: scope baro_read_only lacks remote config"),
+            "scope baro_read_only lacks remote config"
+        );
+        assert_eq!(
+            clean_readonly_reason("permission_denied:"),
+            "remote configuration requires remote-config access"
+        );
+    }
 
     #[test]
     fn grant_revoked_or_unauthorized_excludes_scope_only_denials() {

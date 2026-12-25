@@ -1252,7 +1252,9 @@ fn handle_server_config_cmd(
             let state = match inspected {
                 RemoteConfigInspect::Authorized(state) => state,
                 RemoteConfigInspect::ReadOnly { reason, .. } => {
-                    return Err(cli_runtime_err(format!("permission denied: {reason}")));
+                    return Err(cli_runtime_err(
+                        RemoteConfigError::PermissionDenied(reason).to_string(),
+                    ));
                 }
             };
             let updated = DaemonSettings::new(
@@ -1280,7 +1282,9 @@ fn handle_server_config_cmd(
             let state = match inspected {
                 RemoteConfigInspect::Authorized(state) => state,
                 RemoteConfigInspect::ReadOnly { reason, .. } => {
-                    return Err(cli_runtime_err(format!("permission denied: {reason}")));
+                    return Err(cli_runtime_err(
+                        RemoteConfigError::PermissionDenied(reason).to_string(),
+                    ));
                 }
             };
             let saved_state = reset_remote(&client, &target, &state.host_id, state.saved)
@@ -1345,7 +1349,9 @@ fn handle_server_restart_cmd(
         let state = match inspected {
             RemoteConfigInspect::Authorized(state) => state,
             RemoteConfigInspect::ReadOnly { reason, .. } => {
-                return Err(cli_runtime_err(format!("permission denied: {reason}")));
+                return Err(cli_runtime_err(
+                    RemoteConfigError::PermissionDenied(reason).to_string(),
+                ));
             }
         };
         let outcome = restart_remote(&client, &target, &state.host_id, state.saved)
