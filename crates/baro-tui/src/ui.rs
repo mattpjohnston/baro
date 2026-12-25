@@ -1642,7 +1642,7 @@ fn compact_gpu_row(
         (
             format!("{} GPUs  ", snap.gpus.len()),
             thr,
-            format!("GPU {} ", busiest.index),
+            format!("GPU {}  ", busiest.index),
         )
     } else {
         (
@@ -1784,7 +1784,8 @@ fn narrow_gpu_line(snap: &SystemSnapshot) -> String {
         let throttled = throttled_gpu_indices(&snap.gpus);
         let throttle = match throttled.as_slice() {
             [] => String::new(),
-            [only] => format!("  GPU {only} throttling"),
+            [only] if *only < 10 => format!("  GPU {only} throttling"),
+            [only] => format!("  GPU {only} thr"),
             [first, rest @ ..] => format!("  GPU {first}+{} thr", rest.len()),
         };
         format!(
@@ -1934,6 +1935,25 @@ fn render_workloads(
     render_workloads_rows(frame, area, state, eval, &rows, sel_idx, palette, narrow);
 }
 
+fn workload_header_notes(
+    state: &AppState,
+    rows: &[&StabilizedWorkload],
+) -> (&'static str, &'static str) {
+    if state.stabilizer.is_hover_frozen() {
+        return ("  (order frozen)", " (frozen)");
+    }
+    let selection_absent = state.filter_text.is_empty()
+        && state
+            .selected_workload_id
+            .as_deref()
+            .is_some_and(|id| !rows.iter().any(|w| w.group.id == id));
+    if selection_absent {
+        ("  (selection absent)", " (absent)")
+    } else {
+        ("", "")
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // REASON(2026-12-19): Shared renderer accepts explicit workload rows for non-mutating live draft preview.
 fn render_workloads_rows(
     frame: &mut Frame<'_>,
@@ -1945,25 +1965,7 @@ fn render_workloads_rows(
     palette: &ThemePalette,
     narrow: bool,
 ) {
-    let selection_absent = state.filter_text.is_empty()
-        && state
-            .selected_workload_id
-            .as_deref()
-            .is_some_and(|id| !rows.iter().any(|w| w.group.id == id));
-    let header_note = if state.stabilizer.is_hover_frozen() {
-        "  (order frozen)"
-    } else if selection_absent {
-        "  (selection absent)"
-    } else {
-        ""
-    };
-    let narrow_note = if state.stabilizer.is_hover_frozen() {
-        " (frozen)"
-    } else if selection_absent {
-        " (absent)"
-    } else {
-        ""
-    };
+    let (header_note, narrow_note) = workload_header_notes(state, rows);
     let aged_notice = aged_omitted_line(state, narrow, palette);
     let pressured_color = if eval.health == HealthState::Stalled {
         palette.stall
@@ -1990,7 +1992,15 @@ fn render_workloads_rows(
     let name_w = (flex * 46 / 100).clamp(12, 22);
     let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
-    let header = workload_header(name_w, dir_w, eval, header_note, palette);
+    let header = workload_header(
+        usize::from(area.width),
+        name_w,
+        dir_w,
+        eval,
+        header_note,
+        narrow_note,
+        palette,
+    );
 
     let mut body_lines: Vec<(Option<usize>, Line<'_>)> = Vec::new();
     let mut prev_bucket: Option<AttentionBucket> = None;
@@ -2056,35 +2066,65 @@ fn render_workloads_rows(
     render_workloads_lines(frame, area, header, aged_notice, body_lines, sel_idx);
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Header layout needs both trailing and compact notes so absence/freeze badges never clip at 82 or 100 cols.
 fn workload_header(
+    area_width: usize,
     name_w: usize,
     dir_w: usize,
     eval: &EvaluatedView,
-    frozen_note: &'static str,
+    wide_note: &'static str,
+    compact_note: &'static str,
     palette: &ThemePalette,
 ) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!(
-                "    {} {} {:>5} {:>8} {:>7} {:>7}",
-                pad_right("Workload", name_w),
-                pad_right(
-                    if dir_w >= 17 {
-                        "Project/Directory"
-                    } else {
-                        "Directory"
-                    },
-                    dir_w
-                ),
-                "Procs",
-                "CPU/core",
-                "Memory",
-                eval.extra_col.header()
-            ),
+    let base_width = 36_usize + name_w + dir_w;
+    let fits_trailing =
+        !wide_note.is_empty() && base_width + display_width(wide_note) <= area_width;
+    let inline_note = if fits_trailing { "" } else { compact_note };
+    let mut spans = vec![Span::styled(
+        "    ",
+        Style::default().fg(palette.text_secondary),
+    )];
+    if inline_note.is_empty() {
+        spans.push(Span::styled(
+            pad_right("Workload", name_w),
             Style::default().fg(palette.text_secondary),
+        ));
+    } else {
+        let base_label = truncate("Workload", name_w);
+        let note_room = name_w.saturating_sub(display_width(&base_label));
+        let note_fit = truncate(inline_note, note_room);
+        let tail_pad = name_w.saturating_sub(display_width(&base_label) + display_width(&note_fit));
+        spans.push(Span::styled(
+            base_label,
+            Style::default().fg(palette.text_secondary),
+        ));
+        spans.push(Span::styled(note_fit, Style::default().fg(palette.accent)));
+        if tail_pad > 0 {
+            spans.push(Span::raw(" ".repeat(tail_pad)));
+        }
+    }
+    spans.push(Span::styled(
+        format!(
+            " {} {:>5} {:>8} {:>7} {:>7}",
+            pad_right(
+                if dir_w >= 17 {
+                    "Project/Directory"
+                } else {
+                    "Directory"
+                },
+                dir_w
+            ),
+            "Procs",
+            "CPU/core",
+            "Memory",
+            eval.extra_col.header()
         ),
-        Span::styled(frozen_note, Style::default().fg(palette.accent)),
-    ])
+        Style::default().fg(palette.text_secondary),
+    ));
+    if fits_trailing {
+        spans.push(Span::styled(wide_note, Style::default().fg(palette.accent)));
+    }
+    Line::from(spans)
 }
 
 fn render_workloads_lines(

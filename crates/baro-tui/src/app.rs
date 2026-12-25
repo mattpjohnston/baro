@@ -1871,7 +1871,11 @@ impl AppState {
                     return LoopAction::Ignore;
                 }
                 self.input_mode = InputMode::Normal;
-                self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
+                if let SavedPreviewSelection::Saved(orig_sel) =
+                    mem::take(&mut self.pre_preview_workload_id)
+                {
+                    self.selected_workload_id = orig_sel;
+                }
                 self.set_lens(index);
             }
             _ => return LoopAction::Ignore,

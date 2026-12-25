@@ -1104,7 +1104,7 @@ impl GuiState {
     }
 
     fn active_evaluation(&self) -> Option<EvaluatedView> {
-        if self.is_scrubbed() || self.is_previewing_lens() {
+        if self.is_scrubbed() {
             self.active_snapshot()
                 .map(|snap| self.lenses.evaluate(self.lens, snap))
         } else {
@@ -2097,7 +2097,10 @@ impl GuiState {
                 self.last_stabilized_ts = Some(snap_ts);
             }
             if previewing && let Some(snap) = self.active_snapshot() {
-                let preview_ev = self.lenses.evaluate(self.lens, snap);
+                let preview_ev = self
+                    .lenses
+                    .evaluate_live(self.lens, &self.history)
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
                 self.cached_workloads = classify_historical_sorted(
                     preview_ev.groups(snap),
                     preview_ev.pressure_context,

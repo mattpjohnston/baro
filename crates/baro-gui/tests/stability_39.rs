@@ -611,6 +611,72 @@ fn canceled_gui_lens_preview_preserves_same_timestamp_order_and_hysteresis() -> 
 }
 
 #[test]
+fn gui_live_auto_preview_matches_sidebar_explanation_and_accepted_view() -> TestResult {
+    let book = LensBook::default();
+    let auto_idx = book
+        .visible()
+        .position(|name| name == "Auto")
+        .ok_or("Auto lens")?;
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    state.push_local_snapshot(fixture_snapshot(260_000)?);
+
+    // Single transient frame-timing sample must NOT flip live Auto to Gaming before confirmation.
+    let mut transient_game = fixture_snapshot(261_000)?;
+    transient_game.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(16.6),
+        gpu_busy_ms: Millis::new(12.0),
+        one_pct_low_fps: NonNegF32::new(60.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+    state.push_local_snapshot(transient_game.clone());
+
+    state.apply_action(GuiAction::PreviewLenses);
+    state.set_lens(auto_idx);
+    let preview_label = state
+        .active_view()
+        .evaluated
+        .as_ref()
+        .ok_or("preview eval")?
+        .label
+        .clone();
+    let sidebar_resolved = state.lenses.resolved_live(auto_idx, state.history());
+    let sidebar_name = state.lenses.label(sidebar_resolved);
+    let auto_reason = state.lenses.auto_reason_live(state.history());
+    assert_eq!(sidebar_name, "Default");
+    assert_eq!(preview_label, format!("Auto ({sidebar_name})"));
+    assert!(auto_reason.contains(sidebar_name), "{auto_reason}");
+
+    // Accepting the preview must keep the exact same resolved Auto lens without jumping.
+    state.keep_preview();
+    let accepted_label = state
+        .active_view()
+        .evaluated
+        .as_ref()
+        .ok_or("accepted eval")?
+        .label
+        .clone();
+    assert_eq!(accepted_label, preview_label);
+
+    // Three consecutive frame-timing samples confirm Gaming consistently across all views.
+    for offset in [1_000_u64, 2_000] {
+        let mut confirmed_game = transient_game.clone();
+        confirmed_game.timestamp_ms += offset;
+        state.push_local_snapshot(confirmed_game);
+    }
+    assert_eq!(
+        state
+            .active_view()
+            .evaluated
+            .as_ref()
+            .ok_or("confirmed eval")?
+            .label,
+        "Auto (Gaming)"
+    );
+    Ok(())
+}
+
+#[test]
 fn unavailable_gpu_preserves_gaps_and_fixed_bounds_at_short_and_ordinary_sizes() -> TestResult {
     let mut no_gpu = fixture_snapshot(300_000)?;
     no_gpu.gpus.clear();

@@ -488,59 +488,82 @@ fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> T
 
 #[test]
 fn narrow_absence_draft_preview_and_empty_list_navigation_stay_honest() -> TestResult {
+    let book = build_non_default_lens_book()?;
+    let quiet_idx = book
+        .visible()
+        .position(|n| n == "Quiet Memory")
+        .ok_or("quiet lens")?;
     let mut state = AppState::with_history(
         vec![base_snapshot(210_000)?],
         ThemePalette::from_kind(ThemeKind::Dark),
-    );
+    )
+    .with_lenses(book);
     assert_eq!(
         state.handle_key(press(KeyCode::Char('j'))),
         LoopAction::Redraw
     );
-    let procs_col_45 = reading_right_col(
-        draw_lines(&state, 45, 24)
-            .iter()
-            .find(|l| l.contains("Workload"))
-            .ok_or("45 wl hdr")?,
-        "Procs",
-    )?;
-    let procs_col_58 = reading_right_col(
-        draw_lines(&state, 58, 24)
-            .iter()
-            .find(|l| l.contains("Workload"))
-            .ok_or("58 wl hdr")?,
-        "Procs",
-    )?;
+    let mut expected_procs_cols = Vec::new();
+    for width in [45_u16, 58, 82, 100] {
+        let col = reading_right_col(
+            draw_lines(&state, width, height_for_width(width))
+                .iter()
+                .find(|l| l.contains("Workload"))
+                .ok_or("wl hdr")?,
+            "Procs",
+        )?;
+        expected_procs_cols.push((width, col));
+    }
 
-    // Unsaved Lens Manager draft preview passes `sel_idx = None` while the selected workload IS
-    // present in the previewed rows -> must NOT falsely claim `(selection absent)` or `(absent)`.
+    // Open a genuine unsaved Lens Manager draft preview (`Ctrl+P` on editable `Quiet Memory`),
+    // which passes `sel_idx = None` while the selected workload IS present in the previewed rows.
     assert_eq!(
         state.handle_key(press(KeyCode::Char('v'))),
         LoopAction::Redraw
     );
+    for _ in 0..quiet_idx {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('j'))),
+            LoopAction::Redraw
+        );
+    }
     assert_eq!(
         state.handle_key(press(KeyCode::Char('e'))),
         LoopAction::Redraw
     );
+    assert_eq!(
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        LoopAction::Redraw
+    );
     let draft_preview = render_to_string(&state, 148, 32);
+    assert!(
+        draft_preview.contains("Preview 'Quiet Memory' (unsaved)"),
+        "expected unsaved draft preview screen:\n{draft_preview}"
+    );
+    assert!(
+        draft_preview.contains("indexer-daemon"),
+        "expected selected workload in draft preview:\n{draft_preview}"
+    );
     assert!(
         !draft_preview.contains("(selection absent)") && !draft_preview.contains("(absent)"),
         "unsaved draft preview falsely flagged selection absent:\n{draft_preview}"
     );
     assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
 
-    // Narrow 45 and 58 col headers show `(absent)` in-place without shifting `Procs`.
+    // 45, 58, 82, and 100 col headers show complete `Workload (absent)` without shifting `Procs`.
     let mut vanished = base_snapshot(211_000)?;
     vanished.processes.retain(|p| p.pid.get() != 2002);
     state.push_snapshot(vanished);
-    for (width, expected_procs_col) in [(45_u16, procs_col_45), (58, procs_col_58)] {
-        let narrow_lines = draw_lines(&state, width, 24);
-        let wl_hdr = narrow_lines
+    for (width, expected_procs_col) in expected_procs_cols {
+        let lines = draw_lines(&state, width, height_for_width(width));
+        let wl_hdr = lines
             .iter()
             .find(|l| l.contains("Workload"))
-            .ok_or("narrow wl hdr")?;
+            .ok_or("wl hdr")?;
         assert!(
             wl_hdr.contains("Workload (absent)"),
-            "expected narrow absence indicator at {width}: {wl_hdr:?}"
+            "expected complete absence indicator at {width}: {wl_hdr:?}"
         );
         assert_eq!(reading_right_col(wl_hdr, "Procs")?, expected_procs_col);
     }
@@ -699,6 +722,25 @@ fn canceled_preview_from_empty_lens_restores_none_selection() -> TestResult {
     assert!(state.selected_workload_id.is_some());
     assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
     assert_eq!(state.selected_workload_id, None);
+
+    // Pressing the original empty lens's numeric shortcut while previewing a populated lens must
+    // also restore `None` instead of leaking the preview-only selection.
+    let digit = char::from_digit(u32::try_from(empty_idx + 1)?, 10).ok_or("lens digit")?;
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('k'))),
+        LoopAction::Redraw
+    );
+    assert!(state.selected_workload_id.is_some());
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char(digit))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.selected_workload_id, None);
+
     let mut matching_after = base_snapshot(303_000)?;
     matching_after.processes.first_mut().ok_or("p0")?.name =
         Arc::from("no-matching-workload-xyz-job");
@@ -823,7 +865,7 @@ fn multi_gpu_layouts_mark_throttling_without_color_and_avoid_duplicate_sparkline
     let template = multi0.gpus.first().cloned().ok_or("gpu0")?;
     let mut g1_a = template.clone();
     g1_a.index = 1;
-    g1_a.name = String::from("RTX 4090");
+    g1_a.name = String::from("NVIDIA GeForce RTX 4090");
     g1_a.busy_pct = Percent::new(10.0);
     g1_a.throttled = false;
     let mut g3_a = g1_a.clone();
@@ -861,7 +903,7 @@ fn multi_gpu_layouts_mark_throttling_without_color_and_avoid_duplicate_sparkline
             assert!(row1.contains("Throttling"), "{row1:?}");
             assert!(!row3.contains("Throttling"), "{row3:?}");
             assert!(!has_inline_spark(row3) && !has_inline_spark(row1));
-            assert!(screen.contains("GPU 1 (RTX 4090) is currently throttling"));
+            assert!(screen.contains("GPU 1 (NVIDIA GeForce RTX 4090) is currently throttling"));
         } else {
             let gpu_row = find_subsystem_row(&lines, " GPU").ok_or("GPU row")?;
             assert!(
@@ -937,6 +979,27 @@ fn four_gpu_hidden_throttling_stays_visible_at_100_and_148_cols() -> TestResult 
             "hidden GPU 5 throttling clipped at {width}:\n{quad_screen}"
         );
     }
+
+    // Two-digit throttled GPU index (`10`) must remain visible at 45 cols without dropping.
+    let mut high_idx = base_snapshot(421_000)?;
+    let mut g10 = template.clone();
+    g10.index = 10;
+    g10.name = String::from("NVIDIA GeForce RTX 4090");
+    g10.busy_pct = Percent::new(18.0);
+    g10.throttled = true;
+    let mut g12 = g10.clone();
+    g12.index = 12;
+    g12.busy_pct = Percent::new(90.0);
+    g12.throttled = false;
+    high_idx.gpus = vec![g12, g10];
+    let high_state =
+        AppState::with_history(vec![high_idx], ThemePalette::from_kind(ThemeKind::Dark));
+    let narrow_lines = draw_lines(&high_state, 45, 24);
+    let narrow_gpu = find_subsystem_row(&narrow_lines, " GPU").ok_or("45-col GPU row")?;
+    assert!(
+        narrow_gpu.contains("GPU 10 thr"),
+        "two-digit throttled GPU vanished at 45 cols: {narrow_gpu:?}"
+    );
     Ok(())
 }
 

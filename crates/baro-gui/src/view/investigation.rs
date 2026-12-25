@@ -400,14 +400,25 @@ impl BaroGuiView {
             let selected = self.state.lens == idx;
             let hover = pal.bg_hover;
             let preview = view.snapshot.map(|snap| {
-                let ev = self.state.lenses.evaluate(idx, snap);
+                let ev = if self.state.is_scrubbed() {
+                    self.state.lenses.evaluate(idx, snap)
+                } else {
+                    self.state
+                        .lenses
+                        .evaluate_live(idx, self.state.history())
+                        .unwrap_or_else(|| self.state.lenses.evaluate(idx, snap))
+                };
                 let tracks = super::build_subsystem_rows(snap, &ev)
                     .iter()
                     .map(|t| format!("{} {}", t.label, t.primary))
                     .collect::<Vec<_>>()
                     .join("   ");
                 if label == "Auto" {
-                    self.state.lenses.auto_reason(snap)
+                    if self.state.is_scrubbed() {
+                        self.state.lenses.auto_reason(snap)
+                    } else {
+                        self.state.lenses.auto_reason_live(self.state.history())
+                    }
                 } else if tracks.is_empty() {
                     String::from("No matching readings")
                 } else {
