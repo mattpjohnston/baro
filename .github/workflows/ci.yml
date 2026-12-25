@@ -20,6 +20,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  hygiene:
+    name: Hygiene (secrets)
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run pinned gitleaks secret scan
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks dir . --no-banner --redact
+
   verify:
     name: Full gate (Linux)
     runs-on: ubuntu-latest
@@ -33,6 +49,14 @@ jobs:
         with:
           prefix-key: v1-rust
           key: ci-linux
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Check Rust advisories, licenses, and unused dependencies
+        run: |
+          set -euo pipefail
+          cargo deny --all-features check
+          cargo machete
       - name: Install Linux GUI build dependencies
         run: |
           sudo apt-get update
@@ -45,7 +69,7 @@ jobs:
   changes:
     name: Detect platform-sensitive changes
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
@@ -91,7 +115,7 @@ jobs:
               install.sh|install.ps1|packaging/*|scripts/package|scripts/package-notices|scripts/verify-linux-bundles|tests/test_package.py|tests/test_render_tap.py)
                 package=true
                 ;;
-              *.md|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
+              *.md|docs/*|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
                 ;;
               scripts/check-arch|scripts/check-arch-dup-baseline.json|scripts/test-check-arch|tests/test_check_arch.py)
                 arch=true
@@ -344,11 +368,12 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [verify, cross-platform-check, native-packages]
+    needs: [hygiene, verify, cross-platform-check, native-packages]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
+      needs.hygiene.result == 'success' &&
       needs.verify.result == 'success' &&
       needs.cross-platform-check.result == 'success' &&
       needs.native-packages.result == 'success'

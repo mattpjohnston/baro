@@ -1,6 +1,6 @@
 # Workload investigation and agent integration
 
-Baro helps people and software agents understand what their machines are doing, what changed and which workloads were involved. The same local investigation should work offline without an account, model, terminal integration or subscription. [Release order](PLAN.md#3-release-roadmap) and [interaction requirements](DESIGN.md#investigating-work) apply to every client.
+Baro helps people and software agents understand what their machines are doing, what changed and which workloads were involved. The same local investigation should work offline without an account, model, terminal integration or subscription. [Release order](PLAN.md#3-release-roadmap) and [interaction requirements](docs/DESIGN.md#investigating-work) apply to every client.
 
 ## Observe · Alpha 1
 

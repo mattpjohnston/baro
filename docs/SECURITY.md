@@ -1,0 +1,31 @@
+# Baro security and threat model
+
+Baro runs as an ordinary local user inspecting OS telemetry and managing optional peer connections through `barod` and the bundled `baro-net-pair` helper. It has no Baro-hosted cloud backend or telemetry upload.
+
+## In-scope threats and boundaries
+
+1. **Local vs. remote privilege separation (`crates/barod/src/server.rs`, `crates/barod/src/remote_config.rs`):**
+   - Local Unix domain sockets carry telemetry and local shutdown; local daemon configuration is managed directly via `daemon.json` (the socket rejects remote-config requests). On Windows, there is no Unix socket; loopback TCP is read-only.
+   - Remote unauthenticated `tcp://` and `ssh://` endpoints are strictly read-only (`MonitoringReadOnly`) and reject configuration mutations or restarts.
+   - Authenticated remote monitoring and optional remote daemon administration run through the process-isolated `baro-net-pair` helper (`iroh` strict `X25519MLKEM768` QUIC). Grants default to read-only (`BaroReadOnly`), blocking remote config mutations unless the user explicitly opts into `remote-config` (`baro pair open --scope remote-config`). No remote scope permits `Shutdown` or `LocalPairingAdmin`.
+   - `barod` makes zero outbound connections when idle. On Unix, helper admin calls use a separate `<stem>-admin.sock`; on non-Unix builds, `barod` atomically writes the 32-byte hex `tcp-auth:` secret for helper authentication.
+2. **Private local state and incident redaction:**
+   - `hosts.json`, `lenses.json`, and `daemon.json` live under `$XDG_CONFIG_HOME/baro` (falling back to `%APPDATA%\baro` on Windows and `~/.config/baro` elsewhere). `hosts.json` and `lenses.json` support `BARO_HOSTS_PATH` and `BARO_LENSES_PATH` overrides; `daemon.json` has no environment-path override. `hosts.json` contains private endpoint lists and must not be exposed in logs or reports.
+   - `baro.incident_report.v1` exports redact command lines, absolute paths, NIC hardware identifiers, private session IDs, and credential labels by default, with local redaction preview before sharing.
+   - Malformed `daemon.json` is preserved on error rather than overwritten silently.
+3. **Supply chain, memory safety, and release integrity:**
+   - Workspace enforces `#![forbid]`/`deny` guardrails: `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `indexing_slicing = "deny"`, `dead_code = "deny"`, and dated `// REASON(YYYY-MM-DD):` suppression checks in `scripts/check-arch`.
+   - Release artifacts and installers (`install.sh`, `install.ps1`) verify SHA-256 checksums against `SHA256SUMS.txt`; CI pins the AppImage runtime and `pair-transport` revision by SHA-256/commit.
+   - CI runs `gitleaks`, `cargo deny` (against the live advisory database), and `cargo machete`.
+4. **Unsigned builds and platform gaps:**
+   - Until platform code signing lands, macOS releases require clearing Gatekeeper quarantine once and Windows SmartScreen may warn. SHA-256 checksum verification protects transport integrity, not publisher attestation.
+
+## Out of scope
+
+- Compromised local OS user account with direct access to local `daemon.json`, `hosts.json`, the local Unix socket, or process memory.
+- Confidentiality of telemetry carried over user-configured unauthenticated `tcp://` endpoints (use `pair://` or `ssh://` across untrusted networks).
+- Enforcing resource quotas or isolating untrusted processes (Baro observes; it does not sandbox workloads).
+
+## Reporting
+
+Report security issues privately to the repository owner without attaching `hosts.json`, unredacted incident reports, `tcp-auth` tokens, or raw process command lines.
