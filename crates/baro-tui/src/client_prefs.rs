@@ -198,6 +198,7 @@ pub struct ClientPrefsEditor {
     pub focused: ClientPrefsField,
     pub draft: ClientPreferences,
     pub saved: Option<ClientPreferences>,
+    pub latest_external: Option<ClientPreferences>,
     pub load_error: Option<String>,
     pub pending: bool,
     pub conflict: bool,
@@ -214,6 +215,7 @@ impl Default for ClientPrefsEditor {
             focused: ClientPrefsField::Appearance,
             draft: defaults,
             saved: Some(defaults),
+            latest_external: None,
             load_error: None,
             pending: false,
             conflict: false,
@@ -231,6 +233,7 @@ impl ClientPrefsEditor {
         self.pending = false;
         self.conflict = false;
         self.external_changed = false;
+        self.latest_external = None;
         match result {
             Ok(prefs) => {
                 self.saved = Some(prefs);
@@ -251,25 +254,37 @@ impl ClientPrefsEditor {
 
     /// Opens or focuses the Client Preferences tab, queuing a non-blocking refresh when clean.
     pub fn open(&mut self) {
-        if !self.is_dirty() && !self.pending && self.queued_command.is_none() {
+        if !self.is_dirty() && !self.conflict && !self.pending && self.queued_command.is_none() {
             self.queued_command = Some(ClientPrefsCommand::Reload {
                 overwrite_draft: false,
             });
         }
     }
 
-    /// Discards unsaved changes and reverts draft back to the last loaded saved state.
+    /// Discards unsaved changes and adopts the latest valid external preferences when available.
     pub fn cancel(&mut self) {
         self.conflict = false;
         self.external_changed = false;
-        if let Some(saved) = self.saved {
-            self.draft = saved;
+        if self.load_error.is_none()
+            && let Some(latest) = self.latest_external.take()
+        {
+            self.saved = Some(latest);
+            self.draft = latest;
             self.banner = None;
-        } else if let Some(err) = &self.load_error {
-            self.draft = ClientPreferences::default();
+            return;
+        }
+        self.latest_external = None;
+        if let Some(err) = &self.load_error {
+            self.draft = self.saved.unwrap_or_default();
             self.banner = Some(SettingsBanner::error(format!(
                 "Could not read preferences.json: {err}"
             )));
+        } else if let Some(saved) = self.saved {
+            self.draft = saved;
+            self.banner = None;
+        } else {
+            self.draft = ClientPreferences::default();
+            self.banner = None;
         }
     }
 
@@ -307,26 +322,16 @@ impl ClientPrefsEditor {
             } => {
                 self.pending = false;
                 if !overwrite_draft && (self.is_dirty() || self.conflict) {
-                    if self.saved != Some(prefs) {
-                        self.external_changed = true;
-                        self.banner = Some(SettingsBanner::warning(
-                            "Preferences changed in another client. Draft kept; [g] reload or [Enter] review conflict.",
-                        ));
-                    }
+                    self.record_deferred_external(prefs);
                     return;
                 }
-                self.conflict = false;
-                self.external_changed = false;
-                self.saved = Some(prefs);
-                self.draft = prefs;
-                self.load_error = None;
-                self.banner = None;
+                self.adopt_clean(prefs);
             }
             ClientPrefsEvent::Reloaded {
                 result: Err(err), ..
             } => {
                 self.pending = false;
-                self.saved = None;
+                self.latest_external = None;
                 self.load_error = Some(err.clone());
                 self.banner = Some(SettingsBanner::error(format!(
                     "Could not read preferences.json: {err}"
@@ -334,11 +339,7 @@ impl ClientPrefsEditor {
             }
             ClientPrefsEvent::Saved(saved) => {
                 self.pending = false;
-                self.conflict = false;
-                self.external_changed = false;
-                self.saved = Some(saved);
-                self.draft = saved;
-                self.load_error = None;
+                self.adopt_clean(saved);
                 self.banner = Some(SettingsBanner::info(
                     "Saved preferences.json (applies live across clients).",
                 ));
@@ -347,6 +348,7 @@ impl ClientPrefsEditor {
                 self.pending = false;
                 self.conflict = true;
                 self.external_changed = false;
+                self.latest_external = None;
                 match latest {
                     Ok(latest_prefs) => {
                         // Keep the user's edited shared + TUI fields while adopting the latest independent GUI density.
@@ -358,7 +360,6 @@ impl ClientPrefsEditor {
                         ));
                     }
                     Err(err) => {
-                        self.saved = None;
                         self.load_error = Some(err.clone());
                         self.banner = Some(SettingsBanner::error(format!(
                             "Conflict ({message}); reload failed: {err}"
@@ -371,31 +372,65 @@ impl ClientPrefsEditor {
                 self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
             }
             ClientPrefsEvent::ExternalUpdated(Ok(latest)) => {
-                if self.saved == Some(latest) && self.load_error.is_none() {
+                if self.saved == Some(latest)
+                    && self.load_error.is_none()
+                    && self.latest_external.is_none()
+                {
                     return;
                 }
                 if self.is_dirty() || self.conflict {
-                    self.external_changed = true;
-                    self.banner = Some(SettingsBanner::warning(
-                        "Preferences changed in another client. Draft kept; [g] reload or [Enter] review conflict.",
-                    ));
+                    self.record_deferred_external(latest);
                 } else {
-                    self.saved = Some(latest);
-                    self.draft = latest;
-                    self.load_error = None;
-                    self.conflict = false;
-                    self.external_changed = false;
-                    self.banner = None;
+                    self.adopt_clean(latest);
                 }
             }
             ClientPrefsEvent::ExternalUpdated(Err(err)) => {
-                self.saved = None;
+                self.latest_external = None;
                 self.load_error = Some(err.clone());
                 self.banner = Some(SettingsBanner::error(format!(
                     "preferences.json became unreadable: {err}"
                 )));
             }
         }
+    }
+
+    fn adopt_clean(&mut self, prefs: ClientPreferences) {
+        self.conflict = false;
+        self.external_changed = false;
+        self.latest_external = None;
+        self.saved = Some(prefs);
+        self.draft = prefs;
+        self.load_error = None;
+        self.banner = None;
+    }
+
+    fn record_deferred_external(&mut self, latest: ClientPreferences) {
+        self.load_error = None;
+        if self.saved.is_none() {
+            // File recovered from a startup read error while the user already holds session edits.
+            self.draft = latest.with_tui_fields_from(self.draft);
+            self.saved = Some(latest);
+            self.latest_external = Some(latest);
+            self.conflict = true;
+            self.external_changed = false;
+            self.banner = Some(SettingsBanner::warning(
+                "Conflict: preferences.json became readable. Draft kept; [Enter] save over latest or [g] reload.",
+            ));
+            return;
+        }
+        if self.saved == Some(latest) {
+            self.latest_external = None;
+            if !self.conflict {
+                self.external_changed = false;
+                self.banner = None;
+            }
+            return;
+        }
+        self.latest_external = Some(latest);
+        self.external_changed = true;
+        self.banner = Some(SettingsBanner::warning(
+            "Preferences changed in another client. Draft kept; [g] reload or [Enter] review conflict.",
+        ));
     }
 
     /// Handles a keyboard event while the Client Preferences tab is open.
@@ -425,14 +460,14 @@ impl ClientPrefsEditor {
             }
             KeyCode::Right | KeyCode::Char('l' | ' ') => {
                 self.focused.cycle(&mut self.draft, true);
-                if !self.conflict && !self.external_changed {
+                if !self.conflict && !self.external_changed && self.load_error.is_none() {
                     self.banner = None;
                 }
                 ClientPrefsKeyOutcome::Redraw
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.focused.cycle(&mut self.draft, false);
-                if !self.conflict && !self.external_changed {
+                if !self.conflict && !self.external_changed && self.load_error.is_none() {
                     self.banner = None;
                 }
                 ClientPrefsKeyOutcome::Redraw
@@ -440,9 +475,11 @@ impl ClientPrefsEditor {
             KeyCode::Char('d' | 'D') if is_press => {
                 let base = self.saved.unwrap_or(self.draft);
                 self.draft = base.reset_tui_defaults();
-                self.banner = Some(SettingsBanner::info(
-                    "Defaults loaded (GUI density kept). Press [Enter] to save.",
-                ));
+                if self.load_error.is_none() {
+                    self.banner = Some(SettingsBanner::info(
+                        "Defaults loaded (GUI density kept). Press [Enter] to save.",
+                    ));
+                }
                 ClientPrefsKeyOutcome::Redraw
             }
             KeyCode::Char('g' | 'G') if is_press => {
@@ -465,6 +502,12 @@ impl ClientPrefsEditor {
     }
 
     fn request_save(&mut self) {
+        if self.load_error.is_some() {
+            self.banner = Some(SettingsBanner::error(
+                "Cannot save until preferences.json loads cleanly. Repair or move it aside, then press [g].",
+            ));
+            return;
+        }
         let Some(expected) = self.saved else {
             self.banner = Some(SettingsBanner::error(
                 "Cannot save until preferences.json loads cleanly. Repair or move it aside, then press [g].",

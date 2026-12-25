@@ -9,10 +9,45 @@ use baro_core::profiles::{LensBook, LensConfig, Profile, Trigger};
 use baro_core::types::{HostId, Lens};
 
 use crate::client::{
-    config_dir, default_hosts_registry_path, load_host_registry, lock_config, save_config,
-    update_lenses,
+    config_dir, default_hosts_registry_path, load_host_registry, lock_config, reject_symlink,
+    save_config, update_lenses,
 };
 use crate::pairing::{AcceptInviteOutcome, PairHelperClient, sanitize_direct_addrs};
+
+/// Resolved persistence target for shared [`ClientPreferences`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPreferencesTarget {
+    /// Primary preferences file path.
+    pub path: PathBuf,
+    /// Optional read-only legacy `<config_dir>/gui-preferences` fallback when `path` does not exist.
+    pub legacy_fallback: Option<PathBuf>,
+    /// Whether `path` itself accepts legacy `key=value` text (true for `BARO_GUI_PREFS_PATH`,
+    /// false for canonical `preferences.json` and `BARO_PREFS_PATH`).
+    pub allow_legacy_primary: bool,
+}
+
+impl ClientPreferencesTarget {
+    /// Strict canonical JSON target (rejects legacy `key=value` text in `path`).
+    #[must_use]
+    pub const fn canonical(path: PathBuf, legacy_fallback: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            legacy_fallback,
+            allow_legacy_primary: false,
+        }
+    }
+
+    /// Legacy-compatible override target (`BARO_GUI_PREFS_PATH`): accepts either canonical JSON
+    /// or strict legacy `key=value` text regardless of filename extension.
+    #[must_use]
+    pub const fn legacy_override(path: PathBuf) -> Self {
+        Self {
+            path,
+            legacy_fallback: None,
+            allow_legacy_primary: true,
+        }
+    }
+}
 
 /// Provenance of a loaded [`ClientPreferences`] value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,37 +87,62 @@ pub struct LoadedClientPreferences {
     pub source: PreferencesSource,
 }
 
+/// Resolves the canonical shared client preferences persistence target from environment and config dir.
+///
+/// Honors `BARO_PREFS_PATH` (strict JSON), then `BARO_GUI_PREFS_PATH` (accepts legacy `key=value`
+/// text regardless of filename extension for backward compatibility), otherwise
+/// `<config_dir>/preferences.json` (strict JSON) with read-only fallback to
+/// `<config_dir>/gui-preferences`.
+#[must_use]
+pub fn default_client_preferences_target() -> ClientPreferencesTarget {
+    if let Some(explicit) = std::env::var_os("BARO_PREFS_PATH").filter(|v| !v.is_empty()) {
+        return ClientPreferencesTarget::canonical(PathBuf::from(explicit), None);
+    }
+    if let Some(explicit) = std::env::var_os("BARO_GUI_PREFS_PATH").filter(|v| !v.is_empty()) {
+        return ClientPreferencesTarget::legacy_override(PathBuf::from(explicit));
+    }
+    let dir = config_dir();
+    ClientPreferencesTarget::canonical(
+        dir.join("preferences.json"),
+        Some(dir.join("gui-preferences")),
+    )
+}
+
 /// Canonical persistence path for shared client preferences.
 ///
 /// Honors `BARO_PREFS_PATH`, then `BARO_GUI_PREFS_PATH` (for backward compatibility with
 /// existing scripts, tests, and desktop users), otherwise `<config_dir>/preferences.json`.
 #[must_use]
 pub fn default_client_preferences_path() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("BARO_PREFS_PATH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
-    }
-    if let Some(explicit) = std::env::var_os("BARO_GUI_PREFS_PATH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
-    }
-    config_dir().join("preferences.json")
+    default_client_preferences_target().path
 }
 
 /// Read-only legacy migration fallback path (`<config_dir>/gui-preferences`) when no explicit
 /// path override env var is active.
 #[must_use]
 pub fn legacy_gui_preferences_path() -> Option<PathBuf> {
-    if std::env::var_os("BARO_PREFS_PATH").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("BARO_GUI_PREFS_PATH").is_some_and(|v| !v.is_empty())
-    {
-        return None;
-    }
-    Some(config_dir().join("gui-preferences"))
+    default_client_preferences_target().legacy_fallback
 }
 
 fn parse_client_preferences_file(
     path: &Path,
     allow_legacy_text: bool,
 ) -> io::Result<ClientPreferences> {
+    let Some(meta) = reject_symlink(path)? else {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("{}: not found", path.display()),
+        ));
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{}: preferences path must be a regular file",
+                path.display()
+            ),
+        ));
+    }
     let raw = fs::read_to_string(path).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             err
@@ -107,38 +167,30 @@ fn parse_client_preferences_file(
     })
 }
 
-fn allows_legacy_text_at(path: &Path) -> bool {
-    !path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-}
-
-/// Loads shared client preferences from `path` with optional read-only `legacy_fallback`.
+/// Loads shared client preferences from `target` without creating files on disk.
 ///
-/// Never creates files on disk and never falls back to legacy or defaults when `path` exists
-/// but is unreadable or malformed.
+/// Rejects symlinks (live or dangling), non-regular files, and malformed files without falling
+/// back to legacy files or defaults.
 ///
 /// # Errors
-/// Reports unreadable or malformed files with `InvalidData` / I/O errors.
-pub fn load_client_preferences_with_source_at(
-    path: &Path,
-    legacy_fallback: Option<&Path>,
+/// Reports symlinks, unreadable files, or malformed files with `InvalidData` / I/O errors.
+pub fn load_client_preferences_with_source_for(
+    target: &ClientPreferencesTarget,
 ) -> io::Result<LoadedClientPreferences> {
-    match parse_client_preferences_file(path, allows_legacy_text_at(path)) {
+    match parse_client_preferences_file(&target.path, target.allow_legacy_primary) {
         Ok(preferences) => Ok(LoadedClientPreferences {
             preferences,
-            path: path.to_path_buf(),
-            source: PreferencesSource::File(path.to_path_buf()),
+            path: target.path.clone(),
+            source: PreferencesSource::File(target.path.clone()),
         }),
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(legacy) = legacy_fallback {
+            if let Some(legacy) = &target.legacy_fallback {
                 match parse_client_preferences_file(legacy, true) {
                     Ok(preferences) => {
                         return Ok(LoadedClientPreferences {
                             preferences,
-                            path: path.to_path_buf(),
-                            source: PreferencesSource::LegacyFallback(legacy.to_path_buf()),
+                            path: target.path.clone(),
+                            source: PreferencesSource::LegacyFallback(legacy.clone()),
                         });
                     }
                     Err(legacy_err) if legacy_err.kind() == ErrorKind::NotFound => {}
@@ -147,7 +199,7 @@ pub fn load_client_preferences_with_source_at(
             }
             Ok(LoadedClientPreferences {
                 preferences: ClientPreferences::default(),
-                path: path.to_path_buf(),
+                path: target.path.clone(),
                 source: PreferencesSource::Defaults,
             })
         }
@@ -155,20 +207,48 @@ pub fn load_client_preferences_with_source_at(
     }
 }
 
-/// Loads shared client preferences from the default config path (and read-only legacy fallback).
+/// Loads shared client preferences strictly as canonical JSON from `path` with optional read-only
+/// `legacy_fallback`.
+///
+/// Never creates files on disk and never falls back to legacy or defaults when `path` exists
+/// (including symlinks) but is unreadable or malformed.
 ///
 /// # Errors
-/// Reports unreadable or malformed preference files without substituting defaults.
-pub fn load_client_preferences_with_source() -> io::Result<LoadedClientPreferences> {
-    let path = default_client_preferences_path();
-    let legacy = legacy_gui_preferences_path();
-    load_client_preferences_with_source_at(&path, legacy.as_deref())
+/// Reports symlinks, unreadable files, or malformed files with `InvalidData` / I/O errors.
+pub fn load_client_preferences_with_source_at(
+    path: &Path,
+    legacy_fallback: Option<&Path>,
+) -> io::Result<LoadedClientPreferences> {
+    let target = ClientPreferencesTarget::canonical(
+        path.to_path_buf(),
+        legacy_fallback.map(Path::to_path_buf),
+    );
+    load_client_preferences_with_source_for(&target)
 }
 
-/// Loads shared client preferences from `path` with optional read-only `legacy_fallback`.
+/// Loads shared client preferences from the default config target (and read-only legacy fallback).
 ///
 /// # Errors
-/// Reports unreadable or malformed preference files without substituting defaults.
+/// Reports symlinks, unreadable files, or malformed preference files without substituting defaults.
+pub fn load_client_preferences_with_source() -> io::Result<LoadedClientPreferences> {
+    load_client_preferences_with_source_for(&default_client_preferences_target())
+}
+
+/// Loads shared client preferences from `target`.
+///
+/// # Errors
+/// Reports symlinks, unreadable files, or malformed preference files without substituting defaults.
+pub fn load_client_preferences_for(
+    target: &ClientPreferencesTarget,
+) -> io::Result<ClientPreferences> {
+    load_client_preferences_with_source_for(target).map(|loaded| loaded.preferences)
+}
+
+/// Loads shared client preferences strictly as canonical JSON from `path` with optional read-only
+/// `legacy_fallback`.
+///
+/// # Errors
+/// Reports symlinks, unreadable files, or malformed preference files without substituting defaults.
 pub fn load_client_preferences_at(
     path: &Path,
     legacy_fallback: Option<&Path>,
@@ -176,79 +256,112 @@ pub fn load_client_preferences_at(
     load_client_preferences_with_source_at(path, legacy_fallback).map(|loaded| loaded.preferences)
 }
 
-/// Loads shared client preferences from the default config path.
+/// Loads shared client preferences from the default config target.
 ///
 /// # Errors
-/// Reports unreadable or malformed preference files without substituting defaults.
+/// Reports symlinks, unreadable files, or malformed preference files without substituting defaults.
 pub fn load_client_preferences() -> io::Result<ClientPreferences> {
     load_client_preferences_with_source().map(|loaded| loaded.preferences)
 }
 
-/// Atomically saves shared client preferences to `path` with compare-and-swap conflict detection.
+/// Atomically saves shared client preferences to `target` with compare-and-swap conflict detection.
 ///
-/// Preserves the last valid file on conflict (`WouldBlock`), malformed disk state (`InvalidData`),
-/// or failed write. Leaves `legacy_fallback` untouched.
+/// Rejects symlinks before locking, preserves the last valid file on conflict (`WouldBlock`),
+/// malformed disk state (`InvalidData`), or failed write, and leaves `legacy_fallback` untouched.
 ///
 /// # Errors
-/// Returns `WouldBlock` on concurrent modification, `InvalidData` on a malformed existing file,
-/// or an I/O error if locking or atomic replacement fails.
+/// Returns `WouldBlock` on concurrent modification, `InvalidData` on a symlink or malformed
+/// existing file, or an I/O error if locking or atomic replacement fails.
+pub fn save_client_preferences_for(
+    target: &ClientPreferencesTarget,
+    expected: &ClientPreferences,
+    updated: &ClientPreferences,
+) -> io::Result<ClientPreferences> {
+    let _ = reject_symlink(&target.path)?;
+    let _lock = lock_config(&target.path, "lock")?;
+    let current = load_client_preferences_for(target)?;
+    check_current(&current, expected, "Preferences")?;
+    save_config(&target.path, updated)?;
+    Ok(*updated)
+}
+
+/// Atomically saves shared client preferences strictly as canonical JSON to `path` with
+/// compare-and-swap conflict detection.
+///
+/// # Errors
+/// Returns `WouldBlock` on concurrent modification, `InvalidData` on a symlink or malformed
+/// existing file, or an I/O error if locking or atomic replacement fails.
 pub fn save_client_preferences_at(
     path: &Path,
     legacy_fallback: Option<&Path>,
     expected: &ClientPreferences,
     updated: &ClientPreferences,
 ) -> io::Result<ClientPreferences> {
-    let _lock = lock_config(path, "lock")?;
-    let current = load_client_preferences_at(path, legacy_fallback)?;
-    check_current(&current, expected, "Preferences")?;
-    save_config(path, updated)?;
-    Ok(*updated)
+    let target = ClientPreferencesTarget::canonical(
+        path.to_path_buf(),
+        legacy_fallback.map(Path::to_path_buf),
+    );
+    save_client_preferences_for(&target, expected, updated)
 }
 
-/// Atomically saves shared client preferences to the default path with conflict detection.
+/// Atomically saves shared client preferences to the default target with conflict detection.
 ///
 /// # Errors
-/// Returns `WouldBlock` on conflict, `InvalidData` on a malformed file, or an I/O error.
+/// Returns `WouldBlock` on conflict, `InvalidData` on a symlink or malformed file, or an I/O error.
 pub fn save_client_preferences(
     expected: &ClientPreferences,
     updated: &ClientPreferences,
 ) -> io::Result<ClientPreferences> {
-    let path = default_client_preferences_path();
-    let legacy = legacy_gui_preferences_path();
-    save_client_preferences_at(&path, legacy.as_deref(), expected, updated)
+    save_client_preferences_for(&default_client_preferences_target(), expected, updated)
+}
+
+/// Atomically edits shared client preferences at `target` while holding the writer lock.
+///
+/// # Errors
+/// Returns `WouldBlock` if `expected` does not match the file on disk, `InvalidData` on a symlink
+/// or malformed existing file, or an I/O / validation error without altering the existing file.
+pub fn edit_client_preferences_for(
+    target: &ClientPreferencesTarget,
+    expected: Option<&ClientPreferences>,
+    edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
+) -> io::Result<ClientPreferences> {
+    let _ = reject_symlink(&target.path)?;
+    let _lock = lock_config(&target.path, "lock")?;
+    let mut current = load_client_preferences_for(target)?;
+    if let Some(expected) = expected {
+        check_current(&current, expected, "Preferences")?;
+    }
+    edit(&mut current).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    save_config(&target.path, &current)?;
+    Ok(current)
 }
 
 /// Atomically edits shared client preferences at `path` while holding the writer lock.
 ///
 /// # Errors
-/// Returns `WouldBlock` if `expected` does not match the file on disk, `InvalidData` if the
-/// existing file is malformed, or an I/O / validation error without altering the existing file.
+/// Returns `WouldBlock` if `expected` does not match the file on disk, `InvalidData` on a symlink
+/// or malformed existing file, or an I/O / validation error without altering the existing file.
 pub fn edit_client_preferences_at(
     path: &Path,
     legacy_fallback: Option<&Path>,
     expected: Option<&ClientPreferences>,
     edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
 ) -> io::Result<ClientPreferences> {
-    let _lock = lock_config(path, "lock")?;
-    let mut current = load_client_preferences_at(path, legacy_fallback)?;
-    if let Some(expected) = expected {
-        check_current(&current, expected, "Preferences")?;
-    }
-    edit(&mut current).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-    save_config(path, &current)?;
-    Ok(current)
+    let target = ClientPreferencesTarget::canonical(
+        path.to_path_buf(),
+        legacy_fallback.map(Path::to_path_buf),
+    );
+    edit_client_preferences_for(&target, expected, edit)
 }
 
-/// Atomically edits shared client preferences at the default path while holding the writer lock.
+/// Atomically edits shared client preferences at the default target while holding the writer lock.
 ///
 /// # Errors
-/// Reports malformed existing files, validation failures, or I/O failures without overwriting.
+/// Reports symlinks, malformed existing files, validation failures, or I/O failures without overwriting.
 pub fn edit_client_preferences(
     edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
 ) -> io::Result<ClientPreferences> {
-    let path = default_client_preferences_path();
-    let legacy = legacy_gui_preferences_path();
-    edit_client_preferences_at(&path, legacy.as_deref(), None, edit)
+    edit_client_preferences_for(&default_client_preferences_target(), None, edit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

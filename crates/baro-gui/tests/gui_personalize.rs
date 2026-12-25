@@ -382,11 +382,32 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
         "conflicting save must preserve the last valid file on disk"
     );
 
-    // Explicit Save over disk writes the preserved GUI edit while keeping disk terminal_colors.
+    // Ordinary edits while a conflict is active must NOT auto-save over competing disk edits.
+    assert!(click(&mut vcx, "prefs-motion-natural"));
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_conflict()),
+        "ordinary edits must keep conflict state active until explicit Save over disk or Reload"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read disk after second edit during conflict"),
+        disk_before,
+        "ordinary edit during conflict must never overwrite competing disk changes"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.personalization().appearance,
+            v.personalization().motion
+        )),
+        (AppearanceChoice::Light, MotionStyle::Natural),
+        "both unsaved GUI edits must remain in memory while waiting for conflict resolution"
+    );
+
+    // Explicit Save over disk writes all preserved GUI edits while keeping disk terminal_colors.
     assert!(click(&mut vcx, "prefs-save-over-btn"));
     assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     let after_overwrite = load_client_preferences_at(&path, None).expect("load overwritten");
     assert_eq!(after_overwrite.appearance, AppearanceChoice::Light);
+    assert_eq!(after_overwrite.motion, MotionStyle::Natural);
     assert_eq!(after_overwrite.terminal_colors, TerminalColors::Dark);
 
     // Corrupt preferences.json on disk; GUI edits must not clobber the malformed bytes.
@@ -403,6 +424,179 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
         MotionStyle::Off,
         "session edit still applies in memory while malformed file is preserved"
     );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload() -> gpui::Result<()>
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-failed-write-prefs-{}-3",
+        std::process::id()
+    ));
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let _guard = DirGuard(dir.clone());
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Make the parent directory read-only while preferences.json remains readable.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod 555");
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(click(&mut vcx, "prefs-appearance-light"));
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
+        "failed write must surface an error banner"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light
+    );
+    assert!(
+        vcx.debug_bounds("prefs-retry-save-btn").is_some(),
+        "failed write must offer an explicit Retry save action"
+    );
+
+    // Polling a readable file after a failed write must NOT clear the error or revert session edits.
+    let polled = vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences));
+    assert!(
+        !polled,
+        "poll must not overwrite unsaved failed-write edits"
+    );
+    vcx.simulate_keystrokes("escape");
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
+        "reopening preferences must preserve failed-write error state"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light,
+        "unsaved edit must survive polling and reopening until retry or reload"
+    );
+
+    // Additional session edits remain in memory without clearing failure state.
+    assert!(click(&mut vcx, "prefs-motion-off"));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.personalization().appearance,
+            v.personalization().motion
+        )),
+        (AppearanceChoice::Light, MotionStyle::Off)
+    );
+
+    // Restore directory write permission and explicitly retry save.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    assert!(click(&mut vcx, "prefs-retry-save-btn"));
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_error().is_none()),
+        "explicit Retry save must clear write-failed state on success"
+    );
+    let saved = load_client_preferences_at(&path, None).expect("load after retry save");
+    assert_eq!(saved.appearance, AppearanceChoice::Light);
+    assert_eq!(saved.motion, MotionStyle::Off);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn gui_cli_theme_override_persists_only_explicitly_edited_fields() -> gpui::Result<()> {
+    use baro_core::preferences::{ClientPreferences, DarkTheme};
+    use baro_gui::personalize::{CliPreferenceOverrides, ClientPreferencesInit};
+    use barod::preferences::{
+        ClientPreferencesTarget, load_client_preferences_at, save_client_preferences_at,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-cli-ovr-{}-4", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let mut active = Personalization::from(initial);
+    active.choose_theme(GuiThemeMode::Dark);
+    let (view, mut vcx) = open_view()?;
+    let target = ClientPreferencesTarget::canonical(path.clone(), None);
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_client_preferences(ClientPreferencesInit {
+                active,
+                saved: Some(initial),
+                target: Some(target),
+                load_error: None,
+                cli_overrides: CliPreferenceOverrides::for_theme(GuiThemeMode::Dark),
+                reduce_motion: false,
+            });
+        });
+    });
+
+    // Editing only Light theme while launched with `--theme dark` must persist light_theme
+    // without leaking the one-run dark appearance or Instrument dark palette to disk.
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(click(&mut vcx, "prefs-light-daylight"));
+
+    let on_disk = load_client_preferences_at(&path, None).expect("load after light theme edit");
+    assert_eq!(on_disk.light_theme, LightTheme::Daylight);
+    assert_eq!(
+        on_disk.appearance,
+        AppearanceChoice::System,
+        "one-run --theme dark appearance must not be persisted when editing light_theme"
+    );
+    assert_eq!(
+        on_disk.dark_theme,
+        DarkTheme::Native,
+        "one-run --theme dark palette must not be persisted when editing light_theme"
+    );
+
+    // Active window keeps the one-run `--theme dark` override while adopting external motion edits.
+    let in_mem = vcx.read_entity(&view, |v, _| v.personalization());
+    assert_eq!(in_mem.appearance, AppearanceChoice::Dark);
+    assert_eq!(in_mem.dark_theme, DarkTheme::Instrument);
+    assert_eq!(in_mem.light_theme, LightTheme::Daylight);
+
+    let external_motion = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..on_disk
+    };
+    save_client_preferences_at(&path, None, &on_disk, &external_motion).expect("external motion");
+    assert!(vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)));
+    let after_poll = vcx.read_entity(&view, |v, _| v.personalization());
+    assert_eq!(after_poll.motion, MotionStyle::Off);
+    assert_eq!(after_poll.appearance, AppearanceChoice::Dark);
+    assert_eq!(after_poll.dark_theme, DarkTheme::Instrument);
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

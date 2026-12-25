@@ -284,30 +284,32 @@ fn prefs_cli_legacy_fallback_and_baro_gui_prefs_path_compat()
     assert!(sb.prefs_path().is_file());
     assert_eq!(fs::read_to_string(sb.legacy_path())?, legacy_body);
 
-    // BARO_GUI_PREFS_PATH override honors legacy key=value files and persists to that path.
-    let explicit_path = sb.root.join("custom-gui-preferences");
-    fs::write(&explicit_path, "motion=Off\ncursor_effect=Ripple\n")?;
-    let explicit_str = explicit_path.display().to_string();
-    let shown = sb.ok_json(
-        &["prefs", "show", "--json"],
-        &[("BARO_GUI_PREFS_PATH", &explicit_str)],
-    )?;
-    assert_eq!(
-        json_str(&shown, "/config_path"),
-        Some(explicit_str.as_str())
-    );
-    assert_eq!(json_str(&shown, "/preferences/motion"), Some("off"));
-    assert_eq!(
-        json_str(&shown, "/preferences/cursor_effect"),
-        Some("ripple")
-    );
+    // BARO_GUI_PREFS_PATH override honors legacy key=value files regardless of extension (including .json).
+    for filename in ["custom-gui-preferences", "legacy-override.json"] {
+        let explicit_path = sb.root.join(filename);
+        fs::write(&explicit_path, "motion=Off\ncursor_effect=Ripple\n")?;
+        let explicit_str = explicit_path.display().to_string();
+        let shown = sb.ok_json(
+            &["prefs", "show", "--json"],
+            &[("BARO_GUI_PREFS_PATH", &explicit_str)],
+        )?;
+        assert_eq!(
+            json_str(&shown, "/config_path"),
+            Some(explicit_str.as_str())
+        );
+        assert_eq!(json_str(&shown, "/preferences/motion"), Some("off"));
+        assert_eq!(
+            json_str(&shown, "/preferences/cursor_effect"),
+            Some("ripple")
+        );
 
-    let saved = sb.ok_json(
-        &["prefs", "set", "--appearance", "dark", "--json"],
-        &[("BARO_GUI_PREFS_PATH", &explicit_str)],
-    )?;
-    assert_eq!(json_str(&saved, "/preferences/appearance"), Some("dark"));
-    assert_eq!(json_str(&saved, "/preferences/motion"), Some("off"));
+        let saved = sb.ok_json(
+            &["prefs", "set", "--appearance", "dark", "--json"],
+            &[("BARO_GUI_PREFS_PATH", &explicit_str)],
+        )?;
+        assert_eq!(json_str(&saved, "/preferences/appearance"), Some("dark"));
+        assert_eq!(json_str(&saved, "/preferences/motion"), Some("off"));
+    }
     Ok(())
 }
 
@@ -332,9 +334,17 @@ fn prefs_cli_exit_codes_and_malformed_file_preservation() -> Result<(), Box<dyn 
         assert!(!out.stderr.is_empty(), "{bad_args:?} missing stderr");
     }
 
-    // Malformed preferences.json fails with exit code 1 and is preserved intact.
+    // Malformed preferences.json (including duplicate keys and non-object roots) fails with
+    // exit code 1 and is preserved intact.
     fs::create_dir_all(sb.root.join("config/baro"))?;
-    for broken in ["{broken", r#"{"version":99}"#, r#"{"unknown":1}"#] {
+    for broken in [
+        "{broken",
+        "[]",
+        r#"{"version":99}"#,
+        r#"{"version":2,"version":1}"#,
+        r#"{"appearance":"light","appearance":"dark"}"#,
+        r#"{"unknown":1}"#,
+    ] {
         fs::write(sb.prefs_path(), broken)?;
         for cmd in [
             &["prefs", "show"][..],
@@ -576,6 +586,279 @@ fn tui_external_update_respects_cli_theme_override_and_preserves_dirty_draft() {
     assert!(state.client_prefs.external_changed);
     assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Dark);
     assert_eq!(state.client_prefs.draft.motion, MotionStyle::Natural);
+}
+
+#[test]
+fn tui_daemon_tab_from_prefs_always_targets_current_active_host() {
+    use baro_core::hosts::{Endpoint, PeerStatus};
+    use baro_core::settings::DaemonSettings;
+    use baro_core::types::HostId;
+    use baro_tui::settings::{ActiveDaemonState, SettingsEvent, SettingsTarget};
+
+    let local_id = HostId::new("local").expect("local id");
+    let remote_id = HostId::new("remote-tcp").expect("remote id");
+    let mut state = AppState::with_peers(
+        vec![
+            (local_id, PeerStatus::Local),
+            (
+                remote_id,
+                PeerStatus::Connected {
+                    rtt_ms: Some(4),
+                    transport: String::from("tcp"),
+                },
+            ),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Inherit),
+    )
+    .with_peer_endpoints(vec![
+        Vec::new(),
+        vec![Endpoint::Tcp {
+            host: String::from("10.0.0.9"),
+            port: 47621,
+        }],
+    ]);
+
+    // Session 1 on host A (`local`): open daemon settings, load saved settings, then close.
+    state.handle_key(key(KeyCode::Char(',')));
+    assert_eq!(state.settings.target, SettingsTarget::Local);
+    let _ = state.take_settings_command();
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(DaemonSettings::default()),
+        active: ActiveDaemonState::Running(DaemonSettings::default()),
+        overwrite_draft: true,
+    });
+    assert!(state.settings.saved.is_some());
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+
+    // Switch to host B (`remote-tcp`), open Client Preferences (`a`), then switch to Daemon (`p`).
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.active_host_index(), 1);
+    state.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(state.settings_tab, SettingsTab::Preferences);
+    state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(state.settings_tab, SettingsTab::Daemon);
+    assert!(
+        matches!(
+            &state.settings.target,
+            SettingsTarget::UnsupportedRemote { label, .. } if label == "remote-tcp"
+        ),
+        "Daemon tab must bind to active host B instead of retaining host A: {:?}",
+        state.settings.target
+    );
+    state.handle_key(key(KeyCode::Esc));
+
+    // Switch back to host A (`local`), enter via `a` -> `p`, edit a draft, toggle `p` -> `p`
+    // within the same session, and verify both target and unsaved daemon draft are preserved.
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.active_host_index(), 0);
+    state.handle_key(key(KeyCode::Char('a')));
+    state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(state.settings.target, SettingsTarget::Local);
+    let _ = state.take_settings_command();
+    state.apply_settings_event(SettingsEvent::Refreshed {
+        saved: Ok(DaemonSettings::default()),
+        active: ActiveDaemonState::Running(DaemonSettings::default()),
+        overwrite_draft: true,
+    });
+    state.handle_key(key(KeyCode::Backspace));
+    state.handle_key(key(KeyCode::Char('5')));
+    let edited_tick = state.settings.tick_draft.clone();
+    assert_ne!(edited_tick, DaemonSettings::default().tick_ms().to_string());
+    state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(state.settings_tab, SettingsTab::Preferences);
+    state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(state.settings_tab, SettingsTab::Daemon);
+    assert_eq!(state.settings.target, SettingsTarget::Local);
+    assert_eq!(
+        state.settings.tick_draft, edited_tick,
+        "tab switching within the same Settings session must preserve daemon draft"
+    );
+}
+
+#[test]
+fn tui_malformed_file_recovery_preserves_dirty_reset_and_recovers_clean_nondefault() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let non_default = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        window_density: WindowDensity::Compact,
+        ..ClientPreferences::default()
+    };
+
+    // Case A: clean non-default draft stays clean through a transient read error, blocks writes
+    // while unreadable, and auto-recovers once the file becomes valid again.
+    let mut clean =
+        AppState::with_history(frames.clone(), ThemePalette::from_kind(ThemeKind::Dark))
+            .with_client_preferences(Ok(non_default), false);
+    clean.open_client_preferences();
+    let _ = clean.take_client_prefs_command();
+    clean.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Err(String::from(
+        "syntax error",
+    ))));
+    assert!(!clean.client_prefs.is_dirty());
+    assert!(clean.client_prefs.load_error.is_some());
+    assert_eq!(clean.client_prefs.saved, Some(non_default));
+    clean.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        clean.take_client_prefs_command(),
+        None,
+        "writes must be prohibited while load_error is active"
+    );
+
+    let repaired = ClientPreferences {
+        motion: MotionStyle::Natural,
+        terminal_colors: TerminalColors::Daylight,
+        ..non_default
+    };
+    clean.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(repaired)));
+    assert!(clean.client_prefs.load_error.is_none());
+    assert!(clean.client_prefs.banner.is_none());
+    assert_eq!(clean.client_prefs.saved, Some(repaired));
+    assert_eq!(clean.client_prefs.draft, repaired);
+    assert_eq!(clean.palette, ThemePalette::from_kind(ThemeKind::Daylight));
+
+    // Case B: unsaved reset-to-defaults draft remains dirty and preserved across corruption + recovery.
+    let mut dirty = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark))
+        .with_client_preferences(Ok(non_default), false);
+    dirty.open_client_preferences();
+    let _ = dirty.take_client_prefs_command();
+    dirty.handle_key(key(KeyCode::Char('d')));
+    let reset_draft = non_default.reset_tui_defaults();
+    assert_eq!(dirty.client_prefs.draft, reset_draft);
+    assert!(dirty.client_prefs.is_dirty());
+
+    dirty.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Err(String::from(
+        "syntax error",
+    ))));
+    assert!(dirty.client_prefs.is_dirty());
+    dirty.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        dirty.take_client_prefs_command(),
+        None,
+        "dirty reset draft must not save while preferences.json is unreadable"
+    );
+
+    dirty.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(non_default)));
+    assert!(dirty.client_prefs.load_error.is_none());
+    assert_eq!(
+        dirty.client_prefs.draft, reset_draft,
+        "unsaved reset-to-defaults draft must not be discarded on recovery"
+    );
+    assert!(dirty.client_prefs.is_dirty());
+    dirty.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        dirty.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save {
+            expected: non_default,
+            updated: reset_draft,
+        })
+    );
+}
+
+#[test]
+fn tui_canceling_dirty_draft_adopts_latest_external_update() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+    // Make a dirty edit to Appearance.
+    state.handle_key(key(KeyCode::Right));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+    assert!(state.client_prefs.is_dirty());
+
+    // Another client updates preferences.json including TUI terminal_colors = Daylight.
+    let ext = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Daylight,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ext)));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+    assert_eq!(state.client_prefs.latest_external, Some(ext));
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Inherit));
+
+    // Pressing Escape cancels the dirty draft and immediately adopts the latest external preferences.
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.client_prefs.saved, Some(ext));
+    assert_eq!(state.client_prefs.draft, ext);
+    assert_eq!(state.client_prefs.latest_external, None);
+    assert_eq!(
+        state.palette,
+        ThemePalette::from_kind(ThemeKind::Daylight),
+        "cancelling a dirty draft must apply the latest external terminal_colors immediately"
+    );
+}
+
+#[test]
+fn tui_40x12_compact_layout_keeps_conflict_recovery_and_footer_shortcuts_visible() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+
+    let normal_40x12 = render_to_string(&state, 40, 12);
+    assert_no_box_corners(&normal_40x12);
+    for needle in ["[Enter]Save", "[g]Load", "[p]Dmn", "[Esc]"] {
+        assert!(
+            normal_40x12.contains(needle),
+            "40x12 normal footer missing {needle:?}:\n{normal_40x12}"
+        );
+    }
+
+    // Trigger a conflict and assert full recovery instructions + footer shortcuts fit at 40x12.
+    state.handle_key(key(KeyCode::Right));
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveConflict {
+        message: String::from("Preferences changed in another client"),
+        latest: Ok(ClientPreferences {
+            motion: MotionStyle::Off,
+            ..initial
+        }),
+    });
+    let conflict_40x12 = render_to_string(&state, 40, 12);
+    assert_no_box_corners(&conflict_40x12);
+    for needle in [
+        "Conflict:",
+        "[Enter]",
+        "save over latest",
+        "[g]",
+        "reload",
+        "[Enter]Save",
+        "[g]Reload",
+        "[p]Daemon",
+        "[Esc]",
+    ] {
+        assert!(
+            conflict_40x12.contains(needle),
+            "40x12 conflict view missing {needle:?}:\n{conflict_40x12}"
+        );
+    }
+
+    // Malformed-file error state at 40x12 also retains unreadable indicator and recovery footer.
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Err(String::from(
+        "syntax error",
+    ))));
+    let error_40x12 = render_to_string(&state, 40, 12);
+    assert_no_box_corners(&error_40x12);
+    for needle in ["unreadable", "[g]Reload", "[p]Daemon", "[Esc]"] {
+        assert!(
+            error_40x12.contains(needle),
+            "40x12 error view missing {needle:?}:\n{error_40x12}"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -220,6 +220,7 @@ pub struct AppState {
     active_host: usize,
     pub host_picker_idx: usize,
     pub settings_tab: SettingsTab,
+    settings_daemon_bound: bool,
     pub settings: DaemonSettingsEditor,
     pub client_prefs: ClientPrefsEditor,
     pub lens_manager: LensManagerState,
@@ -278,6 +279,7 @@ impl AppState {
             active_host: 0,
             host_picker_idx: 0,
             settings_tab: SettingsTab::Daemon,
+            settings_daemon_bound: false,
             settings: DaemonSettingsEditor::default(),
             client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
@@ -342,6 +344,7 @@ impl AppState {
             active_host: clamped,
             host_picker_idx: clamped,
             settings_tab: SettingsTab::Daemon,
+            settings_daemon_bound: false,
             settings: DaemonSettingsEditor::default(),
             client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
@@ -457,6 +460,7 @@ impl AppState {
     /// Opens Settings directly on the shared Client Preferences tab.
     pub fn open_client_preferences(&mut self) {
         self.settings_tab = SettingsTab::Preferences;
+        self.settings_daemon_bound = false;
         self.client_prefs.open();
         self.input_mode = InputMode::Settings;
         self.sync_palette_from_client_prefs();
@@ -1654,6 +1658,7 @@ impl AppState {
                 let target = self.settings_target_for_peer(self.active_host);
                 self.settings_tab = SettingsTab::Daemon;
                 self.settings.open_for_target(target);
+                self.settings_daemon_bound = true;
                 self.input_mode = InputMode::Settings;
                 return LoopAction::Redraw;
             }
@@ -1878,6 +1883,7 @@ impl AppState {
                 let target = self.settings_target_for_peer(self.host_picker_idx);
                 self.settings_tab = SettingsTab::Daemon;
                 self.settings.open_for_target(target);
+                self.settings_daemon_bound = true;
                 self.input_mode = InputMode::Settings;
                 LoopAction::Redraw
             }
@@ -2092,6 +2098,7 @@ impl AppState {
                     SettingsKeyOutcome::Close => {
                         self.input_mode = InputMode::Normal;
                         self.settings_tab = SettingsTab::Daemon;
+                        self.settings_daemon_bound = false;
                         LoopAction::Redraw
                     }
                 }
@@ -2105,19 +2112,17 @@ impl AppState {
                 ClientPrefsKeyOutcome::Close => {
                     self.input_mode = InputMode::Normal;
                     self.settings_tab = SettingsTab::Daemon;
+                    self.settings_daemon_bound = false;
                     self.sync_palette_from_client_prefs();
                     LoopAction::Redraw
                 }
                 ClientPrefsKeyOutcome::SwitchToDaemon => {
                     self.settings_tab = SettingsTab::Daemon;
                     self.sync_palette_from_client_prefs();
-                    if self.settings.saved.is_none()
-                        && self.settings.pending_op.is_none()
-                        && self.settings.load_error.is_none()
-                        && !self.settings.target.is_unsupported()
-                    {
+                    if !self.settings_daemon_bound {
                         let target = self.settings_target_for_peer(self.active_host);
                         self.settings.open_for_target(target);
+                        self.settings_daemon_bound = true;
                     }
                     LoopAction::Redraw
                 }

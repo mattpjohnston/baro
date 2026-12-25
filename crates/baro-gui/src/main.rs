@@ -22,7 +22,8 @@ use baro_gui::actions::{
 };
 use baro_gui::hud::HudCorner;
 use baro_gui::personalize::{
-    ClientPreferencesInit, OpenPreferences, Personalization, system_reduce_motion,
+    CliPreferenceOverrides, ClientPreferencesInit, OpenPreferences, Personalization,
+    system_reduce_motion,
 };
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
@@ -888,10 +889,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         error.exit()
     });
     let cli = Cli::from_arg_matches(&matches)?;
-    let prefs_path = barod::preferences::default_client_preferences_path();
-    let legacy_path = barod::preferences::legacy_gui_preferences_path();
+    let prefs_target = barod::preferences::default_client_preferences_target();
     let (saved_client, load_error) =
-        match barod::preferences::load_client_preferences_at(&prefs_path, legacy_path.as_deref()) {
+        match barod::preferences::load_client_preferences_for(&prefs_target) {
             Ok(loaded) => (Some(loaded), None),
             Err(err) => (None, Some(err.to_string())),
         };
@@ -900,20 +900,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
     let cli_density_override =
         matches.value_source("density") == Some(clap::parser::ValueSource::CommandLine);
-    if cli_theme_override {
+    let mut cli_overrides = if cli_theme_override {
         active_prefs.choose_theme(cli.theme);
-    }
+        CliPreferenceOverrides::for_theme(cli.theme)
+    } else {
+        CliPreferenceOverrides::default()
+    };
     if cli_density_override {
         active_prefs.density = cli.density;
+        cli_overrides = cli_overrides.with_density(true);
     }
     let startup_prefs = ClientPreferencesInit {
         active: active_prefs,
         saved: saved_client,
-        path: Some(prefs_path),
-        legacy_path,
+        target: Some(prefs_target),
         load_error,
-        cli_theme_override,
-        cli_density_override,
+        cli_overrides,
         reduce_motion: system_reduce_motion(),
     };
     let custom_tokens = load_custom_tokens(&cli)?;

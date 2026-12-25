@@ -65,6 +65,34 @@ fn strict_json_rejects_unknown_fields_bad_versions_and_invalid_values() {
 }
 
 #[test]
+fn strict_json_rejects_duplicate_keys_and_non_object_roots() {
+    for invalid in [
+        r#"{"version": 2, "version": 1}"#,
+        r#"{"version": 1, "version": 1}"#,
+        r#"{"\u0076ersion": 2, "version": 1}"#,
+        r#"{"appearance": "light", "appearance": "dark"}"#,
+        r#"{"appearance": "neon", "appearance": "dark"}"#,
+        r#"{"motion": "snappy", "motion": "off"}"#,
+        r#"{"glass": true, "glass": false}"#,
+        "[]",
+        "[1]",
+        "null",
+        "123",
+        r#""dark""#,
+        "true",
+    ] {
+        assert!(
+            ClientPreferences::from_json_str(invalid).is_err(),
+            "from_json_str must reject {invalid:?}"
+        );
+        assert!(
+            serde_json::from_str::<ClientPreferences>(invalid).is_err(),
+            "direct serde_json::from_str must reject {invalid:?}"
+        );
+    }
+}
+
+#[test]
 fn strict_legacy_gui_text_migrates_valid_files_and_rejects_corrupt_input()
 -> Result<(), Box<dyn std::error::Error>> {
     let full = ClientPreferences {

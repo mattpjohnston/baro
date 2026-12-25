@@ -3321,7 +3321,9 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette:
     if let Some(ftr) = ftr_area {
         match state.settings_tab {
             SettingsTab::Daemon => render_settings_footer(frame, ftr, state, width, palette),
-            SettingsTab::Preferences => render_client_prefs_footer(frame, ftr, width, palette),
+            SettingsTab::Preferences => {
+                render_client_prefs_footer(frame, ftr, state, width, palette);
+            }
         }
     }
 }
@@ -3359,6 +3361,32 @@ fn render_client_prefs_header(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn build_client_prefs_banner_lines(
+    state: &AppState,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let editor = &state.client_prefs;
+    if let Some(banner) = &editor.banner {
+        let color = match banner.kind {
+            SettingsBannerKind::Info => palette.accent,
+            SettingsBannerKind::Warning => palette.pressure,
+            SettingsBannerKind::Error => palette.stall,
+        };
+        return wrap_lines(" ", &banner.text, width)
+            .into_iter()
+            .map(|wrapped| Line::from(Span::styled(wrapped, Style::default().fg(color))))
+            .collect();
+    }
+    if editor.is_dirty() {
+        return wrap_lines(" ", "Unsaved changes — [Enter] save, [Esc] cancel.", width)
+            .into_iter()
+            .map(|wrapped| Line::from(Span::styled(wrapped, Style::default().fg(palette.pressure))))
+            .collect();
+    }
+    Vec::new()
+}
+
 fn push_client_prefs_lines(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -3367,34 +3395,108 @@ fn push_client_prefs_lines(
     width: usize,
     palette: &ThemePalette,
 ) {
-    let target_text = if narrow {
-        " Target: shared preferences.json"
-    } else {
-        " Target: shared preferences.json (this device)"
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(target_text, width),
-        Style::default().fg(palette.text_secondary),
-    )));
-    push_client_prefs_fields(lines, state, narrow, body_height, width, palette);
-    push_client_prefs_status(lines, state, body_height, width, palette);
+    let editor = &state.client_prefs;
+    let body_rows = usize::from(body_height);
+    let mut banner_lines = build_client_prefs_banner_lines(state, width, palette);
+    let has_alert = editor.conflict
+        || editor.external_changed
+        || editor.load_error.is_some()
+        || editor
+            .banner
+            .as_ref()
+            .is_some_and(|b| b.kind != SettingsBannerKind::Info);
+
+    // Reserve at least 1 focused field row and (when body_rows >= 3) 1 Saved status row,
+    // while giving wrapped conflict/recovery banners priority over secondary chrome lines.
+    let min_non_banner = if body_rows >= 3 { 2 } else { 1 };
+    banner_lines.truncate(body_rows.saturating_sub(min_non_banner));
+    let mut rem = body_rows.saturating_sub(banner_lines.len());
+
+    let show_saved = rem >= 2;
+    if show_saved {
+        rem = rem.saturating_sub(1);
+    }
+    let show_target = (!has_alert && rem >= 3) || rem >= 10;
+    if show_target {
+        rem = rem.saturating_sub(1);
+    }
+    let show_density = (!has_alert && rem >= 3) || rem >= 9;
+    if show_density {
+        rem = rem.saturating_sub(1);
+    }
+    let show_spacer = body_rows >= 15 && rem > ClientPrefsField::ALL.len();
+    if show_spacer {
+        rem = rem.saturating_sub(1);
+    }
+    let visible_field_rows = rem.clamp(1, ClientPrefsField::ALL.len());
+
+    if show_target {
+        let target_text = if narrow {
+            " Target: shared preferences.json"
+        } else {
+            " Target: shared preferences.json (this device)"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(target_text, width),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+    push_client_prefs_fields(lines, state, narrow, visible_field_rows, width, palette);
+    if show_spacer {
+        lines.push(Line::from(""));
+    }
+    if show_saved {
+        let (saved_line, saved_color) = if editor.load_error.is_some() {
+            (
+                String::from(" Saved:  unreadable preferences.json (file preserved)"),
+                palette.stall,
+            )
+        } else if let Some(saved) = editor.saved {
+            (
+                format!(
+                    " Saved:  {} · Motion {} · Colors {}",
+                    saved.appearance.label(),
+                    saved.motion.label(),
+                    saved.terminal_colors.label()
+                ),
+                palette.text_primary,
+            )
+        } else {
+            (
+                String::from(" Saved:  defaults (not yet written)"),
+                palette.text_secondary,
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&saved_line, width),
+            Style::default().fg(saved_color),
+        )));
+    }
+    if show_density {
+        let gui_density = editor.saved.unwrap_or(editor.draft).window_density.label();
+        let density_note = if editor.cli_theme_override {
+            format!(" GUI density: {gui_density} · CLI --theme override active")
+        } else {
+            format!(" GUI density: {gui_density} (independent from terminal colors)")
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&density_note, width),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+    lines.extend(banner_lines);
 }
 
 fn push_client_prefs_fields(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
     narrow: bool,
-    body_height: u16,
+    visible_field_rows: usize,
     width: usize,
     palette: &ThemePalette,
 ) {
     let editor = &state.client_prefs;
     let all_fields = ClientPrefsField::ALL;
-    let body_rows = usize::from(body_height);
-    let reserved_footer_lines = if body_rows >= 14 { 5 } else { 3 };
-    let visible_field_rows = body_rows
-        .saturating_sub(1 + reserved_footer_lines)
-        .clamp(1, all_fields.len());
     let focused_idx = editor.focused.index();
     let window_start = (focused_idx + 1).saturating_sub(visible_field_rows);
     let label_width = if narrow { 18 } else { 22 };
@@ -3447,81 +3549,25 @@ fn push_client_prefs_fields(
     }
 }
 
-fn push_client_prefs_status(
-    lines: &mut Vec<Line<'_>>,
+fn render_client_prefs_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
     state: &AppState,
-    body_height: u16,
     width: usize,
     palette: &ThemePalette,
 ) {
     let editor = &state.client_prefs;
-    if body_height >= 15 {
-        lines.push(Line::from(""));
-    }
-
-    let (saved_line, saved_color) = match editor.saved {
-        Some(saved) => (
-            format!(
-                " Saved:  {} · Motion {} · Colors {}",
-                saved.appearance.label(),
-                saved.motion.label(),
-                saved.terminal_colors.label()
-            ),
-            palette.text_primary,
-        ),
-        None => (
-            String::from(" Saved:  unreadable preferences.json (file preserved)"),
-            palette.stall,
-        ),
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(&saved_line, width),
-        Style::default().fg(saved_color),
-    )));
-
-    let gui_density = editor.saved.unwrap_or(editor.draft).window_density.label();
-    let density_note = if editor.cli_theme_override {
-        format!(" GUI density: {gui_density} · CLI --theme override active")
-    } else {
-        format!(" GUI density: {gui_density} (independent from terminal colors)")
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(&density_note, width),
-        Style::default().fg(palette.text_secondary),
-    )));
-
-    if let Some(banner) = &editor.banner {
-        let color = match banner.kind {
-            SettingsBannerKind::Info => palette.accent,
-            SettingsBannerKind::Warning => palette.pressure,
-            SettingsBannerKind::Error => palette.stall,
-        };
-        for wrapped in wrap_lines(" ", &banner.text, width) {
-            lines.push(Line::from(Span::styled(
-                wrapped,
-                Style::default().fg(color),
-            )));
-        }
-    } else if editor.is_dirty() {
-        lines.push(Line::from(Span::styled(
-            truncate(" Unsaved changes — [Enter] save, [Esc] cancel.", width),
-            Style::default().fg(palette.pressure),
-        )));
-    }
-}
-
-fn render_client_prefs_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    width: usize,
-    palette: &ThemePalette,
-) {
+    let has_recovery = editor.conflict || editor.external_changed || editor.load_error.is_some();
     let hint = if width >= 96 {
         " [←/→] Change  [↑/↓] Field  [Enter] Save  [d] Defaults  [g] Reload  [p] Daemon  [Esc] Cancel"
     } else if width >= 70 {
         " [←/→]Change [Enter]Save [d]Reset [g]Reload [p]Daemon [Esc]Cancel"
-    } else {
+    } else if width >= 55 {
         " [←/→]Set [Enter]Save [d]Reset [g]Load [p]Daemon [Esc]"
+    } else if has_recovery {
+        " [Enter]Save [g]Reload [p]Daemon [Esc]"
+    } else {
+        " [←/→] [Enter]Save [g]Load [p]Dmn [Esc]"
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

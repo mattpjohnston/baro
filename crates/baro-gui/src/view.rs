@@ -20,6 +20,7 @@ use baro_core::types::{
 };
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
 use barod::client::MultiHostManager;
+use barod::preferences::ClientPreferencesTarget;
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, Context, Corners, Div, Edges, FocusHandle, Focusable,
     FontFeatures, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
@@ -39,9 +40,9 @@ use crate::hud::{
     resolve_hud_open_outcome,
 };
 use crate::personalize::{
-    AppearanceChoice, ClientPreferences, ClientPreferencesInit, CursorEffect, CursorTrail,
-    DarkTheme, LightTheme, MotionStyle, OpenPreferences, Personalization, TrailFrame, Transition,
-    resolve_appearance,
+    AppearanceChoice, CliPreferenceOverrides, ClientPreferences, ClientPreferencesInit,
+    CursorEffect, CursorTrail, DarkTheme, LightTheme, MotionStyle, OpenPreferences,
+    Personalization, TrailFrame, Transition, resolve_appearance,
 };
 use crate::quick_glance::{
     QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan, build_quick_glance_window_plan,
@@ -212,24 +213,31 @@ enum AppearanceSync {
     Applied,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum PrefsSyncState {
+    #[default]
+    Synced,
+    Conflict(String),
+    WriteFailed(String),
+    ReadError {
+        message: String,
+        has_unsaved_edits: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
-// REASON(2026-12-25): Independent client-preferences UI state flags track modal visibility, live reload, conflict recovery, and one-run CLI overrides.
-#[allow(clippy::struct_excessive_bools)]
 struct PrefsUi {
     prefs: Personalization,
     saved_client: Option<ClientPreferences>,
-    path: Option<std::path::PathBuf>,
-    legacy_path: Option<std::path::PathBuf>,
+    target: Option<ClientPreferencesTarget>,
     open: bool,
     reduce_motion: bool,
     sync: AppearanceSync,
-    save_failed: bool,
-    conflict: bool,
-    error: Option<String>,
+    sync_state: PrefsSyncState,
     notice: Option<String>,
-    cli_theme_override: bool,
-    cli_density_override: bool,
+    cli_overrides: CliPreferenceOverrides,
     last_poll: Instant,
+    poll_generation: u64,
     refreshing: bool,
 }
 
@@ -238,18 +246,15 @@ impl Default for PrefsUi {
         Self {
             prefs: Personalization::default(),
             saved_client: Some(ClientPreferences::default()),
-            path: None,
-            legacy_path: None,
+            target: None,
             open: false,
             reduce_motion: false,
             sync: AppearanceSync::Launch,
-            save_failed: false,
-            conflict: false,
-            error: None,
+            sync_state: PrefsSyncState::Synced,
             notice: None,
-            cli_theme_override: false,
-            cli_density_override: false,
+            cli_overrides: CliPreferenceOverrides::default(),
             last_poll: Instant::now(),
+            poll_generation: 0,
             refreshing: false,
         }
     }
@@ -5827,20 +5832,23 @@ impl TelemetrySource {
 }
 
 impl BaroGuiView {
-    /// Installs startup client preferences including persistence path, conflict baseline, and
+    /// Installs startup client preferences including persistence target, conflict baseline, and
     /// any non-destructive load error or one-run CLI overrides.
     pub fn set_client_preferences(&mut self, init: ClientPreferencesInit) {
-        self.prefs_ui.path = init.path;
-        self.prefs_ui.legacy_path = init.legacy_path;
+        self.prefs_ui.target = init.target;
         self.prefs_ui.saved_client = init.saved;
-        self.prefs_ui.error = init.load_error;
-        self.prefs_ui.save_failed = self.prefs_ui.error.is_some();
-        self.prefs_ui.conflict = false;
+        self.prefs_ui.sync_state = match init.load_error {
+            Some(message) => PrefsSyncState::ReadError {
+                message,
+                has_unsaved_edits: false,
+            },
+            None => PrefsSyncState::Synced,
+        };
         self.prefs_ui.notice = None;
-        self.prefs_ui.cli_theme_override = init.cli_theme_override;
-        self.prefs_ui.cli_density_override = init.cli_density_override;
+        self.prefs_ui.cli_overrides = init.cli_overrides;
         self.prefs_ui.reduce_motion = init.reduce_motion;
         self.prefs_ui.last_poll = Instant::now();
+        self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
         self.apply_personalization(init.active);
     }
 
@@ -5851,8 +5859,9 @@ impl BaroGuiView {
         path: Option<std::path::PathBuf>,
         reduce_motion: bool,
     ) {
-        let (saved_client, load_error) = match path.as_deref() {
-            Some(p) => match barod::preferences::load_client_preferences_at(p, None) {
+        let target = path.map(|p| ClientPreferencesTarget::canonical(p, None));
+        let (saved_client, load_error) = match &target {
+            Some(target) => match barod::preferences::load_client_preferences_for(target) {
                 Ok(loaded) => (Some(loaded), None),
                 Err(err) => (None, Some(err.to_string())),
             },
@@ -5864,34 +5873,37 @@ impl BaroGuiView {
         self.set_client_preferences(ClientPreferencesInit {
             active: prefs,
             saved: saved_client,
-            path,
-            legacy_path: None,
+            target,
             load_error,
-            cli_theme_override: false,
-            cli_density_override: false,
+            cli_overrides: CliPreferenceOverrides::default(),
             reduce_motion,
         });
     }
 
     /// Sets where preference changes are saved without overriding launch flags.
     pub fn set_preferences_path(&mut self, path: Option<std::path::PathBuf>, reduce_motion: bool) {
-        let (saved_client, load_error) = match path.as_deref() {
-            Some(p) => match barod::preferences::load_client_preferences_at(p, None) {
+        let target = path.map(|p| ClientPreferencesTarget::canonical(p, None));
+        let (saved_client, load_error) = match &target {
+            Some(target) => match barod::preferences::load_client_preferences_for(target) {
                 Ok(loaded) => (Some(loaded), None),
                 Err(err) => (None, Some(err.to_string())),
             },
             None => (Some(ClientPreferences::default()), None),
         };
-        self.prefs_ui.path = path;
-        self.prefs_ui.legacy_path = None;
+        self.prefs_ui.target = target;
         self.prefs_ui.saved_client = saved_client;
-        self.prefs_ui.error = load_error;
-        self.prefs_ui.save_failed = self.prefs_ui.error.is_some();
-        self.prefs_ui.conflict = false;
+        self.prefs_ui.sync_state = match load_error {
+            Some(message) => PrefsSyncState::ReadError {
+                message,
+                has_unsaved_edits: false,
+            },
+            None => PrefsSyncState::Synced,
+        };
         self.prefs_ui.notice = None;
         self.prefs_ui.reduce_motion = reduce_motion;
         self.prefs_ui.prefs.density = self.state.density;
         self.prefs_ui.last_poll = Instant::now();
+        self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
     }
 
     /// Current local appearance and motion preferences.
@@ -5909,13 +5921,18 @@ impl BaroGuiView {
     /// Whether a concurrent edit in another client triggered a conflict preserving unsaved edits.
     #[must_use]
     pub const fn preferences_conflict(&self) -> bool {
-        self.prefs_ui.conflict
+        matches!(self.prefs_ui.sync_state, PrefsSyncState::Conflict(_))
     }
 
     /// Latest preference load, conflict, or save error message, if any.
     #[must_use]
     pub fn preferences_error(&self) -> Option<&str> {
-        self.prefs_ui.error.as_deref()
+        match &self.prefs_ui.sync_state {
+            PrefsSyncState::Synced => None,
+            PrefsSyncState::Conflict(msg)
+            | PrefsSyncState::WriteFailed(msg)
+            | PrefsSyncState::ReadError { message: msg, .. } => Some(msg.as_str()),
+        }
     }
 
     /// Opens the appearance and motion panel, closing the command palette.
@@ -5926,7 +5943,14 @@ impl BaroGuiView {
         self.close_report_modal();
         self.state.dismiss_panel();
         self.close_palette_view();
-        if !self.prefs_ui.conflict && !self.prefs_ui.save_failed {
+        if matches!(
+            self.prefs_ui.sync_state,
+            PrefsSyncState::Synced
+                | PrefsSyncState::ReadError {
+                    has_unsaved_edits: false,
+                    ..
+                }
+        ) {
             self.sync_external_client_preferences_now();
         }
         self.prefs_ui.open = true;
@@ -5942,39 +5966,48 @@ impl BaroGuiView {
     }
 
     fn sync_external_client_preferences_now(&mut self) -> bool {
-        let Some(path) = self.prefs_ui.path.clone() else {
+        let Some(target) = self.prefs_ui.target.clone() else {
             return false;
         };
-        let legacy = self.prefs_ui.legacy_path.clone();
+        if matches!(
+            self.prefs_ui.sync_state,
+            PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
+        ) {
+            return false;
+        }
         self.prefs_ui.last_poll = Instant::now();
-        let result = barod::preferences::load_client_preferences_at(&path, legacy.as_deref())
-            .map_err(|err| err.to_string());
+        let result =
+            barod::preferences::load_client_preferences_for(&target).map_err(|err| err.to_string());
         self.apply_external_client_preferences(result)
     }
 
     fn refresh_client_preferences(&mut self, cx: &mut Context<Self>) {
         if self.prefs_ui.refreshing
-            || self.prefs_ui.conflict
-            || self.prefs_ui.path.is_none()
+            || matches!(
+                self.prefs_ui.sync_state,
+                PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
+            )
+            || self.prefs_ui.target.is_none()
             || self.prefs_ui.last_poll.elapsed() < Duration::from_secs(1)
         {
             return;
         }
-        let Some(path) = self.prefs_ui.path.clone() else {
+        let Some(target) = self.prefs_ui.target.clone() else {
             return;
         };
-        let legacy = self.prefs_ui.legacy_path.clone();
+        let generation = self.prefs_ui.poll_generation;
         self.prefs_ui.last_poll = Instant::now();
         self.prefs_ui.refreshing = true;
         let task = cx.background_spawn(async move {
-            barod::preferences::load_client_preferences_at(&path, legacy.as_deref())
-                .map_err(|err| err.to_string())
+            barod::preferences::load_client_preferences_for(&target).map_err(|err| err.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.prefs_ui.refreshing = false;
-                if view.apply_external_client_preferences(result) {
+                if view.prefs_ui.poll_generation == generation
+                    && view.apply_external_client_preferences(result)
+                {
                     cx.notify();
                 }
             });
@@ -5986,28 +6019,40 @@ impl BaroGuiView {
         &mut self,
         result: Result<ClientPreferences, String>,
     ) -> bool {
-        if self.prefs_ui.conflict {
+        if matches!(
+            self.prefs_ui.sync_state,
+            PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
+        ) {
             return false;
         }
         match result {
             Ok(latest) => {
-                if self.prefs_ui.saved_client == Some(latest) && self.prefs_ui.error.is_none() {
+                if matches!(
+                    self.prefs_ui.sync_state,
+                    PrefsSyncState::ReadError {
+                        has_unsaved_edits: true,
+                        ..
+                    }
+                ) {
+                    self.prefs_ui.saved_client = Some(latest);
+                    self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
+                        "Preferences file recovered on disk. Your session edits are kept — save over disk or reload.",
+                    ));
+                    return true;
+                }
+                if self.prefs_ui.saved_client == Some(latest)
+                    && self.prefs_ui.sync_state == PrefsSyncState::Synced
+                {
                     return false;
                 }
                 let prev_saved = self.prefs_ui.saved_client;
                 self.prefs_ui.saved_client = Some(latest);
-                self.prefs_ui.error = None;
-                self.prefs_ui.save_failed = false;
+                self.prefs_ui.sync_state = PrefsSyncState::Synced;
 
-                let mut next = Personalization::from(latest);
-                if self.prefs_ui.cli_theme_override {
-                    next.appearance = self.prefs_ui.prefs.appearance;
-                    next.light_theme = self.prefs_ui.prefs.light_theme;
-                    next.dark_theme = self.prefs_ui.prefs.dark_theme;
-                }
-                if self.prefs_ui.cli_density_override {
-                    next.density = self.prefs_ui.prefs.density;
-                }
+                let next = self
+                    .prefs_ui
+                    .cli_overrides
+                    .preserve_over_external(Personalization::from(latest), self.prefs_ui.prefs);
                 let changed_visual = next != self.prefs_ui.prefs;
                 if changed_visual
                     || (prev_saved.is_none() && self.prefs_ui.sync != AppearanceSync::Launch)
@@ -6017,14 +6062,26 @@ impl BaroGuiView {
                 true
             }
             Err(err) => {
+                let had_unsaved = matches!(
+                    self.prefs_ui.sync_state,
+                    PrefsSyncState::ReadError {
+                        has_unsaved_edits: true,
+                        ..
+                    }
+                );
                 if self.prefs_ui.saved_client.is_none()
-                    && self.prefs_ui.error.as_deref() == Some(err.as_str())
+                    && matches!(
+                        &self.prefs_ui.sync_state,
+                        PrefsSyncState::ReadError { message, .. } if message == &err
+                    )
                 {
                     return false;
                 }
                 self.prefs_ui.saved_client = None;
-                self.prefs_ui.error = Some(err);
-                self.prefs_ui.save_failed = true;
+                self.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                    message: err,
+                    has_unsaved_edits: had_unsaved,
+                };
                 true
             }
         }
@@ -6039,29 +6096,20 @@ impl BaroGuiView {
         let before = self.prefs_ui.prefs;
         let mut next = before;
         change(&mut next);
-        if next.appearance != before.appearance
-            || next.light_theme != before.light_theme
-            || next.dark_theme != before.dark_theme
-        {
-            self.prefs_ui.cli_theme_override = false;
-        }
-        if next.density != before.density {
-            self.prefs_ui.cli_density_override = false;
-        }
+        self.prefs_ui.cli_overrides.clear_changed(before, next);
         self.prefs_ui.notice = None;
         self.apply_personalization(next);
-        self.save_preferences();
+        self.save_preferences(false);
         cx.notify();
     }
 
     /// Resets shared and desktop preferences to defaults while preserving TUI `terminal_colors`.
     pub fn reset_personalization_defaults(&mut self, cx: &mut Context<Self>) {
-        self.prefs_ui.cli_theme_override = false;
-        self.prefs_ui.cli_density_override = false;
+        self.prefs_ui.cli_overrides.clear_all();
         self.prefs_ui.notice = None;
         self.apply_personalization(Personalization::default());
-        self.save_preferences();
-        if !self.prefs_ui.save_failed {
+        self.save_preferences(false);
+        if self.prefs_ui.sync_state == PrefsSyncState::Synced {
             self.prefs_ui.notice = Some(String::from(
                 "Reset shared and desktop preferences to defaults (terminal colors kept).",
             ));
@@ -6071,38 +6119,46 @@ impl BaroGuiView {
 
     /// Reloads shared preferences from disk, discarding unsaved conflict edits and applying live.
     pub fn reload_client_preferences(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.prefs_ui.path.clone() else {
+        let Some(target) = self.prefs_ui.target.clone() else {
             return;
         };
-        let legacy = self.prefs_ui.legacy_path.clone();
+        self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
         self.prefs_ui.last_poll = Instant::now();
-        match barod::preferences::load_client_preferences_at(&path, legacy.as_deref()) {
+        match barod::preferences::load_client_preferences_for(&target) {
             Ok(latest) => {
                 self.prefs_ui.saved_client = Some(latest);
-                self.prefs_ui.conflict = false;
-                self.prefs_ui.save_failed = false;
-                self.prefs_ui.error = None;
-                self.prefs_ui.cli_theme_override = false;
-                self.prefs_ui.cli_density_override = false;
+                self.prefs_ui.sync_state = PrefsSyncState::Synced;
+                self.prefs_ui.cli_overrides.clear_all();
                 self.prefs_ui.notice = Some(String::from("Reloaded preferences from disk."));
                 self.apply_personalization(Personalization::from(latest));
             }
             Err(err) => {
+                let had_unsaved = matches!(
+                    self.prefs_ui.sync_state,
+                    PrefsSyncState::Conflict(_)
+                        | PrefsSyncState::WriteFailed(_)
+                        | PrefsSyncState::ReadError {
+                            has_unsaved_edits: true,
+                            ..
+                        }
+                );
                 self.prefs_ui.saved_client = None;
-                self.prefs_ui.conflict = false;
-                self.prefs_ui.save_failed = true;
+                self.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                    message: err.to_string(),
+                    has_unsaved_edits: had_unsaved,
+                };
                 self.prefs_ui.notice = None;
-                self.prefs_ui.error = Some(err.to_string());
             }
         }
         cx.notify();
     }
 
-    /// Saves the preserved in-memory GUI edits over the latest on-disk preferences after a conflict.
+    /// Saves the preserved in-memory GUI edits over the latest on-disk preferences after a
+    /// conflict or retries after a transient write failure.
     pub fn save_over_client_preferences_conflict(&mut self, cx: &mut Context<Self>) {
         self.prefs_ui.notice = None;
-        self.save_preferences();
-        if !self.prefs_ui.save_failed {
+        self.save_preferences(true);
+        if self.prefs_ui.sync_state == PrefsSyncState::Synced {
             self.prefs_ui.notice = Some(String::from("Saved your edits to preferences.json."));
         }
         cx.notify();
@@ -6114,90 +6170,93 @@ impl BaroGuiView {
         }
         if action == GuiAction::ToggleDensity {
             self.prefs_ui.prefs.density = self.state.density;
-            self.prefs_ui.cli_density_override = false;
+            self.prefs_ui.cli_overrides.density = false;
         } else if self.state.custom_tokens.is_none() {
             self.prefs_ui.prefs.choose_theme(self.state.theme_mode);
-            self.prefs_ui.cli_theme_override = false;
+            self.prefs_ui
+                .cli_overrides
+                .clear_for_theme_choice(self.state.theme_mode);
         }
         self.prefs_ui.notice = None;
-        self.save_preferences();
+        self.save_preferences(false);
     }
 
     fn client_prefs_for_save(&self, expected: ClientPreferences) -> ClientPreferences {
-        let mut updated = self.prefs_ui.prefs.apply_to_client_preferences(expected);
-        if self.prefs_ui.cli_theme_override {
-            updated.appearance = expected.appearance;
-            updated.light_theme = expected.light_theme;
-            updated.dark_theme = expected.dark_theme;
-        }
-        if self.prefs_ui.cli_density_override {
-            updated.window_density = expected.window_density;
-        }
-        updated
+        let updated = self.prefs_ui.prefs.apply_to_client_preferences(expected);
+        self.prefs_ui.cli_overrides.mask_for_save(updated, expected)
     }
 
-    fn save_preferences(&mut self) {
-        let Some(path) = self.prefs_ui.path.clone() else {
-            self.prefs_ui.save_failed = false;
+    fn save_preferences(&mut self, explicit_resolution: bool) {
+        let Some(target) = self.prefs_ui.target.clone() else {
+            self.prefs_ui.sync_state = PrefsSyncState::Synced;
             return;
         };
-        let legacy = self.prefs_ui.legacy_path.clone();
-        let Some(expected) = self.prefs_ui.saved_client else {
-            self.prefs_ui.save_failed = true;
-            self.prefs_ui.conflict = false;
-            if self.prefs_ui.error.is_none() {
-                self.prefs_ui.error = Some(String::from(
-                    "Preferences file is unreadable. Repair or move it aside, then Reload.",
-                ));
+        if !explicit_resolution {
+            match &mut self.prefs_ui.sync_state {
+                PrefsSyncState::Synced => {}
+                PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_) => return,
+                PrefsSyncState::ReadError {
+                    has_unsaved_edits, ..
+                } => {
+                    *has_unsaved_edits = true;
+                    return;
+                }
             }
+        }
+        let Some(expected) = self.prefs_ui.saved_client else {
+            let message = self.preferences_error().map_or_else(
+                || {
+                    String::from(
+                        "Preferences file is unreadable. Repair or move it aside, then Reload.",
+                    )
+                },
+                str::to_owned,
+            );
+            self.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                message,
+                has_unsaved_edits: true,
+            };
             return;
         };
         let updated = self.client_prefs_for_save(expected);
-        match barod::preferences::save_client_preferences_at(
-            &path,
-            legacy.as_deref(),
-            &expected,
-            &updated,
-        ) {
+        self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
+        match barod::preferences::save_client_preferences_for(&target, &expected, &updated) {
             Ok(saved) => {
                 self.prefs_ui.saved_client = Some(saved);
-                self.prefs_ui.save_failed = false;
-                self.prefs_ui.conflict = false;
-                self.prefs_ui.error = None;
+                self.prefs_ui.sync_state = PrefsSyncState::Synced;
                 self.prefs_ui.last_poll = Instant::now();
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                self.prefs_ui.save_failed = true;
-                self.prefs_ui.conflict = true;
                 self.prefs_ui.notice = None;
-                match barod::preferences::load_client_preferences_at(&path, legacy.as_deref()) {
+                match barod::preferences::load_client_preferences_for(&target) {
                     Ok(latest) => {
                         self.prefs_ui.saved_client = Some(latest);
-                        self.prefs_ui.error = Some(String::from(
+                        self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
                             "Preferences changed in another client. Your current edits are kept — save over disk or reload.",
                         ));
                     }
                     Err(reload_err) => {
                         self.prefs_ui.saved_client = None;
-                        self.prefs_ui.conflict = false;
-                        self.prefs_ui.error = Some(reload_err.to_string());
+                        self.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                            message: reload_err.to_string(),
+                            has_unsaved_edits: true,
+                        };
                     }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                 self.prefs_ui.saved_client = None;
-                self.prefs_ui.save_failed = true;
-                self.prefs_ui.conflict = false;
                 self.prefs_ui.notice = None;
-                self.prefs_ui.error = Some(format!(
-                    "Couldn't save preferences: {err}. Changes apply only to this session."
-                ));
+                self.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                    message: format!(
+                        "Couldn't save preferences: {err}. Changes apply only to this session."
+                    ),
+                    has_unsaved_edits: true,
+                };
             }
             Err(err) => {
-                self.prefs_ui.save_failed = true;
-                self.prefs_ui.conflict = false;
                 self.prefs_ui.notice = None;
-                self.prefs_ui.error = Some(format!(
+                self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(format!(
                     "Couldn't save preferences: {err}. Changes apply only to this session."
                 ));
             }
@@ -6442,60 +6501,76 @@ impl BaroGuiView {
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if let Some(error) = &self.prefs_ui.error {
-            let color = if self.prefs_ui.conflict {
-                pal.status_color(HealthState::Pressured)
-            } else {
-                pal.status_color(HealthState::Stalled)
-            };
-            let mut actions = div().flex().flex_row().items_center().gap_2();
-            if self.prefs_ui.conflict && self.prefs_ui.saved_client.is_some() {
-                actions = actions.child(toolbar_btn(
-                    "prefs-save-over-btn",
-                    "Save over disk",
-                    true,
-                    pal,
-                    chrome.control_radius_px,
-                    cx.listener(|this, _, _, cx| {
-                        this.save_over_client_preferences_conflict(cx);
-                    }),
-                ));
+        let (error, color, primary_action) = match &self.prefs_ui.sync_state {
+            PrefsSyncState::Synced => {
+                return self.prefs_ui.notice.as_ref().map(|notice| {
+                    div()
+                        .mb_3()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(pal.border_hairline)
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child(notice.clone())
+                });
             }
-            if self.prefs_ui.path.is_some() {
-                actions = actions.child(toolbar_btn(
-                    "prefs-reload-btn",
-                    "Reload",
-                    false,
-                    pal,
-                    chrome.control_radius_px,
-                    cx.listener(|this, _, _, cx| {
-                        this.reload_client_preferences(cx);
-                    }),
-                ));
+            PrefsSyncState::Conflict(error) => (
+                error,
+                pal.status_color(HealthState::Pressured),
+                self.prefs_ui
+                    .saved_client
+                    .is_some()
+                    .then_some(("prefs-save-over-btn", "Save over disk")),
+            ),
+            PrefsSyncState::WriteFailed(error) => (
+                error,
+                pal.status_color(HealthState::Stalled),
+                self.prefs_ui
+                    .saved_client
+                    .is_some()
+                    .then_some(("prefs-retry-save-btn", "Retry save")),
+            ),
+            PrefsSyncState::ReadError { message, .. } => {
+                (message, pal.status_color(HealthState::Stalled), None)
             }
-            return Some(
-                div()
-                    .mb_3()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(pal.border_hairline)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().text_color(color).child(error.clone()))
-                    .child(actions),
-            );
+        };
+        let mut actions = div().flex().flex_row().items_center().gap_2();
+        if let Some((selector, label)) = primary_action {
+            actions = actions.child(toolbar_btn(
+                selector,
+                label,
+                true,
+                pal,
+                chrome.control_radius_px,
+                cx.listener(|this, _, _, cx| {
+                    this.save_over_client_preferences_conflict(cx);
+                }),
+            ));
         }
-        self.prefs_ui.notice.as_ref().map(|notice| {
+        if self.prefs_ui.target.is_some() {
+            actions = actions.child(toolbar_btn(
+                "prefs-reload-btn",
+                "Reload",
+                false,
+                pal,
+                chrome.control_radius_px,
+                cx.listener(|this, _, _, cx| {
+                    this.reload_client_preferences(cx);
+                }),
+            ));
+        }
+        Some(
             div()
                 .mb_3()
                 .pt_2()
                 .border_t_1()
                 .border_color(pal.border_hairline)
-                .text_xs()
-                .text_color(pal.text_secondary)
-                .child(notice.clone())
-        })
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xs().text_color(color).child(error.clone()))
+                .child(actions),
+        )
     }
 
     fn prefs_motion_rows(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Vec<Div> {

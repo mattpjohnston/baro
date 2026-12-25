@@ -80,18 +80,147 @@ impl From<ClientPreferences> for Personalization {
     }
 }
 
+/// Per-field one-run CLI overrides (`--theme`, `--density`) that stay active for this launch
+/// without being written back to `preferences.json` unless the user edits that specific field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+// REASON(2026-12-25): Four orthogonal flags correspond 1:1 to the fields modifiable by `--theme` and `--density`.
+#[allow(clippy::struct_excessive_bools)]
+pub struct CliPreferenceOverrides {
+    pub appearance: bool,
+    pub light_theme: bool,
+    pub dark_theme: bool,
+    pub density: bool,
+}
+
+impl CliPreferenceOverrides {
+    /// Marks only the fields altered by a `--theme` launch flag.
+    #[must_use]
+    pub const fn for_theme(mode: GuiThemeMode) -> Self {
+        match mode {
+            GuiThemeMode::Native => Self {
+                appearance: true,
+                light_theme: true,
+                dark_theme: true,
+                density: false,
+            },
+            GuiThemeMode::Daylight => Self {
+                appearance: true,
+                light_theme: true,
+                dark_theme: false,
+                density: false,
+            },
+            GuiThemeMode::Dark => Self {
+                appearance: true,
+                light_theme: false,
+                dark_theme: true,
+                density: false,
+            },
+        }
+    }
+
+    /// Marks the density field altered by `--density`.
+    #[must_use]
+    pub const fn with_density(mut self, density: bool) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// Clears all one-run overrides (for example, on explicit Reload or Reset defaults).
+    pub const fn clear_all(&mut self) {
+        self.appearance = false;
+        self.light_theme = false;
+        self.dark_theme = false;
+        self.density = false;
+    }
+
+    /// Clears only the fields that actually changed between `before` and `after`.
+    pub fn clear_changed(&mut self, before: Personalization, after: Personalization) {
+        if after.appearance != before.appearance {
+            self.appearance = false;
+        }
+        if after.light_theme != before.light_theme {
+            self.light_theme = false;
+        }
+        if after.dark_theme != before.dark_theme {
+            self.dark_theme = false;
+        }
+        if after.density != before.density {
+            self.density = false;
+        }
+    }
+
+    /// Clears only the theme fields set when the user explicitly selects `mode` via shortcut.
+    pub const fn clear_for_theme_choice(&mut self, mode: GuiThemeMode) {
+        match mode {
+            GuiThemeMode::Native => {
+                self.appearance = false;
+                self.light_theme = false;
+                self.dark_theme = false;
+            }
+            GuiThemeMode::Daylight => {
+                self.appearance = false;
+                self.light_theme = false;
+            }
+            GuiThemeMode::Dark => {
+                self.appearance = false;
+                self.dark_theme = false;
+            }
+        }
+    }
+
+    /// Re-applies active one-run overrides from `current` onto an externally loaded [`Personalization`].
+    #[must_use]
+    pub const fn preserve_over_external(
+        self,
+        mut external: Personalization,
+        current: Personalization,
+    ) -> Personalization {
+        if self.appearance {
+            external.appearance = current.appearance;
+        }
+        if self.light_theme {
+            external.light_theme = current.light_theme;
+        }
+        if self.dark_theme {
+            external.dark_theme = current.dark_theme;
+        }
+        if self.density {
+            external.density = current.density;
+        }
+        external
+    }
+
+    /// Masks still-overridden one-run fields back to `expected` before persisting to disk.
+    #[must_use]
+    pub const fn mask_for_save(
+        self,
+        mut updated: ClientPreferences,
+        expected: ClientPreferences,
+    ) -> ClientPreferences {
+        if self.appearance {
+            updated.appearance = expected.appearance;
+        }
+        if self.light_theme {
+            updated.light_theme = expected.light_theme;
+        }
+        if self.dark_theme {
+            updated.dark_theme = expected.dark_theme;
+        }
+        if self.density {
+            updated.window_density = expected.window_density;
+        }
+        updated
+    }
+}
+
 /// Startup bundle passed from `baro-gui` launch into [`crate::view::BaroGuiView`].
 #[derive(Debug, Clone)]
-// REASON(2026-12-25): Startup flags model independent launch-time CLI overrides and OS reduced motion.
-#[allow(clippy::struct_excessive_bools)]
 pub struct ClientPreferencesInit {
     pub active: Personalization,
     pub saved: Option<ClientPreferences>,
-    pub path: Option<PathBuf>,
-    pub legacy_path: Option<PathBuf>,
+    pub target: Option<barod::preferences::ClientPreferencesTarget>,
     pub load_error: Option<String>,
-    pub cli_theme_override: bool,
-    pub cli_density_override: bool,
+    pub cli_overrides: CliPreferenceOverrides,
     pub reduce_motion: bool,
 }
 
@@ -189,12 +318,14 @@ impl Personalization {
         Some(barod::preferences::default_client_preferences_path())
     }
 
-    /// Strictly loads preferences from `path` (accepting JSON or legacy `key=value` when applicable).
+    /// Strictly loads preferences from `path` (accepting JSON or legacy `key=value` text).
     ///
     /// # Errors
     /// Returns an I/O or `InvalidData` error if the file exists and cannot be read or validated.
     pub fn try_load(path: &Path) -> std::io::Result<Self> {
-        barod::preferences::load_client_preferences_at(path, None).map(Self::from)
+        let target =
+            barod::preferences::ClientPreferencesTarget::legacy_override(path.to_path_buf());
+        barod::preferences::load_client_preferences_for(&target).map(Self::from)
     }
 
     /// Loads preferences, falling back to defaults when the file is missing or unreadable.
@@ -210,7 +341,9 @@ impl Personalization {
     /// Returns an error when the existing file is malformed or the directory/file cannot be written.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let updated = *self;
-        let _ = barod::preferences::edit_client_preferences_at(path, None, None, |prefs| {
+        let target =
+            barod::preferences::ClientPreferencesTarget::legacy_override(path.to_path_buf());
+        let _ = barod::preferences::edit_client_preferences_for(&target, None, |prefs| {
             *prefs = updated.apply_to_client_preferences(*prefs);
             Ok(())
         })?;

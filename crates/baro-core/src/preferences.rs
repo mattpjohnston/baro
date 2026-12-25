@@ -465,37 +465,123 @@ impl FromStr for TerminalColors {
     }
 }
 
-const fn default_schema_version() -> u32 {
-    CLIENT_PREFERENCES_SCHEMA_VERSION
+const RAW_CLIENT_PREFERENCES_FIELDS: &[&str] = &[
+    "version",
+    "appearance",
+    "light_theme",
+    "dark_theme",
+    "motion",
+    "cursor_trail",
+    "cursor_effect",
+    "glass",
+    "window_density",
+    "terminal_colors",
+];
+
+fn set_once<'de, A, T>(
+    slot: &mut Option<T>,
+    field: &'static str,
+    map: &mut A,
+) -> Result<(), A::Error>
+where
+    A: serde::de::MapAccess<'de>,
+    T: Deserialize<'de>,
+{
+    if slot.is_some() {
+        return Err(serde::de::Error::duplicate_field(field));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct RawClientPreferences {
-    #[serde(default = "default_schema_version")]
     version: u32,
-    #[serde(default)]
     appearance: AppearanceChoice,
-    #[serde(default)]
     light_theme: LightTheme,
-    #[serde(default)]
     dark_theme: DarkTheme,
-    #[serde(default)]
     motion: MotionStyle,
-    #[serde(default = "default_true")]
     cursor_trail: bool,
-    #[serde(default)]
     cursor_effect: CursorEffect,
-    #[serde(default = "default_true")]
     glass: bool,
-    #[serde(default)]
     window_density: WindowDensity,
-    #[serde(default)]
     terminal_colors: TerminalColors,
+}
+
+impl<'de> Deserialize<'de> for RawClientPreferences {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawClientPreferences;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a client preferences JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut version = None;
+                let mut appearance = None;
+                let mut light_theme = None;
+                let mut dark_theme = None;
+                let mut motion = None;
+                let mut cursor_trail = None;
+                let mut cursor_effect = None;
+                let mut glass = None;
+                let mut window_density = None;
+                let mut terminal_colors = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "version" => set_once(&mut version, "version", &mut map)?,
+                        "appearance" => set_once(&mut appearance, "appearance", &mut map)?,
+                        "light_theme" => set_once(&mut light_theme, "light_theme", &mut map)?,
+                        "dark_theme" => set_once(&mut dark_theme, "dark_theme", &mut map)?,
+                        "motion" => set_once(&mut motion, "motion", &mut map)?,
+                        "cursor_trail" => set_once(&mut cursor_trail, "cursor_trail", &mut map)?,
+                        "cursor_effect" => {
+                            set_once(&mut cursor_effect, "cursor_effect", &mut map)?;
+                        }
+                        "glass" => set_once(&mut glass, "glass", &mut map)?,
+                        "window_density" => {
+                            set_once(&mut window_density, "window_density", &mut map)?;
+                        }
+                        "terminal_colors" => {
+                            set_once(&mut terminal_colors, "terminal_colors", &mut map)?;
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                RAW_CLIENT_PREFERENCES_FIELDS,
+                            ));
+                        }
+                    }
+                }
+
+                let defaults = ClientPreferences::default();
+                Ok(RawClientPreferences {
+                    version: version.unwrap_or(CLIENT_PREFERENCES_SCHEMA_VERSION),
+                    appearance: appearance.unwrap_or(defaults.appearance),
+                    light_theme: light_theme.unwrap_or(defaults.light_theme),
+                    dark_theme: dark_theme.unwrap_or(defaults.dark_theme),
+                    motion: motion.unwrap_or(defaults.motion),
+                    cursor_trail: cursor_trail.unwrap_or(defaults.cursor_trail),
+                    cursor_effect: cursor_effect.unwrap_or(defaults.cursor_effect),
+                    glass: glass.unwrap_or(defaults.glass),
+                    window_density: window_density.unwrap_or(defaults.window_density),
+                    terminal_colors: terminal_colors.unwrap_or(defaults.terminal_colors),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// Shared client presentation preferences persisted in `<config_dir>/preferences.json`.
@@ -578,19 +664,10 @@ impl ClientPreferences {
     /// Parses strict canonical JSON into validated [`ClientPreferences`].
     ///
     /// # Errors
-    /// Returns [`PreferencesError`] on syntax errors, non-object JSON roots, unknown fields,
-    /// invalid enum values, or unsupported schema versions.
+    /// Returns [`PreferencesError`] on syntax errors, non-object JSON roots, duplicate keys,
+    /// unknown fields, invalid enum values, or unsupported schema versions.
     pub fn from_json_str(raw: &str) -> Result<Self, PreferencesError> {
-        let value: serde_json::Value =
-            serde_json::from_str(raw).map_err(|err| PreferencesError::new(err.to_string()))?;
-        if !value.is_object() {
-            return Err(PreferencesError::new(
-                "preferences JSON root must be an object",
-            ));
-        }
-        let parsed: RawClientPreferences =
-            serde_json::from_value(value).map_err(|err| PreferencesError::new(err.to_string()))?;
-        Self::try_from(parsed)
+        serde_json::from_str(raw).map_err(|err| PreferencesError::new(err.to_string()))
     }
 
     /// Serializes [`ClientPreferences`] to pretty JSON.

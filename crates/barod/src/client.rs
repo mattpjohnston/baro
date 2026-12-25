@@ -896,7 +896,44 @@ pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
     load_config(path)
 }
 
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub(crate) fn reject_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "{}: refusing to access symbolic link; replace it with a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("{}: {err}", path.display()),
+        )),
+    }
+}
+
 pub(crate) fn load_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    let Some(meta) = reject_symlink(path)? else {
+        return Ok(T::default());
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: config path must be a regular file", path.display()),
+        ));
+    }
     match fs::read(path) {
         Ok(json) => serde_json::from_slice(&json).map_err(|e| {
             io::Error::new(
@@ -921,22 +958,50 @@ pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()
 }
 
 pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
-    if let Some(parent) = path.parent()
+    let _ = reject_symlink(path)?;
+    let lock_path = append_path_suffix(path, &format!(".{extension}"));
+    let _ = reject_symlink(&lock_path)?;
+    if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension(extension))?;
+    let mut opts = fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path)?;
+    if !lock.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: lock path must be a regular file", lock_path.display()),
+        ));
+    }
     lock.lock()?;
     Ok(lock)
 }
 
 pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let existing_meta = reject_symlink(path)?;
+    if existing_meta
+        .as_ref()
+        .is_some_and(|meta| !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: refusing to replace non-regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing_meta
+            .as_ref()
+            .map_or(0o600, |meta| meta.permissions().mode() & 0o777)
+    };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -945,15 +1010,27 @@ pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Res
     let json = serde_json::to_string_pretty(value)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
     let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = writeln!(file, "{json}").and_then(|()| file.sync_all());
+    let tmp = append_path_suffix(path, &format!(".{}.{}.tmp", std::process::id(), seq));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    let write_result = writeln!(file, "{json}").and_then(|()| file.sync_all());
+    #[cfg(unix)]
+    let write_result = write_result.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(target_mode))
+    });
     drop(file);
-    if let Err(err) = result {
+    if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = reject_symlink(path).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }

@@ -269,7 +269,8 @@ fn client_preferences_preserves_malformed_files_and_supports_legacy_custom_path(
 {
     use baro_core::preferences::{AppearanceChoice, ClientPreferences, CursorEffect, MotionStyle};
     use barod::preferences::{
-        edit_client_preferences_at, load_client_preferences_at, save_client_preferences_at,
+        ClientPreferencesTarget, edit_client_preferences_at, load_client_preferences_at,
+        load_client_preferences_for, save_client_preferences_at, save_client_preferences_for,
     };
 
     let dir = std::env::temp_dir().join(format!("baro-client-prefs-2-{}", std::process::id()));
@@ -321,17 +322,16 @@ fn client_preferences_preserves_malformed_files_and_supports_legacy_custom_path(
         assert_eq!(fs::read_to_string(&prefs_path)?, broken);
     }
 
-    let custom_path = dir.join("custom-gui-prefs");
+    let custom_target = ClientPreferencesTarget::legacy_override(dir.join("custom-gui-prefs.json"));
     fs::write(
-        &custom_path,
+        &custom_target.path,
         "motion=Off\ncursor_trail=true\ncursor_effect=Ripple\n",
     )?;
-    let loaded_custom = load_client_preferences_at(&custom_path, None)?;
+    let loaded_custom = load_client_preferences_for(&custom_target)?;
     assert_eq!(loaded_custom.motion, MotionStyle::Off);
     assert_eq!(loaded_custom.cursor_effect, CursorEffect::Ripple);
-    let saved_custom = save_client_preferences_at(
-        &custom_path,
-        None,
+    let saved_custom = save_client_preferences_for(
+        &custom_target,
         &loaded_custom,
         &ClientPreferences {
             appearance: AppearanceChoice::Dark,
@@ -339,10 +339,7 @@ fn client_preferences_preserves_malformed_files_and_supports_legacy_custom_path(
         },
     )?;
     assert_eq!(saved_custom.appearance, AppearanceChoice::Dark);
-    assert_eq!(
-        load_client_preferences_at(&custom_path, None)?,
-        saved_custom
-    );
+    assert_eq!(load_client_preferences_for(&custom_target)?, saved_custom);
 
     let dir_target = dir.join("dir-target");
     fs::create_dir(&dir_target)?;
@@ -351,10 +348,160 @@ fn client_preferences_preserves_malformed_files_and_supports_legacy_custom_path(
 }
 
 #[test]
-// REASON(2026-12-25): Default preference path env overrides (`XDG_CONFIG_HOME` / `BARO_GUI_PREFS_PATH`) are process-wide.
+fn client_preferences_handles_lock_suffix_paths_without_aliasing() -> io::Result<()> {
+    use baro_core::preferences::{AppearanceChoice, ClientPreferences, MotionStyle};
+    use barod::preferences::{
+        edit_client_preferences_at, load_client_preferences_at, save_client_preferences_at,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-client-prefs-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let _guard = Sandbox(dir.clone());
+
+    let path = dir.join("custom.lock");
+    let first = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        ..ClientPreferences::default()
+    };
+    let saved = save_client_preferences_at(&path, None, &ClientPreferences::default(), &first)?;
+    assert_eq!(saved, first);
+    assert_eq!(load_client_preferences_at(&path, None)?, first);
+    assert!(
+        dir.join("custom.lock.lock").is_file(),
+        "writer lock must append .lock instead of replacing the .lock extension"
+    );
+
+    let edited = edit_client_preferences_at(&path, None, Some(&first), |prefs| {
+        prefs.motion = MotionStyle::Off;
+        Ok(())
+    })?;
+    assert_eq!(edited.appearance, AppearanceChoice::Dark);
+    assert_eq!(edited.motion, MotionStyle::Off);
+    assert_eq!(load_client_preferences_at(&path, None)?, edited);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn client_preferences_rejects_symlinks_and_preserves_restrictive_unix_permissions() -> io::Result<()>
+{
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use baro_core::preferences::{AppearanceChoice, ClientPreferences, MotionStyle};
+    use barod::preferences::{
+        edit_client_preferences_at, load_client_preferences_at, save_client_preferences_at,
+    };
+
+    let dir = std::env::temp_dir().join(format!("baro-client-prefs-unix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let _guard = Sandbox(dir.clone());
+
+    // Newly created preferences.json uses owner-only 0o600 permissions, and atomic replacement
+    // preserves 0o600 rather than broadening to 0o644 under umask 022.
+    let prefs_path = dir.join("preferences.json");
+    let first = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        ..ClientPreferences::default()
+    };
+    save_client_preferences_at(&prefs_path, None, &ClientPreferences::default(), &first)?;
+    let created_mode = fs::symlink_metadata(&prefs_path)?.permissions().mode() & 0o777;
+    assert_eq!(created_mode, 0o600, "new preferences.json must be 0o600");
+
+    fs::set_permissions(&prefs_path, fs::Permissions::from_mode(0o600))?;
+    let second = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..first
+    };
+    save_client_preferences_at(&prefs_path, None, &first, &second)?;
+    let replaced_mode = fs::symlink_metadata(&prefs_path)?.permissions().mode() & 0o777;
+    assert_eq!(
+        replaced_mode, 0o600,
+        "atomic save must preserve 0o600 permissions on replacement"
+    );
+
+    // Live symlink: rejected on load, save, and edit without following or replacing it.
+    let target_bytes = fs::read(&prefs_path)?;
+    let live_link = dir.join("live-link.json");
+    symlink(&prefs_path, &live_link)?;
+    assert_eq!(
+        load_client_preferences_at(&live_link, None)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        save_client_preferences_at(&live_link, None, &second, &first)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        edit_client_preferences_at(&live_link, None, None, |p| {
+            p.motion = MotionStyle::Snappy;
+            Ok(())
+        })
+        .err()
+        .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    assert!(
+        fs::symlink_metadata(&live_link)?.file_type().is_symlink(),
+        "live symlink must not be replaced"
+    );
+    assert!(
+        !dir.join("live-link.json.lock").exists(),
+        "symlink rejection must happen before creating lock files"
+    );
+    assert_eq!(fs::read(&prefs_path)?, target_bytes);
+
+    // Dangling symlink: rejected as InvalidData (never treated as missing/defaults or replaced).
+    let legacy_path = dir.join("gui-preferences");
+    fs::write(&legacy_path, "motion=Natural\n")?;
+    let dangling_link = dir.join("dangling.json");
+    symlink(dir.join("does-not-exist.json"), &dangling_link)?;
+    assert_eq!(
+        load_client_preferences_at(&dangling_link, Some(&legacy_path))
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        save_client_preferences_at(&dangling_link, Some(&legacy_path), &first, &second)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_link)?
+            .file_type()
+            .is_symlink(),
+        "dangling symlink must remain intact"
+    );
+
+    // Symlink at legacy_fallback is also rejected when primary does not exist.
+    let missing_primary = dir.join("missing-primary.json");
+    let legacy_link = dir.join("legacy-link");
+    symlink(&legacy_path, &legacy_link)?;
+    assert_eq!(
+        load_client_preferences_at(&missing_primary, Some(&legacy_link))
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidData)
+    );
+    Ok(())
+}
+
+#[test]
+// REASON(2026-12-25): Default preference path env overrides (`XDG_CONFIG_HOME` / `BARO_GUI_PREFS_PATH` / `BARO_PREFS_PATH`) are process-wide.
 #[expect(clippy::disallowed_types)]
 fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Result<()> {
-    use barod::preferences::{default_client_preferences_path, legacy_gui_preferences_path};
+    use baro_core::preferences::{CursorEffect, MotionStyle};
+    use barod::preferences::{
+        default_client_preferences_path, default_client_preferences_target,
+        legacy_gui_preferences_path, load_client_preferences,
+    };
 
     if let Some(mode) = std::env::var_os("BARO_CLIENT_PREFS_ENV_TEST") {
         let mode = mode.to_string_lossy();
@@ -363,6 +510,13 @@ fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Re
                 .ok_or_else(|| io::Error::other("missing test root"))?,
         );
         if mode == "default" {
+            let target = default_client_preferences_target();
+            assert_eq!(target.path, expected_root.join("baro/preferences.json"));
+            assert_eq!(
+                target.legacy_fallback,
+                Some(expected_root.join("baro/gui-preferences"))
+            );
+            assert!(!target.allow_legacy_primary);
             assert_eq!(
                 default_client_preferences_path(),
                 expected_root.join("baro/preferences.json")
@@ -371,12 +525,26 @@ fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Re
                 legacy_gui_preferences_path(),
                 Some(expected_root.join("baro/gui-preferences"))
             );
-        } else if mode == "gui_override" {
-            assert_eq!(
-                default_client_preferences_path(),
-                expected_root.join("override-prefs")
+        } else if mode == "gui_override_json" {
+            let target = default_client_preferences_target();
+            assert_eq!(target.path, expected_root.join("override-legacy.json"));
+            assert_eq!(target.legacy_fallback, None);
+            assert!(
+                target.allow_legacy_primary,
+                "BARO_GUI_PREFS_PATH must allow legacy key=value text even when ending in .json"
             );
-            assert_eq!(legacy_gui_preferences_path(), None);
+            let loaded = load_client_preferences()?;
+            assert_eq!(loaded.motion, MotionStyle::Off);
+            assert_eq!(loaded.cursor_effect, CursorEffect::Ripple);
+        } else if mode == "prefs_override_strict" {
+            let target = default_client_preferences_target();
+            assert_eq!(target.path, expected_root.join("strict-prefs"));
+            assert_eq!(target.legacy_fallback, None);
+            assert!(!target.allow_legacy_primary);
+            assert_eq!(
+                load_client_preferences().err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidData)
+            );
         }
         return Ok(());
     }
@@ -385,6 +553,11 @@ fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Re
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let _guard = Sandbox(dir.clone());
+
+    let legacy_json_override = dir.join("override-legacy.json");
+    fs::write(&legacy_json_override, "motion=Off\ncursor_effect=Ripple\n")?;
+    let strict_override = dir.join("strict-prefs");
+    fs::write(&strict_override, "motion=Off\n")?;
 
     let default_out = std::process::Command::new(std::env::current_exe()?)
         .args([
@@ -399,17 +572,33 @@ fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Re
         .output()?;
     assert!(default_out.status.success(), "{default_out:?}");
 
-    let override_out = std::process::Command::new(std::env::current_exe()?)
+    let gui_override_out = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
             "client_preferences_env_path_resolution_honors_baro_gui_prefs_path",
         ])
-        .env("BARO_CLIENT_PREFS_ENV_TEST", "gui_override")
+        .env("BARO_CLIENT_PREFS_ENV_TEST", "gui_override_json")
         .env("BARO_CLIENT_PREFS_TEST_ROOT", &dir)
         .env("XDG_CONFIG_HOME", &dir)
         .env_remove("BARO_PREFS_PATH")
-        .env("BARO_GUI_PREFS_PATH", dir.join("override-prefs"))
+        .env("BARO_GUI_PREFS_PATH", &legacy_json_override)
         .output()?;
-    assert!(override_out.status.success(), "{override_out:?}");
+    assert!(gui_override_out.status.success(), "{gui_override_out:?}");
+
+    let strict_override_out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "client_preferences_env_path_resolution_honors_baro_gui_prefs_path",
+        ])
+        .env("BARO_CLIENT_PREFS_ENV_TEST", "prefs_override_strict")
+        .env("BARO_CLIENT_PREFS_TEST_ROOT", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("BARO_PREFS_PATH", &strict_override)
+        .env_remove("BARO_GUI_PREFS_PATH")
+        .output()?;
+    assert!(
+        strict_override_out.status.success(),
+        "{strict_override_out:?}"
+    );
     Ok(())
 }
