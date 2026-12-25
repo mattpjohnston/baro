@@ -1043,6 +1043,17 @@ impl GuiState {
         self.inspector_open || self.pinned_time.is_some()
     }
 
+    const fn committed_lens(&self) -> usize {
+        match self.panel {
+            Some(Panel::Lenses { original, .. }) => original,
+            _ => self.lens,
+        }
+    }
+
+    const fn is_previewing_lens(&self) -> bool {
+        matches!(self.panel, Some(Panel::Lenses { original, .. }) if original != self.lens)
+    }
+
     /// Resolved lens held during active inspection when `Auto` is selected, or `None`.
     #[must_use]
     pub fn active_auto_hold(&self) -> Option<usize> {
@@ -1051,26 +1062,34 @@ impl GuiState {
             .flatten()
     }
 
+    fn committed_auto_hold(&self) -> Option<usize> {
+        (self.is_inspecting() && self.lenses.label(self.committed_lens()) == Lens::Auto.label())
+            .then_some(self.held_auto_lens)
+            .flatten()
+    }
+
     pub(super) fn sync_auto_hold(&mut self) {
-        if self.lenses.label(self.lens) != Lens::Auto.label() {
+        let committed = self.committed_lens();
+        if self.lenses.label(committed) != Lens::Auto.label() {
             self.held_auto_lens = None;
         } else if !self.is_inspecting() || self.held_auto_lens.is_none() {
-            self.held_auto_lens = Some(self.lenses.resolved_live(self.lens, &self.history));
+            self.held_auto_lens = Some(self.lenses.resolved_live(committed, &self.history));
         }
     }
 
     fn reproject_live_workloads(&mut self) {
+        let committed = self.committed_lens();
         if let Some(snap) = self.history.latest()
             && self.last_stabilized_ts == Some(snap.timestamp_ms)
         {
             let ev = self
                 .lenses
-                .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
-                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+                .evaluate_live_with_hold(committed, &self.history, self.committed_auto_hold())
+                .unwrap_or_else(|| self.lenses.evaluate(committed, snap));
             self.live_workloads =
                 self.stabilizer
                     .reproject(ev.groups(snap), ev.pressure_context, ev.sort);
-            if !self.is_scrubbed() {
+            if !self.is_scrubbed() && !self.is_previewing_lens() {
                 self.cached_workloads.clone_from(&self.live_workloads);
             }
         }
@@ -1085,7 +1104,7 @@ impl GuiState {
     }
 
     fn active_evaluation(&self) -> Option<EvaluatedView> {
-        if self.is_scrubbed() {
+        if self.is_scrubbed() || self.is_previewing_lens() {
             self.active_snapshot()
                 .map(|snap| self.lenses.evaluate(self.lens, snap))
         } else {
@@ -1435,15 +1454,25 @@ impl GuiState {
         if self.lens == lens || self.lenses.visible().nth(lens).is_none() {
             return;
         }
+        if matches!(self.panel, Some(Panel::Lenses { .. })) {
+            self.lens = lens;
+            let scrubbed = self.is_scrubbed();
+            self.recompute_workloads(scrubbed);
+            return;
+        }
         self.undo_lens = Some(self.lens);
         self.lens = lens;
+        self.commit_live_lens(lens);
+        let scrubbed = self.is_scrubbed();
+        self.recompute_workloads(scrubbed);
+    }
+
+    pub(super) fn commit_live_lens(&mut self, lens: usize) {
         if let Some(peer) = self.peers.get_mut(self.active_host) {
             peer.chosen_lens = lens;
         }
         self.sync_auto_hold();
         self.reproject_live_workloads();
-        let scrubbed = self.is_scrubbed();
-        self.recompute_workloads(scrubbed);
     }
 
     /// Toggles playback pause at the current frame or returns to live tracking.
@@ -1615,18 +1644,17 @@ impl GuiState {
             let visible = self.visible_workloads();
             let visible_ids: Vec<&str> = visible.iter_all().map(|w| w.group.id.as_str()).collect();
             if visible_ids.is_empty() {
-                None
-            } else {
-                let len = visible_ids.len();
-                let next = self
-                    .selected_workload_id
-                    .as_deref()
-                    .and_then(|id| visible_ids.iter().position(|&vid| vid == id))
-                    .map_or(0, |cur| {
-                        cur.saturating_add_signed(delta).min(len.saturating_sub(1))
-                    });
-                visible_ids.get(next).map(|&id| id.to_owned())
+                return;
             }
+            let len = visible_ids.len();
+            let next = self
+                .selected_workload_id
+                .as_deref()
+                .and_then(|id| visible_ids.iter().position(|&vid| vid == id))
+                .map_or(0, |cur| {
+                    cur.saturating_add_signed(delta).min(len.saturating_sub(1))
+                });
+            visible_ids.get(next).map(|&id| id.to_owned())
         };
         self.selected_workload_id = next_id;
     }
@@ -2013,7 +2041,7 @@ impl GuiState {
         self.active_index().and_then(|idx| self.history.get(idx))
     }
 
-    fn recompute_workloads(&mut self, scrubbed: bool) {
+    pub(super) fn recompute_workloads(&mut self, scrubbed: bool) {
         if scrubbed && let Some(snapshot) = self.active_snapshot() {
             if self
                 .ribbon_viewport
@@ -2026,7 +2054,7 @@ impl GuiState {
             // Once the cursor expires, new clicks address the remaining history.
             self.ribbon_viewport = None;
         }
-        let Some(snap) = self.active_snapshot() else {
+        let Some(snap_ts) = self.active_snapshot().map(|s| s.timestamp_ms) else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
             self.inspector_open = false;
@@ -2037,23 +2065,45 @@ impl GuiState {
             }
             return;
         };
-        let snap_ts = snap.timestamp_ms;
+        let committed_lens = self.committed_lens();
+        let previewing = self.is_previewing_lens();
 
-        if !scrubbed && self.last_stabilized_ts == Some(snap_ts) {
-            self.cached_workloads.clone_from(&self.live_workloads);
-        } else {
-            let ev = self
-                .active_evaluation()
-                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
-            let groups = ev.groups(snap);
-            if scrubbed {
+        if scrubbed {
+            if let Some(snap) = self.active_snapshot() {
+                let ev = self
+                    .active_evaluation()
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
                 self.cached_workloads =
-                    classify_historical_sorted(groups, ev.pressure_context, ev.sort);
-            } else {
-                self.live_workloads =
-                    self.stabilizer
-                        .update_sorted(groups, ev.pressure_context, ev.sort);
+                    classify_historical_sorted(ev.groups(snap), ev.pressure_context, ev.sort);
+            }
+        } else {
+            if self.last_stabilized_ts != Some(snap_ts)
+                && let Some(snap) = self.active_snapshot()
+            {
+                let live_ev = self
+                    .lenses
+                    .evaluate_live_with_hold(
+                        committed_lens,
+                        &self.history,
+                        self.committed_auto_hold(),
+                    )
+                    .unwrap_or_else(|| self.lenses.evaluate(committed_lens, snap));
+                let live_groups = live_ev.groups(snap);
+                self.live_workloads = self.stabilizer.update_sorted(
+                    live_groups,
+                    live_ev.pressure_context,
+                    live_ev.sort,
+                );
                 self.last_stabilized_ts = Some(snap_ts);
+            }
+            if previewing && let Some(snap) = self.active_snapshot() {
+                let preview_ev = self.lenses.evaluate(self.lens, snap);
+                self.cached_workloads = classify_historical_sorted(
+                    preview_ev.groups(snap),
+                    preview_ev.pressure_context,
+                    preview_ev.sort,
+                );
+            } else {
                 self.cached_workloads.clone_from(&self.live_workloads);
             }
         }

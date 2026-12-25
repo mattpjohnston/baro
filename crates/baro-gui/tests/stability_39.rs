@@ -27,13 +27,14 @@ type TestResult<T = ()> = Result<T, String>;
 
 const GUI_SIZES: [(f32, f32); 2] = [(1120.0, 510.0), (1120.0, 700.0)];
 
-const CHROME_SELECTORS: [&str; 12] = [
+const CHROME_SELECTORS: [&str; 13] = [
     "baro-toolbar",
     "toggle-rail-btn",
     "manage-btn",
     "open-palette-btn",
     "open-prefs-btn",
     "open-report-btn",
+    "baro-host-header",
     "baro-health-strip",
     "baro-action-pin",
     "baro-action-compare",
@@ -42,7 +43,8 @@ const CHROME_SELECTORS: [&str; 12] = [
     "baro-action-start",
 ];
 
-const RIBBON_SELECTORS: [&str; 4] = [
+const RIBBON_SELECTORS: [&str; 5] = [
+    "baro-ribbon-section",
     "baro-ribbon-label",
     "baro-ribbon-canvas",
     "jump-spike-btn",
@@ -272,6 +274,18 @@ fn verify_gui_lens_at_size(
     selectors.push("baro-workloads-header");
 
     let baseline = capture_bounds(&mut vcx, &selectors)?;
+    let host_hdr = vcx.debug_bounds("baro-host-header").ok_or("host header")?;
+    let wl_hdr = vcx
+        .debug_bounds("baro-workloads-header")
+        .ok_or("workloads header")?;
+    assert!(host_hdr.origin.y < wl_hdr.origin.y);
+    if expect_ribbon {
+        let ribbon_sec = vcx
+            .debug_bounds("baro-ribbon-section")
+            .ok_or("ribbon section")?;
+        assert!(host_hdr.origin.y < ribbon_sec.origin.y);
+        assert!(ribbon_sec.origin.y < wl_hdr.origin.y);
+    }
     for (step, sample) in frames.iter().skip(1).enumerate() {
         push_frame(&view, &mut vcx, sample.clone())?;
         assert_bounds_unchanged(
@@ -382,6 +396,25 @@ fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> T
     assert!(vcx.read_entity(&view, |v, _| v.state.inspector_open));
     assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
 
+    // Navigating an empty workload list must not clear selection or let the inspector adopt an
+    // unrelated workload when processes return.
+    let mut empty_snap = fixture_snapshot(201_500)?;
+    empty_snap.processes.clear();
+    push_frame(&view, &mut vcx, empty_snap)?;
+    vcx.simulate_keystrokes("j k");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.selected_workload_id.clone()),
+        Some(String::from("session:baro:Indexer"))
+    );
+    let mut unrelated = fixture_snapshot(201_800)?;
+    unrelated.processes.retain(|p| p.pid.get() == 3003);
+    push_frame(&view, &mut vcx, unrelated)?;
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.selected_workload_id.clone()),
+        Some(String::from("session:baro:Indexer"))
+    );
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
+
     // Workload reappears and overtakes Trainer on sustained CPU rise -> inspector restores Indexer.
     let mut f2 = fixture_snapshot(202_000)?;
     f2.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
@@ -447,6 +480,11 @@ fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_heigh
 
     let (view, mut vcx) =
         mount_gui(state, size(px(1120.0), px(510.0))).map_err(|err| format!("{err:?}"))?;
+    let row0_before = vcx
+        .debug_bounds("baro-workload-row-0")
+        .ok_or("row 0 before scroll")?
+        .origin
+        .y;
     vcx.update(|_, app| {
         view.update(app, |gui, cx| {
             let handle = gui.active_workspace_scroll_handle();
@@ -456,37 +494,119 @@ fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_heigh
     });
     vcx.refresh().map_err(|err| format!("{err:?}"))?;
     vcx.run_until_parked();
-    let scrolled_y = vcx.update(|_, app| {
-        view.update(app, |gui, _| {
-            gui.active_workspace_scroll_handle().offset().y
-        })
-    });
-    assert!(scrolled_y < px(0.0), "expected scroll at 1120x510");
+    let row0_scrolled = vcx
+        .debug_bounds("baro-workload-row-0")
+        .ok_or("row 0 after scroll")?
+        .origin
+        .y;
+    assert!(
+        row0_scrolled < row0_before,
+        "expected rendered workload row to move upward on scroll ({row0_scrolled:?} vs {row0_before:?})"
+    );
 
     push_frame(&view, &mut vcx, fixture_snapshot(204_000)?)?;
+    let row0_after_refresh = vcx
+        .debug_bounds("baro-workload-row-0")
+        .ok_or("row 0 after refresh")?
+        .origin
+        .y;
+    assert_eq!(row0_after_refresh, row0_scrolled);
+
     vcx.simulate_keystrokes("h");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.state.active_host_index()),
         1
     );
-    let peer_y = vcx.update(|_, app| {
-        view.update(app, |gui, _| {
-            gui.active_workspace_scroll_handle().offset().y
-        })
-    });
-    assert_eq!(peer_y, px(0.0));
+    let peer_row0_y = vcx
+        .debug_bounds("baro-workload-row-0")
+        .ok_or("peer row 0")?
+        .origin
+        .y;
+    assert_eq!(peer_row0_y, row0_before);
+
     vcx.simulate_keystrokes("h");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.state.active_host_index()),
         0
     );
-    let restored_y = vcx.update(|_, app| {
-        view.update(app, |gui, _| {
-            gui.active_workspace_scroll_handle().offset().y
-        })
-    });
-    assert_eq!(restored_y, scrolled_y);
+    let restored_row0_y = vcx
+        .debug_bounds("baro-workload-row-0")
+        .ok_or("restored row 0")?
+        .origin
+        .y;
+    assert_eq!(restored_row0_y, row0_scrolled);
     close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn canceled_gui_lens_preview_preserves_same_timestamp_order_and_hysteresis() -> TestResult {
+    let mut config = LensConfig::default();
+    let mut mem_lens = Profile::preset(Lens::General);
+    mem_lens.name = String::from("Strict Memory Preview");
+    mem_lens.sort = SortBy::Memory;
+    mem_lens.memory_warning = 15;
+    config.profiles.push(mem_lens);
+    let book = LensBook::try_from(config)?;
+    let mem_idx = book
+        .visible()
+        .position(|name| name == "Strict Memory Preview")
+        .ok_or("mem lens")?;
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    state.push_local_snapshot(fixture_snapshot(250_000)?);
+    assert_eq!(
+        state
+            .active_view()
+            .workloads
+            .first()
+            .map(|w| w.group.id.as_str()),
+        Some("session:baro:Trainer")
+    );
+
+    // Single-tick spike on Indexer must hold Trainer first until sustained on a second tick.
+    let mut spike = fixture_snapshot(251_000)?;
+    spike.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+    spike.processes.get_mut(1).ok_or("p1")?.cpu_pct = NonNegF32::new(160.0);
+    state.push_local_snapshot(spike.clone());
+    let order_before_preview: Vec<String> = state
+        .active_view()
+        .workloads
+        .iter()
+        .map(|w| w.group.id.clone())
+        .collect();
+    assert_eq!(
+        order_before_preview.first().map(String::as_str),
+        Some("session:baro:Trainer")
+    );
+
+    // Open preview, inspect another lens, and cancel: same-timestamp order must stay identical.
+    state.apply_action(GuiAction::PreviewLenses);
+    state.set_lens(mem_idx);
+    state.dismiss_panel();
+    let order_after_cancel: Vec<String> = state
+        .active_view()
+        .workloads
+        .iter()
+        .map(|w| w.group.id.clone())
+        .collect();
+    assert_eq!(order_after_cancel, order_before_preview);
+
+    // A sustained tick arriving while previewing another lens still advances committed hysteresis.
+    state.apply_action(GuiAction::PreviewLenses);
+    state.set_lens(mem_idx);
+    let mut sustained = spike;
+    sustained.timestamp_ms = 252_000;
+    state.push_local_snapshot(sustained);
+    state.dismiss_panel();
+    assert_eq!(
+        state
+            .active_view()
+            .workloads
+            .first()
+            .map(|w| w.group.id.as_str()),
+        Some("session:baro:Indexer")
+    );
     Ok(())
 }
 
@@ -544,19 +664,20 @@ fn unavailable_gpu_preserves_gaps_and_fixed_bounds_at_short_and_ordinary_sizes()
 fn multi_gpu_preserves_single_measurement_and_non_color_throttling_at_short_and_ordinary_sizes()
 -> TestResult {
     let mut multi_healthy = fixture_snapshot(310_000)?;
-    let mut g0 = multi_healthy.gpus.first().cloned().ok_or("g0")?;
-    g0.index = 0;
-    g0.name = String::from("RTX 4090");
-    g0.busy_pct = Percent::new(15.0);
-    g0.throttled = false;
-    let mut g1 = g0.clone();
-    g1.index = 1;
-    g1.busy_pct = Percent::new(82.0);
-    multi_healthy.gpus = vec![g0, g1];
+    let mut g_high = multi_healthy.gpus.first().cloned().ok_or("g_high")?;
+    g_high.index = 3;
+    g_high.name = String::from("RTX 4090");
+    g_high.busy_pct = Percent::new(15.0);
+    g_high.throttled = false;
+    let mut g_low = g_high.clone();
+    g_low.index = 1;
+    g_low.busy_pct = Percent::new(82.0);
+    // Sparse, reordered GPU indices (`3`, `1`): UI row labels must match `gpu.index`, not slot.
+    multi_healthy.gpus = vec![g_high, g_low];
 
     let mut multi_throttled = multi_healthy.clone();
     multi_throttled.timestamp_ms = 311_000;
-    multi_throttled.gpus.first_mut().ok_or("g0")?.throttled = true;
+    multi_throttled.gpus.first_mut().ok_or("g3")?.throttled = true;
 
     let mut multi_recovered = multi_healthy.clone();
     multi_recovered.timestamp_ms = 312_000;
@@ -589,7 +710,7 @@ fn multi_gpu_preserves_single_measurement_and_non_color_throttling_at_short_and_
                     .as_ref()
                     .ok_or("anomaly")?
                     .detail
-                    .contains("GPU 0 (RTX 4090)")
+                    .contains("GPU 3 (RTX 4090)")
             );
             let gpu_tracks = active
                 .ribbon
@@ -599,10 +720,10 @@ fn multi_gpu_preserves_single_measurement_and_non_color_throttling_at_short_and_
                 .count();
             assert_eq!(gpu_tracks, 1, "multi-GPU must not duplicate ribbon tracks");
             let rows = build_subsystem_rows(active.snapshot.ok_or("snap")?, ev);
-            let r0 = rows.iter().find(|r| r.label == "GPU 0").ok_or("GPU 0")?;
+            let r3 = rows.iter().find(|r| r.label == "GPU 3").ok_or("GPU 3")?;
             let r1 = rows.iter().find(|r| r.label == "GPU 1").ok_or("GPU 1")?;
-            assert_eq!(r0.state, HealthState::Stalled);
-            assert!(r0.context.contains("Throttling"));
+            assert_eq!(r3.state, HealthState::Stalled);
+            assert!(r3.context.contains("Throttling"));
             assert_eq!(r1.state, HealthState::Healthy);
             assert!(!r1.context.contains("Throttling"));
             Ok(())

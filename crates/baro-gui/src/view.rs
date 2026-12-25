@@ -2509,7 +2509,7 @@ impl BaroGuiView {
         );
 
         div()
-            .debug_selector(|| String::from("baro-workloads-header"))
+            .debug_selector(|| String::from("baro-host-header"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -2731,7 +2731,7 @@ impl BaroGuiView {
         }
 
         div()
-            .debug_selector(|| String::from("baro-workloads-header"))
+            .debug_selector(|| String::from("baro-ribbon-section"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -3912,9 +3912,8 @@ pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Su
             context: String::from("Telemetry unavailable"),
         });
     }
-    for (idx, gpu) in snap.gpus.iter().enumerate() {
+    for gpu in &snap.gpus {
         rows.push(build_gpu_subsystem_row(
-            idx,
             snap.gpus.len(),
             gpu,
             evaluate_gpu_health(snap, gpu),
@@ -3984,13 +3983,12 @@ fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Sub
 }
 
 fn build_gpu_subsystem_row(
-    idx: usize,
     gpu_count: usize,
     gpu: &GpuMetrics,
     gpu_state: HealthState,
 ) -> SubsystemRowView {
     let label = if gpu_count > 1 {
-        format!("GPU {idx}")
+        format!("GPU {}", gpu.index)
     } else {
         String::from("GPU")
     };

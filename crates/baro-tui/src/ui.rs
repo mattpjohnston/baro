@@ -1573,24 +1573,31 @@ fn append_gpu_rows(
 
     if layout != SubsystemLayout::Compact && snap.gpus.len() > 1 {
         let extra_gpus = snap.gpus.len().saturating_sub(3);
-        let hidden_throttled = snap.gpus.iter().skip(3).any(|g| g.throttled);
+        let hidden_throttled = throttled_gpu_indices(snap.gpus.get(3..).unwrap_or(&[]));
         for (idx, g) in snap.gpus.iter().take(3).enumerate() {
-            let label = format!("GPU {idx}");
+            let gpu_index = g.index;
+            let label = format!("GPU {gpu_index}");
             let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-                s.gpus.get(idx).map(|gpu| gpu.busy_pct.value())
+                s.gpus
+                    .iter()
+                    .find(|gpu| gpu.index == gpu_index)
+                    .map(|gpu| gpu.busy_pct.value())
             });
             let throttle = if g.throttled { "Throttling  " } else { "" };
             let more = if idx == 2 && extra_gpus > 0 {
-                if hidden_throttled {
-                    format!("  (+{extra_gpus} more, throttling)")
+                if hidden_throttled.is_empty() {
+                    format!("(+{extra_gpus} more)  ")
                 } else {
-                    format!("  (+{extra_gpus} more)")
+                    format!(
+                        "(+{extra_gpus} more: GPU {} throttling)  ",
+                        format_gpu_index_list(&hidden_throttled)
+                    )
                 }
             } else {
                 String::new()
             };
             let ctx = format!(
-                "{throttle}{}  {}/{}  {}{more}",
+                "{throttle}{more}{}  {}/{}  {}",
                 g.name,
                 g.vram_used.format_compact(),
                 g.vram_total.format_compact(),
@@ -1611,36 +1618,77 @@ fn append_gpu_rows(
             ));
         }
     } else if let Some(g) = busiest_gpu(&snap.gpus) {
-        let prefix = if snap.gpus.len() > 1 {
-            format!("{} GPUs  ", snap.gpus.len())
-        } else {
-            String::new()
-        };
-        let throttle = if snap.gpus.iter().any(|gpu| gpu.throttled) {
-            "Throttling  "
-        } else {
-            ""
-        };
-        let ctx = format!(
-            "{prefix}{throttle}{}  {}/{}  {}",
-            g.name,
-            g.vram_used.format_compact(),
-            g.vram_total.format_compact(),
-            gpu_power_temp_str(g)
-        );
-        lines.push(subsystem_line(
-            &SubsystemRow {
-                name: "GPU",
-                pct: g.busy_pct.value(),
-                val_label: &format!("{:5.0}%", g.busy_pct.value()),
-                state: gpu_state,
-                spark: &gpu_spark,
-                context: &ctx,
-                layout,
-            },
-            palette,
+        lines.push(compact_gpu_row(
+            snap, g, gpu_state, &gpu_spark, layout, palette,
         ));
     }
+}
+
+fn compact_gpu_row(
+    snap: &SystemSnapshot,
+    busiest: &GpuMetrics,
+    gpu_state: HealthState,
+    gpu_spark: &str,
+    layout: SubsystemLayout,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let throttled = throttled_gpu_indices(&snap.gpus);
+    let (prefix, throttle, busiest_id) = if snap.gpus.len() > 1 {
+        let thr = if throttled.is_empty() {
+            String::new()
+        } else {
+            format!("GPU {} throttling  ", format_gpu_index_list(&throttled))
+        };
+        (
+            format!("{} GPUs  ", snap.gpus.len()),
+            thr,
+            format!("GPU {} ", busiest.index),
+        )
+    } else {
+        (
+            String::new(),
+            if busiest.throttled {
+                String::from("Throttling  ")
+            } else {
+                String::new()
+            },
+            String::new(),
+        )
+    };
+    let ctx = format!(
+        "{prefix}{throttle}{busiest_id}{}  {}/{}  {}",
+        busiest.name,
+        busiest.vram_used.format_compact(),
+        busiest.vram_total.format_compact(),
+        gpu_power_temp_str(busiest)
+    );
+    subsystem_line(
+        &SubsystemRow {
+            name: "GPU",
+            pct: busiest.busy_pct.value(),
+            val_label: &format!("{:5.0}%", busiest.busy_pct.value()),
+            state: gpu_state,
+            spark: gpu_spark,
+            context: &ctx,
+            layout,
+        },
+        palette,
+    )
+}
+
+fn throttled_gpu_indices(gpus: &[GpuMetrics]) -> Vec<u32> {
+    gpus.iter()
+        .filter(|g| g.throttled)
+        .map(|g| g.index)
+        .collect()
+}
+
+fn format_gpu_index_list(indices: &[u32]) -> String {
+    indices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn busiest_gpu(gpus: &[GpuMetrics]) -> Option<&GpuMetrics> {
@@ -1730,21 +1778,27 @@ fn narrow_gpu_line(snap: &SystemSnapshot) -> String {
         return String::from(" GPU       --  Unavailable");
     };
     let pct = primary.busy_pct.value();
-    let throttle = if snap.gpus.iter().any(|g| g.throttled) {
-        "  Throttling"
+    let vram = primary.vram_used.format_compact();
+    let bar = narrow_bar(pct);
+    if snap.gpus.len() > 1 {
+        let throttled = throttled_gpu_indices(&snap.gpus);
+        let throttle = match throttled.as_slice() {
+            [] => String::new(),
+            [only] => format!("  GPU {only} throttling"),
+            [first, rest @ ..] => format!("  GPU {first}+{} thr", rest.len()),
+        };
+        format!(
+            " GPU     {pct:3.0}%  {bar}{throttle}  {} GPUs  {vram}",
+            snap.gpus.len()
+        )
     } else {
-        ""
-    };
-    let multi = if snap.gpus.len() > 1 {
-        format!("  {} GPUs", snap.gpus.len())
-    } else {
-        String::new()
-    };
-    format!(
-        " GPU     {pct:3.0}%  {}{throttle}  {}{multi}",
-        narrow_bar(pct),
-        primary.vram_used.format_compact()
-    )
+        let throttle = if primary.throttled {
+            "  Throttling"
+        } else {
+            ""
+        };
+        format!(" GPU     {pct:3.0}%  {bar}{throttle}  {vram}")
+    }
 }
 
 fn narrow_network_line(snap: &SystemSnapshot) -> String {
@@ -1891,13 +1945,22 @@ fn render_workloads_rows(
     palette: &ThemePalette,
     narrow: bool,
 ) {
+    let selection_absent = state.filter_text.is_empty()
+        && state
+            .selected_workload_id
+            .as_deref()
+            .is_some_and(|id| !rows.iter().any(|w| w.group.id == id));
     let header_note = if state.stabilizer.is_hover_frozen() {
         "  (order frozen)"
-    } else if sel_idx.is_none()
-        && state.selected_workload_id.is_some()
-        && state.filter_text.is_empty()
-    {
+    } else if selection_absent {
         "  (selection absent)"
+    } else {
+        ""
+    };
+    let narrow_note = if state.stabilizer.is_hover_frozen() {
+        " (frozen)"
+    } else if selection_absent {
+        " (absent)"
     } else {
         ""
     };
@@ -1914,6 +1977,7 @@ fn render_workloads_rows(
             area,
             rows,
             sel_idx,
+            narrow_note,
             pressured_color,
             palette,
             aged_notice,
@@ -2052,20 +2116,23 @@ fn narrow_workload_identity(group: &baro_core::workloads::WorkloadGroup, width: 
     format!("{application} · {}", truncate(&project, project_width))
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Narrow table shares selection/note/color context from render_workloads_rows without duplicating layout state.
 fn render_workloads_narrow(
     frame: &mut Frame<'_>,
     area: Rect,
     rows: &[&StabilizedWorkload],
     sel_idx: Option<usize>,
+    header_note: &str,
     pressured_color: Color,
     palette: &ThemePalette,
     aged_notice: Option<Line<'static>>,
 ) {
     let name_w = usize::from(area.width).saturating_sub(24).max(10);
+    let heading = format!("Workload{header_note}");
     let header = Line::from(Span::styled(
         format!(
             "   {} {:>5} {:>5} {:>7}",
-            pad_right("Workload", name_w),
+            pad_right(&truncate(&heading, name_w), name_w),
             "Procs",
             "CPU/c",
             "Mem"

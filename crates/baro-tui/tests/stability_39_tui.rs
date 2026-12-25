@@ -487,15 +487,240 @@ fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> T
 }
 
 #[test]
+fn narrow_absence_draft_preview_and_empty_list_navigation_stay_honest() -> TestResult {
+    let mut state = AppState::with_history(
+        vec![base_snapshot(210_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    let procs_col_45 = reading_right_col(
+        draw_lines(&state, 45, 24)
+            .iter()
+            .find(|l| l.contains("Workload"))
+            .ok_or("45 wl hdr")?,
+        "Procs",
+    )?;
+    let procs_col_58 = reading_right_col(
+        draw_lines(&state, 58, 24)
+            .iter()
+            .find(|l| l.contains("Workload"))
+            .ok_or("58 wl hdr")?,
+        "Procs",
+    )?;
+
+    // Unsaved Lens Manager draft preview passes `sel_idx = None` while the selected workload IS
+    // present in the previewed rows -> must NOT falsely claim `(selection absent)` or `(absent)`.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('e'))),
+        LoopAction::Redraw
+    );
+    let draft_preview = render_to_string(&state, 148, 32);
+    assert!(
+        !draft_preview.contains("(selection absent)") && !draft_preview.contains("(absent)"),
+        "unsaved draft preview falsely flagged selection absent:\n{draft_preview}"
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+
+    // Narrow 45 and 58 col headers show `(absent)` in-place without shifting `Procs`.
+    let mut vanished = base_snapshot(211_000)?;
+    vanished.processes.retain(|p| p.pid.get() != 2002);
+    state.push_snapshot(vanished);
+    for (width, expected_procs_col) in [(45_u16, procs_col_45), (58, procs_col_58)] {
+        let narrow_lines = draw_lines(&state, width, 24);
+        let wl_hdr = narrow_lines
+            .iter()
+            .find(|l| l.contains("Workload"))
+            .ok_or("narrow wl hdr")?;
+        assert!(
+            wl_hdr.contains("Workload (absent)"),
+            "expected narrow absence indicator at {width}: {wl_hdr:?}"
+        );
+        assert_eq!(reading_right_col(wl_hdr, "Procs")?, expected_procs_col);
+    }
+
+    // Navigating an empty list must NOT clear selection or let the open inspector adopt an
+    // unrelated workload when processes recover.
+    state.inspector_open = true;
+    let mut empty_snap = base_snapshot(212_000)?;
+    empty_snap.processes.clear();
+    state.push_snapshot(empty_snap);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('k'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+    let mut unrelated = base_snapshot(213_000)?;
+    unrelated.processes.retain(|p| p.pid.get() == 2003);
+    state.push_snapshot(unrelated);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+    assert!(state.selected_workload().is_none());
+    Ok(())
+}
+
+#[test]
+fn canceled_lens_preview_preserves_same_timestamp_order_and_advances_committed_hysteresis()
+-> TestResult {
+    let mut cfg = LensConfig::default();
+    let mut strict = Profile::preset(Lens::General);
+    strict.name = String::from("Strict Mem");
+    strict.memory_warning = 15;
+    strict.sort = SortBy::Memory;
+    cfg.profiles.push(strict);
+
+    let book = LensBook::try_from(cfg)?;
+    let strict_idx = book
+        .visible()
+        .position(|n| n == "Strict Mem")
+        .ok_or("strict")?;
+
+    let mut state = AppState::with_history(
+        vec![base_snapshot(300_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book);
+    let mut spike = base_snapshot(301_000)?;
+    spike.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+    spike.processes.get_mut(1).ok_or("p1")?.cpu_pct = NonNegF32::new(160.0);
+    state.push_snapshot(spike.clone());
+    let held_order: Vec<String> = state
+        .display_workloads()
+        .iter()
+        .map(|w| w.group.id.clone())
+        .collect();
+    assert_eq!(
+        held_order.first().map(String::as_str),
+        Some("session:baro:Vision")
+    );
+
+    // Same-timestamp live ordering after a single-tick spike survives preview + undo/cancel.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    for _ in 0..strict_idx {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('j'))),
+            LoopAction::Redraw
+        );
+    }
+    assert!(state.is_previewing_lens());
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('u'))),
+        LoopAction::Redraw
+    );
+    let after_undo: Vec<String> = state
+        .display_workloads()
+        .iter()
+        .map(|w| w.group.id.clone())
+        .collect();
+    assert_eq!(after_undo, held_order);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+    let after_cancel: Vec<String> = state
+        .display_workloads()
+        .iter()
+        .map(|w| w.group.id.clone())
+        .collect();
+    assert_eq!(after_cancel, held_order);
+
+    // Live ticks arriving while previewing still advance committed hysteresis.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    let mut sustained = spike;
+    sustained.timestamp_ms = 302_000;
+    state.push_snapshot(sustained);
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .ok_or("promoted")?
+            .group
+            .id,
+        "session:baro:Latis"
+    );
+    Ok(())
+}
+
+#[test]
+fn canceled_preview_from_empty_lens_restores_none_selection() -> TestResult {
+    let mut cfg = LensConfig::default();
+    let mut filtered_empty = Profile::preset(Lens::General);
+    filtered_empty.name = String::from("Empty Match");
+    filtered_empty.filter = String::from("no-matching-workload-xyz");
+    cfg.profiles.push(filtered_empty);
+    let book = LensBook::try_from(cfg)?;
+    let empty_idx = book
+        .visible()
+        .position(|n| n == "Empty Match")
+        .ok_or("empty")?;
+
+    let mut state = AppState::with_history(
+        vec![base_snapshot(302_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book);
+    state.set_lens(empty_idx);
+    state.selected_workload_id = None;
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('k'))),
+        LoopAction::Redraw
+    );
+    assert!(state.selected_workload_id.is_some());
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+    assert_eq!(state.selected_workload_id, None);
+    let mut matching_after = base_snapshot(303_000)?;
+    matching_after.processes.first_mut().ok_or("p0")?.name =
+        Arc::from("no-matching-workload-xyz-job");
+    state.push_snapshot(matching_after);
+    assert!(state.selected_workload().is_some());
+    Ok(())
+}
+
+#[test]
 fn canceled_custom_threshold_lens_preview_preserves_live_hysteresis() -> TestResult {
     let mut cfg = LensConfig::default();
     let mut strict = Profile::preset(Lens::General);
     strict.name = String::from("Strict Mem");
     strict.memory_warning = 15;
-    cfg.profiles.insert(0, strict);
+    cfg.profiles.push(strict);
     let book = LensBook::try_from(cfg)?;
+    let strict_idx = book
+        .visible()
+        .position(|n| n == "Strict Mem")
+        .ok_or("strict")?;
 
-    let mut idle_base = base_snapshot(300_000)?;
+    let mut idle_base = base_snapshot(310_000)?;
     idle_base.memory.pressure_pct = Percent::new(20.0);
     idle_base.processes.truncate(1);
     let p0 = idle_base.processes.first_mut().ok_or("p0")?;
@@ -514,7 +739,7 @@ fn canceled_custom_threshold_lens_preview_preserves_live_hysteresis() -> TestRes
     );
 
     let mut active_tick = idle_base;
-    active_tick.timestamp_ms = 301_000;
+    active_tick.timestamp_ms = 311_000;
     active_tick.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
     prev_state.push_snapshot(active_tick.clone());
     assert_eq!(
@@ -525,27 +750,21 @@ fn canceled_custom_threshold_lens_preview_preserves_live_hysteresis() -> TestRes
             .bucket,
         AttentionBucket::Idle
     );
-
     assert_eq!(
         prev_state.handle_key(press(KeyCode::Char('v'))),
         LoopAction::Redraw
     );
-    assert_eq!(
-        prev_state.handle_key(press(KeyCode::Char('j'))),
-        LoopAction::Redraw
-    );
-    assert_eq!(
-        prev_state.handle_key(press(KeyCode::Char('j'))),
-        LoopAction::Redraw
-    );
-    assert!(prev_state.is_previewing_lens());
+    for _ in 0..strict_idx {
+        assert_eq!(
+            prev_state.handle_key(press(KeyCode::Char('j'))),
+            LoopAction::Redraw
+        );
+    }
     assert_eq!(
         prev_state.handle_key(press(KeyCode::Esc)),
         LoopAction::Redraw
     );
-    assert!(!prev_state.is_previewing_lens());
-
-    active_tick.timestamp_ms = 302_000;
+    active_tick.timestamp_ms = 312_000;
     prev_state.push_snapshot(active_tick);
     assert_eq!(
         prev_state
@@ -598,43 +817,62 @@ fn unavailable_gpu_shows_gap_and_aligned_missing_markers_across_all_widths() -> 
 
 #[test]
 fn multi_gpu_layouts_mark_throttling_without_color_and_avoid_duplicate_sparklines() -> TestResult {
-    let mut multi = base_snapshot(410_000)?;
-    let mut g0 = multi.gpus.first().cloned().ok_or("gpu0")?;
-    g0.index = 0;
-    g0.name = String::from("RTX 4090");
-    g0.busy_pct = Percent::new(22.0);
-    g0.throttled = true;
-    let mut g1 = g0.clone();
-    g1.index = 1;
-    g1.busy_pct = Percent::new(78.0);
-    g1.throttled = false;
-    multi.gpus = vec![g0, g1];
-    multi.cpu.psi = Some(PsiMetric::new(Percent::new(50.0), Percent::new(15.0)));
-    multi.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(220.0);
+    // Sparse, reordered GPU indices (`[1, 3]` -> `[3, 1]`): row labels, alerts, compact/narrow
+    // throttling tags, and hidden-ribbon sparklines must track `gpu.index`, never vector slot.
+    let mut multi0 = base_snapshot(410_000)?;
+    let template = multi0.gpus.first().cloned().ok_or("gpu0")?;
+    let mut g1_a = template.clone();
+    g1_a.index = 1;
+    g1_a.name = String::from("RTX 4090");
+    g1_a.busy_pct = Percent::new(10.0);
+    g1_a.throttled = false;
+    let mut g3_a = g1_a.clone();
+    g3_a.index = 3;
+    g3_a.busy_pct = Percent::new(92.0);
+    multi0.gpus = vec![g1_a.clone(), g3_a.clone()];
+
+    let mut multi1 = multi0.clone();
+    multi1.timestamp_ms = 411_000;
+    let mut g1_b = g1_a;
+    g1_b.busy_pct = Percent::new(14.0);
+    g1_b.throttled = true;
+    let mut g3_b = g3_a;
+    g3_b.busy_pct = Percent::new(90.0);
+    multi1.gpus = vec![g3_b, g1_b];
+    multi1.cpu.psi = Some(PsiMetric::new(Percent::new(50.0), Percent::new(15.0)));
+    multi1.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(220.0);
+
+    let mut multi2 = multi1.clone();
+    multi2.timestamp_ms = 412_000;
 
     let mut multi_state = AppState::with_history(
-        vec![multi.clone()],
+        vec![multi0.clone()],
         ThemePalette::from_kind(ThemeKind::Dark),
     );
-    let mut multi2 = multi;
-    multi2.timestamp_ms = 411_000;
+    multi_state.push_snapshot(multi1.clone());
     multi_state.push_snapshot(multi2);
 
     for width in REQUIRED_WIDTHS {
         let lines = draw_lines(&multi_state, width, height_for_width(width));
         let screen = lines.join("\n");
         if width >= 100 {
-            let row0 = find_subsystem_row(&lines, " GPU 0").ok_or("GPU 0")?;
+            let row3 = find_subsystem_row(&lines, " GPU 3").ok_or("GPU 3")?;
             let row1 = find_subsystem_row(&lines, " GPU 1").ok_or("GPU 1")?;
-            assert!(row0.contains("Throttling"), "{row0:?}");
-            assert!(!row1.contains("Throttling"), "{row1:?}");
-            assert!(!has_inline_spark(row0) && !has_inline_spark(row1));
-            assert!(screen.contains("GPU 0 (RTX 4090) is currently throttling"));
+            assert!(row1.contains("Throttling"), "{row1:?}");
+            assert!(!row3.contains("Throttling"), "{row3:?}");
+            assert!(!has_inline_spark(row3) && !has_inline_spark(row1));
+            assert!(screen.contains("GPU 1 (RTX 4090) is currently throttling"));
         } else {
             let gpu_row = find_subsystem_row(&lines, " GPU").ok_or("GPU row")?;
-            assert!(gpu_row.contains("Throttling"), "{gpu_row:?}");
-            if width == 82 {
+            assert!(
+                gpu_row.contains("GPU 1 throttling"),
+                "expected explicit throttling GPU index at {width}: {gpu_row:?}"
+            );
+            if width >= 58 {
                 assert!(gpu_row.contains("2 GPUs"), "{gpu_row:?}");
+            }
+            if width == 82 {
+                assert!(gpu_row.contains("GPU 3"), "{gpu_row:?}");
             }
         }
         if width < 70 {
@@ -646,22 +884,59 @@ fn multi_gpu_layouts_mark_throttling_without_color_and_avoid_duplicate_sparkline
         }
     }
 
+    // Hidden-ribbon inline sparkline follows `gpu.index` across reordered `[1, 3]` -> `[3, 1]`.
+    let book = build_non_default_lens_book()?;
+    let quiet_idx = book
+        .visible()
+        .position(|n| n == "Quiet Memory")
+        .ok_or("quiet")?;
+    let mut spark_state = AppState::with_history(
+        vec![multi0, multi1],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book);
+    spark_state.set_lens(quiet_idx);
+    let spark_lines = draw_lines(&spark_state, 148, 32);
+    let row3_spark = find_subsystem_row(&spark_lines, " GPU 3")
+        .ok_or("spark GPU 3")?
+        .split_once(']')
+        .map_or("", |(_, rest)| rest);
+    let row1_spark = find_subsystem_row(&spark_lines, " GPU 1")
+        .ok_or("spark GPU 1")?
+        .split_once(']')
+        .map_or("", |(_, rest)| rest);
+    assert!(row3_spark.contains("██"), "GPU 3 spark: {row3_spark:?}");
+    assert!(
+        !row1_spark.contains('█'),
+        "GPU 1 spark leaked GPU 3 high sample: {row1_spark:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn four_gpu_hidden_throttling_stays_visible_at_100_and_148_cols() -> TestResult {
+    // 4-GPU host with realistic long GPU names and sparse hidden throttled GPU 5 must keep the
+    // throttling summary visible at both 100 and 148 cols.
     let mut quad = base_snapshot(420_000)?;
-    let template = quad.gpus.first().cloned().ok_or("gpu")?;
-    quad.gpus = (0_u32..4)
+    let template = quad.gpus.first().cloned().ok_or("gpu0")?;
+    quad.gpus = [0_u32, 1, 2, 5]
+        .into_iter()
         .map(|idx| {
             let mut g = template.clone();
             g.index = idx;
-            g.throttled = idx == 3;
+            g.name = String::from("NVIDIA GeForce RTX 4090");
+            g.throttled = idx == 5;
             g
         })
         .collect();
     let quad_state = AppState::with_history(vec![quad], ThemePalette::from_kind(ThemeKind::Dark));
-    let quad_screen = render_to_string(&quad_state, 148, 32);
-    assert!(
-        quad_screen.contains("(+1 more, throttling)"),
-        "{quad_screen}"
-    );
+    for width in [100_u16, 148] {
+        let quad_screen = render_to_string(&quad_state, width, 32);
+        assert!(
+            quad_screen.contains("(+1 more: GPU 5 throttling)"),
+            "hidden GPU 5 throttling clipped at {width}:\n{quad_screen}"
+        );
+    }
     Ok(())
 }
 

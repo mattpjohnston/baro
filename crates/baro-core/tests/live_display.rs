@@ -193,6 +193,28 @@ fn workload_full(name: &str, cpu: f32, rss: u64, vram: u64, io: u64) -> Workload
     }
 }
 
+fn assert_fresh_near_tie_values(sort: SortBy, first: &WorkloadGroup, second: &WorkloadGroup) {
+    match sort {
+        SortBy::Cpu => {
+            assert!((first.cpu_pct.value() - 49.0).abs() < 0.01);
+            assert!((second.cpu_pct.value() - 51.0).abs() < 0.01);
+        }
+        SortBy::Memory => {
+            assert_eq!(first.rss.as_u64(), 980_000);
+            assert_eq!(second.rss.as_u64(), 1_020_000);
+        }
+        SortBy::Vram => {
+            assert_eq!(first.vram.as_u64(), 3_900_000);
+            assert_eq!(second.vram.as_u64(), 4_100_000);
+        }
+        SortBy::Io => {
+            assert_eq!(first.io_bytes_per_sec, 9_800_000);
+            assert_eq!(second.io_bytes_per_sec, 10_200_000);
+        }
+        SortBy::Name => {}
+    }
+}
+
 #[test]
 fn near_tie_hysteresis_holds_across_sort_modes_and_bucket_boundaries() {
     type PairBuilder = fn(bool, bool) -> Vec<WorkloadGroup>;
@@ -261,7 +283,23 @@ fn near_tie_hysteresis_holds_across_sort_modes_and_bucket_boundaries() {
         let initial = stabilizer.update_sorted(make_groups(false, false), ctx, sort);
         assert_eq!(initial.first().expect("first").group.id, "alpha");
 
-        for tick in 0..12 {
+        // Hold reversed near-tie (within 10% tolerance) for 5 consecutive ticks (past the
+        // 2-observation confirmation window): ordering MUST stay pinned while displayed readings
+        // reflect the fresh values immediately.
+        for tick in 0..5 {
+            let rows = stabilizer.update_sorted(make_groups(true, false), ctx, sort);
+            let first = rows.first().expect("stable alpha");
+            let second = rows.get(1).expect("stable beta");
+            assert_eq!(
+                first.group.id, "alpha",
+                "consecutive near-tie swapped on {sort:?} tick {tick}"
+            );
+            assert_eq!(second.group.id, "beta");
+            assert_fresh_near_tie_values(sort, &first.group, &second.group);
+        }
+
+        // Alternating jitter also remains stable.
+        for tick in 0..6 {
             let rows = stabilizer.update_sorted(make_groups(tick % 2 == 0, false), ctx, sort);
             assert_eq!(
                 rows.first().expect("stable order").group.id,
@@ -270,20 +308,11 @@ fn near_tie_hysteresis_holds_across_sort_modes_and_bucket_boundaries() {
             );
         }
 
-        // Single-tick jump does not swap rows.
+        // Single-tick jump does not swap rows; sustained jump cleanly promotes beta.
         let spike = stabilizer.update_sorted(make_groups(false, true), ctx, sort);
-        assert_eq!(
-            spike.first().expect("single spike held").group.id,
-            "alpha",
-            "single spike swapped {sort:?}"
-        );
-        // Sustained jump cleanly promotes beta.
+        assert_eq!(spike.first().expect("single spike held").group.id, "alpha");
         let sustained = stabilizer.update_sorted(make_groups(false, true), ctx, sort);
-        assert_eq!(
-            sustained.first().expect("sustained swap").group.id,
-            "beta",
-            "sustained change did not promote on {sort:?}"
-        );
+        assert_eq!(sustained.first().expect("sustained swap").group.id, "beta");
     }
 }
 
@@ -329,17 +358,18 @@ fn multi_gpu_and_unavailable_gpu_preserve_peaks_and_throttled_identity() {
     assert_eq!(evaluate_subsystems(&unavailable).gpu, HealthState::Healthy);
 
     let mut multi = SimCollector::new(3).preseed_history(1).remove(0);
-    let mut gpu0 = multi.gpus.first().cloned().expect("gpu0");
-    gpu0.index = 0;
-    gpu0.name = String::from("RTX 4090");
-    gpu0.throttled = true;
-    let mut gpu1 = gpu0.clone();
-    gpu1.index = 1;
-    gpu1.throttled = false;
-    multi.gpus = vec![gpu0, gpu1];
+    let mut gpu_high = multi.gpus.first().cloned().expect("gpu_high");
+    gpu_high.index = 3;
+    gpu_high.name = String::from("RTX 4090");
+    gpu_high.throttled = true;
+    let mut gpu_low = gpu_high.clone();
+    gpu_low.index = 1;
+    gpu_low.throttled = false;
+    // Sparse, non-zero, descending GPU indices (e.g. Linux NVML exposed devices 3 and 1).
+    multi.gpus = vec![gpu_high, gpu_low];
 
     assert_eq!(
-        evaluate_gpu_health(&multi, multi.gpus.first().expect("g0")),
+        evaluate_gpu_health(&multi, multi.gpus.first().expect("g3")),
         HealthState::Stalled
     );
     assert_eq!(
@@ -349,8 +379,8 @@ fn multi_gpu_and_unavailable_gpu_preserve_peaks_and_throttled_identity() {
     let ev = evaluate(&multi, Lens::General);
     let detail = ev.anomaly.expect("throttle anomaly").detail;
     assert!(
-        detail.contains("GPU 0 (RTX 4090)"),
-        "expected explicit GPU index in multi-GPU anomaly detail, got: {detail}"
+        detail.contains("GPU 3 (RTX 4090)"),
+        "expected sparse GPU index 3 in multi-GPU anomaly detail, got: {detail}"
     );
 }
 
