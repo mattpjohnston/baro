@@ -221,7 +221,9 @@ mod cli_flow_unix {
                     "idempotent_retry": false,
                     "approved": null,
                     "scope": null,
-                    "reason": null
+                    "reason": null,
+                    "direct_addrs": ["192.168.1.99:51234"],
+                    "relay_url": "https://localhost/"
                 }
             }),
             "pairing.confirm" => {
@@ -278,6 +280,48 @@ mod cli_flow_unix {
         if stdout.contains("STDIN_ONLY_SECRET_777") || stderr.contains("STDIN_ONLY_SECRET_777") {
             return Err("stdin invite token leaked in output".into());
         }
+        Ok(())
+    }
+
+    fn assert_accept_saved_friendly_host(
+        accept: &std::process::Output,
+        cfg_home: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(accept.status.code(), Some(0));
+        let accept_stdout = String::from_utf8_lossy(&accept.stdout);
+        let accept_stderr = String::from_utf8_lossy(&accept.stderr);
+        assert!(
+            !accept_stdout.contains("SUPER_SECRET_TOKEN_999")
+                && !accept_stderr.contains("SUPER_SECRET_TOKEN_999"),
+            "accept must never leak invite token secret!"
+        );
+        assert!(accept_stdout.contains("482913"));
+        let accept_json: serde_json::Value = serde_json::from_slice(&accept.stdout)?;
+        assert_eq!(
+            accept_json
+                .get("direct_addrs")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()),
+            Some(vec!["192.168.1.99:51234"])
+        );
+
+        let saved_hosts = fs::read_to_string(cfg_home.join("baro").join("hosts.json"))?;
+        assert!(saved_hosts.contains("ws-paired"));
+        assert!(saved_hosts.contains("127.0.0.1:41234"));
+        assert!(saved_hosts.contains("192.168.1.99:51234"));
+        assert!(
+            !saved_hosts.contains("host_id=ws-paired")
+                && !saved_hosts.contains(r#""host_id": "ws-paired""#)
+                && !saved_hosts.contains(r#""host_id":"ws-paired""#),
+            "friendly --save-host must not stamp label into host_id: {saved_hosts}"
+        );
+        assert!(
+            !saved_hosts.contains("localhost"),
+            "placeholder https://localhost/ relay must not be persisted: {saved_hosts}"
+        );
         Ok(())
     }
 
@@ -339,20 +383,7 @@ mod cli_flow_unix {
             "ws-paired",
             "--json",
         ]);
-        assert_eq!(accept.status.code(), Some(0));
-        let accept_stdout = String::from_utf8_lossy(&accept.stdout);
-        let accept_stderr = String::from_utf8_lossy(&accept.stderr);
-        assert!(
-            !accept_stdout.contains("SUPER_SECRET_TOKEN_999")
-                && !accept_stderr.contains("SUPER_SECRET_TOKEN_999"),
-            "accept must never leak invite token secret!"
-        );
-        assert!(accept_stdout.contains("482913"));
-
-        let saved_hosts =
-            fs::read_to_string(cfg_home.join("baro").join("hosts.json")).expect("saved hosts.json");
-        assert!(saved_hosts.contains("ws-paired"));
-        assert!(saved_hosts.contains("127.0.0.1:41234"));
+        assert_accept_saved_friendly_host(&accept, &cfg_home).expect("accept saved host");
 
         assert_stdin_accept_no_leak(bin, &sock_path, &dir, &cfg_home).expect("stdin accept");
 
@@ -642,6 +673,8 @@ fn tui_58_col_pair_accept_invite_and_esc_unwind() {
             approved: None,
             scope: None,
             reason: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
         }),
         hosts: Some(updated_reg),
         save_error: None,
@@ -664,6 +697,8 @@ fn tui_58_col_pair_accept_invite_and_esc_unwind() {
             approved: None,
             scope: None,
             reason: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
         }),
         hosts: None,
         save_error: Some(String::from("disk full")),

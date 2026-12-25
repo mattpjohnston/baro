@@ -7,6 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::pairing::{EndpointIdHex, validate_relay_url_syntax};
 use crate::types::{HealthState, HostId, Percent, Watts};
 
+/// Maximum number of direct socket address hints persisted on a `pair://` endpoint.
+pub const MAX_PAIR_DIRECT_ADDRS: usize = 8;
+
 /// Failure validating a peer endpoint URI at the configuration or CLI boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointParseError {
@@ -684,6 +687,118 @@ impl HostRegistry {
             *existing = entry;
         } else {
             self.hosts.push(entry);
+        }
+    }
+
+    /// Inserts or updates a paired host entry under a user-chosen `label` without stamping
+    /// `label` into `Endpoint::Pair.host_id`.
+    ///
+    /// Matches an existing entry first by `label`, then by `Endpoint::Pair.endpoint_id` (updating
+    /// its `label` so the chosen alias resolves without creating duplicate entries). When merging
+    /// a matching `endpoint_id`, incoming `direct_addrs` are placed first (deduplicated, capped at
+    /// [`MAX_PAIR_DIRECT_ADDRS`]), incoming `relay_url` overrides when `Some`, and a previously
+    /// pinned `host_id` is preserved when incoming `host_id` is `None`. When re-pairing an
+    /// existing `label` with a different `endpoint_id`, stale `Endpoint::Pair` routes on that
+    /// label are replaced so the newly accepted peer is always primary.
+    pub fn upsert_paired_label(&mut self, label: HostId, mut endpoint: Endpoint) {
+        let pair_eid = match &endpoint {
+            Endpoint::Pair { endpoint_id, .. } => Some(endpoint_id.clone()),
+            _ => None,
+        };
+        let label_matched = self.hosts.iter().any(|entry| entry.label == label);
+        if label_matched
+            && let Some(target_eid) = pair_eid.as_deref()
+            && let Endpoint::Pair { host_id, .. } = &mut endpoint
+        {
+            for entry in &mut self.hosts {
+                if entry.label == label {
+                    continue;
+                }
+                entry.endpoints.retain(|ep| match ep {
+                    Endpoint::Pair {
+                        endpoint_id,
+                        host_id: old_hid,
+                        ..
+                    } if endpoint_id == target_eid => {
+                        if host_id.is_none() && old_hid.is_some() {
+                            host_id.clone_from(old_hid);
+                        }
+                        false
+                    }
+                    _ => true,
+                });
+            }
+            self.hosts
+                .retain(|entry| entry.label == label || !entry.endpoints.is_empty());
+        }
+
+        let existing_idx = self
+            .hosts
+            .iter()
+            .position(|entry| entry.label == label)
+            .or_else(|| {
+                let target_eid = pair_eid.as_deref()?;
+                self.hosts.iter().position(|entry| {
+                    entry.endpoints.iter().any(|ep| {
+                        matches!(ep, Endpoint::Pair { endpoint_id, .. } if endpoint_id == target_eid)
+                    })
+                })
+            });
+
+        if let Some(existing) = existing_idx.and_then(|idx| self.hosts.get_mut(idx)) {
+            existing.label = label;
+            if let Endpoint::Pair {
+                endpoint_id: new_eid,
+                relay_url: new_relay,
+                host_id: new_host_id,
+                direct_addrs: new_addrs,
+            } = endpoint
+            {
+                if let Some(Endpoint::Pair {
+                    relay_url: cur_relay,
+                    host_id: cur_host_id,
+                    direct_addrs: cur_addrs,
+                    ..
+                }) = existing.endpoints.iter_mut().find(|ep| {
+                    matches!(ep, Endpoint::Pair { endpoint_id, .. } if endpoint_id == &new_eid)
+                }) {
+                    if new_relay.is_some() {
+                        *cur_relay = new_relay;
+                    }
+                    if new_host_id.is_some() {
+                        *cur_host_id = new_host_id;
+                    }
+                    let mut merged: Vec<String> = Vec::with_capacity(MAX_PAIR_DIRECT_ADDRS);
+                    for addr in new_addrs.into_iter().chain(cur_addrs.drain(..)) {
+                        if merged.len() >= MAX_PAIR_DIRECT_ADDRS {
+                            break;
+                        }
+                        if !merged.contains(&addr) {
+                            merged.push(addr);
+                        }
+                    }
+                    *cur_addrs = merged;
+                } else {
+                    existing
+                        .endpoints
+                        .retain(|ep| !matches!(ep, Endpoint::Pair { .. }));
+                    existing.endpoints.push(Endpoint::Pair {
+                        endpoint_id: new_eid,
+                        relay_url: new_relay,
+                        host_id: new_host_id,
+                        direct_addrs: new_addrs,
+                    });
+                }
+            } else {
+                existing.endpoints.push(endpoint);
+            }
+            Endpoint::sort_by_route_priority(&mut existing.endpoints);
+        } else {
+            self.hosts.push(HostEntry {
+                label,
+                endpoints: vec![endpoint],
+                icon: None,
+            });
         }
     }
 

@@ -161,6 +161,177 @@ fn host_registry_deduplicates_by_stable_host_id_and_orders_routes() {
 }
 
 #[test]
+fn host_registry_upsert_paired_label_preserves_host_id_and_merges_addrs() {
+    let mut reg = HostRegistry::default();
+    let mac_alias = HostId::new("mac-peer").expect("alias");
+    let renamed_alias = HostId::new("mbp-desk").expect("renamed");
+    let verified_id = HostId::new("Matthews-MacBook-Pro").expect("verified");
+
+    // Initial accept leaves host_id None even when saved under a friendly label.
+    reg.upsert_paired_label(
+        mac_alias.clone(),
+        Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: Some(String::from("https://relay.one.example.com/")),
+            host_id: None,
+            direct_addrs: vec![
+                String::from("192.168.1.10:5000"),
+                String::from("192.168.1.11:5000"),
+            ],
+        },
+    );
+    assert_eq!(reg.list().len(), 1);
+    let first = reg.get("mac-peer").expect("mac-peer");
+    assert!(matches!(
+        first.endpoints.as_slice(),
+        [Endpoint::Pair {
+            endpoint_id,
+            host_id: None,
+            direct_addrs,
+            ..
+        }] if endpoint_id == EID_A && direct_addrs == &vec!["192.168.1.10:5000", "192.168.1.11:5000"]
+    ));
+
+    // Pin a verified host_id on the existing entry, then re-pair under a new friendly label
+    // with host_id: None and fresh addresses (including > 8 total across old + new).
+    if let Some(Endpoint::Pair { host_id, .. }) =
+        reg.hosts.first_mut().and_then(|e| e.endpoints.first_mut())
+    {
+        *host_id = Some(verified_id.as_str().to_owned());
+    }
+    let fresh_addrs: Vec<String> = (20..26).map(|n| format!("10.0.0.{n}:5000")).collect();
+    reg.upsert_paired_label(
+        renamed_alias,
+        Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: None,
+            host_id: None,
+            direct_addrs: fresh_addrs.clone(),
+        },
+    );
+    assert_eq!(reg.list().len(), 1, "must not duplicate endpoint_id");
+    assert!(reg.get("mac-peer").is_none());
+    let updated = reg.get("mbp-desk").expect("mbp-desk");
+    assert!(matches!(
+        updated.endpoints.as_slice(),
+        [Endpoint::Pair {
+            relay_url: Some(relay),
+            host_id: Some(hid),
+            direct_addrs,
+            ..
+        }] if relay == "https://relay.one.example.com/"
+            && hid == "Matthews-MacBook-Pro"
+            && direct_addrs.len() == 8
+            && direct_addrs.get(..6) == Some(fresh_addrs.as_slice())
+            && direct_addrs.get(6).map(String::as_str) == Some("192.168.1.10:5000")
+            && direct_addrs.get(7).map(String::as_str) == Some("192.168.1.11:5000")
+    ));
+
+    // A 10-address merge caps cleanly at 8 with fresh entries first.
+    let overflow_addrs: Vec<String> = (1..=7).map(|n| format!("172.16.0.{n}:5000")).collect();
+    reg.upsert_paired_label(
+        HostId::new("mbp-desk").expect("id"),
+        Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: Some(String::from("https://relay.two.example.com/")),
+            host_id: None,
+            direct_addrs: overflow_addrs.clone(),
+        },
+    );
+    let capped = reg.get("mbp-desk").expect("capped");
+    assert!(matches!(
+        capped.endpoints.as_slice(),
+        [Endpoint::Pair {
+            relay_url: Some(relay),
+            host_id: Some(hid),
+            direct_addrs,
+            ..
+        }] if relay == "https://relay.two.example.com/"
+            && hid == "Matthews-MacBook-Pro"
+            && direct_addrs.len() == 8
+            && direct_addrs.get(..7) == Some(overflow_addrs.as_slice())
+            && direct_addrs.get(7).map(String::as_str) == Some("10.0.0.20:5000")
+    ));
+}
+
+#[test]
+fn host_registry_upsert_paired_label_rekeys_and_resolves_collisions() {
+    let mut reg = HostRegistry::default();
+    reg.upsert_paired_label(
+        HostId::new("mbp-desk").expect("id"),
+        Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: Some(String::from("https://relay.one.example.com/")),
+            host_id: Some(String::from("Matthews-MacBook-Pro")),
+            direct_addrs: vec![String::from("192.168.1.10:5000")],
+        },
+    );
+    // Re-pairing the same label with a new endpoint_id replaces the stale Pair route (keeping non-Pair routes).
+    if let Some(entry) = reg.hosts.first_mut() {
+        entry
+            .endpoints
+            .push(Endpoint::parse("ssh://matt@mbp-desk").expect("ssh"));
+    }
+    reg.upsert_paired_label(
+        HostId::new("mbp-desk").expect("id"),
+        Endpoint::Pair {
+            endpoint_id: EID_B.to_owned(),
+            relay_url: None,
+            host_id: None,
+            direct_addrs: vec![String::from("192.168.1.77:51234")],
+        },
+    );
+    let rekeyed = reg.get("mbp-desk").expect("rekeyed");
+    assert!(matches!(
+        rekeyed.endpoints.as_slice(),
+        [
+            Endpoint::Pair {
+                endpoint_id,
+                host_id: None,
+                direct_addrs,
+                ..
+            },
+            Endpoint::Ssh { .. }
+        ] if endpoint_id == EID_B && direct_addrs == &vec![String::from("192.168.1.77:51234")]
+    ));
+
+    // Cross-entry collision: label matches entry B while entry A already holds EID_A with pinned host_id.
+    reg.upsert(HostEntry {
+        label: HostId::new("old-a").expect("old-a"),
+        endpoints: vec![Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: None,
+            host_id: Some(String::from("pinned-a")),
+            direct_addrs: Vec::new(),
+        }],
+        icon: None,
+    });
+    reg.upsert_paired_label(
+        HostId::new("mbp-desk").expect("mbp-desk"),
+        Endpoint::Pair {
+            endpoint_id: EID_A.to_owned(),
+            relay_url: None,
+            host_id: None,
+            direct_addrs: vec![String::from("192.168.1.88:51234")],
+        },
+    );
+    assert!(reg.get("old-a").is_none());
+    let moved = reg.get("mbp-desk").expect("moved");
+    assert!(matches!(
+        moved.endpoints.as_slice(),
+        [
+            Endpoint::Pair {
+                endpoint_id,
+                host_id: Some(hid),
+                direct_addrs,
+                ..
+            },
+            Endpoint::Ssh { .. }
+        ] if endpoint_id == EID_A && hid == "pinned-a" && direct_addrs == &vec![String::from("192.168.1.88:51234")]
+    ));
+}
+
+#[test]
 fn device_policy_jsonc_parses_comments_and_fails_closed_on_invalid_input() {
     let valid_jsonc = r#"
     // Enterprise workstation pairing policy

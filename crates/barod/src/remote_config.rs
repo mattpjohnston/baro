@@ -243,7 +243,11 @@ pub fn inspect_remote(
             Ok(RemoteConfigInspect::Authorized(state))
         }
         Ok(RemoteConfigReply::Denied { message }) => {
-            probe_readonly_fallback(client, target, message)
+            if is_grant_revoked_or_unauthorized(&message) {
+                Err(RemoteConfigError::PermissionDenied(message))
+            } else {
+                probe_readonly_fallback(client, target, message)
+            }
         }
         Ok(RemoteConfigReply::Rejected { message }) => Err(map_rejected_message(&message)),
         Ok(RemoteConfigReply::Conflict { message, current }) => {
@@ -253,7 +257,11 @@ pub fn inspect_remote(
             String::from("unexpected restart reply while inspecting"),
         )),
         Err(RemoteConfigError::PermissionDenied(reason)) => {
-            probe_readonly_fallback(client, target, reason)
+            if is_grant_revoked_or_unauthorized(&reason) {
+                Err(RemoteConfigError::PermissionDenied(reason))
+            } else {
+                probe_readonly_fallback(client, target, reason)
+            }
         }
         Err(err) => Err(err),
     }
@@ -618,6 +626,14 @@ fn wait_for_resumed_samples(
     }
 }
 
+fn is_grant_revoked_or_unauthorized(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("peer_revoked")
+        || lower.contains("revoked")
+        || lower.contains("peer not authorized")
+        || lower.contains("policy_disabled")
+}
+
 fn verify_target_expected_host(
     target: &RemoteTarget,
     expected_host_id: &HostId,
@@ -682,5 +698,32 @@ fn map_rejected_message(message: &str) -> RemoteConfigError {
         RemoteConfigError::UnsupportedVersion(message.to_owned())
     } else {
         RemoteConfigError::NotSupported(message.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_revoked_or_unauthorized_excludes_scope_only_denials() {
+        for reason in [
+            "peer_revoked: access was revoked by host",
+            "Peer grant was REVOKED",
+            "peer not authorized",
+            "policy_disabled: remote pairing off",
+        ] {
+            assert!(is_grant_revoked_or_unauthorized(reason), "{reason}");
+        }
+        for scope_only in [
+            "service baro-admin requires capability baro_remote_config",
+            "scope baro_read_only lacks remote config permission",
+            "tunnel denied with status 403",
+        ] {
+            assert!(
+                !is_grant_revoked_or_unauthorized(scope_only),
+                "{scope_only}"
+            );
+        }
     }
 }

@@ -18,9 +18,10 @@ use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
+use baro_core::hosts::MAX_PAIR_DIRECT_ADDRS;
 use baro_core::pairing::{
     AccessScope, DevicePolicy, EndpointIdHex, PairingSession, PeerGrant, SasCode,
-    sanitize_untrusted_display_text,
+    sanitize_untrusted_display_text, validate_relay_url_syntax,
 };
 use baro_core::types::HostId;
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,10 @@ pub struct AcceptInviteOutcome {
     pub scope: Option<AccessScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 /// Reply returned by `baro-net-pair` `baro.request` capability checks.
@@ -943,6 +948,12 @@ impl PairHelperClient {
         let sas_code =
             SasCode::parse(&wire.sas).map_err(|err| PairHelperError::Transport(err.to_string()))?;
         let scope = wire.scope.as_deref().and_then(AccessScope::from_wire_scope);
+        let outcome_direct_addrs = sanitize_direct_addrs(&wire.direct_addrs);
+        let outcome_relay_url = wire.relay_url.and_then(|raw| {
+            let trimmed = raw.trim();
+            (validate_relay_url_syntax(trimmed).is_ok() && !is_placeholder_relay_url(trimmed))
+                .then(|| trimmed.to_owned())
+        });
 
         Ok(AcceptInviteOutcome {
             invite_id: sanitize_untrusted_display_text(&wire.invite_id, MAX_PEER_LABEL_CHARS),
@@ -955,6 +966,8 @@ impl PairHelperClient {
                 .reason
                 .map(|r| sanitize_untrusted_display_text(&r, MAX_REASON_CHARS))
                 .filter(|r| !r.is_empty()),
+            direct_addrs: outcome_direct_addrs,
+            relay_url: outcome_relay_url,
         })
     }
 
@@ -1991,6 +2004,10 @@ struct JoinWire {
     scope: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    direct_addrs: Vec<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2113,6 +2130,53 @@ fn send_sigint_to_pid(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+pub(crate) fn sanitize_direct_addrs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        if out.len() >= MAX_PAIR_DIRECT_ADDRS {
+            break;
+        }
+        let Ok(parsed) = item.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        if parsed.port() == 0 {
+            continue;
+        }
+        let canonical = parsed.to_string();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+fn is_placeholder_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443_u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80_u16, r)
+    } else {
+        return false;
+    };
+    let (authority_raw, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    if !path.is_empty() {
+        return false;
+    }
+    let authority = authority_raw.to_ascii_lowercase();
+    let (host, has_default_port) = if let Some(stripped) = authority.strip_suffix(":443") {
+        (stripped, default_port == 443)
+    } else if let Some(stripped) = authority.strip_suffix(":80") {
+        (stripped, default_port == 80)
+    } else {
+        (authority.as_str(), true)
+    };
+    has_default_port && matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 fn sanitize_optional_label(raw: Option<String>) -> Option<String> {
@@ -2272,4 +2336,71 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_relay_url_matches_only_default_port_loopback() {
+        for placeholder in [
+            "https://localhost",
+            "https://localhost/",
+            "https://LOCALHOST:443/",
+            "http://localhost/",
+            "http://localhost:80/",
+            "https://127.0.0.1/",
+            "https://127.0.0.1:443",
+            "http://127.0.0.1:80/",
+            "https://[::1]/",
+            "https://[::1]:443/",
+            "http://[::1]:80/",
+        ] {
+            assert!(is_placeholder_relay_url(placeholder), "{placeholder}");
+        }
+        for real in [
+            "https://localhost:34221/",
+            "http://127.0.0.1:8080/",
+            "https://[::1]:8443/",
+            "https://localhost/relay",
+            "http://localhost:443/",
+            "https://localhost:80/",
+            "https://relay.example.com/",
+            "ftp://localhost/",
+            "not-a-url",
+        ] {
+            assert!(!is_placeholder_relay_url(real), "{real}");
+        }
+    }
+
+    #[test]
+    fn sanitize_direct_addrs_validates_canonicalizes_dedups_and_caps() {
+        let raw: Vec<String> = vec![
+            String::from("not-a-socket"),
+            String::from("192.168.1.1:0"),
+            String::from(" 192.168.1.10:5000 "),
+            String::from("192.168.1.10:5000"),
+            String::from("[fd00:0000::1]:5001"),
+            String::from("[fd00::1]:5001"),
+        ]
+        .into_iter()
+        .chain((1..=10).map(|n| format!("10.0.0.{n}:5002")))
+        .collect();
+        let cleaned = sanitize_direct_addrs(&raw);
+        assert_eq!(cleaned.len(), MAX_PAIR_DIRECT_ADDRS);
+        assert_eq!(
+            cleaned,
+            vec![
+                "192.168.1.10:5000",
+                "[fd00::1]:5001",
+                "10.0.0.1:5002",
+                "10.0.0.2:5002",
+                "10.0.0.3:5002",
+                "10.0.0.4:5002",
+                "10.0.0.5:5002",
+                "10.0.0.6:5002",
+            ]
+        );
+    }
 }

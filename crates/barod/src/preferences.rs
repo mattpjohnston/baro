@@ -8,6 +8,7 @@ use baro_core::types::{HostId, Lens};
 use crate::client::{
     default_hosts_registry_path, load_host_registry, lock_config, save_config, update_lenses,
 };
+use crate::pairing::{AcceptInviteOutcome, PairHelperClient, sanitize_direct_addrs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LensEdit {
@@ -219,6 +220,64 @@ pub fn edit_hosts(
     edit(&current)?.apply(&mut current)?;
     save_config(&path, &current)?;
     Ok(current)
+}
+
+/// Builds an [`Endpoint::Pair`] from an accepted pairing invite without stamping the local
+/// friendly label into `host_id`.
+///
+/// Places validated `extra_direct_addrs` ahead of `outcome.direct_addrs`, deduplicates, and caps
+/// the list at [`MAX_PAIR_DIRECT_ADDRS`]. Prefers `client.config().relay_url` over
+/// `outcome.relay_url`.
+#[must_use]
+pub fn build_paired_host_endpoint(
+    client: &PairHelperClient,
+    outcome: &AcceptInviteOutcome,
+    extra_direct_addrs: &[String],
+) -> Endpoint {
+    let combined: Vec<String> = extra_direct_addrs
+        .iter()
+        .chain(outcome.direct_addrs.iter())
+        .cloned()
+        .collect();
+    let direct_addrs = sanitize_direct_addrs(&combined);
+    Endpoint::Pair {
+        endpoint_id: outcome.host_endpoint_id.as_str().to_owned(),
+        relay_url: client
+            .config()
+            .relay_url
+            .clone()
+            .or_else(|| outcome.relay_url.clone()),
+        host_id: None,
+        direct_addrs,
+    }
+}
+
+/// Atomically saves an accepted `Endpoint::Pair` entry under a user-chosen `label` without
+/// stamping `label` into `Endpoint::Pair.host_id`.
+///
+/// # Errors
+/// Returns an `io::Error` if the lock, read, validation, or atomic rename fails.
+pub fn save_accepted_pair_host_at(
+    path: &std::path::Path,
+    label: &HostId,
+    endpoint: Endpoint,
+) -> io::Result<HostRegistry> {
+    endpoint
+        .validate()
+        .map_err(|err| io::Error::new(ErrorKind::InvalidInput, err.to_string()))?;
+    let _lock = lock_config(path, "hosts.lock")?;
+    let mut current = load_host_registry(path)?;
+    current.upsert_paired_label(label.clone(), endpoint);
+    save_config(path, &current)?;
+    Ok(current)
+}
+
+/// Atomically saves an accepted `Endpoint::Pair` entry into the default host registry under `hosts.lock`.
+///
+/// # Errors
+/// Returns an `io::Error` if the lock, read, validation, or atomic rename fails.
+pub fn save_accepted_pair_host(label: &HostId, endpoint: Endpoint) -> io::Result<HostRegistry> {
+    save_accepted_pair_host_at(&default_hosts_registry_path(), label, endpoint)
 }
 
 /// Atomically upserts a paired `Endpoint::Pair` entry by stable `host_id` under `hosts.lock`.

@@ -1611,14 +1611,13 @@ fn run_pair_job(job: ManageJob) -> JobOutcome {
                     {
                         match HostId::new(&save_label)
                             .map_err(|e| e.to_string())
-                            .and_then(|host_id| {
-                                let ep = Endpoint::Pair {
-                                    endpoint_id: outcome.host_endpoint_id.as_str().to_owned(),
-                                    relay_url: client.config().relay_url.clone(),
-                                    host_id: Some(host_id.as_str().to_owned()),
-                                    direct_addrs,
-                                };
-                                barod::preferences::upsert_paired_host(&host_id, ep)
+                            .and_then(|label| {
+                                let ep = barod::preferences::build_paired_host_endpoint(
+                                    &client,
+                                    &outcome,
+                                    &direct_addrs,
+                                );
+                                barod::preferences::save_accepted_pair_host(&label, ep)
                                     .map_err(|e| e.to_string())
                             }) {
                             Ok(reg) => updated_hosts = Some(reg),
