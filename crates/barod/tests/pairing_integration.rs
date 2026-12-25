@@ -2530,6 +2530,11 @@ mod live_pq_e2e {
                 terminal_cols: None,
                 terminal_rows: None,
             })?;
+            assert!(
+                opened.session.relay_url.is_none(),
+                "placeholder localhost relay must be omitted from open_pairing, got {:?}",
+                opened.session.relay_url
+            );
             let invite_id = opened.session.invite_id.clone();
             let invite = opened.session.invite_token.ok_or("missing invite")?;
 
@@ -2617,6 +2622,10 @@ mod live_pq_e2e {
                 assert!(
                     !msg.contains("helper rpc timed out"),
                     "revoked inspect timed out: {msg}"
+                );
+                assert!(
+                    !msg.contains("permission denied: permission denied"),
+                    "revoked inspect duplicated permission denied prefix: {msg}"
                 );
                 assert!(
                     started.elapsed() < Duration::from_secs(3),
