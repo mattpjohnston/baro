@@ -9,6 +9,7 @@ pub mod lens;
 pub mod markers;
 pub mod network;
 pub mod pairing;
+pub mod preferences;
 pub mod presentation;
 pub mod profiles;
 pub mod protocol;

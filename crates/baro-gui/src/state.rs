@@ -1861,6 +1861,7 @@ impl GuiState {
             GuiAction::ToggleHudOverlay
             | GuiAction::ToggleQuickGlance
             | GuiAction::OpenSettings
+            | GuiAction::OpenPreferences
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),

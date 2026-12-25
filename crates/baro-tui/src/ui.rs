@@ -18,7 +18,8 @@ use baro_core::types::{
 };
 use baro_core::workloads::StabilizedWorkload;
 
-use crate::app::{AppState, ComparisonNotice, ComparisonState, InputMode};
+use crate::app::{AppState, ComparisonNotice, ComparisonState, InputMode, SettingsTab};
+use crate::client_prefs::ClientPrefsField;
 use crate::settings::{
     ActiveDaemonState, ConfirmDaemonAction, PendingSettingsOp, SettingsBannerKind, SettingsField,
     SettingsTarget,
@@ -3269,36 +3270,48 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette:
     };
 
     if let Some(hdr) = hdr_area {
-        render_settings_header(frame, hdr, state, narrow, palette);
+        match state.settings_tab {
+            SettingsTab::Daemon => render_settings_header(frame, hdr, state, narrow, palette),
+            SettingsTab::Preferences => {
+                render_client_prefs_header(frame, hdr, state, narrow, palette);
+            }
+        }
     }
     if let Some(rule) = top_rule {
         render_hairline(frame, rule, palette);
     }
 
     let mut lines = Vec::new();
-    push_settings_field_lines(&mut lines, state, narrow, width, palette);
-    push_settings_status_lines(&mut lines, state, body_area.height, width, palette);
-    let editor = &state.settings;
-    if !(editor.target.is_unsupported() || editor.demo_mode && editor.target.is_local())
-        && editor.confirm_action.is_none()
-    {
-        let actions = if editor.target.is_remote() {
-            if editor.target.can_restart() && !editor.unknown_outcome {
-                " Daemon: [r] Restart  [g] Reload"
-            } else {
-                " Daemon: [g] Reload (read-only)"
+    match state.settings_tab {
+        SettingsTab::Daemon => {
+            push_settings_field_lines(&mut lines, state, narrow, width, palette);
+            push_settings_status_lines(&mut lines, state, body_area.height, width, palette);
+            let editor = &state.settings;
+            if !(editor.target.is_unsupported() || editor.demo_mode && editor.target.is_local())
+                && editor.confirm_action.is_none()
+            {
+                let actions = if editor.target.is_remote() {
+                    if editor.target.can_restart() && !editor.unknown_outcome {
+                        " Daemon: [r] Restart  [g] Reload"
+                    } else {
+                        " Daemon: [g] Reload (read-only)"
+                    }
+                } else if width >= 54 {
+                    " Daemon: [s] Start  [x] Stop  [r] Restart  [g] Reload"
+                } else {
+                    " Daemon: [s]Start [x]Stop [r]Restart [g]Reload"
+                };
+                lines.push(Line::from(Span::styled(
+                    truncate(actions, width),
+                    Style::default().fg(palette.text_secondary),
+                )));
             }
-        } else if width >= 54 {
-            " Daemon: [s] Start  [x] Stop  [r] Restart  [g] Reload"
-        } else {
-            " Daemon: [s]Start [x]Stop [r]Restart [g]Reload"
-        };
-        lines.push(Line::from(Span::styled(
-            truncate(actions, width),
-            Style::default().fg(palette.text_secondary),
-        )));
+            push_settings_notice_lines(&mut lines, state, body_area.height, width, palette);
+        }
+        SettingsTab::Preferences => {
+            push_client_prefs_lines(&mut lines, state, narrow, body_area.height, width, palette);
+        }
     }
-    push_settings_notice_lines(&mut lines, state, body_area.height, width, palette);
     lines.truncate(usize::from(body_area.height));
     frame.render_widget(Paragraph::new(lines), body_area);
 
@@ -3306,8 +3319,217 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette:
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = ftr_area {
-        render_settings_footer(frame, ftr, state, width, palette);
+        match state.settings_tab {
+            SettingsTab::Daemon => render_settings_footer(frame, ftr, state, width, palette),
+            SettingsTab::Preferences => render_client_prefs_footer(frame, ftr, width, palette),
+        }
     }
+}
+
+fn render_client_prefs_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    narrow: bool,
+    palette: &ThemePalette,
+) {
+    let title = if narrow {
+        "Client preferences"
+    } else {
+        "Settings — Client preferences"
+    };
+    let mut spans = vec![
+        Span::styled(
+            " baro  ",
+            Style::default()
+                .fg(palette.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate(title, usize::from(area.width).saturating_sub(18)),
+            Style::default().fg(palette.accent),
+        ),
+    ];
+    if state.client_prefs.pending {
+        spans.push(Span::styled(
+            "  saving…",
+            Style::default().fg(palette.accent),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn push_client_prefs_lines(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    narrow: bool,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let target_text = if narrow {
+        " Target: shared preferences.json"
+    } else {
+        " Target: shared preferences.json (this device)"
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(target_text, width),
+        Style::default().fg(palette.text_secondary),
+    )));
+    push_client_prefs_fields(lines, state, narrow, body_height, width, palette);
+    push_client_prefs_status(lines, state, body_height, width, palette);
+}
+
+fn push_client_prefs_fields(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    narrow: bool,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.client_prefs;
+    let all_fields = ClientPrefsField::ALL;
+    let body_rows = usize::from(body_height);
+    let reserved_footer_lines = if body_rows >= 14 { 5 } else { 3 };
+    let visible_field_rows = body_rows
+        .saturating_sub(1 + reserved_footer_lines)
+        .clamp(1, all_fields.len());
+    let focused_idx = editor.focused.index();
+    let window_start = (focused_idx + 1).saturating_sub(visible_field_rows);
+    let label_width = if narrow { 18 } else { 22 };
+
+    for field in all_fields
+        .iter()
+        .skip(window_start)
+        .take(visible_field_rows)
+    {
+        let focused = *field == editor.focused;
+        let cursor = if focused { '▸' } else { ' ' };
+        let bg = if focused {
+            palette.surface_hover
+        } else {
+            palette.bg
+        };
+        let raw_val = field.value_label(&editor.draft);
+        let value = if focused {
+            format!("< {raw_val} >")
+        } else {
+            String::from(raw_val)
+        };
+        let suffix = if *field == ClientPrefsField::TerminalColors && width >= 50 {
+            "  (TUI)"
+        } else {
+            ""
+        };
+        let prefix = format!(" {cursor} {}", pad_right(field.label(narrow), label_width));
+        let avail = width.saturating_sub(display_width(&prefix) + 1);
+        let val_color = if focused {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(palette.text_primary).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                truncate(&format!("{value}{suffix}"), avail),
+                Style::default()
+                    .fg(val_color)
+                    .bg(bg)
+                    .add_modifier(if focused {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ]));
+    }
+}
+
+fn push_client_prefs_status(
+    lines: &mut Vec<Line<'_>>,
+    state: &AppState,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let editor = &state.client_prefs;
+    if body_height >= 15 {
+        lines.push(Line::from(""));
+    }
+
+    let (saved_line, saved_color) = match editor.saved {
+        Some(saved) => (
+            format!(
+                " Saved:  {} · Motion {} · Colors {}",
+                saved.appearance.label(),
+                saved.motion.label(),
+                saved.terminal_colors.label()
+            ),
+            palette.text_primary,
+        ),
+        None => (
+            String::from(" Saved:  unreadable preferences.json (file preserved)"),
+            palette.stall,
+        ),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&saved_line, width),
+        Style::default().fg(saved_color),
+    )));
+
+    let gui_density = editor.saved.unwrap_or(editor.draft).window_density.label();
+    let density_note = if editor.cli_theme_override {
+        format!(" GUI density: {gui_density} · CLI --theme override active")
+    } else {
+        format!(" GUI density: {gui_density} (independent from terminal colors)")
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&density_note, width),
+        Style::default().fg(palette.text_secondary),
+    )));
+
+    if let Some(banner) = &editor.banner {
+        let color = match banner.kind {
+            SettingsBannerKind::Info => palette.accent,
+            SettingsBannerKind::Warning => palette.pressure,
+            SettingsBannerKind::Error => palette.stall,
+        };
+        for wrapped in wrap_lines(" ", &banner.text, width) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(color),
+            )));
+        }
+    } else if editor.is_dirty() {
+        lines.push(Line::from(Span::styled(
+            truncate(" Unsaved changes — [Enter] save, [Esc] cancel.", width),
+            Style::default().fg(palette.pressure),
+        )));
+    }
+}
+
+fn render_client_prefs_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    width: usize,
+    palette: &ThemePalette,
+) {
+    let hint = if width >= 96 {
+        " [←/→] Change  [↑/↓] Field  [Enter] Save  [d] Defaults  [g] Reload  [p] Daemon  [Esc] Cancel"
+    } else if width >= 70 {
+        " [←/→]Change [Enter]Save [d]Reset [g]Reload [p]Daemon [Esc]Cancel"
+    } else {
+        " [←/→]Set [Enter]Save [d]Reset [g]Load [p]Daemon [Esc]"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(hint, width),
+            Style::default().fg(palette.text_secondary),
+        ))),
+        area,
+    );
 }
 
 fn render_settings_header(
@@ -3724,31 +3946,31 @@ fn render_settings_footer(
         Some(ConfirmDaemonAction::Restart) => " [y/Enter] Confirm restart  [n/Esc] Cancel",
         Some(ConfirmDaemonAction::Stop) => " [y/Enter] Confirm stop  [n/Esc] Cancel",
         None if editor.demo_mode && editor.target.is_local() => {
-            " Demo mode (read-only)  [Esc] Close"
+            " Demo mode (read-only)  [p] Prefs  [Esc] Close"
         }
-        None if editor.target.is_unsupported() => " Unsupported transport  [Esc] Close",
+        None if editor.target.is_unsupported() => " Unsupported transport  [p] Prefs  [Esc] Close",
         None if editor.target.is_remote() && !editor.target.can_restart() => {
-            " Read-only  [g] Reload  [Esc] Close"
+            " Read-only  [g] Reload  [p] Prefs  [Esc] Close"
         }
         None if editor.target.is_remote() && editor.unknown_outcome => {
-            " Unknown outcome  [g] Reload  [Esc] Close"
+            " Unknown outcome  [g] Reload  [p] Prefs  [Esc] Close"
         }
         None if editor.target.is_remote() && width >= 96 => {
-            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [r] Restart  [g] Reload  [Esc] Close"
+            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [r] Restart  [g] Reload  [p] Prefs  [Esc] Close"
         }
         None if editor.target.is_remote() => {
-            " [Enter]Save [d]Reset [r]Restart [g]Reload [Esc]Close"
+            " [Enter]Save [d]Reset [r]Restart [g]Reload [p]Prefs [Esc]"
         }
         None if width >= 116 => {
-            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [g] Reload  [Esc] Close"
+            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [g] Reload  [p] Prefs  [Esc] Close"
         }
         None if width >= 96 => {
-            " [0-9] Edit  [Enter] Save  [d] Reset  [s] Start  [x] Stop  [r] Restart  [g] Reload  [Esc] Close"
+            " [0-9] Edit  [Enter] Save  [d] Reset  [s] Start  [x] Stop  [r] Restart  [g] Reload  [p] Prefs  [Esc] Close"
         }
         None if width >= 70 => {
-            " [Enter]Save [d]Reset [s]Start [x]Stop [r]Restart [g]Reload [Esc]Close"
+            " [Enter]Save [d]Reset [s]Start [x]Stop [r]Restart [g]Reload [p]Prefs [Esc]"
         }
-        None => " [0-9]Edit [Enter]Save [d]Reset [s/x/r/g]Daemon [Esc]Back",
+        None => " [0-9]Edit [Enter]Save [d]Reset [p]Prefs [Esc]Back",
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -3865,7 +4087,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
     let control_entries: [(&str, &str); 15] = [
-        (",", "Local daemon settings (interval, history)"),
+        (", / a", "Local daemon settings; [a] client prefs"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
         ("h / Tab", "Choose a host or cycle through hosts"),

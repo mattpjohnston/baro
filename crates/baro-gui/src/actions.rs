@@ -44,6 +44,7 @@ pub enum GuiAction {
     CycleTrayReadout,
     ToggleShowAllIdle,
     OpenSettings,
+    OpenPreferences,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -267,6 +268,12 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             GuiAction::OpenSettings,
         ),
         (
+            "Settings",
+            "Client preferences (appearance, motion, density)",
+            "",
+            GuiAction::OpenPreferences,
+        ),
+        (
             "Overlay",
             "Toggle Gaming HUD overlay",
             hud_shortcut,
@@ -290,6 +297,19 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             "i",
             GuiAction::ToggleShowAllIdle,
         ),
+    ] {
+        entries.push(CommandEntry {
+            group,
+            label: String::from(label),
+            shortcut,
+            action,
+        });
+    }
+    push_appearance_palette_commands(entries);
+}
+
+fn push_appearance_palette_commands(entries: &mut Vec<CommandEntry>) {
+    for (group, label, shortcut, action) in [
         (
             "Appearance",
             "Cycle theme (Native / Dark / Daylight)",

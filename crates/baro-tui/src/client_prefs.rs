@@ -1,0 +1,486 @@
+//! Pure keyboard state machine for shared client presentation preferences (`preferences.json`).
+//!
+//! Edits shared presentation fields (`appearance`, `light_theme`, `dark_theme`, `motion`,
+//! `cursor_trail`, `cursor_effect`, `glass`) and independent TUI `terminal_colors`, while keeping
+//! GUI `window_density` independent and preserving unsaved drafts on conflicts or invalid files.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use baro_core::preferences::{ClientPreferences, TerminalColors};
+
+use crate::settings::SettingsBanner;
+
+/// Focused row in the TUI Client Preferences screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientPrefsField {
+    #[default]
+    Appearance,
+    LightTheme,
+    DarkTheme,
+    Motion,
+    CursorTrail,
+    CursorEffect,
+    Glass,
+    TerminalColors,
+}
+
+impl ClientPrefsField {
+    pub const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::LightTheme,
+        Self::DarkTheme,
+        Self::Motion,
+        Self::CursorTrail,
+        Self::CursorEffect,
+        Self::Glass,
+        Self::TerminalColors,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::LightTheme => 1,
+            Self::DarkTheme => 2,
+            Self::Motion => 3,
+            Self::CursorTrail => 4,
+            Self::CursorEffect => 5,
+            Self::Glass => 6,
+            Self::TerminalColors => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self, narrow: bool) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::LightTheme => "Light theme",
+            Self::DarkTheme => "Dark theme",
+            Self::Motion => "Motion",
+            Self::CursorTrail => "Cursor trail",
+            Self::CursorEffect => "Cursor effect",
+            Self::Glass if narrow => "Glass chrome",
+            Self::Glass => "Translucent chrome",
+            Self::TerminalColors => "Terminal colors",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Appearance => Self::LightTheme,
+            Self::LightTheme => Self::DarkTheme,
+            Self::DarkTheme => Self::Motion,
+            Self::Motion => Self::CursorTrail,
+            Self::CursorTrail => Self::CursorEffect,
+            Self::CursorEffect => Self::Glass,
+            Self::Glass => Self::TerminalColors,
+            Self::TerminalColors => Self::Appearance,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Appearance => Self::TerminalColors,
+            Self::LightTheme => Self::Appearance,
+            Self::DarkTheme => Self::LightTheme,
+            Self::Motion => Self::DarkTheme,
+            Self::CursorTrail => Self::Motion,
+            Self::CursorEffect => Self::CursorTrail,
+            Self::Glass => Self::CursorEffect,
+            Self::TerminalColors => Self::Glass,
+        }
+    }
+
+    /// Formats the field's value from `prefs` in sentence case.
+    #[must_use]
+    pub const fn value_label(self, prefs: &ClientPreferences) -> &'static str {
+        match self {
+            Self::Appearance => prefs.appearance.label(),
+            Self::LightTheme => prefs.light_theme.label(),
+            Self::DarkTheme => prefs.dark_theme.label(),
+            Self::Motion => prefs.motion.label(),
+            Self::CursorTrail => {
+                if prefs.cursor_trail {
+                    "On"
+                } else {
+                    "Off"
+                }
+            }
+            Self::CursorEffect => prefs.cursor_effect.label(),
+            Self::Glass => {
+                if prefs.glass {
+                    "On"
+                } else {
+                    "Off"
+                }
+            }
+            Self::TerminalColors => prefs.terminal_colors.label(),
+        }
+    }
+
+    /// Cycles this field forward or backward without affecting independent settings.
+    pub const fn cycle(self, prefs: &mut ClientPreferences, forward: bool) {
+        match self {
+            Self::Appearance => {
+                prefs.appearance = if forward {
+                    prefs.appearance.next()
+                } else {
+                    prefs.appearance.prev()
+                };
+            }
+            Self::LightTheme => prefs.light_theme = prefs.light_theme.toggle(),
+            Self::DarkTheme => prefs.dark_theme = prefs.dark_theme.toggle(),
+            Self::Motion => {
+                prefs.motion = if forward {
+                    prefs.motion.next()
+                } else {
+                    prefs.motion.prev()
+                };
+            }
+            Self::CursorTrail => prefs.cursor_trail = !prefs.cursor_trail,
+            Self::CursorEffect => prefs.cursor_effect = prefs.cursor_effect.toggle(),
+            Self::Glass => prefs.glass = !prefs.glass,
+            Self::TerminalColors => {
+                prefs.terminal_colors = if forward {
+                    prefs.terminal_colors.next()
+                } else {
+                    prefs.terminal_colors.prev()
+                };
+            }
+        }
+    }
+}
+
+/// Non-blocking I/O command requested by [`ClientPrefsEditor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientPrefsCommand {
+    Reload {
+        overwrite_draft: bool,
+    },
+    Save {
+        expected: ClientPreferences,
+        updated: ClientPreferences,
+    },
+}
+
+/// Asynchronous result delivered back to [`ClientPrefsEditor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientPrefsEvent {
+    Reloaded {
+        result: Result<ClientPreferences, String>,
+        overwrite_draft: bool,
+    },
+    Saved(ClientPreferences),
+    SaveConflict {
+        message: String,
+        latest: Result<ClientPreferences, String>,
+    },
+    SaveFailed(String),
+    ExternalUpdated(Result<ClientPreferences, String>),
+}
+
+/// Outcome of handling one key event while the Client Preferences tab is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientPrefsKeyOutcome {
+    Ignore,
+    Redraw,
+    Close,
+    SwitchToDaemon,
+}
+
+/// Keyboard editor for shared presentation preferences and independent TUI terminal colors.
+#[derive(Debug, Clone)]
+// REASON(2026-12-25): Independent flags separate in-flight I/O, conflict state, external drift, and CLI one-run theme override.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ClientPrefsEditor {
+    pub focused: ClientPrefsField,
+    pub draft: ClientPreferences,
+    pub saved: Option<ClientPreferences>,
+    pub load_error: Option<String>,
+    pub pending: bool,
+    pub conflict: bool,
+    pub external_changed: bool,
+    pub cli_theme_override: bool,
+    pub banner: Option<SettingsBanner>,
+    queued_command: Option<ClientPrefsCommand>,
+}
+
+impl Default for ClientPrefsEditor {
+    fn default() -> Self {
+        let defaults = ClientPreferences::default();
+        Self {
+            focused: ClientPrefsField::Appearance,
+            draft: defaults,
+            saved: Some(defaults),
+            load_error: None,
+            pending: false,
+            conflict: false,
+            external_changed: false,
+            cli_theme_override: false,
+            banner: None,
+            queued_command: None,
+        }
+    }
+}
+
+impl ClientPrefsEditor {
+    /// Seeds initial loaded preferences or startup malformed-file error without creating files.
+    pub fn seed_loaded(&mut self, result: Result<ClientPreferences, String>) {
+        self.pending = false;
+        self.conflict = false;
+        self.external_changed = false;
+        match result {
+            Ok(prefs) => {
+                self.saved = Some(prefs);
+                self.draft = prefs;
+                self.load_error = None;
+                self.banner = None;
+            }
+            Err(err) => {
+                self.saved = None;
+                self.draft = ClientPreferences::default();
+                self.load_error = Some(err.clone());
+                self.banner = Some(SettingsBanner::error(format!(
+                    "Could not read preferences.json: {err}"
+                )));
+            }
+        }
+    }
+
+    /// Opens or focuses the Client Preferences tab, queuing a non-blocking refresh when clean.
+    pub fn open(&mut self) {
+        if !self.is_dirty() && !self.pending && self.queued_command.is_none() {
+            self.queued_command = Some(ClientPrefsCommand::Reload {
+                overwrite_draft: false,
+            });
+        }
+    }
+
+    /// Discards unsaved changes and reverts draft back to the last loaded saved state.
+    pub fn cancel(&mut self) {
+        self.conflict = false;
+        self.external_changed = false;
+        if let Some(saved) = self.saved {
+            self.draft = saved;
+            self.banner = None;
+        } else if let Some(err) = &self.load_error {
+            self.draft = ClientPreferences::default();
+            self.banner = Some(SettingsBanner::error(format!(
+                "Could not read preferences.json: {err}"
+            )));
+        }
+    }
+
+    /// Whether the current draft differs from the last cleanly loaded preferences.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        match self.saved {
+            Some(saved) => self.draft != saved,
+            None => self.draft != ClientPreferences::default(),
+        }
+    }
+
+    /// Takes the next queued background I/O command, if any.
+    pub const fn take_command(&mut self) -> Option<ClientPrefsCommand> {
+        self.queued_command.take()
+    }
+
+    /// Terminal colors currently active for live rendering or preview while editing.
+    #[must_use]
+    pub fn effective_terminal_colors(&self, editing: bool) -> TerminalColors {
+        if editing {
+            self.draft.terminal_colors
+        } else {
+            self.saved
+                .map_or(TerminalColors::Inherit, |s| s.terminal_colors)
+        }
+    }
+
+    /// Applies one background worker event, preserving unsaved drafts on conflict or error.
+    pub fn apply_event(&mut self, event: ClientPrefsEvent) {
+        match event {
+            ClientPrefsEvent::Reloaded {
+                result: Ok(prefs),
+                overwrite_draft,
+            } => {
+                self.pending = false;
+                if !overwrite_draft && (self.is_dirty() || self.conflict) {
+                    if self.saved != Some(prefs) {
+                        self.external_changed = true;
+                        self.banner = Some(SettingsBanner::warning(
+                            "Preferences changed in another client. Draft kept; [g] reload or [Enter] review conflict.",
+                        ));
+                    }
+                    return;
+                }
+                self.conflict = false;
+                self.external_changed = false;
+                self.saved = Some(prefs);
+                self.draft = prefs;
+                self.load_error = None;
+                self.banner = None;
+            }
+            ClientPrefsEvent::Reloaded {
+                result: Err(err), ..
+            } => {
+                self.pending = false;
+                self.saved = None;
+                self.load_error = Some(err.clone());
+                self.banner = Some(SettingsBanner::error(format!(
+                    "Could not read preferences.json: {err}"
+                )));
+            }
+            ClientPrefsEvent::Saved(saved) => {
+                self.pending = false;
+                self.conflict = false;
+                self.external_changed = false;
+                self.saved = Some(saved);
+                self.draft = saved;
+                self.load_error = None;
+                self.banner = Some(SettingsBanner::info(
+                    "Saved preferences.json (applies live across clients).",
+                ));
+            }
+            ClientPrefsEvent::SaveConflict { message, latest } => {
+                self.pending = false;
+                self.conflict = true;
+                self.external_changed = false;
+                match latest {
+                    Ok(latest_prefs) => {
+                        // Keep the user's edited shared + TUI fields while adopting the latest independent GUI density.
+                        self.draft = latest_prefs.with_tui_fields_from(self.draft);
+                        self.saved = Some(latest_prefs);
+                        self.load_error = None;
+                        self.banner = Some(SettingsBanner::warning(
+                            "Conflict: another client updated preferences.json. Draft kept; [Enter] save over latest or [g] reload.",
+                        ));
+                    }
+                    Err(err) => {
+                        self.saved = None;
+                        self.load_error = Some(err.clone());
+                        self.banner = Some(SettingsBanner::error(format!(
+                            "Conflict ({message}); reload failed: {err}"
+                        )));
+                    }
+                }
+            }
+            ClientPrefsEvent::SaveFailed(err) => {
+                self.pending = false;
+                self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
+            }
+            ClientPrefsEvent::ExternalUpdated(Ok(latest)) => {
+                if self.saved == Some(latest) && self.load_error.is_none() {
+                    return;
+                }
+                if self.is_dirty() || self.conflict {
+                    self.external_changed = true;
+                    self.banner = Some(SettingsBanner::warning(
+                        "Preferences changed in another client. Draft kept; [g] reload or [Enter] review conflict.",
+                    ));
+                } else {
+                    self.saved = Some(latest);
+                    self.draft = latest;
+                    self.load_error = None;
+                    self.conflict = false;
+                    self.external_changed = false;
+                    self.banner = None;
+                }
+            }
+            ClientPrefsEvent::ExternalUpdated(Err(err)) => {
+                self.saved = None;
+                self.load_error = Some(err.clone());
+                self.banner = Some(SettingsBanner::error(format!(
+                    "preferences.json became unreadable: {err}"
+                )));
+            }
+        }
+    }
+
+    /// Handles a keyboard event while the Client Preferences tab is open.
+    pub fn handle_key(&mut self, key: KeyEvent) -> ClientPrefsKeyOutcome {
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        if !plain_mod {
+            return ClientPrefsKeyOutcome::Ignore;
+        }
+        let is_press = key.kind == KeyEventKind::Press;
+
+        if key.code == KeyCode::Esc && is_press {
+            self.cancel();
+            return ClientPrefsKeyOutcome::Close;
+        }
+        if self.pending {
+            return ClientPrefsKeyOutcome::Ignore;
+        }
+
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.focused = self.focused.next();
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                self.focused = self.focused.prev();
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Right | KeyCode::Char('l' | ' ') => {
+                self.focused.cycle(&mut self.draft, true);
+                if !self.conflict && !self.external_changed {
+                    self.banner = None;
+                }
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.focused.cycle(&mut self.draft, false);
+                if !self.conflict && !self.external_changed {
+                    self.banner = None;
+                }
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Char('d' | 'D') if is_press => {
+                let base = self.saved.unwrap_or(self.draft);
+                self.draft = base.reset_tui_defaults();
+                self.banner = Some(SettingsBanner::info(
+                    "Defaults loaded (GUI density kept). Press [Enter] to save.",
+                ));
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Char('g' | 'G') if is_press => {
+                self.pending = true;
+                self.conflict = false;
+                self.external_changed = false;
+                self.banner = Some(SettingsBanner::info("Reloading preferences.json…"));
+                self.queued_command = Some(ClientPrefsCommand::Reload {
+                    overwrite_draft: true,
+                });
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Enter if is_press => {
+                self.request_save();
+                ClientPrefsKeyOutcome::Redraw
+            }
+            KeyCode::Char('p' | 'P') if is_press => ClientPrefsKeyOutcome::SwitchToDaemon,
+            _ => ClientPrefsKeyOutcome::Ignore,
+        }
+    }
+
+    fn request_save(&mut self) {
+        let Some(expected) = self.saved else {
+            self.banner = Some(SettingsBanner::error(
+                "Cannot save until preferences.json loads cleanly. Repair or move it aside, then press [g].",
+            ));
+            return;
+        };
+        // Keep GUI window density independent from TUI edits.
+        let updated = expected.with_tui_fields_from(self.draft);
+        if updated == expected && !self.conflict && !self.external_changed {
+            self.banner = Some(SettingsBanner::info(
+                "Saved preferences already match the current draft.",
+            ));
+            return;
+        }
+        self.pending = true;
+        self.banner = Some(SettingsBanner::info("Saving preferences.json…"));
+        self.queued_command = Some(ClientPrefsCommand::Save { expected, updated });
+    }
+}

@@ -1,14 +1,255 @@
-//! Shared edits to the local lens book and host registry.
+//! Shared edits to client presentation preferences, the local lens book, and the host registry.
+use std::fs;
 use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+use baro_core::preferences::ClientPreferences;
 use baro_core::profiles::{LensBook, LensConfig, Profile, Trigger};
 use baro_core::types::{HostId, Lens};
 
 use crate::client::{
-    default_hosts_registry_path, load_host_registry, lock_config, save_config, update_lenses,
+    config_dir, default_hosts_registry_path, load_host_registry, lock_config, save_config,
+    update_lenses,
 };
 use crate::pairing::{AcceptInviteOutcome, PairHelperClient, sanitize_direct_addrs};
+
+/// Provenance of a loaded [`ClientPreferences`] value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreferencesSource {
+    /// Loaded from the canonical `preferences.json` (or explicit `BARO_GUI_PREFS_PATH`).
+    File(PathBuf),
+    /// Loaded read-only from legacy `<config_dir>/gui-preferences` because `preferences.json` does not exist yet.
+    LegacyFallback(PathBuf),
+    /// Neither file exists yet; built-in defaults apply without writing to disk.
+    Defaults,
+}
+
+impl PreferencesSource {
+    #[must_use]
+    pub const fn cli_tag(&self) -> &'static str {
+        match self {
+            Self::File(_) => "file",
+            Self::LegacyFallback(_) => "legacy_fallback",
+            Self::Defaults => "defaults",
+        }
+    }
+
+    #[must_use]
+    pub fn legacy_path(&self) -> Option<&Path> {
+        match self {
+            Self::LegacyFallback(path) => Some(path.as_path()),
+            Self::File(_) | Self::Defaults => None,
+        }
+    }
+}
+
+/// Loaded [`ClientPreferences`] paired with the resolved config path and source metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedClientPreferences {
+    pub preferences: ClientPreferences,
+    pub path: PathBuf,
+    pub source: PreferencesSource,
+}
+
+/// Canonical persistence path for shared client preferences.
+///
+/// Honors `BARO_PREFS_PATH`, then `BARO_GUI_PREFS_PATH` (for backward compatibility with
+/// existing scripts, tests, and desktop users), otherwise `<config_dir>/preferences.json`.
+#[must_use]
+pub fn default_client_preferences_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("BARO_PREFS_PATH").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(explicit) = std::env::var_os("BARO_GUI_PREFS_PATH").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    config_dir().join("preferences.json")
+}
+
+/// Read-only legacy migration fallback path (`<config_dir>/gui-preferences`) when no explicit
+/// path override env var is active.
+#[must_use]
+pub fn legacy_gui_preferences_path() -> Option<PathBuf> {
+    if std::env::var_os("BARO_PREFS_PATH").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("BARO_GUI_PREFS_PATH").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    Some(config_dir().join("gui-preferences"))
+}
+
+fn parse_client_preferences_file(
+    path: &Path,
+    allow_legacy_text: bool,
+) -> io::Result<ClientPreferences> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            err
+        } else {
+            io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+        }
+    })?;
+    let trimmed = raw.trim_start();
+    let parsed = if !allow_legacy_text || trimmed.starts_with('{') {
+        ClientPreferences::from_json_str(&raw)
+    } else {
+        ClientPreferences::parse_legacy_gui_text(&raw)
+    };
+    parsed.map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{}: {err}. Repair this file or move it aside to use defaults",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn allows_legacy_text_at(path: &Path) -> bool {
+    !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Loads shared client preferences from `path` with optional read-only `legacy_fallback`.
+///
+/// Never creates files on disk and never falls back to legacy or defaults when `path` exists
+/// but is unreadable or malformed.
+///
+/// # Errors
+/// Reports unreadable or malformed files with `InvalidData` / I/O errors.
+pub fn load_client_preferences_with_source_at(
+    path: &Path,
+    legacy_fallback: Option<&Path>,
+) -> io::Result<LoadedClientPreferences> {
+    match parse_client_preferences_file(path, allows_legacy_text_at(path)) {
+        Ok(preferences) => Ok(LoadedClientPreferences {
+            preferences,
+            path: path.to_path_buf(),
+            source: PreferencesSource::File(path.to_path_buf()),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(legacy) = legacy_fallback {
+                match parse_client_preferences_file(legacy, true) {
+                    Ok(preferences) => {
+                        return Ok(LoadedClientPreferences {
+                            preferences,
+                            path: path.to_path_buf(),
+                            source: PreferencesSource::LegacyFallback(legacy.to_path_buf()),
+                        });
+                    }
+                    Err(legacy_err) if legacy_err.kind() == ErrorKind::NotFound => {}
+                    Err(legacy_err) => return Err(legacy_err),
+                }
+            }
+            Ok(LoadedClientPreferences {
+                preferences: ClientPreferences::default(),
+                path: path.to_path_buf(),
+                source: PreferencesSource::Defaults,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Loads shared client preferences from the default config path (and read-only legacy fallback).
+///
+/// # Errors
+/// Reports unreadable or malformed preference files without substituting defaults.
+pub fn load_client_preferences_with_source() -> io::Result<LoadedClientPreferences> {
+    let path = default_client_preferences_path();
+    let legacy = legacy_gui_preferences_path();
+    load_client_preferences_with_source_at(&path, legacy.as_deref())
+}
+
+/// Loads shared client preferences from `path` with optional read-only `legacy_fallback`.
+///
+/// # Errors
+/// Reports unreadable or malformed preference files without substituting defaults.
+pub fn load_client_preferences_at(
+    path: &Path,
+    legacy_fallback: Option<&Path>,
+) -> io::Result<ClientPreferences> {
+    load_client_preferences_with_source_at(path, legacy_fallback).map(|loaded| loaded.preferences)
+}
+
+/// Loads shared client preferences from the default config path.
+///
+/// # Errors
+/// Reports unreadable or malformed preference files without substituting defaults.
+pub fn load_client_preferences() -> io::Result<ClientPreferences> {
+    load_client_preferences_with_source().map(|loaded| loaded.preferences)
+}
+
+/// Atomically saves shared client preferences to `path` with compare-and-swap conflict detection.
+///
+/// Preserves the last valid file on conflict (`WouldBlock`), malformed disk state (`InvalidData`),
+/// or failed write. Leaves `legacy_fallback` untouched.
+///
+/// # Errors
+/// Returns `WouldBlock` on concurrent modification, `InvalidData` on a malformed existing file,
+/// or an I/O error if locking or atomic replacement fails.
+pub fn save_client_preferences_at(
+    path: &Path,
+    legacy_fallback: Option<&Path>,
+    expected: &ClientPreferences,
+    updated: &ClientPreferences,
+) -> io::Result<ClientPreferences> {
+    let _lock = lock_config(path, "lock")?;
+    let current = load_client_preferences_at(path, legacy_fallback)?;
+    check_current(&current, expected, "Preferences")?;
+    save_config(path, updated)?;
+    Ok(*updated)
+}
+
+/// Atomically saves shared client preferences to the default path with conflict detection.
+///
+/// # Errors
+/// Returns `WouldBlock` on conflict, `InvalidData` on a malformed file, or an I/O error.
+pub fn save_client_preferences(
+    expected: &ClientPreferences,
+    updated: &ClientPreferences,
+) -> io::Result<ClientPreferences> {
+    let path = default_client_preferences_path();
+    let legacy = legacy_gui_preferences_path();
+    save_client_preferences_at(&path, legacy.as_deref(), expected, updated)
+}
+
+/// Atomically edits shared client preferences at `path` while holding the writer lock.
+///
+/// # Errors
+/// Returns `WouldBlock` if `expected` does not match the file on disk, `InvalidData` if the
+/// existing file is malformed, or an I/O / validation error without altering the existing file.
+pub fn edit_client_preferences_at(
+    path: &Path,
+    legacy_fallback: Option<&Path>,
+    expected: Option<&ClientPreferences>,
+    edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
+) -> io::Result<ClientPreferences> {
+    let _lock = lock_config(path, "lock")?;
+    let mut current = load_client_preferences_at(path, legacy_fallback)?;
+    if let Some(expected) = expected {
+        check_current(&current, expected, "Preferences")?;
+    }
+    edit(&mut current).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    save_config(path, &current)?;
+    Ok(current)
+}
+
+/// Atomically edits shared client preferences at the default path while holding the writer lock.
+///
+/// # Errors
+/// Reports malformed existing files, validation failures, or I/O failures without overwriting.
+pub fn edit_client_preferences(
+    edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
+) -> io::Result<ClientPreferences> {
+    let path = default_client_preferences_path();
+    let legacy = legacy_gui_preferences_path();
+    edit_client_preferences_at(&path, legacy.as_deref(), None, edit)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LensEdit {

@@ -1,10 +1,15 @@
-//! Local desktop personalisation: motion style, cursor trail, theme slots, density and chrome glass.
+//! Desktop personalisation backed by shared `baro-core` / `barod` client preferences.
 //!
-//! Preferences are a GUI-only concern, so they live beside the window in a small `key=value` file
-//! rather than in daemon settings shared with the TUI and CLI.
+//! General presentation preferences (`appearance`, `light_theme`, `dark_theme`, `motion`,
+//! `cursor_trail`, `cursor_effect`, `glass`) share `<config_dir>/preferences.json` across the
+//! GUI, TUI, and CLI, while GUI window density stays independent from TUI terminal colors.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub use baro_core::preferences::{
+    AppearanceChoice, ClientPreferences, CursorEffect, DarkTheme, LightTheme, MotionStyle,
+};
 
 use crate::theme::{Density, GuiThemeMode, SystemAppearance};
 
@@ -27,139 +32,20 @@ pub(crate) fn refresh_reduce_motion(previous: bool) -> bool {
         || crate::overlay_sys::prefers_reduced_motion(previous)
 }
 
-/// How much the interface animates selection, rail, inspector and cursor feedback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MotionStyle {
-    #[default]
-    Snappy,
-    Natural,
-    Off,
-}
-
-impl MotionStyle {
-    pub const ALL: [Self; 3] = [Self::Snappy, Self::Natural, Self::Off];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Snappy => "Snappy",
-            Self::Natural => "Natural",
-            Self::Off => "Off",
-        }
-    }
-
-    /// Transition length, or `None` when motion is off or the OS asks for reduced motion.
-    #[must_use]
-    pub const fn duration(self, reduce_motion: bool) -> Option<Duration> {
-        if reduce_motion {
-            return None;
-        }
-        match self {
-            Self::Snappy => Some(Duration::from_millis(155)),
-            Self::Natural => Some(Duration::from_millis(300)),
-            Self::Off => None,
-        }
+/// Resolves an [`AppearanceChoice`] against the current OS light/dark appearance.
+#[must_use]
+pub const fn resolve_appearance(
+    choice: AppearanceChoice,
+    system: SystemAppearance,
+) -> SystemAppearance {
+    if choice.resolve_is_dark(matches!(system, SystemAppearance::Dark)) {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
     }
 }
 
-/// Shape of the transient mark left by the history cursor while scrubbing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CursorEffect {
-    /// A short directional fade trailing the cursor.
-    #[default]
-    Wake,
-    /// An expanding ring at the selected sample.
-    Ripple,
-}
-
-impl CursorEffect {
-    pub const ALL: [Self; 2] = [Self::Wake, Self::Ripple];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Wake => "Wake",
-            Self::Ripple => "Ripple",
-        }
-    }
-}
-
-/// Which polarity the window uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AppearanceChoice {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl AppearanceChoice {
-    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-
-    #[must_use]
-    pub const fn resolve(self, system: SystemAppearance) -> SystemAppearance {
-        match self {
-            Self::System => system,
-            Self::Light => SystemAppearance::Light,
-            Self::Dark => SystemAppearance::Dark,
-        }
-    }
-}
-
-/// Palette used whenever the window is light.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LightTheme {
-    /// The platform's own light palette.
-    #[default]
-    Native,
-    /// Baro's calibrated daylight canvas.
-    Daylight,
-}
-
-impl LightTheme {
-    pub const ALL: [Self; 2] = [Self::Native, Self::Daylight];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Native => "Native",
-            Self::Daylight => "Daylight",
-        }
-    }
-}
-
-/// Palette used whenever the window is dark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DarkTheme {
-    /// The platform's own dark palette.
-    #[default]
-    Native,
-    /// Baro's slate instrument canvas.
-    Instrument,
-}
-
-impl DarkTheme {
-    pub const ALL: [Self; 2] = [Self::Native, Self::Instrument];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Native => "Native",
-            Self::Instrument => "Instrument",
-        }
-    }
-}
-
-/// Everything a person can personalise about the desktop window.
+/// Desktop-relevant slice of [`ClientPreferences`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Personalization {
     pub motion: MotionStyle,
@@ -175,17 +61,38 @@ pub struct Personalization {
 
 impl Default for Personalization {
     fn default() -> Self {
+        Self::from(ClientPreferences::default())
+    }
+}
+
+impl From<ClientPreferences> for Personalization {
+    fn from(prefs: ClientPreferences) -> Self {
         Self {
-            motion: MotionStyle::Snappy,
-            cursor_trail: true,
-            cursor_effect: CursorEffect::Wake,
-            appearance: AppearanceChoice::System,
-            light_theme: LightTheme::Native,
-            dark_theme: DarkTheme::Native,
-            density: Density::Comfortable,
-            glass: true,
+            motion: prefs.motion,
+            cursor_trail: prefs.cursor_trail,
+            cursor_effect: prefs.cursor_effect,
+            appearance: prefs.appearance,
+            light_theme: prefs.light_theme,
+            dark_theme: prefs.dark_theme,
+            density: Density::from_window_density(prefs.window_density),
+            glass: prefs.glass,
         }
     }
+}
+
+/// Startup bundle passed from `baro-gui` launch into [`crate::view::BaroGuiView`].
+#[derive(Debug, Clone)]
+// REASON(2026-12-25): Startup flags model independent launch-time CLI overrides and OS reduced motion.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ClientPreferencesInit {
+    pub active: Personalization,
+    pub saved: Option<ClientPreferences>,
+    pub path: Option<PathBuf>,
+    pub legacy_path: Option<PathBuf>,
+    pub load_error: Option<String>,
+    pub cli_theme_override: bool,
+    pub cli_density_override: bool,
+    pub reduce_motion: bool,
 }
 
 /// Theme mode and polarity the window should render with.
@@ -196,6 +103,22 @@ pub struct ResolvedTheme {
 }
 
 impl Personalization {
+    /// Applies these desktop and shared settings onto `base`, preserving `base.terminal_colors`.
+    #[must_use]
+    pub const fn apply_to_client_preferences(self, base: ClientPreferences) -> ClientPreferences {
+        ClientPreferences {
+            appearance: self.appearance,
+            light_theme: self.light_theme,
+            dark_theme: self.dark_theme,
+            motion: self.motion,
+            cursor_trail: self.cursor_trail,
+            cursor_effect: self.cursor_effect,
+            glass: self.glass,
+            window_density: self.density.to_window_density(),
+            terminal_colors: base.terminal_colors,
+        }
+    }
+
     pub fn choose_theme(&mut self, mode: GuiThemeMode) {
         match mode {
             GuiThemeMode::Native => {
@@ -217,7 +140,7 @@ impl Personalization {
     /// Picks the palette for the polarity in force, so light and dark choices stay independent.
     #[must_use]
     pub const fn resolve_theme(&self, system: SystemAppearance) -> ResolvedTheme {
-        let appearance = self.appearance.resolve(system);
+        let appearance = resolve_appearance(self.appearance, system);
         let mode = match appearance {
             SystemAppearance::Light => match self.light_theme {
                 LightTheme::Native => GuiThemeMode::Native,
@@ -246,112 +169,52 @@ impl Personalization {
         self.motion.duration(reduce_motion)
     }
 
-    /// Serialises to the local preferences file format.
+    /// Serialises to the legacy `key=value` preferences text format.
     #[must_use]
     pub fn to_text(&self) -> String {
-        format!(
-            "motion={}\ncursor_trail={}\ncursor_effect={}\nappearance={}\nlight_theme={}\ndark_theme={}\ndensity={}\nglass={}\n",
-            self.motion.label(),
-            self.cursor_trail,
-            self.cursor_effect.label(),
-            self.appearance.label(),
-            self.light_theme.label(),
-            self.dark_theme.label(),
-            self.density.label(),
-            self.glass,
-        )
+        self.apply_to_client_preferences(ClientPreferences::default())
+            .to_legacy_gui_text()
     }
 
-    /// Parses the preferences file; unknown keys and bad values keep their defaults.
+    /// Parses legacy `key=value` text; unknown keys and bad values keep their defaults.
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        fn pick<T: Copy>(all: &[T], label: fn(T) -> &'static str, value: &str, fallback: T) -> T {
-            all.iter()
-                .copied()
-                .find(|v| label(*v) == value)
-                .unwrap_or(fallback)
-        }
-        let mut out = Self::default();
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim();
-            match key.trim() {
-                "motion" => {
-                    out.motion = pick(&MotionStyle::ALL, MotionStyle::label, value, out.motion);
-                }
-                "cursor_trail" => out.cursor_trail = value.parse().unwrap_or(out.cursor_trail),
-                "cursor_effect" => {
-                    out.cursor_effect = pick(
-                        &CursorEffect::ALL,
-                        CursorEffect::label,
-                        value,
-                        out.cursor_effect,
-                    );
-                }
-                "appearance" => {
-                    out.appearance = pick(
-                        &AppearanceChoice::ALL,
-                        AppearanceChoice::label,
-                        value,
-                        out.appearance,
-                    );
-                }
-                "light_theme" => {
-                    out.light_theme =
-                        pick(&LightTheme::ALL, LightTheme::label, value, out.light_theme);
-                }
-                "dark_theme" => {
-                    out.dark_theme = pick(&DarkTheme::ALL, DarkTheme::label, value, out.dark_theme);
-                }
-                "density" => {
-                    out.density = pick(
-                        &[Density::Comfortable, Density::Compact],
-                        Density::label,
-                        value,
-                        out.density,
-                    );
-                }
-                "glass" => out.glass = value.parse().unwrap_or(out.glass),
-                _ => {}
-            }
-        }
-        out
+        Self::from(ClientPreferences::from_legacy_gui_text_lossy(text))
     }
 
-    /// Default location: `BARO_GUI_PREFS_PATH`, else `<config>/baro/gui-preferences`.
+    /// Canonical shared location: `BARO_PREFS_PATH`, else `BARO_GUI_PREFS_PATH`, else
+    /// `<config>/baro/preferences.json`.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(explicit) = std::env::var_os("BARO_GUI_PREFS_PATH") {
-            return Some(PathBuf::from(explicit));
-        }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(base.join("baro").join("gui-preferences"))
+        Some(barod::preferences::default_client_preferences_path())
+    }
+
+    /// Strictly loads preferences from `path` (accepting JSON or legacy `key=value` when applicable).
+    ///
+    /// # Errors
+    /// Returns an I/O or `InvalidData` error if the file exists and cannot be read or validated.
+    pub fn try_load(path: &Path) -> std::io::Result<Self> {
+        barod::preferences::load_client_preferences_at(path, None).map(Self::from)
     }
 
     /// Loads preferences, falling back to defaults when the file is missing or unreadable.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .map_or_else(|_| Self::default(), |text| Self::from_text(&text))
+        Self::try_load(path).unwrap_or_default()
     }
 
-    /// Writes preferences via a temp file and rename so a crash never leaves half a file.
+    /// Atomically writes preferences as canonical JSON while preserving any independent
+    /// `terminal_colors` setting already stored in `path`.
     ///
     /// # Errors
-    /// Returns the I/O error when the directory or file cannot be written.
+    /// Returns an error when the existing file is malformed or the directory/file cannot be written.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        let updated = *self;
+        let _ = barod::preferences::edit_client_preferences_at(path, None, None, |prefs| {
+            *prefs = updated.apply_to_client_preferences(*prefs);
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 

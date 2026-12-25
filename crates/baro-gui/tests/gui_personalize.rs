@@ -247,3 +247,165 @@ fn manage_hosts_pair_and_grants_renders_cleanly_and_restores_focus() -> gpui::Re
     assert_eq!(cx.read_entity(&view, |gui, _| gui.state.lens), 1);
     Ok(())
 }
+
+#[test]
+fn gui_client_preferences_live_reload_keeps_terminal_colors_independent() -> gpui::Result<()> {
+    use baro_core::preferences::{ClientPreferences, TerminalColors, WindowDensity};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-live-prefs-{}-1", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // External CLI/TUI save updates shared preferences + independent terminal_colors.
+    let external = ClientPreferences {
+        appearance: AppearanceChoice::Light,
+        light_theme: LightTheme::Daylight,
+        motion: MotionStyle::Off,
+        window_density: WindowDensity::Compact,
+        terminal_colors: TerminalColors::Daylight,
+        ..ClientPreferences::default()
+    };
+    save_client_preferences_at(&path, None, &ClientPreferences::default(), &external)
+        .expect("external save");
+
+    let reloaded =
+        vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences));
+    assert!(reloaded, "GUI must detect external edit without relaunch");
+    vcx.run_until_parked();
+
+    let (mode, density, prefs) = vcx.read_entity(&view, |v, _| {
+        (v.state.theme_mode, v.state.density, v.personalization())
+    });
+    assert_eq!(mode, GuiThemeMode::Daylight);
+    assert_eq!(density, Density::Compact);
+    assert_eq!(prefs.motion, MotionStyle::Off);
+
+    // GUI edit persists shared + GUI density while preserving TUI terminal_colors independently.
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(click(&mut vcx, "prefs-motion-natural"));
+    assert!(click(&mut vcx, "prefs-density-comfortable"));
+    let on_disk = load_client_preferences_at(&path, None).expect("load after GUI edit");
+    assert_eq!(on_disk.motion, MotionStyle::Natural);
+    assert_eq!(on_disk.window_density, WindowDensity::Comfortable);
+    assert_eq!(
+        on_disk.terminal_colors,
+        TerminalColors::Daylight,
+        "GUI edits must keep TUI terminal_colors independent"
+    );
+
+    // External TUI-only terminal_colors change updates baseline without altering GUI theme or density.
+    let tui_only = ClientPreferences {
+        terminal_colors: TerminalColors::Dark,
+        ..on_disk
+    };
+    save_client_preferences_at(&path, None, &on_disk, &tui_only).expect("tui-only save");
+    let baseline_updated =
+        vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences));
+    assert!(baseline_updated);
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.state.theme_mode,
+            v.state.density,
+            v.saved_client_preferences()
+        )),
+        (GuiThemeMode::Daylight, Density::Comfortable, Some(tui_only))
+    );
+
+    // Reset defaults resets shared + GUI density while preserving TUI terminal_colors.
+    assert!(click(&mut vcx, "prefs-reset-btn"));
+    let after_reset = load_client_preferences_at(&path, None).expect("load after reset");
+    assert_eq!(after_reset.appearance, AppearanceChoice::System);
+    assert_eq!(after_reset.motion, MotionStyle::Snappy);
+    assert_eq!(after_reset.window_density, WindowDensity::Comfortable);
+    assert_eq!(after_reset.terminal_colors, TerminalColors::Dark);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file() -> gpui::Result<()>
+{
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir =
+        std::env::temp_dir().join(format!("baro-gui-conflict-prefs-{}-2", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    assert!(click(&mut vcx, "open-prefs-btn"));
+
+    // Another client modifies preferences.json before GUI saves.
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &external).expect("competing save");
+    let disk_before = std::fs::read(&path).expect("read competing bytes");
+
+    assert!(click(&mut vcx, "prefs-appearance-light"));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light,
+        "unsaved GUI edit must be preserved in memory on conflict"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read disk after conflict"),
+        disk_before,
+        "conflicting save must preserve the last valid file on disk"
+    );
+
+    // Explicit Save over disk writes the preserved GUI edit while keeping disk terminal_colors.
+    assert!(click(&mut vcx, "prefs-save-over-btn"));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    let after_overwrite = load_client_preferences_at(&path, None).expect("load overwritten");
+    assert_eq!(after_overwrite.appearance, AppearanceChoice::Light);
+    assert_eq!(after_overwrite.terminal_colors, TerminalColors::Dark);
+
+    // Corrupt preferences.json on disk; GUI edits must not clobber the malformed bytes.
+    std::fs::write(&path, "{broken").expect("write malformed");
+    assert!(click(&mut vcx, "prefs-motion-off"));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read malformed"),
+        "{broken",
+        "malformed preferences.json must never be overwritten"
+    );
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_error().is_some()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().motion),
+        MotionStyle::Off,
+        "session edit still applies in memory while malformed file is preserved"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod client_prefs;
 pub mod host_manager;
 pub mod lens_manager;
 pub mod pair_cli;
+pub mod prefs_cli;
 pub mod report_cli;
 pub mod settings;
 pub mod theme;

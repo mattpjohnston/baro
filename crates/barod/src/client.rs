@@ -921,7 +921,9 @@ pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()
 }
 
 pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let lock = fs::File::options()
@@ -935,7 +937,9 @@ pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> 
 }
 
 pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(value)

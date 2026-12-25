@@ -1,3 +1,4 @@
+use baro_core::preferences::WindowDensity;
 use baro_core::theme::{BaroThemeTokens, Rgb};
 use baro_core::types::HealthState;
 use clap::ValueEnum;
@@ -350,6 +351,24 @@ pub enum Density {
 }
 
 impl Density {
+    /// Converts from the shared core [`WindowDensity`] value.
+    #[must_use]
+    pub const fn from_window_density(density: WindowDensity) -> Self {
+        match density {
+            WindowDensity::Comfortable => Self::Comfortable,
+            WindowDensity::Compact => Self::Compact,
+        }
+    }
+
+    /// Converts to the shared core [`WindowDensity`] value.
+    #[must_use]
+    pub const fn to_window_density(self) -> WindowDensity {
+        match self {
+            Self::Comfortable => WindowDensity::Comfortable,
+            Self::Compact => WindowDensity::Compact,
+        }
+    }
+
     /// Toggles between comfortable and compact layout spacing.
     #[must_use]
     pub const fn toggle(self) -> Self {

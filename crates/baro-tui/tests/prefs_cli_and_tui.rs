@@ -1,0 +1,718 @@
+mod common;
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
+
+use baro_core::preferences::{
+    AppearanceChoice, ClientPreferences, CursorEffect, DarkTheme, LightTheme, MotionStyle,
+    TerminalColors, WindowDensity,
+};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_tui::app::{AppState, InputMode, LoopAction, SettingsTab};
+use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, ClientPrefsField};
+use baro_tui::theme::{ThemeKind, ThemePalette};
+use common::{assert_no_box_corners, render_to_string};
+
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "baro-prefs-cli-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("config"))?;
+        Ok(Self { root })
+    }
+
+    fn prefs_path(&self) -> PathBuf {
+        self.root.join("config/baro/preferences.json")
+    }
+
+    fn legacy_path(&self) -> PathBuf {
+        self.root.join("config/baro/gui-preferences")
+    }
+
+    // REASON(2026-12-25): Black-box CLI integration test executes the built `baro` binary in an isolated sandbox.
+    #[expect(clippy::disallowed_types)]
+    fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> io::Result<Output> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_baro"));
+        cmd.env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("BARO_HOSTS_PATH", self.root.join("hosts.json"))
+            .env("BARO_LENSES_PATH", self.root.join("lenses.json"))
+            .env_remove("BARO_PREFS_PATH")
+            .env_remove("BARO_GUI_PREFS_PATH");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output()
+    }
+
+    fn ok_json(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let out = self.run(args, extra_env)?;
+        assert!(
+            out.status.success(),
+            "{args:?} failed ({:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?} wrote unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn json_str<'a>(val: &'a Value, ptr: &str) -> Option<&'a str> {
+    val.pointer(ptr).and_then(Value::as_str)
+}
+
+fn json_bool(val: &Value, ptr: &str) -> Option<bool> {
+    val.pointer(ptr).and_then(Value::as_bool)
+}
+
+#[test]
+fn prefs_cli_show_set_reset_and_text_output() -> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new("crud")?;
+
+    let initial = sb.ok_json(&["prefs", "show", "--json"], &[])?;
+    assert_eq!(json_str(&initial, "/source"), Some("defaults"));
+    assert_eq!(
+        json_str(&initial, "/preferences/appearance"),
+        Some("system")
+    );
+    assert_eq!(json_str(&initial, "/preferences/motion"), Some("snappy"));
+    assert_eq!(
+        json_str(&initial, "/preferences/window_density"),
+        Some("comfortable")
+    );
+    assert_eq!(
+        json_str(&initial, "/preferences/terminal_colors"),
+        Some("inherit")
+    );
+    assert!(
+        !sb.prefs_path().exists(),
+        "baro prefs show must not create preferences.json"
+    );
+
+    let shared = sb.ok_json(
+        &[
+            "prefs",
+            "set",
+            "--appearance",
+            "dark",
+            "--light-theme",
+            "daylight",
+            "--dark-theme",
+            "instrument",
+            "--motion",
+            "off",
+            "--cursor-trail",
+            "false",
+            "--cursor-effect",
+            "ripple",
+            "--glass",
+            "false",
+            "--json",
+        ],
+        &[],
+    )?;
+    assert_eq!(json_str(&shared, "/source"), Some("file"));
+    assert_eq!(json_str(&shared, "/preferences/appearance"), Some("dark"));
+    assert_eq!(
+        json_str(&shared, "/preferences/light_theme"),
+        Some("daylight")
+    );
+    assert_eq!(
+        json_str(&shared, "/preferences/dark_theme"),
+        Some("instrument")
+    );
+    assert_eq!(json_str(&shared, "/preferences/motion"), Some("off"));
+    assert_eq!(json_bool(&shared, "/preferences/cursor_trail"), Some(false));
+    assert_eq!(
+        json_str(&shared, "/preferences/cursor_effect"),
+        Some("ripple")
+    );
+    assert_eq!(json_bool(&shared, "/preferences/glass"), Some(false));
+    assert_eq!(
+        json_str(&shared, "/preferences/window_density"),
+        Some("comfortable")
+    );
+    assert_eq!(
+        json_str(&shared, "/preferences/terminal_colors"),
+        Some("inherit")
+    );
+
+    let reset = sb.ok_json(&["prefs", "reset", "--json"], &[])?;
+    assert_eq!(json_str(&reset, "/preferences/appearance"), Some("system"));
+    assert_eq!(json_str(&reset, "/preferences/motion"), Some("snappy"));
+    assert_eq!(
+        json_str(&reset, "/preferences/window_density"),
+        Some("comfortable")
+    );
+    assert_eq!(
+        json_str(&reset, "/preferences/terminal_colors"),
+        Some("inherit")
+    );
+    Ok(())
+}
+
+#[test]
+fn prefs_cli_keeps_window_density_and_terminal_colors_independent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new("independent")?;
+
+    let _ = sb.ok_json(
+        &[
+            "prefs",
+            "set",
+            "--appearance",
+            "dark",
+            "--motion",
+            "off",
+            "--json",
+        ],
+        &[],
+    )?;
+
+    let after_density = sb.ok_json(&["prefs", "set", "--density", "compact", "--json"], &[])?;
+    assert_eq!(
+        json_str(&after_density, "/preferences/window_density"),
+        Some("compact")
+    );
+    assert_eq!(
+        json_str(&after_density, "/preferences/terminal_colors"),
+        Some("inherit")
+    );
+
+    let after_tui = sb.ok_json(
+        &["prefs", "set", "--terminal-colors", "daylight", "--json"],
+        &[],
+    )?;
+    assert_eq!(
+        json_str(&after_tui, "/preferences/window_density"),
+        Some("compact")
+    );
+    assert_eq!(
+        json_str(&after_tui, "/preferences/terminal_colors"),
+        Some("daylight")
+    );
+    assert_eq!(
+        json_str(&after_tui, "/preferences/appearance"),
+        Some("dark")
+    );
+
+    let text_out = sb.run(&["prefs", "show"], &[])?;
+    assert!(text_out.status.success());
+    assert_eq!(text_out.stderr, b"");
+    let text = String::from_utf8(text_out.stdout)?;
+    assert!(text.contains("Appearance:         Dark"), "{text}");
+    assert!(text.contains("Motion:             Off"), "{text}");
+    assert!(text.contains("Window density (GUI):  Compact"), "{text}");
+    assert!(text.contains("Terminal colors (TUI): Daylight"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn prefs_cli_legacy_fallback_and_baro_gui_prefs_path_compat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new("legacy")?;
+    fs::create_dir_all(sb.root.join("config/baro"))?;
+    let legacy_body = "motion=Natural\ncursor_trail=true\ncursor_effect=Ripple\nappearance=Light\ndensity=Compact\n";
+    fs::write(sb.legacy_path(), legacy_body)?;
+
+    // Read-only fallback from gui-preferences when preferences.json does not exist yet.
+    let migrated = sb.ok_json(&["prefs", "show", "--json"], &[])?;
+    assert_eq!(json_str(&migrated, "/source"), Some("legacy_fallback"));
+    assert_eq!(json_str(&migrated, "/preferences/motion"), Some("natural"));
+    assert_eq!(
+        json_str(&migrated, "/preferences/cursor_effect"),
+        Some("ripple")
+    );
+    assert_eq!(
+        json_str(&migrated, "/preferences/appearance"),
+        Some("light")
+    );
+    assert_eq!(
+        json_str(&migrated, "/preferences/window_density"),
+        Some("compact")
+    );
+    assert_eq!(
+        json_str(&migrated, "/preferences/terminal_colors"),
+        Some("inherit")
+    );
+    assert!(!sb.prefs_path().exists());
+
+    // Saving migrates into preferences.json without modifying legacy gui-preferences.
+    let updated = sb.ok_json(
+        &["prefs", "set", "--terminal-colors", "dark", "--json"],
+        &[],
+    )?;
+    assert_eq!(json_str(&updated, "/source"), Some("file"));
+    assert_eq!(json_str(&updated, "/preferences/motion"), Some("natural"));
+    assert_eq!(
+        json_str(&updated, "/preferences/terminal_colors"),
+        Some("dark")
+    );
+    assert!(sb.prefs_path().is_file());
+    assert_eq!(fs::read_to_string(sb.legacy_path())?, legacy_body);
+
+    // BARO_GUI_PREFS_PATH override honors legacy key=value files and persists to that path.
+    let explicit_path = sb.root.join("custom-gui-preferences");
+    fs::write(&explicit_path, "motion=Off\ncursor_effect=Ripple\n")?;
+    let explicit_str = explicit_path.display().to_string();
+    let shown = sb.ok_json(
+        &["prefs", "show", "--json"],
+        &[("BARO_GUI_PREFS_PATH", &explicit_str)],
+    )?;
+    assert_eq!(
+        json_str(&shown, "/config_path"),
+        Some(explicit_str.as_str())
+    );
+    assert_eq!(json_str(&shown, "/preferences/motion"), Some("off"));
+    assert_eq!(
+        json_str(&shown, "/preferences/cursor_effect"),
+        Some("ripple")
+    );
+
+    let saved = sb.ok_json(
+        &["prefs", "set", "--appearance", "dark", "--json"],
+        &[("BARO_GUI_PREFS_PATH", &explicit_str)],
+    )?;
+    assert_eq!(json_str(&saved, "/preferences/appearance"), Some("dark"));
+    assert_eq!(json_str(&saved, "/preferences/motion"), Some("off"));
+    Ok(())
+}
+
+#[test]
+fn prefs_cli_exit_codes_and_malformed_file_preservation() -> Result<(), Box<dyn std::error::Error>>
+{
+    let sb = Sandbox::new("errors")?;
+
+    // Usage errors return exit code 2, empty stdout, and actionable stderr.
+    for bad_args in [
+        &["prefs", "set"][..],
+        &["prefs", "set", "--appearance", "neon"],
+        &["prefs", "set", "--motion", "turbo"],
+        &["prefs", "set", "--density", "huge"],
+        &["prefs", "set", "--terminal-colors", "solarized"],
+        &["-S", "lab", "prefs", "show"],
+        &["--host", "lab", "prefs", "reset"],
+    ] {
+        let out = sb.run(bad_args, &[])?;
+        assert_eq!(out.status.code(), Some(2), "{bad_args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{bad_args:?} wrote stdout");
+        assert!(!out.stderr.is_empty(), "{bad_args:?} missing stderr");
+    }
+
+    // Malformed preferences.json fails with exit code 1 and is preserved intact.
+    fs::create_dir_all(sb.root.join("config/baro"))?;
+    for broken in ["{broken", r#"{"version":99}"#, r#"{"unknown":1}"#] {
+        fs::write(sb.prefs_path(), broken)?;
+        for cmd in [
+            &["prefs", "show"][..],
+            &["prefs", "show", "--json"],
+            &["prefs", "set", "--appearance", "dark"],
+            &["prefs", "reset"],
+        ] {
+            let out = sb.run(cmd, &[])?;
+            assert_eq!(out.status.code(), Some(1), "{cmd:?} on {broken:?}: {out:?}");
+            assert!(out.stdout.is_empty(), "{cmd:?} wrote stdout");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("preferences.json"),
+                "{cmd:?} missing path in stderr: {stderr}"
+            );
+            assert_eq!(fs::read_to_string(sb.prefs_path())?, broken);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_client_prefs_58_col_keyboard_preview_and_escape_cancel() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(20);
+    let initial = ClientPreferences {
+        window_density: WindowDensity::Compact,
+        ..ClientPreferences::default()
+    };
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char(','))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(state.settings_tab, SettingsTab::Daemon);
+    let _ = state.take_settings_command();
+    state.apply_settings_event(baro_tui::settings::SettingsEvent::Refreshed {
+        saved: Ok(baro_core::settings::DaemonSettings::default()),
+        active: baro_tui::settings::ActiveDaemonState::Running(
+            baro_core::settings::DaemonSettings::default(),
+        ),
+        overwrite_draft: true,
+    });
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('p'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.settings_tab, SettingsTab::Preferences);
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Reload {
+            overwrite_draft: false
+        })
+    );
+
+    for (w, h) in [(58, 20), (58, 24), (80, 24), (40, 12)] {
+        let screen = render_to_string(&state, w, h);
+        assert_no_box_corners(&screen);
+        assert!(screen.contains("baro"), "{w}x{h}: {screen}");
+    }
+    let screen_58 = render_to_string(&state, 58, 20);
+    assert!(screen_58.contains("Client preferences"), "{screen_58}");
+    assert!(screen_58.contains("Appearance"), "{screen_58}");
+    assert!(screen_58.contains("Terminal colors"), "{screen_58}");
+    assert!(screen_58.contains("GUI density: Compact"), "{screen_58}");
+
+    state.handle_key(key(KeyCode::Right));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Inherit));
+
+    for _ in 0..7 {
+        state.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(state.client_prefs.focused, ClientPrefsField::TerminalColors);
+    state.handle_key(key(KeyCode::Right));
+    state.handle_key(key(KeyCode::Right));
+    assert_eq!(
+        state.client_prefs.draft.terminal_colors,
+        TerminalColors::Daylight
+    );
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Daylight));
+
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Inherit));
+    assert_eq!(state.client_prefs.draft, initial);
+}
+
+#[test]
+fn tui_client_prefs_58_col_save_conflict_reset_and_malformed_guard() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(20);
+    let initial = ClientPreferences {
+        window_density: WindowDensity::Compact,
+        ..ClientPreferences::default()
+    };
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(state.input_mode, InputMode::Settings);
+    assert_eq!(state.settings_tab, SettingsTab::Preferences);
+    let _ = state.take_client_prefs_command();
+
+    state.client_prefs.focused = ClientPrefsField::Motion;
+    state.handle_key(key(KeyCode::Left));
+    assert_eq!(state.client_prefs.draft.motion, MotionStyle::Off);
+
+    state.client_prefs.focused = ClientPrefsField::TerminalColors;
+    state.handle_key(key(KeyCode::Right));
+    assert_eq!(
+        state.client_prefs.draft.terminal_colors,
+        TerminalColors::Dark
+    );
+
+    state.handle_key(key(KeyCode::Enter));
+    let expected_updated = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        window_density: WindowDensity::Compact,
+        ..initial
+    };
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save {
+            expected: initial,
+            updated: expected_updated,
+        })
+    );
+
+    let external_latest = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        window_density: WindowDensity::Comfortable,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveConflict {
+        message: String::from("Preferences changed in another client"),
+        latest: Ok(external_latest),
+    });
+    assert!(state.client_prefs.conflict);
+    assert_eq!(state.client_prefs.draft.motion, MotionStyle::Off);
+    assert_eq!(
+        state.client_prefs.draft.terminal_colors,
+        TerminalColors::Dark
+    );
+    assert_eq!(
+        state.client_prefs.draft.window_density,
+        WindowDensity::Comfortable,
+        "conflict resolution preserves TUI draft while adopting latest independent GUI density"
+    );
+
+    let conflict_58 = render_to_string(&state, 58, 22);
+    assert_no_box_corners(&conflict_58);
+    assert!(conflict_58.contains("Conflict:"), "{conflict_58}");
+
+    state.handle_key(key(KeyCode::Enter));
+    let resolved_save = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        window_density: WindowDensity::Comfortable,
+        ..initial
+    };
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save {
+            expected: external_latest,
+            updated: resolved_save,
+        })
+    );
+    state.apply_client_prefs_event(ClientPrefsEvent::Saved(resolved_save));
+    assert!(!state.client_prefs.conflict);
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Dark));
+
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ClientPreferences {
+        window_density: WindowDensity::Compact,
+        ..resolved_save
+    })));
+    state.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(state.client_prefs.draft.motion, MotionStyle::Snappy);
+    assert_eq!(
+        state.client_prefs.draft.terminal_colors,
+        TerminalColors::Inherit
+    );
+    assert_eq!(
+        state.client_prefs.draft.window_density,
+        WindowDensity::Compact
+    );
+
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Err(String::from(
+        "preferences.json: syntax error",
+    ))));
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.take_client_prefs_command(), None);
+    let err_58 = render_to_string(&state, 58, 22);
+    assert!(err_58.contains("unreadable preferences.json"), "{err_58}");
+}
+
+#[test]
+fn tui_external_update_respects_cli_theme_override_and_preserves_dirty_draft() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark))
+        .with_client_preferences(Ok(ClientPreferences::default()), true);
+
+    // One-run `--theme dark` override must not be clobbered by external preferences.json edits.
+    let ext = ClientPreferences {
+        appearance: AppearanceChoice::Light,
+        light_theme: LightTheme::Daylight,
+        dark_theme: DarkTheme::Instrument,
+        motion: MotionStyle::Natural,
+        cursor_trail: false,
+        cursor_effect: CursorEffect::Ripple,
+        glass: false,
+        window_density: WindowDensity::Compact,
+        terminal_colors: TerminalColors::Daylight,
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ext)));
+    assert_eq!(state.client_prefs.saved, Some(ext));
+    assert_eq!(
+        state.palette,
+        ThemePalette::from_kind(ThemeKind::Dark),
+        "CLI --theme override stays pinned for this session"
+    );
+
+    // When user holds an unsaved draft, external updates preserve that draft.
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+    state.handle_key(key(KeyCode::Right));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Dark);
+
+    let ext2 = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..ext
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ext2)));
+    assert!(state.client_prefs.external_changed);
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Dark);
+    assert_eq!(state.client_prefs.draft.motion, MotionStyle::Natural);
+}
+
+#[cfg(unix)]
+const PTY_PREFS_DRIVER: &str = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+baro_bin = sys.argv[1]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 58, 0, 0))
+
+proc = subprocess.Popen(
+    [baro_bin, "--demo"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+)
+os.close(slave)
+
+buf = bytearray()
+def drain(duration):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+
+def send(data, pause=0.25):
+    os.write(master, data)
+    drain(pause)
+
+deadline = time.monotonic() + 6
+while b"Quit" not in buf and time.monotonic() < deadline:
+    drain(0.1)
+
+# Open Client preferences (`a`) in the 58-column split.
+send(b"a", 0.35)
+
+# Modify preferences externally via CLI while the TUI is running (no relaunch!).
+subprocess.run(
+    [
+        baro_bin,
+        "prefs",
+        "set",
+        "--appearance",
+        "dark",
+        "--motion",
+        "off",
+        "--terminal-colors",
+        "daylight",
+    ],
+    check=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+
+# Wait for live external reload to paint the new values in the running TUI.
+reload_deadline = time.monotonic() + 4
+while (b"Daylight" not in buf or b"Motion Off" not in buf) and time.monotonic() < reload_deadline:
+    drain(0.1)
+
+# Now edit Appearance from Dark -> System -> Light via keyboard (`l` twice) and save (`Enter`).
+send(b"ll\r", 0.45)
+send(b"\x1b", 0.25)
+send(b"q", 0.3)
+
+rc = proc.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-25): Drives the real `baro` TUI and CLI binaries inside an isolated 58-column PTY to verify live cross-client visibility without relaunching.
+#[expect(clippy::disallowed_types)]
+fn pty_58_column_tui_live_reloads_cli_edits_and_persists_keyboard_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sb = Sandbox::new("pty-live")?;
+    // Seed GUI window_density = compact so we also verify TUI saves keep it independent.
+    let seeded = sb.ok_json(&["prefs", "set", "--density", "compact", "--json"], &[])?;
+    assert_eq!(
+        json_str(&seeded, "/preferences/window_density"),
+        Some("compact")
+    );
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(PTY_PREFS_DRIVER)
+        .arg(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_CONFIG_HOME", sb.root.join("config"))
+        .env("XDG_RUNTIME_DIR", &sb.root)
+        .env("BARO_HOSTS_PATH", sb.root.join("hosts.json"))
+        .env("BARO_LENSES_PATH", sb.root.join("lenses.json"))
+        .env_remove("BARO_PREFS_PATH")
+        .env_remove("BARO_GUI_PREFS_PATH")
+        .env("TERM", "xterm-256color")
+        .output()?;
+
+    assert!(
+        out.status.success(),
+        "58-col PTY failed ({:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let screen = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        screen.contains("Client preferences"),
+        "missing Client preferences header in 58-col PTY output"
+    );
+    assert!(
+        screen.contains("Daylight") && screen.contains("Motion Off"),
+        "running TUI did not live-reload CLI preference edits without relaunching"
+    );
+    assert!(
+        screen.contains("GUI density: Compact"),
+        "missing independent GUI density readout in 58-col PTY output"
+    );
+
+    // Verify CLI immediately observes the keyboard edit saved by the 58-column TUI,
+    // with GUI window_density still preserved as compact.
+    let after = sb.ok_json(&["prefs", "show", "--json"], &[])?;
+    assert_eq!(json_str(&after, "/preferences/appearance"), Some("light"));
+    assert_eq!(json_str(&after, "/preferences/motion"), Some("off"));
+    assert_eq!(
+        json_str(&after, "/preferences/terminal_colors"),
+        Some("daylight")
+    );
+    assert_eq!(
+        json_str(&after, "/preferences/window_density"),
+        Some("compact")
+    );
+    Ok(())
+}

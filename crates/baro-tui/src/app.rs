@@ -11,6 +11,7 @@ use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::markers::TaskMarkerStore;
 use baro_core::pairing::StaleGapMarker;
+use baro_core::preferences::ClientPreferences;
 use baro_core::profiles::LensBook;
 use baro_core::report::{
     HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions, ReportError,
@@ -21,6 +22,9 @@ use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::PeerUpdate;
 
+use crate::client_prefs::{
+    ClientPrefsCommand, ClientPrefsEditor, ClientPrefsEvent, ClientPrefsKeyOutcome,
+};
 use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerState};
 use crate::lens_manager::{
     LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
@@ -37,6 +41,14 @@ pub enum LoopAction {
     Ignore,
     Redraw,
     Quit,
+}
+
+/// Active tab inside the Settings view (`Daemon` recording settings vs shared `Preferences`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Daemon,
+    Preferences,
 }
 
 /// Interactive input mode for the bottom status/filter line and modal panels.
@@ -207,7 +219,9 @@ pub struct AppState {
     peers: Vec<PeerSlot>,
     active_host: usize,
     pub host_picker_idx: usize,
+    pub settings_tab: SettingsTab,
     pub settings: DaemonSettingsEditor,
+    pub client_prefs: ClientPrefsEditor,
     pub lens_manager: LensManagerState,
     pub host_manager: HostManagerState,
     pub lens_notice: Option<String>,
@@ -263,7 +277,9 @@ impl AppState {
             )],
             active_host: 0,
             host_picker_idx: 0,
+            settings_tab: SettingsTab::Daemon,
             settings: DaemonSettingsEditor::default(),
+            client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
@@ -325,7 +341,9 @@ impl AppState {
             peers,
             active_host: clamped,
             host_picker_idx: clamped,
+            settings_tab: SettingsTab::Daemon,
             settings: DaemonSettingsEditor::default(),
+            client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
@@ -423,6 +441,48 @@ impl AppState {
         }
     }
 
+    /// Seeds shared client presentation preferences and applies saved terminal colors unless overridden.
+    #[must_use]
+    pub fn with_client_preferences(
+        mut self,
+        loaded: Result<ClientPreferences, String>,
+        cli_theme_override: bool,
+    ) -> Self {
+        self.client_prefs.seed_loaded(loaded);
+        self.client_prefs.cli_theme_override = cli_theme_override;
+        self.sync_palette_from_client_prefs();
+        self
+    }
+
+    /// Opens Settings directly on the shared Client Preferences tab.
+    pub fn open_client_preferences(&mut self) {
+        self.settings_tab = SettingsTab::Preferences;
+        self.client_prefs.open();
+        self.input_mode = InputMode::Settings;
+        self.sync_palette_from_client_prefs();
+    }
+
+    /// Takes the next non-blocking client preferences I/O command, if any.
+    pub const fn take_client_prefs_command(&mut self) -> Option<ClientPrefsCommand> {
+        self.client_prefs.take_command()
+    }
+
+    /// Applies one background client-preferences event and updates the live TUI palette when appropriate.
+    pub fn apply_client_prefs_event(&mut self, event: ClientPrefsEvent) {
+        self.client_prefs.apply_event(event);
+        self.sync_palette_from_client_prefs();
+    }
+
+    fn sync_palette_from_client_prefs(&mut self) {
+        if self.client_prefs.cli_theme_override {
+            return;
+        }
+        let editing =
+            self.input_mode == InputMode::Settings && self.settings_tab == SettingsTab::Preferences;
+        let colors = self.client_prefs.effective_terminal_colors(editing);
+        self.palette = ThemePalette::from_kind(colors.into());
+    }
+
     /// Takes the next non-blocking settings command requested by the editor, if any.
     pub fn take_settings_command(&mut self) -> Option<SettingsCommand> {
         self.settings.take_command()
@@ -460,10 +520,11 @@ impl AppState {
         self.host_manager.take_command()
     }
 
-    /// Whether any background settings, lens, host save, or host probe work is currently active.
+    /// Whether any background settings, client-prefs, lens, host save, or host probe work is currently active.
     #[must_use]
     pub fn has_pending_background_work(&self) -> bool {
         self.settings.pending_op.is_some()
+            || self.client_prefs.pending
             || self.lens_manager.pending
             || self.host_manager.has_pending_work()
     }
@@ -1570,16 +1631,7 @@ impl AppState {
             InputMode::HostManager => return self.handle_host_manager_key(key),
             InputMode::LensSwitcher => return self.handle_lens_switcher_key(key),
             InputMode::LensManager => return self.handle_lens_manager_key(key),
-            InputMode::Settings => {
-                return match self.settings.handle_key(key) {
-                    SettingsKeyOutcome::Ignore => LoopAction::Ignore,
-                    SettingsKeyOutcome::Redraw => LoopAction::Redraw,
-                    SettingsKeyOutcome::Close => {
-                        self.input_mode = InputMode::Normal;
-                        LoopAction::Redraw
-                    }
-                };
-            }
+            InputMode::Settings => return self.handle_settings_mode_key(key),
             InputMode::Help => return self.handle_help_key(key),
             InputMode::ReportPreview => return self.handle_report_preview_key(key),
             InputMode::Normal => {}
@@ -1600,8 +1652,13 @@ impl AppState {
             KeyCode::Char('q') => return LoopAction::Quit,
             KeyCode::Char(',') => {
                 let target = self.settings_target_for_peer(self.active_host);
+                self.settings_tab = SettingsTab::Daemon;
                 self.settings.open_for_target(target);
                 self.input_mode = InputMode::Settings;
+                return LoopAction::Redraw;
+            }
+            KeyCode::Char('a') => {
+                self.open_client_preferences();
                 return LoopAction::Redraw;
             }
             KeyCode::Char('?') => {
@@ -1819,6 +1876,7 @@ impl AppState {
             }
             KeyCode::Char('c' | 'C') if plain_mod && is_press => {
                 let target = self.settings_target_for_peer(self.host_picker_idx);
+                self.settings_tab = SettingsTab::Daemon;
                 self.settings.open_for_target(target);
                 self.input_mode = InputMode::Settings;
                 LoopAction::Redraw
@@ -2002,7 +2060,7 @@ impl AppState {
                 self.input_mode = InputMode::Normal;
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(',' | 'v' | 'h' | 'H' | 'q') if press => {
+            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'q') if press => {
                 self.input_mode = InputMode::Normal;
                 return self.handle_normal_key(key.code);
             }
@@ -2010,6 +2068,61 @@ impl AppState {
         };
         viewport.scroll = offset.min(viewport.max_scroll);
         LoopAction::Redraw
+    }
+
+    fn handle_settings_mode_key(&mut self, key: KeyEvent) -> LoopAction {
+        let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
+        let is_press = key.kind == KeyEventKind::Press;
+        match self.settings_tab {
+            SettingsTab::Daemon => {
+                if plain_mod
+                    && is_press
+                    && matches!(key.code, KeyCode::Char('p' | 'P'))
+                    && self.settings.confirm_action.is_none()
+                    && self.settings.pending_op.is_none()
+                {
+                    self.settings_tab = SettingsTab::Preferences;
+                    self.client_prefs.open();
+                    self.sync_palette_from_client_prefs();
+                    return LoopAction::Redraw;
+                }
+                match self.settings.handle_key(key) {
+                    SettingsKeyOutcome::Ignore => LoopAction::Ignore,
+                    SettingsKeyOutcome::Redraw => LoopAction::Redraw,
+                    SettingsKeyOutcome::Close => {
+                        self.input_mode = InputMode::Normal;
+                        self.settings_tab = SettingsTab::Daemon;
+                        LoopAction::Redraw
+                    }
+                }
+            }
+            SettingsTab::Preferences => match self.client_prefs.handle_key(key) {
+                ClientPrefsKeyOutcome::Ignore => LoopAction::Ignore,
+                ClientPrefsKeyOutcome::Redraw => {
+                    self.sync_palette_from_client_prefs();
+                    LoopAction::Redraw
+                }
+                ClientPrefsKeyOutcome::Close => {
+                    self.input_mode = InputMode::Normal;
+                    self.settings_tab = SettingsTab::Daemon;
+                    self.sync_palette_from_client_prefs();
+                    LoopAction::Redraw
+                }
+                ClientPrefsKeyOutcome::SwitchToDaemon => {
+                    self.settings_tab = SettingsTab::Daemon;
+                    self.sync_palette_from_client_prefs();
+                    if self.settings.saved.is_none()
+                        && self.settings.pending_op.is_none()
+                        && self.settings.load_error.is_none()
+                        && !self.settings.target.is_unsupported()
+                    {
+                        let target = self.settings_target_for_peer(self.active_host);
+                        self.settings.open_for_target(target);
+                    }
+                    LoopAction::Redraw
+                }
+            },
+        }
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> LoopAction {
