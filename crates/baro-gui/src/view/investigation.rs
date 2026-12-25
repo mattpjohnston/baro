@@ -114,6 +114,7 @@ impl BaroGuiView {
             row = row.child(
                 div()
                     .id(id)
+                    .debug_selector(move || format!("baro-action-{id}"))
                     .role(gpui::Role::Button)
                     .aria_label(label)
                     .tab_index(0)

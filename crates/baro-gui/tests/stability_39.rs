@@ -1,0 +1,781 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use baro_core::collector::Collector as _;
+use baro_core::comparison;
+use baro_core::hosts::PeerStatus;
+use baro_core::lens::ExtraWorkloadColumn;
+use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkTracker};
+use baro_core::profiles::{LensBook, LensConfig, Metric, Profile, SortBy};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::{
+    Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent, Pid, ProcessSample,
+    PsiMetric, SystemSnapshot, Watts,
+};
+use baro_gui::actions::GuiAction;
+use baro_gui::state::GuiState;
+use baro_gui::theme::{Density, GuiThemeMode};
+use baro_gui::view::{BaroGuiView, TelemetrySource, build_subsystem_rows};
+use gpui::{
+    AppContext as _, Bounds, Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext,
+    point, px, size,
+};
+
+type TestResult<T = ()> = Result<T, String>;
+
+const GUI_SIZES: [(f32, f32); 2] = [(1120.0, 510.0), (1120.0, 700.0)];
+
+const CHROME_SELECTORS: [&str; 12] = [
+    "baro-toolbar",
+    "toggle-rail-btn",
+    "manage-btn",
+    "open-palette-btn",
+    "open-prefs-btn",
+    "open-report-btn",
+    "baro-health-strip",
+    "baro-action-pin",
+    "baro-action-compare",
+    "baro-action-investigate",
+    "baro-action-preview",
+    "baro-action-start",
+];
+
+const RIBBON_SELECTORS: [&str; 4] = [
+    "baro-ribbon-label",
+    "baro-ribbon-canvas",
+    "jump-spike-btn",
+    "pause-ribbon-btn",
+];
+
+const SUBSYS_ROW_SELECTORS: [&str; 6] = [
+    "baro-subsys-row-0",
+    "baro-subsys-row-1",
+    "baro-subsys-row-2",
+    "baro-subsys-row-3",
+    "baro-subsys-row-4",
+    "baro-subsys-row-5",
+];
+
+const SUBSYS_READING_SELECTORS: [&str; 6] = [
+    "baro-subsys-reading-0",
+    "baro-subsys-reading-1",
+    "baro-subsys-reading-2",
+    "baro-subsys-reading-3",
+    "baro-subsys-reading-4",
+    "baro-subsys-reading-5",
+];
+
+fn mount_gui(
+    state: GuiState,
+    viewport: Size<Pixels>,
+) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+    let sim = SimCollector::with_scenario(17, SimScenario::MlDataloader);
+    let source = TelemetrySource::DemoSingle {
+        sim,
+        tick_ms: 60_000,
+        last_tick: Instant::now(),
+    };
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(viewport, |window, cx| {
+        BaroGuiView::new(state, source, window, cx)
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    Ok((view, vcx))
+}
+
+fn close_gui(mut vcx: VisualTestContext) {
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+}
+
+fn push_frame(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+    snap: SystemSnapshot,
+) -> TestResult {
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.push_local_snapshot(snap);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+    Ok(())
+}
+
+fn fixture_snapshot(ts_ms: u64) -> TestResult<SystemSnapshot> {
+    let mut snap = SimCollector::with_scenario(23, SimScenario::MlDataloader)
+        .collect()
+        .map_err(|err| err.to_string())?;
+    snap.timestamp_ms = ts_ms;
+    snap.host.id = HostId::new("desktop-node-01").map_err(|err| err.to_string())?;
+    snap.cpu.total_pct = Percent::new(8.0);
+    snap.cpu.psi = Some(PsiMetric::new(Percent::new(1.0), Percent::ZERO));
+    snap.cpu.irq_psi = None;
+    snap.cpu.power_w = Some(Watts::new(28.0));
+    snap.memory.used_pct = Percent::new(42.0);
+    snap.memory.pressure_pct = Percent::new(6.0);
+    snap.memory.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.storage.busy_pct = Percent::new(5.0);
+    snap.storage.await_ms = Millis::new(1.1);
+    snap.storage.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.network.recv_bytes_per_sec = 0;
+    snap.network.send_bytes_per_sec = 0;
+    snap.network.drops_per_sec = 0;
+    snap.network.errs_per_sec = 0;
+    snap.network.evidence = None;
+    snap.frame = None;
+    for gpu in &mut snap.gpus {
+        gpu.busy_pct = Percent::new(12.0);
+        gpu.throttled = false;
+    }
+    snap.processes = vec![
+        ProcessSample {
+            pid: Pid::new(3001).ok_or("pid 3001")?,
+            ppid: 1,
+            name: Arc::from("训练任务_超长名称_trainer"),
+            cmdline: Arc::from("python train.py --batch 64"),
+            cwd: Some(Arc::from("/home/matt/repos/baro/ml")),
+            session_tag: Some(Arc::from("baro:Trainer")),
+            cpu_pct: NonNegF32::new(52.0),
+            rss: Bytes(2 * 1_073_741_824),
+            vram: Bytes(4 * 1_073_741_824),
+            io_bytes_per_sec: 16 * 1_048_576,
+        },
+        ProcessSample {
+            pid: Pid::new(3002).ok_or("pid 3002")?,
+            ppid: 1,
+            name: Arc::from("indexer-worker"),
+            cmdline: Arc::from("indexer --watch"),
+            cwd: Some(Arc::from("/home/matt/repos/latis")),
+            session_tag: Some(Arc::from("baro:Indexer")),
+            cpu_pct: NonNegF32::new(49.5),
+            rss: Bytes(1_073_741_824),
+            vram: Bytes(1_073_741_824),
+            io_bytes_per_sec: 8 * 1_048_576,
+        },
+        ProcessSample {
+            pid: Pid::new(3003).ok_or("pid 3003")?,
+            ppid: 1,
+            name: Arc::from("bg-helper"),
+            cmdline: Arc::from("bg-helper"),
+            cwd: Some(Arc::from("/tmp")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(0.5),
+            rss: Bytes(48 * 1_048_576),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+    ];
+    Ok(snap)
+}
+
+fn capture_bounds(
+    vcx: &mut VisualTestContext,
+    selectors: &[&'static str],
+) -> TestResult<Vec<(&'static str, Bounds<Pixels>)>> {
+    selectors
+        .iter()
+        .map(|&sel| {
+            let bounds = vcx
+                .debug_bounds(sel)
+                .ok_or_else(|| format!("missing expected selector {sel}"))?;
+            Ok((sel, bounds))
+        })
+        .collect()
+}
+
+fn assert_bounds_unchanged(
+    vcx: &mut VisualTestContext,
+    expected: &[(&'static str, Bounds<Pixels>)],
+    context: &str,
+) -> TestResult {
+    for &(sel, prev) in expected {
+        let cur = vcx
+            .debug_bounds(sel)
+            .ok_or_else(|| format!("selector {sel} vanished during {context}"))?;
+        assert_eq!(
+            cur.origin, prev.origin,
+            "{sel} origin moved during {context}"
+        );
+        assert_eq!(cur.size, prev.size, "{sel} size changed during {context}");
+    }
+    Ok(())
+}
+
+fn gui_lens_transition_frames() -> TestResult<[SystemSnapshot; 4]> {
+    let f0 = fixture_snapshot(100_000)?;
+    let mut f1 = fixture_snapshot(101_000)?;
+    f1.cpu.total_pct = Percent::new(100.0);
+    f1.memory.used_pct = Percent::new(98.0);
+    f1.network.recv_bytes_per_sec = 900 * 1_048_576;
+    f1.network.send_bytes_per_sec = 123 * 1_048_576;
+    f1.network.drops_per_sec = 7;
+    f1.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(104.2),
+        gpu_busy_ms: Millis::new(22.0),
+        one_pct_low_fps: NonNegF32::new(18.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+
+    let mut f2 = f1.clone();
+    f2.timestamp_ms = 102_000;
+    f2.memory.pressure_pct = Percent::new(86.0);
+    f2.cpu.psi = Some(PsiMetric::new(Percent::new(50.0), Percent::new(12.0)));
+    f2.storage.busy_pct = Percent::new(96.0);
+    f2.storage.await_ms = Millis::new(58.0);
+    f2.network.recv_bytes_per_sec = 12 * 1_073_741_824;
+    f2.network.send_bytes_per_sec = 536_870_912;
+
+    let mut f3 = fixture_snapshot(103_000)?;
+    f3.cpu.total_pct = Percent::new(2.0);
+    f3.memory.used_pct = Percent::new(9.0);
+    f3.network.recv_bytes_per_sec = 512;
+    Ok([f0, f1, f2, f3])
+}
+
+fn verify_gui_lens_at_size(
+    book: &LensBook,
+    lens_name: &str,
+    expect_ribbon: bool,
+    expected_sub_rows: usize,
+    frames: &[SystemSnapshot; 4],
+    viewport: (f32, f32),
+) -> TestResult {
+    let (w, h) = viewport;
+    let lens_idx = book
+        .visible()
+        .position(|name| name == lens_name)
+        .ok_or_else(|| format!("missing expected lens {lens_name}"))?;
+    let mut state =
+        GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book.clone());
+    state.set_lens(lens_idx);
+    state.push_local_snapshot(frames.first().ok_or("f0")?.clone());
+
+    let (view, mut vcx) = mount_gui(state, size(px(w), px(h))).map_err(|err| format!("{err:?}"))?;
+    let mut selectors: Vec<&'static str> = CHROME_SELECTORS.to_vec();
+    if expect_ribbon {
+        selectors.extend(RIBBON_SELECTORS);
+    } else {
+        assert!(vcx.debug_bounds("baro-ribbon-canvas").is_none());
+    }
+    for idx in 0..expected_sub_rows {
+        selectors.push(*SUBSYS_ROW_SELECTORS.get(idx).ok_or("row sel")?);
+        selectors.push(*SUBSYS_READING_SELECTORS.get(idx).ok_or("reading sel")?);
+    }
+    selectors.push("baro-workloads-header");
+
+    let baseline = capture_bounds(&mut vcx, &selectors)?;
+    for (step, sample) in frames.iter().skip(1).enumerate() {
+        push_frame(&view, &mut vcx, sample.clone())?;
+        assert_bounds_unchanged(
+            &mut vcx,
+            &baseline,
+            &format!("{lens_name} {w}x{h} step {step}"),
+        )?;
+    }
+    if expect_ribbon {
+        let peak_btn = vcx.debug_bounds("jump-spike-btn").ok_or("peak spike btn")?;
+        assert!(peak_btn.bottom() <= px(h));
+        vcx.simulate_click(peak_btn.center(), Modifiers::none());
+        assert!(vcx.read_entity(&view, |v, _| v.state.is_scrubbed()));
+        vcx.simulate_keystrokes("space");
+    }
+    if h >= 700.0 {
+        let row0 = vcx.debug_bounds("baro-workload-row-0").ok_or("row 0")?;
+        assert!(row0.bottom() <= px(h));
+        let expected_id = vcx
+            .read_entity(&view, |v, _| {
+                v.state
+                    .visible_workloads()
+                    .iter_all()
+                    .next()
+                    .map(|row| row.group.id.clone())
+            })
+            .ok_or("first visible workload")?;
+        vcx.simulate_click(row0.center(), Modifiers::none());
+        let (open, selected) = vcx.read_entity(&view, |v, _| {
+            (v.state.inspector_open, v.state.selected_workload_id.clone())
+        });
+        assert!(open);
+        assert_eq!(selected.as_deref(), Some(expected_id.as_str()));
+    }
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn non_default_lenses_keep_toolbar_ribbon_actions_and_readings_fixed_at_short_and_ordinary_sizes()
+-> TestResult {
+    let mut config = LensConfig::default();
+    let mut custom_no_ribbon = Profile::preset(Lens::General);
+    custom_no_ribbon.name = String::from("Quiet Memory");
+    custom_no_ribbon.ribbon = false;
+    custom_no_ribbon.column = ExtraWorkloadColumn::Vram;
+    custom_no_ribbon.sort = SortBy::Memory;
+    custom_no_ribbon.memory_warning = 45;
+    config.profiles.push(custom_no_ribbon);
+    let book = LensBook::try_from(config)?;
+    let frames = gui_lens_transition_frames()?;
+    let lenses = [
+        ("Auto", true, 5_usize),
+        ("Development", true, 5),
+        ("Compute", true, 5),
+        ("Gaming", true, 6),
+        ("Server", true, 4),
+        ("Quiet Memory", false, 5),
+    ];
+
+    for viewport in GUI_SIZES {
+        for (lens_name, expect_ribbon, expected_sub_rows) in lenses {
+            verify_gui_lens_at_size(
+                &book,
+                lens_name,
+                expect_ribbon,
+                expected_sub_rows,
+                &frames,
+                viewport,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> TestResult {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(fixture_snapshot(200_000)?);
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+
+    vcx.simulate_keystrokes("j j");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.selected_workload_id.clone()),
+        Some(String::from("session:baro:Indexer"))
+    );
+    assert!(!vcx.read_entity(&view, |v, _| v.state.inspector_open));
+
+    // Workload disappears while inspector is CLOSED -> must not silently clear or retarget to row 0.
+    let mut f1 = fixture_snapshot(201_000)?;
+    f1.processes.retain(|p| p.pid.get() != 3002);
+    push_frame(&view, &mut vcx, f1)?;
+    let (sel_after_vanish, active_sel) = vcx.read_entity(&view, |v, _| {
+        (
+            v.state.selected_workload_id.clone(),
+            v.state
+                .active_view()
+                .selected_workload
+                .map(|w| w.group.id.clone()),
+        )
+    });
+    assert_eq!(sel_after_vanish.as_deref(), Some("session:baro:Indexer"));
+    assert_eq!(active_sel, None);
+
+    // Pressing Enter explains unavailability rather than silently opening Trainer.
+    vcx.simulate_keystrokes("enter");
+    assert!(vcx.read_entity(&view, |v, _| v.state.inspector_open));
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
+
+    // Workload reappears and overtakes Trainer on sustained CPU rise -> inspector restores Indexer.
+    let mut f2 = fixture_snapshot(202_000)?;
+    f2.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+    f2.processes.get_mut(1).ok_or("p1")?.cpu_pct = NonNegF32::new(150.0);
+    push_frame(&view, &mut vcx, f2.clone())?;
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_none());
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| {
+            v.state
+                .active_view()
+                .selected_workload
+                .map(|w| w.group.id.clone())
+        }),
+        Some(String::from("session:baro:Indexer"))
+    );
+
+    let mut f3 = f2;
+    f3.timestamp_ms = 203_000;
+    push_frame(&view, &mut vcx, f3)?;
+    let first_id = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .active_view()
+                .workloads
+                .first()
+                .map(|row| row.group.id.clone())
+        })
+        .ok_or("promoted")?;
+    assert_eq!(first_id, "session:baro:Indexer");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.selected_workload_id.clone()),
+        Some(String::from("session:baro:Indexer"))
+    );
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_height() -> TestResult {
+    let mut state = GuiState::with_peers(
+        vec![
+            (
+                HostId::new("desktop-node-01").map_err(|err| err.to_string())?,
+                PeerStatus::Local,
+            ),
+            (
+                HostId::new("peer-node-02").map_err(|err| err.to_string())?,
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(3),
+                },
+            ),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let mut peer_snap = fixture_snapshot(200_000)?;
+    peer_snap.host.id = HostId::new("peer-node-02").map_err(|err| err.to_string())?;
+    state.push_peer_snapshot(0, fixture_snapshot(200_000)?);
+    state.push_peer_snapshot(1, peer_snap);
+
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(510.0))).map_err(|err| format!("{err:?}"))?;
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            let handle = gui.active_workspace_scroll_handle();
+            handle.set_offset(point(px(0.0), px(-90.0)));
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+    let scrolled_y = vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.active_workspace_scroll_handle().offset().y
+        })
+    });
+    assert!(scrolled_y < px(0.0), "expected scroll at 1120x510");
+
+    push_frame(&view, &mut vcx, fixture_snapshot(204_000)?)?;
+    vcx.simulate_keystrokes("h");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_host_index()),
+        1
+    );
+    let peer_y = vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.active_workspace_scroll_handle().offset().y
+        })
+    });
+    assert_eq!(peer_y, px(0.0));
+    vcx.simulate_keystrokes("h");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_host_index()),
+        0
+    );
+    let restored_y = vcx.update(|_, app| {
+        view.update(app, |gui, _| {
+            gui.active_workspace_scroll_handle().offset().y
+        })
+    });
+    assert_eq!(restored_y, scrolled_y);
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn unavailable_gpu_preserves_gaps_and_fixed_bounds_at_short_and_ordinary_sizes() -> TestResult {
+    let mut no_gpu = fixture_snapshot(300_000)?;
+    no_gpu.gpus.clear();
+    let mut no_gpu_2 = no_gpu.clone();
+    no_gpu_2.timestamp_ms = 301_000;
+    no_gpu_2.cpu.total_pct = Percent::new(99.0);
+
+    for (w, h) in GUI_SIZES {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        state.push_local_snapshot(no_gpu.clone());
+        let (view, mut vcx) =
+            mount_gui(state, size(px(w), px(h))).map_err(|err| format!("{err:?}"))?;
+
+        vcx.read_entity(&view, |v, _| -> TestResult {
+            let active = v.state.active_view();
+            let gpu_track = active
+                .ribbon
+                .tracks
+                .iter()
+                .find(|t| t.metric == Metric::Gpu)
+                .ok_or("gpu track")?;
+            assert_eq!(gpu_track.peak, "--");
+            assert!(gpu_track.samples.iter().all(|s| s.norm.is_none()));
+            let rows = build_subsystem_rows(
+                active.snapshot.ok_or("snap")?,
+                active.evaluated.as_ref().ok_or("eval")?,
+            );
+            let gpu_row = rows
+                .iter()
+                .find(|r| r.metric == Metric::Gpu)
+                .ok_or("gpu row")?;
+            assert_eq!(gpu_row.primary, "--");
+            assert!(gpu_row.context.contains("unavailable"));
+            Ok(())
+        })?;
+
+        let selectors: Vec<&'static str> = CHROME_SELECTORS
+            .iter()
+            .chain(RIBBON_SELECTORS.iter())
+            .copied()
+            .collect();
+        let before = capture_bounds(&mut vcx, &selectors)?;
+        push_frame(&view, &mut vcx, no_gpu_2.clone())?;
+        assert_bounds_unchanged(&mut vcx, &before, &format!("unavailable gpu {w}x{h}"))?;
+        close_gui(vcx);
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_gpu_preserves_single_measurement_and_non_color_throttling_at_short_and_ordinary_sizes()
+-> TestResult {
+    let mut multi_healthy = fixture_snapshot(310_000)?;
+    let mut g0 = multi_healthy.gpus.first().cloned().ok_or("g0")?;
+    g0.index = 0;
+    g0.name = String::from("RTX 4090");
+    g0.busy_pct = Percent::new(15.0);
+    g0.throttled = false;
+    let mut g1 = g0.clone();
+    g1.index = 1;
+    g1.busy_pct = Percent::new(82.0);
+    multi_healthy.gpus = vec![g0, g1];
+
+    let mut multi_throttled = multi_healthy.clone();
+    multi_throttled.timestamp_ms = 311_000;
+    multi_throttled.gpus.first_mut().ok_or("g0")?.throttled = true;
+
+    let mut multi_recovered = multi_healthy.clone();
+    multi_recovered.timestamp_ms = 312_000;
+
+    for (w, h) in GUI_SIZES {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        state.push_local_snapshot(multi_healthy.clone());
+        let (view, mut vcx) =
+            mount_gui(state, size(px(w), px(h))).map_err(|err| format!("{err:?}"))?;
+
+        let mut selectors: Vec<&'static str> = CHROME_SELECTORS
+            .iter()
+            .chain(RIBBON_SELECTORS.iter())
+            .copied()
+            .collect();
+        for idx in 0..6 {
+            selectors.push(*SUBSYS_ROW_SELECTORS.get(idx).ok_or("row sel")?);
+            selectors.push(*SUBSYS_READING_SELECTORS.get(idx).ok_or("reading sel")?);
+        }
+        let before = capture_bounds(&mut vcx, &selectors)?;
+
+        push_frame(&view, &mut vcx, multi_throttled.clone())?;
+        assert_bounds_unchanged(&mut vcx, &before, &format!("multi-gpu throttled {w}x{h}"))?;
+
+        vcx.read_entity(&view, |v, _| -> TestResult {
+            let active = v.state.active_view();
+            let ev = active.evaluated.as_ref().ok_or("eval")?;
+            assert!(
+                ev.anomaly
+                    .as_ref()
+                    .ok_or("anomaly")?
+                    .detail
+                    .contains("GPU 0 (RTX 4090)")
+            );
+            let gpu_tracks = active
+                .ribbon
+                .tracks
+                .iter()
+                .filter(|t| t.metric == Metric::Gpu)
+                .count();
+            assert_eq!(gpu_tracks, 1, "multi-GPU must not duplicate ribbon tracks");
+            let rows = build_subsystem_rows(active.snapshot.ok_or("snap")?, ev);
+            let r0 = rows.iter().find(|r| r.label == "GPU 0").ok_or("GPU 0")?;
+            let r1 = rows.iter().find(|r| r.label == "GPU 1").ok_or("GPU 1")?;
+            assert_eq!(r0.state, HealthState::Stalled);
+            assert!(r0.context.contains("Throttling"));
+            assert_eq!(r1.state, HealthState::Healthy);
+            assert!(!r1.context.contains("Throttling"));
+            Ok(())
+        })?;
+
+        push_frame(&view, &mut vcx, multi_recovered.clone())?;
+        assert_bounds_unchanged(&mut vcx, &before, &format!("multi-gpu recovered {w}x{h}"))?;
+        close_gui(vcx);
+    }
+    Ok(())
+}
+
+fn gui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
+    let mut tracker = NetworkTracker::default();
+    let degraded = InterfaceInterval {
+        interface: String::from("enp5s0"),
+        kind: InterfaceKind::Wireless,
+        direction: Direction::Transmit,
+        packets: 250,
+        drops: 9,
+        errors: 3,
+    };
+    let clean = InterfaceInterval {
+        interface: String::from("enp5s0"),
+        kind: InterfaceKind::Wireless,
+        direction: Direction::Transmit,
+        packets: 250,
+        drops: 0,
+        errors: 0,
+    };
+
+    let mut frames = Vec::with_capacity(7);
+    for tick in 0_u64..7 {
+        let mut f = fixture_snapshot(400_000 + tick * 1_000)?;
+        if (1..=3).contains(&tick) {
+            f.network.recv_bytes_per_sec = 90 * 1_048_576;
+            f.network.send_bytes_per_sec = 30 * 1_048_576;
+            f.network.drops_per_sec = 9;
+            f.network.errs_per_sec = 3;
+            f.network.evidence = tracker.observe([degraded.clone()], 1_000);
+        } else {
+            f.network.recv_bytes_per_sec = 25 * 1_048_576;
+            f.network.send_bytes_per_sec = 10 * 1_048_576;
+            f.network.evidence = tracker.observe([clean.clone()], 1_000);
+        }
+        frames.push(f);
+    }
+    Ok(frames)
+}
+
+fn verify_gui_network_comparison_parity(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+    frames: &[SystemSnapshot],
+) -> TestResult {
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.apply_action(GuiAction::ComparePeak);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+
+    vcx.read_entity(view, |v, _| -> TestResult {
+        let gui_cmp = v.state.changes().ok_or("gui network peak comparison")?;
+        let (base_sel, peak_idx) =
+            comparison::peak_pair(v.state.history()).ok_or("core peak pair")?;
+        let expected = comparison::compare(
+            v.state.history().get(base_sel.index).ok_or("baseline")?,
+            v.state.history().get(peak_idx).ok_or("peak")?,
+        )
+        .ok_or("core compare")?;
+        assert_eq!(gui_cmp.before_ms, expected.before_ms);
+        assert_eq!(gui_cmp.after_ms, expected.after_ms);
+        assert_eq!(gui_cmp.before_health, expected.before_health);
+        assert_eq!(gui_cmp.after_health, expected.after_health);
+        assert_eq!(gui_cmp.network_before, expected.network_before);
+        assert_eq!(gui_cmp.network_after, expected.network_after);
+        assert_eq!(
+            gui_cmp.lines(4),
+            expected
+                .with_baseline_period(Some(base_sel.period))
+                .lines(4)
+        );
+        Ok(())
+    })?;
+
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.return_to_live();
+            gui.state.scrub_to_ratio(0.0);
+            gui.state.apply_action(GuiAction::PinSample);
+            gui.state.step_scrub(3);
+            gui.state.apply_action(GuiAction::CompareSample);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+    vcx.read_entity(view, |v, _| -> TestResult {
+        let exact_cmp = v.state.changes().ok_or("exact gui comparison")?;
+        let expected = comparison::compare(frames.first().ok_or("f0")?, frames.get(3).ok_or("f3")?)
+            .ok_or("core exact compare")?;
+        assert_eq!(exact_cmp.before_ms, expected.before_ms);
+        assert_eq!(exact_cmp.after_ms, expected.after_ms);
+        assert_eq!(exact_cmp.before_health, HealthState::Healthy);
+        assert_eq!(exact_cmp.after_health, HealthState::Pressured);
+        assert_eq!(exact_cmp.lines(4), expected.lines(4));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_match_core()
+-> TestResult {
+    let frames = gui_network_event_frames()?;
+
+    for (w, h) in GUI_SIZES {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        state.push_local_snapshot(frames.first().ok_or("f0")?.clone());
+        let (view, mut vcx) =
+            mount_gui(state, size(px(w), px(h))).map_err(|err| format!("{err:?}"))?;
+
+        let mut selectors: Vec<&'static str> = CHROME_SELECTORS
+            .iter()
+            .chain(RIBBON_SELECTORS.iter())
+            .copied()
+            .collect();
+        for idx in 0..5 {
+            selectors.push(*SUBSYS_ROW_SELECTORS.get(idx).ok_or("row sel")?);
+            selectors.push(*SUBSYS_READING_SELECTORS.get(idx).ok_or("reading sel")?);
+        }
+        selectors.push("baro-workloads-header");
+        let before = capture_bounds(&mut vcx, &selectors)?;
+
+        for (step, sample) in frames.iter().enumerate().skip(1) {
+            push_frame(&view, &mut vcx, sample.clone())?;
+            assert_bounds_unchanged(
+                &mut vcx,
+                &before,
+                &format!("network event step {step} at {w}x{h}"),
+            )?;
+            if step == 3 {
+                vcx.read_entity(&view, |v, _| -> TestResult {
+                    let active = v.state.active_view();
+                    let ev = active.evaluated.as_ref().ok_or("eval")?;
+                    assert_eq!(ev.health, HealthState::Pressured);
+                    let rows = build_subsystem_rows(active.snapshot.ok_or("snap")?, ev);
+                    let net_row = rows
+                        .iter()
+                        .find(|r| r.metric == Metric::Network)
+                        .ok_or("net row")?;
+                    assert!(net_row.context.starts_with("9 drops/s  3 errors/s"));
+                    let net_track = active
+                        .ribbon
+                        .tracks
+                        .iter()
+                        .find(|t| t.metric == Metric::Network)
+                        .ok_or("net track")?;
+                    assert_eq!(net_track.peak, "9/s");
+                    assert_eq!(
+                        net_track.samples.last().map(|s| s.state),
+                        Some(HealthState::Pressured)
+                    );
+                    Ok(())
+                })?;
+            }
+        }
+
+        verify_gui_network_comparison_parity(&view, &mut vcx, &frames)?;
+        close_gui(vcx);
+    }
+    Ok(())
+}

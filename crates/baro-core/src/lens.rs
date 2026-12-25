@@ -426,11 +426,19 @@ fn detect_anomaly(
     }
 
     if let Some(throttled_gpu) = snapshot.gpus.iter().find(|g| g.throttled) {
+        let detail = if snapshot.gpus.len() > 1 {
+            format!(
+                "GPU {} ({}) is currently throttling",
+                throttled_gpu.index, throttled_gpu.name
+            )
+        } else {
+            format!("{} is currently throttling", throttled_gpu.name)
+        };
         candidates.push((
             Anomaly {
                 state: HealthState::Stalled,
                 title: String::from("GPU thermal or power throttling"),
-                detail: format!("{} is currently throttling", throttled_gpu.name),
+                detail,
             },
             PressureDomain::Gpu,
         ));

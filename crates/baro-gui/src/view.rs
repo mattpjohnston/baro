@@ -3,6 +3,7 @@ mod investigation;
 mod management;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -319,6 +320,7 @@ pub struct BaroGuiView {
     focus_handle: FocusHandle,
     return_focus: Option<gpui::WeakFocusHandle>,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    workspace_scrolls: HashMap<usize, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
     hud_lifecycle: HudOverlayLifecycle,
@@ -398,28 +400,7 @@ impl BaroGuiView {
         })
         .detach();
 
-        let poll_task = if matches!(source, TelemetrySource::OfflineReport) {
-            cx.spawn(async move |_, _| {})
-        } else {
-            let initial_delay = Self::initial_poll_delay(&source, &state, window);
-            cx.spawn(async move |this, cx| {
-                let mut next_delay = initial_delay;
-                loop {
-                    cx.background_executor().timer(next_delay).await;
-                    let next = this.update(cx, |view, cx| {
-                        view.refresh_lenses(cx);
-                        if view.poll_sources() {
-                            cx.notify();
-                        }
-                        view.next_poll_delay()
-                    });
-                    match next {
-                        Ok(delay) => next_delay = delay,
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
+        let poll_task = Self::spawn_poll_task(&source, &state, window, cx);
 
         let init_backend = settings_backend_for(&source);
         let init_display = crate::overlay_sys::DisplayPreferences::default();
@@ -441,6 +422,7 @@ impl BaroGuiView {
             focus_handle,
             return_focus: None,
             ribbon_bounds: Rc::new(Cell::new(None)),
+            workspace_scrolls: HashMap::new(),
             palette_scroll: ScrollHandle::new(),
             report_scroll: ScrollHandle::new(),
             hud_lifecycle: HudOverlayLifecycle::Closed,
@@ -461,6 +443,35 @@ impl BaroGuiView {
         };
         view.attach_main_window(window, cx);
         view
+    }
+
+    fn spawn_poll_task(
+        source: &TelemetrySource,
+        state: &GuiState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if matches!(source, TelemetrySource::OfflineReport) {
+            return cx.spawn(async move |_, _| {});
+        }
+        let initial_delay = Self::initial_poll_delay(source, state, window);
+        cx.spawn(async move |this, cx| {
+            let mut next_delay = initial_delay;
+            loop {
+                cx.background_executor().timer(next_delay).await;
+                let next = this.update(cx, |view, cx| {
+                    view.refresh_lenses(cx);
+                    if view.poll_sources() {
+                        cx.notify();
+                    }
+                    view.next_poll_delay()
+                });
+                match next {
+                    Ok(delay) => next_delay = delay,
+                    Err(_) => break,
+                }
+            }
+        })
     }
 
     fn initial_poll_delay(source: &TelemetrySource, state: &GuiState, window: &Window) -> Duration {
@@ -1546,6 +1557,15 @@ impl BaroGuiView {
 }
 
 impl BaroGuiView {
+    /// Active host's workspace scroll handle, preserved across refreshes and host switches.
+    #[must_use]
+    pub fn active_workspace_scroll_handle(&mut self) -> ScrollHandle {
+        self.workspace_scrolls
+            .entry(self.state.active_host_index())
+            .or_default()
+            .clone()
+    }
+
     fn render_workspace_shell(
         &mut self,
         pal: &GuiPalette,
@@ -1570,6 +1590,7 @@ impl BaroGuiView {
             .inspector_width_px
             .min((viewport_w - 24.0).max(220.0));
 
+        let workspace_scroll = self.active_workspace_scroll_handle();
         let view = self.state.active_view();
         self.motion.advance(
             &self.prefs_ui,
@@ -1589,7 +1610,7 @@ impl BaroGuiView {
                 .opacity(rail_amount.clamp(0.0, 1.0))
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
-        let workspace = self.render_workspace(&view, pal, style, cx);
+        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, cx);
         let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
         let inspector_overlay = available < sidebar_w + inspector_w;
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
@@ -1970,6 +1991,7 @@ impl BaroGuiView {
             );
 
         div()
+            .debug_selector(|| String::from("baro-toolbar"))
             .h(px(chrome.toolbar_height_px))
             .overflow_hidden()
             .bg(pal.bg_rail_surface)
@@ -2351,6 +2373,7 @@ impl BaroGuiView {
     fn render_workspace(
         &self,
         view: &ActiveGuiView<'_>,
+        workspace_scroll: &ScrollHandle,
         pal: &GuiPalette,
         style: UiFrameStyle,
         cx: &mut Context<Self>,
@@ -2360,6 +2383,7 @@ impl BaroGuiView {
 
         let mut col = div()
             .id("workspace-scroll")
+            .track_scroll(workspace_scroll)
             .flex_1()
             .flex()
             .flex_col()
@@ -2485,6 +2509,7 @@ impl BaroGuiView {
         );
 
         div()
+            .debug_selector(|| String::from("baro-workloads-header"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -2706,6 +2731,7 @@ impl BaroGuiView {
         }
 
         div()
+            .debug_selector(|| String::from("baro-workloads-header"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -2818,8 +2844,9 @@ impl BaroGuiView {
                     .when(is_primary, |el| {
                         el.debug_selector(|| String::from("baro-ribbon-label"))
                     })
-                    .w(rems(4.25))
+                    .w(rems(4.75))
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(pal.text_secondary)
@@ -3105,6 +3132,7 @@ impl BaroGuiView {
         }
 
         div()
+            .debug_selector(|| String::from("baro-workloads-header"))
             .px(pad_x)
             .pb_2()
             .border_b_1()
@@ -3301,7 +3329,11 @@ impl BaroGuiView {
                 .gap_3()
                 .text_sm()
                 .text_color(pal.text_secondary)
-                .child("Selected workload unavailable at this sample.")
+                .child(
+                    div()
+                        .debug_selector(|| String::from("baro-inspector-unavailable"))
+                        .child("Selected workload unavailable at this sample."),
+                )
                 .child(toolbar_btn(
                     "close-inspector-btn",
                     "Close",
@@ -3727,90 +3759,93 @@ fn render_subsystems_section(
         ));
 
     for (idx, row) in rows.into_iter().enumerate() {
-        let fill_color = if row.state == HealthState::Healthy {
-            pal.accent
-        } else {
-            pal.status_color(row.state)
-        };
-        let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
-        let track_empty = pal.track_empty;
-
-        container = container.child(
-            div()
-                .id(SharedString::from(format!("subsys-row-{idx}")))
-                .role(gpui::Role::Label)
-                .aria_value(format!("{} {}", row.label, row.primary))
-                .aria_description(row.context.clone())
-                .h(px(metrics.row_height_px))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .w(rems(4.75))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(pal.text_secondary)
-                        .child(row.label),
-                )
-                .child(div().w(px(136.0)).flex_shrink_0().h(px(8.0)).when(
-                    row.metric != Metric::Network && row.primary != "--",
-                    |gauge| {
-                        gauge.child(
-                            canvas(
-                                |bounds, _, _| bounds,
-                                move |bounds, _, window, _| {
-                                    paint_bullet_bar(
-                                        bounds,
-                                        ratio,
-                                        track_empty,
-                                        fill_color,
-                                        window,
-                                    );
-                                },
-                            )
-                            .size_full(),
-                        )
-                    },
-                ))
-                .child(
-                    fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
-                        .font_weight(gpui::FontWeight::MEDIUM),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(if row.state == HealthState::Healthy {
-                            pal.text_secondary
-                        } else {
-                            fill_color
-                        })
-                        .min_w(px(0.0))
-                        .h(rems(1.0))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(
-                            row.context
-                                .split("  ")
-                                .filter(|field| !field.is_empty())
-                                .map(|field| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .child(field.to_owned())
-                                }),
-                        ),
-                ),
-        );
+        container = container.child(render_subsystem_row(idx, row, pal, metrics));
     }
 
     container
+}
+
+fn render_subsystem_row(
+    idx: usize,
+    row: SubsystemRowView,
+    pal: &GuiPalette,
+    metrics: DensityMetrics,
+) -> Stateful<Div> {
+    let fill_color = if row.state == HealthState::Healthy {
+        pal.accent
+    } else {
+        pal.status_color(row.state)
+    };
+    let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
+    let track_empty = pal.track_empty;
+
+    div()
+        .id(SharedString::from(format!("subsys-row-{idx}")))
+        .debug_selector(move || format!("baro-subsys-row-{idx}"))
+        .role(gpui::Role::Label)
+        .aria_value(format!("{} {}", row.label, row.primary))
+        .aria_description(row.context.clone())
+        .h(px(metrics.row_height_px))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .w(rems(4.75))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(pal.text_secondary)
+                .child(row.label),
+        )
+        .child(div().w(px(136.0)).flex_shrink_0().h(px(8.0)).when(
+            row.metric != Metric::Network && row.primary != "--",
+            |gauge| {
+                gauge.child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            paint_bullet_bar(bounds, ratio, track_empty, fill_color, window);
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        ))
+        .child(
+            fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
+                .debug_selector(move || format!("baro-subsys-reading-{idx}"))
+                .font_weight(gpui::FontWeight::MEDIUM),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(if row.state == HealthState::Healthy {
+                    pal.text_secondary
+                } else {
+                    fill_color
+                })
+                .min_w(px(0.0))
+                .h(rems(1.0))
+                .overflow_hidden()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(
+                    row.context
+                        .split("  ")
+                        .filter(|field| !field.is_empty())
+                        .map(|field| {
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(field.to_owned())
+                        }),
+                ),
+        )
 }
 
 /// Builds subsystem utilization bar view models for one snapshot.
@@ -3927,19 +3962,24 @@ fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Subsyst
 }
 
 fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
+    let rx = format_rate(snap.network.recv_bytes_per_sec);
+    let tx = format_rate(snap.network.send_bytes_per_sec);
+    let drops = snap.network.drops_per_sec;
+    let errs = snap.network.errs_per_sec;
+    let context = if drops > 0 {
+        format!("{drops} drops/s  {errs} errors/s  Rx {rx}  Tx {tx}")
+    } else if errs > 0 {
+        format!("{errs} errors/s  {drops} drops/s  Rx {rx}  Tx {tx}")
+    } else {
+        format!("Rx {rx}  Tx {tx}  {drops} drops/s  {errs} errors/s")
+    };
     SubsystemRowView {
         metric: Metric::Network,
         label: String::from("Network"),
         primary: format_rate(network_rate(snap)),
         pct: 0.0,
         state,
-        context: format!(
-            "Rx {}  Tx {}  {} drops/s  {} errors/s",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drops_per_sec,
-            snap.network.errs_per_sec,
-        ),
+        context,
     }
 }
 
@@ -3954,6 +3994,7 @@ fn build_gpu_subsystem_row(
     } else {
         String::from("GPU")
     };
+    let throttle = if gpu.throttled { "Throttling  " } else { "" };
     let watts = gpu
         .power_w
         .map_or_else(String::new, |w| format!("{:.0}W  ", w.value()));
@@ -3968,7 +4009,7 @@ fn build_gpu_subsystem_row(
         pct: gpu.busy_pct.value(),
         state: gpu_state,
         context: format!(
-            "{}  VRAM {}/{}  {watts}{temp}",
+            "{throttle}{}  VRAM {}/{}  {watts}{temp}",
             gpu.name,
             gpu.vram_used.format_compact(),
             gpu.vram_total.format_compact(),
@@ -4074,7 +4115,7 @@ pub(crate) fn paint_ribbon_series(
     window: &mut Window,
 ) {
     let last_idx = samples.len().saturating_sub(1) as f32;
-    let mut active_color: Option<Hsla> = None;
+    let mut active_stroke: Option<(Hsla, bool)> = None;
     let mut builder: Option<PathBuilder> = None;
 
     for (idx, sample) in samples.iter().enumerate() {
@@ -4104,7 +4145,7 @@ pub(crate) fn paint_ribbon_series(
             continue;
         };
         let (Some(a_norm), Some(b_norm)) = (a.norm, b.norm) else {
-            flush_ribbon_path(window, builder.take(), active_color.take());
+            flush_ribbon_path(window, builder.take(), active_stroke.take().map(|(c, _)| c));
             continue;
         };
         let x1 = bounds.origin.x + px((idx as f32 / last_idx) * w);
@@ -4118,22 +4159,25 @@ pub(crate) fn paint_ribbon_series(
         } else {
             pal.status_color(seg_state)
         };
+        let emphasized = seg_state >= HealthState::Pressured;
+        let stroke_key = (stroke_col, emphasized);
 
-        if active_color == Some(stroke_col)
+        if active_stroke == Some(stroke_key)
             && let Some(path_builder) = builder.as_mut()
         {
             path_builder.line_to(point(x2, y2));
         } else {
-            flush_ribbon_path(window, builder.take(), active_color);
-            let mut next_builder = PathBuilder::stroke(px(1.0));
+            flush_ribbon_path(window, builder.take(), active_stroke.map(|(c, _)| c));
+            let stroke_w = if emphasized { px(2.0) } else { px(1.0) };
+            let mut next_builder = PathBuilder::stroke(stroke_w);
             next_builder.move_to(point(x1, y1));
             next_builder.line_to(point(x2, y2));
-            active_color = Some(stroke_col);
+            active_stroke = Some(stroke_key);
             builder = Some(next_builder);
         }
     }
 
-    flush_ribbon_path(window, builder, active_color);
+    flush_ribbon_path(window, builder, active_stroke.map(|(c, _)| c));
 }
 
 fn paint_ribbon_dot(

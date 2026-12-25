@@ -1618,12 +1618,13 @@ impl GuiState {
                 None
             } else {
                 let len = visible_ids.len();
-                let cur = self
+                let next = self
                     .selected_workload_id
                     .as_deref()
                     .and_then(|id| visible_ids.iter().position(|&vid| vid == id))
-                    .unwrap_or(0);
-                let next = cur.saturating_add_signed(delta).min(len.saturating_sub(1));
+                    .map_or(0, |cur| {
+                        cur.saturating_add_signed(delta).min(len.saturating_sub(1))
+                    });
                 visible_ids.get(next).map(|&id| id.to_owned())
             }
         };
@@ -2057,16 +2058,7 @@ impl GuiState {
             }
         }
 
-        if let Some(selected_id) = &self.selected_workload_id {
-            if !self.inspector_open
-                && !self
-                    .cached_workloads
-                    .iter()
-                    .any(|w| &w.group.id == selected_id)
-            {
-                self.selected_workload_id = None;
-            }
-        } else {
+        if self.selected_workload_id.is_none() {
             self.inspector_open = false;
         }
     }

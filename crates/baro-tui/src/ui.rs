@@ -793,7 +793,7 @@ fn render_header(
         || state
             .active_host_status()
             .is_some_and(PeerStatus::is_waiting);
-    let (offset_str, has_live_gap) =
+    let (offset_str, _has_live_gap) =
         header_offset_label(state, snap.timestamp_ms, disconnected, scrubbed, area.width);
     let power_str = power_label(snap);
     let display_host = state.active_host_label().unwrap_or(snap.host.id.as_str());
@@ -815,7 +815,8 @@ fn render_header(
         eval.label.clone()
     };
     if let Some(PeerStatus::LocalFallback { reason }) = state.active_host_status() {
-        let warning = format!("  {reason}");
+        let warning_budget = width.saturating_sub(10);
+        let warning = truncate(&format!("  {reason}"), warning_budget);
         spans.push(Span::styled(
             truncate(
                 display_host,
@@ -837,13 +838,8 @@ fn render_header(
         };
         let show_lens = width >= 43 && (state.host_count() <= 1 || width >= 55);
         let health_width = if compact { 12 } else { 13 };
-        let offset_width = if compact {
-            9
-        } else if has_live_gap {
-            16
-        } else {
-            13
-        };
+        // Keep offset width fixed across Live / Paused / Stale / Live-gap so header anchors never shift.
+        let offset_width = if compact { 9 } else { 16 };
         let suffix = if show_lens { lens_width } else { 0 } + health_width + offset_width;
         let actual_host_width = width.saturating_sub(7 + suffix).clamp(4, host_width);
         spans.extend(header_host_spans(
@@ -855,14 +851,16 @@ fn render_header(
         if show_meta {
             let meta_width = width.saturating_sub(7 + actual_host_width + suffix);
             let meta = format!("{}  {}", format_uptime(snap.host.uptime_secs), power_str);
+            let meta_fit = truncate(&meta, meta_width.saturating_sub(1));
             spans.push(Span::styled(
-                pad_right(&meta, meta_width),
+                pad_right(&meta_fit, meta_width),
                 Style::default().fg(palette.text_secondary),
             ));
         }
         if show_lens {
+            let lens_fit = truncate(&lens_label, lens_width.saturating_sub(1));
             spans.push(Span::styled(
-                pad_right(&lens_label, lens_width),
+                pad_right(&lens_fit, lens_width),
                 Style::default().fg(palette.text_secondary),
             ));
         }
@@ -873,7 +871,7 @@ fn render_header(
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
-            offset_str,
+            truncate(&offset_str, offset_width),
             Style::default().fg(if scrubbed {
                 palette.accent
             } else {
@@ -1517,13 +1515,17 @@ fn append_io_net_rows(
         ));
     }
     if show_network {
-        let net_ctx = format!(
-            "Rx {}  Tx {}  {}/s drops  {}/s errors",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drops_per_sec,
-            snap.network.errs_per_sec,
-        );
+        let rx = format_rate(snap.network.recv_bytes_per_sec);
+        let tx = format_rate(snap.network.send_bytes_per_sec);
+        let drops = snap.network.drops_per_sec;
+        let errs = snap.network.errs_per_sec;
+        let net_ctx = if drops > 0 {
+            format!("{drops}/s drops  {errs}/s errors  Rx {rx}  Tx {tx}")
+        } else if errs > 0 {
+            format!("{errs}/s errors  {drops}/s drops  Rx {rx}  Tx {tx}")
+        } else {
+            format!("Rx {rx}  Tx {tx}  {drops}/s drops  {errs}/s errors")
+        };
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Network",
@@ -1571,18 +1573,24 @@ fn append_gpu_rows(
 
     if layout != SubsystemLayout::Compact && snap.gpus.len() > 1 {
         let extra_gpus = snap.gpus.len().saturating_sub(3);
+        let hidden_throttled = snap.gpus.iter().skip(3).any(|g| g.throttled);
         for (idx, g) in snap.gpus.iter().take(3).enumerate() {
             let label = format!("GPU {idx}");
             let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
                 s.gpus.get(idx).map(|gpu| gpu.busy_pct.value())
             });
+            let throttle = if g.throttled { "Throttling  " } else { "" };
             let more = if idx == 2 && extra_gpus > 0 {
-                format!("  (+{extra_gpus} more)")
+                if hidden_throttled {
+                    format!("  (+{extra_gpus} more, throttling)")
+                } else {
+                    format!("  (+{extra_gpus} more)")
+                }
             } else {
                 String::new()
             };
             let ctx = format!(
-                "{}  {}/{}  {}{more}",
+                "{throttle}{}  {}/{}  {}{more}",
                 g.name,
                 g.vram_used.format_compact(),
                 g.vram_total.format_compact(),
@@ -1608,8 +1616,13 @@ fn append_gpu_rows(
         } else {
             String::new()
         };
+        let throttle = if snap.gpus.iter().any(|gpu| gpu.throttled) {
+            "Throttling  "
+        } else {
+            ""
+        };
         let ctx = format!(
-            "{prefix}{}  {}/{}  {}",
+            "{prefix}{throttle}{}  {}/{}  {}",
             g.name,
             g.vram_used.format_compact(),
             g.vram_total.format_compact(),
@@ -1707,6 +1720,48 @@ fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'stati
     Line::from(spans)
 }
 
+fn narrow_bar(pct: f32) -> String {
+    let filled = ((pct / 100.0) * 10.0).round().clamp(0.0, 10.0) as usize;
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+fn narrow_gpu_line(snap: &SystemSnapshot) -> String {
+    let Some(primary) = busiest_gpu(&snap.gpus) else {
+        return String::from(" GPU       --  Unavailable");
+    };
+    let pct = primary.busy_pct.value();
+    let throttle = if snap.gpus.iter().any(|g| g.throttled) {
+        "  Throttling"
+    } else {
+        ""
+    };
+    let multi = if snap.gpus.len() > 1 {
+        format!("  {} GPUs", snap.gpus.len())
+    } else {
+        String::new()
+    };
+    format!(
+        " GPU     {pct:3.0}%  {}{throttle}  {}{multi}",
+        narrow_bar(pct),
+        primary.vram_used.format_compact()
+    )
+}
+
+fn narrow_network_line(snap: &SystemSnapshot) -> String {
+    let total = format_rate(network_rate(snap));
+    let rx = format_rate(snap.network.recv_bytes_per_sec);
+    let tx = format_rate(snap.network.send_bytes_per_sec);
+    let drops = snap.network.drops_per_sec;
+    let errs = snap.network.errs_per_sec;
+    if drops > 0 {
+        format!(" Network {total:>7}  {drops}/s drops  {errs}/s errors  Rx {rx:>6}  Tx {tx:>6}")
+    } else if errs > 0 {
+        format!(" Network {total:>7}  {errs}/s errors  {drops}/s drops  Rx {rx:>6}  Tx {tx:>6}")
+    } else {
+        format!(" Network {total:>7}  Rx {rx:>6}  Tx {tx:>6}  {drops}/s drops  {errs}/s errors")
+    }
+}
+
 fn render_subsystems_narrow(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1714,25 +1769,12 @@ fn render_subsystems_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let bar = |pct: f32| {
-        let filled = ((pct / 100.0) * 10.0).round().clamp(0.0, 10.0) as usize;
-        format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
-    };
-    let primary_gpu = busiest_gpu(&snap.gpus);
-    let gpu_pct = primary_gpu.map_or(0.0, |g| g.busy_pct.value());
-    let gpu_vram = primary_gpu.map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
-    let gpu_line = if primary_gpu.is_some() {
-        format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct))
-    } else {
-        String::from(" GPU      --   Unavailable")
-    };
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
-
     let frame_row = snap.frame.as_ref().map_or_else(
-        || String::from(" Frame   Waiting for active frame stream"),
+        || String::from(" Frame        --  Waiting for frame stream"),
         |f| {
             format!(
-                " Frame   {:4.1}ms  GPU busy {:.1}ms  {:.0}fps",
+                " Frame   {:>5.1}ms  GPU busy {:.1}ms  {:.0}fps",
                 f.frametime_ms.value(),
                 f.gpu_busy_ms.value(),
                 f.one_pct_low_fps.value()
@@ -1753,7 +1795,7 @@ fn render_subsystems_narrow(
             format!(
                 " CPU     {:3.0}%  {}  {cpu_temp}",
                 snap.cpu.total_pct.value(),
-                bar(snap.cpu.total_pct.value())
+                narrow_bar(snap.cpu.total_pct.value())
             ),
             sub.cpu,
         ),
@@ -1762,7 +1804,7 @@ fn render_subsystems_narrow(
             format!(
                 " Memory  {:3.0}%  {}  {}",
                 snap.memory.used_pct.value(),
-                bar(snap.memory.used_pct.value()),
+                narrow_bar(snap.memory.used_pct.value()),
                 snap.memory.psi.map_or_else(
                     || format!("{:.0}/100 pressure", snap.memory.pressure_pct.value()),
                     |psi| format!("{:.1}% wait", psi.primary_some().value()),
@@ -1771,29 +1813,18 @@ fn render_subsystems_narrow(
             sub.memory,
         ),
         (Metric::Frame, frame_row, evaluate_frame_health(snap)),
-        (Metric::Gpu, gpu_line, sub.gpu),
+        (Metric::Gpu, narrow_gpu_line(snap), sub.gpu),
         (
             Metric::Storage,
             format!(
                 " I/O     {:3.0}%  {}  {:.1}ms",
                 snap.storage.busy_pct.value(),
-                bar(snap.storage.busy_pct.value()),
+                narrow_bar(snap.storage.busy_pct.value()),
                 snap.storage.await_ms.value()
             ),
             sub.storage,
         ),
-        (
-            Metric::Network,
-            format!(
-                " Network {:>6}  Rx {:>6}  Tx {:>6}  {}/s drops  {}/s errors",
-                format_rate(network_rate(snap)),
-                format_rate(snap.network.recv_bytes_per_sec),
-                format_rate(snap.network.send_bytes_per_sec),
-                snap.network.drops_per_sec,
-                snap.network.errs_per_sec
-            ),
-            sub.network,
-        ),
+        (Metric::Network, narrow_network_line(snap), sub.network),
     ];
     let mut lines: Vec<_> = candidates
         .into_iter()
@@ -1860,8 +1891,13 @@ fn render_workloads_rows(
     palette: &ThemePalette,
     narrow: bool,
 ) {
-    let frozen_note = if state.stabilizer.is_hover_frozen() {
+    let header_note = if state.stabilizer.is_hover_frozen() {
         "  (order frozen)"
+    } else if sel_idx.is_none()
+        && state.selected_workload_id.is_some()
+        && state.filter_text.is_empty()
+    {
+        "  (selection absent)"
     } else {
         ""
     };
@@ -1890,7 +1926,7 @@ fn render_workloads_rows(
     let name_w = (flex * 46 / 100).clamp(12, 22);
     let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
-    let header = workload_header(name_w, dir_w, eval, frozen_note, palette);
+    let header = workload_header(name_w, dir_w, eval, header_note, palette);
 
     let mut body_lines: Vec<(Option<usize>, Line<'_>)> = Vec::new();
     let mut prev_bucket: Option<AttentionBucket> = None;
@@ -2053,7 +2089,12 @@ fn render_workloads_narrow(
                 palette.text_primary
             };
             let text = format!(
-                " {} {} {:>5} {:>4.0}% {:>7}",
+                "{}{} {} {:>5} {:>4.0}% {:>7}",
+                if wl.bucket == AttentionBucket::Pressured {
+                    "!"
+                } else {
+                    " "
+                },
                 if is_sel { "▶" } else { " " },
                 pad_right(&narrow_workload_identity(&wl.group, name_w), name_w),
                 wl.group.proc_count,
@@ -2097,16 +2138,38 @@ pub(crate) fn windowed_body_lines(
 }
 
 fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    let max_cols = usize::from(area.width).saturating_sub(1);
     let Some(wl) = state.selected_workload() else {
-        frame.render_widget(
-            Paragraph::new(" Inspector: No matching workload")
+        if state.filter_text.is_empty() && state.selected_workload_id.is_some() {
+            let lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Workload unavailable", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(" Selected workload is absent in", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+                Line::from(Span::styled(
+                    truncate(" this sample. Press j/k or Enter.", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), area);
+        } else {
+            frame.render_widget(
+                Paragraph::new(truncate(
+                    " Inspector: No matching workload",
+                    usize::from(area.width),
+                ))
                 .style(Style::default().fg(palette.text_secondary)),
-            area,
-        );
+                area,
+            );
+        }
         return;
     };
-
-    let max_cols = usize::from(area.width).saturating_sub(1);
     let mut lines = vec![
         Line::from(Span::styled(
             truncate(

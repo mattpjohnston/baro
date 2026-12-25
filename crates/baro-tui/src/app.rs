@@ -333,6 +333,10 @@ impl AppState {
         for frame in frames {
             state.push_snapshot(frame);
         }
+        // Start initial selection on the latest seeded frame rather than a workload that
+        // already exited earlier during history replay before the TUI was displayed.
+        state.selected_workload_id = None;
+        state.reconcile_selection();
         state
     }
 
@@ -1502,10 +1506,7 @@ impl AppState {
             return None;
         }
         if let Some(sel_id) = &self.selected_workload_id {
-            let position = rows.iter().position(|w| &w.group.id == sel_id);
-            if position.is_some() || self.inspector_open {
-                return position;
-            }
+            return rows.iter().position(|w| &w.group.id == sel_id);
         }
         Some(0)
     }
@@ -1646,7 +1647,11 @@ impl AppState {
                 self.move_selection(-1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Enter if self.selected_workload().is_some() => {
+            KeyCode::Enter
+                if self.inspector_open
+                    || self.selected_workload().is_some()
+                    || self.selected_workload_id.is_some() =>
+            {
                 self.inspector_open = !self.inspector_open;
                 self.release_auto_hold_if_done();
                 return LoopAction::Redraw;
@@ -1665,7 +1670,7 @@ impl AppState {
             LoopAction::Redraw
         } else if !self.filter_text.is_empty() {
             self.filter_text.clear();
-            self.reconcile_selection();
+            self.reconcile_filter_selection();
             LoopAction::Redraw
         } else if self.clear_baseline() || self.lens_notice.take().is_some() {
             LoopAction::Redraw
@@ -1985,17 +1990,17 @@ impl AppState {
             }
             KeyCode::Backspace => {
                 let _ = self.filter_text.pop();
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                 self.filter_text.clear();
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             KeyCode::Char(ch) if plain_mod && key.kind == KeyEventKind::Press => {
                 self.filter_text.push(ch);
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,
@@ -2042,7 +2047,9 @@ impl AppState {
         };
         let snap_ts = snap.timestamp_ms;
         let active_lens = self.active_lens_index();
+        let previewing = self.is_previewing_lens();
         if !historical
+            && !previewing
             && !lens_changed
             && self.live_lens == active_lens
             && self.last_stabilized_ts == Some(snap_ts)
@@ -2051,7 +2058,7 @@ impl AppState {
             self.reconcile_selection();
             return;
         }
-        let eval = if historical || self.is_previewing_lens() {
+        let eval = if historical || previewing {
             self.lenses.evaluate(active_lens, snap)
         } else {
             self.lenses
@@ -2059,7 +2066,7 @@ impl AppState {
                 .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
         };
         let groups = eval.groups(snap);
-        self.cached_workloads = if historical {
+        self.cached_workloads = if historical || previewing {
             classify_historical_sorted(groups, eval.pressure_context, eval.sort)
         } else {
             let updated = if self.last_stabilized_ts == Some(snap_ts) {
@@ -2078,10 +2085,19 @@ impl AppState {
     }
 
     fn reconcile_selection(&mut self) {
+        if self.selected_workload_id.is_some() {
+            // Never silently retarget an explicit or inspected selection when its workload disappears.
+            return;
+        }
         let rows = self.display_workloads();
+        self.selected_workload_id = rows.first().map(|w| w.group.id.clone());
+    }
+
+    fn reconcile_filter_selection(&mut self) {
         if self.inspector_open && self.selected_workload_id.is_some() {
             return;
         }
+        let rows = self.display_workloads();
         if rows.is_empty() {
             self.selected_workload_id = None;
             return;

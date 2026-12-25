@@ -1,0 +1,897 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
+
+use baro_core::collector::Collector as _;
+use baro_core::comparison;
+use baro_core::lens::ExtraWorkloadColumn;
+use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkTracker};
+use baro_core::pairing::{GapReason, StaleGapMarker};
+use baro_core::profiles::{LensBook, LensConfig, Metric, Profile, SortBy};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::{
+    AttentionBucket, Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
+    Pid, ProcessSample, PsiMetric, SystemSnapshot, Watts,
+};
+use baro_tui::app::{AppState, LoopAction};
+use baro_tui::theme::{ThemeKind, ThemePalette};
+use baro_tui::ui;
+use barod::client::PeerUpdate;
+use barod::server::{DaemonConfig, DaemonServer};
+use common::{assert_no_box_corners, buffer_row_text, render_to_string};
+
+const REQUIRED_WIDTHS: [u16; 6] = [45, 58, 82, 100, 116, 148];
+const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn height_for_width(width: u16) -> u16 {
+    if width >= 100 { 32 } else { 24 }
+}
+
+fn base_snapshot(ts_ms: u64) -> TestResult<SystemSnapshot> {
+    let mut snap = SimCollector::with_scenario(17, SimScenario::MlDataloader).collect()?;
+    snap.timestamp_ms = ts_ms;
+    snap.host.id = HostId::new("ws-node-01")?;
+    snap.cpu.total_pct = Percent::new(8.0);
+    snap.cpu.psi = Some(PsiMetric::new(Percent::new(1.0), Percent::ZERO));
+    snap.cpu.irq_psi = None;
+    snap.cpu.power_w = Some(Watts::new(24.0));
+    snap.memory.used_pct = Percent::new(42.0);
+    snap.memory.pressure_pct = Percent::new(5.0);
+    snap.memory.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.storage.busy_pct = Percent::new(4.0);
+    snap.storage.await_ms = Millis::new(1.2);
+    snap.storage.psi = Some(PsiMetric::new(Percent::ZERO, Percent::ZERO));
+    snap.network.recv_bytes_per_sec = 0;
+    snap.network.send_bytes_per_sec = 0;
+    snap.network.drops_per_sec = 0;
+    snap.network.errs_per_sec = 0;
+    snap.network.evidence = None;
+    snap.frame = None;
+    for gpu in &mut snap.gpus {
+        gpu.busy_pct = Percent::new(6.0);
+        gpu.throttled = false;
+    }
+    snap.processes = vec![
+        ProcessSample {
+            pid: Pid::new(2001).ok_or("pid 2001")?,
+            ppid: 1,
+            name: Arc::from("训练任务_超长名称_worker"),
+            cmdline: Arc::from("python train.py --epochs 10"),
+            cwd: Some(Arc::from("/home/matt/repos/baro/workloads/vision")),
+            session_tag: Some(Arc::from("baro:Vision")),
+            cpu_pct: NonNegF32::new(52.0),
+            rss: Bytes(2 * 1_073_741_824),
+            vram: Bytes(4 * 1_073_741_824),
+            io_bytes_per_sec: 12 * 1_048_576,
+        },
+        ProcessSample {
+            pid: Pid::new(2002).ok_or("pid 2002")?,
+            ppid: 1,
+            name: Arc::from("indexer-daemon"),
+            cmdline: Arc::from("indexer --watch"),
+            cwd: Some(Arc::from("/home/matt/repos/latis")),
+            session_tag: Some(Arc::from("baro:Latis")),
+            cpu_pct: NonNegF32::new(49.5),
+            rss: Bytes(1_073_741_824),
+            vram: Bytes(1_073_741_824),
+            io_bytes_per_sec: 8 * 1_048_576,
+        },
+        ProcessSample {
+            pid: Pid::new(2003).ok_or("pid 2003")?,
+            ppid: 1,
+            name: Arc::from("idle-helper"),
+            cmdline: Arc::from("idle-helper"),
+            cwd: Some(Arc::from("/tmp")),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(0.4),
+            rss: Bytes(64 * 1_048_576),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        },
+    ];
+    Ok(snap)
+}
+
+fn draw_lines(state: &AppState, width: u16, height: u16) -> Vec<String> {
+    let rendered = render_to_string(state, width, height);
+    assert_no_box_corners(&rendered);
+    let lines: Vec<String> = rendered.lines().map(str::to_owned).collect();
+    assert_eq!(lines.len(), usize::from(height), "{rendered}");
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            line.width() <= usize::from(width),
+            "line {idx} exceeded {width} cells: {line:?}"
+        );
+    }
+    lines
+}
+
+fn health_bullet_col(header: &str) -> TestResult<usize> {
+    let byte_idx = header
+        .find('●')
+        .ok_or_else(|| format!("missing health bullet in header: {header:?}"))?;
+    let before = header.get(..byte_idx).ok_or("invalid utf8 boundary")?;
+    assert!(
+        before.ends_with(' '),
+        "lens/host text collided with health bullet without separating space: {header:?}"
+    );
+    Ok(before.width())
+}
+
+fn reading_right_col(line: &str, token: &str) -> TestResult<usize> {
+    let byte_idx = line
+        .find(token)
+        .ok_or_else(|| format!("missing token {token:?} in row: {line:?}"))?;
+    let prefix = line.get(..byte_idx).ok_or("invalid utf8 boundary")?;
+    Ok(prefix.width() + token.width())
+}
+
+fn subsystem_rows_start(lines: &[String]) -> usize {
+    if let Some(ribbon_hdr) = lines.iter().position(|l| l.contains("Pressure ribbon")) {
+        // Skip the entire ribbon block so row lookups hit Current readings, not ribbon tracks.
+        return lines
+            .iter()
+            .enumerate()
+            .skip(ribbon_hdr + 1)
+            .find(|(_, l)| l.starts_with('─'))
+            .map_or(ribbon_hdr + 1, |(idx, _)| idx + 1);
+    }
+    0
+}
+
+fn find_subsystem_row<'a>(lines: &'a [String], prefix: &str) -> Option<&'a String> {
+    lines
+        .iter()
+        .skip(subsystem_rows_start(lines))
+        .find(|line| line.starts_with(prefix))
+}
+
+fn row_positions(lines: &[String], prefixes: &[&str]) -> TestResult<Vec<usize>> {
+    let start = subsystem_rows_start(lines);
+    prefixes
+        .iter()
+        .map(|prefix| {
+            lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, line)| line.starts_with(prefix))
+                .map(|(idx, _)| idx)
+                .ok_or_else(|| format!("missing expected subsystem row {prefix:?}").into())
+        })
+        .collect()
+}
+
+fn has_inline_spark(line: &str) -> bool {
+    let after_bar = line.split_once(']').map_or(line, |(_, rest)| rest);
+    after_bar.chars().any(|ch| SPARK_CHARS.contains(&ch))
+}
+
+fn build_non_default_lens_book() -> TestResult<LensBook> {
+    let mut config = LensConfig::default();
+    let mut quiet_custom = Profile::preset(Lens::General);
+    quiet_custom.name = String::from("Quiet Memory");
+    quiet_custom.ribbon = false;
+    quiet_custom.column = ExtraWorkloadColumn::Vram;
+    quiet_custom.sort = SortBy::Memory;
+    quiet_custom.memory_warning = 45;
+    config.profiles.push(quiet_custom);
+
+    let mut long_custom = Profile::preset(Lens::General);
+    long_custom.name = String::from("Production Latency Monitor");
+    long_custom.ribbon = true;
+    long_custom.metrics = vec![
+        Metric::Cpu,
+        Metric::Memory,
+        Metric::Storage,
+        Metric::Network,
+    ];
+    config.profiles.push(long_custom);
+
+    Ok(LensBook::try_from(config)?)
+}
+
+fn lens_transition_frames() -> TestResult<[SystemSnapshot; 4]> {
+    let f0 = base_snapshot(100_000)?;
+    let mut f1 = base_snapshot(101_000)?;
+    f1.cpu.total_pct = Percent::new(100.0);
+    f1.memory.used_pct = Percent::new(98.0);
+    f1.network.recv_bytes_per_sec = 800 * 1_048_576;
+    f1.network.send_bytes_per_sec = 223 * 1_048_576;
+    f1.network.drops_per_sec = 5;
+    f1.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(8.5),
+        gpu_busy_ms: Millis::new(7.0),
+        one_pct_low_fps: NonNegF32::new(112.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+
+    let mut f2 = f1.clone();
+    f2.timestamp_ms = 102_000;
+    f2.memory.pressure_pct = Percent::new(72.0);
+    f2.cpu.psi = Some(PsiMetric::new(Percent::new(45.0), Percent::new(12.0)));
+    f2.storage.busy_pct = Percent::new(96.0);
+    f2.storage.await_ms = Millis::new(62.0);
+    f2.network.recv_bytes_per_sec = 10 * 1_073_741_824;
+    f2.network.send_bytes_per_sec = 2_684_354_560;
+    f2.network.drops_per_sec = 0;
+    f2.network.errs_per_sec = 4;
+    f2.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(104.2),
+        gpu_busy_ms: Millis::new(22.0),
+        one_pct_low_fps: NonNegF32::new(18.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+
+    let mut f3 = base_snapshot(103_000)?;
+    f3.cpu.total_pct = Percent::new(2.0);
+    f3.memory.used_pct = Percent::new(9.0);
+    f3.storage.busy_pct = Percent::new(1.0);
+    f3.network.recv_bytes_per_sec = 512;
+    f3.network.send_bytes_per_sec = 0;
+    Ok([f0, f1, f2, f3])
+}
+
+fn verify_lens_at_width(
+    book: &LensBook,
+    lens_name: &str,
+    has_ribbon: bool,
+    wide_prefixes: &[&str],
+    frames: &[SystemSnapshot; 4],
+    width: u16,
+) -> TestResult {
+    let lens_idx = book
+        .visible()
+        .position(|name| name == lens_name)
+        .ok_or_else(|| format!("missing expected lens {lens_name}"))?;
+    let height = height_for_width(width);
+    let mut state = AppState::with_history(
+        vec![frames.first().ok_or("f0")?.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book.clone());
+    state.set_lens(lens_idx);
+
+    let narrow = width < 70;
+    let prefixes: Vec<&str> = wide_prefixes
+        .iter()
+        .map(|&p| match (narrow, p) {
+            (true, " Frametime") => " Frame",
+            (true, " Storage") => " I/O",
+            _ => p,
+        })
+        .collect();
+
+    let lines0 = draw_lines(&state, width, height);
+    let hdr_bullet_0 = health_bullet_col(lines0.first().ok_or("header")?)?;
+    let sub_rows_0 = row_positions(&lines0, &prefixes)?;
+    let wl_hdr_0 = lines0
+        .iter()
+        .position(|line| line.contains("Workload"))
+        .ok_or("workload header")?;
+    let footer_0 = lines0.last().ok_or("footer")?.clone();
+    assert!(footer_0.contains("[q] Quit"), "{lens_name} {width}");
+
+    let first_row_y = *sub_rows_0.first().ok_or("first subsys row")?;
+    if width >= 100 {
+        let cpu_row = lines0.get(first_row_y).ok_or("cpu line")?;
+        assert_eq!(
+            lines0.iter().any(|l| l.contains("Pressure ribbon")),
+            has_ribbon
+        );
+        assert_eq!(has_inline_spark(cpu_row), !has_ribbon, "{cpu_row:?}");
+    }
+
+    let first_edge_0 = reading_right_col(
+        lines0.get(first_row_y).ok_or("first subsys line")?,
+        if lens_name == "Gaming" { "--" } else { "8%" },
+    )?;
+    let net_idx = prefixes
+        .iter()
+        .position(|&p| p == " Network")
+        .ok_or("network row")?;
+    let net_row_y = *sub_rows_0.get(net_idx).ok_or("net row y")?;
+    let net_edge_0 = reading_right_col(lines0.get(net_row_y).ok_or("net line")?, "0B/s")?;
+
+    for (step, frame) in frames.iter().skip(1).enumerate() {
+        state.push_snapshot(frame.clone());
+        if step == 1 {
+            state.apply_peer_update(PeerUpdate::StaleGap {
+                host_idx: 0,
+                gap: StaleGapMarker {
+                    from_ts_ms: 101_000,
+                    to_ts_ms: 102_000,
+                    reason: GapReason::Disconnect,
+                },
+            });
+        }
+        let lines = draw_lines(&state, width, height);
+        assert_eq!(
+            health_bullet_col(lines.first().ok_or("hdr")?)?,
+            hdr_bullet_0
+        );
+        assert_eq!(row_positions(&lines, &prefixes)?, sub_rows_0);
+        assert_eq!(
+            lines.iter().position(|line| line.contains("Workload")),
+            Some(wl_hdr_0)
+        );
+        assert_eq!(lines.last().ok_or("footer")?, &footer_0);
+
+        let first_token = match (lens_name, step) {
+            ("Gaming", 0) => "8.5ms",
+            ("Gaming", 1) => "104.2ms",
+            ("Gaming", _) => "--",
+            (_, 0 | 1) => "100%",
+            (_, _) => "2%",
+        };
+        let first_line = lines.get(first_row_y).ok_or("first line")?;
+        assert_eq!(reading_right_col(first_line, first_token)?, first_edge_0);
+        let net_token = match step {
+            0 => "1023M/s",
+            1 => "12.5G/s",
+            _ => "512B/s",
+        };
+        let net_line = lines.get(net_row_y).ok_or("net line")?;
+        assert_eq!(reading_right_col(net_line, net_token)?, net_edge_0);
+    }
+    Ok(())
+}
+
+#[test]
+fn non_default_lenses_hold_header_reading_and_workload_anchors_across_all_six_widths() -> TestResult
+{
+    let book = build_non_default_lens_book()?;
+    let frames = lens_transition_frames()?;
+    let target_lenses: [(&str, bool, &[&str]); 7] = [
+        (
+            "Auto",
+            true,
+            &[" CPU", " Memory", " GPU", " Storage", " Network"],
+        ),
+        (
+            "Development",
+            true,
+            &[" CPU", " Memory", " GPU", " Storage", " Network"],
+        ),
+        (
+            "Compute",
+            true,
+            &[" CPU", " Memory", " GPU", " Storage", " Network"],
+        ),
+        (
+            "Gaming",
+            true,
+            &[
+                " Frametime",
+                " CPU",
+                " Memory",
+                " GPU",
+                " Storage",
+                " Network",
+            ],
+        ),
+        ("Server", true, &[" CPU", " Memory", " Storage", " Network"]),
+        (
+            "Quiet Memory",
+            false,
+            &[" CPU", " Memory", " GPU", " Storage", " Network"],
+        ),
+        (
+            "Production Latency Monitor",
+            true,
+            &[" CPU", " Memory", " Storage", " Network"],
+        ),
+    ];
+    for (lens_name, has_ribbon, wide_prefixes) in target_lenses {
+        for width in REQUIRED_WIDTHS {
+            verify_lens_at_width(&book, lens_name, has_ribbon, wide_prefixes, &frames, width)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> TestResult {
+    let f0 = base_snapshot(200_000)?;
+    let mut state = AppState::with_history(vec![f0], ThemePalette::from_kind(ThemeKind::Dark));
+
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.selected_workload().ok_or("second")?.group.id,
+        "session:baro:Latis"
+    );
+
+    // Workload disappears while inspector is CLOSED -> must not silently retarget to row 0.
+    let mut f1 = base_snapshot(201_000)?;
+    f1.processes.retain(|p| p.pid.get() != 2002);
+    state.push_snapshot(f1);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+    assert_eq!(state.selected_display_index(), None);
+    assert!(state.selected_workload().is_none());
+
+    let absent_closed = render_to_string(&state, 116, 32);
+    assert_no_box_corners(&absent_closed);
+    assert!(!absent_closed.contains('▶'), "{absent_closed}");
+    assert!(
+        absent_closed.contains("(selection absent)"),
+        "{absent_closed}"
+    );
+
+    // Pressing Enter explains the missing workload without truncation rather than opening row 0.
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert!(state.inspector_open);
+    let absent_open = render_to_string(&state, 116, 32);
+    assert!(
+        absent_open.contains("Inspector: Workload unavailable")
+            && absent_open.contains("Selected workload is absent in"),
+        "{absent_open}"
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert!(!state.inspector_open);
+
+    // Workload reappears and overtakes Vision after sustained CPU rise.
+    state.inspector_open = true;
+    let mut f2 = base_snapshot(202_000)?;
+    f2.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+    f2.processes.get_mut(1).ok_or("p1")?.cpu_pct = NonNegF32::new(140.0);
+    state.push_snapshot(f2.clone());
+    assert_eq!(
+        state.selected_workload().ok_or("restored")?.group.id,
+        "session:baro:Latis"
+    );
+    let restored = render_to_string(&state, 116, 32);
+    assert!(
+        restored.contains("Inspector: indexer-daemon · Latis"),
+        "{restored}"
+    );
+
+    let mut f3 = f2;
+    f3.timestamp_ms = 203_000;
+    state.push_snapshot(f3);
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .ok_or("promoted")?
+            .group
+            .id,
+        "session:baro:Latis"
+    );
+    assert_eq!(
+        state.selected_workload().ok_or("still Latis")?.group.id,
+        "session:baro:Latis"
+    );
+    Ok(())
+}
+
+#[test]
+fn canceled_custom_threshold_lens_preview_preserves_live_hysteresis() -> TestResult {
+    let mut cfg = LensConfig::default();
+    let mut strict = Profile::preset(Lens::General);
+    strict.name = String::from("Strict Mem");
+    strict.memory_warning = 15;
+    cfg.profiles.insert(0, strict);
+    let book = LensBook::try_from(cfg)?;
+
+    let mut idle_base = base_snapshot(300_000)?;
+    idle_base.memory.pressure_pct = Percent::new(20.0);
+    idle_base.processes.truncate(1);
+    let p0 = idle_base.processes.first_mut().ok_or("p0")?;
+    p0.cpu_pct = NonNegF32::new(1.0);
+    p0.rss = Bytes(32 * 1_048_576);
+    p0.vram = Bytes(0);
+    p0.io_bytes_per_sec = 0;
+    let mut prev_state = AppState::with_history(
+        vec![idle_base.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book);
+    assert_eq!(
+        prev_state.display_workloads().first().ok_or("idle")?.bucket,
+        AttentionBucket::Idle
+    );
+
+    let mut active_tick = idle_base;
+    active_tick.timestamp_ms = 301_000;
+    active_tick.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+    prev_state.push_snapshot(active_tick.clone());
+    assert_eq!(
+        prev_state
+            .display_workloads()
+            .first()
+            .ok_or("pending")?
+            .bucket,
+        AttentionBucket::Idle
+    );
+
+    assert_eq!(
+        prev_state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        prev_state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        prev_state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert!(prev_state.is_previewing_lens());
+    assert_eq!(
+        prev_state.handle_key(press(KeyCode::Esc)),
+        LoopAction::Redraw
+    );
+    assert!(!prev_state.is_previewing_lens());
+
+    active_tick.timestamp_ms = 302_000;
+    prev_state.push_snapshot(active_tick);
+    assert_eq!(
+        prev_state
+            .display_workloads()
+            .first()
+            .ok_or("promoted")?
+            .bucket,
+        AttentionBucket::Active
+    );
+    Ok(())
+}
+
+#[test]
+fn unavailable_gpu_shows_gap_and_aligned_missing_markers_across_all_widths() -> TestResult {
+    let mut no_gpu = base_snapshot(400_000)?;
+    no_gpu.gpus.clear();
+    let state_no_gpu =
+        AppState::with_history(vec![no_gpu], ThemePalette::from_kind(ThemeKind::Dark));
+    for width in REQUIRED_WIDTHS {
+        let lines = draw_lines(&state_no_gpu, width, height_for_width(width));
+        let gpu_row = find_subsystem_row(&lines, " GPU").ok_or("missing GPU row")?;
+        assert!(
+            gpu_row.contains("--"),
+            "expected -- at {width}: {gpu_row:?}"
+        );
+        assert!(
+            gpu_row.contains("Unavailable") || gpu_row.contains("unavailable"),
+            "{gpu_row:?}"
+        );
+        if width < 70 {
+            let cpu_row = find_subsystem_row(&lines, " CPU").ok_or("cpu")?;
+            assert_eq!(
+                reading_right_col(gpu_row, "--")?,
+                reading_right_col(cpu_row, "8%")?,
+                "narrow unavailable GPU `--` misaligned with CPU `%` at {width}"
+            );
+        }
+        if width >= 100 {
+            let gpu_ribbon = lines
+                .iter()
+                .find(|l| l.starts_with(" GPU "))
+                .ok_or("GPU ribbon")?;
+            assert!(gpu_ribbon.contains("Peak         --"), "{gpu_ribbon:?}");
+            assert!(!gpu_ribbon.chars().any(|c| "⣀⠤⠒⠉!".contains(c)));
+            assert!(!has_inline_spark(gpu_row));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_gpu_layouts_mark_throttling_without_color_and_avoid_duplicate_sparklines() -> TestResult {
+    let mut multi = base_snapshot(410_000)?;
+    let mut g0 = multi.gpus.first().cloned().ok_or("gpu0")?;
+    g0.index = 0;
+    g0.name = String::from("RTX 4090");
+    g0.busy_pct = Percent::new(22.0);
+    g0.throttled = true;
+    let mut g1 = g0.clone();
+    g1.index = 1;
+    g1.busy_pct = Percent::new(78.0);
+    g1.throttled = false;
+    multi.gpus = vec![g0, g1];
+    multi.cpu.psi = Some(PsiMetric::new(Percent::new(50.0), Percent::new(15.0)));
+    multi.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(220.0);
+
+    let mut multi_state = AppState::with_history(
+        vec![multi.clone()],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let mut multi2 = multi;
+    multi2.timestamp_ms = 411_000;
+    multi_state.push_snapshot(multi2);
+
+    for width in REQUIRED_WIDTHS {
+        let lines = draw_lines(&multi_state, width, height_for_width(width));
+        let screen = lines.join("\n");
+        if width >= 100 {
+            let row0 = find_subsystem_row(&lines, " GPU 0").ok_or("GPU 0")?;
+            let row1 = find_subsystem_row(&lines, " GPU 1").ok_or("GPU 1")?;
+            assert!(row0.contains("Throttling"), "{row0:?}");
+            assert!(!row1.contains("Throttling"), "{row1:?}");
+            assert!(!has_inline_spark(row0) && !has_inline_spark(row1));
+            assert!(screen.contains("GPU 0 (RTX 4090) is currently throttling"));
+        } else {
+            let gpu_row = find_subsystem_row(&lines, " GPU").ok_or("GPU row")?;
+            assert!(gpu_row.contains("Throttling"), "{gpu_row:?}");
+            if width == 82 {
+                assert!(gpu_row.contains("2 GPUs"), "{gpu_row:?}");
+            }
+        }
+        if width < 70 {
+            let wl_row = lines
+                .iter()
+                .find(|l| l.contains("训练任务"))
+                .ok_or("narrow workload row")?;
+            assert!(wl_row.starts_with('!'), "{wl_row:?}");
+        }
+    }
+
+    let mut quad = base_snapshot(420_000)?;
+    let template = quad.gpus.first().cloned().ok_or("gpu")?;
+    quad.gpus = (0_u32..4)
+        .map(|idx| {
+            let mut g = template.clone();
+            g.index = idx;
+            g.throttled = idx == 3;
+            g
+        })
+        .collect();
+    let quad_state = AppState::with_history(vec![quad], ThemePalette::from_kind(ThemeKind::Dark));
+    let quad_screen = render_to_string(&quad_state, 148, 32);
+    assert!(
+        quad_screen.contains("(+1 more, throttling)"),
+        "{quad_screen}"
+    );
+    Ok(())
+}
+
+fn tui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
+    let mut tracker = NetworkTracker::default();
+    let bad = InterfaceInterval {
+        interface: String::from("eth0"),
+        kind: InterfaceKind::Ethernet,
+        direction: Direction::Receive,
+        packets: 200,
+        drops: 8,
+        errors: 2,
+    };
+    let quiet = InterfaceInterval {
+        interface: String::from("eth0"),
+        kind: InterfaceKind::Ethernet,
+        direction: Direction::Receive,
+        packets: 200,
+        drops: 0,
+        errors: 0,
+    };
+
+    let mut frames = Vec::with_capacity(7);
+    for tick in 0_u64..7 {
+        let active = (1..=3).contains(&tick);
+        let mut f = base_snapshot(500_000 + tick * 1_000)?;
+        f.network.recv_bytes_per_sec = if active { 100 } else { 40 } * 1_048_576;
+        f.network.send_bytes_per_sec = if active { 20 } else { 10 } * 1_048_576;
+        f.network.drops_per_sec = if active { 8 } else { 0 };
+        f.network.errs_per_sec = if active { 2 } else { 0 };
+        let sample = if active { bad.clone() } else { quiet.clone() };
+        f.network.evidence = tracker.observe([sample], 1_000);
+        frames.push(f);
+    }
+    Ok(frames)
+}
+
+#[test]
+fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_widths()
+-> TestResult {
+    let frames = tui_network_event_frames()?;
+    assert_eq!(
+        frames
+            .get(1)
+            .ok_or("f1")?
+            .network
+            .evidence
+            .as_ref()
+            .ok_or("n")?
+            .health,
+        HealthState::Notice
+    );
+    assert_eq!(
+        frames
+            .get(3)
+            .ok_or("f3")?
+            .network
+            .evidence
+            .as_ref()
+            .ok_or("p")?
+            .health,
+        HealthState::Pressured
+    );
+    assert_eq!(
+        frames
+            .get(6)
+            .ok_or("f6")?
+            .network
+            .evidence
+            .as_ref()
+            .ok_or("h")?
+            .health,
+        HealthState::Healthy
+    );
+
+    for width in REQUIRED_WIDTHS {
+        let height = height_for_width(width);
+        let mut state = AppState::with_history(
+            vec![frames.first().ok_or("f0")?.clone()],
+            ThemePalette::from_kind(ThemeKind::Dark),
+        );
+        let initial = draw_lines(&state, width, height);
+        let bullet_col = health_bullet_col(initial.first().ok_or("hdr")?)?;
+        let net_y = initial
+            .iter()
+            .position(|l| l.starts_with(" Network"))
+            .ok_or("net row")?;
+        let net_edge = reading_right_col(initial.get(net_y).ok_or("net line")?, "50M/s")?;
+        let wl_y = initial
+            .iter()
+            .position(|l| l.contains("Workload"))
+            .ok_or("wl hdr")?;
+        let footer = initial.last().ok_or("footer")?.clone();
+
+        for (step, frame) in frames.iter().enumerate().skip(1) {
+            state.push_snapshot(frame.clone());
+            let lines = draw_lines(&state, width, height);
+            assert_eq!(health_bullet_col(lines.first().ok_or("hdr")?)?, bullet_col);
+            assert_eq!(
+                lines.iter().position(|l| l.starts_with(" Network")),
+                Some(net_y)
+            );
+            let expected_rate = if (1..=3).contains(&step) {
+                "120M/s"
+            } else {
+                "50M/s"
+            };
+            let net_line = lines.get(net_y).ok_or("net line")?;
+            assert_eq!(reading_right_col(net_line, expected_rate)?, net_edge);
+            assert_eq!(
+                lines.iter().position(|l| l.contains("Workload")),
+                Some(wl_y)
+            );
+            assert_eq!(lines.last().ok_or("footer")?, &footer);
+            if (1..=3).contains(&step) {
+                assert!(net_line.contains("8/s drops") && net_line.contains("2/s errors"));
+            }
+            if width >= 100 && step == 3 {
+                let net_ribbon = lines
+                    .iter()
+                    .find(|l| l.starts_with(" Net "))
+                    .ok_or("Net ribbon")?;
+                assert!(
+                    net_ribbon.contains('·')
+                        && net_ribbon.contains('•')
+                        && net_ribbon.contains('!'),
+                    "{net_ribbon:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+struct TempSandbox(PathBuf);
+
+impl Drop for TempSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// REASON(2026-12-25): Executes the built `baro` CLI binary against a local loopback daemon to verify exact timestamp parity.
+#[expect(clippy::disallowed_types)]
+fn run_baro_cli(sandbox: &Path, args: &[&str]) -> TestResult<Value> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", sandbox)
+        .env("XDG_CONFIG_HOME", sandbox)
+        .env("BARO_HOSTS_PATH", sandbox.join("hosts.json"))
+        .env("BARO_LENSES_PATH", sandbox.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()?;
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "cli failed for {args:?}: {out:?}"
+    );
+    let stdout = String::from_utf8(out.stdout)?;
+    Ok(serde_json::from_str(&stdout)?)
+}
+
+#[test]
+fn cli_and_tui_match_exact_timestamp_semantics_for_unavailable_gpu_network_and_workloads()
+-> TestResult {
+    let root = std::env::temp_dir().join(format!("baro-s39-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let _guard = TempSandbox(root.clone());
+
+    let mut f0 = base_snapshot(1_765_400_000_000)?;
+    f0.gpus.clear();
+    let mut f1 = f0.clone();
+    f1.timestamp_ms += 1_000;
+    f1.network.drops_per_sec = 6;
+    f1.network.errs_per_sec = 1;
+    f1.processes.retain(|p| p.pid.get() != 2002);
+
+    let mut f2 = f1.clone();
+    f2.timestamp_ms += 1_000;
+    f2.memory.pressure_pct = Percent::new(88.0);
+    f2.cpu.total_pct = Percent::new(92.0);
+    f2.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(260.0);
+
+    let frames = vec![f0.clone(), f1, f2.clone()];
+    let server = DaemonServer::spawn(
+        SimCollector::new(7),
+        DaemonConfig {
+            tick_ms: 60_000,
+            preseed: frames.clone(),
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let uri = format!("tcp://{addr}");
+
+    let once = run_baro_cli(&root, &["--host", &uri, "--once", "--json"])?;
+    assert_eq!(
+        once.get("timestamp_ms").and_then(Value::as_u64),
+        Some(f2.timestamp_ms)
+    );
+    assert_eq!(
+        once.get("gpus").and_then(Value::as_array).map(Vec::len),
+        Some(0)
+    );
+
+    let from_str = f0.timestamp_ms.to_string();
+    let to_str = f2.timestamp_ms.to_string();
+    let cli_cmp = run_baro_cli(
+        &root,
+        &[
+            "history", "--host", &uri, "--from", &from_str, "--to", &to_str, "--json",
+        ],
+    )?;
+
+    let mut tui_state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    tui_state.set_scrub_index(Some(0));
+    assert!(tui_state.pin_baseline());
+    tui_state.set_scrub_index(Some(2));
+    let tui_cmp = tui_state.active_comparison().ok_or("tui comparison")?;
+    let core_cmp = comparison::compare(&f0, &f2).ok_or("core comparison")?;
+    assert_eq!(cli_cmp, serde_json::to_value(&tui_cmp)?);
+    assert_eq!(cli_cmp, serde_json::to_value(&core_cmp)?);
+    assert_eq!(cli_cmp.get("max_gpu_busy_delta_pp"), Some(&Value::Null));
+
+    let mut term = Terminal::new(TestBackend::new(58, 24))?;
+    term.draw(|frame| ui::render(frame, &tui_state))?;
+    let header_row = buffer_row_text(term.backend().buffer(), 0, 58);
+    assert!(header_row.contains("Stalled"), "{header_row:?}");
+
+    server.shutdown();
+    listener.join().map_err(|_| "listener thread panicked")?;
+    Ok(())
+}
