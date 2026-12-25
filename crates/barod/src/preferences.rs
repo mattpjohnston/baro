@@ -1,7 +1,8 @@
 //! Shared edits to client presentation preferences, the local lens book, and the host registry.
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::preferences::ClientPreferences;
@@ -9,10 +10,121 @@ use baro_core::profiles::{LensBook, LensConfig, Profile, Trigger};
 use baro_core::types::{HostId, Lens};
 
 use crate::client::{
-    config_dir, default_hosts_registry_path, load_host_registry, lock_config, reject_symlink,
-    save_config, update_lenses,
+    config_dir, default_hosts_registry_path, load_host_registry, lock_config, save_config,
+    update_lenses,
 };
 use crate::pairing::{AcceptInviteOutcome, PairHelperClient, sanitize_direct_addrs};
+
+static CLIENT_PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn reject_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "{}: refusing to access symbolic link; replace it with a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("{}: {err}", path.display()),
+        )),
+    }
+}
+
+fn lock_client_preferences(path: &Path) -> io::Result<fs::File> {
+    let _ = reject_symlink(path)?;
+    let lock_path = append_path_suffix(path, ".lock");
+    let _ = reject_symlink(&lock_path)?;
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path)?;
+    if !lock.metadata()?.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "{}: lock path must be a regular file",
+            lock_path.display()
+        )));
+    }
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn save_client_preferences_atomic(path: &Path, value: &ClientPreferences) -> io::Result<()> {
+    let existing_meta = reject_symlink(path)?;
+    if existing_meta
+        .as_ref()
+        .is_some_and(|meta| !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: refusing to replace non-regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing_meta
+            .as_ref()
+            .map_or(0o600, |meta| meta.permissions().mode() & 0o777)
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let json = value
+        .to_json_pretty()
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    let seq = CLIENT_PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = append_path_suffix(path, &format!(".{}.{}.tmp", std::process::id(), seq));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    let write_result = writeln!(file, "{json}").and_then(|()| file.sync_all());
+    #[cfg(unix)]
+    let write_result = write_result.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(target_mode))
+    });
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = reject_symlink(path).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// Resolved persistence target for shared [`ClientPreferences`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,11 +389,10 @@ pub fn save_client_preferences_for(
     expected: &ClientPreferences,
     updated: &ClientPreferences,
 ) -> io::Result<ClientPreferences> {
-    let _ = reject_symlink(&target.path)?;
-    let _lock = lock_config(&target.path, "lock")?;
+    let _lock = lock_client_preferences(&target.path)?;
     let current = load_client_preferences_for(target)?;
     check_current(&current, expected, "Preferences")?;
-    save_config(&target.path, updated)?;
+    save_client_preferences_atomic(&target.path, updated)?;
     Ok(*updated)
 }
 
@@ -325,14 +436,13 @@ pub fn edit_client_preferences_for(
     expected: Option<&ClientPreferences>,
     edit: impl FnOnce(&mut ClientPreferences) -> Result<(), String>,
 ) -> io::Result<ClientPreferences> {
-    let _ = reject_symlink(&target.path)?;
-    let _lock = lock_config(&target.path, "lock")?;
+    let _lock = lock_client_preferences(&target.path)?;
     let mut current = load_client_preferences_for(target)?;
     if let Some(expected) = expected {
         check_current(&current, expected, "Preferences")?;
     }
     edit(&mut current).map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
-    save_config(&target.path, &current)?;
+    save_client_preferences_atomic(&target.path, &current)?;
     Ok(current)
 }
 

@@ -2099,6 +2099,8 @@ impl AppState {
                         self.input_mode = InputMode::Normal;
                         self.settings_tab = SettingsTab::Daemon;
                         self.settings_daemon_bound = false;
+                        self.client_prefs.cancel();
+                        self.sync_palette_from_client_prefs();
                         LoopAction::Redraw
                     }
                 }
@@ -2113,6 +2115,7 @@ impl AppState {
                     self.input_mode = InputMode::Normal;
                     self.settings_tab = SettingsTab::Daemon;
                     self.settings_daemon_bound = false;
+                    self.settings.cancel();
                     self.sync_palette_from_client_prefs();
                     LoopAction::Redraw
                 }

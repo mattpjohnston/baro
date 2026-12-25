@@ -602,3 +602,52 @@ fn client_preferences_env_path_resolution_honors_baro_gui_prefs_path() -> io::Re
     );
     Ok(())
 }
+
+#[test]
+fn unrelated_daemon_and_hosts_configs_keep_legacy_lock_names_and_symlink_compat() -> io::Result<()>
+{
+    use baro_core::settings::DaemonSettings;
+
+    let dir = std::env::temp_dir().join(format!("baro-unrelated-cfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let _guard = Sandbox(dir.clone());
+
+    let daemon_path = dir.join("daemon.json");
+    let updated = DaemonSettings::new(500, 1_200).map_err(io::Error::other)?;
+    barod::settings::save(&daemon_path, DaemonSettings::default(), updated)?;
+    assert_eq!(barod::settings::load(&daemon_path)?, updated);
+    assert!(
+        dir.join("daemon.lock").is_file(),
+        "daemon settings must keep existing daemon.lock filename for upgrade compatibility"
+    );
+    assert!(
+        !dir.join("daemon.json.lock").exists(),
+        "daemon settings must not switch to daemon.json.lock"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_daemon = dir.join("dotfiles-daemon.json");
+        fs::write(&real_daemon, fs::read(&daemon_path)?)?;
+        let symlinked_daemon = dir.join("linked-daemon.json");
+        symlink(&real_daemon, &symlinked_daemon)?;
+        assert_eq!(
+            barod::settings::load(&symlinked_daemon)?,
+            updated,
+            "dotfile-managed symlinked daemon.json must continue loading cleanly"
+        );
+
+        let real_hosts = dir.join("dotfiles-hosts.json");
+        fs::write(&real_hosts, "{ \"hosts\": [] }\n")?;
+        let symlinked_hosts = dir.join("linked-hosts.json");
+        symlink(&real_hosts, &symlinked_hosts)?;
+        assert!(
+            load_host_registry(&symlinked_hosts)?.list().is_empty(),
+            "dotfile-managed symlinked hosts.json must continue loading cleanly"
+        );
+    }
+    Ok(())
+}

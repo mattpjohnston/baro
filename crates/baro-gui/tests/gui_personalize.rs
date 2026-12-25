@@ -431,19 +431,15 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload() -> gpui::Result<()>
 {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use baro_core::preferences::ClientPreferences;
     use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
 
     struct DirGuard(std::path::PathBuf);
     impl Drop for DirGuard {
         fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -452,11 +448,11 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
         "baro-gui-failed-write-prefs-{}-3",
         std::process::id()
     ));
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let _guard = DirGuard(dir.clone());
     let path = dir.join("preferences.json");
+    let lock_path = dir.join("preferences.json.lock");
 
     let initial = ClientPreferences::default();
     save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
@@ -469,8 +465,10 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
         });
     });
 
-    // Make the parent directory read-only while preferences.json remains readable.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod 555");
+    // Replace the lock file with a directory so locking deterministically fails (even as root)
+    // while preferences.json itself remains readable.
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).expect("obstruct lock path with directory");
     assert!(click(&mut vcx, "open-prefs-btn"));
     assert!(click(&mut vcx, "prefs-appearance-light"));
     assert!(
@@ -514,8 +512,8 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
         (AppearanceChoice::Light, MotionStyle::Off)
     );
 
-    // Restore directory write permission and explicitly retry save.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    // Remove the lock-path directory obstruction and explicitly retry save.
+    std::fs::remove_dir(&lock_path).expect("remove lock path obstruction");
     assert!(click(&mut vcx, "prefs-retry-save-btn"));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_none()),
@@ -527,6 +525,91 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::Result<()> {
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-async-lock-{}-5", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    let lock_path = dir.join("preferences.json.lock");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+    assert!(click(&mut vcx, "open-prefs-btn"));
+
+    // Hold an exclusive writer lock externally so any synchronous save on the UI thread would block.
+    let lock_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock file");
+    lock_file.lock().expect("acquire external writer lock");
+
+    // Triggering preference edits on the UI thread while the lock is held returns immediately
+    // without blocking on the writer lock, marks a save in flight, and coalesces follow-up edits.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()),
+        "preferences save must run asynchronously off the UI thread"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light
+    );
+
+    // Second edit while first save is queued coalesces cleanly without freezing UI interaction,
+    // and external polls do not revert the in-flight draft.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
+        });
+    });
+    assert!(
+        !vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)),
+        "poll must not overwrite an in-flight preferences save"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.personalization().appearance,
+            v.personalization().motion
+        )),
+        (AppearanceChoice::Light, MotionStyle::Natural)
+    );
+
+    // Release external lock and drain background tasks; both edits persist cleanly.
+    drop(lock_file);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()),
+        "background save must complete once lock is released"
+    );
+    let saved = load_client_preferences_at(&path, None).expect("load after async save");
+    assert_eq!(saved.appearance, AppearanceChoice::Light);
+    assert_eq!(saved.motion, MotionStyle::Natural);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 

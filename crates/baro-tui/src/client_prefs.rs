@@ -190,6 +190,12 @@ pub enum ClientPrefsKeyOutcome {
     SwitchToDaemon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingClientPrefsOp {
+    Reload,
+    Save,
+}
+
 /// Keyboard editor for shared presentation preferences and independent TUI terminal colors.
 #[derive(Debug, Clone)]
 // REASON(2026-12-25): Independent flags separate in-flight I/O, conflict state, external drift, and CLI one-run theme override.
@@ -201,6 +207,7 @@ pub struct ClientPrefsEditor {
     pub latest_external: Option<ClientPreferences>,
     pub load_error: Option<String>,
     pub pending: bool,
+    pending_op: Option<PendingClientPrefsOp>,
     pub conflict: bool,
     pub external_changed: bool,
     pub cli_theme_override: bool,
@@ -218,6 +225,7 @@ impl Default for ClientPrefsEditor {
             latest_external: None,
             load_error: None,
             pending: false,
+            pending_op: None,
             conflict: false,
             external_changed: false,
             cli_theme_override: false,
@@ -228,9 +236,14 @@ impl Default for ClientPrefsEditor {
 }
 
 impl ClientPrefsEditor {
+    const fn set_pending(&mut self, op: Option<PendingClientPrefsOp>) {
+        self.pending_op = op;
+        self.pending = op.is_some();
+    }
+
     /// Seeds initial loaded preferences or startup malformed-file error without creating files.
     pub fn seed_loaded(&mut self, result: Result<ClientPreferences, String>) {
-        self.pending = false;
+        self.set_pending(None);
         self.conflict = false;
         self.external_changed = false;
         self.latest_external = None;
@@ -317,35 +330,44 @@ impl ClientPrefsEditor {
     pub fn apply_event(&mut self, event: ClientPrefsEvent) {
         match event {
             ClientPrefsEvent::Reloaded {
-                result: Ok(prefs),
+                result,
                 overwrite_draft,
             } => {
-                self.pending = false;
-                if !overwrite_draft && (self.is_dirty() || self.conflict) {
-                    self.record_deferred_external(prefs);
+                if overwrite_draft {
+                    if self.pending_op == Some(PendingClientPrefsOp::Reload) {
+                        self.set_pending(None);
+                    }
+                } else if self.pending_op.is_some() {
+                    // A passive open-refresh completed behind an explicit Save or Reload in the
+                    // FIFO worker queue; keep `pending` locked until that explicit operation completes.
                     return;
                 }
-                self.adopt_clean(prefs);
-            }
-            ClientPrefsEvent::Reloaded {
-                result: Err(err), ..
-            } => {
-                self.pending = false;
-                self.latest_external = None;
-                self.load_error = Some(err.clone());
-                self.banner = Some(SettingsBanner::error(format!(
-                    "Could not read preferences.json: {err}"
-                )));
+                match result {
+                    Ok(prefs) => {
+                        if !overwrite_draft && (self.is_dirty() || self.conflict) {
+                            self.record_deferred_external(prefs);
+                            return;
+                        }
+                        self.adopt_clean(prefs);
+                    }
+                    Err(err) => {
+                        self.latest_external = None;
+                        self.load_error = Some(err.clone());
+                        self.banner = Some(SettingsBanner::error(format!(
+                            "Could not read preferences.json: {err}"
+                        )));
+                    }
+                }
             }
             ClientPrefsEvent::Saved(saved) => {
-                self.pending = false;
+                self.set_pending(None);
                 self.adopt_clean(saved);
                 self.banner = Some(SettingsBanner::info(
                     "Saved preferences.json (applies live across clients).",
                 ));
             }
             ClientPrefsEvent::SaveConflict { message, latest } => {
-                self.pending = false;
+                self.set_pending(None);
                 self.conflict = true;
                 self.external_changed = false;
                 self.latest_external = None;
@@ -368,7 +390,7 @@ impl ClientPrefsEditor {
                 }
             }
             ClientPrefsEvent::SaveFailed(err) => {
-                self.pending = false;
+                self.set_pending(None);
                 self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
             }
             ClientPrefsEvent::ExternalUpdated(Ok(latest)) => {
@@ -420,10 +442,14 @@ impl ClientPrefsEditor {
         }
         if self.saved == Some(latest) {
             self.latest_external = None;
-            if !self.conflict {
-                self.external_changed = false;
-                self.banner = None;
-            }
+            self.external_changed = false;
+            self.banner = if self.conflict {
+                Some(SettingsBanner::warning(
+                    "Conflict: another client updated preferences.json. Draft kept; [Enter] save over latest or [g] reload.",
+                ))
+            } else {
+                None
+            };
             return;
         }
         self.latest_external = Some(latest);
@@ -475,7 +501,7 @@ impl ClientPrefsEditor {
             KeyCode::Char('d' | 'D') if is_press => {
                 let base = self.saved.unwrap_or(self.draft);
                 self.draft = base.reset_tui_defaults();
-                if self.load_error.is_none() {
+                if self.load_error.is_none() && !self.conflict && !self.external_changed {
                     self.banner = Some(SettingsBanner::info(
                         "Defaults loaded (GUI density kept). Press [Enter] to save.",
                     ));
@@ -483,7 +509,7 @@ impl ClientPrefsEditor {
                 ClientPrefsKeyOutcome::Redraw
             }
             KeyCode::Char('g' | 'G') if is_press => {
-                self.pending = true;
+                self.set_pending(Some(PendingClientPrefsOp::Reload));
                 self.conflict = false;
                 self.external_changed = false;
                 self.banner = Some(SettingsBanner::info("Reloading preferences.json…"));
@@ -522,7 +548,7 @@ impl ClientPrefsEditor {
             ));
             return;
         }
-        self.pending = true;
+        self.set_pending(Some(PendingClientPrefsOp::Save));
         self.banner = Some(SettingsBanner::info("Saving preferences.json…"));
         self.queued_command = Some(ClientPrefsCommand::Save { expected, updated });
     }

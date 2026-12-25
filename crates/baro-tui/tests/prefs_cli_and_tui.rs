@@ -861,6 +861,164 @@ fn tui_40x12_compact_layout_keeps_conflict_recovery_and_footer_shortcuts_visible
     }
 }
 
+#[test]
+fn tui_conflict_recovery_restores_conflict_banner_after_transient_read_error() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let competing = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+    state.handle_key(key(KeyCode::Right));
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveConflict {
+        message: String::from("Preferences changed in another client"),
+        latest: Ok(competing),
+    });
+    assert!(state.client_prefs.conflict);
+    assert_eq!(state.client_prefs.saved, Some(competing));
+
+    // Transient unreadable file replaces banner and blocks writes.
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Err(String::from(
+        "syntax error",
+    ))));
+    assert!(state.client_prefs.load_error.is_some());
+    assert!(
+        state
+            .client_prefs
+            .banner
+            .as_ref()
+            .is_some_and(|b| b.text.contains("unreadable"))
+    );
+
+    // Same baseline recovers on disk: load_error clears AND conflict warning banner is restored.
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(competing)));
+    assert!(state.client_prefs.load_error.is_none());
+    assert!(state.client_prefs.conflict);
+    let banner = state
+        .client_prefs
+        .banner
+        .as_ref()
+        .map_or("", |b| b.text.as_str());
+    assert!(
+        banner.contains("Conflict:") && banner.contains("[Enter] save over latest"),
+        "expected restored conflict banner after recovery, got {banner:?}"
+    );
+    assert!(!banner.contains("unreadable"), "{banner:?}");
+}
+
+#[test]
+fn tui_closing_settings_from_daemon_tab_cancels_prefs_draft_and_resyncs_palette() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    // Repro: `a -> l -> p -> Esc -> a` must discard the cancelled draft and accept external edits.
+    state.handle_key(key(KeyCode::Char('a')));
+    let _ = state.take_client_prefs_command();
+    state.handle_key(key(KeyCode::Char('l')));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+    assert!(state.client_prefs.is_dirty());
+
+    let ext = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Daylight,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ext)));
+    assert_eq!(state.client_prefs.latest_external, Some(ext));
+
+    // Switch to Daemon tab, then close Settings via Escape.
+    state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(state.settings_tab, SettingsTab::Daemon);
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert!(!state.client_prefs.is_dirty());
+    assert_eq!(state.client_prefs.saved, Some(ext));
+    assert_eq!(state.client_prefs.draft, ext);
+    assert_eq!(
+        state.palette,
+        ThemePalette::from_kind(ThemeKind::Daylight),
+        "closing Settings from Daemon tab must cancel prefs draft and resync palette"
+    );
+
+    // Reopening `a` shows clean state and allows subsequent external updates cleanly.
+    state.handle_key(key(KeyCode::Char('a')));
+    let screen = render_to_string(&state, 58, 22);
+    assert!(!screen.contains("Unsaved changes"), "{screen}");
+    let ext2 = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        ..ext
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(ext2)));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Dark);
+}
+
+#[test]
+fn tui_passive_open_refresh_does_not_unlock_pending_save() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    // Open queues passive refresh (`overwrite_draft: false`) without locking the editor.
+    state.handle_key(key(KeyCode::Char('a')));
+    assert!(!state.client_prefs.pending);
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Reload {
+            overwrite_draft: false
+        })
+    );
+
+    // User immediately edits Appearance -> Light and presses Enter to queue Save.
+    state.handle_key(key(KeyCode::Char('l')));
+    state.handle_key(key(KeyCode::Enter));
+    assert!(state.client_prefs.pending);
+    let expected_saved = ClientPreferences {
+        appearance: AppearanceChoice::Light,
+        ..initial
+    };
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save {
+            expected: initial,
+            updated: expected_saved,
+        })
+    );
+
+    // Earlier passive open refresh finishes while Save is still in flight: MUST NOT clear `pending`.
+    state.apply_client_prefs_event(ClientPrefsEvent::Reloaded {
+        result: Ok(initial),
+        overwrite_draft: false,
+    });
+    assert!(
+        state.client_prefs.pending,
+        "passive open refresh must not unlock an in-flight save"
+    );
+
+    // Keystrokes remain ignored while Save is still in flight so edits cannot be lost on Saved.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('l'))),
+        LoopAction::Ignore
+    );
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+
+    // Authoritative Save completion unlocks editor and commits the saved state.
+    state.apply_client_prefs_event(ClientPrefsEvent::Saved(expected_saved));
+    assert!(!state.client_prefs.pending);
+    assert_eq!(state.client_prefs.saved, Some(expected_saved));
+    assert_eq!(state.client_prefs.draft, expected_saved);
+}
+
 #[cfg(unix)]
 const PTY_PREFS_DRIVER: &str = r#"
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time

@@ -225,6 +225,52 @@ enum PrefsSyncState {
     },
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum PrefsSaveState {
+    #[default]
+    Idle,
+    InFlight {
+        generation: u64,
+        success_notice: Option<String>,
+        queued_next: Option<QueuedPrefsSave>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedPrefsSave {
+    explicit_resolution: bool,
+    success_notice: Option<String>,
+}
+
+enum PrefsSaveOutcome {
+    Saved(ClientPreferences),
+    Conflict(ClientPreferences),
+    ReadError(String),
+    WriteFailed(String),
+}
+
+fn run_client_prefs_save(
+    target: &ClientPreferencesTarget,
+    expected: ClientPreferences,
+    updated: ClientPreferences,
+) -> PrefsSaveOutcome {
+    match barod::preferences::save_client_preferences_for(target, &expected, &updated) {
+        Ok(saved) => PrefsSaveOutcome::Saved(saved),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            match barod::preferences::load_client_preferences_for(target) {
+                Ok(latest) => PrefsSaveOutcome::Conflict(latest),
+                Err(reload_err) => PrefsSaveOutcome::ReadError(reload_err.to_string()),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => PrefsSaveOutcome::ReadError(
+            format!("Couldn't save preferences: {err}. Changes apply only to this session."),
+        ),
+        Err(err) => PrefsSaveOutcome::WriteFailed(format!(
+            "Couldn't save preferences: {err}. Changes apply only to this session."
+        )),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PrefsUi {
     prefs: Personalization,
@@ -234,6 +280,7 @@ struct PrefsUi {
     reduce_motion: bool,
     sync: AppearanceSync,
     sync_state: PrefsSyncState,
+    save_state: PrefsSaveState,
     notice: Option<String>,
     cli_overrides: CliPreferenceOverrides,
     last_poll: Instant,
@@ -251,6 +298,7 @@ impl Default for PrefsUi {
             reduce_motion: false,
             sync: AppearanceSync::Launch,
             sync_state: PrefsSyncState::Synced,
+            save_state: PrefsSaveState::Idle,
             notice: None,
             cli_overrides: CliPreferenceOverrides::default(),
             last_poll: Instant::now(),
@@ -1091,7 +1139,7 @@ impl BaroGuiView {
             }
             GuiAction::ToggleTheme | GuiAction::SetTheme(_) | GuiAction::ToggleDensity => {
                 self.state.apply_action(action);
-                self.remember_appearance(action);
+                self.remember_appearance(action, cx);
                 self.sync_platform_appearance(window, cx);
                 cx.notify();
             }
@@ -1486,7 +1534,7 @@ impl BaroGuiView {
                         | GuiAction::SetTheme(_)
                         | GuiAction::ToggleDensity),
                     ) => {
-                        self.remember_appearance(action);
+                        self.remember_appearance(action, cx);
                         self.sync_platform_appearance(window, cx);
                     }
                     Some(GuiAction::OpenSettings) => self.open_settings(cx),
@@ -5845,6 +5893,7 @@ impl BaroGuiView {
             None => PrefsSyncState::Synced,
         };
         self.prefs_ui.notice = None;
+        self.prefs_ui.save_state = PrefsSaveState::Idle;
         self.prefs_ui.cli_overrides = init.cli_overrides;
         self.prefs_ui.reduce_motion = init.reduce_motion;
         self.prefs_ui.last_poll = Instant::now();
@@ -5900,6 +5949,7 @@ impl BaroGuiView {
             None => PrefsSyncState::Synced,
         };
         self.prefs_ui.notice = None;
+        self.prefs_ui.save_state = PrefsSaveState::Idle;
         self.prefs_ui.reduce_motion = reduce_motion;
         self.prefs_ui.prefs.density = self.state.density;
         self.prefs_ui.last_poll = Instant::now();
@@ -5924,6 +5974,12 @@ impl BaroGuiView {
         matches!(self.prefs_ui.sync_state, PrefsSyncState::Conflict(_))
     }
 
+    /// Whether an off-UI-thread preferences save is currently running.
+    #[must_use]
+    pub const fn preferences_save_in_flight(&self) -> bool {
+        matches!(self.prefs_ui.save_state, PrefsSaveState::InFlight { .. })
+    }
+
     /// Latest preference load, conflict, or save error message, if any.
     #[must_use]
     pub fn preferences_error(&self) -> Option<&str> {
@@ -5943,14 +5999,16 @@ impl BaroGuiView {
         self.close_report_modal();
         self.state.dismiss_panel();
         self.close_palette_view();
-        if matches!(
-            self.prefs_ui.sync_state,
-            PrefsSyncState::Synced
-                | PrefsSyncState::ReadError {
-                    has_unsaved_edits: false,
-                    ..
-                }
-        ) {
+        if self.prefs_ui.save_state == PrefsSaveState::Idle
+            && matches!(
+                self.prefs_ui.sync_state,
+                PrefsSyncState::Synced
+                    | PrefsSyncState::ReadError {
+                        has_unsaved_edits: false,
+                        ..
+                    }
+            )
+        {
             self.sync_external_client_preferences_now();
         }
         self.prefs_ui.open = true;
@@ -5969,10 +6027,12 @@ impl BaroGuiView {
         let Some(target) = self.prefs_ui.target.clone() else {
             return false;
         };
-        if matches!(
-            self.prefs_ui.sync_state,
-            PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
-        ) {
+        if self.prefs_ui.save_state != PrefsSaveState::Idle
+            || matches!(
+                self.prefs_ui.sync_state,
+                PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
+            )
+        {
             return false;
         }
         self.prefs_ui.last_poll = Instant::now();
@@ -5983,6 +6043,7 @@ impl BaroGuiView {
 
     fn refresh_client_preferences(&mut self, cx: &mut Context<Self>) {
         if self.prefs_ui.refreshing
+            || self.prefs_ui.save_state != PrefsSaveState::Idle
             || matches!(
                 self.prefs_ui.sync_state,
                 PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
@@ -6019,10 +6080,12 @@ impl BaroGuiView {
         &mut self,
         result: Result<ClientPreferences, String>,
     ) -> bool {
-        if matches!(
-            self.prefs_ui.sync_state,
-            PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
-        ) {
+        if self.prefs_ui.save_state != PrefsSaveState::Idle
+            || matches!(
+                self.prefs_ui.sync_state,
+                PrefsSyncState::Conflict(_) | PrefsSyncState::WriteFailed(_)
+            )
+        {
             return false;
         }
         match result {
@@ -6087,7 +6150,7 @@ impl BaroGuiView {
         }
     }
 
-    /// Applies one preference change and persists it locally when a file is configured.
+    /// Applies one preference change and persists it off the UI thread when a file is configured.
     pub fn update_personalization(
         &mut self,
         change: impl FnOnce(&mut Personalization),
@@ -6099,7 +6162,7 @@ impl BaroGuiView {
         self.prefs_ui.cli_overrides.clear_changed(before, next);
         self.prefs_ui.notice = None;
         self.apply_personalization(next);
-        self.save_preferences(false);
+        self.save_preferences(false, None, cx);
         cx.notify();
     }
 
@@ -6108,63 +6171,80 @@ impl BaroGuiView {
         self.prefs_ui.cli_overrides.clear_all();
         self.prefs_ui.notice = None;
         self.apply_personalization(Personalization::default());
-        self.save_preferences(false);
-        if self.prefs_ui.sync_state == PrefsSyncState::Synced {
-            self.prefs_ui.notice = Some(String::from(
+        self.save_preferences(
+            false,
+            Some(String::from(
                 "Reset shared and desktop preferences to defaults (terminal colors kept).",
-            ));
-        }
+            )),
+            cx,
+        );
         cx.notify();
     }
 
-    /// Reloads shared preferences from disk, discarding unsaved conflict edits and applying live.
+    /// Reloads shared preferences from disk off the UI thread, discarding unsaved conflict edits.
     pub fn reload_client_preferences(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.prefs_ui.target.clone() else {
             return;
         };
         self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
+        let generation = self.prefs_ui.poll_generation;
+        self.prefs_ui.save_state = PrefsSaveState::Idle;
         self.prefs_ui.last_poll = Instant::now();
-        match barod::preferences::load_client_preferences_for(&target) {
-            Ok(latest) => {
-                self.prefs_ui.saved_client = Some(latest);
-                self.prefs_ui.sync_state = PrefsSyncState::Synced;
-                self.prefs_ui.cli_overrides.clear_all();
-                self.prefs_ui.notice = Some(String::from("Reloaded preferences from disk."));
-                self.apply_personalization(Personalization::from(latest));
-            }
-            Err(err) => {
-                let had_unsaved = matches!(
-                    self.prefs_ui.sync_state,
-                    PrefsSyncState::Conflict(_)
-                        | PrefsSyncState::WriteFailed(_)
-                        | PrefsSyncState::ReadError {
-                            has_unsaved_edits: true,
-                            ..
-                        }
-                );
-                self.prefs_ui.saved_client = None;
-                self.prefs_ui.sync_state = PrefsSyncState::ReadError {
-                    message: err.to_string(),
-                    has_unsaved_edits: had_unsaved,
-                };
-                self.prefs_ui.notice = None;
-            }
-        }
-        cx.notify();
+        let task = cx.background_spawn(async move {
+            barod::preferences::load_client_preferences_for(&target).map_err(|err| err.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.prefs_ui.poll_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(latest) => {
+                        view.prefs_ui.saved_client = Some(latest);
+                        view.prefs_ui.sync_state = PrefsSyncState::Synced;
+                        view.prefs_ui.cli_overrides.clear_all();
+                        view.prefs_ui.notice =
+                            Some(String::from("Reloaded preferences from disk."));
+                        view.apply_personalization(Personalization::from(latest));
+                    }
+                    Err(err) => {
+                        let had_unsaved = matches!(
+                            view.prefs_ui.sync_state,
+                            PrefsSyncState::Conflict(_)
+                                | PrefsSyncState::WriteFailed(_)
+                                | PrefsSyncState::ReadError {
+                                    has_unsaved_edits: true,
+                                    ..
+                                }
+                        );
+                        view.prefs_ui.saved_client = None;
+                        view.prefs_ui.sync_state = PrefsSyncState::ReadError {
+                            message: err,
+                            has_unsaved_edits: had_unsaved,
+                        };
+                        view.prefs_ui.notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Saves the preserved in-memory GUI edits over the latest on-disk preferences after a
     /// conflict or retries after a transient write failure.
     pub fn save_over_client_preferences_conflict(&mut self, cx: &mut Context<Self>) {
         self.prefs_ui.notice = None;
-        self.save_preferences(true);
-        if self.prefs_ui.sync_state == PrefsSyncState::Synced {
-            self.prefs_ui.notice = Some(String::from("Saved your edits to preferences.json."));
-        }
+        self.save_preferences(
+            true,
+            Some(String::from("Saved your edits to preferences.json.")),
+            cx,
+        );
         cx.notify();
     }
 
-    fn remember_appearance(&mut self, action: GuiAction) {
+    fn remember_appearance(&mut self, action: GuiAction, cx: &mut Context<Self>) {
         if self.prefs_ui.sync == AppearanceSync::Launch {
             return;
         }
@@ -6178,7 +6258,7 @@ impl BaroGuiView {
                 .clear_for_theme_choice(self.state.theme_mode);
         }
         self.prefs_ui.notice = None;
-        self.save_preferences(false);
+        self.save_preferences(false, None, cx);
     }
 
     fn client_prefs_for_save(&self, expected: ClientPreferences) -> ClientPreferences {
@@ -6186,11 +6266,33 @@ impl BaroGuiView {
         self.prefs_ui.cli_overrides.mask_for_save(updated, expected)
     }
 
-    fn save_preferences(&mut self, explicit_resolution: bool) {
+    fn save_preferences(
+        &mut self,
+        explicit_resolution: bool,
+        success_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.prefs_ui.target.clone() else {
             self.prefs_ui.sync_state = PrefsSyncState::Synced;
+            self.prefs_ui.notice = success_notice;
             return;
         };
+        if let PrefsSaveState::InFlight { queued_next, .. } = &mut self.prefs_ui.save_state {
+            let merged_explicit = explicit_resolution
+                || queued_next
+                    .as_ref()
+                    .is_some_and(|queued| queued.explicit_resolution);
+            let merged_notice = success_notice.or_else(|| {
+                queued_next
+                    .as_ref()
+                    .and_then(|queued| queued.success_notice.clone())
+            });
+            *queued_next = Some(QueuedPrefsSave {
+                explicit_resolution: merged_explicit,
+                success_notice: merged_notice,
+            });
+            return;
+        }
         if !explicit_resolution {
             match &mut self.prefs_ui.sync_state {
                 PrefsSyncState::Synced => {}
@@ -6220,47 +6322,79 @@ impl BaroGuiView {
         };
         let updated = self.client_prefs_for_save(expected);
         self.prefs_ui.poll_generation = self.prefs_ui.poll_generation.wrapping_add(1);
-        match barod::preferences::save_client_preferences_for(&target, &expected, &updated) {
-            Ok(saved) => {
+        let generation = self.prefs_ui.poll_generation;
+        self.prefs_ui.save_state = PrefsSaveState::InFlight {
+            generation,
+            success_notice,
+            queued_next: None,
+        };
+        let task =
+            cx.background_spawn(async move { run_client_prefs_save(&target, expected, updated) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_save_preferences(generation, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_save_preferences(
+        &mut self,
+        generation: u64,
+        outcome: PrefsSaveOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_active = matches!(
+            self.prefs_ui.save_state,
+            PrefsSaveState::InFlight {
+                generation: active_gen,
+                ..
+            } if active_gen == generation
+        );
+        if !matches_active {
+            return;
+        }
+        let (success_notice, queued_next) = match std::mem::take(&mut self.prefs_ui.save_state) {
+            PrefsSaveState::InFlight {
+                success_notice,
+                queued_next,
+                ..
+            } => (success_notice, queued_next),
+            PrefsSaveState::Idle => (None, None),
+        };
+        match outcome {
+            PrefsSaveOutcome::Saved(saved) => {
                 self.prefs_ui.saved_client = Some(saved);
                 self.prefs_ui.sync_state = PrefsSyncState::Synced;
                 self.prefs_ui.last_poll = Instant::now();
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                self.prefs_ui.notice = None;
-                match barod::preferences::load_client_preferences_for(&target) {
-                    Ok(latest) => {
-                        self.prefs_ui.saved_client = Some(latest);
-                        self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
-                            "Preferences changed in another client. Your current edits are kept — save over disk or reload.",
-                        ));
-                    }
-                    Err(reload_err) => {
-                        self.prefs_ui.saved_client = None;
-                        self.prefs_ui.sync_state = PrefsSyncState::ReadError {
-                            message: reload_err.to_string(),
-                            has_unsaved_edits: true,
-                        };
-                    }
+                if let Some(next) = queued_next {
+                    self.save_preferences(next.explicit_resolution, next.success_notice, cx);
+                } else {
+                    self.prefs_ui.notice = success_notice;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            PrefsSaveOutcome::Conflict(latest) => {
+                self.prefs_ui.notice = None;
+                self.prefs_ui.saved_client = Some(latest);
+                self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
+                    "Preferences changed in another client. Your current edits are kept — save over disk or reload.",
+                ));
+            }
+            PrefsSaveOutcome::ReadError(message) => {
                 self.prefs_ui.saved_client = None;
                 self.prefs_ui.notice = None;
                 self.prefs_ui.sync_state = PrefsSyncState::ReadError {
-                    message: format!(
-                        "Couldn't save preferences: {err}. Changes apply only to this session."
-                    ),
+                    message,
                     has_unsaved_edits: true,
                 };
             }
-            Err(err) => {
+            PrefsSaveOutcome::WriteFailed(message) => {
                 self.prefs_ui.notice = None;
-                self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(format!(
-                    "Couldn't save preferences: {err}. Changes apply only to this session."
-                ));
+                self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(message);
             }
         }
+        cx.notify();
     }
 
     fn apply_personalization(&mut self, prefs: Personalization) {
