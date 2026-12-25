@@ -1615,7 +1615,7 @@ impl BaroGuiView {
         let inspector_overlay = available < sidebar_w + inspector_w;
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
-            Self::render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
+            self.render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
                 .opacity(inspector_amount.clamp(0.0, 1.0))
         });
         let (inline_inspector, overlay_inspector) = if inspector_overlay {
@@ -2366,7 +2366,13 @@ impl BaroGuiView {
                     .child(div().text_xs().truncate().child(label.to_string())),
             )
             .when(auto_target, |el| {
-                el.child(div().text_xs().text_color(pal.accent_text).child("Active"))
+                el.child(
+                    div()
+                        .debug_selector(move || format!("baro-rail-lens-active-{idx}"))
+                        .text_xs()
+                        .text_color(pal.accent_text)
+                        .child("Active"),
+                )
             })
     }
 
@@ -3286,7 +3292,25 @@ impl BaroGuiView {
             )
     }
 
+    fn unavailable_inspector_message(&self, view: &ActiveGuiView<'_>) -> &'static str {
+        let hidden_by_lens = self
+            .state
+            .selected_workload_id
+            .as_deref()
+            .is_some_and(|id| {
+                view.snapshot.is_some_and(|snap| {
+                    baro_core::workloads::contains_workload_id(&snap.processes, id)
+                })
+            });
+        if hidden_by_lens {
+            "Selected workload is hidden or regrouped by the current lens."
+        } else {
+            "Selected workload unavailable at this sample."
+        }
+    }
+
     fn render_inspector(
+        &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         width_px: f32,
@@ -3325,6 +3349,7 @@ impl BaroGuiView {
             .border_color(pal.border_hairline)
             .p_3();
         let Some(selected) = view.selected_workload else {
+            let unavailable_msg = self.unavailable_inspector_message(view);
             return container
                 .gap_3()
                 .text_sm()
@@ -3332,7 +3357,7 @@ impl BaroGuiView {
                 .child(
                     div()
                         .debug_selector(|| String::from("baro-inspector-unavailable"))
-                        .child("Selected workload unavailable at this sample."),
+                        .child(unavailable_msg),
                 )
                 .child(toolbar_btn(
                     "close-inspector-btn",
@@ -3965,13 +3990,7 @@ fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Sub
     let tx = format_rate(snap.network.send_bytes_per_sec);
     let drops = snap.network.drops_per_sec;
     let errs = snap.network.errs_per_sec;
-    let context = if drops > 0 {
-        format!("{drops} drops/s  {errs} errors/s  Rx {rx}  Tx {tx}")
-    } else if errs > 0 {
-        format!("{errs} errors/s  {drops} drops/s  Rx {rx}  Tx {tx}")
-    } else {
-        format!("Rx {rx}  Tx {tx}  {drops} drops/s  {errs} errors/s")
-    };
+    let context = format!("Rx {rx}  Tx {tx}  {drops} drops/s  {errs} errors/s");
     SubsystemRowView {
         metric: Metric::Network,
         label: String::from("Network"),

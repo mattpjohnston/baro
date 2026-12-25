@@ -1299,23 +1299,27 @@ fn render_subsystems(
     layout: SubsystemLayout,
 ) {
     let active_idx = state.active_index().unwrap_or(0);
+    let width = usize::from(area.width);
     let sub = eval.subsystems;
     let spark_len = layout.spark_len();
     let mut lines = Vec::new();
 
-    append_frametime_row(&mut lines, state, snap, eval, active_idx, layout, palette);
-
-    let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
-    let cpu_pwr = fmt_opt_watts(snap.cpu.power_w);
-    let cpu_ctx = format!(
-        "{cpu_temp}  {cpu_pwr}  runq {}  {}",
-        snap.cpu.run_queue_len,
-        snap.cpu.psi.map_or_else(String::new, |p| format!(
-            "{:.1}% psi",
-            p.primary_some().value()
-        ))
+    append_frametime_row(
+        &mut lines, state, snap, eval, active_idx, layout, width, palette,
     );
-    let mem_ctx = format_memory_context(&snap.memory, eval.effective_lens);
+
+    let mut cpu_fields = vec![
+        ContextField::new(fmt_opt_temp(snap.cpu.temp_c), 1),
+        ContextField::new(fmt_opt_watts(snap.cpu.power_w), 1),
+        ContextField::new(format!("runq {}", snap.cpu.run_queue_len), 2),
+    ];
+    if let Some(p) = snap.cpu.psi {
+        cpu_fields.push(ContextField::new(
+            format!("{:.1}% psi", p.primary_some().value()),
+            0,
+        ));
+    }
+    let mem_fields = format_memory_context_fields(&snap.memory, eval.effective_lens);
 
     let cpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.cpu.total_pct.value()
@@ -1332,8 +1336,9 @@ fn render_subsystems(
                 val_label: &format!("{:5.0}%", snap.cpu.total_pct.value()),
                 state: sub.cpu,
                 spark: &cpu_spark,
-                context: &cpu_ctx,
+                fields: &cpu_fields,
                 layout,
+                width,
             },
             palette,
         ));
@@ -1346,64 +1351,100 @@ fn render_subsystems(
                 val_label: &format!("{:5.0}%", snap.memory.used_pct.value()),
                 state: sub.memory,
                 spark: &mem_spark,
-                context: &mem_ctx,
+                fields: &mem_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
     if eval.shows(Metric::Gpu) {
         append_gpu_rows(
-            &mut lines, state, snap, sub.gpu, active_idx, layout, palette,
+            &mut lines, state, snap, sub.gpu, active_idx, layout, width, palette,
         );
     }
-    append_io_net_rows(&mut lines, state, snap, eval, active_idx, layout, palette);
+    append_io_net_rows(
+        &mut lines, state, snap, eval, active_idx, layout, width, palette,
+    );
 
-    for line in &mut lines {
-        fit_subsystem_fields(line, usize::from(area.width));
-    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn fit_subsystem_fields(line: &mut Line<'_>, width: usize) {
-    let Some(mut context) = line.spans.pop() else {
-        return;
-    };
-    let prefix_width: usize = line.spans.iter().map(Span::width).sum();
-    let budget = width.saturating_sub(prefix_width);
-    if display_width(&context.content) <= budget {
-        line.spans.push(context);
-        return;
-    }
-    if prefix_width == 0 {
-        let field_text = context.content.as_ref();
-        let cut = field_text
-            .match_indices("  ")
-            .map(|(index, _)| index)
-            .take_while(|index| display_width(&field_text[..*index]) <= budget)
-            .last();
-        context.content = cut
-            .map_or_else(String::new, |index| {
-                field_text[..index].trim_end().to_string()
-            })
-            .into();
-        line.spans.push(context);
-        return;
-    }
-    let mut fields = String::new();
-    for field in context.content.split("  ") {
-        let separator = if fields.is_empty() { "" } else { "  " };
-        if display_width(&fields) + separator.len() + display_width(field) > budget {
-            continue;
-        }
-        fields.push_str(separator);
-        fields.push_str(field);
-    }
-    context.content = fields.into();
-    line.spans.push(context);
+struct ContextField {
+    text: String,
+    compact: Option<String>,
+    priority: u8,
 }
 
-fn format_memory_context(mem: &baro_core::types::MemoryMetrics, lens: Lens) -> String {
+impl ContextField {
+    fn new(text: impl Into<String>, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            compact: None,
+            priority,
+        }
+    }
+
+    fn with_compact(text: impl Into<String>, compact: impl Into<String>, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            compact: Some(compact.into()),
+            priority,
+        }
+    }
+}
+
+fn fit_context_fields(fields: &[ContextField], budget: usize) -> String {
+    let mut active: Vec<(&str, Option<&str>, u8)> = fields
+        .iter()
+        .filter(|f| !f.text.is_empty())
+        .map(|f| (f.text.as_str(), f.compact.as_deref(), f.priority))
+        .collect();
+
+    let total_width = |items: &[(&str, Option<&str>, u8)]| -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        items
+            .iter()
+            .map(|(t, _, _)| display_width(t))
+            .sum::<usize>()
+            + 2 * items.len().saturating_sub(1)
+    };
+
+    while total_width(&active) > budget && !active.is_empty() {
+        let min_prio = active.iter().map(|(_, _, p)| *p).min().unwrap_or(0);
+        let max_prio = active.iter().map(|(_, _, p)| *p).max().unwrap_or(0);
+        if max_prio > min_prio
+            && let Some(pos) = active.iter().rposition(|(_, _, p)| *p == max_prio)
+        {
+            let _ = active.remove(pos);
+            continue;
+        }
+        if let Some(item) = active.iter_mut().rev().find(|(cur, compact, _)| {
+            compact.is_some_and(|c| display_width(c) < display_width(cur))
+        }) && let Some(c) = item.1.take()
+        {
+            item.0 = c;
+            continue;
+        }
+        let _ = active.pop();
+    }
+
+    let mut out = String::new();
+    for (text, _, _) in active {
+        if !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(text);
+    }
+    out
+}
+
+fn format_memory_context_fields(
+    mem: &baro_core::types::MemoryMetrics,
+    lens: Lens,
+) -> Vec<ContextField> {
     let pressure = mem.psi.map_or_else(
         || format!("Pressure score {:.0}/100", mem.pressure_pct.value()),
         |psi| {
@@ -1415,21 +1456,34 @@ fn format_memory_context(mem: &baro_core::types::MemoryMetrics, lens: Lens) -> S
         },
     );
     let mut fields = vec![
-        pressure,
-        format!("Avail {}", mem.available.format_compact()),
+        ContextField::new(pressure, 0),
+        ContextField::new(format!("Avail {}", mem.available.format_compact()), 1),
     ];
     if let Some(comp) = mem.compressed {
-        fields.push(format!("Comp {}", comp.format_compact()));
+        fields.push(ContextField::new(
+            format!("Comp {}", comp.format_compact()),
+            2,
+        ));
     } else if mem.active_anon.as_u64() > 0 || mem.cache.as_u64() > 0 {
-        fields.push(format!("Anon {}", mem.active_anon.format_compact()));
+        fields.push(ContextField::new(
+            format!("Anon {}", mem.active_anon.format_compact()),
+            2,
+        ));
         if lens != Lens::Agents {
-            fields.push(format!("Cache {}", mem.cache.format_compact()));
+            fields.push(ContextField::new(
+                format!("Cache {}", mem.cache.format_compact()),
+                3,
+            ));
         }
     }
-    fields.push(format!("Swap {}", mem.swap_used.format_compact()));
-    fields.join("  ")
+    fields.push(ContextField::new(
+        format!("Swap {}", mem.swap_used.format_compact()),
+        3,
+    ));
+    fields
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_frametime_row(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1437,6 +1491,7 @@ fn append_frametime_row(
     eval: &EvaluatedView,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     if !eval.shows(Metric::Frame) {
@@ -1449,12 +1504,11 @@ fn append_frametime_row(
             .map(|fr| ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0))
     });
     if let Some(f) = &snap.frame {
-        let ft_ctx = format!(
-            "1% low {:.0} fps  GPU busy {:.1}ms  {}",
-            f.one_pct_low_fps.value(),
-            f.gpu_busy_ms.value(),
-            f.target_name
-        );
+        let fields = [
+            ContextField::new(format!("1% low {:.0} fps", f.one_pct_low_fps.value()), 0),
+            ContextField::new(format!("GPU busy {:.1}ms", f.gpu_busy_ms.value()), 1),
+            ContextField::new(f.target_name.as_str(), 2),
+        ];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Frametime",
@@ -1462,12 +1516,14 @@ fn append_frametime_row(
                 val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
                 state: evaluate_frame_health(snap),
                 spark: &ft_spark,
-                context: &ft_ctx,
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
     } else {
+        let fields = [ContextField::new("Waiting for active frame stream", 0)];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Frametime",
@@ -1475,14 +1531,16 @@ fn append_frametime_row(
                 val_label: "    --",
                 state: HealthState::Healthy,
                 spark: &ft_spark,
-                context: "Waiting for active frame stream",
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_io_net_rows(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1490,6 +1548,7 @@ fn append_io_net_rows(
     eval: &EvaluatedView,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     let sub = eval.subsystems;
@@ -1501,6 +1560,11 @@ fn append_io_net_rows(
     let show_network = eval.shows(Metric::Network);
     if show_storage {
         let io_ctx = baro_core::presentation::storage_context(&snap.storage);
+        let io_fields: Vec<ContextField> = io_ctx
+            .split("  ")
+            .enumerate()
+            .map(|(i, s)| ContextField::new(s, u8::try_from(i).unwrap_or(3)))
+            .collect();
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Storage",
@@ -1508,24 +1572,15 @@ fn append_io_net_rows(
                 val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
                 state: sub.storage,
                 spark: &io_spark,
-                context: &io_ctx,
+                fields: &io_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
     if show_network {
-        let rx = format_rate(snap.network.recv_bytes_per_sec);
-        let tx = format_rate(snap.network.send_bytes_per_sec);
-        let drops = snap.network.drops_per_sec;
-        let errs = snap.network.errs_per_sec;
-        let net_ctx = if drops > 0 {
-            format!("{drops}/s drops  {errs}/s errors  Rx {rx}  Tx {tx}")
-        } else if errs > 0 {
-            format!("{errs}/s errors  {drops}/s drops  Rx {rx}  Tx {tx}")
-        } else {
-            format!("Rx {rx}  Tx {tx}  {drops}/s drops  {errs}/s errors")
-        };
+        let net_fields = network_context_fields(snap, false);
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Network",
@@ -1533,14 +1588,37 @@ fn append_io_net_rows(
                 val_label: &format!("{:>6}", format_rate(network_rate(snap))),
                 state: sub.network,
                 spark: "",
-                context: &net_ctx,
+                fields: &net_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
 }
 
+fn network_context_fields(snap: &SystemSnapshot, align_rates: bool) -> [ContextField; 4] {
+    let rx = format_rate(snap.network.recv_bytes_per_sec);
+    let tx = format_rate(snap.network.send_bytes_per_sec);
+    let drops = snap.network.drops_per_sec;
+    let errs = snap.network.errs_per_sec;
+    let active_events = drops > 0 || errs > 0;
+    let (rx_text, tx_text) = if align_rates {
+        (format!("Rx {rx:>6}"), format!("Tx {tx:>6}"))
+    } else {
+        (format!("Rx {rx}"), format!("Tx {tx}"))
+    };
+    // Keep fixed field order (`Rx`, `Tx`, `drops`, `errors`) whenever fields fit; only prioritize
+    // active drops/errors over `Tx`/`Rx` when narrow widths force dropping fields.
+    [
+        ContextField::new(rx_text, u8::from(active_events)),
+        ContextField::new(tx_text, if active_events { 2 } else { 0 }),
+        ContextField::new(format!("{drops}/s drops"), if drops > 0 { 0 } else { 2 }),
+        ContextField::new(format!("{errs}/s errors"), if errs > 0 { 0 } else { 3 }),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_gpu_rows(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1548,6 +1626,7 @@ fn append_gpu_rows(
     gpu_state: HealthState,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     let spark_len = layout.spark_len();
@@ -1556,6 +1635,7 @@ fn append_gpu_rows(
     });
 
     if snap.gpus.is_empty() {
+        let fields = [ContextField::new("GPU telemetry unavailable", 0)];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "GPU",
@@ -1563,8 +1643,9 @@ fn append_gpu_rows(
                 val_label: "    --",
                 state: HealthState::Healthy,
                 spark: &gpu_spark,
-                context: "GPU telemetry unavailable",
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
@@ -1583,26 +1664,35 @@ fn append_gpu_rows(
                     .find(|gpu| gpu.index == gpu_index)
                     .map(|gpu| gpu.busy_pct.value())
             });
-            let throttle = if g.throttled { "Throttling  " } else { "" };
-            let more = if idx == 2 && extra_gpus > 0 {
+            let mut fields = Vec::with_capacity(6);
+            if g.throttled {
+                fields.push(ContextField::new("Throttling", 0));
+            }
+            if idx == 2 && extra_gpus > 0 {
                 if hidden_throttled.is_empty() {
-                    format!("(+{extra_gpus} more)  ")
+                    fields.push(ContextField::new(format!("(+{extra_gpus} more)"), 0));
                 } else {
-                    format!(
-                        "(+{extra_gpus} more: GPU {} throttling)  ",
+                    let full = format!(
+                        "(+{extra_gpus} more: GPU {} throttling)",
                         format_gpu_index_list(&hidden_throttled)
-                    )
+                    );
+                    let short = format!(
+                        "(+{extra_gpus}: {})",
+                        compact_throttled_label(&hidden_throttled)
+                    );
+                    fields.push(ContextField::with_compact(full, short, 0));
                 }
-            } else {
-                String::new()
-            };
-            let ctx = format!(
-                "{throttle}{more}{}  {}/{}  {}",
-                g.name,
-                g.vram_used.format_compact(),
-                g.vram_total.format_compact(),
-                gpu_power_temp_str(g)
-            );
+            }
+            fields.push(ContextField::new(g.name.as_str(), 2));
+            fields.push(ContextField::new(
+                format!(
+                    "{}/{}",
+                    g.vram_used.format_compact(),
+                    g.vram_total.format_compact()
+                ),
+                1,
+            ));
+            push_gpu_power_temp_fields(&mut fields, g, 2);
             let st = evaluate_gpu_health(snap, g);
             lines.push(subsystem_line(
                 &SubsystemRow {
@@ -1611,57 +1701,70 @@ fn append_gpu_rows(
                     val_label: &format!("{:5.0}%", g.busy_pct.value()),
                     state: st,
                     spark: &single_spark,
-                    context: &ctx,
+                    fields: &fields,
                     layout,
+                    width,
                 },
                 palette,
             ));
         }
     } else if let Some(g) = busiest_gpu(&snap.gpus) {
         lines.push(compact_gpu_row(
-            snap, g, gpu_state, &gpu_spark, layout, palette,
+            snap, g, gpu_state, &gpu_spark, layout, width, palette,
         ));
     }
 }
 
+fn push_gpu_power_temp_fields(fields: &mut Vec<ContextField>, g: &GpuMetrics, priority: u8) {
+    let pt = gpu_power_temp_str(g);
+    for part in pt.split("  ").filter(|s| !s.is_empty()) {
+        fields.push(ContextField::new(part, priority));
+    }
+}
+
+fn compact_throttled_label(throttled: &[u32]) -> String {
+    match throttled {
+        [] => String::new(),
+        [only] => format!("GPU {only} thr"),
+        [first, rest @ ..] => format!("GPU {first} (+{}) thr", rest.len()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Compact GPU builder takes explicit width for atomic field fitting.
 fn compact_gpu_row(
     snap: &SystemSnapshot,
     busiest: &GpuMetrics,
     gpu_state: HealthState,
     gpu_spark: &str,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) -> Line<'static> {
     let throttled = throttled_gpu_indices(&snap.gpus);
-    let (prefix, throttle, busiest_id) = if snap.gpus.len() > 1 {
-        let thr = if throttled.is_empty() {
-            String::new()
-        } else {
-            format!("GPU {} throttling  ", format_gpu_index_list(&throttled))
-        };
-        (
-            format!("{} GPUs  ", snap.gpus.len()),
-            thr,
-            format!("GPU {}  ", busiest.index),
-        )
-    } else {
-        (
-            String::new(),
-            if busiest.throttled {
-                String::from("Throttling  ")
-            } else {
-                String::new()
-            },
-            String::new(),
-        )
-    };
-    let ctx = format!(
-        "{prefix}{throttle}{busiest_id}{}  {}/{}  {}",
-        busiest.name,
-        busiest.vram_used.format_compact(),
-        busiest.vram_total.format_compact(),
-        gpu_power_temp_str(busiest)
-    );
+    let mut fields = Vec::with_capacity(7);
+    if snap.gpus.len() > 1 {
+        fields.push(ContextField::new(format!("{} GPUs", snap.gpus.len()), 1));
+        if !throttled.is_empty() {
+            fields.push(ContextField::with_compact(
+                format!("GPU {} throttling", format_gpu_index_list(&throttled)),
+                compact_throttled_label(&throttled),
+                0,
+            ));
+        }
+        fields.push(ContextField::new(format!("GPU {}", busiest.index), 0));
+    } else if busiest.throttled {
+        fields.push(ContextField::new("Throttling", 0));
+    }
+    fields.push(ContextField::new(busiest.name.as_str(), 3));
+    fields.push(ContextField::new(
+        format!(
+            "{}/{}",
+            busiest.vram_used.format_compact(),
+            busiest.vram_total.format_compact()
+        ),
+        2,
+    ));
+    push_gpu_power_temp_fields(&mut fields, busiest, 3);
     subsystem_line(
         &SubsystemRow {
             name: "GPU",
@@ -1669,8 +1772,9 @@ fn compact_gpu_row(
             val_label: &format!("{:5.0}%", busiest.busy_pct.value()),
             state: gpu_state,
             spark: gpu_spark,
-            context: &ctx,
+            fields: &fields,
             layout,
+            width,
         },
         palette,
     )
@@ -1707,8 +1811,9 @@ struct SubsystemRow<'a> {
     val_label: &'a str,
     state: HealthState,
     spark: &'a str,
-    context: &'a str,
+    fields: &'a [ContextField],
     layout: SubsystemLayout,
+    width: usize,
 }
 
 fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'static> {
@@ -1757,8 +1862,10 @@ fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'stati
     } else if row.layout != SubsystemLayout::WithRibbon {
         spans.push(Span::raw(" ".repeat(10)));
     }
+    let prefix_width: usize = spans.iter().map(Span::width).sum();
+    let fitted = fit_context_fields(row.fields, row.width.saturating_sub(prefix_width));
     spans.push(Span::styled(
-        row.context.to_string(),
+        fitted,
         Style::default().fg(if row.state <= HealthState::Notice {
             palette.text_secondary
         } else {
@@ -1773,48 +1880,53 @@ fn narrow_bar(pct: f32) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
-fn narrow_gpu_line(snap: &SystemSnapshot) -> String {
-    let Some(primary) = busiest_gpu(&snap.gpus) else {
-        return String::from(" GPU       --  Unavailable");
-    };
-    let pct = primary.busy_pct.value();
-    let vram = primary.vram_used.format_compact();
-    let bar = narrow_bar(pct);
-    if snap.gpus.len() > 1 {
-        let throttled = throttled_gpu_indices(&snap.gpus);
-        let throttle = match throttled.as_slice() {
-            [] => String::new(),
-            [only] if *only < 10 => format!("  GPU {only} throttling"),
-            [only] => format!("  GPU {only} thr"),
-            [first, rest @ ..] => format!("  GPU {first}+{} thr", rest.len()),
-        };
-        format!(
-            " GPU     {pct:3.0}%  {bar}{throttle}  {} GPUs  {vram}",
-            snap.gpus.len()
-        )
+fn narrow_row_text(prefix: &str, fields: &[ContextField], width: usize) -> String {
+    let budget = width.saturating_sub(display_width(prefix) + 2);
+    let fitted = fit_context_fields(fields, budget);
+    if fitted.is_empty() {
+        prefix.to_owned()
     } else {
-        let throttle = if primary.throttled {
-            "  Throttling"
-        } else {
-            ""
-        };
-        format!(" GPU     {pct:3.0}%  {bar}{throttle}  {vram}")
+        format!("{prefix}  {fitted}")
     }
 }
 
-fn narrow_network_line(snap: &SystemSnapshot) -> String {
-    let total = format_rate(network_rate(snap));
-    let rx = format_rate(snap.network.recv_bytes_per_sec);
-    let tx = format_rate(snap.network.send_bytes_per_sec);
-    let drops = snap.network.drops_per_sec;
-    let errs = snap.network.errs_per_sec;
-    if drops > 0 {
-        format!(" Network {total:>7}  {drops}/s drops  {errs}/s errors  Rx {rx:>6}  Tx {tx:>6}")
-    } else if errs > 0 {
-        format!(" Network {total:>7}  {errs}/s errors  {drops}/s drops  Rx {rx:>6}  Tx {tx:>6}")
+fn narrow_gpu_line(snap: &SystemSnapshot, width: usize) -> String {
+    let Some(primary) = busiest_gpu(&snap.gpus) else {
+        return narrow_row_text(
+            " GPU       --",
+            &[ContextField::new("Unavailable", 0)],
+            width,
+        );
+    };
+    let pct = primary.busy_pct.value();
+    let vram = primary.vram_used.format_compact();
+    let prefix = format!(" GPU     {pct:3.0}%  {}", narrow_bar(pct));
+    let mut fields = Vec::with_capacity(3);
+    if snap.gpus.len() > 1 {
+        let throttled = throttled_gpu_indices(&snap.gpus);
+        if !throttled.is_empty() {
+            fields.push(ContextField::with_compact(
+                format!("GPU {} throttling", format_gpu_index_list(&throttled)),
+                compact_throttled_label(&throttled),
+                0,
+            ));
+        }
+        fields.push(ContextField::new(format!("{} GPUs", snap.gpus.len()), 1));
+        fields.push(ContextField::new(vram, 2));
     } else {
-        format!(" Network {total:>7}  Rx {rx:>6}  Tx {tx:>6}  {drops}/s drops  {errs}/s errors")
+        if primary.throttled {
+            fields.push(ContextField::new("Throttling", 0));
+        }
+        fields.push(ContextField::new(vram, 1));
     }
+    narrow_row_text(&prefix, &fields, width)
+}
+
+fn narrow_network_line(snap: &SystemSnapshot, width: usize) -> String {
+    let total = format_rate(network_rate(snap));
+    let prefix = format!(" Network {total:>7}");
+    let fields = network_context_fields(snap, true);
+    narrow_row_text(&prefix, &fields, width)
 }
 
 fn render_subsystems_narrow(
@@ -1824,16 +1936,23 @@ fn render_subsystems_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
+    let width = usize::from(area.width);
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
     let frame_row = snap.frame.as_ref().map_or_else(
-        || String::from(" Frame        --  Waiting for frame stream"),
-        |f| {
-            format!(
-                " Frame   {:>5.1}ms  GPU busy {:.1}ms  {:.0}fps",
-                f.frametime_ms.value(),
-                f.gpu_busy_ms.value(),
-                f.one_pct_low_fps.value()
+        || {
+            narrow_row_text(
+                " Frame        --",
+                &[ContextField::new("Waiting for frame stream", 0)],
+                width,
             )
+        },
+        |f| {
+            let prefix = format!(" Frame   {:>5.1}ms", f.frametime_ms.value());
+            let fields = [
+                ContextField::new(format!("GPU busy {:.1}ms", f.gpu_busy_ms.value()), 0),
+                ContextField::new(format!("{:.0}fps", f.one_pct_low_fps.value()), 1),
+            ];
+            narrow_row_text(&prefix, &fields, width)
         },
     );
     let sub_color = |st: HealthState| match st {
@@ -1844,53 +1963,68 @@ fn render_subsystems_narrow(
     };
 
     let sub = eval.subsystems;
+    let mem_detail = snap.memory.psi.map_or_else(
+        || format!("{:.0}/100 pressure", snap.memory.pressure_pct.value()),
+        |psi| format!("{:.1}% wait", psi.primary_some().value()),
+    );
     let candidates = [
         (
             Metric::Cpu,
-            format!(
-                " CPU     {:3.0}%  {}  {cpu_temp}",
-                snap.cpu.total_pct.value(),
-                narrow_bar(snap.cpu.total_pct.value())
+            narrow_row_text(
+                &format!(
+                    " CPU     {:3.0}%  {}",
+                    snap.cpu.total_pct.value(),
+                    narrow_bar(snap.cpu.total_pct.value())
+                ),
+                &[ContextField::new(cpu_temp, 0)],
+                width,
             ),
             sub.cpu,
         ),
         (
             Metric::Memory,
-            format!(
-                " Memory  {:3.0}%  {}  {}",
-                snap.memory.used_pct.value(),
-                narrow_bar(snap.memory.used_pct.value()),
-                snap.memory.psi.map_or_else(
-                    || format!("{:.0}/100 pressure", snap.memory.pressure_pct.value()),
-                    |psi| format!("{:.1}% wait", psi.primary_some().value()),
-                )
+            narrow_row_text(
+                &format!(
+                    " Memory  {:3.0}%  {}",
+                    snap.memory.used_pct.value(),
+                    narrow_bar(snap.memory.used_pct.value())
+                ),
+                &[ContextField::new(mem_detail, 0)],
+                width,
             ),
             sub.memory,
         ),
         (Metric::Frame, frame_row, evaluate_frame_health(snap)),
-        (Metric::Gpu, narrow_gpu_line(snap), sub.gpu),
+        (Metric::Gpu, narrow_gpu_line(snap, width), sub.gpu),
         (
             Metric::Storage,
-            format!(
-                " I/O     {:3.0}%  {}  {:.1}ms",
-                snap.storage.busy_pct.value(),
-                narrow_bar(snap.storage.busy_pct.value()),
-                snap.storage.await_ms.value()
+            narrow_row_text(
+                &format!(
+                    " I/O     {:3.0}%  {}",
+                    snap.storage.busy_pct.value(),
+                    narrow_bar(snap.storage.busy_pct.value())
+                ),
+                &[ContextField::new(
+                    format!("{:.1}ms", snap.storage.await_ms.value()),
+                    0,
+                )],
+                width,
             ),
             sub.storage,
         ),
-        (Metric::Network, narrow_network_line(snap), sub.network),
+        (
+            Metric::Network,
+            narrow_network_line(snap, width),
+            sub.network,
+        ),
     ];
-    let mut lines: Vec<_> = candidates
+    let lines: Vec<_> = candidates
         .into_iter()
         .filter(|(metric, _, _)| eval.shows(*metric))
         .map(|(_, label, state)| {
             Line::from(Span::styled(label, Style::default().fg(sub_color(state))))
         })
         .collect();
-    for line in &mut lines {
-        fit_subsystem_fields(line, usize::from(area.width));
-    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1935,6 +2069,33 @@ fn render_workloads(
     render_workloads_rows(frame, area, state, eval, &rows, sel_idx, palette, narrow);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionAbsence {
+    Present,
+    FilteredOut,
+    HiddenByLens,
+    AbsentFromSample,
+}
+
+fn classify_selection_absence(state: &AppState, rows: &[&StabilizedWorkload]) -> SelectionAbsence {
+    let Some(sel_id) = state.selected_workload_id.as_deref() else {
+        return SelectionAbsence::Present;
+    };
+    if rows.iter().any(|w| w.group.id == sel_id) {
+        return SelectionAbsence::Present;
+    }
+    if !state.filter_text.trim().is_empty() {
+        return SelectionAbsence::FilteredOut;
+    }
+    if state
+        .active_snapshot()
+        .is_some_and(|snap| baro_core::workloads::contains_workload_id(&snap.processes, sel_id))
+    {
+        return SelectionAbsence::HiddenByLens;
+    }
+    SelectionAbsence::AbsentFromSample
+}
+
 fn workload_header_notes(
     state: &AppState,
     rows: &[&StabilizedWorkload],
@@ -1942,15 +2103,10 @@ fn workload_header_notes(
     if state.stabilizer.is_hover_frozen() {
         return ("  (order frozen)", " (frozen)");
     }
-    let selection_absent = state.filter_text.is_empty()
-        && state
-            .selected_workload_id
-            .as_deref()
-            .is_some_and(|id| !rows.iter().any(|w| w.group.id == id));
-    if selection_absent {
-        ("  (selection absent)", " (absent)")
-    } else {
-        ("", "")
+    match classify_selection_absence(state, rows) {
+        SelectionAbsence::Present | SelectionAbsence::FilteredOut => ("", ""),
+        SelectionAbsence::HiddenByLens => ("  (hidden by lens)", " (hidden)"),
+        SelectionAbsence::AbsentFromSample => ("  (selection absent)", " (absent)"),
     }
 }
 
@@ -1989,7 +2145,9 @@ fn render_workloads_rows(
 
     let fixed_cols = 36_usize;
     let flex = usize::from(area.width).saturating_sub(fixed_cols).max(20);
-    let name_w = (flex * 46 / 100).clamp(12, 22);
+    let name_w = (flex * 46 / 100)
+        .clamp(17, 22)
+        .min(flex.saturating_sub(8).max(12));
     let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
     let header = workload_header(
@@ -2244,10 +2402,35 @@ pub(crate) fn windowed_body_lines(
         .collect()
 }
 
-fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
-    let max_cols = usize::from(area.width).saturating_sub(1);
-    let Some(wl) = state.selected_workload() else {
-        if state.filter_text.is_empty() && state.selected_workload_id.is_some() {
+fn render_empty_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    max_cols: usize,
+    palette: &ThemePalette,
+) {
+    let rows = state.display_workloads();
+    match classify_selection_absence(state, &rows) {
+        SelectionAbsence::HiddenByLens => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Workload hidden", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(" Selected workload is hidden or", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+                Line::from(Span::styled(
+                    truncate(" regrouped by the current lens.", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), area);
+        }
+        SelectionAbsence::AbsentFromSample => {
             let lines = vec![
                 Line::from(Span::styled(
                     truncate(" Inspector: Workload unavailable", max_cols),
@@ -2265,7 +2448,8 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
                 )),
             ];
             frame.render_widget(Paragraph::new(lines), area);
-        } else {
+        }
+        SelectionAbsence::Present | SelectionAbsence::FilteredOut => {
             frame.render_widget(
                 Paragraph::new(truncate(
                     " Inspector: No matching workload",
@@ -2275,6 +2459,13 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
                 area,
             );
         }
+    }
+}
+
+fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    let max_cols = usize::from(area.width).saturating_sub(1);
+    let Some(wl) = state.selected_workload() else {
+        render_empty_inspector(frame, area, state, max_cols, palette);
         return;
     };
     let mut lines = vec![

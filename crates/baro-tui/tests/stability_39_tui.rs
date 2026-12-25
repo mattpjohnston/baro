@@ -19,7 +19,7 @@ use baro_core::comparison;
 use baro_core::lens::ExtraWorkloadColumn;
 use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkTracker};
 use baro_core::pairing::{GapReason, StaleGapMarker};
-use baro_core::profiles::{LensBook, LensConfig, Metric, Profile, SortBy};
+use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
     AttentionBucket, Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
@@ -503,7 +503,7 @@ fn narrow_absence_draft_preview_and_empty_list_navigation_stay_honest() -> TestR
         LoopAction::Redraw
     );
     let mut expected_procs_cols = Vec::new();
-    for width in [45_u16, 58, 82, 100] {
+    for width in [45_u16, 58, 70, 72, 82, 100] {
         let col = reading_right_col(
             draw_lines(&state, width, height_for_width(width))
                 .iter()
@@ -594,6 +594,136 @@ fn narrow_absence_draft_preview_and_empty_list_navigation_stay_honest() -> TestR
         Some("session:baro:Latis")
     );
     assert!(state.selected_workload().is_none());
+    Ok(())
+}
+
+#[test]
+fn hidden_or_regrouped_selection_distinguishes_lens_hiding_from_sample_absence() -> TestResult {
+    let mut cfg = LensConfig::default();
+    let mut proc_lens = Profile::preset(Lens::General);
+    proc_lens.name = String::from("Per Process");
+    proc_lens.grouping = Grouping::Process;
+    cfg.profiles.push(proc_lens);
+
+    let mut filtered_lens = Profile::preset(Lens::General);
+    filtered_lens.name = String::from("Vision Only");
+    filtered_lens.filter = String::from("Vision");
+    cfg.profiles.push(filtered_lens);
+
+    let book = LensBook::try_from(cfg)?;
+    let proc_idx = book
+        .visible()
+        .position(|n| n == "Per Process")
+        .ok_or("proc lens")?;
+    let filtered_idx = book
+        .visible()
+        .position(|n| n == "Vision Only")
+        .ok_or("filtered lens")?;
+
+    let mut state = AppState::with_history(
+        vec![base_snapshot(215_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_lenses(book);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+
+    // Regrouping to Process changes IDs while PID 2002 is still present: report hidden, NOT absent.
+    state.set_lens(proc_idx);
+    state.inspector_open = true;
+    for width in [70_u16, 72, 82, 100] {
+        let lines = draw_lines(&state, width, 24);
+        let wl_hdr = lines
+            .iter()
+            .find(|l| l.contains("Workload"))
+            .ok_or("wl hdr")?;
+        assert!(
+            wl_hdr.contains("Workload (hidden)"),
+            "expected untruncated hidden badge at {width}: {wl_hdr:?}"
+        );
+    }
+    let regrouped_wide = render_to_string(&state, 116, 32);
+    assert!(
+        regrouped_wide.contains("Inspector: Workload hidden")
+            && regrouped_wide.contains("regrouped by the current lens.")
+            && !regrouped_wide.contains("absent in"),
+        "{regrouped_wide}"
+    );
+
+    // Lens filter hiding the selected workload also reports hidden, NOT absent from sample.
+    state.set_lens(filtered_idx);
+    let filtered_wide = render_to_string(&state, 116, 32);
+    assert!(
+        filtered_wide.contains("Inspector: Workload hidden")
+            && !filtered_wide.contains("absent in"),
+        "{filtered_wide}"
+    );
+
+    // Returning to Default and actually removing PID 2002 reports genuine sample absence.
+    state.set_lens(0);
+    let mut vanished = base_snapshot(216_000)?;
+    vanished.processes.retain(|p| p.pid.get() != 2002);
+    state.push_snapshot(vanished);
+    let absent_wide = render_to_string(&state, 116, 32);
+    assert!(
+        absent_wide.contains("Inspector: Workload unavailable")
+            && absent_wide.contains("Selected workload is absent in"),
+        "{absent_wide}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tui_live_auto_preview_matches_accepted_view_without_jumping() -> TestResult {
+    let mut state = AppState::with_history(
+        vec![base_snapshot(220_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let mut transient_game = base_snapshot(221_000)?;
+    transient_game.frame = Some(FrameMetrics {
+        frametime_ms: Millis::new(16.6),
+        gpu_busy_ms: Millis::new(12.0),
+        one_pct_low_fps: NonNegF32::new(60.0),
+        target_name: String::from("cyberpunk.exe"),
+    });
+    state.push_snapshot(transient_game.clone());
+
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert!(state.is_previewing_lens());
+    let preview_label = state.evaluated().ok_or("preview eval")?.label;
+    let preview_reason = state.auto_reason().ok_or("preview auto reason")?;
+    assert_eq!(preview_label, "Auto (Default)");
+    assert!(preview_reason.contains("Default"), "{preview_reason}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert!(!state.is_previewing_lens());
+    assert_eq!(
+        state.evaluated().ok_or("accepted eval")?.label,
+        preview_label
+    );
+
+    for offset in [1_000_u64, 2_000] {
+        let mut confirmed = transient_game.clone();
+        confirmed.timestamp_ms += offset;
+        state.push_snapshot(confirmed);
+    }
+    assert_eq!(
+        state.evaluated().ok_or("confirmed eval")?.label,
+        "Auto (Gaming)"
+    );
     Ok(())
 }
 
@@ -1000,6 +1130,28 @@ fn four_gpu_hidden_throttling_stays_visible_at_100_and_148_cols() -> TestResult 
         narrow_gpu.contains("GPU 10 thr"),
         "two-digit throttled GPU vanished at 45 cols: {narrow_gpu:?}"
     );
+
+    // Compact 70-col GPU row with 4 throttling GPUs must keep progressive throttling fallback
+    // (`GPU 1 (+3) thr`) and busiest device (`GPU 3`) visible inside the 28-cell context budget.
+    let mut all_thr = base_snapshot(422_000)?;
+    all_thr.gpus = [1_u32, 2, 3, 4]
+        .into_iter()
+        .map(|idx| {
+            let mut g = template.clone();
+            g.index = idx;
+            g.name = String::from("NVIDIA GeForce RTX 4090");
+            g.busy_pct = Percent::new(if idx == 3 { 92.0 } else { 20.0 });
+            g.throttled = true;
+            g
+        })
+        .collect();
+    let thr_state = AppState::with_history(vec![all_thr], ThemePalette::from_kind(ThemeKind::Dark));
+    let lines_70 = draw_lines(&thr_state, 70, 24);
+    let gpu_70 = find_subsystem_row(&lines_70, " GPU").ok_or("70-col GPU row")?;
+    assert!(
+        gpu_70.contains("GPU 1 (+3) thr") && gpu_70.contains("GPU 3"),
+        "70-col compact GPU dropped throttling or busiest device: {gpu_70:?}"
+    );
     Ok(())
 }
 
@@ -1035,6 +1187,35 @@ fn tui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
         frames.push(f);
     }
     Ok(frames)
+}
+
+fn assert_active_network_order(net_line: &str, width: u16) -> TestResult {
+    assert!(
+        net_line.contains("8/s drops") && net_line.contains("2/s errors"),
+        "missing active network events at {width}: {net_line:?}"
+    );
+    let drops_pos = net_line.find("8/s drops").ok_or("drops pos")?;
+    let errs_pos = net_line.find("2/s errors").ok_or("errs pos")?;
+    assert!(drops_pos < errs_pos, "reordered drops/errors: {net_line:?}");
+    if width >= 100 {
+        let rx_pos = net_line.find("Rx").ok_or("rx pos")?;
+        let tx_pos = net_line.find("Tx").ok_or("tx pos")?;
+        assert!(
+            rx_pos < tx_pos && tx_pos < drops_pos,
+            "network fields jumped order when drops became non-zero at {width}: {net_line:?}"
+        );
+    } else if width >= 58 {
+        let rx_pos = net_line.find("Rx").ok_or("rx pos")?;
+        assert!(
+            rx_pos < drops_pos,
+            "Rx moved past drops at {width}: {net_line:?}"
+        );
+        assert!(
+            !net_line.trim_end().ends_with("Tx"),
+            "dangling Tx label without rate at {width}: {net_line:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1115,7 +1296,7 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_
             );
             assert_eq!(lines.last().ok_or("footer")?, &footer);
             if (1..=3).contains(&step) {
-                assert!(net_line.contains("8/s drops") && net_line.contains("2/s errors"));
+                assert_active_network_order(net_line, width)?;
             }
             if width >= 100 && step == 3 {
                 let net_ribbon = lines

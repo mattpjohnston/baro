@@ -1276,7 +1276,7 @@ impl AppState {
             return None;
         }
         let snap = self.active_snapshot()?;
-        Some(if self.is_scrubbed() || self.is_previewing_lens() {
+        Some(if self.is_scrubbed() {
             self.lenses.auto_reason(snap)
         } else {
             self.lenses
@@ -1287,7 +1287,7 @@ impl AppState {
     /// Evaluated lens, subsystem health, and anomaly view for the active snapshot.
     #[must_use]
     pub fn evaluated(&self) -> Option<EvaluatedView> {
-        if self.is_scrubbed() || self.is_previewing_lens() {
+        if self.is_scrubbed() {
             self.active_snapshot()
                 .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
         } else {
@@ -2090,7 +2090,13 @@ impl AppState {
             && let Some(snap) = self.active_snapshot()
         {
             let active_lens = self.active_lens_index();
-            let eval = self.lenses.evaluate(active_lens, snap);
+            let eval = if historical {
+                self.lenses.evaluate(active_lens, snap)
+            } else {
+                self.lenses
+                    .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
+                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
+            };
             self.cached_workloads =
                 classify_historical_sorted(eval.groups(snap), eval.pressure_context, eval.sort);
         } else {

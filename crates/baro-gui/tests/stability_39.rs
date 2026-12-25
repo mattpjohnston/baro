@@ -620,6 +620,8 @@ fn gui_live_auto_preview_matches_sidebar_explanation_and_accepted_view() -> Test
 
     let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
     state.push_local_snapshot(fixture_snapshot(260_000)?);
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
 
     // Single transient frame-timing sample must NOT flip live Auto to Gaming before confirmation.
     let mut transient_game = fixture_snapshot(261_000)?;
@@ -629,50 +631,71 @@ fn gui_live_auto_preview_matches_sidebar_explanation_and_accepted_view() -> Test
         one_pct_low_fps: NonNegF32::new(60.0),
         target_name: String::from("cyberpunk.exe"),
     });
-    state.push_local_snapshot(transient_game.clone());
+    push_frame(&view, &mut vcx, transient_game.clone())?;
 
-    state.apply_action(GuiAction::PreviewLenses);
-    state.set_lens(auto_idx);
-    let preview_label = state
-        .active_view()
-        .evaluated
-        .as_ref()
-        .ok_or("preview eval")?
-        .label
-        .clone();
-    let sidebar_resolved = state.lenses.resolved_live(auto_idx, state.history());
-    let sidebar_name = state.lenses.label(sidebar_resolved);
-    let auto_reason = state.lenses.auto_reason_live(state.history());
-    assert_eq!(sidebar_name, "Default");
-    assert_eq!(preview_label, format!("Auto ({sidebar_name})"));
-    assert!(auto_reason.contains(sidebar_name), "{auto_reason}");
+    // Open the real mounted lens picker (`v`) and click the Auto choice (`baro-lens-choice-1`).
+    vcx.simulate_keystrokes("v");
+    let auto_choice = vcx
+        .debug_bounds("baro-lens-choice-1")
+        .ok_or("mounted Auto choice in picker")?;
+    vcx.simulate_click(auto_choice.center(), Modifiers::none());
 
-    // Accepting the preview must keep the exact same resolved Auto lens without jumping.
-    state.keep_preview();
-    let accepted_label = state
-        .active_view()
-        .evaluated
-        .as_ref()
-        .ok_or("accepted eval")?
-        .label
-        .clone();
-    assert_eq!(accepted_label, preview_label);
+    // Sidebar Active badge must sit on Default (`0`), NOT Gaming (`4`), and match rendered Auto
+    // explanation, picker subtitle, and workspace label.
+    assert!(vcx.debug_bounds("baro-rail-lens-active-0").is_some());
+    assert!(vcx.debug_bounds("baro-rail-lens-active-4").is_none());
+    assert!(vcx.debug_bounds("baro-auto-reason").is_some());
+    let preview_label = vcx.read_entity(&view, |v, _| -> TestResult<String> {
+        let active = v.state.active_view();
+        let label = active.evaluated.as_ref().ok_or("eval")?.label.clone();
+        let reason = v.rendered_auto_reason(active.snapshot);
+        let picker_sub = v
+            .rendered_lens_choice_preview(auto_idx)
+            .ok_or("picker preview")?;
+        assert_eq!(label, "Auto (Default)");
+        assert_eq!(picker_sub, reason);
+        assert!(reason.contains("Default"), "{reason}");
+        Ok(label)
+    })?;
 
-    // Three consecutive frame-timing samples confirm Gaming consistently across all views.
-    for offset in [1_000_u64, 2_000] {
-        let mut confirmed_game = transient_game.clone();
-        confirmed_game.timestamp_ms += offset;
-        state.push_local_snapshot(confirmed_game);
-    }
-    assert_eq!(
-        state
+    // Press keyboard Enter on the mounted view (not `keep_preview()` directly): picker closes and
+    // resolved Auto lens remains identical without jumping.
+    vcx.simulate_keystrokes("enter");
+    assert!(vcx.debug_bounds("baro-lens-choice-1").is_none());
+    assert!(vcx.debug_bounds("baro-rail-lens-active-0").is_some());
+    assert!(vcx.debug_bounds("baro-rail-lens-active-4").is_none());
+    let accepted_label = vcx.read_entity(&view, |v, _| -> TestResult<String> {
+        Ok(v.state
             .active_view()
             .evaluated
             .as_ref()
-            .ok_or("confirmed eval")?
-            .label,
-        "Auto (Gaming)"
-    );
+            .ok_or("accepted eval")?
+            .label
+            .clone())
+    })?;
+    assert_eq!(accepted_label, preview_label);
+
+    // Three consecutive frame-timing samples confirm Gaming across workspace and sidebar.
+    for offset in [1_000_u64, 2_000] {
+        let mut confirmed_game = transient_game.clone();
+        confirmed_game.timestamp_ms += offset;
+        push_frame(&view, &mut vcx, confirmed_game)?;
+    }
+    assert!(vcx.debug_bounds("baro-rail-lens-active-4").is_some());
+    assert!(vcx.debug_bounds("baro-rail-lens-active-0").is_none());
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(
+            v.state
+                .active_view()
+                .evaluated
+                .as_ref()
+                .ok_or("confirmed eval")?
+                .label,
+            "Auto (Gaming)"
+        );
+        Ok(())
+    })?;
+    close_gui(vcx);
     Ok(())
 }
 
@@ -944,7 +967,9 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_m
                         .iter()
                         .find(|r| r.metric == Metric::Network)
                         .ok_or("net row")?;
-                    assert!(net_row.context.starts_with("9 drops/s  3 errors/s"));
+                    // Fixed display order (`Rx`, `Tx`, `drops/s`, `errors/s`) prevents readings
+                    // from jumping horizontally when drops/errors cross zero.
+                    assert_eq!(net_row.context, "Rx 90M/s  Tx 30M/s  9 drops/s  3 errors/s");
                     let net_track = active
                         .ribbon
                         .tracks
