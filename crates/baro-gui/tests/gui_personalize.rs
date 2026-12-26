@@ -1410,7 +1410,7 @@ fn find_a11y_node_by_element_id(
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap_or_default();
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let expected_id = format!("Name({element_id:?})");
+    let quoted_id = format!("\"{element_id}\"");
     parsed
         .get("nodes")?
         .as_object()?
@@ -1418,7 +1418,7 @@ fn find_a11y_node_by_element_id(
         .find(|node| {
             node.get("element_id")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| id == expected_id || id == element_id)
+                .is_some_and(|id| id == element_id || id.contains(&quoted_id))
         })
         .cloned()
 }

@@ -6526,6 +6526,9 @@ impl BaroGuiView {
         let mut next = before;
         change(&mut next);
         let dirty_mask = PersonalizationMask::diff(before, next);
+        if !dirty_mask.any() {
+            return;
+        }
         self.prefs_ui.user_edit_epoch = self.prefs_ui.user_edit_epoch.wrapping_add(1);
         self.prefs_ui.poll_invalidation_epoch =
             self.prefs_ui.poll_invalidation_epoch.wrapping_add(1);
@@ -6675,6 +6678,9 @@ impl BaroGuiView {
         } else {
             PersonalizationMask::EMPTY
         };
+        if !dirty_mask.any() {
+            return;
+        }
         self.prefs_ui.user_edit_epoch = self.prefs_ui.user_edit_epoch.wrapping_add(1);
         self.prefs_ui.poll_invalidation_epoch =
             self.prefs_ui.poll_invalidation_epoch.wrapping_add(1);
@@ -7256,48 +7262,34 @@ impl BaroGuiView {
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let (error, color, primary_action) = match &self.prefs_ui.sync_state {
-            PrefsSyncState::Synced => {
-                return self.prefs_ui.notice.as_ref().map(|notice| {
-                    div()
-                        .mb_3()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(pal.border_hairline)
-                        .text_xs()
-                        .text_color(pal.text_secondary)
-                        .child(LiveStatusRegion {
-                            id: "prefs-notice",
-                            role: gpui::Role::Status,
-                            live: accesskit::Live::Polite,
-                            text: notice.clone(),
-                            content: div()
-                                .debug_selector(|| String::from("prefs-notice"))
-                                .child(notice.clone()),
-                        })
-                });
-            }
-            PrefsSyncState::Conflict(error) => (
-                error.clone(),
-                pal.status_color(HealthState::Pressured),
-                self.prefs_ui
-                    .saved_client
-                    .is_some()
-                    .then_some(("prefs-save-over-btn", "Save over disk")),
-            ),
-            PrefsSyncState::WriteFailed(error) => (
-                error.clone(),
-                pal.status_color(HealthState::Stalled),
-                self.prefs_ui
-                    .saved_client
-                    .is_some()
-                    .then_some(("prefs-retry-save-btn", "Retry save")),
-            ),
-            PrefsSyncState::ReadError { message, .. } => (
-                message.clone(),
-                pal.status_color(HealthState::Stalled),
-                None,
-            ),
+        let Some(banner) = LiveStatusRegion::prefs_error_banner(
+            &self.prefs_ui.sync_state,
+            self.prefs_ui.conflict_epoch,
+            pal,
+        ) else {
+            return self.prefs_ui.notice.as_ref().map(|notice| {
+                div()
+                    .mb_3()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(pal.border_hairline)
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(LiveStatusRegion::prefs_notice(notice.clone()))
+            });
+        };
+        let primary_action = match &self.prefs_ui.sync_state {
+            PrefsSyncState::Conflict(_) => self
+                .prefs_ui
+                .saved_client
+                .is_some()
+                .then_some(("prefs-save-over-btn", "Save over disk")),
+            PrefsSyncState::WriteFailed(_) => self
+                .prefs_ui
+                .saved_client
+                .is_some()
+                .then_some(("prefs-retry-save-btn", "Retry save")),
+            PrefsSyncState::Synced | PrefsSyncState::ReadError { .. } => None,
         };
         let mut actions = div().flex().flex_row().items_center().gap_2();
         if let Some((selector, label)) = primary_action {
@@ -7330,17 +7322,7 @@ impl BaroGuiView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(LiveStatusRegion {
-                    id: "prefs-error-banner",
-                    role: gpui::Role::Alert,
-                    live: accesskit::Live::Assertive,
-                    text: error.clone(),
-                    content: div()
-                        .debug_selector(|| String::from("prefs-error-banner"))
-                        .text_xs()
-                        .text_color(color)
-                        .child(error),
-                })
+                .child(banner)
                 .child(actions),
         )
     }
@@ -7653,11 +7635,57 @@ fn paint_cursor_trail(
 /// Live-region status/alert wrapper exposing AccessKit role, live politeness, label, and value
 /// so assistive technologies announce notices and recovery banners automatically across platforms.
 struct LiveStatusRegion {
-    id: &'static str,
+    id: gpui::ElementId,
     role: gpui::Role,
     live: accesskit::Live,
     text: String,
     content: Div,
+}
+
+impl LiveStatusRegion {
+    fn prefs_notice(notice: String) -> Self {
+        Self {
+            id: "prefs-notice".into(),
+            role: gpui::Role::Status,
+            live: accesskit::Live::Polite,
+            text: notice.clone(),
+            content: div()
+                .debug_selector(|| String::from("prefs-notice"))
+                .child(notice),
+        }
+    }
+
+    fn prefs_error_banner(
+        sync_state: &PrefsSyncState,
+        conflict_epoch: u64,
+        pal: &GuiPalette,
+    ) -> Option<Self> {
+        let (error, color) = match sync_state {
+            PrefsSyncState::Synced => return None,
+            PrefsSyncState::Conflict(error) => {
+                (error.clone(), pal.status_color(HealthState::Pressured))
+            }
+            PrefsSyncState::WriteFailed(error) => {
+                (error.clone(), pal.status_color(HealthState::Stalled))
+            }
+            PrefsSyncState::ReadError { message, .. } => {
+                (message.clone(), pal.status_color(HealthState::Stalled))
+            }
+        };
+        // Key element identity by `conflict_epoch` so consecutive conflicts produce distinct
+        // AccessKit node IDs and trigger fresh screen-reader live announcements.
+        Some(Self {
+            id: ("prefs-error-banner", conflict_epoch).into(),
+            role: gpui::Role::Alert,
+            live: accesskit::Live::Assertive,
+            text: error.clone(),
+            content: div()
+                .debug_selector(|| String::from("prefs-error-banner"))
+                .text_xs()
+                .text_color(color)
+                .child(error),
+        })
+    }
 }
 
 impl gpui::Element for LiveStatusRegion {
@@ -7665,7 +7693,7 @@ impl gpui::Element for LiveStatusRegion {
     type PrepaintState = <Div as gpui::Element>::PrepaintState;
 
     fn id(&self) -> Option<gpui::ElementId> {
-        Some(self.id.into())
+        Some(self.id.clone())
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -7726,36 +7754,137 @@ mod prefs_view_tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     #[test]
-    fn live_status_region_sets_polite_live_label_and_value() {
+    fn live_status_region_production_builders_set_expected_role_live_and_epoch_ids() {
+        let tokens =
+            GuiThemeMode::Dark.tokens_for(crate::theme::TargetOs::Linux, SystemAppearance::Dark);
+        let chrome = PlatformChrome::for_mode(
+            crate::theme::TargetOs::Linux,
+            GuiThemeMode::Dark,
+            false,
+            false,
+        );
+        let pal = GuiPalette::from_tokens_with_chrome(&tokens, chrome);
         let notice = "Reset shared and desktop preferences to defaults (terminal colors kept).";
-        let region = LiveStatusRegion {
-            id: "prefs-notice",
-            role: gpui::Role::Status,
-            live: accesskit::Live::Polite,
-            text: notice.to_owned(),
-            content: div().child(notice),
-        };
-        assert_eq!(region.a11y_role(), Some(gpui::Role::Status));
-        let mut node = accesskit::Node::new(accesskit::Role::Status);
-        region.write_a11y_info(&mut node);
-        assert_eq!(node.live(), Some(accesskit::Live::Polite));
-        assert_eq!(node.label(), Some(notice));
-        assert_eq!(node.value(), Some(notice));
+        let notice_region = LiveStatusRegion::prefs_notice(notice.to_owned());
+        assert_eq!(notice_region.a11y_role(), Some(gpui::Role::Status));
+        assert_eq!(notice_region.id(), Some("prefs-notice".into()));
+        let mut notice_node = accesskit::Node::new(accesskit::Role::Status);
+        notice_region.write_a11y_info(&mut notice_node);
+        assert_eq!(notice_node.live(), Some(accesskit::Live::Polite));
+        assert_eq!(notice_node.label(), Some(notice));
+        assert_eq!(notice_node.value(), Some(notice));
 
-        let err_msg = "Preferences changed in another client.";
-        let alert = LiveStatusRegion {
-            id: "prefs-error-banner",
-            role: gpui::Role::Alert,
-            live: accesskit::Live::Assertive,
-            text: err_msg.to_owned(),
-            content: div().child(err_msg),
+        assert!(LiveStatusRegion::prefs_error_banner(&PrefsSyncState::Synced, 1, &pal).is_none());
+
+        for (epoch, sync_state, expected_text) in [
+            (
+                1,
+                PrefsSyncState::Conflict(String::from("Preferences changed in another client.")),
+                "Preferences changed in another client.",
+            ),
+            (
+                2,
+                PrefsSyncState::WriteFailed(String::from("Couldn't save preferences: disk full.")),
+                "Couldn't save preferences: disk full.",
+            ),
+            (
+                3,
+                PrefsSyncState::ReadError {
+                    message: String::from("Malformed preferences.json."),
+                    has_unsaved_edits: true,
+                },
+                "Malformed preferences.json.",
+            ),
+        ] {
+            let alert = LiveStatusRegion::prefs_error_banner(&sync_state, epoch, &pal)
+                .expect("non-synced state must build alert region");
+            assert_eq!(alert.a11y_role(), Some(gpui::Role::Alert));
+            assert_eq!(alert.id(), Some(("prefs-error-banner", epoch).into()));
+            let mut node = accesskit::Node::new(accesskit::Role::Alert);
+            alert.write_a11y_info(&mut node);
+            assert_eq!(node.live(), Some(accesskit::Live::Assertive));
+            assert_eq!(node.label(), Some(expected_text));
+            assert_eq!(node.value(), Some(expected_text));
+        }
+
+        let id1 = LiveStatusRegion::prefs_error_banner(
+            &PrefsSyncState::Conflict(String::from("same text")),
+            1,
+            &pal,
+        )
+        .and_then(|region| region.id());
+        let id2 = LiveStatusRegion::prefs_error_banner(
+            &PrefsSyncState::Conflict(String::from("same text")),
+            2,
+            &pal,
+        )
+        .and_then(|region| region.id());
+        assert_ne!(
+            id1, id2,
+            "consecutive conflict epochs must use distinct IDs"
+        );
+    }
+
+    #[test]
+    fn consecutive_conflicts_emit_distinct_accesskit_alert_node_ids() -> gpui::Result<()> {
+        use baro_core::preferences::ClientPreferences;
+        use barod::preferences::save_client_preferences_at;
+
+        let (dir, path, view, mut vcx) = seed_conflict_view("distinct-alert-ids")?;
+        vcx.dispatch_action(crate::personalize::OpenPreferences);
+        vcx.simulate_accessibility_activation();
+        vcx.refresh()?;
+        vcx.run_until_parked();
+
+        let extract_alert_id = |vcx: &mut VisualTestContext| -> Option<String> {
+            let raw = vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            parsed.get("nodes")?.as_object()?.values().find_map(|node| {
+                let is_banner = node
+                    .get("element_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.contains("\"prefs-error-banner\""));
+                let is_alert = node
+                    .pointer("/aria/role")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("Alert");
+                (is_banner && is_alert)
+                    .then(|| node.get("accesskit_id")?.as_str().map(str::to_owned))
+                    .flatten()
+            })
         };
-        assert_eq!(alert.a11y_role(), Some(gpui::Role::Alert));
-        let mut alert_node = accesskit::Node::new(accesskit::Role::Alert);
-        alert.write_a11y_info(&mut alert_node);
-        assert_eq!(alert_node.live(), Some(accesskit::Live::Assertive));
-        assert_eq!(alert_node.label(), Some(err_msg));
-        assert_eq!(alert_node.value(), Some(err_msg));
+
+        let first_id = extract_alert_id(&mut vcx).expect("first conflict alert accesskit_id");
+
+        // Another client updates disk again so Save over disk hits a second Conflict with identical text.
+        let b1 = vcx
+            .read_entity(&view, |v, _| v.saved_client_preferences())
+            .expect("baseline B1");
+        let b2 = ClientPreferences { glass: false, ..b1 };
+        save_client_preferences_at(&path, None, &b1, &b2)?;
+        vcx.update(|_, cx| {
+            view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+        });
+        assert!(vcx.read_entity(&view, |v, _| {
+            v.wait_preferences_idle_blocking(Duration::from_secs(2))
+        }));
+        let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+        assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+        vcx.refresh()?;
+        vcx.run_until_parked();
+
+        let second_id = extract_alert_id(&mut vcx).expect("second conflict alert accesskit_id");
+        assert_ne!(
+            first_id, second_id,
+            "consecutive conflicts must produce distinct AccessKit node IDs for fresh live announcements"
+        );
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     fn open_test_prefs_view(
@@ -8017,7 +8146,8 @@ mod prefs_view_tests {
             .open(&lock_path)?;
         lock_file.lock()?;
 
-        // Save over disk blocks on writer lock; queue Reload with NO new user edit.
+        // Save over disk blocks on writer lock; queue Reload with NO new user edit, then click the
+        // already-selected appearance option (empty dirty mask) which must NOT advance user_edit_epoch.
         vcx.update(|_, cx| {
             view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
         });
@@ -8034,6 +8164,13 @@ mod prefs_view_tests {
                         .as_ref()
                         .map(|worker| worker.pause_reload_for_test(next_reload_id));
                     gui.reload_client_preferences(cx);
+                    let epoch_before_noop = gui.prefs_ui.user_edit_epoch;
+                    let current_appearance = gui.prefs_ui.prefs.appearance;
+                    gui.update_personalization(|p| p.appearance = current_appearance, cx);
+                    assert_eq!(
+                        gui.prefs_ui.user_edit_epoch, epoch_before_noop,
+                        "empty dirty mask must not advance user_edit_epoch"
+                    );
                     pause
                 })
             })
