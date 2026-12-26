@@ -3785,6 +3785,7 @@ const NET_RX_EVENTS_REMS: f32 =
 const NET_EVENTS_ONLY_REMS: f32 = NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS;
 const NET_COMPACT_EVENTS_REMS: f32 = NET_COMPACT_EVENT_REMS * 2.0 + NET_GAP_REMS;
 const NET_TIGHT_EVENTS_REMS: f32 = NET_TIGHT_EVENT_REMS * 2.0 + NET_GAP_REMS;
+const NET_HEADER_PAIR_REMS: f32 = 4.75 + 0.75 + 4.5;
 
 #[derive(Clone, Copy)]
 struct NetworkRowLayout {
@@ -3959,9 +3960,11 @@ fn render_wrapped_network_row(
     pal: &GuiPalette,
     metrics: DensityMetrics,
     fill_color: Hsla,
-    stack_slots: bool,
+    network_layout: NetworkRowLayout,
     context_children: Vec<Div>,
 ) -> Stateful<Div> {
+    let stack_header = network_layout.context_budget_rems < NET_HEADER_PAIR_REMS;
+    let stack_slots = network_layout.stack_context_slots;
     div()
         .id(SharedString::from(format!("subsys-row-{idx}")))
         .debug_selector(move || format!("baro-subsys-row-{idx}"))
@@ -3973,12 +3976,15 @@ fn render_wrapped_network_row(
         .gap_1()
         .child(
             div()
-                .h(px(metrics.row_height_px))
                 .w_full()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
+                .when(stack_header, |el| el.flex_col().gap_1())
+                .when(!stack_header, |el| {
+                    el.h(px(metrics.row_height_px))
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                })
                 .child(
                     div()
                         .w(rems(4.75))
@@ -4036,7 +4042,7 @@ fn render_subsystem_row(
             pal,
             metrics,
             fill_color,
-            network_layout.stack_context_slots,
+            network_layout,
             context_children,
         );
     }

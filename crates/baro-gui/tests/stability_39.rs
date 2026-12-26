@@ -1325,6 +1325,12 @@ fn assert_network_slot_geometry(
         spec.label
     );
     assert!(
+        reading_bounds.origin.x >= row_bounds.origin.x
+            && reading_bounds.right() <= row_bounds.right(),
+        "{}: primary reading clipped horizontally outside row: reading={reading_bounds:?} row={row_bounds:?}",
+        spec.label
+    );
+    assert!(
         drops_bounds.origin.x + drops_bounds.size.width
             <= row_bounds.origin.x + row_bounds.size.width
             && errs_bounds.origin.x + errs_bounds.size.width
