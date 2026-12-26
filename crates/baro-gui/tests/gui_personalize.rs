@@ -1411,6 +1411,17 @@ fn assert_distinct_swatch_a11y_names(vcx: &mut VisualTestContext) -> gpui::Resul
     Ok(())
 }
 
+fn assert_rendered_prefs_notice(vcx: &mut VisualTestContext, expected: &str) {
+    assert!(vcx.debug_bounds("prefs-notice").is_some());
+    let rendered_a11y = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    assert!(
+        rendered_a11y.contains(expected),
+        "preferences notice {expected:?} must be rendered in modal a11y tree: {rendered_a11y}"
+    );
+}
+
 #[test]
 fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
 -> gpui::Result<()> {
@@ -1489,16 +1500,19 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
         });
     });
     assert!(settle_prefs(&view, &mut vcx));
+    vcx.refresh()?;
+    vcx.run_until_parked();
     assert!(vcx.read_entity(&view, |v, _| v.preferences_notice().is_none()));
+    assert!(vcx.debug_bounds("prefs-notice").is_none());
 
     vcx.simulate_keystrokes("shift-tab");
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "notice-free before reset")?;
     activate_focused_key(&mut vcx, "enter")?;
     assert!(settle_prefs(&view, &mut vcx));
-    assert_eq!(
-        vcx.read_entity(&view, |v, _| v.preferences_notice().map(str::to_owned))
-            .as_deref(),
-        Some("Reset shared and desktop preferences to defaults (terminal colors kept).")
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after notice insertion")?;
+    assert_rendered_prefs_notice(
+        &mut vcx,
+        "Reset shared and desktop preferences to defaults (terminal colors kept).",
     );
     assert_eq!(
         load_client_preferences_at(&path, None)
@@ -1506,7 +1520,6 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
             .appearance,
         AppearanceChoice::System
     );
-    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after notice insertion")?;
 
     vcx.simulate_resize(size(px(1280.0), px(320.0)));
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after 320px resize")?;
@@ -1776,15 +1789,16 @@ fn gui_superseded_reload_then_malformed_reload_reports_failed_both_orderings() -
         vcx.update(|_, cx| {
             view.update(cx, BaroGuiView::reload_client_preferences);
         });
-        assert!(vcx.read_entity(&view, |v, _| {
-            v.wait_preferences_idle_blocking(Duration::from_secs(2))
-        }));
-
         if drain_first {
+            assert!(vcx.read_entity(&view, |v, _| {
+                v.wait_preferences_idle_blocking(Duration::from_secs(2))
+            }));
             let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
         }
+        // When !drain_first, flush_preferences_blocking runs immediately while Reload B may still
+        // be in flight, proving has_pending_persistence waits for replacement Reload B and returns Failed.
         let outcome = vcx.read_entity(&view, |v, _| {
-            v.flush_preferences_blocking(Duration::from_secs(1))
+            v.flush_preferences_blocking(Duration::from_secs(2))
         });
         assert!(
             matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
@@ -1855,6 +1869,80 @@ fn gui_late_edit_after_malformed_reload_replaces_stale_conflict() -> gpui::Resul
     assert!(
         matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
         "late edit after malformed reload must replace stale Conflict with Failed, got {outcome:?}"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_superseding_failed_reload_preserves_unsaved_edits_across_file_recovery_poll()
+-> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::save_client_preferences_at;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-supersede-unsaved-{}-17",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, "{broken-initial").expect("write malformed");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Request Reload A, edit during Reload A, then supersede with Reload B before A drains.
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::reload_client_preferences);
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+        view.update(cx, BaroGuiView::reload_client_preferences);
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light
+    );
+    assert!(
+        matches!(
+            vcx.read_entity(&view, |v, _| {
+                v.flush_preferences_blocking(Duration::from_secs(1))
+            }),
+            GuiPrefsFlushOutcome::Failed(_)
+        ),
+        "unsaved edit from superseded Reload A must remain unsaved after Reload B fails"
+    );
+
+    // Once the file recovers on disk and automatic polling runs, the session edit must NOT be
+    // silently replaced — foreground must keep Appearance = Light and surface a Conflict.
+    let recovered = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        ..ClientPreferences::default()
+    };
+    std::fs::remove_file(&path).expect("remove malformed");
+    save_client_preferences_at(&path, None, &ClientPreferences::default(), &recovered)
+        .expect("write valid recovered");
+    assert!(vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light,
+        "recovered file poll must never silently discard unsaved edits from superseded Reload A"
+    );
+    assert!(
+        vcx.read_entity(&view, |v, _| v.preferences_conflict()),
+        "recovered file poll with retained unsaved edits must transition to Conflict"
     );
 
     vcx.update(|window, _| window.remove_window());

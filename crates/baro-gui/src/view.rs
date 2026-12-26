@@ -229,6 +229,13 @@ enum PrefsSyncState {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingReloadState {
+    reload_id: u64,
+    dirty_mask: PersonalizationMask,
+    had_unsaved_edits: bool,
+}
+
 #[derive(Debug)]
 struct PrefsUi {
     prefs: Personalization,
@@ -247,7 +254,7 @@ struct PrefsUi {
     conflict_epoch: u64,
     armed_conflict_key_epoch: Option<u64>,
     reload_seq: u64,
-    pending_reload: Option<(u64, PersonalizationMask)>,
+    pending_reload: Option<PendingReloadState>,
     explicit_save_in_flight: bool,
     scroll: ScrollHandle,
     focus_handles: std::collections::HashMap<SharedString, (u64, FocusHandle)>,
@@ -6468,11 +6475,11 @@ impl BaroGuiView {
         dirty_mask: PersonalizationMask,
         success_notice: Option<String>,
     ) -> bool {
-        let Some((reload_id, pending)) = &mut self.prefs_ui.pending_reload else {
+        let Some(pending) = &mut self.prefs_ui.pending_reload else {
             return false;
         };
-        *pending = pending.union(dirty_mask);
-        let reload_id = *reload_id;
+        pending.dirty_mask = pending.dirty_mask.union(dirty_mask);
+        let reload_id = pending.reload_id;
         let accepted = self.prefs_ui.worker.as_ref().is_none_or(|worker| {
             worker.record_reload_dirty(
                 self.prefs_ui.io_generation,
@@ -6556,11 +6563,22 @@ impl BaroGuiView {
         ) || self
             .prefs_ui
             .pending_reload
-            .is_some_and(|(_, mask)| mask.any());
+            .is_some_and(|pending| pending.dirty_mask.any() || pending.had_unsaved_edits);
+        if has_unresolved_edits
+            && let PrefsSyncState::ReadError {
+                has_unsaved_edits, ..
+            } = &mut self.prefs_ui.sync_state
+        {
+            *has_unsaved_edits = true;
+        }
         self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
         self.prefs_ui.reload_seq = self.prefs_ui.reload_seq.wrapping_add(1);
         let reload_id = self.prefs_ui.reload_seq;
-        self.prefs_ui.pending_reload = Some((reload_id, PersonalizationMask::EMPTY));
+        self.prefs_ui.pending_reload = Some(PendingReloadState {
+            reload_id,
+            dirty_mask: PersonalizationMask::EMPTY,
+            had_unsaved_edits: has_unresolved_edits,
+        });
         self.prefs_ui.last_poll = Instant::now();
         if let Some(worker) = &self.prefs_ui.worker
             && let Some(invalidated_seq) = worker.submit_reload(
@@ -6707,7 +6725,7 @@ impl BaroGuiView {
                 && self
                     .prefs_ui
                     .pending_reload
-                    .is_some_and(|(id, _)| id == reload_id) =>
+                    .is_some_and(|pending| pending.reload_id == reload_id) =>
             {
                 self.apply_reloaded_prefs_event(clean_seq, result);
             }
@@ -6719,6 +6737,9 @@ impl BaroGuiView {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.saved_client = Some(saved);
                 self.prefs_ui.sync_state = PrefsSyncState::Synced;
+                if let Some(pending) = &mut self.prefs_ui.pending_reload {
+                    pending.had_unsaved_edits = false;
+                }
                 self.prefs_ui.last_poll = Instant::now();
                 if !self.has_pending_preferences_save() {
                     self.prefs_ui.notice = success_notice;
@@ -6777,11 +6798,9 @@ impl BaroGuiView {
         result: Result<ClientPreferences, String>,
     ) {
         self.prefs_ui.explicit_save_in_flight = false;
-        let dirty = self
-            .prefs_ui
-            .pending_reload
-            .take()
-            .map_or(PersonalizationMask::EMPTY, |(_, mask)| mask);
+        let pending = self.prefs_ui.pending_reload.take();
+        let dirty = pending.map_or(PersonalizationMask::EMPTY, |p| p.dirty_mask);
+        let carried_unsaved = pending.is_some_and(|p| p.had_unsaved_edits);
         match result {
             Ok(latest) => {
                 self.prefs_ui.saved_client = Some(latest);
@@ -6804,6 +6823,7 @@ impl BaroGuiView {
             }
             Err(err) => {
                 let had_unsaved = dirty.any()
+                    || carried_unsaved
                     || matches!(
                         self.prefs_ui.sync_state,
                         PrefsSyncState::Conflict(_)
@@ -7215,7 +7235,14 @@ impl BaroGuiView {
                         .border_color(pal.border_hairline)
                         .text_xs()
                         .text_color(pal.text_secondary)
-                        .child(notice.clone())
+                        .child(
+                            div()
+                                .id("prefs-notice")
+                                .role(gpui::Role::Status)
+                                .aria_label(notice.clone())
+                                .debug_selector(|| String::from("prefs-notice"))
+                                .child(notice.clone()),
+                        )
                 });
             }
             PrefsSyncState::Conflict(error) => (

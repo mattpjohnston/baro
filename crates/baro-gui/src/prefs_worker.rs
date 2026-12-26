@@ -273,7 +273,7 @@ impl WorkerQueue {
 
     const fn has_pending_persistence(&self) -> bool {
         self.has_pending_save()
-            || (self.pending_reload_delta.is_some()
+            || ((self.pending_reload_delta.is_some() || self.reload_replaces_unsaved)
                 && (matches!(self.executing, Some(WorkerOpKind::Reload(_)))
                     || matches!(self.next_task, Some(WorkerTask::Reload { .. }))))
     }
@@ -1272,6 +1272,63 @@ mod tests {
         );
 
         drop(target);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_blocking_waits_for_in_flight_replacement_reload_and_returns_failed() -> io::Result<()>
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-inflight-replace-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+        std::fs::write(&path, "{broken-json")?;
+        let target = ClientPreferencesTarget::canonical(path, None);
+
+        let (worker, _events) = GuiPrefsWorker::spawn(1, None)?;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = worker.shared.reload_pause.lock() {
+            *slot = Some(TestReloadPause {
+                target_reload_id: 2,
+                entered_tx,
+                release_rx,
+            });
+        }
+
+        // Submit replacement Reload B while foreground has unresolved unsaved edits; pause it.
+        let _ = worker.submit_reload(1, 2, target, true, 0);
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "Reload B must enter execution before flush_blocking runs"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::scope(|s| {
+            let worker_ref = &worker;
+            s.spawn(move || {
+                let outcome = worker_ref.flush_blocking(Duration::from_secs(3));
+                let _ = done_tx.send(outcome);
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                "flush_blocking must block while replacement Reload B is still in flight"
+            );
+            let _ = release_tx.send(());
+            let outcome = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .ok()
+                .unwrap_or(GuiPrefsFlushOutcome::TimedOut);
+            assert!(
+                matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
+                "flush_blocking must return Failed once paused malformed Reload B completes, got {outcome:?}"
+            );
+        });
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
