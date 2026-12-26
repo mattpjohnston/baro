@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Self-contained verification helper for Baro (CLI, interactive TUI, barod, and headless Wayland GUI)."""
+
+from __future__ import annotations
+
+import argparse, hashlib, json, os, shlex, shutil, signal, socket, subprocess, sys, time
+from pathlib import Path
+from typing import Any, Callable, NoReturn
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+STATE_FILE = "state.json"
+BOX_CORNERS = tuple("┌┐└┘╭╮╰╯")
+TMUX_KEYS = {"Enter", "Escape", "Tab", "BTab", "BSpace", "Down", "Up", "Left", "Right", "Space", "PageUp", "PageDown", "Home", "End", "C-u", "C-c", "C-p", "C-t"}
+# Linux caps Unix socket paths at 107 bytes; the longest one made here is Sway's IPC socket.
+MAX_RUN_DIR_BYTES = 50
+STRIP_ENV = {"AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE", "SWAYSOCK", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "TMUX", "TMUX_PANE", "BARO_PAIR_HELPER_SOCK", "BARO_PAIR_STATE_DIR", "BARO_PAIR_RELAY_URL", "BARO_PAIR_HELPER_BIN", "BARO_LIVE_PAIR_HELPER", "BARO_PAIR_DIRECT_ADDRS", "BARO_SUPERVISOR_ALWAYS_ON"}
+
+
+def emit(payload: dict[str, Any], *, exit_code: int = 0) -> NoReturn:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    if exit_code != 0 and "error" in payload:
+        print(f"error: {payload['error']}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+def fail(message: str, **extra: Any) -> NoReturn:
+    emit({"ok": False, "error": message, **extra}, exit_code=1)
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as fh: return hashlib.file_digest(fh, "sha256").hexdigest()
+
+def check_build_freshness(profile: str) -> dict[str, Any]:
+    bin_dir = REPO_ROOT / "target" / profile
+    bins = {n: bin_dir / n for n in ("baro", "barod", "baro-gui")}
+    if missing := [str(p.relative_to(REPO_ROOT)) for p in bins.values() if not (p.is_file() and os.access(p, os.X_OK))]:
+        return {"fresh": False, "profile": profile, "missing": missing, "stale_inputs": []}
+    bin_mtime = min(p.stat().st_mtime for p in bins.values())
+    inputs = [REPO_ROOT / "Cargo.toml", REPO_ROOT / "Cargo.lock"]
+    for root in (REPO_ROOT / "crates", REPO_ROOT / "vendor/gpui_platform_linux"):
+        if root.is_dir(): inputs.extend(p for p in root.rglob("*") if p.is_file() and (p.suffix in (".rs", ".ttf") or p.name in ("Cargo.toml", "baro.rc")))
+    stale = sorted(str(p.relative_to(REPO_ROOT)) for p in inputs if p.is_file() and p.stat().st_mtime > bin_mtime)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    versions = {k: subprocess.run([str(p), "--version"], capture_output=True, text=True, check=False).stdout.strip() for k, p in bins.items()}
+    ver_nums = {v.split()[-1] if v else "" for v in versions.values()}
+    version = next(iter(ver_nums)) if len(ver_nums) == 1 else ""
+    return {"fresh": not stale and bool(version), "profile": profile, "missing": [], "stale_inputs": stale[:25], "stale_count": len(stale), "version": version, "versions": versions, "git_head": head.stdout.strip() if head.returncode == 0 else "unknown", "sha256": {k: sha256_file(p) for k, p in bins.items()}}
+
+
+def proc_stat(pid: int) -> tuple[int, int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    fields = raw[rparen + 2 :].split() if rparen != -1 else []
+    return None if (len(fields) < 20 or fields[0] in ("Z", "X")) else (int(fields[2]), int(fields[3]), int(fields[19]))
+
+def live_managed_pids(rec: dict[str, Any]) -> list[int]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return []
+    pid, pgid, ticks = int(rec["pid"]), int(rec["pgid"]), int(rec["start_ticks"])
+    pids: set[int] = set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and (st := proc_stat(int(entry.name))) is not None:
+            p = int(entry.name)
+            if (st[0] == pgid and st[1] == pgid and st[2] >= ticks) or (p == pid and st[2] == ticks):
+                pids.add(p)
+    return sorted(pids)
+
+def listening_inodes(port: int) -> set[str]:
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        if (path := Path(f"/proc/net/{name}")).is_file():
+            for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 10 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                    inodes.add(parts[9])
+    return inodes
+
+def port_owner_pids(port: int, rec: dict[str, Any]) -> list[int]:
+    if not (inodes := listening_inodes(port)):
+        return []
+    owners: list[int] = []
+    for pid in live_managed_pids(rec):
+        try:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    owners.append(pid); break
+        except OSError:
+            continue
+    return sorted(owners)
+
+def is_port_free(port: int) -> bool:
+    if listening_inodes(port):
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port)); return True
+        except OSError:
+            return False
+
+def allocate_port(requested: int) -> int:
+    if requested != 0:
+        return requested if is_port_free(requested) else fail(f"port {requested} is already in use", port=requested)
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if is_port_free(port):
+            return port
+    fail("failed to allocate a free localhost TCP port")
+
+
+def write_state(run_dir: Path, state: dict[str, Any]) -> None:
+    tmp = run_dir / f".{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, run_dir / STATE_FILE)
+
+def load_run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
+    run_dir = Path(args.run_dir).resolve()
+    path = run_dir / STATE_FILE
+    if not path.is_file():
+        fail(f"missing verification state file: {path}; run launch first")
+    return run_dir, json.loads(path.read_text(encoding="utf-8"))
+
+def reap_children() -> None:
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0] != 0:
+            pass
+    except ChildProcessError:
+        pass
+
+def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
+    reap_children()
+    signaled = live_managed_pids(rec)
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.3)):
+        for p in live_managed_pids(rec):
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end:
+            reap_children()
+            if not live_managed_pids(rec):
+                break
+            time.sleep(0.05)
+    reap_children()
+    return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
+
+def spawn_managed(cmd: list[str], *, env: dict[str, str], log_path: Path) -> tuple[subprocess.Popen[bytes], dict[str, Any]]:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as fh:
+        proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=fh, start_new_session=True)
+    st = proc_stat(proc.pid)
+    return proc, ({"pid": proc.pid, "pgid": st[0], "start_ticks": st[2], "log": str(log_path)} if st else {})
+
+def install_signals(on_stop: Callable[[int], None]) -> tuple[Any, Any]:
+    def handler(signum: int, _frame: Any) -> None:
+        on_stop(signum)
+        emit({"ok": False, "error": f"interrupted by signal {signum}"}, exit_code=128 + signum)
+    return signal.signal(signal.SIGINT, handler), signal.signal(signal.SIGTERM, handler)
+
+def isolated_env(state: dict[str, Any], *, keep_term: bool = False) -> dict[str, str]:
+    scratch = Path(state["run_dir"]) / "scratch"
+    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    env.update({
+        "HOME": str(scratch / "home"), "XDG_RUNTIME_DIR": str(scratch / "runtime"),
+        "XDG_CONFIG_HOME": str(scratch / "config"), "XDG_CACHE_HOME": str(scratch / "cache"),
+        "XDG_DATA_HOME": str(scratch / "data"), "BARO_HOSTS_PATH": str(scratch / "config/baro/hosts.json"),
+        "BARO_LENSES_PATH": str(scratch / "config/baro/lenses.json"),
+        "BARO_GUI_PREFS_PATH": str(scratch / "config/baro/gui-preferences"),
+        "BARO_DEVICE_POLICY_PATH": str(scratch / "config/baro/device-policy.jsonc"),
+        "BARO_PAIR_STATE_DIR": str(scratch / "pair-state"),
+        "BARO_PAIR_HELPER_SOCK": str(scratch / "runtime/baro/baro-net-pair.sock"),
+    })
+    env["TERM" if keep_term else "NO_COLOR"] = "xterm-256color" if keep_term else "1"
+    return env
+
+def expand_args(raw_args: list[str], state: dict[str, Any], *, strip_sep: bool = False) -> list[str]:
+    vals = raw_args[1:] if (strip_sep and raw_args and raw_args[0] == "--") else list(raw_args)
+    repl = {"{daemon_tcp}": str(state["daemon_tcp"]), "{daemon_addr}": str(state["daemon_addr"]), "{daemon_sock}": str(state["daemon_sock"]), "{local_sock}": str(state["local_sock"]), "{version}": str(state["build"]["version"]), "{run_dir}": str(state["run_dir"])}
+    for k, v in repl.items():
+        vals = [item.replace(k, v) for item in vals]
+    return vals
+
+def evidence_dest(run_dir: Path, relpath: str) -> Path:
+    ev_root = (run_dir / "evidence").resolve()
+    dest = (ev_root / relpath).resolve()
+    if not dest.is_relative_to(ev_root):
+        fail(f"evidence path escapes evidence directory: {relpath}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+def tail_file(path: Path, lines: int = 25) -> str:
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]) if path.is_file() else ""
+
+def wait_until(desc: str, pred: Callable[[], bool], timeout_s: float) -> None:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out waiting for {desc}")
+
+def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
+    failures: list[str] = []
+    for expr in exprs:
+        for op in ("!=", ">=", "<=", "~=", "="):
+            if op in expr:
+                path, expected_raw = expr.split(op, 1); break
+        else:
+            failures.append(f"invalid assertion syntax: {expr!r}"); continue
+        try:
+            cur = data
+            for part in path.split("."):
+                cur = len(cur) if part == "#" else (cur[int(part)] if isinstance(cur, list) else cur[part])
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            failures.append(f"{expr}: path error ({exc})"); continue
+        try:
+            expected = json.loads(expected_raw)
+        except json.JSONDecodeError:
+            expected = expected_raw
+        if (op == "=" and cur != expected) or (op == "!=" and cur == expected):
+            failures.append(f"{expr}: got {cur!r}")
+        elif op == "~=" and str(expected) not in str(cur):
+            failures.append(f"{expr}: {str(expected)!r} not in {str(cur)!r}")
+        elif op in (">=", "<="):
+            if isinstance(cur, bool) or not isinstance(cur, (int, float)) or not isinstance(expected, (int, float)):
+                failures.append(f"{expr}: non-numeric comparison ({cur!r} vs {expected!r})")
+            elif (op == ">=" and cur < expected) or (op == "<=" and cur > expected):
+                failures.append(f"{expr}: got {cur!r}")
+    return failures
+
+def finalize_run(run_dir: Path, evidence_rel: str | None, rec: dict[str, Any], failures: list[str], extra_ev: dict[str, Any] | None = None) -> NoReturn:
+    if evidence_rel:
+        ev = evidence_dest(run_dir, evidence_rel)
+        ev.write_text(json.dumps({**rec, **(extra_ev or {})}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rec["evidence_path"] = str(ev)
+    if failures:
+        rec["error"] = "; ".join(failures)
+    emit(rec, exit_code=0 if not failures else 1)
+
+def probe_daemon(state: dict[str, Any]) -> tuple[int, dict[str, Any] | None, str]:
+    proc = subprocess.run([state["binaries"]["baro"], "server", "status", "--tcp", state["daemon_addr"], "--json"], cwd=REPO_ROOT, env=isolated_env(state), capture_output=True, text=True, check=False, timeout=5)
+    try:
+        parsed = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except json.JSONDecodeError:
+        parsed = None
+    return proc.returncode, parsed, proc.stderr.strip()
+
+def daemon_ready(code: int, payload: dict[str, Any] | None) -> bool:
+    return code == 0 and bool(payload) and payload.get("daemon_running") is True and payload.get("host_id") == "linux-ml" and int(payload.get("history_len", 0)) >= 120
+
+def host_gui_diagnostics() -> dict[str, Any]:
+    tools = {
+        "tmux": shutil.which("tmux"), "sway": shutil.which("sway"), "swaymsg": shutil.which("swaymsg"),
+        "wtype": shutil.which("wtype"), "grim": shutil.which("grim"), "busctl": shutil.which("busctl"),
+        "dbus_daemon": "/usr/bin/dbus-daemon" if os.access("/usr/bin/dbus-daemon", os.X_OK) else shutil.which("dbus-daemon"),
+        "at_spi_launcher": "/usr/libexec/at-spi-bus-launcher" if os.access("/usr/libexec/at-spi-bus-launcher", os.X_OK) else None,
+        "at_spi_registryd": "/usr/libexec/at-spi2-registryd" if os.access("/usr/libexec/at-spi2-registryd", os.X_OK) else None,
+    }
+    atspi_py = subprocess.run(["/usr/bin/python3", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"], capture_output=True, check=False).returncode == 0
+    missing = [k for k, v in tools.items() if k != "tmux" and not v] + ([] if atspi_py else ["python3-gobject/Atspi"])
+    return {"tools": tools, "atspi_python_ok": atspi_py, "wayland_gui_ready": not missing, "missing_gui": missing}
+
+
+def cmd_launch(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        fail(f"run directory must be empty or nonexistent: {run_dir}")
+    if len(os.fsencode(str(run_dir))) > MAX_RUN_DIR_BYTES:
+        fail(f"run directory path is over {MAX_RUN_DIR_BYTES} bytes, too long for the Unix sockets inside it; use a shorter path such as /tmp/baro-verify-1: {run_dir}")
+    fresh = check_build_freshness(args.profile)
+    if not fresh["fresh"]:
+        hint = "cargo build --workspace --bins --locked" if args.profile == "debug" else "cargo build --workspace --release --locked"
+        fail(f"build is missing or stale for profile '{args.profile}'; rebuild with '{hint}' before launch", build=fresh)
+    daemon_port = allocate_port(args.daemon_port)
+    scratch, evidence = run_dir / "scratch", run_dir / "evidence"
+    for sub in ("home", "runtime", "config/baro", "cache", "data", "logs"):
+        (scratch / sub).mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    os.chmod(scratch / "runtime", 0o700)
+    (scratch / "config/baro/device-policy.jsonc").write_text('{"remote_pairing_enabled": false}\n', encoding="utf-8")
+
+    bin_dir = REPO_ROOT / "target" / args.profile
+    state: dict[str, Any] = {
+        "schema": "baro.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT),
+        "run_dir": str(run_dir), "evidence_dir": str(evidence), "profile": args.profile,
+        "binaries": {k: str(bin_dir / v) for k, v in (("baro", "baro"), ("barod", "barod"), ("baro_gui", "baro-gui"))},
+        "daemon_port": daemon_port, "daemon_addr": f"127.0.0.1:{daemon_port}", "daemon_tcp": f"tcp://127.0.0.1:{daemon_port}",
+        "daemon_sock": str(scratch / "runtime/demo-peer.sock"), "local_sock": str(scratch / "runtime/baro/barod.sock"),
+        "tmux_sock": str(scratch / "runtime/tmux.sock"), "build": fresh, "processes": {},
+    }
+    write_state(run_dir, state)
+
+    def stop_all(status: str) -> None:
+        for rec in list(state["processes"].values()):
+            stop_managed_proc(rec)
+        state["status"] = status
+        write_state(run_dir, state)
+
+    install_signals(lambda _sig: stop_all("interrupted"))
+    daemon_log = scratch / "logs/demo-barod.log"
+    proc, rec = spawn_managed([state["binaries"]["barod"], "--demo", "--demo-scenario", "ml", "--socket", state["daemon_sock"], "--tcp", state["daemon_addr"]], env=isolated_env(state), log_path=daemon_log)
+    if not rec:
+        stop_all("failed"); fail("demo barod exited immediately after spawn", log=tail_file(daemon_log))
+    state["processes"]["demo_daemon"] = rec
+    write_state(run_dir, state)
+
+    deadline = time.monotonic() + float(args.timeout_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stop_all("failed"); fail("demo barod exited during startup", exit_code=proc.returncode, log=tail_file(daemon_log))
+        owners = port_owner_pids(daemon_port, rec)
+        if owners and Path(state["daemon_sock"]).is_socket():
+            code, payload, _ = probe_daemon(state)
+            if daemon_ready(code, payload):
+                state["status"] = "ready"; write_state(run_dir, state)
+                emit({"ok": True, **state, "daemon_status": payload, "daemon_port_owners": owners})
+        time.sleep(0.1)
+    stop_all("failed")
+    fail(f"timed out after {args.timeout_s}s waiting for demo barod on {state['daemon_addr']}", log=tail_file(daemon_log))
+
+
+def cmd_doctor(args: argparse.Namespace) -> NoReturn:
+    run_dir, state = load_run(args)
+    fresh, rec = check_build_freshness(state["profile"]), state["processes"].get("demo_daemon", {})
+    owners = port_owner_pids(int(state["daemon_port"]), rec)
+    code, status_json, status_err = probe_daemon(state)
+    st = proc_stat(int(rec["pid"])) if "pid" in rec else None
+    checks = {
+        "build_fresh": bool(fresh["fresh"]),
+        "build_sha_matches": fresh.get("sha256") == state["build"].get("sha256"),
+        "daemon_alive": st is not None and st[2] == int(rec["start_ticks"]),
+        "daemon_port_owned": bool(owners),
+        "daemon_socket_exists": Path(state["daemon_sock"]).is_socket(),
+        "daemon_status_ok": daemon_ready(code, status_json),
+        "evidence_dir_exists": (run_dir / "evidence").is_dir(),
+    }
+    ok = all(checks.values())
+    emit({"ok": ok, "run_dir": str(run_dir), "daemon_tcp": state["daemon_tcp"], "daemon_sock": state["daemon_sock"], "checks": checks, "daemon_status": status_json, "daemon_status_stderr": status_err, "daemon_port_owners": owners, "build": fresh, "diagnostics": host_gui_diagnostics(), **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
+
+
+def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
+    run_dir, state = load_run(args)
+    env, local_sock, tmux_sock = isolated_env(state), Path(state["local_sock"]), Path(state["tmux_sock"])
+    local_stopped = local_sock.is_socket() and subprocess.run([state["binaries"]["baro"], "server", "stop", "--socket", str(local_sock)], env=env, capture_output=True, check=False, timeout=10).returncode == 0
+    if tmux_sock.exists() and shutil.which("tmux"): subprocess.run(["tmux", "-S", str(tmux_sock), "kill-server"], env=env, capture_output=True, check=False)
+    stopped = {name: stop_managed_proc(rec) for name, rec in reversed(list(state["processes"].items()))}
+    scratch = run_dir / "scratch"
+    if scratch.exists(): shutil.rmtree(scratch)
+    (run_dir / STATE_FILE).unlink(missing_ok=True)
+    ev_dir = run_dir / "evidence"
+    ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    leftovers = {k: v["remaining_pids"] for k, v in stopped.items() if v["remaining_pids"]}
+    ok = not leftovers and not local_sock.exists() and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": stopped, "local_daemon_stopped": local_stopped, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": f"cleanup failed (leftovers={leftovers}, local_sock_exists={local_sock.exists()})"})}, exit_code=0 if ok else 1)
+
+
+def cmd_cli(args: argparse.Namespace) -> NoReturn:
+    run_dir, state = load_run(args)
+    cli_args = expand_args(args.baro_args, state, strip_sep=True)
+    if not cli_args:
+        fail("cli subcommand requires baro arguments after --")
+    proc = subprocess.run([state["binaries"]["baro"], *cli_args], cwd=REPO_ROOT, env=isolated_env(state), capture_output=True, check=False, timeout=20)
+    raw_out, out_text, err_text = proc.stdout.strip(), proc.stdout.decode("utf-8", errors="replace"), proc.stderr.decode("utf-8", errors="replace").strip()
+    failures = [f"expected exit {args.expect_exit}, got {proc.returncode}"] if proc.returncode != args.expect_exit else []
+    parsed: Any = None
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    if args.asserts:
+        failures.extend(check_json_assertions(parsed, args.asserts) if parsed is not None else ["stdout is not valid JSON"])
+    failures.extend(f"stdout missing {s!r}" for s in (args.assert_text or []) if s not in out_text)
+    failures.extend(f"stdout contains forbidden {s!r}" for s in (args.assert_not_text or []) if s in out_text)
+    failures.extend(f"stderr missing {s!r}" for s in (args.assert_stderr or []) if s not in err_text)
+    if args.assert_bytes_match and raw_out != (expected := Path(args.assert_bytes_match).read_bytes().strip()):
+        failures.append(f"bytes mismatch: {hashlib.sha256(raw_out).hexdigest()[:12]} != {hashlib.sha256(expected).hexdigest()[:12]}")
+    for spec in args.assert_file_mode or []:
+        fpath, want = spec.rsplit("=", 1)
+        got = f"{Path(fpath).stat().st_mode & 0o777:03o}" if Path(fpath).is_file() else "missing"
+        if got != want:
+            failures.append(f"file mode {fpath}: expected {want}, got {got}")
+    if args.save_stdout and not failures:
+        dest = Path(args.save_stdout).resolve(); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(proc.stdout)
+    rec = {
+        "ok": not failures, "command": ["baro", *cli_args], "exit_code": proc.returncode,
+        "stdout_sha256": hashlib.sha256(raw_out).hexdigest(), "stdout_bytes": len(raw_out), "stderr": err_text,
+        "assertions": args.asserts or [], "failures": failures, **({"stdout_preview": out_text[:400]} if failures else {}),
+    }
+    finalize_run(run_dir, args.evidence, rec, failures, {"stdout": out_text})
+
+
+def cmd_tui(args: argparse.Namespace) -> NoReturn:
+    run_dir, state = load_run(args)
+    if not shutil.which("tmux"):
+        fail("tmux is required for TUI verification")
+    tui_args, sock, env = expand_args(args.baro_args, state, strip_sep=True), Path(state["tmux_sock"]), isolated_env(state, keep_term=True)
+    tmux = lambda *a: subprocess.run(["tmux", "-S", str(sock), *a], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+
+    def cleanup_tmux() -> None:
+        tmux("kill-server")
+        stop_managed_proc(state["processes"].pop("tui_tmux", None))
+        sock.unlink(missing_ok=True)
+        write_state(run_dir, state)
+
+    prev_int, prev_term = install_signals(lambda _sig: cleanup_tmux())
+    tmux("kill-server")
+    start = tmux("-f", "/dev/null", "new-session", "-d", "-s", "baro", "-x", str(args.cols), "-y", str(args.rows), state["binaries"]["baro"], *tui_args, ";", "set-option", "-sg", "escape-time", "10", ";", "set-option", "-t", "baro", "remain-on-exit", "on")
+    if start.returncode != 0:
+        fail(f"failed to start tmux TUI session: {start.stderr.strip()}")
+    if (pid_s := tmux("display-message", "-p", "#{pid}").stdout.strip()).isdigit() and (st := proc_stat(int(pid_s))):
+        state["processes"]["tui_tmux"] = {"pid": int(pid_s), "pgid": st[0], "start_ticks": st[2]}
+        write_state(run_dir, state)
+
+    failures, captures, screen, exit_status = [], [], "", None
+    try:
+        for step in args.steps or []:
+            kind, val = step.split(":", 1) if ":" in step else fail(f"invalid tui step {step!r}")
+            if kind in ("wait", "wait-not"):
+                try:
+                    def pred() -> bool:
+                        nonlocal screen
+                        screen = tmux("capture-pane", "-p", "-t", "baro").stdout
+                        return (val in screen) if kind == "wait" else (val not in screen)
+                    wait_until(f"TUI {kind} {val!r}", pred, float(args.timeout_s))
+                except RuntimeError as exc:
+                    failures.append(str(exc)); break
+            elif kind in ("key", "type"):
+                tcmd = ("send-keys", "-t", "baro", val) if (kind == "key" and val in TMUX_KEYS) else ("send-keys", "-t", "baro", "-l", "--", val)
+                if tmux(*tcmd).returncode != 0:
+                    failures.append(f"failed to send {kind} {val!r}"); break
+            elif kind in ("assert", "assert-not", "capture"):
+                screen = tmux("capture-pane", "-p", "-t", "baro").stdout
+                if kind == "assert" and val not in screen:
+                    failures.append(f"TUI screen missing {val!r}")
+                elif kind == "assert-not" and val in screen:
+                    failures.append(f"TUI screen contains forbidden {val!r}")
+                elif kind == "capture":
+                    dest = evidence_dest(run_dir, val); dest.write_text(screen, encoding="utf-8"); captures.append(str(dest))
+            else:
+                fail(f"unknown tui step kind: {kind!r}")
+            if args.assert_no_box_corners and screen and any(ch in screen for ch in BOX_CORNERS):
+                failures.append(f"box-drawing corner detected in TUI frame after {step!r}")
+        if not failures:
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end:
+                info = tmux("display-message", "-p", "-t", "baro", "#{pane_dead} #{pane_dead_status}").stdout.strip().split()
+                if len(info) == 2 and info[0] == "1":
+                    exit_status = int(info[1]); break
+                time.sleep(0.05)
+            if exit_status != args.expect_exit:
+                failures.append(f"expected TUI exit {args.expect_exit}, got {exit_status}")
+    finally:
+        cleanup_tmux()
+        signal.signal(signal.SIGINT, prev_int); signal.signal(signal.SIGTERM, prev_term)
+
+    rec = {"ok": not failures, "command": ["baro", *tui_args], "cols": args.cols, "rows": args.rows, "exit_code": exit_status, "captures": captures, "steps": args.steps or [], "failures": failures, **({"final_screen": screen} if failures else {})}
+    finalize_run(run_dir, args.evidence, rec, failures, {"final_screen": screen})
+
+
+def cmd_gui(args: argparse.Namespace) -> NoReturn:
+    run_dir, state = load_run(args)
+    diag = host_gui_diagnostics()
+    if not diag["wayland_gui_ready"]:
+        fail(f"headless Wayland GUI prerequisites missing: {', '.join(diag['missing_gui'])}", diagnostics=diag)
+    gui_args = expand_args(args.gui_args, state, strip_sep=True)
+    wl_dir = run_dir / f"scratch/wayland-{int(time.time() * 1000)}"
+    wl_dir.mkdir(parents=True, exist_ok=True); os.chmod(wl_dir, 0o700)
+    (wl_dir / "sway.conf").write_text("output * mode 1280x800\nxwayland disable\ndefault_border none\n", encoding="utf-8")
+    env, managed = {**isolated_env(state), "XDG_RUNTIME_DIR": str(wl_dir)}, []
+
+    def stop_gui() -> None:
+        for k in reversed(managed):
+            stop_managed_proc(state["processes"].pop(k, None))
+        write_state(run_dir, state)
+
+    prev_int, prev_term = install_signals(lambda _sig: stop_gui())
+
+    def start_bg(name: str, cmd: list[str], extra: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+        proc, rec = spawn_managed(cmd, env={**env, **(extra or {})}, log_path=wl_dir / f"{name}.log")
+        if not rec:
+            raise RuntimeError(f"{name} exited immediately: {tail_file(wl_dir / f'{name}.log')}")
+        state["processes"][f"gui_{name}"] = rec; managed.append(f"gui_{name}"); write_state(run_dir, state)
+        return proc
+
+    failures, artifacts, last_a11y, app_exit = [], [], "", None
+    try:
+        sway = start_bg("sway", ["sway", "-c", str(wl_dir / "sway.conf")], {"WLR_BACKENDS": "headless", "WLR_RENDERER": "gles2", "WLR_LIBINPUT_NO_DEVICES": "1"})
+        wait_until("wayland display", lambda: any(p.is_socket() for p in wl_dir.glob("wayland-*")), 10.0)
+        env["WAYLAND_DISPLAY"] = next(p.name for p in sorted(wl_dir.glob("wayland-*")) if p.is_socket())
+        env["SWAYSOCK"] = str(wl_dir / f"sway-ipc.{os.getuid()}.{sway.pid}.sock")
+        wait_until("sway ipc socket", lambda: Path(env["SWAYSOCK"]).is_socket(), 10.0)
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={wl_dir / 'bus'}"
+        start_bg("dbus", [diag["tools"]["dbus_daemon"], "--session", "--nofork", f"--address={env['DBUS_SESSION_BUS_ADDRESS']}"])
+        wait_until("session bus", lambda: (wl_dir / "bus").is_socket(), 10.0)
+        start_bg("a11y_launcher", [diag["tools"]["at_spi_launcher"], "--launch-immediately"])
+        wait_until("org.a11y.Bus", lambda: subprocess.run(["busctl", "--user", "status", "org.a11y.Bus"], env=env, capture_output=True, check=False).returncode == 0, 10.0)
+        subprocess.run(["busctl", "--user", "set-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "b", "true"], env=env, check=True, capture_output=True)
+        env["AT_SPI_BUS_ADDRESS"] = json.loads(subprocess.check_output(["busctl", "--user", "--json=short", "call", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"], env=env, text=True))["data"][0]
+        start_bg("a11y_registry", [diag["tools"]["at_spi_registryd"]])
+        wait_until("AT-SPI registry", lambda: subprocess.run(["busctl", f"--address={env['AT_SPI_BUS_ADDRESS']}", "status", "org.a11y.atspi.Registry"], env=env, capture_output=True, check=False).returncode == 0, 10.0)
+        start_bg("keyboard", ["wtype", "-s", "120000"])
+        app = start_bg("app", [state["binaries"]["baro_gui"], *gui_args])
+
+        def win_visible() -> bool:
+            if app.poll() is not None:
+                raise RuntimeError(f"baro-gui exited during startup ({app.returncode}): {tail_file(wl_dir / 'app.log')}")
+            out = subprocess.run(["swaymsg", "-t", "get_tree"], env=env, capture_output=True, text=True, check=False)
+            walk = lambda n: (n.get("pid") == app.pid and bool(n.get("visible"))) or any(walk(c) for c in n.get("nodes", []) + n.get("floating_nodes", []))
+            return out.returncode == 0 and walk(json.loads(out.stdout))
+
+        wait_until("baro-gui window", win_visible, float(args.timeout_s))
+        for step in args.steps or []:
+            kind, val = step.split(":", 1) if ":" in step else fail(f"invalid gui step {step!r}")
+            if kind == "a11y":
+                parts = val.split(":", 1)
+                name, extra = parts[0], (expand_args(shlex.split(parts[1]), state) if len(parts) == 2 else [])
+                res = subprocess.run(["/usr/bin/python3", str(REPO_ROOT / "test/e2e/wayland_accessibility.py"), str(app.pid), *extra], env=env, capture_output=True, text=True, check=False, timeout=12)
+                if res.returncode != 0:
+                    failures.append(f"a11y:{name} failed: {res.stderr.strip()}"); break
+                last_a11y = res.stdout
+                dest = evidence_dest(run_dir, f"gui/{name}.a11y.txt"); dest.write_text(last_a11y, encoding="utf-8"); artifacts.append(str(dest))
+            elif kind in ("a11y-assert", "a11y-not"):
+                if (kind == "a11y-assert" and val not in last_a11y) or (kind == "a11y-not" and val in last_a11y):
+                    failures.append(f"AT-SPI check {step!r} failed")
+            elif kind == "screenshot":
+                dest = evidence_dest(run_dir, val)
+                res = subprocess.run(["grim", str(dest)], env=env, capture_output=True, text=True, check=False, timeout=10)
+                if res.returncode != 0 or not dest.is_file() or dest.stat().st_size < 1024 or not dest.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                    failures.append(f"screenshot {val} failed: {res.stderr.strip()}"); break
+                artifacts.append(str(dest))
+            elif kind in ("key", "type"):
+                wcmd = (["wtype", "-M", "ctrl", "-k", val.split("+", 1)[1], "-m", "ctrl"] if val.startswith("ctrl+") else ["wtype", "-k", val]) if kind == "key" else ["wtype", val]
+                if (res := subprocess.run(wcmd, env=env, capture_output=True, text=True, check=False, timeout=5)).returncode != 0:
+                    failures.append(f"wtype {step!r} failed: {res.stderr.strip()}"); break
+            else:
+                fail(f"unknown gui step kind: {kind!r}")
+        if not failures:
+            wait_until("baro-gui clean exit", lambda: app.poll() is not None, 8.0)
+            app_exit = app.returncode
+            if app_exit != 0:
+                failures.append(f"expected baro-gui exit 0, got {app_exit}")
+            if (app_log := tail_file(wl_dir / "app.log")).strip():
+                failures.append(f"unexpected baro-gui stderr output: {app_log[:300]}")
+    except Exception as exc:
+        failures.append(str(exc))
+    finally:
+        stop_gui()
+        signal.signal(signal.SIGINT, prev_int); signal.signal(signal.SIGTERM, prev_term)
+
+    rec = {"ok": not failures, "command": ["baro-gui", *gui_args], "exit_code": app_exit, "artifacts": artifacts, "steps": args.steps or [], "failures": failures}
+    finalize_run(run_dir, args.evidence, rec, failures)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="verify-baro", description="Launch, check, drive, capture evidence from, and tear down Baro locally.")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, hlp, fn, opts in [
+        ("launch", "Start isolated demo barod peer and initialize run directory", cmd_launch, [("--run-dir", {"required": True}), ("--profile", {"choices": ("debug", "release"), "default": "debug"}), ("--daemon-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 30})]),
+        ("doctor", "Read-only build freshness, daemon liveness, and port-ownership check", cmd_doctor, [("--run-dir", {"required": True})]),
+        ("cleanup", "Stop run processes and remove scratch, preserving evidence", cmd_cleanup, [("--run-dir", {"required": True})]),
+        ("cli", "Run built baro CLI in isolated run env with assertions & evidence", cmd_cli, [("--run-dir", {"required": True}), ("--expect-exit", {"type": int, "default": 0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-text", {"action": "append"}), ("--assert-not-text", {"action": "append"}), ("--assert-stderr", {"action": "append"}), ("--assert-bytes-match", {}), ("--assert-file-mode", {"action": "append"}), ("--save-stdout", {}), ("--evidence", {}), ("baro_args", {"nargs": argparse.REMAINDER})]),
+        ("tui", "Run interactive baro TUI in isolated tmux PTY with steps & evidence", cmd_tui, [("--run-dir", {"required": True}), ("--cols", {"type": int, "default": 110}), ("--rows", {"type": int, "default": 32}), ("--timeout-s", {"type": int, "default": 12}), ("--expect-exit", {"type": int, "default": 0}), ("--step", {"dest": "steps", "action": "append"}), ("--assert-no-box-corners", {"action": "store_true"}), ("--evidence", {}), ("baro_args", {"nargs": argparse.REMAINDER})]),
+        ("gui", "Run baro-gui in isolated headless Wayland + AT-SPI session", cmd_gui, [("--run-dir", {"required": True}), ("--timeout-s", {"type": int, "default": 20}), ("--step", {"dest": "steps", "action": "append"}), ("--evidence", {}), ("gui_args", {"nargs": argparse.REMAINDER})]),
+    ]:
+        sp = sub.add_parser(name, help=hlp)
+        for flag, kw in opts:
+            sp.add_argument(flag, **kw)
+        sp.set_defaults(func=fn)
+    return p
+
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
+    args.func(args)
