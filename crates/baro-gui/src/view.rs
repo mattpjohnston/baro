@@ -3775,12 +3775,15 @@ const NET_RX_TX_REMS: f32 = 5.5;
 const NET_DROPS_REMS: f32 = 6.25;
 const NET_ERRORS_REMS: f32 = 6.75;
 const NET_COMPACT_EVENT_REMS: f32 = 3.75;
+const NET_TIGHT_EVENT_REMS: f32 = 2.75;
 const NET_GAP_REMS: f32 = 0.5;
 const NET_ALL_FOUR_REMS: f32 =
     NET_RX_TX_REMS * 2.0 + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 3.0;
 const NET_RX_EVENTS_REMS: f32 =
     NET_RX_TX_REMS + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 2.0;
 const NET_EVENTS_ONLY_REMS: f32 = NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS;
+const NET_COMPACT_EVENTS_REMS: f32 = NET_COMPACT_EVENT_REMS * 2.0 + NET_GAP_REMS;
+const NET_TIGHT_EVENTS_REMS: f32 = NET_TIGHT_EVENT_REMS * 2.0 + NET_GAP_REMS;
 
 fn subsystem_context_budget_rems(
     base_workspace_w: f32,
@@ -3809,18 +3812,31 @@ fn network_context_slot(
     field: &str,
     budget_rems: f32,
 ) -> Option<(gpui::Rems, String)> {
+    let tight_w = if budget_rems >= NET_TIGHT_EVENTS_REMS {
+        NET_TIGHT_EVENT_REMS
+    } else {
+        ((budget_rems - NET_GAP_REMS) * 0.5).max(0.0)
+    };
     match field_idx {
         0 if budget_rems >= NET_RX_EVENTS_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
         1 if budget_rems >= NET_ALL_FOUR_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
         2 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_DROPS_REMS), field.to_owned())),
-        2 => {
+        2 if budget_rems >= NET_COMPACT_EVENTS_REMS => {
             let count = field.split_whitespace().next().unwrap_or("0");
             Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}d/s")))
         }
+        2 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(tight_w), format!("{count}d")))
+        }
         3 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_ERRORS_REMS), field.to_owned())),
-        3 => {
+        3 if budget_rems >= NET_COMPACT_EVENTS_REMS => {
             let count = field.split_whitespace().next().unwrap_or("0");
             Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}e/s")))
+        }
+        3 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(tight_w), format!("{count}e")))
         }
         _ => None,
     }

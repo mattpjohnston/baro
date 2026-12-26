@@ -2422,10 +2422,12 @@ fn render_empty_inspector(
     palette: &ThemePalette,
 ) {
     let rows = state.display_workloads();
-    let action_hint = if rows.is_empty() {
-        " Enter to close."
+    let action_hint = if state.input_mode == InputMode::Filtering {
+        None
+    } else if rows.is_empty() {
+        Some(" Enter to close.")
     } else {
-        " j/k to select, Enter to close."
+        Some(" j/k to select, Enter to close.")
     };
     match classify_selection_absence(state, &rows) {
         SelectionAbsence::HiddenByLens => {
@@ -2456,7 +2458,7 @@ fn render_empty_inspector(
             } else {
                 " Not kept in partial sample."
             };
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(Span::styled(
                     truncate(" Inspector: Partial sample", max_cols),
                     Style::default()
@@ -2467,15 +2469,17 @@ fn render_empty_inspector(
                     truncate(detail_line, max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
-                Line::from(Span::styled(
-                    truncate(action_hint, max_cols),
-                    Style::default().fg(palette.text_secondary),
-                )),
             ];
+            if let Some(hint) = action_hint {
+                lines.push(Line::from(Span::styled(
+                    truncate(hint, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
             frame.render_widget(Paragraph::new(lines), area);
         }
         SelectionAbsence::AbsentFromSample => {
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(Span::styled(
                     truncate(" Inspector: Workload unavailable", max_cols),
                     Style::default()
@@ -2486,11 +2490,13 @@ fn render_empty_inspector(
                     truncate(" Workload absent in this sample.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
-                Line::from(Span::styled(
-                    truncate(action_hint, max_cols),
-                    Style::default().fg(palette.text_secondary),
-                )),
             ];
+            if let Some(hint) = action_hint {
+                lines.push(Line::from(Span::styled(
+                    truncate(hint, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
             frame.render_widget(Paragraph::new(lines), area);
         }
         SelectionAbsence::Present | SelectionAbsence::FilteredOut => {

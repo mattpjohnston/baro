@@ -741,6 +741,22 @@ fn active_text_filter_does_not_mask_disappeared_workload_as_filter_mismatch() ->
         .ok_or("70-col hdr")?;
     assert!(hdr_70.contains("Workload (absent)"), "{hdr_70:?}");
 
+    // While `InputMode::Filtering` is active, Enter confirms the filter and j/k types characters,
+    // so neither `j/k to select` nor `Enter to close` may appear in the empty inspector.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('/'))),
+        LoopAction::Redraw
+    );
+    let filtering_absent = render_to_string(&state, 116, 32);
+    assert!(
+        filtering_absent.contains("Inspector: Workload unavailable")
+            && filtering_absent.contains("Workload absent in this sample.")
+            && !filtering_absent.contains("j/k to select")
+            && !filtering_absent.contains("Enter to close"),
+        "misleading inspector action hint rendered during InputMode::Filtering:\n{filtering_absent}"
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
+
     // When PID 2002 returns and a non-matching text filter hides it, report filter mismatch.
     state.push_snapshot(base_snapshot(220_000)?);
     state.filter_text = String::from("no-such-workload");
@@ -797,6 +813,20 @@ fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> Te
             && !compact_82x18.contains("absent in"),
         "82x18 compact inspector clipped partial-history explanation:\n{compact_82x18}"
     );
+    // While filtering with non-empty visible rows, omit the `j/k` and `Enter to close` hint.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('/'))),
+        LoopAction::Redraw
+    );
+    let filtering_partial = render_to_string(&state, 116, 32);
+    assert!(
+        filtering_partial.contains("Inspector: Partial sample")
+            && filtering_partial.contains("Not kept in compacted sample.")
+            && !filtering_partial.contains("j/k to select")
+            && !filtering_partial.contains("Enter to close"),
+        "misleading partial inspector hint rendered while filtering:\n{filtering_partial}"
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
     state.inspector_open = false;
     let wide_closed = render_to_string(&state, 116, 32);
     assert!(

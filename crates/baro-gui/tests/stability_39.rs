@@ -1284,28 +1284,34 @@ fn network_errors_remain_visible_on_single_line_at_900px_gui_width() -> TestResu
     Ok(())
 }
 
-fn verify_compact_network_slots_mounted(
+struct CompactNetCase<'a> {
     viewport: Size<Pixels>,
     zoom_steps: u8,
     expected_budget_rems: f32,
+    expected_slot_rems: f32,
+    label: &'a str,
+}
+
+fn verify_compact_network_slots_mounted(
+    spec: &CompactNetCase<'_>,
     frames: &[SystemSnapshot],
     cases: &[(u64, u64, &str, &str)],
-    label: &str,
 ) -> TestResult {
     let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
     state.push_local_snapshot(frames.first().ok_or("f0")?.clone());
-    let (view, mut vcx) = mount_gui(state, viewport).map_err(|err| format!("{err:?}"))?;
+    let (view, mut vcx) = mount_gui(state, spec.viewport).map_err(|err| format!("{err:?}"))?;
 
-    for _ in 0..zoom_steps {
+    for _ in 0..spec.zoom_steps {
         vcx.simulate_keystrokes("ctrl-=");
     }
     vcx.refresh().map_err(|err| format!("{err:?}"))?;
     vcx.run_until_parked();
-    let expected_rem_px = 16.0 * (1.0 + f32::from(zoom_steps) * 0.125);
+    let expected_rem_px = 16.0 * (1.0 + f32::from(spec.zoom_steps) * 0.125);
     let actual_rem = vcx.update(|window, _| window.rem_size() / px(1.0));
     assert!(
         (actual_rem - expected_rem_px).abs() < 0.01,
-        "{label}: expected rem_size {expected_rem_px}px, got {actual_rem}px"
+        "{}: expected rem_size {expected_rem_px}px, got {actual_rem}px",
+        spec.label
     );
 
     assert!(vcx.debug_bounds("baro-net-ctx-0").is_none());
@@ -1315,15 +1321,24 @@ fn verify_compact_network_slots_mounted(
     let row_bounds = before.first().ok_or("row")?.1;
     let drops_bounds = before.get(1).ok_or("drops")?.1;
     let errs_bounds = before.get(2).ok_or("errs")?.1;
+    let expected_slot_px = spec.expected_slot_rems * actual_rem;
+    assert!(
+        (drops_bounds.size.width / px(1.0) - expected_slot_px).abs() < 0.5
+            && (errs_bounds.size.width / px(1.0) - expected_slot_px).abs() < 0.5,
+        "{}: expected slot width {expected_slot_px}px, got drops={drops_bounds:?} errs={errs_bounds:?}",
+        spec.label
+    );
     assert_eq!(drops_bounds.origin.y, errs_bounds.origin.y);
     assert!(
         drops_bounds.origin.x + drops_bounds.size.width < errs_bounds.origin.x,
-        "{label}: drops slot overlapped errors slot: {drops_bounds:?} vs {errs_bounds:?}"
+        "{}: drops slot overlapped errors slot: {drops_bounds:?} vs {errs_bounds:?}",
+        spec.label
     );
     assert!(
         errs_bounds.origin.x + errs_bounds.size.width
             <= row_bounds.origin.x + row_bounds.size.width,
-        "{label}: errors slot clipped past row edge: {errs_bounds:?} vs {row_bounds:?}"
+        "{}: errors slot clipped past row edge: {errs_bounds:?} vs {row_bounds:?}",
+        spec.label
     );
 
     for (step, (sample, &(_, _, exp_drops, exp_errs))) in
@@ -1334,7 +1349,7 @@ fn verify_compact_network_slots_mounted(
         }
         assert!(vcx.debug_bounds("baro-net-ctx-0").is_none());
         assert!(vcx.debug_bounds("baro-net-ctx-1").is_none());
-        assert_bounds_unchanged(&mut vcx, &before, &format!("{label} step {step}"))?;
+        assert_bounds_unchanged(&mut vcx, &before, &format!("{} step {step}", spec.label))?;
         vcx.read_entity(&view, |v, _| -> TestResult {
             let active = v.state.active_view();
             let rows = build_subsystem_rows(
@@ -1346,9 +1361,10 @@ fn verify_compact_network_slots_mounted(
                 .find(|r| r.metric == Metric::Network)
                 .ok_or("net row")?;
             assert_eq!(
-                network_context_slots_for_budget(net_row, expected_budget_rems),
+                network_context_slots_for_budget(net_row, spec.expected_budget_rems),
                 vec![(2, String::from(exp_drops)), (3, String::from(exp_errs))],
-                "{label}: narrow GUI slot identity flipped at step {step}"
+                "{}: narrow GUI slot identity flipped at step {step}",
+                spec.label
             );
             Ok(())
         })?;
@@ -1359,7 +1375,7 @@ fn verify_compact_network_slots_mounted(
 
 #[test]
 fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() -> TestResult {
-    let cases: [(u64, u64, &str, &str); 6] = [
+    let compact_cases: [(u64, u64, &str, &str); 6] = [
         (0, 0, "0d/s", "0e/s"),
         (8, 0, "8d/s", "0e/s"),
         (8, 2, "8d/s", "2e/s"),
@@ -1367,8 +1383,16 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
         (10_000, 2, "10kd/s", "2e/s"),
         (0, 0, "0d/s", "0e/s"),
     ];
-    let mut frames = Vec::with_capacity(cases.len());
-    for (idx, &(drops, errs, _, _)) in cases.iter().enumerate() {
+    let tight_cases: [(u64, u64, &str, &str); 6] = [
+        (0, 0, "0d", "0e"),
+        (8, 0, "8d", "0e"),
+        (8, 2, "8d", "2e"),
+        (0, 2, "0d", "2e"),
+        (10_000, 2, "10kd", "2e"),
+        (0, 0, "0d", "0e"),
+    ];
+    let mut frames = Vec::with_capacity(compact_cases.len());
+    for (idx, &(drops, errs, _, _)) in compact_cases.iter().enumerate() {
         let mut f =
             fixture_snapshot(460_000 + u64::try_from(idx).map_err(|e| e.to_string())? * 1_000)?;
         f.network.recv_bytes_per_sec = 90 * 1_048_576;
@@ -1378,23 +1402,44 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
         frames.push(f);
     }
 
-    // 560px at 1x scaling (`13.0rem < 13.5rem`) AND 800px at real 2.0x text scaling (`8.25rem`,
-    // `rem_size = 32px`) both keep compact drops and errors side-by-side on line 1 within bounds.
+    // 560px@1x (`13.0rem`), 900px@2x (`11.375rem` — catches rem-vs-px overestimate of 13.625rem),
+    // and 800px@2x (`8.25rem`) select compact `3.75rem` slots (`d/s`, `e/s`); 768px@2x (`7.25rem`)
+    // selects tight `2.75rem` slots (`d`, `e`), keeping both counters on line 1 within row bounds.
+    for spec in [
+        CompactNetCase {
+            viewport: size(px(560.0), px(700.0)),
+            zoom_steps: 0,
+            expected_budget_rems: 13.0,
+            expected_slot_rems: 3.75,
+            label: "560px@1x",
+        },
+        CompactNetCase {
+            viewport: size(px(900.0), px(700.0)),
+            zoom_steps: 8,
+            expected_budget_rems: 11.375,
+            expected_slot_rems: 3.75,
+            label: "900px@2x",
+        },
+        CompactNetCase {
+            viewport: size(px(800.0), px(700.0)),
+            zoom_steps: 8,
+            expected_budget_rems: 8.25,
+            expected_slot_rems: 3.75,
+            label: "800px@2x",
+        },
+    ] {
+        verify_compact_network_slots_mounted(&spec, &frames, &compact_cases)?;
+    }
     verify_compact_network_slots_mounted(
-        size(px(560.0), px(700.0)),
-        0,
-        13.0,
+        &CompactNetCase {
+            viewport: size(px(768.0), px(700.0)),
+            zoom_steps: 8,
+            expected_budget_rems: 7.25,
+            expected_slot_rems: 2.75,
+            label: "768px@2x",
+        },
         &frames,
-        &cases,
-        "560px@1x",
-    )?;
-    verify_compact_network_slots_mounted(
-        size(px(800.0), px(700.0)),
-        8,
-        8.25,
-        &frames,
-        &cases,
-        "800px@2x",
+        &tight_cases,
     )?;
     Ok(())
 }
