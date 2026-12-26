@@ -1,0 +1,65 @@
+name: Hygiene Weekly
+
+on:
+  schedule:
+    - cron: "45 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          key: hygiene-weekly
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
+      - name: Weekly Rust supply-chain audit
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          cargo deny --all-features check 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Weekly unused Rust dependency check
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          cargo machete 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Repeat Rust workspace tests
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          for run in 1 2 3; do
+            echo "=== cargo test ${run} ===" | tee -a hygiene-report/summary.txt
+            cargo test --workspace --locked 2>&1 | tee -a hygiene-report/summary.txt
+          done
+      - name: Upload hygiene summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: baro-hygiene-weekly
+          path: hygiene-report/
+          retention-days: 7

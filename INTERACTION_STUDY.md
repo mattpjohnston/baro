@@ -24,7 +24,7 @@ These are historical proposals from the original design study. The command examp
 
 ## Desktop design study · December 2026
 
-The [approved prototype](desktop-study.html) draws on seven macOS workspace and settings references and the Alpha 1 Baro desktop. See the [desktop specification](DESIGN.md#a-desktop-gui-gpui-native-window) for the agreed direction. Settings search, glass, exact timings and custom shaders remain ideas to evaluate. The screenshots show controls and previews, so the timings below are Baro experiments.
+The [approved prototype](desktop-study.html) draws on seven macOS workspace and settings references and the Alpha 1 Baro desktop. See the [desktop specification](docs/DESIGN.md#a-desktop-gui-gpui-native-window) for the agreed direction. Settings search, glass, exact timings and custom shaders remain ideas to evaluate. The screenshots show controls and previews, so the timings below are Baro experiments.
 
 ### Let the work fill the window
 

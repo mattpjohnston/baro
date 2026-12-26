@@ -14,9 +14,9 @@ Follow the [technology and target policy](PLAN.md#technology-choices-and-release
 
 ## Visual & UX Discipline
 
-- Keep live controls, reading columns and interaction targets stable through updates and recovery. Exercise the [visual stability checks](DESIGN.md#visual-stability) when changing a live surface.
+- Keep live controls, reading columns and interaction targets stable through updates and recovery. Exercise the [visual stability checks](docs/DESIGN.md#visual-stability) when changing a live surface.
 
-- Follow [DESIGN.md](DESIGN.md): calm Tufte/Few baseline, hairline `─` dividers, zero nested borders (`Block::bordered()`), and sentence-case labels everywhere (no ALL-CAPS eyebrows).
+- Follow [docs/DESIGN.md](docs/DESIGN.md): calm Tufte/Few baseline, hairline `─` dividers, zero nested borders (`Block::bordered()`), and sentence-case labels everywhere (no ALL-CAPS eyebrows).
 - Reserve amber/coral semantic color strictly for genuine saturation, stalls, throttling, or errors—healthy baselines stay quiet.
 - Keep `baro` crisp down to narrow split panes (`< 70 cols`) without wrapping or truncated panics.
 
@@ -26,3 +26,5 @@ Follow the [technology and target policy](PLAN.md#technology-choices-and-release
 - Turn recurring bugs or regressions into types, lints, `scripts/check-arch` rules, or property/contract tests first rather than adding more prose here.
 - Production code must never panic (`unwrap`, `expect`, `panic!`, `todo!`, `dbg!`). Keep invalid states unrepresentable using validated newtypes in `baro-core`.
 - Any `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `cfg_attr` suppression inside `crates/**/*.rs` requires an adjacent `// REASON(YYYY-MM-DD): <why>` comment; `scripts/check-arch` rejects undated suppressions.
+
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, visual bar, and threat model.

@@ -1,6 +1,6 @@
 # Baro Design Specification
 
-This document describes the intended product and interaction design. [PLAN.md](PLAN.md) tracks implementation status, verification and open gaps.
+This document describes the intended product and interaction design. [PLAN.md](../PLAN.md) tracks implementation status, verification and open gaps.
 
 ## 1. Product thesis
 
@@ -8,7 +8,7 @@ Baro helps people and software agents investigate a slowdown, identify which wor
 
 ### Three first-class interfaces
 
-Design every shared task around the result a person wants. Someone who opens the desktop app can configure Baro without a shell. Someone working over SSH can complete the same task entirely inside the TUI. A script can perform it without a display, interactive prompt or terminal. These are design requirements. [The release plan](PLAN.md#3-release-roadmap) identifies the gaps.
+Design every shared task around the result a person wants. Someone who opens the desktop app can configure Baro without a shell. Someone working over SSH can complete the same task entirely inside the TUI. A script can perform it without a display, interactive prompt or terminal. These are design requirements. [The release plan](../PLAN.md#3-release-roadmap) identifies the gaps.
 
 | Task | Desktop GUI | Interactive TUI | Scriptable CLI |
 | --- | --- | --- | --- |
@@ -90,7 +90,7 @@ A good remote experience keeps peer history and health visible without opening a
 3. **Ambient health.** Keep peer status, latency and available power readings visible in the sidebar. Use subdued status colors and draw attention when a peer encounters pressure or stalls.
 4. **Reconnect backfill.** After sleep or disconnection, request frames still retained by the daemon. Expose gaps when history is unavailable or has expired instead of filling them with invented readings.
 5. **Offline degradation.** Show disconnected peers with their cached history and clear connection status. Inspection remains available for retained snapshots. Preserve unsaved drafts for review after reconnect. Never submit them automatically.
-6. **Remote administration.** In [Alpha 2](PLAN.md#remote-daemon-administration), distinguish a saved connection on this device from recording settings on the verified target. Show the machine, access level, persistent or session-only status and supported actions. Let the owner grant and revoke access in every interface. Keep read-only monitoring useful when administration is unavailable.
+6. **Remote administration.** In [Alpha 2](../PLAN.md#remote-daemon-administration), distinguish a saved connection on this device from recording settings on the verified target. Show the machine, access level, persistent or session-only status and supported actions. Let the owner grant and revoke access in every interface. Keep read-only monitoring useful when administration is unavailable.
 7. **Confirmation and recovery.** Keep the verified machine visible through review, confirmation and completion. Show any history impact. After a lost reply or restart, check the same daemon’s status before offering another attempt. A host switch must never redirect a pending action. Beta adds installation and update recovery for remote services. Process controls need a separate grant and a fresh check of the selected process in 1.0.
 
 ### Fleet overview and alerts
@@ -145,7 +145,7 @@ A lens controls presentation. Saved alerts follow the host even when the relevan
 
 ### Typography
 
-Keep desktop controls, workload names and explanations in the platform’s system sans. Use sentence case. The desktop embeds [Paper Mono](crates/baro-gui/fonts/PaperMono/OFL.txt) Regular for readings and timestamps and Medium for primary values. Packages include the licence in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
+Keep desktop controls, workload names and explanations in the platform’s system sans. Use sentence case. The desktop embeds [Paper Mono](../crates/baro-gui/fonts/PaperMono/OFL.txt) Regular for readings and timestamps and Medium for primary values. Packages include the licence in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
 
 Right-align readings and reserve space for signs, units and missing values. Check the widest readings at actual row height in both densities and at native display scales. Changing a value must leave its label, neighboring controls and the selected row in place.
 
@@ -170,9 +170,9 @@ Keep Healthy quiet. A Notice records an observation such as an isolated packet d
 
 **Resource rows.** Show the reading at the selected time, utilization gauge and available context. Label waiting, errors and measured power separately. Keep network rates in bytes per second without an invented capacity. Remove the miniature history wherever the full trace is present. Move detailed evidence into inspection as space runs out.
 
-**Comparison.** Drag in the GUI or pause with Space and step with `[` and `]` in the TUI. Move the cursor, rows, workloads and inspector together. Automatic comparison selects a representative recorded moment from the latest unconstrained period. Show duration and count, disclose short history, and preserve manual pins exactly. Show gaps and incomplete membership. A comparison cannot prove causality. [Replay the same pair in the CLI](README.md#investigate-a-stall).
+**Comparison.** Drag in the GUI or pause with Space and step with `[` and `]` in the TUI. Move the cursor, rows, workloads and inspector together. Automatic comparison selects a representative recorded moment from the latest unconstrained period. Show duration and count, disclose short history, and preserve manual pins exactly. Show gaps and incomplete membership. A comparison cannot prove causality. [Replay the same pair in the CLI](../README.md#investigate-a-stall).
 
-**Handoff (planned).** Give the reader one next action after a comparison. They can inspect the workload or preview exactly what another person will receive. A reopened [report](PLAN.md#portable-evidence-and-offline-replay) should show the same comparison, its source and any omitted evidence. Label it offline and keep live controls out of view.
+**Handoff.** Give the reader one next action after a comparison. They can inspect the workload or preview exactly what another person will receive. A reopened [report](../PLAN.md#portable-evidence-and-offline-replay) should show the same comparison, its source and any omitted evidence. Label it offline and keep live controls out of view.
 
 ### Visual stability
 
@@ -188,7 +188,7 @@ Exercise Healthy, Notice, Pressured, Stalled and recovery, changing digit widths
 
 Use names such as **Codex · Baro** or **Antigravity · Latis** where the project is identifiable. Reserve **QEMU · Windows verification** for an explicitly labelled workload. Preserve the useful end of ambiguous paths. Keep raw identity available and keep duplicate names distinct. A display name never grants control.
 
-Keep standalone services, games and scheduled jobs in the same workload list as interactive builds. A missing [session link](ARCHITECTURE.md#session-associations) needs no warning or placeholder row. In the inspector, distinguish confirmed absence from unknown attribution and label supported links as declared, inherited or inferred. Show delegated workers there and task markers on the timeline. Keep reported task status distinct from observed resource use. An optional integration may offer a shortcut only when it can verify the exact live target. Make redaction previews and offline replay part of sharing an incident. Keep assistant features optional and leave the default workspace free of persistent chat or agent-specific navigation.
+Keep standalone services, games and scheduled jobs in the same workload list as interactive builds. A missing [session link](../ARCHITECTURE.md#session-associations) needs no warning or placeholder row. In the inspector, distinguish confirmed absence from unknown attribution and label supported links as declared, inherited or inferred. Show delegated workers there and task markers on the timeline. Keep reported task status distinct from observed resource use. An optional integration may offer a shortcut only when it can verify the exact live target. Make redaction previews and offline replay part of sharing an incident. Keep assistant features optional and leave the default workspace free of persistent chat or agent-specific navigation.
 
 ---
 
@@ -196,7 +196,7 @@ Keep standalone services, games and scheduled jobs in the same workload list as 
 
 ### A. Desktop GUI (GPUI native window)
 
-The [approved desktop study](desktop-study.html) is the visual reference for the native app. Open it locally, drag across a trace, then open Settings and try Motion, Interface and Lenses. The study uses sample data and resets on reload. [The lens guide](LENSES.md) defines the full set of metrics, presets and editing rules.
+The [approved desktop study](../desktop-study.html) is the visual reference for the native app. Open it locally, drag across a trace, then open Settings and try Motion, Interface and Lenses. The study uses sample data and resets on reload. [The lens guide](../LENSES.md) defines the full set of metrics, presets and editing rules.
 
 **Native workspace target.** The current app uses in-window panels. In the next layout, keep the primary workload and a single investigation action visible without scrolling at both 900 × 510 and 1120 × 510. Give the timeline, selected readings and workloads the available space before secondary detail. Show the comparison alongside the trace and keep the selected sample visible. Switching hosts and returning should restore the cursor, pin, workload, scroll position and keyboard focus. Quick-Glance should open that same host and moment or explain what is missing.
 
@@ -206,7 +206,7 @@ The [approved desktop study](desktop-study.html) is the visual reference for the
 
 **Settings target.** Use a separate, searchable native window so the monitor stays visible. Group controls by task, align values and separate related rows with hairlines. Keep saved hosts and connection details here. Preview appearance choices with the same trace, workload and reading. Let people change density, show or hide lenses and try motion without altering the daemon. Recording changes retain the explicit target, save and restart steps described [above](#three-first-class-interfaces).
 
-**Motion.** The vertical cursor and numeric values snap to the selected sample. Wake fades in the direction the cursor came from. Ripple marks the selected point with a ring. Provide an interactive preview with Snappy, Natural and Off. Honour system reduced motion, stop effects when hidden or settled and keep every reading available with motion off. The [study notes](INTERACTION_STUDY.md#desktop-design-study--december-2026) describe timing experiments and when to consider shaders.
+**Motion.** The vertical cursor and numeric values snap to the selected sample. Wake fades in the direction the cursor came from. Ripple marks the selected point with a ring. Provide an interactive preview with Snappy, Natural and Off. Honour system reduced motion, stop effects when hidden or settled and keep every reading available with motion off. The [study notes](../INTERACTION_STUDY.md#desktop-design-study--december-2026) describe timing experiments and when to consider shaders.
 
 **Investigating a stall.** Start with the active host, the later sample and a representative reading from the preceding unconstrained period. Show both times and the elapsed interval, the health change, the resource deltas and then the largest workload changes. Pinning an earlier moment replaces automatic baseline selection. Preserve gaps and incomplete-process warnings. If a pin expires, say so and let the person pick another. Never claim a workload caused a stall solely from two samples.
 
@@ -230,7 +230,7 @@ Keep the host and verdict above the history, with one reserved line for evidence
 
 ## 7. Default, Auto and custom workload lenses
 
-Baro is a general-purpose monitor with optional workload-specific views. The outer frame, navigation and calm typography remain consistent while each lens selects its own emphasis. Lens definitions are shared between the terminal and desktop UI. See [LENSES.md](LENSES.md) for configuration and management.
+Baro is a general-purpose monitor with optional workload-specific views. The outer frame, navigation and calm typography remain consistent while each lens selects its own emphasis. Lens definitions are shared between the terminal and desktop UI. See [LENSES.md](../LENSES.md) for configuration and management.
 
 ### Default
 

@@ -4,7 +4,7 @@
 
 Use digits `1` through `9` in either client. The visible order determines the shortcuts. In the terminal, press `v` to open the picker or `V` to cycle. On the desktop, use the sidebar or search the command palette with Ctrl+K or Cmd+K.
 
-Application and project names belong to the shared workload view. A coding session can appear in Default or any suitable custom lens. Development remains an optional preset. [Planned session and task details](DESIGN.md#sessions-and-tasks) follow the selected workload. Keep labels, selected time and targets stable when a new sample arrives.
+Application and project names belong to the shared workload view. A coding session can appear in Default or any suitable custom lens. Development remains an optional preset. [Planned session and task details](docs/DESIGN.md#sessions-and-tasks) follow the selected workload. Keep labels, selected time and targets stable when a new sample arrives.
 
 ## Editing lenses
 
