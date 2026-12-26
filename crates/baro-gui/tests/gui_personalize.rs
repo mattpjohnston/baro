@@ -11,7 +11,9 @@ use baro_gui::view::{
 };
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+fn open_view_with_size(
+    window_size: gpui::Size<gpui::Pixels>,
+) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
     let (slots, mut sims) = demo_multi_host_collectors();
     let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
     preseed_demo_multi(&mut state, &mut sims, 40);
@@ -21,7 +23,7 @@ fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
         last_tick: std::time::Instant::now(),
     };
     let mut cx = TestAppContext::single();
-    let window = cx.open_window(size(px(1280.0), px(1000.0)), |window, cx| {
+    let window = cx.open_window(window_size, |window, cx| {
         BaroGuiView::new(state, source, window, cx)
     });
     let view = window.root(&mut cx)?;
@@ -31,6 +33,10 @@ fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
     vcx.refresh()?;
     vcx.run_until_parked();
     Ok((view, vcx))
+}
+
+fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+    open_view_with_size(size(px(1280.0), px(1000.0)))
 }
 
 /// Clicks a rendered element; false when the selector is not on screen.
@@ -1209,6 +1215,247 @@ fn gui_cli_theme_override_persists_only_explicitly_edited_fields() -> gpui::Resu
     assert_eq!(after_poll.motion, MotionStyle::Off);
     assert_eq!(after_poll.appearance, AppearanceChoice::Dark);
     assert_eq!(after_poll.dark_theme, DarkTheme::Instrument);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_held_enter_across_conflict_epoch_change_never_overwrites_newer_baseline() -> gpui::Result<()>
+{
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-held-enter-{}-10", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Trigger Conflict(B1) at epoch 1 and open the modal via keyboard.
+    let b1 = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &b1).expect("save B1");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    let epoch_b1 = vcx.read_entity(&view, |v, _| v.preferences_conflict_epoch());
+
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    // Press Enter DOWN under epoch 1 without releasing yet.
+    vcx.simulate_keystrokes("enter");
+
+    // Before Enter is released, disk moves to B2 and Conflict(B2) renders under epoch 2!
+    let b2 = ClientPreferences {
+        glass: false,
+        terminal_colors: TerminalColors::Dark,
+        ..b1
+    };
+    save_client_preferences_at(&path, None, &b1, &b2).expect("save B2");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.save_over_client_preferences_conflict_for(b1, epoch_b1, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.saved_client_preferences()),
+        Some(b2)
+    );
+    assert_ne!(
+        vcx.read_entity(&view, |v, _| v.preferences_conflict_epoch()),
+        epoch_b1
+    );
+
+    // Releasing the Enter key that was pressed down under epoch 1 must NEVER overwrite B2!
+    vcx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter")?,
+    });
+    vcx.run_until_parked();
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        load_client_preferences_at(&path, None).expect("disk must stay B2"),
+        b2
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_quit_flush_reports_foreground_unreadable_file_edits_without_worker() -> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::save_client_preferences_at;
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-fg-flush-{}-11", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, "{broken").expect("write malformed");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Startup ReadError with NO unsaved edits flushes Clean (nothing lost on exit).
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v
+            .flush_preferences_blocking(Duration::from_secs(1))),
+        GuiPrefsFlushOutcome::Clean
+    );
+
+    // Editing while file is unreadable flags unsaved edits in foreground state without spawning
+    // a worker save; quit flush must report Failed instead of Clean!
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    let failed = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(1))
+    });
+    assert!(
+        matches!(failed, GuiPrefsFlushOutcome::Failed(_)),
+        "expected foreground ReadError with unsaved edits to flush Failed, got {failed:?}"
+    );
+    assert!(failed.warning_message().is_some());
+
+    // Repairing the file on disk while unsaved edits remain transitions foreground state to
+    // Conflict on poll; quit flush must report Conflict instead of Clean!
+    let valid = ClientPreferences::default();
+    std::fs::remove_file(&path).expect("remove malformed");
+    save_client_preferences_at(&path, None, &valid, &valid).expect("write valid");
+    assert!(vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)));
+    let conflict = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(1))
+    });
+    assert!(
+        matches!(conflict, GuiPrefsFlushOutcome::Conflict(_)),
+        "expected recovered foreground conflict to flush Conflict, got {conflict:?}"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
+-> gpui::Result<()> {
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-scroll-420-{}-12", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    // Reduced-height 420px window forces the preferences dialog to overflow and scroll vertically.
+    let (view, mut vcx) = open_view_with_size(size(px(1280.0), px(420.0)))?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &external).expect("external edit");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    let modal_bounds = vcx
+        .debug_bounds("baro-prefs-modal")
+        .expect("baro-prefs-modal bounds");
+    let initial_reset = vcx
+        .debug_bounds("prefs-reset-btn")
+        .expect("prefs-reset-btn bounds");
+    assert!(
+        initial_reset.bottom() > modal_bounds.bottom(),
+        "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
+    );
+
+    // Shift+Tab focuses `prefs-reset-btn` and must scroll it inside the visible modal viewport.
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let scrolled_reset = vcx
+        .debug_bounds("prefs-reset-btn")
+        .expect("prefs-reset-btn after shift-tab");
+    assert!(
+        scrolled_reset.top() >= modal_bounds.top()
+            && scrolled_reset.bottom() <= modal_bounds.bottom(),
+        "focused prefs-reset-btn must scroll into modal viewport: btn={scrolled_reset:?} modal={modal_bounds:?}"
+    );
+
+    // Shift+Tab twice more focuses `prefs-save-over-btn`, keeps it inside the viewport, and Enter saves.
+    vcx.simulate_keystrokes("shift-tab shift-tab");
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let scrolled_save = vcx
+        .debug_bounds("prefs-save-over-btn")
+        .expect("prefs-save-over-btn after shift-tab");
+    assert!(
+        scrolled_save.top() >= modal_bounds.top()
+            && scrolled_save.bottom() <= modal_bounds.bottom(),
+        "focused prefs-save-over-btn must scroll into modal viewport: btn={scrolled_save:?} modal={modal_bounds:?}"
+    );
+    activate_focused_key(&mut vcx, "enter")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        load_client_preferences_at(&path, None)
+            .expect("saved")
+            .appearance,
+        AppearanceChoice::Light
+    );
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

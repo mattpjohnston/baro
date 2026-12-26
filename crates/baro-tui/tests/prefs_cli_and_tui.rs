@@ -1357,6 +1357,79 @@ fn tui_escape_during_pending_save_preserves_submitted_draft_on_conflict_and_fail
     ));
 }
 
+#[test]
+fn tui_escape_with_deferred_external_b_then_save_failed_raises_conflict_and_preserves_draft() {
+    use baro_core::preferences::{AppearanceChoice, ClientPreferences, MotionStyle, WindowDensity};
+    use baro_tui::app::{AppState, InputMode, LoopAction};
+    use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
+    use baro_tui::theme::ThemeKind;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let initial = ClientPreferences::default();
+    let mut state = AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+
+    // Baseline A -> edit Appearance = Light -> Enter (Save pending against A).
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save { expected, .. }) if expected == initial
+    ));
+
+    // Deferred external update B arrives while Save is pending, then user presses Esc
+    // (promoting B to `self.saved`), and THEN SaveFailed arrives.
+    let external_b = ClientPreferences {
+        motion: MotionStyle::Off,
+        window_density: WindowDensity::Compact,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(external_b)));
+    assert_eq!(state.client_prefs.latest_external, Some(external_b));
+    assert_eq!(
+        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.client_prefs.saved, Some(external_b));
+
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveFailed(String::from("disk full")));
+    assert!(
+        state.client_prefs.conflict,
+        "SaveFailed after Esc promoted external B must surface conflict instead of plain retry"
+    );
+    assert_eq!(state.client_prefs.saved, Some(external_b));
+    assert_eq!(
+        state.client_prefs.draft.appearance,
+        AppearanceChoice::Light,
+        "submitted draft must be preserved after SaveFailed"
+    );
+    assert_eq!(
+        state.client_prefs.draft.window_density,
+        WindowDensity::Compact,
+        "independent GUI density from B must be preserved"
+    );
+    let banner_msg = state
+        .client_prefs
+        .banner
+        .as_ref()
+        .map_or("", |b| b.text.as_str());
+    assert!(
+        banner_msg.contains("Conflict") && banner_msg.contains("[g] reload"),
+        "expected conflict confirmation banner, got: {banner_msg}"
+    );
+    assert!(matches!(
+        state.client_prefs.unresolved_save_outcome(),
+        Some(PrefsFlushOutcome::Failed(_))
+    ));
+
+    // Reopening Settings keeps conflict active (does not silently clear or overwrite B).
+    state.open_client_preferences();
+    assert!(state.client_prefs.conflict);
+    assert!(state.take_client_prefs_command().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 // REASON(2026-12-25): Drives the real `baro` TUI and CLI binaries inside an isolated 58-column PTY to verify live cross-client visibility without relaunching.

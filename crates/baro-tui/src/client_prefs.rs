@@ -234,6 +234,7 @@ pub struct ClientPrefsEditor {
     pub draft: ClientPreferences,
     pub saved: Option<ClientPreferences>,
     submitted_draft: Option<ClientPreferences>,
+    submitted_baseline: Option<ClientPreferences>,
     unresolved_save: Option<PrefsFlushOutcome>,
     pub latest_external: Option<ClientPreferences>,
     pub load_error: Option<String>,
@@ -254,6 +255,7 @@ impl Default for ClientPrefsEditor {
             draft: defaults,
             saved: Some(defaults),
             submitted_draft: None,
+            submitted_baseline: None,
             unresolved_save: None,
             latest_external: None,
             load_error: None,
@@ -278,6 +280,7 @@ impl ClientPrefsEditor {
     pub fn seed_loaded(&mut self, result: Result<ClientPreferences, String>) {
         self.set_pending(None);
         self.submitted_draft = None;
+        self.submitted_baseline = None;
         self.unresolved_save = None;
         self.conflict = false;
         self.external_changed = false;
@@ -310,11 +313,13 @@ impl ClientPrefsEditor {
     }
 
     /// Discards unsaved changes and adopts the latest valid external preferences when available.
-    /// When a Save is currently in flight, `submitted_draft` stays preserved so a subsequent
-    /// `SaveConflict` or `SaveFailed` event restores the submitted draft cleanly.
+    /// When a Save is currently in flight, `submitted_draft` and `submitted_baseline` stay
+    /// preserved so a subsequent `SaveConflict` or `SaveFailed` event restores the submitted
+    /// draft and detects whether `cancel()` promoted a newer external baseline.
     pub fn cancel(&mut self) {
         if self.pending_op != Some(PendingClientPrefsOp::Save) {
             self.submitted_draft = None;
+            self.submitted_baseline = None;
         }
         self.conflict = false;
         self.external_changed = false;
@@ -420,6 +425,7 @@ impl ClientPrefsEditor {
                         }
                         if overwrite_draft {
                             self.submitted_draft = None;
+                            self.submitted_baseline = None;
                             self.unresolved_save = None;
                         }
                         self.adopt_clean(prefs);
@@ -436,6 +442,7 @@ impl ClientPrefsEditor {
             ClientPrefsEvent::Saved(saved) => {
                 self.set_pending(None);
                 self.submitted_draft = None;
+                self.submitted_baseline = None;
                 self.unresolved_save = None;
                 self.adopt_clean(saved);
                 self.banner = Some(SettingsBanner::info(
@@ -446,12 +453,7 @@ impl ClientPrefsEditor {
                 self.apply_save_conflict(&message, latest);
             }
             ClientPrefsEvent::SaveFailed(err) => {
-                self.set_pending(None);
-                if let Some(submitted) = self.submitted_draft.take() {
-                    self.draft = submitted;
-                }
-                self.unresolved_save = Some(PrefsFlushOutcome::Failed(err.clone()));
-                self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
+                self.apply_save_failed(&err);
             }
             ClientPrefsEvent::ExternalUpdated(Ok(latest)) => {
                 if self.saved == Some(latest)
@@ -483,6 +485,7 @@ impl ClientPrefsEditor {
     fn apply_save_conflict(&mut self, message: &str, latest: Result<ClientPreferences, String>) {
         self.set_pending(None);
         let preserved = self.submitted_draft.take().unwrap_or(self.draft);
+        self.submitted_baseline = None;
         self.conflict = true;
         self.external_changed = false;
         self.latest_external = None;
@@ -505,6 +508,34 @@ impl ClientPrefsEditor {
                 )));
             }
         }
+    }
+
+    fn apply_save_failed(&mut self, err: &str) {
+        self.set_pending(None);
+        let submitted_draft = self.submitted_draft.take();
+        let submitted_baseline = self.submitted_baseline.take();
+        if let Some(submitted) = submitted_draft {
+            if let (Some(baseline), Some(current_saved)) = (submitted_baseline, self.saved)
+                && current_saved != baseline
+            {
+                // Esc promoted deferred external B to `self.saved` while this Save (against A) was
+                // in flight, and the Save failed. Preserve the submitted shared + TUI edits over
+                // B's independent GUI density and surface an explicit conflict warning instead of
+                // letting a blind retry overwrite B's shared edits.
+                self.draft = current_saved.with_tui_fields_from(submitted);
+                self.conflict = true;
+                self.external_changed = false;
+                self.latest_external = None;
+                self.unresolved_save = Some(PrefsFlushOutcome::Failed(err.to_string()));
+                self.banner = Some(SettingsBanner::warning(format!(
+                    "Conflict after save failure ({err}): another client updated preferences.json. Draft kept; [Enter] save over latest or [g] reload."
+                )));
+                return;
+            }
+            self.draft = submitted;
+        }
+        self.unresolved_save = Some(PrefsFlushOutcome::Failed(err.to_string()));
+        self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
     }
 
     fn sync_pending_save_external(&mut self, latest: ClientPreferences) {
@@ -649,6 +680,7 @@ impl ClientPrefsEditor {
         }
         self.set_pending(Some(PendingClientPrefsOp::Save));
         self.submitted_draft = Some(updated);
+        self.submitted_baseline = Some(expected);
         self.banner = Some(SettingsBanner::info("Saving preferences.json…"));
         self.queued_command = Some(ClientPrefsCommand::Save { expected, updated });
     }

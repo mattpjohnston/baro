@@ -58,7 +58,7 @@ impl GuiPrefsFlushOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerOpKind {
     Poll,
-    Reload,
+    Reload(u64),
     Save,
 }
 
@@ -265,7 +265,7 @@ impl WorkerQueue {
     const fn has_pending_persistence(&self) -> bool {
         self.has_pending_save()
             || (self.pending_reload_delta.is_some()
-                && (matches!(self.executing, Some(WorkerOpKind::Reload))
+                && (matches!(self.executing, Some(WorkerOpKind::Reload(_)))
                     || matches!(self.next_task, Some(WorkerTask::Reload { .. }))))
     }
 
@@ -274,9 +274,18 @@ impl WorkerQueue {
     }
 }
 
+#[cfg(test)]
+struct TestReloadPause {
+    target_reload_id: u64,
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+}
+
 struct GuiPrefsShared {
     state: Mutex<WorkerQueue>,
     cv: Condvar,
+    #[cfg(test)]
+    reload_pause: Mutex<Option<TestReloadPause>>,
 }
 
 /// Owned handle to the dedicated background FIFO OS worker thread for GUI client preferences.
@@ -311,6 +320,8 @@ impl GuiPrefsWorker {
                 unresolved_save_outcome: None,
             }),
             cv: Condvar::new(),
+            #[cfg(test)]
+            reload_pause: Mutex::new(None),
         });
         let events = PrefsEventQueue::default();
         let bg_shared = Arc::clone(&shared);
@@ -408,7 +419,7 @@ impl GuiPrefsWorker {
         if q.is_stopping() || q.generation != generation {
             return;
         }
-        let reload_active = matches!(q.executing, Some(WorkerOpKind::Reload))
+        let reload_active = q.executing == Some(WorkerOpKind::Reload(delta.reload_id))
             || matches!(
                 &q.next_task,
                 Some(WorkerTask::Reload { reload_id, .. }) if *reload_id == delta.reload_id
@@ -583,7 +594,9 @@ fn run_worker_loop(shared: &GuiPrefsShared, events: &PrefsEventQueue) {
             };
             match &task {
                 WorkerTask::Poll { .. } => q.executing = Some(WorkerOpKind::Poll),
-                WorkerTask::Reload { .. } => q.executing = Some(WorkerOpKind::Reload),
+                WorkerTask::Reload { reload_id, .. } => {
+                    q.executing = Some(WorkerOpKind::Reload(*reload_id));
+                }
                 WorkerTask::Save(_) => q.executing = Some(WorkerOpKind::Save),
             }
             task
@@ -688,6 +701,23 @@ fn execute_reload(
     reload_id: u64,
     target: &ClientPreferencesTarget,
 ) {
+    #[cfg(test)]
+    {
+        let pause = shared.reload_pause.lock().ok().and_then(|mut slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.target_reload_id == reload_id)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(pause) = pause {
+            let _ = pause.entered_tx.send(());
+            let _ = pause.release_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
     let result = load_client_preferences_for(target).map_err(|err| err.to_string());
     let waker = {
         let Ok(mut q) = shared.state.lock() else {
@@ -698,10 +728,18 @@ fn execute_reload(
             shared.cv.notify_all();
             return;
         }
-        let matching_delta = q
+        // Only consume pending_reload_delta when it belongs to THIS reload_id so an executing
+        // Reload A never drops a dirty delta recorded for a newer queued Reload B.
+        let matching_delta = if q
             .pending_reload_delta
-            .take()
-            .filter(|delta| delta.reload_id == reload_id && delta.dirty_mask.any());
+            .as_ref()
+            .is_some_and(|delta| delta.reload_id == reload_id && delta.dirty_mask.any())
+        {
+            q.pending_reload_delta.take()
+        } else {
+            None
+        };
+        let newer_reload_queued = matches!(q.next_task, Some(WorkerTask::Reload { .. }));
         match &result {
             Ok(latest) => {
                 q.known_baseline = Some(*latest);
@@ -723,7 +761,7 @@ fn execute_reload(
                         delta,
                     });
                     enqueue_or_coalesce_save(&mut q, req);
-                } else {
+                } else if !newer_reload_queued {
                     q.unresolved_save_outcome = None;
                     q.last_completed_reload = Some(CompletedReload {
                         reload_id,
@@ -1015,6 +1053,77 @@ mod tests {
             vec![None, None],
             "follow-up edit coalesced over queued reset must clear stale reset confirmation notice"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_reload_preserves_newer_reloads_dirty_delta() -> io::Result<()> {
+        use baro_core::preferences::TerminalColors;
+        use barod::preferences::load_client_preferences_at;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-overlap-reload-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+        let initial = ClientPreferences::default();
+        let external = ClientPreferences {
+            motion: MotionStyle::Off,
+            terminal_colors: TerminalColors::Dark,
+            ..initial
+        };
+        save_client_preferences_at(&path, None, &initial, &external)?;
+        let target = ClientPreferencesTarget::canonical(path.clone(), None);
+
+        let (worker, _events) = GuiPrefsWorker::spawn(1, Some(initial))?;
+
+        // Pause Reload A (reload_id = 1) while Reload B (reload_id = 2) and B's dirty edit queue.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = worker.shared.reload_pause.lock() {
+            *slot = Some(TestReloadPause {
+                target_reload_id: 1,
+                entered_tx,
+                release_rx,
+            });
+        }
+        worker.submit_reload(1, 1, target.clone());
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "Reload A must be executing before queueing Reload B"
+        );
+
+        worker.submit_reload(1, 2, target);
+        let edited = Personalization {
+            appearance: AppearanceChoice::Light,
+            ..Personalization::default()
+        };
+        worker.record_reload_dirty(
+            1,
+            PendingReloadDelta {
+                reload_id: 2,
+                dirty_mask: PersonalizationMask::APPEARANCE,
+                prefs: edited,
+                cli_overrides: CliPreferenceOverrides::default(),
+                success_notice: None,
+            },
+        );
+
+        // Release Reload A: it must NOT consume Reload B's delta; Reload B must finish and persist
+        // Appearance = Light merged onto external (motion = Off, terminal_colors = Dark).
+        let _ = release_tx.send(());
+        assert_eq!(
+            worker.flush_blocking(Duration::from_secs(2)),
+            GuiPrefsFlushOutcome::Clean
+        );
+        let saved = load_client_preferences_at(&path, None)?;
+        assert_eq!(saved.appearance, AppearanceChoice::Light);
+        assert_eq!(saved.motion, MotionStyle::Off);
+        assert_eq!(saved.terminal_colors, TerminalColors::Dark);
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

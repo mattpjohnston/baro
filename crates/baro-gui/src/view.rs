@@ -244,9 +244,15 @@ struct PrefsUi {
     io_generation: u64,
     edit_epoch: u64,
     conflict_epoch: u64,
+    armed_conflict_key_epoch: Option<u64>,
     reload_seq: u64,
     pending_reload: Option<(u64, PersonalizationMask)>,
     explicit_save_in_flight: bool,
+    scroll: ScrollHandle,
+    focus_handles: std::collections::HashMap<SharedString, (u64, FocusHandle)>,
+    mounted_focus_keys: Vec<SharedString>,
+    next_focus_key: u64,
+    last_scrolled_focus: Rc<Cell<Option<u64>>>,
     worker: Option<GuiPrefsWorker>,
     event_queue: Option<PrefsEventQueue>,
     event_task: Option<Task<()>>,
@@ -268,9 +274,15 @@ impl Default for PrefsUi {
             io_generation: 0,
             edit_epoch: 0,
             conflict_epoch: 0,
+            armed_conflict_key_epoch: None,
             reload_seq: 0,
             pending_reload: None,
             explicit_save_in_flight: false,
+            scroll: ScrollHandle::new(),
+            focus_handles: std::collections::HashMap::new(),
+            mounted_focus_keys: Vec::new(),
+            next_focus_key: 1,
+            last_scrolled_focus: Rc::new(Cell::new(None)),
             worker: None,
             event_queue: None,
             event_task: None,
@@ -1426,9 +1438,7 @@ impl BaroGuiView {
         }
         if self.prefs_ui.open {
             if ks.key == "escape" {
-                self.focus_handle.focus(window, cx);
-                self.prefs_ui.open = false;
-                cx.notify();
+                self.close_preferences(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -1638,7 +1648,7 @@ impl BaroGuiView {
     fn render_workspace_shell(
         &mut self,
         pal: &GuiPalette,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let peers = self.state.peer_summaries();
@@ -1719,6 +1729,7 @@ impl BaroGuiView {
                 .children(overlay_inspector),
         );
 
+        let host_label = view.host_label.to_owned();
         let content = div()
             .relative()
             .flex_1()
@@ -1727,25 +1738,19 @@ impl BaroGuiView {
                 content: dashboard,
                 covered: self.modal_open(),
             });
-        self.append_modal_overlays(
-            content,
-            pal,
-            style.chrome,
-            view.host_label,
-            &filtered_palette,
-            cx,
-        )
+        self.append_modal_overlays(content, pal, &host_label, &filtered_palette, window, cx)
     }
 
     fn append_modal_overlays(
-        &self,
+        &mut self,
         mut content: Div,
         pal: &GuiPalette,
-        chrome: PlatformChrome,
         host_label: &str,
         filtered_palette: &[crate::actions::CommandEntry],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.state.platform_chrome();
         if self.state.palette_open {
             content = content.child(Self::render_palette_modal(
                 pal,
@@ -1764,7 +1769,9 @@ impl BaroGuiView {
             content = content.child(self.render_settings_modal(pal, chrome, host_label, cx));
         }
         if self.prefs_ui.open {
-            content = content.child(self.render_prefs_modal(pal, chrome, cx));
+            content = content.child(self.render_prefs_modal(pal, chrome, window, cx));
+        } else if !self.prefs_ui.focus_handles.is_empty() {
+            self.prefs_ui.focus_handles.clear();
         }
         if self.manager.open {
             content = content.child(self.management_sheet(pal, cx));
@@ -1941,6 +1948,9 @@ impl BaroGuiView {
         }
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
         if plain && (!self.modal_open() || self.prefs_ui.open) && key == "tab" {
+            if self.prefs_ui.open {
+                self.prefs_ui.last_scrolled_focus.set(None);
+            }
             if ev.keystroke.modifiers.shift {
                 window.focus_prev(cx);
             } else {
@@ -4615,22 +4625,117 @@ pub(crate) fn toolbar_btn(
         .child(label.to_string())
 }
 
-fn prefs_action_btn(
-    id: &'static str,
-    label: &str,
+struct PrefsFocusScroll {
+    focus_key: u64,
+    focus_handle: FocusHandle,
+    scroll: ScrollHandle,
+    last_scrolled: Rc<Cell<Option<u64>>>,
+}
+
+struct PrefsCardParts {
+    motion_rows: Vec<Div>,
+    interface_rows: Vec<Div>,
+    status_row: Option<Div>,
+    footer: Div,
+    scroll: ScrollHandle,
+}
+
+struct PrefsActionSpec {
+    id: gpui::ElementId,
+    selector: &'static str,
+    label: &'static str,
     active: bool,
+}
+
+fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
+    let focus_key = target.focus_key;
+    canvas(
+        move |bounds, window, cx| {
+            if !target.focus_handle.is_focused(window)
+                || target.last_scrolled.get() == Some(focus_key)
+            {
+                return;
+            }
+            let viewport = target.scroll.bounds();
+            if viewport.size.height <= px(0.0) {
+                return;
+            }
+            target.last_scrolled.set(Some(focus_key));
+            let current_y = target.scroll.offset().y;
+            let max_scroll_y = (target.scroll.max_offset().y / px(1.0)).max(0.0);
+            let pad = px(12.0);
+            let delta = if bounds.top() < viewport.top() + pad {
+                (viewport.top() + pad) - bounds.top()
+            } else if bounds.bottom() > viewport.bottom() - pad {
+                (viewport.bottom() - pad) - bounds.bottom()
+            } else {
+                return;
+            };
+            let next_y = ((current_y + delta) / px(1.0)).clamp(-max_scroll_y, 0.0);
+            if (next_y - (current_y / px(1.0))).abs() > 0.5 {
+                let scroll = target.scroll.clone();
+                window.defer(cx, move |window, _| {
+                    scroll.set_offset(point(scroll.offset().x, px(next_y)));
+                    window.refresh();
+                });
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn prefs_action_btn(
+    spec: PrefsActionSpec,
     pal: &GuiPalette,
     radius_px: f32,
+    focus_scroll: PrefsFocusScroll,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    toolbar_btn(id, label, active, pal, radius_px, on_click)
+    let track = focus_scroll.focus_handle.clone();
+    let selector = spec.selector;
+    div()
+        .id(spec.id)
+        .relative()
+        .role(gpui::Role::Button)
+        .aria_label(spec.label.to_owned())
+        .debug_selector(move || selector.to_string())
+        .track_focus(&track)
         .tab_index(0)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_2()
+        .py(px(3.0))
+        .rounded(px(radius_px))
+        .border_1()
+        .border_color(if spec.active {
+            pal.accent
+        } else {
+            pal.border_hairline
+        })
+        .bg(if spec.active {
+            pal.accent_soft
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(|s| s.bg(pal.bg_hover).border_color(pal.border_strong))
         .focus_visible(|s| {
             s.border_2()
                 .border_color(pal.text_primary)
                 .bg(pal.accent)
                 .text_color(pal.bg_canvas)
         })
+        .cursor_pointer()
+        .text_xs()
+        .text_color(if spec.active {
+            pal.accent_text
+        } else {
+            pal.text_secondary
+        })
+        .on_click(on_click)
+        .child(scroll_into_view_probe(focus_scroll))
+        .child(spec.label.to_string())
 }
 
 fn section_heading(title: &'static str, pal: &GuiPalette) -> Div {
@@ -5894,6 +5999,7 @@ impl BaroGuiView {
         self.prefs_ui.io_generation = self.prefs_ui.io_generation.wrapping_add(1);
         self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
         self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+        self.prefs_ui.armed_conflict_key_epoch = None;
         self.prefs_ui.pending_reload = None;
         self.prefs_ui.explicit_save_in_flight = false;
         if let Some(worker) = &self.prefs_ui.worker {
@@ -5956,6 +6062,7 @@ impl BaroGuiView {
         self.prefs_ui.io_generation = self.prefs_ui.io_generation.wrapping_add(1);
         self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
         self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+        self.prefs_ui.armed_conflict_key_epoch = None;
         self.prefs_ui.pending_reload = None;
         self.prefs_ui.explicit_save_in_flight = false;
         if let Some(worker) = &self.prefs_ui.worker {
@@ -6016,15 +6123,32 @@ impl BaroGuiView {
 
     /// Blocks up to `timeout` on the worker's `Condvar` until no preferences save or dirty
     /// reload-merge is executing or queued (independent of GPUI's foreground executor, safe on
-    /// quit paths), returning any unresolved conflict, failure, or timeout.
+    /// quit paths), returning any unresolved worker or foreground conflict, failure, or timeout.
     #[must_use]
     pub fn flush_preferences_blocking(&self, timeout: Duration) -> GuiPrefsFlushOutcome {
-        self.prefs_ui
+        let worker_outcome = self
+            .prefs_ui
             .worker
             .as_ref()
             .map_or(GuiPrefsFlushOutcome::Clean, |worker| {
                 worker.flush_blocking(timeout)
-            })
+            });
+        if !worker_outcome.is_clean() {
+            return worker_outcome;
+        }
+        match &self.prefs_ui.sync_state {
+            PrefsSyncState::Synced
+            | PrefsSyncState::ReadError {
+                has_unsaved_edits: false,
+                ..
+            } => GuiPrefsFlushOutcome::Clean,
+            PrefsSyncState::Conflict(message) => GuiPrefsFlushOutcome::Conflict(message.clone()),
+            PrefsSyncState::WriteFailed(message)
+            | PrefsSyncState::ReadError {
+                message,
+                has_unsaved_edits: true,
+            } => GuiPrefsFlushOutcome::Failed(message.clone()),
+        }
     }
 
     /// Blocks up to `timeout` until all queued/running preferences I/O ops finish (used in tests).
@@ -6098,6 +6222,9 @@ impl BaroGuiView {
                 );
             }
         }
+        self.prefs_ui.scroll = ScrollHandle::new();
+        self.prefs_ui.last_scrolled_focus.set(None);
+        self.prefs_ui.armed_conflict_key_epoch = None;
         self.prefs_ui.open = true;
     }
 
@@ -6225,6 +6352,7 @@ impl BaroGuiView {
                 ) {
                     self.prefs_ui.saved_client = Some(latest);
                     self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+                    self.prefs_ui.armed_conflict_key_epoch = None;
                     self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
                         "Preferences file recovered on disk. Your session edits are kept — save over disk or reload.",
                     ));
@@ -6527,6 +6655,7 @@ impl BaroGuiView {
             GuiPrefsEvent::Conflict { generation, latest } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+                self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.notice = None;
                 self.prefs_ui.saved_client = Some(latest);
                 self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
@@ -6539,6 +6668,7 @@ impl BaroGuiView {
             } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+                self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.saved_client = None;
                 self.prefs_ui.notice = None;
                 self.prefs_ui.sync_state = PrefsSyncState::ReadError {
@@ -6552,6 +6682,7 @@ impl BaroGuiView {
             } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
+                self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.notice = None;
                 self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(message);
             }
@@ -6626,11 +6757,45 @@ impl BaroGuiView {
         }
     }
 
+    fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.prefs_ui.open = false;
+        self.prefs_ui.armed_conflict_key_epoch = None;
+        self.prefs_ui.last_scrolled_focus.set(None);
+        self.prefs_ui.focus_handles.clear();
+        cx.notify();
+    }
+
+    fn prefs_focus_scroll(
+        &mut self,
+        key: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> PrefsFocusScroll {
+        let key = key.into();
+        self.prefs_ui.mounted_focus_keys.push(key.clone());
+        let next_id = self.prefs_ui.next_focus_key;
+        let (focus_key, focus_handle) = self
+            .prefs_ui
+            .focus_handles
+            .entry(key)
+            .or_insert_with(|| {
+                self.prefs_ui.next_focus_key = next_id.wrapping_add(1);
+                (next_id, cx.focus_handle().tab_stop(true).tab_index(0))
+            })
+            .clone();
+        PrefsFocusScroll {
+            focus_key,
+            focus_handle,
+            scroll: self.prefs_ui.scroll.clone(),
+            last_scrolled: Rc::clone(&self.prefs_ui.last_scrolled_focus),
+        }
+    }
+
     fn pref_segments<T: Copy + PartialEq + 'static>(
+        &mut self,
         id: &'static str,
         options: &[(T, &'static str)],
-        active: T,
-        enabled: bool,
+        (active, enabled): (T, bool),
         pal: &GuiPalette,
         apply: fn(&mut Personalization, T),
         cx: &mut Context<Self>,
@@ -6649,6 +6814,7 @@ impl BaroGuiView {
             let selector = format!("{id}-{}", label.to_lowercase());
             let mut seg = div()
                 .id(SharedString::from(selector.clone()))
+                .relative()
                 .role(gpui::Role::RadioButton)
                 .aria_label(label)
                 .aria_toggled(selected.into())
@@ -6669,13 +6835,18 @@ impl BaroGuiView {
                 .when(!selected, |el| el.text_color(pal.text_secondary))
                 .child(label);
             if enabled {
+                let focus_scroll =
+                    self.prefs_focus_scroll(format!("{id}-{}", label.to_lowercase()), cx);
+                let track = focus_scroll.focus_handle.clone();
                 seg = seg
+                    .track_focus(&track)
                     .tab_index(0)
                     .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_personalization(|p| apply(p, value), cx);
-                    }));
+                    }))
+                    .child(scroll_into_view_probe(focus_scroll));
             }
             row = row.child(seg);
         }
@@ -6683,15 +6854,17 @@ impl BaroGuiView {
     }
 
     fn pref_switch(
+        &mut self,
         id: &'static str,
         on: bool,
         enabled: bool,
         pal: &GuiPalette,
         apply: fn(&mut Personalization, bool),
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let mut knob_row = div()
             .id(id)
+            .relative()
             .role(gpui::Role::Switch)
             .aria_label(if id == "prefs-trail" {
                 "Cursor trail"
@@ -6718,13 +6891,17 @@ impl BaroGuiView {
                     .shadow_sm(),
             );
         if enabled {
+            let focus_scroll = self.prefs_focus_scroll(id, cx);
+            let track = focus_scroll.focus_handle.clone();
             knob_row = knob_row
+                .track_focus(&track)
                 .tab_index(0)
                 .focus_visible(|s| s.border_2().border_color(pal.text_primary))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update_personalization(|p| apply(p, !on), cx);
-                }));
+                }))
+                .child(scroll_into_view_probe(focus_scroll));
         }
         knob_row
     }
@@ -6829,19 +7006,80 @@ impl BaroGuiView {
     }
 
     fn render_prefs_modal(
-        &self,
+        &mut self,
+        pal: &GuiPalette,
+        chrome: PlatformChrome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.prefs_ui.mounted_focus_keys.clear();
+        let parts = PrefsCardParts {
+            motion_rows: self.prefs_motion_rows(pal, cx),
+            interface_rows: self.prefs_interface_rows(pal, cx),
+            status_row: self.prefs_status_banner(pal, chrome, cx),
+            footer: self.render_prefs_footer(pal, chrome, cx),
+            scroll: self.prefs_ui.scroll.clone(),
+        };
+        let mounted = std::mem::take(&mut self.prefs_ui.mounted_focus_keys);
+        let mut unmounted_focused = false;
+        self.prefs_ui.focus_handles.retain(|k, (_, handle)| {
+            let keep = mounted.contains(k);
+            if !keep && handle.is_focused(window) {
+                unmounted_focused = true;
+            }
+            keep
+        });
+        if unmounted_focused {
+            self.focus_handle.focus(window, cx);
+        }
+        Self::render_prefs_card(parts, pal, chrome, cx)
+    }
+
+    fn prefs_primary_recovery_btn(
+        &mut self,
+        selector: &'static str,
+        label: &'static str,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let motion_rows = self.prefs_motion_rows(pal, cx);
-        let interface_rows = self.prefs_interface_rows(pal, cx);
-        let status_row = self.prefs_status_banner(pal, chrome, cx);
-        Self::render_prefs_card(motion_rows, interface_rows, status_row, pal, chrome, cx)
+    ) -> Stateful<Div> {
+        let captured_baseline = self.prefs_ui.saved_client;
+        let captured_epoch = self.prefs_ui.conflict_epoch;
+        let focus_scroll = self.prefs_focus_scroll(format!("{selector}-{captured_epoch}"), cx);
+        prefs_action_btn(
+            PrefsActionSpec {
+                id: (selector, captured_epoch).into(),
+                selector,
+                label,
+                active: true,
+            },
+            pal,
+            chrome.control_radius_px,
+            focus_scroll,
+            cx.listener(move |this, click: &gpui::ClickEvent, _, cx| {
+                if click.click_count() > 1 {
+                    return;
+                }
+                if matches!(click, gpui::ClickEvent::Keyboard(_))
+                    && this.prefs_ui.armed_conflict_key_epoch.take() != Some(captured_epoch)
+                {
+                    return;
+                }
+                if let Some(baseline) = captured_baseline {
+                    this.save_over_client_preferences_conflict_for(baseline, captured_epoch, cx);
+                }
+            }),
+        )
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, _| {
+            let stroke = &ev.keystroke;
+            if (stroke.key == "enter" || stroke.key == "space") && !stroke.modifiers.modified() {
+                this.prefs_ui.armed_conflict_key_epoch = Some(captured_epoch);
+            }
+        }))
     }
 
     fn prefs_status_banner(
-        &self,
+        &mut self,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
@@ -6860,7 +7098,7 @@ impl BaroGuiView {
                 });
             }
             PrefsSyncState::Conflict(error) => (
-                error,
+                error.clone(),
                 pal.status_color(HealthState::Pressured),
                 self.prefs_ui
                     .saved_client
@@ -6868,48 +7106,36 @@ impl BaroGuiView {
                     .then_some(("prefs-save-over-btn", "Save over disk")),
             ),
             PrefsSyncState::WriteFailed(error) => (
-                error,
+                error.clone(),
                 pal.status_color(HealthState::Stalled),
                 self.prefs_ui
                     .saved_client
                     .is_some()
                     .then_some(("prefs-retry-save-btn", "Retry save")),
             ),
-            PrefsSyncState::ReadError { message, .. } => {
-                (message, pal.status_color(HealthState::Stalled), None)
-            }
+            PrefsSyncState::ReadError { message, .. } => (
+                message.clone(),
+                pal.status_color(HealthState::Stalled),
+                None,
+            ),
         };
         let mut actions = div().flex().flex_row().items_center().gap_2();
         if let Some((selector, label)) = primary_action {
-            let captured_baseline = self.prefs_ui.saved_client;
-            let captured_epoch = self.prefs_ui.conflict_epoch;
-            actions = actions.child(prefs_action_btn(
-                selector,
-                label,
-                true,
-                pal,
-                chrome.control_radius_px,
-                cx.listener(move |this, click: &gpui::ClickEvent, _, cx| {
-                    if click.click_count() > 1 {
-                        return;
-                    }
-                    if let Some(baseline) = captured_baseline {
-                        this.save_over_client_preferences_conflict_for(
-                            baseline,
-                            captured_epoch,
-                            cx,
-                        );
-                    }
-                }),
-            ));
+            actions =
+                actions.child(self.prefs_primary_recovery_btn(selector, label, pal, chrome, cx));
         }
         if self.prefs_ui.target.is_some() {
+            let focus_scroll = self.prefs_focus_scroll("prefs-reload-btn", cx);
             actions = actions.child(prefs_action_btn(
-                "prefs-reload-btn",
-                "Reload",
-                false,
+                PrefsActionSpec {
+                    id: "prefs-reload-btn".into(),
+                    selector: "prefs-reload-btn",
+                    label: "Reload",
+                    active: false,
+                },
                 pal,
                 chrome.control_radius_px,
+                focus_scroll,
                 cx.listener(|this, _, _, cx| {
                     this.reload_client_preferences(cx);
                 }),
@@ -6924,65 +7150,65 @@ impl BaroGuiView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_xs().text_color(color).child(error.clone()))
+                .child(div().text_xs().text_color(color).child(error))
                 .child(actions),
         )
     }
 
-    fn prefs_motion_rows(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Vec<Div> {
+    fn prefs_motion_rows(&mut self, pal: &GuiPalette, cx: &mut Context<Self>) -> Vec<Div> {
         let p = self.prefs_ui.prefs;
         let motion_on = p.transition(self.prefs_ui.reduce_motion).is_some();
         let trail_on = p.trail(self.prefs_ui.reduce_motion).is_some();
+        let motion_note = self
+            .prefs_ui
+            .reduce_motion
+            .then_some("Reduce motion is on. Animations are paused.");
+        let style_ctrl = self.pref_segments(
+            "prefs-motion",
+            &MotionStyle::ALL.map(|m| (m, m.label())),
+            (p.motion, true),
+            pal,
+            |p, v| p.motion = v,
+            cx,
+        );
+        let trail_ctrl = self.pref_switch(
+            "prefs-trail",
+            p.cursor_trail,
+            motion_on,
+            pal,
+            |p, v| p.cursor_trail = v,
+            cx,
+        );
+        let effect_ctrl = self.pref_segments(
+            "prefs-effect",
+            &CursorEffect::ALL.map(|e| (e, e.label())),
+            (p.cursor_effect, trail_on),
+            pal,
+            |p, v| p.cursor_effect = v,
+            cx,
+        );
         vec![
-            Self::pref_row(
-                "Style",
-                self.prefs_ui
-                    .reduce_motion
-                    .then_some("Reduce motion is on. Animations are paused."),
-                Self::pref_segments(
-                    "prefs-motion",
-                    &MotionStyle::ALL.map(|m| (m, m.label())),
-                    p.motion,
-                    true,
-                    pal,
-                    |p, v| p.motion = v,
-                    cx,
-                ),
-                pal,
-            ),
+            Self::pref_row("Style", motion_note, style_ctrl, pal),
             Self::pref_row(
                 "Cursor trail",
                 Some("Fades as soon as you stop moving."),
-                Self::pref_switch(
-                    "prefs-trail",
-                    p.cursor_trail,
-                    motion_on,
-                    pal,
-                    |p, v| p.cursor_trail = v,
-                    cx,
-                ),
+                trail_ctrl,
                 pal,
             ),
             Self::pref_row(
                 "Effect",
                 Some("Only the cursor carries the effect. Values come from the selected sample."),
-                Self::pref_segments(
-                    "prefs-effect",
-                    &CursorEffect::ALL.map(|e| (e, e.label())),
-                    p.cursor_effect,
-                    trail_on,
-                    pal,
-                    |p, v| p.cursor_effect = v,
-                    cx,
-                ),
+                effect_ctrl,
                 pal,
             ),
         ]
     }
 
-    fn prefs_interface_rows(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Vec<Div> {
+    fn prefs_interface_rows(&mut self, pal: &GuiPalette, cx: &mut Context<Self>) -> Vec<Div> {
         let p = self.prefs_ui.prefs;
         let os = self.os_appearance;
+        let allow_appearance = self.state.custom_tokens.is_none();
+        let density = self.state.density;
         let mut light = div().flex().flex_row().gap_3();
         for theme in LightTheme::ALL {
             let mode = match theme {
@@ -7013,6 +7239,27 @@ impl BaroGuiView {
                 cx,
             ));
         }
+        let appearance_ctrl = self.pref_segments(
+            "prefs-appearance",
+            &AppearanceChoice::ALL.map(|a| (a, a.label())),
+            (p.appearance, allow_appearance),
+            pal,
+            |p, v| p.appearance = v,
+            cx,
+        );
+        let density_ctrl = self.pref_segments(
+            "prefs-density",
+            &[
+                (Density::Comfortable, "Comfortable"),
+                (Density::Compact, "Compact"),
+            ],
+            (density, true),
+            pal,
+            |p, v| p.density = v,
+            cx,
+        );
+        let glass_ctrl =
+            self.pref_switch("prefs-glass", p.glass, true, pal, |p, v| p.glass = v, cx);
         vec![
             Self::pref_row(
                 "Appearance",
@@ -7020,56 +7267,38 @@ impl BaroGuiView {
                     SystemAppearance::Light => "Light is in use now.",
                     SystemAppearance::Dark => "Dark is in use now.",
                 }),
-                Self::pref_segments(
-                    "prefs-appearance",
-                    &AppearanceChoice::ALL.map(|a| (a, a.label())),
-                    p.appearance,
-                    self.state.custom_tokens.is_none(),
-                    pal,
-                    |p, v| p.appearance = v,
-                    cx,
-                ),
+                appearance_ctrl,
                 pal,
             ),
             Self::pref_row("Light theme", None, light, pal),
             Self::pref_row("Dark theme", None, dark, pal),
-            Self::pref_row(
-                "Row spacing",
-                None,
-                Self::pref_segments(
-                    "prefs-density",
-                    &[
-                        (Density::Comfortable, "Comfortable"),
-                        (Density::Compact, "Compact"),
-                    ],
-                    self.state.density,
-                    true,
-                    pal,
-                    |p, v| p.density = v,
-                    cx,
-                ),
-                pal,
-            ),
+            Self::pref_row("Row spacing", None, density_ctrl, pal),
             Self::pref_row(
                 "Translucent chrome",
                 Some("Uses the system backdrop where available, opaque otherwise."),
-                Self::pref_switch("prefs-glass", p.glass, true, pal, |p, v| p.glass = v, cx),
+                glass_ctrl,
                 pal,
             ),
         ]
     }
 
     fn render_prefs_footer(
+        &mut self,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Div {
+        let focus_scroll = self.prefs_focus_scroll("prefs-reset-btn", cx);
         let reset = prefs_action_btn(
-            "prefs-reset-btn",
-            "Reset defaults",
-            false,
+            PrefsActionSpec {
+                id: "prefs-reset-btn".into(),
+                selector: "prefs-reset-btn",
+                label: "Reset defaults",
+                active: false,
+            },
             pal,
             chrome.control_radius_px,
+            focus_scroll,
             cx.listener(|this, _, _, cx| {
                 this.reset_personalization_defaults(cx);
             }),
@@ -7095,9 +7324,7 @@ impl BaroGuiView {
     }
 
     fn render_prefs_card(
-        motion_rows: Vec<Div>,
-        interface_rows: Vec<Div>,
-        status_row: Option<Div>,
+        parts: PrefsCardParts,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
@@ -7109,9 +7336,7 @@ impl BaroGuiView {
             pal,
             chrome.control_radius_px,
             cx.listener(|this, _, window, cx| {
-                this.focus_handle.focus(window, cx);
-                this.prefs_ui.open = false;
-                cx.notify();
+                this.close_preferences(window, cx);
             }),
         );
         div()
@@ -7127,6 +7352,8 @@ impl BaroGuiView {
                 cx.listener(|this, _, window, cx| {
                     this.focus_handle.focus(window, cx);
                     this.prefs_ui.open = false;
+                    this.prefs_ui.armed_conflict_key_epoch = None;
+                    this.prefs_ui.last_scrolled_focus.set(None);
                     cx.notify();
                 }),
             )
@@ -7140,6 +7367,7 @@ impl BaroGuiView {
                     .max_w_full()
                     .max_h(gpui::relative(0.9))
                     .overflow_y_scroll()
+                    .track_scroll(&parts.scroll)
                     .bg(pal.bg_elevated)
                     .rounded(px(chrome.modal_radius_px))
                     .border_1()
@@ -7170,7 +7398,7 @@ impl BaroGuiView {
                             .mb_2()
                             .child("Motion"),
                     )
-                    .child(Self::pref_group(motion_rows, pal))
+                    .child(Self::pref_group(parts.motion_rows, pal))
                     .child(
                         div()
                             .text_sm()
@@ -7178,9 +7406,9 @@ impl BaroGuiView {
                             .mb_2()
                             .child("Interface"),
                     )
-                    .child(Self::pref_group(interface_rows, pal))
-                    .children(status_row)
-                    .child(Self::render_prefs_footer(pal, chrome, cx)),
+                    .child(Self::pref_group(parts.interface_rows, pal))
+                    .children(parts.status_row)
+                    .child(parts.footer),
             )
     }
 }

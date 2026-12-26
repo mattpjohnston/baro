@@ -2924,21 +2924,33 @@ mod tests {
         );
         assert!(failed.warning_message().is_some());
 
-        // Even when SaveFailed arrives during normal dashboard pumping (after closing Settings
-        // with Esc), quitting later still reports the retained failure outcome instead of Clean!
-        state.open_client_preferences();
-        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        // Clear the prior SaveFailed state cleanly and prove a fresh Clean editor records a
+        // brand-new SaveFailed delivered via normal dashboard pumping (after Esc closes Settings).
+        std::fs::remove_dir(&lock_path)?;
+        let mut clean_state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(competing), false);
+        assert_eq!(
+            worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
+            "fresh state must start Clean before testing dashboard-pumped failure"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path)?;
+        clean_state.open_client_preferences();
+        let _ = clean_state.take_client_prefs_command();
+        clean_state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        clean_state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        clean_state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while state.client_prefs.has_pending_save() {
+        while clean_state.client_prefs.has_pending_save() {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for dashboard pump to receive SaveFailed"
             );
-            let _ = pump_client_prefs_worker(&mut state, &worker);
+            let _ = pump_client_prefs_worker(&mut clean_state, &worker);
             thread::sleep(Duration::from_millis(10));
         }
-        let retained = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        let retained = worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500));
         assert!(
             matches!(retained, PrefsFlushOutcome::Failed(_)),
             "dashboard-pumped SaveFailed must remain reported on quit flush, got {retained:?}"
@@ -2946,19 +2958,19 @@ mod tests {
 
         // Removing lock obstruction and explicitly reloading clears the retained outcome.
         std::fs::remove_dir(&lock_path)?;
-        state.open_client_preferences();
-        state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        clean_state.open_client_preferences();
+        clean_state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while state.client_prefs.pending {
+        while clean_state.client_prefs.pending {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for explicit reload"
             );
-            let _ = pump_client_prefs_worker(&mut state, &worker);
+            let _ = pump_client_prefs_worker(&mut clean_state, &worker);
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            worker.flush_pending_saves(&mut state, Duration::from_millis(1_500)),
+            worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500)),
             PrefsFlushOutcome::Clean,
             "explicit clean reload must clear retained quit warning"
         );
