@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod hangup;
 mod history;
 mod lenses;
 
@@ -573,6 +575,8 @@ impl TerminalGuard {
         enable_raw_mode()?;
         // Construct guard before entering alternate screen so raw mode always unwinds on error.
         let guard = Self;
+        #[cfg(unix)]
+        hangup::quit_when_terminal_closes()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
         Ok(guard)
     }
