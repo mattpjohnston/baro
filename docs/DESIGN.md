@@ -238,7 +238,7 @@ The initial view is a predictable overview of system utilization, pressure and w
 
 ### Auto
 
-Select a lens suited to observed workload signals, such as a live frame-timing stream, high accelerator activity or several tagged development sessions. Only visible lenses with an eligible Auto trigger participate. In live mode, switch after three consecutive matching samples, including a return to Default when no condition matches. Evaluate individual samples directly during scrubbing. The Server preset starts with manual selection and can opt into a storage-pressure trigger. Users can hide Auto and choose lenses directly.
+Select a lens suited to observed workload signals, such as a live frame-timing stream, high accelerator activity or several tagged development sessions. Only visible lenses with an eligible Auto trigger participate. In live mode, switch after three consecutive matching samples, including a return to Default when no condition matches. Hold automatic lens switches while an inspector or pinned baseline is open (surfacing a quiet `Auto suggests <Lens> (held while inspecting)` note while continuing to update live health and readings immediately), then apply the transition once inspection closes. Evaluate individual samples directly during scrubbing. Host-level ambient peer health stays decoupled from Auto lens switches and per-lens presentation thresholds (with dedicated per-host alert rules tracked separately). The Server preset starts with manual selection and can opt into a storage-pressure trigger. Users can hide Auto and choose lenses directly.
 
 ### Editing and saving
 

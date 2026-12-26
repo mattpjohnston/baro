@@ -969,3 +969,109 @@ fn a_pinned_endpoint_stops_at_the_last_sample_and_expires_explicitly() {
     state.handle_key(key(KeyCode::Char('l')));
     assert!(state.active_snapshot().is_some());
 }
+
+#[test]
+fn auto_holds_lens_while_inspecting_and_decouples_tui_peer_ambient_health() {
+    let mut config = baro_core::profiles::LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute profile");
+    compute.memory_warning = 25;
+    let book = LensBook::try_from(config).expect("valid lens book");
+
+    let mut state = AppState::new(ThemeKind::Dark).with_lenses(book);
+    state.set_lens(1);
+
+    let mut compute_snap = SimCollector::new(7).collect().expect("sim");
+    compute_snap.frame = None;
+    compute_snap.memory.psi = None;
+    compute_snap.memory.pressure_pct = baro_core::types::Percent::new(30.0);
+    let mut quiet = compute_snap.clone();
+    quiet.gpus.clear();
+    quiet.processes.clear();
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_snapshot(s);
+    }
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+
+    // Open inspector: Auto holds Default even after 3 consecutive Compute samples.
+    state.inspector_open = true;
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_snapshot(s);
+    }
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+    let held_screen = render_to_string(&state, 100, 28);
+    assert!(
+        held_screen.contains("Auto suggests Compute (held while inspecting)"),
+        "expected held-auto suggestion in TUI render:\n{held_screen}"
+    );
+
+    // Close inspector with Esc: Auto immediately applies the Compute transition.
+    state.handle_key(key(KeyCode::Esc));
+    assert!(!state.inspector_open);
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Compute)");
+
+    // Host-level ambient peer health stays decoupled from Compute's custom 25% memory_warning.
+    assert_eq!(
+        state.peer_summaries().first().expect("local peer").health,
+        baro_core::types::HealthState::Healthy
+    );
+}
+
+#[test]
+fn tui_auto_hold_syncs_after_host_switch_and_backfill() {
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("host-a").expect("a"), PeerStatus::Local),
+            (HostId::new("host-b").expect("b"), PeerStatus::Local),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.set_lens(1);
+
+    let mut compute_snap = SimCollector::new(7).collect().expect("sim");
+    compute_snap.frame = None;
+    compute_snap.memory.psi = None;
+    let mut quiet = compute_snap.clone();
+    quiet.gpus.clear();
+    quiet.processes.clear();
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_peer_snapshot(0, s);
+    }
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+
+    // Switch to host B, let host A advance to Compute in background, switch back, open inspector.
+    state.switch_host(1);
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_peer_snapshot(0, s);
+    }
+    state.switch_host(0);
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Compute)");
+    state.inspector_open = true;
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Compute)");
+
+    // Close inspector, backfill quiet samples, reopen inspector before next tick -> holds Default.
+    state.handle_key(key(KeyCode::Esc));
+    let backfill: Vec<_> = (6..9)
+        .map(|i| {
+            let mut s = quiet.clone();
+            s.timestamp_ms += i * 1000;
+            s
+        })
+        .collect();
+    state.push_peer_backfill(0, backfill);
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+    state.inspector_open = true;
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+}

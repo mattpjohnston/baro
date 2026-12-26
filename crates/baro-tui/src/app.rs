@@ -119,6 +119,7 @@ struct PeerSlot {
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     inspector_open: bool,
+    held_auto_lens: Option<usize>,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
@@ -145,6 +146,7 @@ impl PeerSlot {
             last_poll_error: None,
             selected_workload_id: None,
             inspector_open: false,
+            held_auto_lens: None,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -183,6 +185,7 @@ pub struct AppState {
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
+    held_auto_lens: Option<usize>,
     pub input_mode: InputMode,
     pub filter_text: String,
     pub palette: ThemePalette,
@@ -234,6 +237,7 @@ impl AppState {
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
+            held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
             palette,
@@ -299,6 +303,7 @@ impl AppState {
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
+            held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
             palette,
@@ -558,6 +563,7 @@ impl AppState {
                 continue;
             }
             let next_idx = find_visible(&target).unwrap_or(0);
+            peer.held_auto_lens = None;
             if peer.lens != next_idx {
                 peer.lens = next_idx;
                 peer.last_stabilized_ts = None;
@@ -584,6 +590,8 @@ impl AppState {
         if self.input_mode != InputMode::LensSwitcher {
             self.lens_picker_idx = self.lens;
         }
+        self.held_auto_lens = None;
+        self.sync_auto_hold();
         self.project_workloads(self.is_scrubbed(), true);
     }
 
@@ -649,6 +657,7 @@ impl AppState {
         self.lens = index;
         self.lens_picker_idx = index;
         self.lens_notice = None;
+        self.sync_auto_hold();
         self.project_workloads(self.is_scrubbed(), true);
     }
 
@@ -683,6 +692,7 @@ impl AppState {
             mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
             mem::swap(&mut self.playback, &mut prev_slot.playback);
             mem::swap(&mut self.inspector_open, &mut prev_slot.inspector_open);
+            mem::swap(&mut self.held_auto_lens, &mut prev_slot.held_auto_lens);
             mem::swap(&mut self.pinned_baseline, &mut prev_slot.pinned_baseline);
             mem::swap(
                 &mut self.comparison_notice,
@@ -709,6 +719,7 @@ impl AppState {
             mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
             mem::swap(&mut self.playback, &mut next_slot.playback);
             mem::swap(&mut self.inspector_open, &mut next_slot.inspector_open);
+            mem::swap(&mut self.held_auto_lens, &mut next_slot.held_auto_lens);
             mem::swap(&mut self.pinned_baseline, &mut next_slot.pinned_baseline);
             mem::swap(
                 &mut self.comparison_notice,
@@ -730,6 +741,7 @@ impl AppState {
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
         self.pre_preview_workload_id = None;
+        self.sync_auto_hold();
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
             self.refresh_report_preview();
         }
@@ -992,6 +1004,7 @@ impl AppState {
                 AGED_COMPACT_MAX_PROCESSES,
                 pinned_ts,
             );
+            self.sync_auto_hold();
             match self.playback {
                 PlaybackMode::Live => self.recompute_workloads(false),
                 PlaybackMode::Scrubbed { .. } => {
@@ -1112,13 +1125,13 @@ impl AppState {
                     &slot.history
                 };
                 let latest = hist.latest();
-                let lens = if idx == self.active_host {
-                    self.lens
-                } else {
-                    slot.lens
-                };
-                let (health, total_power_w) = match self.lenses.evaluate_live(lens, hist) {
-                    Some(ev) => (ev.health, ev.total_power_w),
+                // Host-level ambient health stays decoupled from per-lens presentation thresholds
+                // so an Auto switch or lens choice never flips a peer's ambient health verdict.
+                let (health, total_power_w) = match latest {
+                    Some(snap) => {
+                        let ev = baro_core::lens::evaluate(snap, Lens::General);
+                        (ev.health, ev.total_power_w)
+                    }
                     None => (HealthState::Healthy, None),
                 };
                 PeerSummary {
@@ -1175,6 +1188,7 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             self.scrub_timestamp_ms(),
         );
+        self.sync_auto_hold();
         match self.playback {
             PlaybackMode::Live => self.recompute_workloads(false),
             PlaybackMode::Scrubbed { .. } => {
@@ -1213,6 +1227,35 @@ impl AppState {
         matches!(self.input_mode, InputMode::LensSwitcher) && self.lens_picker_idx != self.lens
     }
 
+    #[must_use]
+    const fn is_inspecting_auto(&self) -> bool {
+        self.inspector_open || self.pinned_baseline.is_some()
+    }
+
+    #[must_use]
+    fn active_auto_hold(&self) -> Option<usize> {
+        (self.is_inspecting_auto()
+            && self.lenses.label(self.active_lens_index()) == Lens::Auto.label())
+        .then_some(self.held_auto_lens)
+        .flatten()
+    }
+
+    fn sync_auto_hold(&mut self) {
+        if self.lenses.label(self.lens) != Lens::Auto.label() {
+            self.held_auto_lens = None;
+        } else if !self.is_inspecting_auto() || self.held_auto_lens.is_none() {
+            self.held_auto_lens = Some(self.lenses.resolved_live(self.lens, &self.history));
+        }
+    }
+
+    fn release_auto_hold_if_done(&mut self) {
+        let prev = self.held_auto_lens;
+        self.sync_auto_hold();
+        if prev != self.held_auto_lens && !self.is_scrubbed() {
+            self.project_workloads(false, true);
+        }
+    }
+
     /// Readable reason and chosen lens name from `baro-core` when the active requested label is `Auto`.
     #[must_use]
     pub fn auto_reason(&self) -> Option<String> {
@@ -1224,7 +1267,8 @@ impl AppState {
         Some(if self.is_scrubbed() || self.is_previewing_lens() {
             self.lenses.auto_reason(snap)
         } else {
-            self.lenses.auto_reason_live(&self.history)
+            self.lenses
+                .auto_reason_live_with_hold(&self.history, self.active_auto_hold())
         })
     }
 
@@ -1235,8 +1279,11 @@ impl AppState {
             self.active_snapshot()
                 .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
         } else {
-            self.lenses
-                .evaluate_live(self.active_lens_index(), &self.history)
+            self.lenses.evaluate_live_with_hold(
+                self.active_lens_index(),
+                &self.history,
+                self.active_auto_hold(),
+            )
         }
     }
 
@@ -1337,6 +1384,7 @@ impl AppState {
         let had_state = self.pinned_baseline.is_some() || self.comparison_notice.is_some();
         self.pinned_baseline = None;
         self.comparison_notice = None;
+        self.release_auto_hold_if_done();
         had_state
     }
 
@@ -1433,7 +1481,8 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             None,
         );
-        self.recompute_workloads(false);
+        self.sync_auto_hold();
+        self.project_workloads(false, true);
     }
 
     /// Canonical display-ordered workload rows shared identically by renderer and selection.
@@ -1599,6 +1648,7 @@ impl AppState {
             }
             KeyCode::Enter if self.selected_workload().is_some() => {
                 self.inspector_open = !self.inspector_open;
+                self.release_auto_hold_if_done();
                 return LoopAction::Redraw;
             }
             KeyCode::Esc => return self.handle_normal_escape(),
@@ -1611,6 +1661,7 @@ impl AppState {
     fn handle_normal_escape(&mut self) -> LoopAction {
         if self.inspector_open {
             self.inspector_open = false;
+            self.release_auto_hold_if_done();
             LoopAction::Redraw
         } else if !self.filter_text.is_empty() {
             self.filter_text.clear();
@@ -2004,7 +2055,7 @@ impl AppState {
             self.lenses.evaluate(active_lens, snap)
         } else {
             self.lenses
-                .evaluate_live(active_lens, &self.history)
+                .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
                 .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
         };
         let groups = eval.groups(snap);

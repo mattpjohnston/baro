@@ -20,7 +20,7 @@ use baro_core::report::{
     neutral_report_export_path, save_incident_report_file, save_incident_report_unique_in_dir,
 };
 use baro_core::theme::BaroThemeTokens;
-use baro_core::types::{AttentionBucket, HealthState, HostId, Percent, SystemSnapshot};
+use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Percent, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::PeerUpdate;
 
@@ -275,6 +275,7 @@ struct PeerSlot {
     last_poll_error: Option<String>,
     selected_workload_id: Option<String>,
     inspector_open: bool,
+    held_auto_lens: Option<usize>,
     idle_visibility: IdleWorkloadsVisibility,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
@@ -302,6 +303,7 @@ impl PeerSlot {
             last_poll_error: None,
             selected_workload_id: None,
             inspector_open: false,
+            held_auto_lens: None,
             idle_visibility: IdleWorkloadsVisibility::Collapsed,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
@@ -342,6 +344,7 @@ pub struct GuiState {
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
+    held_auto_lens: Option<usize>,
     idle_visibility: IdleWorkloadsVisibility,
     pub rail_collapsed: bool,
     rail_viewport: RailViewportFit,
@@ -427,6 +430,7 @@ impl GuiState {
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
+            held_auto_lens: None,
             idle_visibility: IdleWorkloadsVisibility::Collapsed,
             rail_collapsed: false,
             rail_viewport: RailViewportFit::Fits,
@@ -497,6 +501,7 @@ impl GuiState {
                 preferred
             };
             peer.last_stabilized_ts = None;
+            peer.held_auto_lens = None;
             peer.stabilizer = WorkloadStabilizer::new();
             peer.cached_workloads.clear();
             peer.live_workloads.clear();
@@ -505,6 +510,8 @@ impl GuiState {
             .peers
             .get(self.active_host)
             .map_or(0, |peer| peer.chosen_lens);
+        self.held_auto_lens = None;
+        self.sync_auto_hold();
         self.stabilizer = WorkloadStabilizer::new();
         self.last_stabilized_ts = None;
         self.recompute_workloads(self.is_scrubbed());
@@ -1029,12 +1036,61 @@ impl GuiState {
             .filter(EvaluatedView::has_custom_thresholds)
     }
 
+    /// Whether an active investigation (open inspector or pinned baseline)
+    /// should hold automatic `Auto` lens switches until a navigation boundary.
+    #[must_use]
+    pub const fn is_inspecting(&self) -> bool {
+        self.inspector_open || self.pinned_time.is_some()
+    }
+
+    /// Resolved lens held during active inspection when `Auto` is selected, or `None`.
+    #[must_use]
+    pub fn active_auto_hold(&self) -> Option<usize> {
+        (self.is_inspecting() && self.lenses.label(self.lens) == Lens::Auto.label())
+            .then_some(self.held_auto_lens)
+            .flatten()
+    }
+
+    pub(super) fn sync_auto_hold(&mut self) {
+        if self.lenses.label(self.lens) != Lens::Auto.label() {
+            self.held_auto_lens = None;
+        } else if !self.is_inspecting() || self.held_auto_lens.is_none() {
+            self.held_auto_lens = Some(self.lenses.resolved_live(self.lens, &self.history));
+        }
+    }
+
+    fn reproject_live_workloads(&mut self) {
+        if let Some(snap) = self.history.latest()
+            && self.last_stabilized_ts == Some(snap.timestamp_ms)
+        {
+            let ev = self
+                .lenses
+                .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
+                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+            self.live_workloads =
+                self.stabilizer
+                    .reproject(ev.groups(snap), ev.pressure_context, ev.sort);
+            if !self.is_scrubbed() {
+                self.cached_workloads.clone_from(&self.live_workloads);
+            }
+        }
+    }
+
+    pub(super) fn release_auto_hold_if_done(&mut self) {
+        let prev = self.held_auto_lens;
+        self.sync_auto_hold();
+        if prev != self.held_auto_lens && !self.is_scrubbed() {
+            self.reproject_live_workloads();
+        }
+    }
+
     fn active_evaluation(&self) -> Option<EvaluatedView> {
         if self.is_scrubbed() {
             self.active_snapshot()
                 .map(|snap| self.lenses.evaluate(self.lens, snap))
         } else {
-            self.lenses.evaluate_live(self.lens, &self.history)
+            self.lenses
+                .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
         }
     }
 
@@ -1212,6 +1268,7 @@ impl GuiState {
             self.playback.pinned_timestamp_ms(),
             snapshot,
         );
+        self.sync_auto_hold();
         match self.playback {
             PlaybackMode::Live => Some(false),
             PlaybackMode::Scrubbed { .. } => {
@@ -1244,6 +1301,7 @@ impl GuiState {
                     snap,
                 );
             }
+            self.sync_auto_hold();
             return match self.playback {
                 PlaybackMode::Live => Some(false),
                 PlaybackMode::Scrubbed { .. } => (self.active_snapshot().map(|s| s.timestamp_ms)
@@ -1315,6 +1373,7 @@ impl GuiState {
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
+                    held_auto_lens: &mut self.held_auto_lens,
                     idle_visibility: &mut self.idle_visibility,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
@@ -1337,6 +1396,7 @@ impl GuiState {
                     last_poll_error: &mut self.last_poll_error,
                     selected_workload_id: &mut self.selected_workload_id,
                     inspector_open: &mut self.inspector_open,
+                    held_auto_lens: &mut self.held_auto_lens,
                     idle_visibility: &mut self.idle_visibility,
                     cached_workloads: &mut self.cached_workloads,
                     live_workloads: &mut self.live_workloads,
@@ -1346,6 +1406,7 @@ impl GuiState {
         }
         self.active_host = next_idx;
         self.lens = self.peers.get(next_idx).map_or(0, |peer| peer.chosen_lens);
+        self.sync_auto_hold();
         self.scrub_state = ScrubState::Idle;
         if self.report_modal == ReportModalState::PreviewLive {
             self.refresh_live_report_preview();
@@ -1379,17 +1440,8 @@ impl GuiState {
         if let Some(peer) = self.peers.get_mut(self.active_host) {
             peer.chosen_lens = lens;
         }
-        if let Some(snap) = self.history.latest()
-            && self.last_stabilized_ts == Some(snap.timestamp_ms)
-        {
-            let ev = self
-                .lenses
-                .evaluate_live(self.lens, &self.history)
-                .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
-            self.live_workloads =
-                self.stabilizer
-                    .reproject(ev.groups(snap), ev.pressure_context, ev.sort);
-        }
+        self.sync_auto_hold();
+        self.reproject_live_workloads();
         let scrubbed = self.is_scrubbed();
         self.recompute_workloads(scrubbed);
     }
@@ -1510,6 +1562,8 @@ impl GuiState {
         self.playback = PlaybackMode::Live;
         self.scrub_state = ScrubState::Idle;
         self.compact_released_history();
+        self.sync_auto_hold();
+        self.reproject_live_workloads();
         self.recompute_workloads(false);
     }
 
@@ -1580,6 +1634,7 @@ impl GuiState {
     pub fn toggle_inspector(&mut self) {
         if self.inspector_open {
             self.inspector_open = false;
+            self.release_auto_hold_if_done();
             return;
         }
         if self.selected_workload_id.is_none()
@@ -1589,6 +1644,7 @@ impl GuiState {
         }
         if self.selected_workload_id.is_some() {
             self.inspector_open = true;
+            self.sync_auto_hold();
         }
     }
 
@@ -1760,7 +1816,10 @@ impl GuiState {
                 self.theme_mode = mode;
             }
             GuiAction::ToggleDensity => self.density = self.density.toggle(),
-            GuiAction::CloseInspector => self.inspector_open = false,
+            GuiAction::CloseInspector => {
+                self.inspector_open = false;
+                self.release_auto_hold_if_done();
+            }
             GuiAction::TogglePalette => {
                 if self.palette_open {
                     self.close_palette();
@@ -1838,10 +1897,14 @@ impl GuiState {
         Self::worst_peer_health_for(&peers)
     }
 
-    /// Effective workspace opacity computed from precomputed peer summaries.
+    /// Effective workspace opacity computed from precomputed peer summaries and active lens alerts.
     #[must_use]
     pub fn effective_opacity_for(&self, peers: &[GuiPeerSummary]) -> f32 {
-        GuiPalette::inactive_opacity(self.is_window_active(), Self::worst_peer_health_for(peers))
+        let active_health = self
+            .active_evaluation()
+            .map_or(HealthState::Healthy, |ev| ev.health);
+        let worst = Self::worst_peer_health_for(peers).max(active_health);
+        GuiPalette::inactive_opacity(self.is_window_active(), worst)
     }
 
     /// Effective workspace opacity (`0.80` while unfocused without constraints, `1.0` when active or alerted).
@@ -1870,10 +1933,11 @@ impl GuiState {
                     &slot.history
                 };
                 let latest = hist.latest();
-                let health = self
-                    .lenses
-                    .evaluate_live(slot.chosen_lens, hist)
-                    .map_or(HealthState::Healthy, |ev| ev.health);
+                // Host-level ambient health stays decoupled from per-lens presentation thresholds
+                // so an Auto switch or lens choice never flips a peer's sidebar/tray health verdict.
+                let health = latest.map_or(HealthState::Healthy, |snap| {
+                    baro_core::lens::evaluate(snap, Lens::General).health
+                });
                 GuiPeerSummary {
                     host_idx,
                     label: slot.label.clone(),
@@ -2066,6 +2130,7 @@ struct ActiveMut<'a> {
     last_poll_error: &'a mut Option<String>,
     selected_workload_id: &'a mut Option<String>,
     inspector_open: &'a mut bool,
+    held_auto_lens: &'a mut Option<usize>,
     idle_visibility: &'a mut IdleWorkloadsVisibility,
     cached_workloads: &'a mut Vec<StabilizedWorkload>,
     live_workloads: &'a mut Vec<StabilizedWorkload>,
@@ -2084,6 +2149,7 @@ fn swap_slot(slot: &mut PeerSlot, active: &mut ActiveMut<'_>) {
     mem::swap(active.last_poll_error, &mut slot.last_poll_error);
     mem::swap(active.selected_workload_id, &mut slot.selected_workload_id);
     mem::swap(active.inspector_open, &mut slot.inspector_open);
+    mem::swap(active.held_auto_lens, &mut slot.held_auto_lens);
     mem::swap(active.idle_visibility, &mut slot.idle_visibility);
     mem::swap(active.cached_workloads, &mut slot.cached_workloads);
     mem::swap(active.live_workloads, &mut slot.live_workloads);

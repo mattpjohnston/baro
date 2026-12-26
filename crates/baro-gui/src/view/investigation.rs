@@ -138,7 +138,9 @@ impl BaroGuiView {
             if self.state.is_scrubbed() {
                 snapshot.map_or_else(String::new, |snap| self.state.lenses.auto_reason(snap))
             } else {
-                self.state.lenses.auto_reason_live(self.state.history())
+                self.state
+                    .lenses
+                    .auto_reason_live_with_hold(self.state.history(), self.state.active_auto_hold())
             }
         } else {
             String::new()

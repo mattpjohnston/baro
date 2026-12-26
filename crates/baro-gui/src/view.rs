@@ -2082,9 +2082,11 @@ impl BaroGuiView {
                 self.state.lenses.resolved(active_lens, snap)
             })
         } else {
-            self.state
-                .lenses
-                .resolved_live(active_lens, self.state.history())
+            self.state.lenses.resolved_live_with_hold(
+                active_lens,
+                self.state.history(),
+                self.state.active_auto_hold(),
+            )
         };
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
