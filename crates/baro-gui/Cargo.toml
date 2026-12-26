@@ -82,6 +82,7 @@ windows = { version = "0.101", features = [
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

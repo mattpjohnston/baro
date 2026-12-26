@@ -67,7 +67,7 @@ enum WorkerOpKind {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingReloadDelta {
     pub reload_id: u64,
-    pub edit_epoch: u64,
+    pub user_edit_epoch: u64,
     pub dirty_mask: PersonalizationMask,
     pub prefs: Personalization,
     pub cli_overrides: CliPreferenceOverrides,
@@ -78,7 +78,7 @@ impl PendingReloadDelta {
     fn empty(reload_id: u64) -> Self {
         Self {
             reload_id,
-            edit_epoch: 0,
+            user_edit_epoch: 0,
             dirty_mask: PersonalizationMask::EMPTY,
             prefs: Personalization::default(),
             cli_overrides: CliPreferenceOverrides::default(),
@@ -100,7 +100,7 @@ struct CompletedReload {
 pub(crate) struct ReloadRequest {
     pub generation: u64,
     pub reload_id: u64,
-    pub edit_epoch: u64,
+    pub user_edit_epoch: u64,
     pub target: ClientPreferencesTarget,
     pub has_unresolved_edits: bool,
     pub sync_error_worker_seq: u64,
@@ -110,7 +110,7 @@ pub(crate) struct ReloadRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingSaveRequest {
     pub generation: u64,
-    pub edit_epoch: u64,
+    pub user_edit_epoch: u64,
     pub target: ClientPreferencesTarget,
     /// When `Some`, this is an explicit overwrite/retry bound to the exact reviewed disk baseline.
     pub reviewed_baseline: Option<ClientPreferences>,
@@ -123,7 +123,7 @@ pub(crate) struct PendingSaveRequest {
 enum WorkerTask {
     Poll {
         generation: u64,
-        edit_epoch: u64,
+        poll_invalidation_epoch: u64,
         target: ClientPreferencesTarget,
     },
     Reload {
@@ -139,7 +139,7 @@ enum WorkerTask {
 pub(crate) enum GuiPrefsEvent {
     Polled {
         generation: u64,
-        edit_epoch: u64,
+        poll_invalidation_epoch: u64,
         result: Result<ClientPreferences, String>,
     },
     Reloaded {
@@ -150,7 +150,7 @@ pub(crate) enum GuiPrefsEvent {
     },
     Saved {
         generation: u64,
-        edit_epoch: u64,
+        user_edit_epoch: u64,
         saved: ClientPreferences,
         success_notice: Option<String>,
     },
@@ -263,7 +263,8 @@ struct WorkerQueue {
     clean_recovery_seq: u64,
     clean_save_seq: u64,
     latest_reload_id: u64,
-    latest_edit_epoch: u64,
+    latest_user_edit_epoch: u64,
+    last_saved_user_edit_epoch: u64,
     lifecycle: WorkerLifecycle,
     executing: Option<WorkerOpKind>,
     save_entered: bool,
@@ -306,11 +307,19 @@ struct TestReloadPause {
     release_rx: std::sync::mpsc::Receiver<()>,
 }
 
+#[cfg(test)]
+struct TestPollPause {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+}
+
 struct GuiPrefsShared {
     state: Mutex<WorkerQueue>,
     cv: Condvar,
     #[cfg(test)]
     reload_pause: Mutex<Option<TestReloadPause>>,
+    #[cfg(test)]
+    poll_pause: Mutex<Option<TestPollPause>>,
 }
 
 /// Owned handle to the dedicated background FIFO OS worker thread for GUI client preferences.
@@ -337,7 +346,8 @@ impl GuiPrefsWorker {
                 clean_recovery_seq: 0,
                 clean_save_seq: 0,
                 latest_reload_id: 0,
-                latest_edit_epoch: 0,
+                latest_user_edit_epoch: 0,
+                last_saved_user_edit_epoch: 0,
                 lifecycle: WorkerLifecycle::Running,
                 executing: None,
                 save_entered: false,
@@ -353,6 +363,8 @@ impl GuiPrefsWorker {
             cv: Condvar::new(),
             #[cfg(test)]
             reload_pause: Mutex::new(None),
+            #[cfg(test)]
+            poll_pause: Mutex::new(None),
         });
         let events = PrefsEventQueue::default();
         let bg_shared = Arc::clone(&shared);
@@ -374,7 +386,8 @@ impl GuiPrefsWorker {
         if let Ok(mut q) = self.shared.state.lock() {
             q.generation = generation;
             q.latest_reload_id = 0;
-            q.latest_edit_epoch = 0;
+            q.latest_user_edit_epoch = 0;
+            q.last_saved_user_edit_epoch = 0;
             q.known_baseline = baseline;
             q.halted_for_error = baseline.is_none();
             q.reload_replaces_unsaved = false;
@@ -408,6 +421,21 @@ impl GuiPrefsWorker {
         (entered_rx, release_tx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_poll_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = self.shared.poll_pause.lock() {
+            *slot = Some(TestPollPause {
+                entered_tx,
+                release_rx,
+            });
+        }
+        (entered_rx, release_tx)
+    }
+
     pub(crate) fn ack_polled_baseline(
         &self,
         generation: u64,
@@ -417,7 +445,14 @@ impl GuiPrefsWorker {
     ) {
         if let Ok(mut q) = self.shared.state.lock()
             && q.generation == generation
-            && !q.is_busy()
+            && !matches!(
+                q.executing,
+                Some(WorkerOpKind::Save | WorkerOpKind::Reload(_))
+            )
+            && !matches!(
+                q.next_task,
+                Some(WorkerTask::Save(_) | WorkerTask::Reload { .. })
+            )
         {
             q.known_baseline = baseline;
             q.halted_for_error = halted_for_error;
@@ -431,7 +466,7 @@ impl GuiPrefsWorker {
     pub(crate) fn submit_poll(
         &self,
         generation: u64,
-        edit_epoch: u64,
+        poll_invalidation_epoch: u64,
         target: ClientPreferencesTarget,
     ) {
         if let Ok(mut q) = self.shared.state.lock() {
@@ -440,7 +475,7 @@ impl GuiPrefsWorker {
             }
             q.next_task = Some(WorkerTask::Poll {
                 generation,
-                edit_epoch,
+                poll_invalidation_epoch,
                 target,
             });
             self.shared.cv.notify_all();
@@ -448,9 +483,9 @@ impl GuiPrefsWorker {
     }
 
     /// Submits a reload request on the serialized worker. When this reload supersedes an
-    /// unacknowledged earlier reload while foreground still holds unresolved conflict/edits (and
-    /// no newer clean `Saved` already resolved them), returns `Some(current_clean_seq)` so the
-    /// caller invalidates the superseded reload's `clean_recovery_seq` advance.
+    /// unacknowledged earlier reload, displaces a queued save, or leaves unresolved edits (with no
+    /// newer clean `Saved` covering `req.user_edit_epoch`), returns `Some(current_clean_seq)` so
+    /// the caller invalidates any superseded reload's `clean_recovery_seq` advance.
     pub(crate) fn submit_reload(&self, req: ReloadRequest) -> Option<u64> {
         let Ok(mut q) = self.shared.state.lock() else {
             return None;
@@ -459,9 +494,12 @@ impl GuiPrefsWorker {
             return None;
         }
         q.latest_reload_id = req.reload_id;
-        q.latest_edit_epoch = q.latest_edit_epoch.max(req.edit_epoch);
-        let saved_resolved_fg = q.clean_save_seq > req.sync_error_worker_seq;
-        let still_unresolved = (!saved_resolved_fg && req.has_unresolved_edits)
+        q.latest_user_edit_epoch = q.latest_user_edit_epoch.max(req.user_edit_epoch);
+        let displaced_queued_save = matches!(q.next_task, Some(WorkerTask::Save(_)));
+        let saved_resolved_fg = q.last_saved_user_edit_epoch >= req.user_edit_epoch
+            && q.clean_save_seq > req.sync_error_worker_seq;
+        let still_unresolved = displaced_queued_save
+            || (!saved_resolved_fg && req.has_unresolved_edits)
             || q.unresolved_save_outcome.is_some()
             || q.pending_reload_delta
                 .as_ref()
@@ -493,7 +531,7 @@ impl GuiPrefsWorker {
         if q.is_stopping() || q.generation != generation {
             return false;
         }
-        q.latest_edit_epoch = q.latest_edit_epoch.max(delta.edit_epoch);
+        q.latest_user_edit_epoch = q.latest_user_edit_epoch.max(delta.user_edit_epoch);
         let reload_active = q.executing == Some(WorkerOpKind::Reload(delta.reload_id))
             || matches!(
                 &q.next_task,
@@ -503,7 +541,7 @@ impl GuiPrefsWorker {
             if let Some(prev) = &mut q.pending_reload_delta
                 && prev.reload_id == delta.reload_id
             {
-                prev.edit_epoch = delta.edit_epoch;
+                prev.user_edit_epoch = delta.user_edit_epoch;
                 prev.dirty_mask = prev.dirty_mask.union(delta.dirty_mask);
                 prev.prefs = delta.prefs;
                 prev.cli_overrides = delta.cli_overrides;
@@ -540,7 +578,7 @@ impl GuiPrefsWorker {
         let req = if let Some(completed) = &mut q.last_completed_reload
             && completed.reload_id == delta.reload_id
         {
-            completed.delta.edit_epoch = delta.edit_epoch;
+            completed.delta.user_edit_epoch = delta.user_edit_epoch;
             completed.delta.dirty_mask = completed.delta.dirty_mask.union(delta.dirty_mask);
             completed.delta.prefs = delta.prefs;
             completed.delta.cli_overrides = delta.cli_overrides;
@@ -548,7 +586,7 @@ impl GuiPrefsWorker {
             let merged = merge_reload_delta(completed.latest, &completed.delta);
             Some(PendingSaveRequest {
                 generation,
-                edit_epoch: completed.delta.edit_epoch,
+                user_edit_epoch: completed.delta.user_edit_epoch,
                 target: completed.target.clone(),
                 reviewed_baseline: None,
                 prefs: merged,
@@ -559,47 +597,51 @@ impl GuiPrefsWorker {
             None
         };
         if let Some(req) = req {
-            enqueue_or_coalesce_save(&mut q, req);
+            let queued = enqueue_or_coalesce_save(&mut q, req);
             self.shared.cv.notify_all();
-            return true;
+            return queued;
         }
         false
     }
 
-    pub(crate) fn submit_save(&self, req: PendingSaveRequest) {
-        if let Ok(mut q) = self.shared.state.lock() {
-            if q.is_stopping() || q.generation != req.generation {
-                return;
+    pub(crate) fn submit_save(&self, req: PendingSaveRequest) -> bool {
+        let Ok(mut q) = self.shared.state.lock() else {
+            return false;
+        };
+        if q.is_stopping() || q.generation != req.generation {
+            return false;
+        }
+        if req.reviewed_baseline.is_some() {
+            if q.known_baseline != req.reviewed_baseline
+                || matches!(q.next_task, Some(WorkerTask::Reload { .. }))
+            {
+                return false;
             }
-            q.latest_edit_epoch = q.latest_edit_epoch.max(req.edit_epoch);
-            if req.reviewed_baseline.is_some() {
-                if q.known_baseline != req.reviewed_baseline
-                    || matches!(q.next_task, Some(WorkerTask::Reload { .. }))
-                {
-                    return;
-                }
-                q.halted_for_error = false;
-                q.next_task = Some(WorkerTask::Save(req));
-            } else {
-                if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
-                    if q.unresolved_save_outcome.is_none() {
-                        let err = q.last_reload_error.as_ref().map_or_else(
-                            || {
-                                String::from(
-                                    "Preferences file is unreadable. Repair or move it aside, then Reload.",
-                                )
-                            },
-                            |(_, msg)| msg.clone(),
-                        );
-                        q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err));
-                    }
-                    self.shared.cv.notify_all();
-                    return;
-                }
-                enqueue_or_coalesce_save(&mut q, req);
+            q.latest_user_edit_epoch = q.latest_user_edit_epoch.max(req.user_edit_epoch);
+            q.halted_for_error = false;
+            q.next_task = Some(WorkerTask::Save(req));
+            self.shared.cv.notify_all();
+            return true;
+        }
+        q.latest_user_edit_epoch = q.latest_user_edit_epoch.max(req.user_edit_epoch);
+        if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
+            if q.unresolved_save_outcome.is_none() {
+                let err = q.last_reload_error.as_ref().map_or_else(
+                    || {
+                        String::from(
+                            "Preferences file is unreadable. Repair or move it aside, then Reload.",
+                        )
+                    },
+                    |(_, msg)| msg.clone(),
+                );
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err));
             }
             self.shared.cv.notify_all();
+            return false;
         }
+        let queued = enqueue_or_coalesce_save(&mut q, req);
+        self.shared.cv.notify_all();
+        queued
     }
 
     pub(crate) fn is_save_in_flight(&self) -> bool {
@@ -730,10 +772,10 @@ fn run_worker_loop(shared: &GuiPrefsShared, events: &PrefsEventQueue) {
         match task {
             WorkerTask::Poll {
                 generation,
-                edit_epoch,
+                poll_invalidation_epoch,
                 target,
             } => {
-                execute_poll(shared, events, generation, edit_epoch, &target);
+                execute_poll(shared, events, generation, poll_invalidation_epoch, &target);
             }
             WorkerTask::Reload {
                 generation,
@@ -753,9 +795,21 @@ fn execute_poll(
     shared: &GuiPrefsShared,
     events: &PrefsEventQueue,
     generation: u64,
-    edit_epoch: u64,
+    poll_invalidation_epoch: u64,
     target: &ClientPreferencesTarget,
 ) {
+    #[cfg(test)]
+    {
+        let pause = shared
+            .poll_pause
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(pause) = pause {
+            let _ = pause.entered_tx.send(());
+            let _ = pause.release_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
     let result = load_client_preferences_for(target).map_err(|err| err.to_string());
     let waker = {
         let Ok(mut q) = shared.state.lock() else {
@@ -787,11 +841,12 @@ fn execute_poll(
                         })
                     }
                 } else {
-                    // Keep q.known_baseline until the UI acknowledges this poll at the same edit_epoch,
-                    // so a local edit raced ahead of event delivery never rebases silently onto external disk.
+                    // Keep q.known_baseline until the UI acknowledges this poll at the same
+                    // poll_invalidation_epoch, so a local edit raced ahead of event delivery never
+                    // rebases silently onto external disk.
                     events.push(GuiPrefsEvent::Polled {
                         generation,
-                        edit_epoch,
+                        poll_invalidation_epoch,
                         result: Ok(latest),
                     })
                 }
@@ -810,7 +865,7 @@ fn execute_poll(
                 } else {
                     events.push(GuiPrefsEvent::Polled {
                         generation,
-                        edit_epoch,
+                        poll_invalidation_epoch,
                         result: Err(err),
                     })
                 }
@@ -880,7 +935,7 @@ fn execute_reload(
                     let merged = merge_reload_delta(*latest, &delta);
                     let req = PendingSaveRequest {
                         generation,
-                        edit_epoch: delta.edit_epoch,
+                        user_edit_epoch: delta.user_edit_epoch,
                         target: target.clone(),
                         reviewed_baseline: None,
                         prefs: merged,
@@ -893,7 +948,7 @@ fn execute_reload(
                         latest: *latest,
                         delta,
                     });
-                    enqueue_or_coalesce_save(&mut q, req);
+                    let _ = enqueue_or_coalesce_save(&mut q, req);
                 } else if is_current_reload {
                     q.unresolved_save_outcome = None;
                     q.reload_replaces_unsaved = false;
@@ -999,20 +1054,20 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
         }
         let waker = match outcome {
             SaveAttemptOutcome::Saved(saved) => {
-                let is_latest_without_reload = req.edit_epoch == q.latest_edit_epoch
-                    && !matches!(q.next_task, Some(WorkerTask::Reload { .. }));
                 q.known_baseline = Some(saved);
                 q.halted_for_error = false;
                 q.last_reload_error = None;
                 q.unresolved_save_outcome = None;
-                if is_latest_without_reload {
+                q.last_saved_user_edit_epoch =
+                    q.last_saved_user_edit_epoch.max(req.user_edit_epoch);
+                if req.user_edit_epoch == q.latest_user_edit_epoch {
                     q.reload_replaces_unsaved = false;
                     q.clean_recovery_seq = q.clean_recovery_seq.wrapping_add(1);
                     q.clean_save_seq = q.clean_recovery_seq;
                 }
                 events.push(GuiPrefsEvent::Saved {
                     generation: req.generation,
-                    edit_epoch: req.edit_epoch,
+                    user_edit_epoch: req.user_edit_epoch,
                     saved,
                     success_notice: req.success_notice,
                 })
@@ -1062,18 +1117,20 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
     }
 }
 
-fn enqueue_or_coalesce_save(q: &mut WorkerQueue, req: PendingSaveRequest) {
+fn enqueue_or_coalesce_save(q: &mut WorkerQueue, req: PendingSaveRequest) -> bool {
     match &mut q.next_task {
-        Some(WorkerTask::Reload { .. }) => {}
+        Some(WorkerTask::Reload { .. }) => false,
         Some(WorkerTask::Save(prev)) => {
-            prev.edit_epoch = req.edit_epoch;
+            prev.user_edit_epoch = req.user_edit_epoch;
             prev.prefs = req.prefs;
             prev.cli_overrides = req.cli_overrides;
             // Always replace notice unconditionally so a follow-up edit clears a queued reset notice.
             prev.success_notice = req.success_notice;
+            true
         }
         _ => {
             q.next_task = Some(WorkerTask::Save(req));
+            true
         }
     }
 }
@@ -1154,40 +1211,40 @@ mod tests {
 
         let mut prefs1 = Personalization::from(initial);
         prefs1.motion = MotionStyle::Off;
-        worker.submit_save(PendingSaveRequest {
+        assert!(worker.submit_save(PendingSaveRequest {
             generation: 1,
-            edit_epoch: 1,
+            user_edit_epoch: 1,
             target: target.clone(),
             reviewed_baseline: None,
             prefs: prefs1,
             cli_overrides: CliPreferenceOverrides::default(),
             success_notice: None,
-        });
+        }));
         assert!(worker.wait_until_save_entered(Duration::from_secs(2)));
 
         // Queue Reset with confirmation notice, then follow-up edit with None notice.
-        worker.submit_save(PendingSaveRequest {
+        assert!(worker.submit_save(PendingSaveRequest {
             generation: 1,
-            edit_epoch: 2,
+            user_edit_epoch: 2,
             target: target.clone(),
             reviewed_baseline: None,
             prefs: Personalization::default(),
             cli_overrides: CliPreferenceOverrides::default(),
             success_notice: Some(String::from("Reset defaults.")),
-        });
+        }));
         let prefs2 = Personalization {
             appearance: AppearanceChoice::Light,
             ..Personalization::default()
         };
-        worker.submit_save(PendingSaveRequest {
+        assert!(worker.submit_save(PendingSaveRequest {
             generation: 1,
-            edit_epoch: 3,
+            user_edit_epoch: 3,
             target,
             reviewed_baseline: None,
             prefs: prefs2,
             cli_overrides: CliPreferenceOverrides::default(),
             success_notice: None,
-        });
+        }));
 
         drop(lock_file);
         assert_eq!(
@@ -1239,7 +1296,7 @@ mod tests {
         let _ = worker.submit_reload(ReloadRequest {
             generation: 1,
             reload_id: 1,
-            edit_epoch: 1,
+            user_edit_epoch: 0,
             target: target.clone(),
             has_unresolved_edits: false,
             sync_error_worker_seq: 0,
@@ -1252,7 +1309,7 @@ mod tests {
         let _ = worker.submit_reload(ReloadRequest {
             generation: 1,
             reload_id: 2,
-            edit_epoch: 2,
+            user_edit_epoch: 0,
             target,
             has_unresolved_edits: false,
             sync_error_worker_seq: 0,
@@ -1265,7 +1322,7 @@ mod tests {
             1,
             PendingReloadDelta {
                 reload_id: 2,
-                edit_epoch: 3,
+                user_edit_epoch: 1,
                 dirty_mask: PersonalizationMask::APPEARANCE,
                 prefs: edited,
                 cli_overrides: CliPreferenceOverrides::default(),
@@ -1313,7 +1370,7 @@ mod tests {
             1,
             PendingReloadDelta {
                 reload_id: 7,
-                edit_epoch: 1,
+                user_edit_epoch: 1,
                 dirty_mask: PersonalizationMask::APPEARANCE,
                 prefs: Personalization {
                     appearance: AppearanceChoice::Dark,
@@ -1353,7 +1410,7 @@ mod tests {
         let _ = worker.submit_reload(ReloadRequest {
             generation: 1,
             reload_id: 2,
-            edit_epoch: 2,
+            user_edit_epoch: 1,
             target,
             has_unresolved_edits: true,
             sync_error_worker_seq: 0,

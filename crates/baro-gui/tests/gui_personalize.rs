@@ -1350,6 +1350,18 @@ fn gui_quit_flush_reports_foreground_unreadable_file_edits_without_worker() -> g
     );
     assert!(failed.warning_message().is_some());
 
+    // Opening the modal exposes the ReadError explanation via LiveStatusRegion (`Alert`) in a11y JSON.
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.simulate_accessibility_activation();
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert_rendered_prefs_live_node(
+        &mut vcx,
+        "prefs-error-banner",
+        "Alert",
+        "Repair this file or move it aside",
+    );
+
     // Repairing the file on disk while unsaved edits remain transitions foreground state to
     // Conflict on poll; quit flush must report Conflict instead of Clean!
     let valid = ClientPreferences::default();
@@ -1390,80 +1402,112 @@ fn assert_scrolled_in_modal_viewport(
     Ok(())
 }
 
+fn find_a11y_node_by_element_id(
+    vcx: &mut VisualTestContext,
+    element_id: &str,
+) -> Option<serde_json::Value> {
+    let raw = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let expected_id = format!("Name({element_id:?})");
+    parsed
+        .get("nodes")?
+        .as_object()?
+        .values()
+        .find(|node| {
+            node.get("element_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| id == expected_id || id == element_id)
+        })
+        .cloned()
+}
+
 fn assert_distinct_swatch_a11y_names(vcx: &mut VisualTestContext) -> gpui::Result<()> {
     vcx.simulate_accessibility_activation();
     vcx.refresh()?;
     vcx.run_until_parked();
-    let a11y_tree = vcx
-        .update(|window, _| window.debug_a11y_tree_json())
-        .unwrap_or_default();
-    for expected_name in [
-        "Light theme Native",
-        "Light theme Daylight",
-        "Dark theme Native",
-        "Dark theme Instrument",
+    for (element_id, expected_label) in [
+        ("prefs-light-native", "Light theme Native"),
+        ("prefs-light-daylight", "Light theme Daylight"),
+        ("prefs-dark-native", "Dark theme Native"),
+        ("prefs-dark-instrument", "Dark theme Instrument"),
     ] {
-        assert!(
-            a11y_tree.contains(expected_name),
-            "preferences modal a11y tree must expose distinct swatch label {expected_name:?}: {a11y_tree}"
-        );
+        let node = find_a11y_node_by_element_id(vcx, element_id);
+        assert!(node.is_some(), "missing a11y node for {element_id}");
+        if let Some(node) = node {
+            assert_eq!(
+                node.pointer("/aria/role")
+                    .and_then(serde_json::Value::as_str),
+                Some("RadioButton"),
+                "{element_id} must expose RadioButton role: {node}"
+            );
+            assert_eq!(
+                node.pointer("/aria/label")
+                    .and_then(serde_json::Value::as_str),
+                Some(expected_label),
+                "{element_id} must expose distinct polarity label: {node}"
+            );
+        }
     }
     Ok(())
 }
 
-fn assert_rendered_prefs_notice(vcx: &mut VisualTestContext, expected: &str) {
-    assert!(vcx.debug_bounds("prefs-notice").is_some());
-    let rendered_a11y = vcx
-        .update(|window, _| window.debug_a11y_tree_json())
-        .unwrap_or_default();
-    let marker = "\"element_id\": \"Name(\\\"prefs-notice\\\")\"";
-    let start = rendered_a11y.find(marker);
+fn assert_rendered_prefs_live_node(
+    vcx: &mut VisualTestContext,
+    element_id: &'static str,
+    expected_role: &str,
+    expected_substr: &str,
+) {
     assert!(
-        start.is_some(),
-        "prefs-notice node missing from modal a11y tree: {rendered_a11y}"
+        vcx.debug_bounds(element_id).is_some(),
+        "missing rendered bounds for {element_id}"
     );
-    if let Some(pos) = start {
-        let node_chunk = &rendered_a11y[pos..rendered_a11y.len().min(pos + 512)];
-        let expected_label = format!("\"label\": \"{expected}\"");
-        let expected_value = format!("\"value\": \"{expected}\"");
+    let node = find_a11y_node_by_element_id(vcx, element_id);
+    assert!(node.is_some(), "missing a11y node for {element_id}");
+    if let Some(node) = node {
+        assert_eq!(
+            node.pointer("/aria/role")
+                .and_then(serde_json::Value::as_str),
+            Some(expected_role),
+            "{element_id} must expose {expected_role} role: {node}"
+        );
+        let label = node
+            .pointer("/aria/label")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let value = node
+            .pointer("/aria/value")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         assert!(
-            node_chunk.contains("\"role\": \"Status\"")
-                && node_chunk.contains(&expected_label)
-                && node_chunk.contains(&expected_value),
-            "prefs-notice node must expose Status role, label, and value {expected:?}: {node_chunk}"
+            label.contains(expected_substr) && value.contains(expected_substr),
+            "{element_id} must expose label and value containing {expected_substr:?}: {node}"
         );
     }
 }
 
-#[test]
-fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
--> gpui::Result<()> {
+fn open_420px_conflict_modal(
+    path: &std::path::Path,
+) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
     use baro_core::preferences::{ClientPreferences, TerminalColors};
-    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
-
-    let dir = std::env::temp_dir().join(format!("baro-gui-scroll-420-{}-12", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let path = dir.join("preferences.json");
+    use barod::preferences::save_client_preferences_at;
 
     let initial = ClientPreferences::default();
-    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
-
-    // Reduced-height 420px window forces the preferences dialog to overflow and scroll vertically.
+    save_client_preferences_at(path, None, &initial, &initial)?;
     let (view, mut vcx) = open_view_with_size(size(px(1280.0), px(420.0)))?;
-    let set_path = path.clone();
+    let set_path = path.to_path_buf();
     vcx.update(|_, cx| {
         view.update(cx, |gui, _| {
             gui.set_personalization(Personalization::default(), Some(set_path), false);
         });
     });
-
     let external = ClientPreferences {
         motion: MotionStyle::Off,
         terminal_colors: TerminalColors::Dark,
         ..initial
     };
-    save_client_preferences_at(&path, None, &initial, &external).expect("external edit");
+    save_client_preferences_at(path, None, &initial, &external)?;
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
@@ -1471,10 +1515,23 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     });
     assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
-
     vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
     vcx.refresh()?;
     vcx.run_until_parked();
+    Ok((view, vcx))
+}
+
+#[test]
+fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
+-> gpui::Result<()> {
+    use barod::preferences::load_client_preferences_at;
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-scroll-420-{}-12", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("preferences.json");
+
+    let (view, mut vcx) = open_420px_conflict_modal(&path)?;
 
     let modal_bounds = vcx
         .debug_bounds("baro-prefs-modal")
@@ -1488,6 +1545,12 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     );
 
     assert_distinct_swatch_a11y_names(&mut vcx)?;
+    assert_rendered_prefs_live_node(
+        &mut vcx,
+        "prefs-error-banner",
+        "Alert",
+        "Preferences changed in another client",
+    );
 
     // Shift+Tab focuses `prefs-reset-btn`, then `prefs-save-over-btn`, scrolling both into view.
     vcx.simulate_keystrokes("shift-tab");
@@ -1523,8 +1586,10 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     activate_focused_key(&mut vcx, "enter")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after notice insertion")?;
-    assert_rendered_prefs_notice(
+    assert_rendered_prefs_live_node(
         &mut vcx,
+        "prefs-notice",
+        "Status",
         "Reset shared and desktop preferences to defaults (terminal colors kept).",
     );
     assert_eq!(
