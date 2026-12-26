@@ -6242,6 +6242,12 @@ impl BaroGuiView {
         }
     }
 
+    /// Latest non-error preferences confirmation notice (e.g. reset or reload notice), if any.
+    #[must_use]
+    pub fn preferences_notice(&self) -> Option<&str> {
+        self.prefs_ui.notice.as_deref()
+    }
+
     /// Opens the appearance and motion panel, queueing an async refresh on the worker thread.
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
         if self.manager.open || self.settings.open {
@@ -6539,13 +6545,33 @@ impl BaroGuiView {
             cx.notify();
             return;
         }
+        let has_unresolved_edits = matches!(
+            self.prefs_ui.sync_state,
+            PrefsSyncState::Conflict(_)
+                | PrefsSyncState::WriteFailed(_)
+                | PrefsSyncState::ReadError {
+                    has_unsaved_edits: true,
+                    ..
+                }
+        ) || self
+            .prefs_ui
+            .pending_reload
+            .is_some_and(|(_, mask)| mask.any());
         self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
         self.prefs_ui.reload_seq = self.prefs_ui.reload_seq.wrapping_add(1);
         let reload_id = self.prefs_ui.reload_seq;
         self.prefs_ui.pending_reload = Some((reload_id, PersonalizationMask::EMPTY));
         self.prefs_ui.last_poll = Instant::now();
-        if let Some(worker) = &self.prefs_ui.worker {
-            worker.submit_reload(self.prefs_ui.io_generation, reload_id, target);
+        if let Some(worker) = &self.prefs_ui.worker
+            && let Some(invalidated_seq) = worker.submit_reload(
+                self.prefs_ui.io_generation,
+                reload_id,
+                target,
+                has_unresolved_edits,
+                self.prefs_ui.sync_error_worker_seq,
+            )
+        {
+            self.prefs_ui.sync_error_worker_seq = invalidated_seq;
         }
         cx.notify();
     }
@@ -7024,13 +7050,17 @@ impl BaroGuiView {
         let tokens = mode.tokens_for(self.state.target_os(), appearance);
         let sample = GuiPalette::from_tokens_with_chrome(&tokens, self.state.platform_chrome());
         let selector = format!("{id}-{}", label.to_lowercase());
+        let group_label = match appearance {
+            SystemAppearance::Light => "Light theme",
+            SystemAppearance::Dark => "Dark theme",
+        };
         let focus_scroll = self.prefs_focus_scroll(selector.clone(), cx);
         let track = focus_scroll.focus_handle.clone();
         div()
             .id(SharedString::from(selector.clone()))
             .relative()
             .role(gpui::Role::RadioButton)
-            .aria_label(label.to_owned())
+            .aria_label(format!("{group_label} {label}"))
             .aria_toggled(active.into())
             .debug_selector(move || selector.clone())
             .track_focus(&track)

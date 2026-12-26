@@ -1390,6 +1390,27 @@ fn assert_scrolled_in_modal_viewport(
     Ok(())
 }
 
+fn assert_distinct_swatch_a11y_names(vcx: &mut VisualTestContext) -> gpui::Result<()> {
+    vcx.simulate_accessibility_activation();
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let a11y_tree = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap_or_default();
+    for expected_name in [
+        "Light theme Native",
+        "Light theme Daylight",
+        "Dark theme Native",
+        "Dark theme Instrument",
+    ] {
+        assert!(
+            a11y_tree.contains(expected_name),
+            "preferences modal a11y tree must expose distinct swatch label {expected_name:?}: {a11y_tree}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
 -> gpui::Result<()> {
@@ -1442,6 +1463,8 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
         "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
     );
 
+    assert_distinct_swatch_a11y_names(&mut vcx)?;
+
     // Shift+Tab focuses `prefs-reset-btn`, then `prefs-save-over-btn`, scrolling both into view.
     vcx.simulate_keystrokes("shift-tab");
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after shift-tab")?;
@@ -1458,12 +1481,25 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
         AppearanceChoice::Light
     );
 
-    // Activating Reset defaults inserts a success notice above the footer; layout-aware cache
-    // invalidation must keep the focused Reset button visible after notice insertion AND resize.
+    // Clear Save-over-disk notice via a normal edit so the modal starts notice-free, then activate
+    // Reset defaults and verify the Reset notice appears AND focused Reset stays visible.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.glass = false, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_notice().is_none()));
+
     vcx.simulate_keystrokes("shift-tab");
-    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "before reset")?;
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "notice-free before reset")?;
     activate_focused_key(&mut vcx, "enter")?;
     assert!(settle_prefs(&view, &mut vcx));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.preferences_notice().map(str::to_owned))
+            .as_deref(),
+        Some("Reset shared and desktop preferences to defaults (terminal colors kept).")
+    );
     assert_eq!(
         load_client_preferences_at(&path, None)
             .expect("reset saved")
@@ -1475,7 +1511,6 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     vcx.simulate_resize(size(px(1280.0), px(320.0)));
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after 320px resize")?;
 
-    // Shift+Tab 4 times reaches the Dark theme `Instrument` swatch, scrolls it into view, and Space activates.
     vcx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-dark-instrument", "theme swatch focus")?;
     activate_focused_key(&mut vcx, "space")?;
@@ -1485,16 +1520,12 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
         DarkTheme::Instrument
     );
 
-    // Tab forward 5 times wraps to the header Done button, scrolls it into view, and Enter closes.
     vcx.simulate_keystrokes("tab tab tab tab tab");
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-close-btn", "Done button focus")?;
     activate_focused_key(&mut vcx, "enter")?;
     vcx.refresh()?;
     vcx.run_until_parked();
-    assert!(
-        vcx.debug_bounds("baro-prefs-modal").is_none(),
-        "activating focused Done button via Enter must close the preferences modal"
-    );
+    assert!(vcx.debug_bounds("baro-prefs-modal").is_none());
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
@@ -1684,6 +1715,146 @@ fn gui_quit_flush_returns_clean_after_worker_recovery_before_foreground_drains_s
             .expect("retry saved")
             .appearance,
         AppearanceChoice::Dark
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_superseded_reload_then_malformed_reload_reports_failed_both_orderings() -> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::save_client_preferences_at;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-superseded-reload-{}-15",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+
+    // Conflict -> Reload A (Ok, not drained) -> file breaks -> Reload B (Err).
+    // BOTH immediate flush (without draining events) AND draining events then flushing must report Failed.
+    for drain_first in [false, true] {
+        save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+        let (view, mut vcx) = open_view()?;
+        let set_path = path.clone();
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, _| {
+                gui.set_personalization(Personalization::default(), Some(set_path), false);
+            });
+        });
+
+        save_client_preferences_at(&path, None, &initial, &external).expect("external conflict");
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+            });
+        });
+        assert!(settle_prefs(&view, &mut vcx));
+        assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+        vcx.update(|_, cx| {
+            view.update(cx, BaroGuiView::reload_client_preferences);
+        });
+        assert!(vcx.read_entity(&view, |v, _| {
+            v.wait_preferences_idle_blocking(Duration::from_secs(2))
+        }));
+
+        std::fs::write(&path, "{broken-reload-b").expect("corrupt before reload B");
+        vcx.update(|_, cx| {
+            view.update(cx, BaroGuiView::reload_client_preferences);
+        });
+        assert!(vcx.read_entity(&view, |v, _| {
+            v.wait_preferences_idle_blocking(Duration::from_secs(2))
+        }));
+
+        if drain_first {
+            let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+        }
+        let outcome = vcx.read_entity(&view, |v, _| {
+            v.flush_preferences_blocking(Duration::from_secs(1))
+        });
+        assert!(
+            matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
+            "superseded Reload A followed by malformed Reload B must flush Failed (drain_first={drain_first}), got {outcome:?}"
+        );
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_late_edit_after_malformed_reload_replaces_stale_conflict() -> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::save_client_preferences_at;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-conflict-late-edit-{}-16",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+    save_client_preferences_at(&path, None, &initial, &external).expect("external conflict");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    std::fs::write(&path, "{broken-after-conflict").expect("corrupt after conflict");
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::reload_client_preferences);
+    });
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.wait_preferences_idle_blocking(Duration::from_secs(2))
+    }));
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Dark, cx);
+        });
+    });
+    let outcome = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(1))
+    });
+    assert!(
+        matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
+        "late edit after malformed reload must replace stale Conflict with Failed, got {outcome:?}"
     );
 
     vcx.update(|window, _| window.remove_window());
