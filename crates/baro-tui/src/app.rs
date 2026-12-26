@@ -1414,6 +1414,7 @@ impl AppState {
             return true;
         }
         self.pinned_baseline = None;
+        self.release_auto_hold_if_done();
         if let Some(peak_idx) = self.history.find_peak_spike_index() {
             self.set_scrub_index(Some(peak_idx));
             self.comparison_notice = Some(ComparisonNotice::NoPrecedingHealthy);
@@ -1436,6 +1437,7 @@ impl AppState {
             return true;
         }
         self.pinned_baseline = None;
+        self.release_auto_hold_if_done();
         self.comparison_notice = Some(ComparisonNotice::NoPrecedingHealthy);
         true
     }

@@ -1075,3 +1075,62 @@ fn tui_auto_hold_syncs_after_host_switch_and_backfill() {
     state.inspector_open = true;
     assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
 }
+
+#[test]
+fn tui_compare_clearing_pin_with_no_spike_releases_held_auto_lens_and_reprojects() {
+    let mut config = baro_core::profiles::LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute profile");
+    compute.filter = String::from("no-matching-compute-workload");
+    let book = LensBook::try_from(config).expect("valid lens book");
+
+    let mut state = AppState::new(ThemeKind::Dark).with_lenses(book);
+    state.set_lens(1);
+
+    // Build healthy snapshots with no spikes in history so `c` clears the pin and stays live.
+    let mut compute_snap = healthy_snapshot("local", 1_000).expect("healthy");
+    for gpu in &mut compute_snap.gpus {
+        gpu.busy_pct = Percent::new(65.0);
+    }
+    let mut quiet = healthy_snapshot("local", 1_000).expect("healthy");
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = baro_core::types::Bytes(0);
+        proc.session_tag = None;
+    }
+
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_snapshot(s);
+    }
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+    assert_ne!(state.display_workloads().len(), 0);
+
+    // Pin a baseline with `p`, let Auto's live target move to Compute while held on Default.
+    state.handle_key(key(KeyCode::Char('p')));
+    assert!(state.pinned_baseline().is_some());
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_snapshot(s);
+    }
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Default)");
+    assert_ne!(state.display_workloads().len(), 0);
+
+    // Press `c` with no spike in history: clears pin, immediately releases Auto hold,
+    // reprojects workloads to Compute's filter, and opening inspector holds Compute (not Default).
+    state.handle_key(key(KeyCode::Char('c')));
+    assert!(state.pinned_baseline().is_none());
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Compute)");
+    assert_eq!(
+        state.display_workloads().len(),
+        0,
+        "expected Compute filter to reproject rows immediately after compare cleared pin"
+    );
+    state.inspector_open = true;
+    assert_eq!(state.evaluated().expect("eval").label, "Auto (Compute)");
+}

@@ -2854,3 +2854,42 @@ fn auto_hold_syncs_after_host_switch_backfill_and_pause_resume() {
         "expected Compute filter to reproject live workloads immediately on return_to_live"
     );
 }
+
+#[test]
+fn gui_pin_then_return_to_live_syncs_held_auto_lens_before_opening_inspector() {
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.set_lens(1);
+
+    let mut compute_snap = SimCollector::new(7).collect().expect("sim");
+    compute_snap.frame = None;
+    compute_snap.memory.psi = None;
+    let mut quiet = compute_snap.clone();
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_local_snapshot(s);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+
+    // Pin a sample (which pauses), let Auto's live target advance to Compute, then return_to_live.
+    state.apply_action(GuiAction::PinSample);
+    assert!(state.pinned_time().is_some());
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_local_snapshot(s);
+    }
+    state.return_to_live();
+    assert!(state.pinned_time().is_none());
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+
+    // Opening inspector before the next tick must hold Compute, not stale Default.
+    state.select_workload(String::from("inspect-target"), true);
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+}
