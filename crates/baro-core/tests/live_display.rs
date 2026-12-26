@@ -74,6 +74,45 @@ fn live_auto_ignores_a_transient_trigger_without_replaying_stale_readings() {
     );
 }
 
+#[test]
+fn live_auto_holds_switch_while_inspecting_and_releases_at_boundary() {
+    let lenses = LensBook::default();
+    let mut history = HistoryStore::default_five_minutes();
+    let mut compute = SimCollector::new(1).preseed_history(1).remove(0);
+    let mut quiet = compute.clone();
+    quiet.gpus.clear();
+    quiet.processes.clear();
+    for _ in 0..3 {
+        history.push(quiet.clone());
+    }
+    let held = Some(lenses.resolved_live(1, &history));
+    assert_eq!(held, Some(0));
+
+    // Three Compute samples arrive while inspecting: lens stays held at Default,
+    // health updates immediately from latest sample, and reason suggests Compute.
+    if let Some(gpu) = compute.gpus.first_mut() {
+        gpu.throttled = true;
+    }
+    for _ in 0..3 {
+        history.push(compute.clone());
+    }
+    let held_view = lenses
+        .evaluate_live_with_hold(1, &history, held)
+        .expect("held view");
+    assert_eq!(held_view.label, "Auto (Default)");
+    assert_eq!(held_view.health, baro_core::types::HealthState::Stalled);
+    assert_eq!(
+        lenses.auto_reason_live_with_hold(&history, held),
+        "Default · Auto suggests Compute (held while inspecting)"
+    );
+
+    // Once inspection ends (hold released), Auto switches cleanly to Compute.
+    let released = lenses
+        .evaluate_live_with_hold(1, &history, None)
+        .expect("released view");
+    assert_eq!(released.label, "Auto (Compute)");
+}
+
 fn workload(name: &str, cpu: f32, rss: u64) -> WorkloadGroup {
     WorkloadGroup {
         id: name.to_owned(),

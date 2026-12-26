@@ -65,13 +65,13 @@ Use `baro lenses create NAME` to start from Default. Add `--from NAME` to duplic
 | `--cpu-psi-warning N` | Set the CPU PSI “some” warning percentage from 1 to 100 on hosts with PSI. The default is 35. |
 | `--when RULE` | Allow Auto to select the lens when the rule matches. Use `never` to keep it manual. |
 
-Warnings apply to the host even when the corresponding metric is hidden or a workload filter is active. These visual warnings are separate from the [planned per-host alerts](https://github.com/mattpjohnston/baro/issues/36). Other pressure and stall signals remain in effect.
+Custom lens warnings apply to the active host workspace even when the corresponding metric is hidden or a workload filter is active. Host-level ambient peer health in the host rail, tray, and TUI host switcher uses the host defaults rather than per-lens presentation thresholds, and these visual warnings remain separate from the [planned per-host alerts](https://github.com/mattpjohnston/baro/issues/36). Other pressure and stall signals remain in effect.
 
 ## How Auto decides
 
 Auto checks for a frame stream (`frames`), GPU activity or VRAM demand (`compute`), multiple tagged sessions (`sessions`), then storage pressure (`storage`). For each signal it chooses the first visible matching lens. If none match, it uses Default. Gaming, Compute and Development start with the first three rules respectively. Server starts manual. Use `baro lenses edit Server --when storage` to opt in.
 
-In live mode, Auto waits for three consecutive samples to agree before switching, including when returning to Default. Until then it keeps the last confirmed choice in retained history, starting with Default. Scrubbing and `baro history --explain-auto` evaluate the chosen sample directly so a brief spike stays discoverable.
+In live mode, Auto waits for three consecutive samples to agree before switching, including when returning to Default. Until then it keeps the last confirmed choice in retained history, starting with Default. While an inspector or pinned baseline is open, Auto holds its current lens and shows `Auto suggests <Lens> (held while inspecting)` so the workspace does not reflow mid-read while health readings continue updating live. Host-level ambient peer health in the host rail, tray, and TUI host switcher stays decoupled from both manual and Auto lens thresholds. Scrubbing and `baro history --explain-auto` evaluate the chosen sample directly so a brief spike stays discoverable.
 
 ## Where settings live
 

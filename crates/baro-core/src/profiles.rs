@@ -334,8 +334,41 @@ impl LensBook {
 
     #[must_use]
     pub fn evaluate_live(&self, index: usize, history: &HistoryStore) -> Option<EvaluatedView> {
+        self.evaluate_live_with_hold(index, history, None)
+    }
+
+    /// Resolves the live lens, holding `held_resolved` when `Auto` is active during an
+    /// ongoing investigation (open inspector or pinned baseline).
+    #[must_use]
+    pub fn resolved_live_with_hold(
+        &self,
+        index: usize,
+        history: &HistoryStore,
+        held_resolved: Option<usize>,
+    ) -> usize {
+        if index == 1
+            && !self.0.hide_auto
+            && let Some(held) = held_resolved
+            && held != 1
+            && self.visible().nth(held).is_some()
+        {
+            return held;
+        }
+        self.resolved_live(index, history)
+    }
+
+    /// Evaluates the live view, holding `Auto` lens switches while an investigation is active.
+    /// Telemetry readings and health states still update immediately from the latest sample.
+    #[must_use]
+    pub fn evaluate_live_with_hold(
+        &self,
+        index: usize,
+        history: &HistoryStore,
+        held_resolved: Option<usize>,
+    ) -> Option<EvaluatedView> {
         let latest = history.latest()?;
-        let mut view = self.evaluate_resolved(index, self.resolved_live(index, history), latest);
+        let resolved = self.resolved_live_with_hold(index, history, held_resolved);
+        let mut view = self.evaluate_resolved(index, resolved, latest);
         if !view.auto_warnings.is_empty() {
             view.live_auto_ms = Some(latest.timestamp_ms);
         }
@@ -344,14 +377,36 @@ impl LensBook {
 
     #[must_use]
     pub fn auto_reason_live(&self, history: &HistoryStore) -> String {
+        self.auto_reason_live_with_hold(history, None)
+    }
+
+    /// Explains `Auto`'s live choice, surfacing a quiet suggestion when a lens switch is held
+    /// during active inspection rather than changing layout mid-read.
+    #[must_use]
+    pub fn auto_reason_live_with_hold(
+        &self,
+        history: &HistoryStore,
+        held_resolved: Option<usize>,
+    ) -> String {
         let Some(latest) = history.latest() else {
             return String::new();
         };
-        let choice = self.resolved_live(1, history);
-        if self.resolved(1, latest) == choice {
+        let live_choice = self.resolved_live(1, history);
+        if let Some(held) = held_resolved
+            && held != 1
+            && self.visible().nth(held).is_some()
+            && held != live_choice
+        {
+            return format!(
+                "{} · Auto suggests {} (held while inspecting)",
+                self.label(held),
+                self.label(live_choice)
+            );
+        }
+        if self.resolved(1, latest) == live_choice {
             self.auto_reason(latest)
         } else {
-            format!("{} · Waiting for a stable signal", self.label(choice))
+            format!("{} · Waiting for a stable signal", self.label(live_choice))
         }
     }
 

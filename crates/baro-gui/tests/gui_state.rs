@@ -2701,3 +2701,156 @@ fn partially_evicted_ribbons_leave_gaps_and_reject_clicks_in_expired_history() {
         assert_eq!(state.pinned_time(), Some(selected));
     }
 }
+
+#[test]
+fn auto_holds_lens_while_inspecting_and_decouples_peer_ambient_health() {
+    let mut config = LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute");
+    compute.memory_warning = 25;
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+        .with_lenses(LensBook::try_from(config).expect("valid"));
+    state.set_lens(1);
+
+    let mut compute_snap = SimCollector::new(7).collect().expect("sim");
+    compute_snap.frame = None;
+    compute_snap.memory.psi = None;
+    compute_snap.memory.pressure_pct = Percent::new(30.0);
+    let mut quiet = compute_snap.clone();
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+    quiet.processes.clear();
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_local_snapshot(s);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+
+    // Begin inspecting: Auto must hold Default even when 3 Compute samples arrive.
+    state.select_workload(String::from("inspect-target"), true);
+    assert!(state.is_inspecting());
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_local_snapshot(s);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert_eq!(
+        state
+            .lenses
+            .auto_reason_live_with_hold(state.history(), state.active_auto_hold()),
+        "Default · Auto suggests Compute (held while inspecting)"
+    );
+
+    // End inspection via CloseInspector: Auto transitions immediately even while selection remains.
+    state.apply_action(GuiAction::CloseInspector);
+    assert!(!state.is_inspecting());
+    assert!(state.selected_workload_id.is_some());
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+
+    // Peer ambient health stays decoupled from Compute's custom 25% memory_warning threshold
+    // (30% memory pressure is Healthy under host-level defaults).
+    assert_eq!(
+        state.peer_summaries().first().expect("local peer").health,
+        HealthState::Healthy
+    );
+
+    // Unfocused window opacity still respects the active lens warning (stays opaque at 1.0).
+    state.set_window_active(false);
+    assert!((state.effective_opacity() - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn auto_hold_syncs_after_host_switch_backfill_and_pause_resume() {
+    let mut config = LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|p| p.base == Lens::MlCompute)
+        .expect("compute");
+    compute.filter = String::from("no-matching-compute-workload");
+    let book = LensBook::try_from(config).expect("valid");
+
+    let mut state = GuiState::with_peers(
+        vec![
+            (HostId::new("host-a").expect("a"), PeerStatus::Local),
+            (HostId::new("host-b").expect("b"), PeerStatus::Local),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    )
+    .with_lenses(book);
+    state.set_lens(1);
+
+    let mut compute_snap = SimCollector::new(7).collect().expect("sim");
+    compute_snap.frame = None;
+    compute_snap.memory.psi = None;
+    let mut quiet = compute_snap.clone();
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+    for i in 0..3 {
+        let mut s = quiet.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_peer_snapshot(0, s);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+
+    // Switch to host B, let host A transition to Compute in background, switch back, open inspector.
+    state.select_host(1);
+    for i in 3..6 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_peer_snapshot(0, s);
+    }
+    state.select_host(0);
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    state.select_workload(String::from("inspect-target"), true);
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+
+    // Backfill while not inspecting syncs held_auto_lens before next tick.
+    state.apply_action(GuiAction::CloseInspector);
+    let backfill: Vec<_> = (6..9)
+        .map(|i| {
+            let mut s = quiet.clone();
+            s.timestamp_ms += i * 1000;
+            s
+        })
+        .collect();
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 0,
+        frames: backfill,
+        status: PeerStatus::Local,
+    });
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    assert!(state.visible_workloads().iter_all().next().is_some());
+    state.select_workload(String::from("inspect-target"), true);
+    assert_eq!(state.lens_label(), "Auto (Default)");
+
+    // Hold switch to Compute, pause, close inspector, then return_to_live: rows reproject to Compute.
+    for i in 9..12 {
+        let mut s = compute_snap.clone();
+        s.timestamp_ms += i * 1000;
+        state.push_peer_snapshot(0, s);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+    state.toggle_pause();
+    state.apply_action(GuiAction::CloseInspector);
+    state.return_to_live();
+    assert_eq!(state.lens_label(), "Auto (Compute)");
+    assert!(
+        state.visible_workloads().iter_all().next().is_none(),
+        "expected Compute filter to reproject live workloads immediately on return_to_live"
+    );
+}

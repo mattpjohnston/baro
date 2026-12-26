@@ -67,6 +67,7 @@ impl GuiState {
     pub(super) fn pin_sample(&mut self) {
         self.panel = None;
         if self.pinned_time.take().is_some() {
+            self.release_auto_hold_if_done();
             return;
         }
         let Some(frame) = self.active_snapshot() else {
@@ -91,6 +92,7 @@ impl GuiState {
             let time = pin.timestamp_ms;
             let Some(index) = self.history.exact_index(time) else {
                 self.pinned_time = None;
+                self.release_auto_hold_if_done();
                 self.panel = Some(Panel::Notice(
                     "The pin left local history. Pin another sample.",
                 ));
