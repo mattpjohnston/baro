@@ -3791,6 +3791,7 @@ struct NetworkRowLayout {
     gauge_px: f32,
     context_budget_rems: f32,
     wrap_context_to_second_line: bool,
+    stack_context_slots: bool,
 }
 
 fn network_row_layout(
@@ -3817,8 +3818,8 @@ fn network_row_layout(
     // Keep the network reading aligned with sibling rows whenever `>= 6.0rem` remain for
     // `2.75rem` `{count}d`/`{count}e` slots; reclaim unused blank gauge width below `6.0rem`
     // (with a 2px safety margin against float rounding). If even reclaiming the full gauge
-    // leaves `< 6.0rem`, wrap context onto a dedicated second line so slots never shrink below
-    // `NET_TIGHT_EVENT_REMS` (`2.75rem`).
+    // leaves `< 6.0rem`, wrap context onto a dedicated second line (stacking vertically if line 2
+    // itself is `< 6.0rem`) so slots never shrink below `NET_TIGHT_EVENT_REMS` (`2.75rem`).
     let gauge_px = if remaining_with_gauge >= min_tight_px {
         SUBSYS_GAUGE_PX
     } else {
@@ -3831,10 +3832,13 @@ fn network_row_layout(
     } else {
         single_line_budget_rems
     };
+    let stack_context_slots =
+        wrap_context_to_second_line && context_budget_rems < NET_TIGHT_EVENTS_REMS;
     NetworkRowLayout {
         gauge_px,
         context_budget_rems,
         wrap_context_to_second_line,
+        stack_context_slots,
     }
 }
 
@@ -3955,6 +3959,7 @@ fn render_wrapped_network_row(
     pal: &GuiPalette,
     metrics: DensityMetrics,
     fill_color: Hsla,
+    stack_slots: bool,
     context_children: Vec<Div>,
 ) -> Stateful<Div> {
     div()
@@ -3999,11 +4004,11 @@ fn render_wrapped_network_row(
                 } else {
                     fill_color
                 })
-                .h(rems(1.0))
-                .overflow_hidden()
                 .flex()
-                .flex_row()
-                .gap_2()
+                .when(stack_slots, |el| el.flex_col().gap_1())
+                .when(!stack_slots, |el| {
+                    el.h(rems(1.0)).overflow_hidden().flex_row().gap_2()
+                })
                 .children(context_children),
         )
 }
@@ -4025,7 +4030,15 @@ fn render_subsystem_row(
     let context_children =
         render_subsystem_context_fields(&row, network_layout.context_budget_rems);
     if row.metric == Metric::Network && network_layout.wrap_context_to_second_line {
-        return render_wrapped_network_row(idx, row, pal, metrics, fill_color, context_children);
+        return render_wrapped_network_row(
+            idx,
+            row,
+            pal,
+            metrics,
+            fill_color,
+            network_layout.stack_context_slots,
+            context_children,
+        );
     }
     let gauge_px = if row.metric == Metric::Network {
         network_layout.gauge_px

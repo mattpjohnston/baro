@@ -1284,13 +1284,101 @@ fn network_errors_remain_visible_on_single_line_at_900px_gui_width() -> TestResu
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetSlotArrangement {
+    SingleLine,
+    WrappedRow,
+    WrappedStacked,
+}
+
 struct CompactNetCase<'a> {
     viewport: Size<Pixels>,
     zoom_steps: u8,
     expected_budget_rems: f32,
     expected_drops_rems: f32,
     expected_errs_rems: f32,
+    arrangement: NetSlotArrangement,
     label: &'a str,
+}
+
+fn assert_network_slot_geometry(
+    spec: &CompactNetCase<'_>,
+    actual_rem: f32,
+    row_bounds: Bounds<Pixels>,
+    reading_bounds: Bounds<Pixels>,
+    drops_bounds: Bounds<Pixels>,
+    errs_bounds: Bounds<Pixels>,
+) {
+    let expected_drops_px = spec.expected_drops_rems * actual_rem;
+    let expected_errs_px = spec.expected_errs_rems * actual_rem;
+    if spec.zoom_steps == 8 {
+        assert!(
+            drops_bounds.size.width / px(1.0) >= 87.5 && errs_bounds.size.width / px(1.0) >= 87.5,
+            "{}: 2x slot width below 2.75rem (88px) for 9999d/9999e: drops={drops_bounds:?} errs={errs_bounds:?}",
+            spec.label
+        );
+    }
+    assert!(
+        (drops_bounds.size.width / px(1.0) - expected_drops_px).abs() < 0.5
+            && (errs_bounds.size.width / px(1.0) - expected_errs_px).abs() < 0.5,
+        "{}: expected slot widths ({expected_drops_px}px, {expected_errs_px}px), got drops={drops_bounds:?} errs={errs_bounds:?}",
+        spec.label
+    );
+    assert!(
+        drops_bounds.origin.x + drops_bounds.size.width
+            <= row_bounds.origin.x + row_bounds.size.width
+            && errs_bounds.origin.x + errs_bounds.size.width
+                <= row_bounds.origin.x + row_bounds.size.width,
+        "{}: slots clipped past row right edge: drops={drops_bounds:?} errs={errs_bounds:?} row={row_bounds:?}",
+        spec.label
+    );
+    match spec.arrangement {
+        NetSlotArrangement::SingleLine => {
+            assert_eq!(drops_bounds.origin.y, errs_bounds.origin.y);
+            assert!(
+                drops_bounds.origin.x + drops_bounds.size.width < errs_bounds.origin.x,
+                "{}: drops overlapped errors: {drops_bounds:?} vs {errs_bounds:?}",
+                spec.label
+            );
+        }
+        NetSlotArrangement::WrappedRow => {
+            assert_eq!(drops_bounds.origin.y, errs_bounds.origin.y);
+            assert!(
+                drops_bounds.origin.x + drops_bounds.size.width < errs_bounds.origin.x,
+                "{}: wrapped drops overlapped errors: {drops_bounds:?} vs {errs_bounds:?}",
+                spec.label
+            );
+            assert!(
+                drops_bounds.origin.y >= reading_bounds.bottom()
+                    && errs_bounds.origin.y >= reading_bounds.bottom(),
+                "{}: wrapped slots did not sit below reading: reading={reading_bounds:?} drops={drops_bounds:?} errs={errs_bounds:?}",
+                spec.label
+            );
+            assert!(
+                drops_bounds.bottom() <= row_bounds.bottom()
+                    && errs_bounds.bottom() <= row_bounds.bottom(),
+                "{}: wrapped slots overflowed row bottom: row={row_bounds:?} drops={drops_bounds:?} errs={errs_bounds:?}",
+                spec.label
+            );
+        }
+        NetSlotArrangement::WrappedStacked => {
+            assert!(
+                drops_bounds.origin.y >= reading_bounds.bottom(),
+                "{}: stacked drops did not sit below reading: reading={reading_bounds:?} drops={drops_bounds:?}",
+                spec.label
+            );
+            assert!(
+                errs_bounds.origin.y >= drops_bounds.bottom(),
+                "{}: stacked errors overlapped drops vertically: drops={drops_bounds:?} errs={errs_bounds:?}",
+                spec.label
+            );
+            assert!(
+                errs_bounds.bottom() <= row_bounds.bottom(),
+                "{}: stacked errors overflowed row bottom: row={row_bounds:?} errs={errs_bounds:?}",
+                spec.label
+            );
+        }
+    }
 }
 
 fn verify_compact_network_slots_mounted(
@@ -1324,35 +1412,13 @@ fn verify_compact_network_slots_mounted(
         "baro-net-ctx-3",
     ];
     let before = capture_bounds(&mut vcx, &selectors)?;
-    let row_bounds = before.first().ok_or("row")?.1;
-    let drops_bounds = before.get(2).ok_or("drops")?.1;
-    let errs_bounds = before.get(3).ok_or("errs")?.1;
-    let expected_drops_px = spec.expected_drops_rems * actual_rem;
-    let expected_errs_px = spec.expected_errs_rems * actual_rem;
-    if spec.zoom_steps == 8 {
-        assert!(
-            drops_bounds.size.width / px(1.0) >= 87.5 && errs_bounds.size.width / px(1.0) >= 87.5,
-            "{}: 2x slot width below 2.75rem (88px) for 9999d/9999e: drops={drops_bounds:?} errs={errs_bounds:?}",
-            spec.label
-        );
-    }
-    assert!(
-        (drops_bounds.size.width / px(1.0) - expected_drops_px).abs() < 0.5
-            && (errs_bounds.size.width / px(1.0) - expected_errs_px).abs() < 0.5,
-        "{}: expected slot widths ({expected_drops_px}px, {expected_errs_px}px), got drops={drops_bounds:?} errs={errs_bounds:?}",
-        spec.label
-    );
-    assert_eq!(drops_bounds.origin.y, errs_bounds.origin.y);
-    assert!(
-        drops_bounds.origin.x + drops_bounds.size.width < errs_bounds.origin.x,
-        "{}: drops slot overlapped errors slot: {drops_bounds:?} vs {errs_bounds:?}",
-        spec.label
-    );
-    assert!(
-        errs_bounds.origin.x + errs_bounds.size.width
-            <= row_bounds.origin.x + row_bounds.size.width,
-        "{}: errors slot clipped past row edge: {errs_bounds:?} vs {row_bounds:?}",
-        spec.label
+    assert_network_slot_geometry(
+        spec,
+        actual_rem,
+        before.first().ok_or("row")?.1,
+        before.get(1).ok_or("reading")?.1,
+        before.get(2).ok_or("drops")?.1,
+        before.get(3).ok_or("errs")?.1,
     );
 
     for (step, (sample, &(_, _, exp_drops, exp_errs))) in
@@ -1430,7 +1496,8 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
 
     // Single-line compact (`3.75rem`) at 560px@1x, 900px@2x, 800px@2x, and wrapped 440px@2x;
     // single-line tight (`2.75rem`, reclaiming unused gauge) at 768px@2x and 640px@2x;
-    // wrapped 2-line full event slots (`6.25rem`/`6.75rem` on `15.0rem` line 2) at 512px@2x.
+    // wrapped 2-line full event slots (`6.25rem`/`6.75rem`) at 512px@2x;
+    // stacked tight (`2.75rem` each, `flex_col`) at 200px@2x (`5.25rem < 6.0rem`).
     for spec in [
         CompactNetCase {
             viewport: size(px(560.0), px(700.0)),
@@ -1438,6 +1505,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 13.0,
             expected_drops_rems: 3.75,
             expected_errs_rems: 3.75,
+            arrangement: NetSlotArrangement::SingleLine,
             label: "560px@1x",
         },
         CompactNetCase {
@@ -1446,6 +1514,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 11.375,
             expected_drops_rems: 3.75,
             expected_errs_rems: 3.75,
+            arrangement: NetSlotArrangement::SingleLine,
             label: "900px@2x",
         },
         CompactNetCase {
@@ -1454,6 +1523,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 8.25,
             expected_drops_rems: 3.75,
             expected_errs_rems: 3.75,
+            arrangement: NetSlotArrangement::SingleLine,
             label: "800px@2x",
         },
         CompactNetCase {
@@ -1462,6 +1532,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 12.75,
             expected_drops_rems: 3.75,
             expected_errs_rems: 3.75,
+            arrangement: NetSlotArrangement::WrappedRow,
             label: "440px@2x-wrapped",
         },
     ] {
@@ -1474,6 +1545,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 7.25,
             expected_drops_rems: 2.75,
             expected_errs_rems: 2.75,
+            arrangement: NetSlotArrangement::SingleLine,
             label: "768px@2x",
         },
         CompactNetCase {
@@ -1482,7 +1554,17 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 6.0625,
             expected_drops_rems: 2.75,
             expected_errs_rems: 2.75,
+            arrangement: NetSlotArrangement::SingleLine,
             label: "640px@2x",
+        },
+        CompactNetCase {
+            viewport: size(px(200.0), px(700.0)),
+            zoom_steps: 8,
+            expected_budget_rems: 5.25,
+            expected_drops_rems: 2.75,
+            expected_errs_rems: 2.75,
+            arrangement: NetSlotArrangement::WrappedStacked,
+            label: "200px@2x-stacked",
         },
     ] {
         verify_compact_network_slots_mounted(&spec, &frames, &TIGHT_EVENT_CASES)?;
@@ -1494,6 +1576,7 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
             expected_budget_rems: 15.0,
             expected_drops_rems: 6.25,
             expected_errs_rems: 6.75,
+            arrangement: NetSlotArrangement::WrappedRow,
             label: "512px@2x-wrapped",
         },
         &frames,
