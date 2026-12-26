@@ -446,7 +446,8 @@ fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> T
     let absent_open = render_to_string(&state, 116, 32);
     assert!(
         absent_open.contains("Inspector: Workload unavailable")
-            && absent_open.contains("Selected workload is absent in"),
+            && absent_open.contains("Workload absent in this sample.")
+            && absent_open.contains("j/k to select, Enter to close."),
         "{absent_open}"
     );
     assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
@@ -674,7 +675,8 @@ fn hidden_or_regrouped_selection_distinguishes_lens_hiding_from_sample_absence()
     let absent_wide = render_to_string(&state, 116, 32);
     assert!(
         absent_wide.contains("Inspector: Workload unavailable")
-            && absent_wide.contains("Selected workload is absent in"),
+            && absent_wide.contains("Workload absent in this sample.")
+            && absent_wide.contains("j/k to select, Enter to close."),
         "{absent_wide}"
     );
     Ok(())
@@ -719,7 +721,8 @@ fn active_text_filter_does_not_mask_disappeared_workload_as_filter_mismatch() ->
     assert!(
         absent_open.contains("Workload (absent)")
             && absent_open.contains("Inspector: Workload unavailable")
-            && absent_open.contains("Selected workload is absent in")
+            && absent_open.contains("Workload absent in this sample.")
+            && absent_open.contains("j/k to select, Enter to close.")
             && !absent_open.contains("Inspector: No matching workload"),
         "{absent_open}"
     );
@@ -779,7 +782,7 @@ fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> Te
         wide_open.contains("Workload (partial)")
             && wide_open.contains("Inspector: Partial sample")
             && wide_open.contains("Not kept in compacted sample.")
-            && wide_open.contains("Press j/k or Enter to reselect.")
+            && wide_open.contains("j/k to select, Enter to close.")
             && !wide_open.contains("(selection absent)")
             && !wide_open.contains("absent in"),
         "{wide_open}"
@@ -789,7 +792,7 @@ fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> Te
     assert!(
         compact_82x18.contains("Inspector: Partial sample")
             && compact_82x18.contains("Not kept in compacted sample.")
-            && compact_82x18.contains("Press j/k or Enter to reselect.")
+            && compact_82x18.contains("j/k to select, Enter to close.")
             && !compact_82x18.contains("absent in"),
         "82x18 compact inspector clipped partial-history explanation:\n{compact_82x18}"
     );
@@ -1629,6 +1632,104 @@ fn network_independent_counter_transitions_and_large_counts_hold_anchors_across_
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn network_active_errors_remain_visible_at_44_cols_and_100g_45_cols() -> TestResult {
+    // 44 cols (`budget = 26`): both drops and compact errors (`2e/s`) must stay visible and
+    // anchored across `0/0 -> 8/0 -> 8/2 -> 0/2 -> 0/0`.
+    let cases_44: [(u64, u64); 5] = [(0, 0), (8, 0), (8, 2), (0, 2), (0, 0)];
+    let mut state_44 = AppState::with_history(
+        vec![{
+            let mut s = base_snapshot(560_000)?;
+            s.network.recv_bytes_per_sec = 40 * 1_048_576;
+            s.network.send_bytes_per_sec = 10 * 1_048_576;
+            s
+        }],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let init_44 = draw_lines(&state_44, 44, 24);
+    let net_y_44 = init_44
+        .iter()
+        .position(|l| l.starts_with(" Network"))
+        .ok_or("net44")?;
+    let init_line_44 = init_44.get(net_y_44).ok_or("net44 line")?;
+    let drops_col_44 = init_line_44.find("/s drops").ok_or("drops44")?;
+    let errs_col_44 = init_line_44.find("e/s").ok_or("errs44")?;
+    for (idx, &(drops, errs)) in cases_44.iter().enumerate().skip(1) {
+        let mut s = base_snapshot(560_000 + u64::try_from(idx)? * 1_000)?;
+        s.network.recv_bytes_per_sec = 40 * 1_048_576;
+        s.network.send_bytes_per_sec = 10 * 1_048_576;
+        s.network.drops_per_sec = drops;
+        s.network.errs_per_sec = errs;
+        state_44.push_snapshot(s);
+        let lines = draw_lines(&state_44, 44, 24);
+        let net_line = lines.get(net_y_44).ok_or("net44 step")?;
+        assert_eq!(
+            net_line.find("/s drops"),
+            Some(drops_col_44),
+            "{net_line:?}"
+        );
+        assert_eq!(net_line.find("e/s"), Some(errs_col_44), "{net_line:?}");
+        assert!(
+            net_line.contains(&format!("{drops}/s drops"))
+                && net_line.contains(&format!("{errs}e/s")),
+            "44-col active events dropped at step {idx}: {net_line:?}"
+        );
+    }
+
+    // 45 cols with 8-char `100.0G/s` throughput (`budget = 26`) must keep active errors visible
+    // for both `0 drops / 2 errors` and `8 drops / 2 errors` (and 5-digit `10_000 drops`).
+    for (idx, &(drops, errs, expected_drops)) in [
+        (0_u64, 2_u64, "0/s drops"),
+        (8, 2, "8/s drops"),
+        (10_000, 2, "10k/s drops"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut s = base_snapshot(570_000 + u64::try_from(idx)? * 1_000)?;
+        s.network.recv_bytes_per_sec = 100 * 1_073_741_824;
+        s.network.send_bytes_per_sec = 0;
+        s.network.drops_per_sec = drops;
+        s.network.errs_per_sec = errs;
+        let state = AppState::with_history(vec![s], ThemePalette::from_kind(ThemeKind::Dark));
+        let lines = draw_lines(&state, 45, 24);
+        let net_line = lines
+            .iter()
+            .find(|l| l.starts_with(" Network"))
+            .ok_or("net45 100G")?;
+        assert!(
+            net_line.contains("100.0G/s")
+                && net_line.contains(expected_drops)
+                && net_line.contains(&format!("{errs}e/s")),
+            "45-col 100G/s dropped active errors: {net_line:?}"
+        );
+    }
+
+    // Extreme narrow widths (< 34 cols, budget < 16) prioritize active errors over idle drops.
+    let mut tiny = base_snapshot(580_000)?;
+    tiny.network.recv_bytes_per_sec = 40 * 1_048_576;
+    tiny.network.drops_per_sec = 0;
+    tiny.network.errs_per_sec = 2;
+    let tiny_state = AppState::with_history(vec![tiny], ThemePalette::from_kind(ThemeKind::Dark));
+    let tiny_32 = draw_lines(&tiny_state, 32, 24)
+        .into_iter()
+        .find(|l| l.starts_with(" Network"))
+        .ok_or("net32")?;
+    assert!(
+        tiny_32.contains("2/s errors"),
+        "32-col network row hid active errors behind idle drops: {tiny_32:?}"
+    );
+    let tiny_28 = draw_lines(&tiny_state, 28, 24)
+        .into_iter()
+        .find(|l| l.starts_with(" Network"))
+        .ok_or("net28")?;
+    assert!(
+        tiny_28.contains("2e/s"),
+        "28-col network row hid compact active errors: {tiny_28:?}"
+    );
     Ok(())
 }
 

@@ -17,7 +17,9 @@ use baro_core::types::{
 use baro_gui::actions::GuiAction;
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
-use baro_gui::view::{BaroGuiView, TelemetrySource, build_subsystem_rows};
+use baro_gui::view::{
+    BaroGuiView, TelemetrySource, build_subsystem_rows, network_context_slots_for_budget,
+};
 use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext,
     point, px, size,
@@ -1277,6 +1279,90 @@ fn network_errors_remain_visible_on_single_line_at_900px_gui_width() -> TestResu
             &before,
             &format!("900px network transition step {step}"),
         )?;
+    }
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() -> TestResult {
+    let cases: [(u64, u64, &str, &str); 6] = [
+        (0, 0, "0d/s", "0e/s"),
+        (8, 0, "8d/s", "0e/s"),
+        (8, 2, "8d/s", "2e/s"),
+        (0, 2, "0d/s", "2e/s"),
+        (10_000, 2, "10kd/s", "2e/s"),
+        (0, 0, "0d/s", "0e/s"),
+    ];
+    let mut frames = Vec::with_capacity(cases.len());
+    for (idx, &(drops, errs, _, _)) in cases.iter().enumerate() {
+        let mut f =
+            fixture_snapshot(460_000 + u64::try_from(idx).map_err(|e| e.to_string())? * 1_000)?;
+        f.network.recv_bytes_per_sec = 90 * 1_048_576;
+        f.network.send_bytes_per_sec = 30 * 1_048_576;
+        f.network.drops_per_sec = drops;
+        f.network.errs_per_sec = errs;
+        frames.push(f);
+    }
+
+    // 560px default scaling (`13.0rem < 13.5rem`) renders compact two-counter slots (`d/s`, `e/s`)
+    // side-by-side without ever flipping slot identity across `0/0 -> 8/0 -> 8/2 -> 0/2 -> 0/0`.
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(frames.first().ok_or("f0")?.clone());
+    let (view, mut vcx) =
+        mount_gui(state, size(px(560.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+
+    assert!(vcx.debug_bounds("baro-net-ctx-0").is_none());
+    assert!(vcx.debug_bounds("baro-net-ctx-1").is_none());
+    let selectors = ["baro-subsys-row-4", "baro-net-ctx-2", "baro-net-ctx-3"];
+    let before = capture_bounds(&mut vcx, &selectors)?;
+    let row_bounds = before.first().ok_or("row")?.1;
+    let drops_bounds = before.get(1).ok_or("drops")?.1;
+    let errs_bounds = before.get(2).ok_or("errs")?.1;
+    assert_eq!(drops_bounds.origin.y, errs_bounds.origin.y);
+    assert!(
+        drops_bounds.origin.x + drops_bounds.size.width < errs_bounds.origin.x,
+        "drops slot overlapped errors slot at 560px: {drops_bounds:?} vs {errs_bounds:?}"
+    );
+    assert!(
+        errs_bounds.origin.x + errs_bounds.size.width
+            <= row_bounds.origin.x + row_bounds.size.width,
+        "errors slot clipped past row edge at 560px: {errs_bounds:?} vs {row_bounds:?}"
+    );
+
+    for (step, (sample, &(_, _, exp_drops, exp_errs))) in
+        frames.iter().zip(cases.iter()).enumerate()
+    {
+        if step > 0 {
+            push_frame(&view, &mut vcx, sample.clone())?;
+        }
+        assert!(vcx.debug_bounds("baro-net-ctx-0").is_none());
+        assert!(vcx.debug_bounds("baro-net-ctx-1").is_none());
+        assert_bounds_unchanged(
+            &mut vcx,
+            &before,
+            &format!("560px compact network slot transition step {step}"),
+        )?;
+        vcx.read_entity(&view, |v, _| -> TestResult {
+            let active = v.state.active_view();
+            let rows = build_subsystem_rows(
+                active.snapshot.ok_or("snap")?,
+                active.evaluated.as_ref().ok_or("eval")?,
+            );
+            let net_row = rows
+                .iter()
+                .find(|r| r.metric == Metric::Network)
+                .ok_or("net row")?;
+            // Verify both 560px@1x (13.0rem) and 800px@2x (10.5rem) keep exact `(2, drops)` and `(3, errors)` identities.
+            for budget in [13.0_f32, 10.5] {
+                assert_eq!(
+                    network_context_slots_for_budget(net_row, budget),
+                    vec![(2, String::from(exp_drops)), (3, String::from(exp_errs))],
+                    "narrow GUI slot identity flipped at budget {budget} step {step}"
+                );
+            }
+            Ok(())
+        })?;
     }
     close_gui(vcx);
     Ok(())

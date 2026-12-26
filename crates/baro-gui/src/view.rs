@@ -3774,6 +3774,7 @@ pub struct SubsystemRowView {
 const NET_RX_TX_REMS: f32 = 5.5;
 const NET_DROPS_REMS: f32 = 6.25;
 const NET_ERRORS_REMS: f32 = 6.75;
+const NET_COMPACT_EVENT_REMS: f32 = 4.0;
 const NET_GAP_REMS: f32 = 0.5;
 const NET_ALL_FOUR_REMS: f32 =
     NET_RX_TX_REMS * 2.0 + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 3.0;
@@ -3801,26 +3802,43 @@ fn subsystem_context_budget_rems(
     (workspace_w - fixed_px).max(0.0) / rem
 }
 
-fn network_context_slot_width(
+fn network_context_slot(
     field_idx: usize,
+    field: &str,
     budget_rems: f32,
-    has_active_drops: bool,
-    has_active_errs: bool,
-) -> Option<gpui::Rems> {
-    let show = match field_idx {
-        0 => budget_rems >= NET_RX_EVENTS_REMS,
-        1 => budget_rems >= NET_ALL_FOUR_REMS,
-        2 => budget_rems >= NET_EVENTS_ONLY_REMS || (has_active_drops && !has_active_errs),
-        _ => budget_rems >= NET_EVENTS_ONLY_REMS || has_active_errs || !has_active_drops,
-    };
-    if !show {
-        return None;
+) -> Option<(gpui::Rems, String)> {
+    match field_idx {
+        0 if budget_rems >= NET_RX_EVENTS_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
+        1 if budget_rems >= NET_ALL_FOUR_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
+        2 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_DROPS_REMS), field.to_owned())),
+        2 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}d/s")))
+        }
+        3 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_ERRORS_REMS), field.to_owned())),
+        3 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}e/s")))
+        }
+        _ => None,
     }
-    Some(match field_idx {
-        0 | 1 => rems(NET_RX_TX_REMS),
-        2 => rems(NET_DROPS_REMS),
-        _ => rems(NET_ERRORS_REMS),
-    })
+}
+
+/// Returns the rendered `(slot_index, text)` pairs for a network subsystem row at `budget_rems`.
+#[must_use]
+pub fn network_context_slots_for_budget(
+    row: &SubsystemRowView,
+    budget_rems: f32,
+) -> Vec<(usize, String)> {
+    row.context
+        .split("  ")
+        .filter(|field| !field.is_empty())
+        .enumerate()
+        .filter_map(|(field_idx, field)| {
+            let (_, text) = network_context_slot(field_idx, field, budget_rems)?;
+            Some((field_idx, text))
+        })
+        .collect()
 }
 
 fn render_subsystems_section(
@@ -3865,32 +3883,20 @@ fn render_subsystems_section(
 
 fn render_subsystem_context_fields(row: &SubsystemRowView, context_budget_rems: f32) -> Vec<Div> {
     let is_network = row.metric == Metric::Network;
-    let fields: Vec<&str> = row
-        .context
+    row.context
         .split("  ")
         .filter(|field| !field.is_empty())
-        .collect();
-    let has_active_drops = fields.get(2).is_some_and(|f| !f.starts_with("0 "));
-    let has_active_errs = fields.get(3).is_some_and(|f| !f.starts_with("0 "));
-
-    fields
-        .into_iter()
         .enumerate()
         .filter_map(|(field_idx, field)| {
             if is_network {
-                let slot_w = network_context_slot_width(
-                    field_idx,
-                    context_budget_rems,
-                    has_active_drops,
-                    has_active_errs,
-                )?;
+                let (slot_w, text) = network_context_slot(field_idx, field, context_budget_rems)?;
                 Some(
                     div()
                         .w(slot_w)
                         .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .child(field.to_owned()),
+                        .child(text),
                 )
             } else {
                 Some(

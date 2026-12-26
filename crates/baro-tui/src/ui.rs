@@ -1608,11 +1608,13 @@ fn network_context_fields(snap: &SystemSnapshot) -> [ContextField; 4] {
     // Reserve fixed tabular widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`, `{:>4}/s errors`)
     // and width-only priorities (`drops`/`errors` > `Rx` > `Tx`) so readings never shift
     // horizontally across digit growth or independent zero/non-zero counter transitions.
+    // Compact forms (`{:>4}d/s`, `{:>4}e/s`) keep both drops and errors visible at 44 cols or
+    // when aggregate throughput exceeds 7 cols (e.g. `100.0G/s` at 45 cols).
     [
         ContextField::new(format!("Rx {rx:>7}"), 1),
         ContextField::new(format!("Tx {tx:>7}"), 2),
-        ContextField::new(format!("{drops:>4}/s drops"), 0),
-        ContextField::new(format!("{errs:>4}/s errors"), 0),
+        ContextField::with_compact(format!("{drops:>4}/s drops"), format!("{drops:>4}d/s"), 0),
+        ContextField::with_compact(format!("{errs:>4}/s errors"), format!("{errs:>4}e/s"), 0),
     ]
 }
 
@@ -1923,7 +1925,16 @@ fn narrow_gpu_line(snap: &SystemSnapshot, width: usize) -> String {
 fn narrow_network_line(snap: &SystemSnapshot, width: usize) -> String {
     let total = format_rate(network_rate(snap));
     let prefix = format!(" Network {total:>7}");
-    let fields = network_context_fields(snap);
+    let budget = width.saturating_sub(display_width(&prefix) + 2);
+    let mut fields = network_context_fields(snap);
+    // Only when even compact `drops + errors` (16 cells) cannot fit, prefer active errors over
+    // idle drops so errors never vanish silently.
+    if budget < 16 && snap.network.drops_per_sec == 0 && snap.network.errs_per_sec > 0 {
+        let [rx, tx, drops, _errs] = &mut fields;
+        drops.priority = 1;
+        rx.priority = 2;
+        tx.priority = 3;
+    }
     narrow_row_text(&prefix, &fields, width)
 }
 
@@ -2453,7 +2464,7 @@ fn render_empty_inspector(
                     Style::default().fg(palette.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    truncate(" Press j/k or Enter to reselect.", max_cols),
+                    truncate(" j/k to select, Enter to close.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];
@@ -2468,11 +2479,11 @@ fn render_empty_inspector(
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    truncate(" Selected workload is absent in", max_cols),
+                    truncate(" Workload absent in this sample.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    truncate(" this sample. Press j/k or Enter.", max_cols),
+                    truncate(" j/k to select, Enter to close.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];
