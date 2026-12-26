@@ -238,6 +238,7 @@ struct PrefsUi {
     reduce_motion: bool,
     sync: AppearanceSync,
     sync_state: PrefsSyncState,
+    sync_error_worker_seq: u64,
     notice: Option<String>,
     cli_overrides: CliPreferenceOverrides,
     last_poll: Instant,
@@ -252,10 +253,23 @@ struct PrefsUi {
     focus_handles: std::collections::HashMap<SharedString, (u64, FocusHandle)>,
     mounted_focus_keys: Vec<SharedString>,
     next_focus_key: u64,
-    last_scrolled_focus: Rc<Cell<Option<u64>>>,
+    last_scrolled_focus: Rc<Cell<Option<PrefsFocusScrollKey>>>,
     worker: Option<GuiPrefsWorker>,
     event_queue: Option<PrefsEventQueue>,
     event_task: Option<Task<()>>,
+}
+
+impl PrefsUi {
+    const fn banner_state(&self) -> u8 {
+        let variant: u8 = match &self.sync_state {
+            PrefsSyncState::Synced => 0,
+            PrefsSyncState::Conflict(_) => 1,
+            PrefsSyncState::WriteFailed(_) => 2,
+            PrefsSyncState::ReadError { .. } => 3,
+        };
+        let notice_bit = if self.notice.is_some() { 1 } else { 0 };
+        (variant << 1) | notice_bit
+    }
 }
 
 impl Default for PrefsUi {
@@ -268,6 +282,7 @@ impl Default for PrefsUi {
             reduce_motion: false,
             sync: AppearanceSync::Launch,
             sync_state: PrefsSyncState::Synced,
+            sync_error_worker_seq: 0,
             notice: None,
             cli_overrides: CliPreferenceOverrides::default(),
             last_poll: Instant::now(),
@@ -4625,14 +4640,25 @@ pub(crate) fn toolbar_btn(
         .child(label.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefsFocusScrollKey {
+    focus_key: u64,
+    banner_state: u8,
+    viewport_h_tenths: i32,
+    max_scroll_tenths: i32,
+    rem_tenths: i32,
+}
+
 struct PrefsFocusScroll {
     focus_key: u64,
+    banner_state: u8,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
-    last_scrolled: Rc<Cell<Option<u64>>>,
+    last_scrolled: Rc<Cell<Option<PrefsFocusScrollKey>>>,
 }
 
 struct PrefsCardParts {
+    close: Stateful<Div>,
     motion_rows: Vec<Div>,
     interface_rows: Vec<Div>,
     status_row: Option<Div>,
@@ -4649,20 +4675,29 @@ struct PrefsActionSpec {
 
 fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
     let focus_key = target.focus_key;
+    let banner_state = target.banner_state;
     canvas(
         move |bounds, window, cx| {
-            if !target.focus_handle.is_focused(window)
-                || target.last_scrolled.get() == Some(focus_key)
-            {
+            if !target.focus_handle.is_focused(window) {
                 return;
             }
             let viewport = target.scroll.bounds();
             if viewport.size.height <= px(0.0) {
                 return;
             }
-            target.last_scrolled.set(Some(focus_key));
-            let current_y = target.scroll.offset().y;
             let max_scroll_y = (target.scroll.max_offset().y / px(1.0)).max(0.0);
+            let cache_key = PrefsFocusScrollKey {
+                focus_key,
+                banner_state,
+                viewport_h_tenths: ((viewport.size.height / px(1.0)) * 10.0).round() as i32,
+                max_scroll_tenths: (max_scroll_y * 10.0).round() as i32,
+                rem_tenths: ((window.rem_size() / px(1.0)) * 10.0).round() as i32,
+            };
+            if target.last_scrolled.get() == Some(cache_key) {
+                return;
+            }
+            target.last_scrolled.set(Some(cache_key));
+            let current_y = target.scroll.offset().y;
             let pad = px(12.0);
             let delta = if bounds.top() < viewport.top() + pad {
                 (viewport.top() + pad) - bounds.top()
@@ -5992,6 +6027,7 @@ impl BaroGuiView {
             },
             None => PrefsSyncState::Synced,
         };
+        self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
         self.prefs_ui.notice = None;
         self.prefs_ui.cli_overrides = init.cli_overrides;
         self.prefs_ui.reduce_motion = init.reduce_motion;
@@ -6055,6 +6091,7 @@ impl BaroGuiView {
             },
             None => PrefsSyncState::Synced,
         };
+        self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
         self.prefs_ui.notice = None;
         self.prefs_ui.reduce_motion = reduce_motion;
         self.prefs_ui.prefs.density = self.state.density;
@@ -6121,20 +6158,32 @@ impl BaroGuiView {
             .is_some_and(GuiPrefsWorker::is_busy)
     }
 
+    fn worker_clean_recovery_seq(&self) -> u64 {
+        self.prefs_ui
+            .worker
+            .as_ref()
+            .map_or(0, GuiPrefsWorker::clean_recovery_seq)
+    }
+
     /// Blocks up to `timeout` on the worker's `Condvar` until no preferences save or dirty
     /// reload-merge is executing or queued (independent of GPUI's foreground executor, safe on
     /// quit paths), returning any unresolved worker or foreground conflict, failure, or timeout.
     #[must_use]
     pub fn flush_preferences_blocking(&self, timeout: Duration) -> GuiPrefsFlushOutcome {
-        let worker_outcome = self
+        let (worker_outcome, worker_clean_seq) = self
             .prefs_ui
             .worker
             .as_ref()
-            .map_or(GuiPrefsFlushOutcome::Clean, |worker| {
-                worker.flush_blocking(timeout)
+            .map_or((GuiPrefsFlushOutcome::Clean, 0), |worker| {
+                worker.flush_blocking_with_seq(timeout)
             });
         if !worker_outcome.is_clean() {
             return worker_outcome;
+        }
+        // If the worker completed a clean recovery save/reload after the foreground recorded its
+        // current sync error, do not fall back to that stale foreground error before event drain.
+        if worker_clean_seq > self.prefs_ui.sync_error_worker_seq {
+            return GuiPrefsFlushOutcome::Clean;
         }
         match &self.prefs_ui.sync_state {
             PrefsSyncState::Synced
@@ -6290,6 +6339,7 @@ impl BaroGuiView {
                 self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(format!(
                     "Couldn't start preferences worker: {err}. Changes apply only to this session."
                 ));
+                self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
                 false
             }
         }
@@ -6356,6 +6406,7 @@ impl BaroGuiView {
                     self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
                         "Preferences file recovered on disk. Your session edits are kept — save over disk or reload.",
                     ));
+                    self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
                     return true;
                 }
                 if self.prefs_ui.saved_client == Some(latest)
@@ -6400,9 +6451,44 @@ impl BaroGuiView {
                     message: err,
                     has_unsaved_edits: had_unsaved,
                 };
+                self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
                 true
             }
         }
+    }
+
+    fn record_pending_reload_edit(
+        &mut self,
+        dirty_mask: PersonalizationMask,
+        success_notice: Option<String>,
+    ) -> bool {
+        let Some((reload_id, pending)) = &mut self.prefs_ui.pending_reload else {
+            return false;
+        };
+        *pending = pending.union(dirty_mask);
+        let reload_id = *reload_id;
+        let accepted = self.prefs_ui.worker.as_ref().is_none_or(|worker| {
+            worker.record_reload_dirty(
+                self.prefs_ui.io_generation,
+                PendingReloadDelta {
+                    reload_id,
+                    dirty_mask,
+                    prefs: self.prefs_ui.prefs,
+                    cli_overrides: self.prefs_ui.cli_overrides,
+                    success_notice,
+                },
+            )
+        });
+        if !accepted
+            && dirty_mask.any()
+            && let PrefsSyncState::ReadError {
+                has_unsaved_edits, ..
+            } = &mut self.prefs_ui.sync_state
+        {
+            *has_unsaved_edits = true;
+            self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
+        }
+        true
     }
 
     /// Applies one preference change and persists it on the dedicated FIFO worker thread.
@@ -6419,21 +6505,7 @@ impl BaroGuiView {
         self.prefs_ui.cli_overrides.clear_changed(before, next);
         self.prefs_ui.notice = None;
         self.apply_personalization(next);
-        if let Some((reload_id, pending)) = &mut self.prefs_ui.pending_reload {
-            *pending = pending.union(dirty_mask);
-            let reload_id = *reload_id;
-            if let Some(worker) = &self.prefs_ui.worker {
-                worker.record_reload_dirty(
-                    self.prefs_ui.io_generation,
-                    PendingReloadDelta {
-                        reload_id,
-                        dirty_mask,
-                        prefs: self.prefs_ui.prefs,
-                        cli_overrides: self.prefs_ui.cli_overrides,
-                        success_notice: None,
-                    },
-                );
-            }
+        if self.record_pending_reload_edit(dirty_mask, None) {
             cx.notify();
             return;
         }
@@ -6450,21 +6522,7 @@ impl BaroGuiView {
         let notice = String::from(
             "Reset shared and desktop preferences to defaults (terminal colors kept).",
         );
-        if let Some((reload_id, pending)) = &mut self.prefs_ui.pending_reload {
-            *pending = PersonalizationMask::ALL;
-            let reload_id = *reload_id;
-            if let Some(worker) = &self.prefs_ui.worker {
-                worker.record_reload_dirty(
-                    self.prefs_ui.io_generation,
-                    PendingReloadDelta {
-                        reload_id,
-                        dirty_mask: PersonalizationMask::ALL,
-                        prefs: self.prefs_ui.prefs,
-                        cli_overrides: self.prefs_ui.cli_overrides,
-                        success_notice: Some(notice),
-                    },
-                );
-            }
+        if self.record_pending_reload_edit(PersonalizationMask::ALL, Some(notice.clone())) {
             cx.notify();
             return;
         }
@@ -6548,21 +6606,7 @@ impl BaroGuiView {
         };
         self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
         self.prefs_ui.notice = None;
-        if let Some((reload_id, pending)) = &mut self.prefs_ui.pending_reload {
-            *pending = pending.union(dirty_mask);
-            let reload_id = *reload_id;
-            if let Some(worker) = &self.prefs_ui.worker {
-                worker.record_reload_dirty(
-                    self.prefs_ui.io_generation,
-                    PendingReloadDelta {
-                        reload_id,
-                        dirty_mask,
-                        prefs: self.prefs_ui.prefs,
-                        cli_overrides: self.prefs_ui.cli_overrides,
-                        success_notice: None,
-                    },
-                );
-            }
+        if self.record_pending_reload_edit(dirty_mask, None) {
             return;
         }
         self.save_preferences(None, None, cx);
@@ -6588,6 +6632,7 @@ impl BaroGuiView {
                     has_unsaved_edits, ..
                 } => {
                     *has_unsaved_edits = true;
+                    self.prefs_ui.sync_error_worker_seq = self.worker_clean_recovery_seq();
                     return;
                 }
             }
@@ -6630,6 +6675,7 @@ impl BaroGuiView {
             GuiPrefsEvent::Reloaded {
                 generation,
                 reload_id,
+                clean_seq,
                 result,
             } if generation == cur_gen
                 && self
@@ -6637,7 +6683,7 @@ impl BaroGuiView {
                     .pending_reload
                     .is_some_and(|(id, _)| id == reload_id) =>
             {
-                self.apply_reloaded_prefs_event(result);
+                self.apply_reloaded_prefs_event(clean_seq, result);
             }
             GuiPrefsEvent::Saved {
                 generation,
@@ -6652,18 +6698,24 @@ impl BaroGuiView {
                     self.prefs_ui.notice = success_notice;
                 }
             }
-            GuiPrefsEvent::Conflict { generation, latest } if generation == cur_gen => {
+            GuiPrefsEvent::Conflict {
+                generation,
+                clean_seq,
+                latest,
+            } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
                 self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.notice = None;
                 self.prefs_ui.saved_client = Some(latest);
+                self.prefs_ui.sync_error_worker_seq = clean_seq;
                 self.prefs_ui.sync_state = PrefsSyncState::Conflict(String::from(
                     "Preferences changed in another client. Your current edits are kept — save over disk or reload.",
                 ));
             }
             GuiPrefsEvent::ReadError {
                 generation,
+                clean_seq,
                 message,
             } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
@@ -6671,6 +6723,7 @@ impl BaroGuiView {
                 self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.saved_client = None;
                 self.prefs_ui.notice = None;
+                self.prefs_ui.sync_error_worker_seq = clean_seq;
                 self.prefs_ui.sync_state = PrefsSyncState::ReadError {
                     message,
                     has_unsaved_edits: true,
@@ -6678,19 +6731,25 @@ impl BaroGuiView {
             }
             GuiPrefsEvent::WriteFailed {
                 generation,
+                clean_seq,
                 message,
             } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
                 self.prefs_ui.armed_conflict_key_epoch = None;
                 self.prefs_ui.notice = None;
+                self.prefs_ui.sync_error_worker_seq = clean_seq;
                 self.prefs_ui.sync_state = PrefsSyncState::WriteFailed(message);
             }
             _ => {}
         }
     }
 
-    fn apply_reloaded_prefs_event(&mut self, result: Result<ClientPreferences, String>) {
+    fn apply_reloaded_prefs_event(
+        &mut self,
+        clean_seq: u64,
+        result: Result<ClientPreferences, String>,
+    ) {
         self.prefs_ui.explicit_save_in_flight = false;
         let dirty = self
             .prefs_ui
@@ -6730,6 +6789,7 @@ impl BaroGuiView {
                     );
                 self.prefs_ui.conflict_epoch = self.prefs_ui.conflict_epoch.wrapping_add(1);
                 self.prefs_ui.saved_client = None;
+                self.prefs_ui.sync_error_worker_seq = clean_seq;
                 self.prefs_ui.sync_state = PrefsSyncState::ReadError {
                     message: err,
                     has_unsaved_edits: had_unsaved,
@@ -6785,6 +6845,7 @@ impl BaroGuiView {
             .clone();
         PrefsFocusScroll {
             focus_key,
+            banner_state: self.prefs_ui.banner_state(),
             focus_handle,
             scroll: self.prefs_ui.scroll.clone(),
             last_scrolled: Rc::clone(&self.prefs_ui.last_scrolled_focus),
@@ -6952,20 +7013,33 @@ impl BaroGuiView {
 
     /// Small canvas sample of a theme so a choice can be judged before it is applied.
     fn theme_swatch<T: Copy + PartialEq + 'static>(
-        &self,
+        &mut self,
         id: &'static str,
         (value, label, mode, appearance): (T, &'static str, GuiThemeMode, SystemAppearance),
         active: bool,
         apply: fn(&mut Personalization, T),
         pal: &GuiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let tokens = mode.tokens_for(self.state.target_os(), appearance);
         let sample = GuiPalette::from_tokens_with_chrome(&tokens, self.state.platform_chrome());
         let selector = format!("{id}-{}", label.to_lowercase());
+        let focus_scroll = self.prefs_focus_scroll(selector.clone(), cx);
+        let track = focus_scroll.focus_handle.clone();
         div()
             .id(SharedString::from(selector.clone()))
+            .relative()
+            .role(gpui::Role::RadioButton)
+            .aria_label(label.to_owned())
+            .aria_toggled(active.into())
             .debug_selector(move || selector.clone())
+            .track_focus(&track)
+            .tab_index(0)
+            .rounded(px(10.0))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .p(px(2.0))
+            .focus_visible(|s| s.border_color(pal.text_primary))
             .cursor_pointer()
             .flex()
             .flex_col()
@@ -6976,6 +7050,7 @@ impl BaroGuiView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_personalization(|p| apply(p, value), cx);
             }))
+            .child(scroll_into_view_probe(focus_scroll))
             .child(
                 div()
                     .h(px(54.0))
@@ -7013,7 +7088,23 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> Div {
         self.prefs_ui.mounted_focus_keys.clear();
+        let close_focus_scroll = self.prefs_focus_scroll("prefs-close-btn", cx);
+        let close = prefs_action_btn(
+            PrefsActionSpec {
+                id: "prefs-close-btn".into(),
+                selector: "prefs-close-btn",
+                label: "Done",
+                active: false,
+            },
+            pal,
+            chrome.control_radius_px,
+            close_focus_scroll,
+            cx.listener(|this, _, window, cx| {
+                this.close_preferences(window, cx);
+            }),
+        );
         let parts = PrefsCardParts {
+            close,
             motion_rows: self.prefs_motion_rows(pal, cx),
             interface_rows: self.prefs_interface_rows(pal, cx),
             status_row: self.prefs_status_banner(pal, chrome, cx),
@@ -7329,16 +7420,6 @@ impl BaroGuiView {
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
     ) -> Div {
-        let close = toolbar_btn(
-            "prefs-close-btn",
-            "Done",
-            false,
-            pal,
-            chrome.control_radius_px,
-            cx.listener(|this, _, window, cx| {
-                this.close_preferences(window, cx);
-            }),
-        );
         div()
             .absolute()
             .inset_0()
@@ -7350,11 +7431,7 @@ impl BaroGuiView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    this.prefs_ui.open = false;
-                    this.prefs_ui.armed_conflict_key_epoch = None;
-                    this.prefs_ui.last_scrolled_focus.set(None);
-                    cx.notify();
+                    this.close_preferences(window, cx);
                 }),
             )
             .child(
@@ -7389,7 +7466,7 @@ impl BaroGuiView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("Appearance and motion"),
                             )
-                            .child(close),
+                            .child(parts.close),
                     )
                     .child(
                         div()

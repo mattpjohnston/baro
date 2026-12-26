@@ -131,6 +131,7 @@ pub(crate) enum GuiPrefsEvent {
     Reloaded {
         generation: u64,
         reload_id: u64,
+        clean_seq: u64,
         result: Result<ClientPreferences, String>,
     },
     Saved {
@@ -140,14 +141,17 @@ pub(crate) enum GuiPrefsEvent {
     },
     Conflict {
         generation: u64,
+        clean_seq: u64,
         latest: ClientPreferences,
     },
     ReadError {
         generation: u64,
+        clean_seq: u64,
         message: String,
     },
     WriteFailed {
         generation: u64,
+        clean_seq: u64,
         message: String,
     },
 }
@@ -241,11 +245,13 @@ enum WorkerLifecycle {
 
 struct WorkerQueue {
     generation: u64,
+    clean_recovery_seq: u64,
     lifecycle: WorkerLifecycle,
     executing: Option<WorkerOpKind>,
     save_entered: bool,
     known_baseline: Option<ClientPreferences>,
     halted_for_error: bool,
+    last_reload_error: Option<(u64, String)>,
     next_task: Option<WorkerTask>,
     pending_reload_delta: Option<PendingReloadDelta>,
     last_completed_reload: Option<CompletedReload>,
@@ -309,11 +315,13 @@ impl GuiPrefsWorker {
         let shared = Arc::new(GuiPrefsShared {
             state: Mutex::new(WorkerQueue {
                 generation,
+                clean_recovery_seq: 0,
                 lifecycle: WorkerLifecycle::Running,
                 executing: None,
                 save_entered: false,
                 known_baseline: initial_baseline,
                 halted_for_error: initial_baseline.is_none(),
+                last_reload_error: None,
                 next_task: None,
                 pending_reload_delta: None,
                 last_completed_reload: None,
@@ -344,12 +352,17 @@ impl GuiPrefsWorker {
             q.generation = generation;
             q.known_baseline = baseline;
             q.halted_for_error = baseline.is_none();
+            q.last_reload_error = None;
             q.next_task = None;
             q.pending_reload_delta = None;
             q.last_completed_reload = None;
             q.unresolved_save_outcome = None;
             self.shared.cv.notify_all();
         }
+    }
+
+    pub(crate) fn clean_recovery_seq(&self) -> u64 {
+        self.shared.state.lock().map_or(0, |q| q.clean_recovery_seq)
     }
 
     pub(crate) fn ack_polled_baseline(
@@ -409,15 +422,17 @@ impl GuiPrefsWorker {
 
     /// Records a field-level edit made while `reload_id` is queued, running, or just completed so
     /// the worker merges and saves it directly without needing a GPUI foreground round-trip.
-    pub(crate) fn record_reload_dirty(&self, generation: u64, delta: PendingReloadDelta) {
+    /// Returns `false` when the reload already failed or the worker is halted, recording an
+    /// unresolved save failure inside the worker so immediate quit never reports `Clean`.
+    pub(crate) fn record_reload_dirty(&self, generation: u64, delta: PendingReloadDelta) -> bool {
         if !delta.dirty_mask.any() {
-            return;
+            return true;
         }
         let Ok(mut q) = self.shared.state.lock() else {
-            return;
+            return false;
         };
         if q.is_stopping() || q.generation != generation {
-            return;
+            return false;
         }
         let reload_active = q.executing == Some(WorkerOpKind::Reload(delta.reload_id))
             || matches!(
@@ -436,10 +451,27 @@ impl GuiPrefsWorker {
                 q.pending_reload_delta = Some(delta);
             }
             self.shared.cv.notify_all();
-            return;
+            return true;
         }
         if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
-            return;
+            if q.unresolved_save_outcome.is_none() {
+                let err = q
+                    .last_reload_error
+                    .as_ref()
+                    .filter(|(id, _)| *id == delta.reload_id)
+                    .or(q.last_reload_error.as_ref())
+                    .map_or_else(
+                        || {
+                            String::from(
+                                "Preferences file is unreadable. Repair or move it aside, then Reload.",
+                            )
+                        },
+                        |(_, msg)| msg.clone(),
+                    );
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err));
+            }
+            self.shared.cv.notify_all();
+            return false;
         }
         let req = if let Some(completed) = &mut q.last_completed_reload
             && completed.reload_id == delta.reload_id
@@ -463,7 +495,9 @@ impl GuiPrefsWorker {
         if let Some(req) = req {
             enqueue_or_coalesce_save(&mut q, req);
             self.shared.cv.notify_all();
+            return true;
         }
+        false
     }
 
     pub(crate) fn submit_save(&self, req: PendingSaveRequest) {
@@ -481,6 +515,18 @@ impl GuiPrefsWorker {
                 q.next_task = Some(WorkerTask::Save(req));
             } else {
                 if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
+                    if q.unresolved_save_outcome.is_none() {
+                        let err = q.last_reload_error.as_ref().map_or_else(
+                            || {
+                                String::from(
+                                    "Preferences file is unreadable. Repair or move it aside, then Reload.",
+                                )
+                            },
+                            |(_, msg)| msg.clone(),
+                        );
+                        q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err));
+                    }
+                    self.shared.cv.notify_all();
                     return;
                 }
                 enqueue_or_coalesce_save(&mut q, req);
@@ -508,18 +554,30 @@ impl GuiPrefsWorker {
     }
 
     /// Blocks on the worker's `Condvar` until no preferences save or dirty reload-merge is
-    /// executing or queued, up to `timeout` (zero GPUI foreground executor dependency), and
-    /// reports any unresolved conflict, failure, or timeout.
-    pub(crate) fn flush_blocking(&self, timeout: Duration) -> GuiPrefsFlushOutcome {
+    /// executing or queued, up to `timeout` (zero GPUI foreground executor dependency), returning
+    /// any unresolved conflict, failure, or timeout alongside the worker's monotonic
+    /// `clean_recovery_seq`.
+    pub(crate) fn flush_blocking_with_seq(&self, timeout: Duration) -> (GuiPrefsFlushOutcome, u64) {
         if !self.wait_cond(timeout, |q| !q.has_pending_persistence()) {
-            return GuiPrefsFlushOutcome::TimedOut;
+            return (GuiPrefsFlushOutcome::TimedOut, self.clean_recovery_seq());
         }
         self.shared
             .state
             .lock()
             .ok()
-            .and_then(|q| q.unresolved_save_outcome.clone())
-            .unwrap_or(GuiPrefsFlushOutcome::Clean)
+            .map_or((GuiPrefsFlushOutcome::Clean, 0), |q| {
+                (
+                    q.unresolved_save_outcome
+                        .clone()
+                        .unwrap_or(GuiPrefsFlushOutcome::Clean),
+                    q.clean_recovery_seq,
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_blocking(&self, timeout: Duration) -> GuiPrefsFlushOutcome {
+        self.flush_blocking_with_seq(timeout).0
     }
 
     /// Blocks until the worker has no executing or queued task of any kind, up to `timeout`.
@@ -655,7 +713,11 @@ fn execute_poll(
                             String::from("preferences.json changed in another client"),
                         ));
                         drop_queued_non_matching_saves(&mut q, Some(latest));
-                        events.push(GuiPrefsEvent::Conflict { generation, latest })
+                        events.push(GuiPrefsEvent::Conflict {
+                            generation,
+                            clean_seq: q.clean_recovery_seq,
+                            latest,
+                        })
                     }
                 } else {
                     // Keep q.known_baseline until the UI acknowledges this poll at the same edit_epoch,
@@ -675,6 +737,7 @@ fn execute_poll(
                     drop_queued_saves(&mut q);
                     events.push(GuiPrefsEvent::ReadError {
                         generation,
+                        clean_seq: q.clean_recovery_seq,
                         message: err,
                     })
                 } else {
@@ -744,6 +807,7 @@ fn execute_reload(
             Ok(latest) => {
                 q.known_baseline = Some(*latest);
                 q.halted_for_error = false;
+                q.last_reload_error = None;
                 if let Some(delta) = matching_delta {
                     let merged = merge_reload_delta(*latest, &delta);
                     let req = PendingSaveRequest {
@@ -763,6 +827,7 @@ fn execute_reload(
                     enqueue_or_coalesce_save(&mut q, req);
                 } else if !newer_reload_queued {
                     q.unresolved_save_outcome = None;
+                    q.clean_recovery_seq = q.clean_recovery_seq.wrapping_add(1);
                     q.last_completed_reload = Some(CompletedReload {
                         reload_id,
                         target: target.clone(),
@@ -774,6 +839,7 @@ fn execute_reload(
             Err(err) => {
                 q.known_baseline = None;
                 q.halted_for_error = true;
+                q.last_reload_error = Some((reload_id, err.clone()));
                 q.last_completed_reload = None;
                 if matching_delta.is_some() {
                     q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err.clone()));
@@ -784,6 +850,7 @@ fn execute_reload(
         let waker = events.push(GuiPrefsEvent::Reloaded {
             generation,
             reload_id,
+            clean_seq: q.clean_recovery_seq,
             result,
         });
         shared.cv.notify_all();
@@ -825,6 +892,7 @@ fn prepare_save_expected(
         drop_queued_saves(&mut q);
         let waker = events.push(GuiPrefsEvent::ReadError {
             generation: req.generation,
+            clean_seq: q.clean_recovery_seq,
             message,
         });
         shared.cv.notify_all();
@@ -863,7 +931,9 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
             SaveAttemptOutcome::Saved(saved) => {
                 q.known_baseline = Some(saved);
                 q.halted_for_error = false;
+                q.last_reload_error = None;
                 q.unresolved_save_outcome = None;
+                q.clean_recovery_seq = q.clean_recovery_seq.wrapping_add(1);
                 events.push(GuiPrefsEvent::Saved {
                     generation: req.generation,
                     saved,
@@ -881,6 +951,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
                 drop_queued_saves(&mut q);
                 events.push(GuiPrefsEvent::Conflict {
                     generation: req.generation,
+                    clean_seq: q.clean_recovery_seq,
                     latest,
                 })
             }
@@ -891,6 +962,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
                 drop_queued_saves(&mut q);
                 events.push(GuiPrefsEvent::ReadError {
                     generation: req.generation,
+                    clean_seq: q.clean_recovery_seq,
                     message,
                 })
             }
@@ -900,6 +972,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
                 drop_queued_saves(&mut q);
                 events.push(GuiPrefsEvent::WriteFailed {
                     generation: req.generation,
+                    clean_seq: q.clean_recovery_seq,
                     message,
                 })
             }

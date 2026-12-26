@@ -1,7 +1,7 @@
 //! Drives the appearance and motion panel through real clicks and keys.
 
 use baro_gui::personalize::{
-    AppearanceChoice, CursorEffect, LightTheme, MotionStyle, Personalization,
+    AppearanceChoice, CursorEffect, DarkTheme, LightTheme, MotionStyle, Personalization,
 };
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
@@ -234,7 +234,7 @@ fn getting_started_exposes_accessible_commands_and_a_safe_example() -> gpui::Res
 fn appearance_allows_keyboard_selection_and_returns_focus_to_workspace() -> gpui::Result<()> {
     let (view, mut cx) = open_view()?;
     cx.dispatch_action(baro_gui::personalize::OpenPreferences);
-    cx.simulate_keystrokes("tab tab enter");
+    cx.simulate_keystrokes("tab tab tab enter");
     cx.simulate_event(gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse("enter")?,
     });
@@ -1370,6 +1370,26 @@ fn gui_quit_flush_reports_foreground_unreadable_file_edits_without_worker() -> g
     Ok(())
 }
 
+fn assert_scrolled_in_modal_viewport(
+    vcx: &mut VisualTestContext,
+    selector: &'static str,
+    context: &str,
+) -> gpui::Result<()> {
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let modal = vcx.debug_bounds("baro-prefs-modal");
+    let control = vcx.debug_bounds(selector);
+    assert!(modal.is_some(), "baro-prefs-modal bounds ({context})");
+    assert!(control.is_some(), "{selector} bounds ({context})");
+    if let (Some(modal), Some(control)) = (modal, control) {
+        assert!(
+            control.top() >= modal.top() && control.bottom() <= modal.bottom(),
+            "{selector} must stay inside modal viewport ({context}): control={control:?} modal={modal:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_view()
 -> gpui::Result<()> {
@@ -1422,31 +1442,12 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
         "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
     );
 
-    // Shift+Tab focuses `prefs-reset-btn` and must scroll it inside the visible modal viewport.
+    // Shift+Tab focuses `prefs-reset-btn`, then `prefs-save-over-btn`, scrolling both into view.
     vcx.simulate_keystrokes("shift-tab");
-    vcx.refresh()?;
-    vcx.run_until_parked();
-    let scrolled_reset = vcx
-        .debug_bounds("prefs-reset-btn")
-        .expect("prefs-reset-btn after shift-tab");
-    assert!(
-        scrolled_reset.top() >= modal_bounds.top()
-            && scrolled_reset.bottom() <= modal_bounds.bottom(),
-        "focused prefs-reset-btn must scroll into modal viewport: btn={scrolled_reset:?} modal={modal_bounds:?}"
-    );
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after shift-tab")?;
 
-    // Shift+Tab twice more focuses `prefs-save-over-btn`, keeps it inside the viewport, and Enter saves.
     vcx.simulate_keystrokes("shift-tab shift-tab");
-    vcx.refresh()?;
-    vcx.run_until_parked();
-    let scrolled_save = vcx
-        .debug_bounds("prefs-save-over-btn")
-        .expect("prefs-save-over-btn after shift-tab");
-    assert!(
-        scrolled_save.top() >= modal_bounds.top()
-            && scrolled_save.bottom() <= modal_bounds.bottom(),
-        "focused prefs-save-over-btn must scroll into modal viewport: btn={scrolled_save:?} modal={modal_bounds:?}"
-    );
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-save-over-btn", "after shift-tab")?;
     activate_focused_key(&mut vcx, "enter")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
@@ -1455,6 +1456,234 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
             .expect("saved")
             .appearance,
         AppearanceChoice::Light
+    );
+
+    // Activating Reset defaults inserts a success notice above the footer; layout-aware cache
+    // invalidation must keep the focused Reset button visible after notice insertion AND resize.
+    vcx.simulate_keystrokes("shift-tab");
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "before reset")?;
+    activate_focused_key(&mut vcx, "enter")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    assert_eq!(
+        load_client_preferences_at(&path, None)
+            .expect("reset saved")
+            .appearance,
+        AppearanceChoice::System
+    );
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after notice insertion")?;
+
+    vcx.simulate_resize(size(px(1280.0), px(320.0)));
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "after 320px resize")?;
+
+    // Shift+Tab 4 times reaches the Dark theme `Instrument` swatch, scrolls it into view, and Space activates.
+    vcx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-dark-instrument", "theme swatch focus")?;
+    activate_focused_key(&mut vcx, "space")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().dark_theme),
+        DarkTheme::Instrument
+    );
+
+    // Tab forward 5 times wraps to the header Done button, scrolls it into view, and Enter closes.
+    vcx.simulate_keystrokes("tab tab tab tab tab");
+    assert_scrolled_in_modal_viewport(&mut vcx, "prefs-close-btn", "Done button focus")?;
+    activate_focused_key(&mut vcx, "enter")?;
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("baro-prefs-modal").is_none(),
+        "activating focused Done button via Enter must close the preferences modal"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_late_edit_after_failed_reload_flushes_failed_without_pumping_events() -> gpui::Result<()> {
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-late-reload-fail-{}-13",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, "{broken").expect("write malformed");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Request Reload on an unreadable file and wait for the worker thread to finish WITHOUT
+    // pumping GPUI foreground events so Reloaded(Err) has not been processed yet.
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::reload_client_preferences);
+    });
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.wait_preferences_idle_blocking(Duration::from_secs(2))
+    }));
+
+    // Perform an edit before GPUI processes Reloaded(Err), then immediately flush as on quit.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    let outcome = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(1))
+    });
+    assert!(
+        matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
+        "late edit after failed reload must flush Failed without pumping foreground events, got {outcome:?}"
+    );
+    assert!(outcome.warning_message().is_some());
+
+    // Also verify when foreground started Synced (valid file became malformed before Reload):
+    // foreground still holds Synced, so the worker itself must report Failed on quit flush.
+    let valid = baro_core::preferences::ClientPreferences::default();
+    std::fs::remove_file(&path).expect("remove malformed");
+    barod::preferences::save_client_preferences_at(&path, None, &valid, &valid)
+        .expect("seed valid");
+    let set_path2 = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path2), false);
+        });
+    });
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_error().is_none()));
+    std::fs::write(&path, "{broken-after-valid").expect("corrupt valid file");
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::reload_client_preferences);
+    });
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.wait_preferences_idle_blocking(Duration::from_secs(2))
+    }));
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Dark, cx);
+        });
+    });
+    // Foreground has not pumped Reloaded(Err) yet so it still sees no error.
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_error().is_none()));
+    let worker_failed = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(1))
+    });
+    assert!(
+        matches!(worker_failed, GuiPrefsFlushOutcome::Failed(_)),
+        "worker itself must flush Failed for late edit after failed reload even while foreground is Synced, got {worker_failed:?}"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_quit_flush_returns_clean_after_worker_recovery_before_foreground_drains_saved()
+-> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::ClientPreferences;
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir =
+        std::env::temp_dir().join(format!("baro-gui-recovery-flush-{}-14", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Part A: Conflict -> Save over disk -> wait for worker idle WITHOUT pumping Saved event.
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &external).expect("external edit");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+    });
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.wait_preferences_idle_blocking(Duration::from_secs(2))
+    }));
+    // Foreground has not drained Saved yet, so it still shows the stale Conflict state.
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v
+            .flush_preferences_blocking(Duration::from_secs(1))),
+        GuiPrefsFlushOutcome::Clean,
+        "completed worker Save over disk must flush Clean even before foreground drains Saved"
+    );
+    assert_eq!(
+        load_client_preferences_at(&path, None)
+            .expect("saved over conflict")
+            .appearance,
+        AppearanceChoice::Light
+    );
+
+    // Drain Saved so foreground enters clean state, then test Part B: WriteFailed -> Retry save.
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    let lock_path = dir.join("preferences.json.lock");
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).expect("obstruct lock path");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Dark, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_error().is_some()));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    std::fs::remove_dir(&lock_path).expect("clear lock obstruction");
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+    });
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.wait_preferences_idle_blocking(Duration::from_secs(2))
+    }));
+    // Foreground still holds stale WriteFailed before draining Saved.
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_error().is_some()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v
+            .flush_preferences_blocking(Duration::from_secs(1))),
+        GuiPrefsFlushOutcome::Clean,
+        "completed worker Retry save must flush Clean even before foreground drains Saved"
+    );
+    assert_eq!(
+        load_client_preferences_at(&path, None)
+            .expect("retry saved")
+            .appearance,
+        AppearanceChoice::Dark
     );
 
     vcx.update(|window, _| window.remove_window());
