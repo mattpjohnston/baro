@@ -539,6 +539,18 @@ fn gui_unavailable_inspector_distinguishes_lens_hiding_compacted_history_and_abs
     Ok(())
 }
 
+fn read_lens_and_first_bucket(
+    vcx: &VisualTestContext,
+    view: &Entity<BaroGuiView>,
+) -> TestResult<(usize, String, AttentionBucket)> {
+    vcx.read_entity(view, |v, _| {
+        let active = v.state.active_view();
+        let label = active.evaluated.as_ref().ok_or("eval")?.label.clone();
+        let bucket = active.workloads.first().ok_or("first row")?.bucket;
+        Ok((v.state.lens, label, bucket))
+    })
+}
+
 #[test]
 fn gui_live_preview_matches_accepted_attention_buckets_without_jumping() -> TestResult {
     let mut config = LensConfig::default();
@@ -574,31 +586,27 @@ fn gui_live_preview_matches_accepted_attention_buckets_without_jumping() -> Test
 
     // Single-tick CPU spike stays Idle under live hysteresis during preview AND after Enter.
     assert_eq!(mem_idx, 6);
+    assert_eq!(
+        read_lens_and_first_bucket(&vcx, &view)?,
+        (0, String::from("Default"), AttentionBucket::Idle)
+    );
     vcx.simulate_keystrokes("v");
     let choice = vcx
         .debug_bounds("baro-lens-choice-6")
         .ok_or("mounted Memory Sort choice")?;
     vcx.simulate_click(choice.center(), Modifiers::none());
-    let preview_bucket = vcx.read_entity(&view, |v, _| -> TestResult<AttentionBucket> {
-        Ok(v.state
-            .active_view()
-            .workloads
-            .first()
-            .ok_or("preview row")?
-            .bucket)
-    })?;
-    assert_eq!(preview_bucket, AttentionBucket::Idle);
+    assert!(vcx.debug_bounds("baro-lens-choice-6").is_some());
+    assert_eq!(
+        read_lens_and_first_bucket(&vcx, &view)?,
+        (mem_idx, String::from("Memory Sort"), AttentionBucket::Idle)
+    );
 
     vcx.simulate_keystrokes("enter");
-    let accepted_bucket = vcx.read_entity(&view, |v, _| -> TestResult<AttentionBucket> {
-        Ok(v.state
-            .active_view()
-            .workloads
-            .first()
-            .ok_or("accepted row")?
-            .bucket)
-    })?;
-    assert_eq!(accepted_bucket, preview_bucket);
+    assert!(vcx.debug_bounds("baro-lens-choice-6").is_none());
+    assert_eq!(
+        read_lens_and_first_bucket(&vcx, &view)?,
+        (mem_idx, String::from("Memory Sort"), AttentionBucket::Idle)
+    );
     close_gui(vcx);
 
     // Cancel path leaves live stabilizer unmutated so tick 2 promotes cleanly to Active.
@@ -608,16 +616,17 @@ fn gui_live_preview_matches_accepted_attention_buckets_without_jumping() -> Test
     cancel_state.push_local_snapshot(spike.clone());
     cancel_state.apply_action(GuiAction::PreviewLenses);
     cancel_state.set_lens(mem_idx);
+    let cancel_active = cancel_state.active_view();
     assert_eq!(
-        cancel_state
-            .active_view()
-            .workloads
-            .first()
-            .ok_or("cancel preview")?
-            .bucket,
+        cancel_active.evaluated.as_ref().ok_or("eval")?.label,
+        "Memory Sort"
+    );
+    assert_eq!(
+        cancel_active.workloads.first().ok_or("row")?.bucket,
         AttentionBucket::Idle
     );
     cancel_state.dismiss_panel();
+    assert_eq!(cancel_state.lens, 0);
     let mut sustained = spike;
     sustained.timestamp_ms = 272_000;
     cancel_state.push_local_snapshot(sustained);
@@ -1203,5 +1212,72 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_m
         verify_gui_network_comparison_parity(&view, &mut vcx, &frames)?;
         close_gui(vcx);
     }
+    Ok(())
+}
+
+#[test]
+fn network_errors_remain_visible_on_single_line_at_900px_gui_width() -> TestResult {
+    let cases: [(u64, u64, u64, u64); 6] = [
+        (25, 10, 0, 0),
+        (90, 30, 9, 0),
+        (90, 30, 9, 3),
+        (90, 30, 0, 3),
+        (1_023, 120, 10_000, 3),
+        (25, 10, 0, 0),
+    ];
+    let mut frames = Vec::with_capacity(cases.len());
+    for (idx, &(rx_mib, tx_mib, drops, errs)) in cases.iter().enumerate() {
+        let mut f =
+            fixture_snapshot(450_000 + u64::try_from(idx).map_err(|e| e.to_string())? * 1_000)?;
+        f.network.recv_bytes_per_sec = rx_mib * 1_048_576;
+        f.network.send_bytes_per_sec = tx_mib * 1_048_576;
+        f.network.drops_per_sec = drops;
+        f.network.errs_per_sec = errs;
+        frames.push(f);
+    }
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    state.push_local_snapshot(frames.first().ok_or("f0")?.clone());
+    let (view, mut vcx) =
+        mount_gui(state, size(px(900.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+
+    // Comfortable left rail remains visible at 900px, leaving ~332px for network context.
+    vcx.read_entity(&view, |v, _| {
+        assert!(!v.state.rail_collapsed && !v.state.is_rail_auto_collapsed());
+    });
+    assert!(
+        vcx.debug_bounds("baro-net-ctx-1").is_none(),
+        "Tx slot must yield at 900px so Rx, drops, and errors fit on line 1"
+    );
+
+    let selectors = [
+        "baro-subsys-row-4",
+        "baro-net-ctx-0",
+        "baro-net-ctx-2",
+        "baro-net-ctx-3",
+    ];
+    let before = capture_bounds(&mut vcx, &selectors)?;
+    let row_bounds = before.first().ok_or("row")?.1;
+    let rx_bounds = before.get(1).ok_or("rx")?.1;
+    let drops_bounds = before.get(2).ok_or("drops")?.1;
+    let errs_bounds = before.get(3).ok_or("errs")?.1;
+    assert_eq!(drops_bounds.origin.y, rx_bounds.origin.y);
+    assert_eq!(errs_bounds.origin.y, rx_bounds.origin.y);
+    assert!(
+        errs_bounds.origin.x + errs_bounds.size.width
+            <= row_bounds.origin.x + row_bounds.size.width,
+        "errors slot clipped past network row right edge at 900px: {errs_bounds:?} vs {row_bounds:?}"
+    );
+
+    for (step, sample) in frames.iter().enumerate().skip(1) {
+        push_frame(&view, &mut vcx, sample.clone())?;
+        assert!(vcx.debug_bounds("baro-net-ctx-1").is_none());
+        assert_bounds_unchanged(
+            &mut vcx,
+            &before,
+            &format!("900px network transition step {step}"),
+        )?;
+    }
+    close_gui(vcx);
     Ok(())
 }

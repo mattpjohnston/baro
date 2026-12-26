@@ -471,3 +471,30 @@ fn same_timestamp_comparison_captures_network_pressure_and_disappearing_workload
             .any(|w| w.id == "session:baro:new" && matches!(w.change, Change::AfterOnly(_)))
     );
 }
+
+#[test]
+fn format_event_count_stays_within_four_ascii_columns_across_boundaries() {
+    use baro_core::types::format_event_count;
+
+    let cases = [
+        (0_u64, "0"),
+        (8, "8"),
+        (9_999, "9999"),
+        (10_000, "10k"),
+        (10_500, "11k"),
+        (999_499, "999k"),
+        (999_500, "1.0M"),
+        (1_000_000, "1.0M"),
+        (1_240_000, "1.2M"),
+        (9_949_999, "9.9M"),
+        (9_950_000, "10M"),
+        (999_499_999, "999M"),
+        (999_500_000, "1.0G"),
+        (u64::MAX, "18E"),
+    ];
+    for (value, expected) in cases {
+        let got = format_event_count(value);
+        assert_eq!(got, expected, "value={value}");
+        assert!(got.len() <= 4 && got.is_ascii(), "got={got:?}");
+    }
+}

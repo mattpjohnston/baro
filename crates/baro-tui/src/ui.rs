@@ -13,8 +13,8 @@ use baro_core::presentation::{
 };
 use baro_core::profiles::Metric;
 use baro_core::types::{
-    AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts, format_rate,
-    format_uptime,
+    AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts,
+    format_event_count, format_rate, format_uptime,
 };
 use baro_core::workloads::StabilizedWorkload;
 
@@ -1603,18 +1603,16 @@ fn append_io_net_rows(
 fn network_context_fields(snap: &SystemSnapshot) -> [ContextField; 4] {
     let rx = format_rate(snap.network.recv_bytes_per_sec);
     let tx = format_rate(snap.network.send_bytes_per_sec);
-    let drops = snap.network.drops_per_sec;
-    let errs = snap.network.errs_per_sec;
-    let active_events = drops > 0 || errs > 0;
-    // Reserve fixed tabular field widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`,
-    // `{:>4}/s errors`) and keep fixed display order so readings never jump when digit width
-    // changes or counters cross zero; only prioritize active drops/errors over `Tx`/`Rx` when
-    // narrow widths force dropping fields.
+    let drops = format_event_count(snap.network.drops_per_sec);
+    let errs = format_event_count(snap.network.errs_per_sec);
+    // Reserve fixed tabular widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`, `{:>4}/s errors`)
+    // and width-only priorities (`drops`/`errors` > `Rx` > `Tx`) so readings never shift
+    // horizontally across digit growth or independent zero/non-zero counter transitions.
     [
-        ContextField::new(format!("Rx {rx:>7}"), u8::from(active_events)),
-        ContextField::new(format!("Tx {tx:>7}"), if active_events { 2 } else { 0 }),
-        ContextField::new(format!("{drops:>4}/s drops"), if drops > 0 { 0 } else { 2 }),
-        ContextField::new(format!("{errs:>4}/s errors"), if errs > 0 { 0 } else { 3 }),
+        ContextField::new(format!("Rx {rx:>7}"), 1),
+        ContextField::new(format!("Tx {tx:>7}"), 2),
+        ContextField::new(format!("{drops:>4}/s drops"), 0),
+        ContextField::new(format!("{errs:>4}/s errors"), 0),
     ]
 }
 
@@ -2439,9 +2437,9 @@ fn render_empty_inspector(
                 .active_snapshot()
                 .is_some_and(|snap| snap.compacted_omitted_procs > 0)
             {
-                " retained in this compacted"
+                " Not kept in compacted sample."
             } else {
-                " retained in this partial"
+                " Not kept in partial sample."
             };
             let lines = vec![
                 Line::from(Span::styled(
@@ -2451,15 +2449,11 @@ fn render_empty_inspector(
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    truncate(" Selected workload is not", max_cols),
-                    Style::default().fg(palette.text_secondary),
-                )),
-                Line::from(Span::styled(
                     truncate(detail_line, max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    truncate(" sample. Press j/k or Enter.", max_cols),
+                    truncate(" Press j/k or Enter to reselect.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];

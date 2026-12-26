@@ -778,10 +778,20 @@ fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> Te
     assert!(
         wide_open.contains("Workload (partial)")
             && wide_open.contains("Inspector: Partial sample")
-            && wide_open.contains("retained in this compacted")
+            && wide_open.contains("Not kept in compacted sample.")
+            && wide_open.contains("Press j/k or Enter to reselect.")
             && !wide_open.contains("(selection absent)")
             && !wide_open.contains("absent in"),
         "{wide_open}"
+    );
+    // Compact 82x18 gives the inline inspector 3 rows; all 3 lines must fit without clipping.
+    let compact_82x18 = render_to_string(&state, 82, 18);
+    assert!(
+        compact_82x18.contains("Inspector: Partial sample")
+            && compact_82x18.contains("Not kept in compacted sample.")
+            && compact_82x18.contains("Press j/k or Enter to reselect.")
+            && !compact_82x18.contains("absent in"),
+        "82x18 compact inspector clipped partial-history explanation:\n{compact_82x18}"
     );
     state.inspector_open = false;
     let wide_closed = render_to_string(&state, 116, 32);
@@ -1503,7 +1513,7 @@ fn tui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
     Ok(frames)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NetworkAnchors {
     rx: Option<usize>,
     tx: Option<usize>,
@@ -1521,8 +1531,8 @@ fn capture_network_anchors(net_line: &str) -> NetworkAnchors {
 }
 
 fn assert_active_network_order(net_line: &str, width: u16, drops: u64, errs: u64) -> TestResult {
-    let drops_tok = format!("{drops}/s drops");
-    let errs_tok = format!("{errs}/s errors");
+    let drops_tok = format!("{}/s drops", baro_core::types::format_event_count(drops));
+    let errs_tok = format!("{}/s errors", baro_core::types::format_event_count(errs));
     assert!(
         net_line.contains(&drops_tok) && net_line.contains(&errs_tok),
         "missing active network events at {width}: {net_line:?}"
@@ -1551,48 +1561,75 @@ fn assert_active_network_order(net_line: &str, width: u16, drops: u64, errs: u64
     Ok(())
 }
 
-fn assert_network_anchors(
-    net_line: &str,
-    width: u16,
-    step: usize,
-    base: NetworkAnchors,
-    active_base: &mut Option<NetworkAnchors>,
-) {
+fn assert_network_anchors(net_line: &str, width: u16, step: usize, base: NetworkAnchors) {
     let cur = capture_network_anchors(net_line);
-    if width >= 100 {
-        assert_eq!(
-            cur.rx, base.rx,
-            "Rx shifted at {width} step {step}: {net_line:?}"
-        );
-        assert_eq!(
-            cur.tx, base.tx,
-            "Tx shifted at {width} step {step}: {net_line:?}"
-        );
-        assert_eq!(
-            cur.drops_unit, base.drops_unit,
-            "drops shifted at {width} step {step}: {net_line:?}"
-        );
-        assert_eq!(
-            cur.errs_unit, base.errs_unit,
-            "errors shifted at {width} step {step}: {net_line:?}"
-        );
-    } else if width >= 58 {
-        assert_eq!(
-            cur.rx, base.rx,
-            "Rx shifted at {width} step {step}: {net_line:?}"
-        );
+    assert_eq!(
+        cur, base,
+        "network anchors shifted at {width} step {step}: {net_line:?}"
+    );
+}
+
+#[test]
+fn network_independent_counter_transitions_and_large_counts_hold_anchors_across_widths()
+-> TestResult {
+    // Exercise independent transitions `0/0 -> 8/0 -> 8/2 -> 0/2 -> 9999/2 -> 10000/2 -> 1_000_000/120_000 -> 0/0`.
+    let cases: [(u64, u64, u64, u64); 8] = [
+        (40, 10, 0, 0),
+        (100, 20, 8, 0),
+        (100, 20, 8, 2),
+        (100, 20, 0, 2),
+        (1_023, 120, 9_999, 2),
+        (1_023, 120, 10_000, 2),
+        (1_023, 120, 1_000_000, 120_000),
+        (40, 10, 0, 0),
+    ];
+    let mut frames = Vec::with_capacity(cases.len());
+    for (idx, &(rx_mib, tx_mib, drops, errs)) in cases.iter().enumerate() {
+        let mut snap = base_snapshot(550_000 + u64::try_from(idx)? * 1_000)?;
+        snap.network.recv_bytes_per_sec = rx_mib * 1_048_576;
+        snap.network.send_bytes_per_sec = tx_mib * 1_048_576;
+        snap.network.drops_per_sec = drops;
+        snap.network.errs_per_sec = errs;
+        frames.push(snap);
     }
-    if (1..=3).contains(&step) {
-        let expected = *active_base.get_or_insert(cur);
-        assert_eq!(
-            cur.drops_unit, expected.drops_unit,
-            "active drops shifted across digit growth at {width} step {step}: {net_line:?}"
+
+    for width in [45_u16, 58, 70, 82, 100, 116, 148] {
+        let height = height_for_width(width);
+        let mut state = AppState::with_history(
+            vec![frames.first().ok_or("f0")?.clone()],
+            ThemePalette::from_kind(ThemeKind::Dark),
         );
-        assert_eq!(
-            cur.errs_unit, expected.errs_unit,
-            "active errors shifted across digit growth at {width} step {step}: {net_line:?}"
-        );
+        let initial = draw_lines(&state, width, height);
+        let net_y = initial
+            .iter()
+            .position(|l| l.starts_with(" Network"))
+            .ok_or("net row")?;
+        let base_anchors = capture_network_anchors(initial.get(net_y).ok_or("net0")?);
+        assert!(base_anchors.drops_unit.is_some());
+        assert!(base_anchors.errs_unit.is_some());
+
+        for (step, frame) in frames.iter().enumerate().skip(1) {
+            state.push_snapshot(frame.clone());
+            let lines = draw_lines(&state, width, height);
+            let net_line = lines.get(net_y).ok_or("net line")?;
+            assert_network_anchors(net_line, width, step, base_anchors);
+            if frame.network.drops_per_sec > 0 || frame.network.errs_per_sec > 0 {
+                let drops_tok = format!(
+                    "{}/s drops",
+                    baro_core::types::format_event_count(frame.network.drops_per_sec)
+                );
+                let errs_tok = format!(
+                    "{}/s errors",
+                    baro_core::types::format_event_count(frame.network.errs_per_sec)
+                );
+                assert!(
+                    net_line.contains(&drops_tok) && net_line.contains(&errs_tok),
+                    "expected {drops_tok:?} and {errs_tok:?} at {width} step {step}: {net_line:?}"
+                );
+            }
+        }
     }
+    Ok(())
 }
 
 #[test]
@@ -1648,7 +1685,6 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_
         let initial_net = initial.get(net_y).ok_or("net line")?;
         let net_edge = reading_right_col(initial_net, "50M/s")?;
         let base_anchors = capture_network_anchors(initial_net);
-        let mut active_anchors = None;
         let wl_y = initial
             .iter()
             .position(|l| l.contains("Workload"))
@@ -1670,7 +1706,7 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_
             };
             let net_line = lines.get(net_y).ok_or("net line")?;
             assert_eq!(reading_right_col(net_line, expected_rate)?, net_edge);
-            assert_network_anchors(net_line, width, step, base_anchors, &mut active_anchors);
+            assert_network_anchors(net_line, width, step, base_anchors);
             assert_eq!(
                 lines.iter().position(|l| l.contains("Workload")),
                 Some(wl_y)

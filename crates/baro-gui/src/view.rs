@@ -15,7 +15,8 @@ use baro_core::presentation::{history_span, network_rate, power_label, short_dir
 use baro_core::profiles::Metric;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
-    AttentionBucket, GpuMetrics, HealthState, HostId, SystemSnapshot, format_rate, format_uptime,
+    AttentionBucket, GpuMetrics, HealthState, HostId, SystemSnapshot, format_event_count,
+    format_rate, format_uptime,
 };
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
 use barod::client::MultiHostManager;
@@ -1610,9 +1611,16 @@ impl BaroGuiView {
                 .opacity(rail_amount.clamp(0.0, 1.0))
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
-        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, cx);
         let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
         let inspector_overlay = available < sidebar_w + inspector_w;
+        let net_budget = subsystem_context_budget_rems(
+            viewport_w - sidebar_w,
+            self.state.inspector_open && !inspector_overlay,
+            inspector_w,
+            window.rem_size() / px(1.0),
+            style.metrics,
+        );
+        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, net_budget, cx);
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
             self.render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
@@ -2382,6 +2390,7 @@ impl BaroGuiView {
         workspace_scroll: &ScrollHandle,
         pal: &GuiPalette,
         style: UiFrameStyle,
+        context_budget_rems: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let pad_x = px(style.metrics.section_pad_x);
@@ -2463,6 +2472,7 @@ impl BaroGuiView {
                     pal,
                     style.metrics,
                     self.state.is_scrubbed() || self.state.waiting_for_reading(),
+                    context_budget_rems,
                 ))
                 .child(self.render_workloads_section(view, ev, pal, style, cx));
         } else if !expired {
@@ -3761,12 +3771,65 @@ pub struct SubsystemRowView {
     pub context: String,
 }
 
+const NET_RX_TX_REMS: f32 = 5.5;
+const NET_DROPS_REMS: f32 = 6.25;
+const NET_ERRORS_REMS: f32 = 6.75;
+const NET_GAP_REMS: f32 = 0.5;
+const NET_ALL_FOUR_REMS: f32 =
+    NET_RX_TX_REMS * 2.0 + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 3.0;
+const NET_RX_EVENTS_REMS: f32 =
+    NET_RX_TX_REMS + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 2.0;
+const NET_EVENTS_ONLY_REMS: f32 = NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS;
+
+fn subsystem_context_budget_rems(
+    base_workspace_w: f32,
+    inline_inspector_open: bool,
+    inspector_w: f32,
+    rem_px: f32,
+    metrics: DensityMetrics,
+) -> f32 {
+    let rem = rem_px.max(1.0);
+    let workspace_w = (base_workspace_w
+        - if inline_inspector_open {
+            inspector_w
+        } else {
+            0.0
+        })
+    .max(0.0);
+    // Section horizontal padding + label (`4.75rem`) + 3 row gaps (`2.25rem`) + gauge (`136px`) + reading (`72px`).
+    let fixed_px = 2.0 * metrics.section_pad_x + 7.0 * rem + 136.0 + 72.0;
+    (workspace_w - fixed_px).max(0.0) / rem
+}
+
+fn network_context_slot_width(
+    field_idx: usize,
+    budget_rems: f32,
+    has_active_drops: bool,
+    has_active_errs: bool,
+) -> Option<gpui::Rems> {
+    let show = match field_idx {
+        0 => budget_rems >= NET_RX_EVENTS_REMS,
+        1 => budget_rems >= NET_ALL_FOUR_REMS,
+        2 => budget_rems >= NET_EVENTS_ONLY_REMS || (has_active_drops && !has_active_errs),
+        _ => budget_rems >= NET_EVENTS_ONLY_REMS || has_active_errs || !has_active_drops,
+    };
+    if !show {
+        return None;
+    }
+    Some(match field_idx {
+        0 | 1 => rems(NET_RX_TX_REMS),
+        2 => rems(NET_DROPS_REMS),
+        _ => rems(NET_ERRORS_REMS),
+    })
+}
+
 fn render_subsystems_section(
     snap: &SystemSnapshot,
     ev: &EvaluatedView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
     scrubbed: bool,
+    context_budget_rems: f32,
 ) -> Div {
     let rows = build_subsystem_rows(snap, ev);
 
@@ -3788,10 +3851,57 @@ fn render_subsystems_section(
         ));
 
     for (idx, row) in rows.into_iter().enumerate() {
-        container = container.child(render_subsystem_row(idx, row, pal, metrics));
+        container = container.child(render_subsystem_row(
+            idx,
+            row,
+            pal,
+            metrics,
+            context_budget_rems,
+        ));
     }
 
     container
+}
+
+fn render_subsystem_context_fields(row: &SubsystemRowView, context_budget_rems: f32) -> Vec<Div> {
+    let is_network = row.metric == Metric::Network;
+    let fields: Vec<&str> = row
+        .context
+        .split("  ")
+        .filter(|field| !field.is_empty())
+        .collect();
+    let has_active_drops = fields.get(2).is_some_and(|f| !f.starts_with("0 "));
+    let has_active_errs = fields.get(3).is_some_and(|f| !f.starts_with("0 "));
+
+    fields
+        .into_iter()
+        .enumerate()
+        .filter_map(|(field_idx, field)| {
+            if is_network {
+                let slot_w = network_context_slot_width(
+                    field_idx,
+                    context_budget_rems,
+                    has_active_drops,
+                    has_active_errs,
+                )?;
+                Some(
+                    div()
+                        .w(slot_w)
+                        .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(field.to_owned()),
+                )
+            } else {
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(field.to_owned()),
+                )
+            }
+        })
+        .collect()
 }
 
 fn render_subsystem_row(
@@ -3799,6 +3909,7 @@ fn render_subsystem_row(
     row: SubsystemRowView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
+    context_budget_rems: f32,
 ) -> Stateful<Div> {
     let fill_color = if row.state == HealthState::Healthy {
         pal.accent
@@ -3807,6 +3918,7 @@ fn render_subsystem_row(
     };
     let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
     let track_empty = pal.track_empty;
+    let context_children = render_subsystem_context_fields(&row, context_budget_rems);
 
     div()
         .id(SharedString::from(format!("subsys-row-{idx}")))
@@ -3863,28 +3975,7 @@ fn render_subsystem_row(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .children(
-                    row.context
-                        .split("  ")
-                        .filter(|field| !field.is_empty())
-                        .enumerate()
-                        .map(|(field_idx, field)| {
-                            let is_network = row.metric == Metric::Network;
-                            let net_width = match field_idx {
-                                0 | 1 => rems(6.0),
-                                2 => rems(7.0),
-                                _ => rems(7.5),
-                            };
-                            div()
-                                .when(is_network, |el| {
-                                    el.w(net_width)
-                                        .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
-                                })
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .child(field.to_owned())
-                        }),
-                ),
+                .children(context_children),
         )
 }
 
@@ -4003,8 +4094,8 @@ fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Subsyst
 fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
     let rx = format_rate(snap.network.recv_bytes_per_sec);
     let tx = format_rate(snap.network.send_bytes_per_sec);
-    let drops = snap.network.drops_per_sec;
-    let errs = snap.network.errs_per_sec;
+    let drops = format_event_count(snap.network.drops_per_sec);
+    let errs = format_event_count(snap.network.errs_per_sec);
     let context = format!("Rx {rx}  Tx {tx}  {drops} drops/s  {errs} errors/s");
     SubsystemRowView {
         metric: Metric::Network,

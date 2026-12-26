@@ -665,6 +665,34 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+/// Formats a per-second event count into at most 4 ASCII columns (`0`..`9999`, `10k`, `1.2M`).
+#[must_use]
+pub fn format_event_count(count: u64) -> String {
+    const UNITS: &[(u64, &str)] = &[
+        (1_000, "k"),
+        (1_000_000, "M"),
+        (1_000_000_000, "G"),
+        (1_000_000_000_000, "T"),
+        (1_000_000_000_000_000, "P"),
+        (1_000_000_000_000_000_000, "E"),
+    ];
+    if count <= 9_999 {
+        return count.to_string();
+    }
+    for &(scale, suffix) in UNITS {
+        let tenth_unit = scale / 10;
+        let tenths = count / tenth_unit + u64::from((count % tenth_unit) >= tenth_unit / 2);
+        if tenths < 100 {
+            return format!("{}.{}{suffix}", tenths / 10, tenths % 10);
+        }
+        let whole = count / scale + u64::from((count % scale) >= scale / 2);
+        if whole < 1_000 {
+            return format!("{whole}{suffix}");
+        }
+    }
+    String::from("18E")
+}
+
 /// Formats seconds into concise uptime (`up 14d 03h`, `up 4h 22m`, `up 12m`).
 #[must_use]
 pub fn format_uptime(secs: u64) -> String {
