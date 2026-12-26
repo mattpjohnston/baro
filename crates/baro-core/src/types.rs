@@ -646,23 +646,35 @@ impl SystemSnapshot {
     }
 }
 
-/// Formats bytes/sec throughput cleanly (`120M/s`, `8K/s`).
+/// Formats bytes/sec throughput cleanly into at most 7 ASCII columns (`120M/s`, `99.9G/s`, `100G/s`, `1.0T/s`).
 #[must_use]
 pub fn format_rate(bytes_per_sec: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-
-    let val = bytes_per_sec as f64;
-    if val >= GIB {
-        format!("{:.1}G/s", val / GIB)
-    } else if val >= MIB {
-        format!("{:.0}M/s", val / MIB)
-    } else if val >= KIB {
-        format!("{:.0}K/s", val / KIB)
-    } else {
-        format!("{bytes_per_sec}B/s")
+    const BINARY_UNITS: &[(u64, &str, bool)] = &[
+        (1_u64 << 10, "K", false),
+        (1_u64 << 20, "M", false),
+        (1_u64 << 30, "G", true),
+        (1_u64 << 40, "T", true),
+        (1_u64 << 50, "P", true),
+        (1_u64 << 60, "E", true),
+    ];
+    if bytes_per_sec < 1_024 {
+        return format!("{bytes_per_sec}B/s");
     }
+    let val = u128::from(bytes_per_sec);
+    for &(unit, suffix, allow_tenths) in BINARY_UNITS {
+        let u = u128::from(unit);
+        if allow_tenths {
+            let tenths = (val * 10 + u / 2) / u;
+            if tenths < 1_000 {
+                return format!("{}.{}{suffix}/s", tenths / 10, tenths % 10);
+            }
+        }
+        let whole = (val + u / 2) / u;
+        if whole < 1_024 {
+            return format!("{whole}{suffix}/s");
+        }
+    }
+    String::from("16.0E/s")
 }
 
 /// Formats a per-second event count into at most 4 ASCII columns (`0`..`9999`, `10k`, `1.2M`).

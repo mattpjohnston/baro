@@ -712,8 +712,8 @@ fn active_text_filter_does_not_mask_disappeared_workload_as_filter_mismatch() ->
     assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
     assert!(state.selected_workload().is_some());
 
-    // When PID 2002 genuinely disappears while the text filter is active, report absence
-    // rather than misleadingly claiming a filter mismatch.
+    // When PID 2002 genuinely disappears while the text filter is active, visible rows are empty:
+    // report absence with `Enter to close.` (no misleading `j/k to select`).
     let mut vanished = base_snapshot(219_000)?;
     vanished.processes.retain(|p| p.pid.get() != 2002);
     state.push_snapshot(vanished);
@@ -722,7 +722,8 @@ fn active_text_filter_does_not_mask_disappeared_workload_as_filter_mismatch() ->
         absent_open.contains("Workload (absent)")
             && absent_open.contains("Inspector: Workload unavailable")
             && absent_open.contains("Workload absent in this sample.")
-            && absent_open.contains("j/k to select, Enter to close.")
+            && absent_open.contains("Enter to close.")
+            && !absent_open.contains("j/k to select")
             && !absent_open.contains("Inspector: No matching workload"),
         "{absent_open}"
     );
@@ -814,6 +815,20 @@ fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> Te
             "expected untruncated partial badge at {width}: {wl_hdr:?}"
         );
     }
+
+    // When a partial sample has an empty visible list, omit the `j/k` selection hint.
+    let mut empty_partial = base_snapshot(221_000)?;
+    empty_partial.processes.clear();
+    state.set_scrub_index(None);
+    state.push_snapshot(empty_partial);
+    let empty_partial_screen = render_to_string(&state, 116, 32);
+    assert!(
+        empty_partial_screen.contains("Inspector: Partial sample")
+            && empty_partial_screen.contains("Not kept in partial sample.")
+            && empty_partial_screen.contains("Enter to close.")
+            && !empty_partial_screen.contains("j/k to select"),
+        "{empty_partial_screen}"
+    );
     Ok(())
 }
 
@@ -1679,35 +1694,6 @@ fn network_active_errors_remain_visible_at_44_cols_and_100g_45_cols() -> TestRes
         );
     }
 
-    // 45 cols with 8-char `100.0G/s` throughput (`budget = 26`) must keep active errors visible
-    // for both `0 drops / 2 errors` and `8 drops / 2 errors` (and 5-digit `10_000 drops`).
-    for (idx, &(drops, errs, expected_drops)) in [
-        (0_u64, 2_u64, "0/s drops"),
-        (8, 2, "8/s drops"),
-        (10_000, 2, "10k/s drops"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut s = base_snapshot(570_000 + u64::try_from(idx)? * 1_000)?;
-        s.network.recv_bytes_per_sec = 100 * 1_073_741_824;
-        s.network.send_bytes_per_sec = 0;
-        s.network.drops_per_sec = drops;
-        s.network.errs_per_sec = errs;
-        let state = AppState::with_history(vec![s], ThemePalette::from_kind(ThemeKind::Dark));
-        let lines = draw_lines(&state, 45, 24);
-        let net_line = lines
-            .iter()
-            .find(|l| l.starts_with(" Network"))
-            .ok_or("net45 100G")?;
-        assert!(
-            net_line.contains("100.0G/s")
-                && net_line.contains(expected_drops)
-                && net_line.contains(&format!("{errs}e/s")),
-            "45-col 100G/s dropped active errors: {net_line:?}"
-        );
-    }
-
     // Extreme narrow widths (< 34 cols, budget < 16) prioritize active errors over idle drops.
     let mut tiny = base_snapshot(580_000)?;
     tiny.network.recv_bytes_per_sec = 40 * 1_048_576;
@@ -1730,6 +1716,60 @@ fn network_active_errors_remain_visible_at_44_cols_and_100g_45_cols() -> TestRes
         tiny_28.contains("2e/s"),
         "28-col network row hid compact active errors: {tiny_28:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn network_high_throughput_boundaries_hold_anchors_across_widths() -> TestResult {
+    // Consecutive throughput jumps crossing `99.9G/s -> 100G/s -> 1.0T/s` on the SAME AppState
+    // must hold exact horizontal column anchors (zero shift) across 45, 58, 82, and 100 cols.
+    let gib: u64 = 1 << 30;
+    let high_rate_cases: [(u64, u64, u64, &str, &str); 4] = [
+        (99 * gib + (9 * gib) / 10, 0, 2, "99.9G/s", "0/s drops"),
+        (100 * gib, 8, 2, "100G/s", "8/s drops"),
+        (1_024 * gib, 10_000, 2, "1.0T/s", "10k/s drops"),
+        (40 * 1_048_576, 0, 0, "40M/s", "0/s drops"),
+    ];
+    let first_case = *high_rate_cases.first().ok_or("first high-rate")?;
+    for width in [45_u16, 58, 82, 100] {
+        let height = height_for_width(width);
+        let mut s0 = base_snapshot(570_000)?;
+        s0.network.recv_bytes_per_sec = first_case.0;
+        s0.network.send_bytes_per_sec = 0;
+        s0.network.drops_per_sec = first_case.1;
+        s0.network.errs_per_sec = first_case.2;
+        let mut state = AppState::with_history(vec![s0], ThemePalette::from_kind(ThemeKind::Dark));
+        let init = draw_lines(&state, width, height);
+        let net_y = init
+            .iter()
+            .position(|l| l.starts_with(" Network"))
+            .ok_or("high-rate net row")?;
+        let base_anchors = capture_network_anchors(init.get(net_y).ok_or("high-rate net0")?);
+        assert!(base_anchors.drops_unit.is_some() && base_anchors.errs_unit.is_some());
+        if width >= 58 {
+            assert!(base_anchors.rx.is_some());
+        }
+
+        for (idx, &(rx, drops, errs, exp_rate, exp_drops)) in high_rate_cases.iter().enumerate() {
+            if idx > 0 {
+                let mut s = base_snapshot(570_000 + u64::try_from(idx)? * 1_000)?;
+                s.network.recv_bytes_per_sec = rx;
+                s.network.send_bytes_per_sec = 0;
+                s.network.drops_per_sec = drops;
+                s.network.errs_per_sec = errs;
+                state.push_snapshot(s);
+            }
+            let lines = draw_lines(&state, width, height);
+            let net_line = lines.get(net_y).ok_or("high-rate net line")?;
+            assert_network_anchors(net_line, width, idx, base_anchors);
+            assert!(
+                net_line.contains(exp_rate)
+                    && net_line.contains(exp_drops)
+                    && net_line.contains(&format!("{errs}/s errors")),
+                "high-rate network line drifted or hid errors at {width} step {idx}: {net_line:?}"
+            );
+        }
+    }
     Ok(())
 }
 

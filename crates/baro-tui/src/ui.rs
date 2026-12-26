@@ -1608,8 +1608,7 @@ fn network_context_fields(snap: &SystemSnapshot) -> [ContextField; 4] {
     // Reserve fixed tabular widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`, `{:>4}/s errors`)
     // and width-only priorities (`drops`/`errors` > `Rx` > `Tx`) so readings never shift
     // horizontally across digit growth or independent zero/non-zero counter transitions.
-    // Compact forms (`{:>4}d/s`, `{:>4}e/s`) keep both drops and errors visible at 44 cols or
-    // when aggregate throughput exceeds 7 cols (e.g. `100.0G/s` at 45 cols).
+    // Compact forms (`{:>4}d/s`, `{:>4}e/s`) keep both drops and errors visible below 45 cols.
     [
         ContextField::new(format!("Rx {rx:>7}"), 1),
         ContextField::new(format!("Tx {tx:>7}"), 2),
@@ -2423,6 +2422,11 @@ fn render_empty_inspector(
     palette: &ThemePalette,
 ) {
     let rows = state.display_workloads();
+    let action_hint = if rows.is_empty() {
+        " Enter to close."
+    } else {
+        " j/k to select, Enter to close."
+    };
     match classify_selection_absence(state, &rows) {
         SelectionAbsence::HiddenByLens => {
             let lines = vec![
@@ -2464,7 +2468,7 @@ fn render_empty_inspector(
                     Style::default().fg(palette.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    truncate(" j/k to select, Enter to close.", max_cols),
+                    truncate(action_hint, max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];
@@ -2483,7 +2487,7 @@ fn render_empty_inspector(
                     Style::default().fg(palette.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    truncate(" j/k to select, Enter to close.", max_cols),
+                    truncate(action_hint, max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];

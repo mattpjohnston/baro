@@ -3774,7 +3774,7 @@ pub struct SubsystemRowView {
 const NET_RX_TX_REMS: f32 = 5.5;
 const NET_DROPS_REMS: f32 = 6.25;
 const NET_ERRORS_REMS: f32 = 6.75;
-const NET_COMPACT_EVENT_REMS: f32 = 4.0;
+const NET_COMPACT_EVENT_REMS: f32 = 3.75;
 const NET_GAP_REMS: f32 = 0.5;
 const NET_ALL_FOUR_REMS: f32 =
     NET_RX_TX_REMS * 2.0 + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 3.0;
@@ -3797,8 +3797,10 @@ fn subsystem_context_budget_rems(
             0.0
         })
     .max(0.0);
-    // Section horizontal padding + label (`4.75rem`) + 3 row gaps (`2.25rem`) + gauge (`136px`) + reading (`72px`).
-    let fixed_px = 2.0 * metrics.section_pad_x + 7.0 * rem + 136.0 + 72.0;
+    // Exact rendered prefix before context:
+    // - literal px: section horizontal padding (`2 * section_pad_x`) + gauge (`136px`)
+    // - rem-scaled: label (`4.75rem`) + 3 row gaps (`2.25rem`) + `fixed_mono_cell(..., 72.0)` (`4.5rem`) = `11.5rem`
+    let fixed_px = 2.0 * metrics.section_pad_x + 136.0 + 11.5 * rem;
     (workspace_w - fixed_px).max(0.0) / rem
 }
 

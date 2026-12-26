@@ -498,3 +498,32 @@ fn format_event_count_stays_within_four_ascii_columns_across_boundaries() {
         assert!(got.len() <= 4 && got.is_ascii(), "got={got:?}");
     }
 }
+
+#[test]
+fn format_rate_stays_within_seven_ascii_columns_across_boundaries() {
+    use baro_core::types::format_rate;
+
+    let gib: u64 = 1 << 30;
+    let tib: u64 = 1 << 40;
+    let cases = [
+        (0_u64, "0B/s"),
+        (1_023, "1023B/s"),
+        (1_024, "1K/s"),
+        (3_000, "3K/s"),
+        (1_048_575, "1M/s"),
+        (1_023 * (1 << 20), "1023M/s"),
+        (gib - 1, "1.0G/s"),
+        (99 * gib + (9 * gib) / 10, "99.9G/s"),
+        (99 * gib + (99 * gib) / 100, "100G/s"),
+        (100 * gib, "100G/s"),
+        (1_023 * gib + (4 * gib) / 10, "1023G/s"),
+        (1_023 * gib + (96 * gib) / 100, "1.0T/s"),
+        (tib, "1.0T/s"),
+        (u64::MAX, "16.0E/s"),
+    ];
+    for (value, expected) in cases {
+        let got = format_rate(value);
+        assert_eq!(got, expected, "value={value}");
+        assert!(got.len() <= 7 && got.is_ascii(), "got={got:?}");
+    }
+}
