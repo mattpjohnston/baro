@@ -213,6 +213,117 @@ impl CliPreferenceOverrides {
     }
 }
 
+/// Bitmask of desktop/shared presentation fields modified by the user while an async Reload is
+/// queued or in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersonalizationMask(u8);
+
+impl PersonalizationMask {
+    pub const EMPTY: Self = Self(0);
+    pub const APPEARANCE: Self = Self(1 << 0);
+    pub const LIGHT_THEME: Self = Self(1 << 1);
+    pub const DARK_THEME: Self = Self(1 << 2);
+    pub const MOTION: Self = Self(1 << 3);
+    pub const CURSOR_TRAIL: Self = Self(1 << 4);
+    pub const CURSOR_EFFECT: Self = Self(1 << 5);
+    pub const GLASS: Self = Self(1 << 6);
+    pub const DENSITY: Self = Self(1 << 7);
+    pub const ALL: Self = Self(u8::MAX);
+
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Returns the fields explicitly modified by a theme shortcut choice.
+    #[must_use]
+    pub const fn for_theme_choice(mode: GuiThemeMode) -> Self {
+        match mode {
+            GuiThemeMode::Native => {
+                Self(Self::APPEARANCE.0 | Self::LIGHT_THEME.0 | Self::DARK_THEME.0)
+            }
+            GuiThemeMode::Daylight => Self(Self::APPEARANCE.0 | Self::LIGHT_THEME.0),
+            GuiThemeMode::Dark => Self(Self::APPEARANCE.0 | Self::DARK_THEME.0),
+        }
+    }
+
+    /// Computes which fields differ between `before` and `after`.
+    #[must_use]
+    pub fn diff(before: Personalization, after: Personalization) -> Self {
+        let mut bits = 0u8;
+        if after.appearance != before.appearance {
+            bits |= Self::APPEARANCE.0;
+        }
+        if after.light_theme != before.light_theme {
+            bits |= Self::LIGHT_THEME.0;
+        }
+        if after.dark_theme != before.dark_theme {
+            bits |= Self::DARK_THEME.0;
+        }
+        if after.motion != before.motion {
+            bits |= Self::MOTION.0;
+        }
+        if after.cursor_trail != before.cursor_trail {
+            bits |= Self::CURSOR_TRAIL.0;
+        }
+        if after.cursor_effect != before.cursor_effect {
+            bits |= Self::CURSOR_EFFECT.0;
+        }
+        if after.glass != before.glass {
+            bits |= Self::GLASS.0;
+        }
+        if after.density != before.density {
+            bits |= Self::DENSITY.0;
+        }
+        Self(bits)
+    }
+
+    /// Merges only the fields set in `self` from `overlay` onto `base`, keeping all unrelated
+    /// fields from `base`.
+    #[must_use]
+    pub const fn merge_dirty(
+        self,
+        mut base: Personalization,
+        overlay: Personalization,
+    ) -> Personalization {
+        if self.contains(Self::APPEARANCE) {
+            base.appearance = overlay.appearance;
+        }
+        if self.contains(Self::LIGHT_THEME) {
+            base.light_theme = overlay.light_theme;
+        }
+        if self.contains(Self::DARK_THEME) {
+            base.dark_theme = overlay.dark_theme;
+        }
+        if self.contains(Self::MOTION) {
+            base.motion = overlay.motion;
+        }
+        if self.contains(Self::CURSOR_TRAIL) {
+            base.cursor_trail = overlay.cursor_trail;
+        }
+        if self.contains(Self::CURSOR_EFFECT) {
+            base.cursor_effect = overlay.cursor_effect;
+        }
+        if self.contains(Self::GLASS) {
+            base.glass = overlay.glass;
+        }
+        if self.contains(Self::DENSITY) {
+            base.density = overlay.density;
+        }
+        base
+    }
+}
+
 /// Startup bundle passed from `baro-gui` launch into [`crate::view::BaroGuiView`].
 #[derive(Debug, Clone)]
 pub struct ClientPreferencesInit {

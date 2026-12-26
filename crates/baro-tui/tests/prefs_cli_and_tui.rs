@@ -1146,6 +1146,65 @@ fn tui_passive_refresh_during_pending_save_retained_for_escape_cancel_and_header
     );
 }
 
+#[test]
+fn tui_revert_a_b_a_during_pending_save_clears_stale_latest_external() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let baseline_a = ClientPreferences::default();
+    let competing_b = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Daylight,
+        ..baseline_a
+    };
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(baseline_a), false);
+
+    state.handle_key(key(KeyCode::Char('a')));
+    let _ = state.take_client_prefs_command();
+    state.handle_key(key(KeyCode::Char('l')));
+    state.handle_key(key(KeyCode::Enter));
+    let _ = state.take_client_prefs_command();
+    assert!(state.client_prefs.pending);
+
+    // Disk advances A -> B while Save is pending, then reverts B -> A before Save fails.
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(competing_b)));
+    assert_eq!(state.client_prefs.latest_external, Some(competing_b));
+    assert!(state.client_prefs.pending);
+
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(baseline_a)));
+    assert_eq!(
+        state.client_prefs.latest_external, None,
+        "reverting disk back to baseline A during pending Save must clear stale latest_external"
+    );
+    assert!(!state.client_prefs.external_changed);
+    assert!(state.client_prefs.pending);
+    let header = render_to_string(&state, 58, 20);
+    assert!(header.contains("saving…"), "{header}");
+
+    // Also cover the passive Reloaded { overwrite_draft: false } path for B -> A revert.
+    state.apply_client_prefs_event(ClientPrefsEvent::Reloaded {
+        result: Ok(competing_b),
+        overwrite_draft: false,
+    });
+    assert_eq!(state.client_prefs.latest_external, Some(competing_b));
+    state.apply_client_prefs_event(ClientPrefsEvent::Reloaded {
+        result: Ok(baseline_a),
+        overwrite_draft: false,
+    });
+    assert_eq!(state.client_prefs.latest_external, None);
+    assert!(state.client_prefs.pending);
+
+    // Save fails and user cancels with Escape: active preferences and palette stay at A.
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveFailed(String::from(
+        "lock path obstructed",
+    )));
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.client_prefs.saved, Some(baseline_a));
+    assert_eq!(state.client_prefs.draft, baseline_a);
+    assert_eq!(state.palette, ThemePalette::from_kind(ThemeKind::Inherit));
+}
+
 #[cfg(unix)]
 const PTY_PREFS_DRIVER: &str = r#"
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time

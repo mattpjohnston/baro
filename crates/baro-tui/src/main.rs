@@ -2383,6 +2383,42 @@ struct ClientPrefsWorker {
 
 const PREFS_QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrefsFlushOutcome {
+    Clean,
+    Conflict(String),
+    Failed(String),
+    TimedOut,
+}
+
+impl PrefsFlushOutcome {
+    fn warning_message(&self) -> Option<String> {
+        match self {
+            Self::Clean => None,
+            Self::Conflict(msg) => Some(format!(
+                "baro warning: preferences save conflicted while exiting ({msg}); last valid file was preserved."
+            )),
+            Self::Failed(msg) => Some(format!(
+                "baro warning: could not save preferences while exiting ({msg})."
+            )),
+            Self::TimedOut => Some(String::from(
+                "baro warning: timed out waiting for preferences save while exiting; check preferences.json.",
+            )),
+        }
+    }
+
+    fn record_event(&mut self, event: &ClientPrefsEvent) {
+        match event {
+            ClientPrefsEvent::Saved(_) => *self = Self::Clean,
+            ClientPrefsEvent::SaveConflict { message, .. } => {
+                *self = Self::Conflict(message.clone());
+            }
+            ClientPrefsEvent::SaveFailed(err) => *self = Self::Failed(err.clone()),
+            ClientPrefsEvent::Reloaded { .. } | ClientPrefsEvent::ExternalUpdated(_) => {}
+        }
+    }
+}
+
 impl ClientPrefsWorker {
     fn spawn(initial: Result<ClientPreferences, String>) -> io::Result<Self> {
         Self::spawn_for(initial, default_client_preferences_target())
@@ -2429,32 +2465,46 @@ impl ClientPrefsWorker {
         Ok(Self { cmd_tx, ev_rx })
     }
 
-    fn flush_pending_saves(&self, state: &mut AppState, max_wait: Duration) -> bool {
-        let _ = pump_client_prefs_worker(state, self);
+    fn flush_pending_saves(&self, state: &mut AppState, max_wait: Duration) -> PrefsFlushOutcome {
+        let mut outcome = PrefsFlushOutcome::Clean;
+        while let Some(cmd) = state.take_client_prefs_command() {
+            let _ = self.cmd_tx.send(cmd);
+        }
+        while let Ok(event) = self.ev_rx.try_recv() {
+            outcome.record_event(&event);
+            state.apply_client_prefs_event(event);
+        }
         if !state.client_prefs.has_pending_save() {
-            return true;
+            return outcome;
         }
         let deadline = Instant::now() + max_wait;
         while state.client_prefs.has_pending_save() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
+                return PrefsFlushOutcome::TimedOut;
             };
             if remaining.is_zero() {
-                return false;
+                return PrefsFlushOutcome::TimedOut;
             }
             match self
                 .ev_rx
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
                 Ok(event) => {
+                    outcome.record_event(&event);
                     state.apply_client_prefs_event(event);
-                    let _ = pump_client_prefs_worker(state, self);
+                    while let Some(cmd) = state.take_client_prefs_command() {
+                        let _ = self.cmd_tx.send(cmd);
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return PrefsFlushOutcome::Failed(String::from(
+                        "preferences worker exited before completing save",
+                    ));
+                }
             }
         }
-        true
+        outcome
     }
 }
 
@@ -2571,7 +2621,7 @@ fn run_tui(
     };
     let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
     let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let tick_rate = Duration::from_millis(tick_ms);
@@ -2632,7 +2682,13 @@ fn run_tui(
         }
     }
 
-    let _ = client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    let flush_outcome =
+        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    drop(terminal);
+    drop(guard);
+    if let Some(warning) = flush_outcome.warning_message() {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     Ok(())
 }
 
@@ -2653,7 +2709,7 @@ fn run_tui_multi(
     };
     let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
     let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut needs_redraw = true;
@@ -2708,7 +2764,13 @@ fn run_tui_multi(
         }
     }
 
-    let _ = client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    let flush_outcome =
+        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    drop(terminal);
+    drop(guard);
+    if let Some(warning) = flush_outcome.warning_message() {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     Ok(())
 }
 
@@ -2819,19 +2881,23 @@ mod tests {
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(state.client_prefs.has_pending_save());
 
-        // Bounded timeout returns false cleanly while lock stays held.
+        // Bounded timeout returns TimedOut cleanly while lock stays held.
         let started = Instant::now();
-        assert!(
-            !worker.flush_pending_saves(&mut state, Duration::from_millis(100)),
+        let timed_out = worker.flush_pending_saves(&mut state, Duration::from_millis(100));
+        assert_eq!(
+            timed_out,
+            PrefsFlushOutcome::TimedOut,
             "stalled writer lock must bound quit flush wait"
         );
+        assert!(timed_out.warning_message().is_some());
         assert!(started.elapsed() < Duration::from_secs(1));
 
-        // Release lock and flush again: pending save completes and persists to disk.
+        // Release lock and flush again: pending save completes cleanly and persists to disk.
         let _ = release_tx.send(());
         let _ = holder.join();
-        assert!(
+        assert_eq!(
             worker.flush_pending_saves(&mut state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
             "pending save must flush cleanly once writer lock is released"
         );
         assert!(!state.client_prefs.has_pending_save());
@@ -2839,6 +2905,57 @@ mod tests {
             load_client_preferences_for(&target)?.appearance,
             AppearanceChoice::Light
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn client_prefs_worker_flush_reports_conflict_and_failure_outcomes() -> io::Result<()> {
+        use baro_core::preferences::MotionStyle;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir =
+            std::env::temp_dir().join(format!("baro-tui-prefs-flush-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let prefs_path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let target = ClientPreferencesTarget::canonical(prefs_path.clone(), None);
+        let initial = ClientPreferences::default();
+        save_client_preferences_for(&target, &initial, &initial)?;
+
+        // Conflict outcome on quit flush reports PrefsFlushOutcome::Conflict and preserves disk.
+        let competing = ClientPreferences {
+            motion: MotionStyle::Off,
+            ..initial
+        };
+        save_client_preferences_for(&target, &initial, &competing)?;
+        let worker = ClientPrefsWorker::spawn_for(Ok(initial), target.clone())?;
+        let mut state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+        state.open_client_preferences();
+        let _ = state.take_client_prefs_command();
+        state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let conflict = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        assert!(
+            matches!(conflict, PrefsFlushOutcome::Conflict(_)),
+            "expected Conflict outcome, got {conflict:?}"
+        );
+        assert!(conflict.warning_message().is_some());
+        assert_eq!(load_client_preferences_for(&target)?, competing);
+
+        // SaveFailed outcome (directory obstructing lock path) reports PrefsFlushOutcome::Failed.
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path)?;
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let failed = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        assert!(
+            matches!(failed, PrefsFlushOutcome::Failed(_)),
+            "expected Failed outcome, got {failed:?}"
+        );
+        assert!(failed.warning_message().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

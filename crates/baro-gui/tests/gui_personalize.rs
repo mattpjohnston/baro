@@ -25,6 +25,8 @@ fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
     });
     let view = window.root(&mut cx)?;
     let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    // Allow GPUI's TestScheduler to receive real OS-thread Waker wakeups from GuiPrefsWorker.
+    vcx.background_executor.allow_parking();
     vcx.refresh()?;
     vcx.run_until_parked();
     Ok((view, vcx))
@@ -38,6 +40,23 @@ fn click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
     vcx.simulate_click(bounds.center(), Modifiers::none());
     vcx.run_until_parked();
     true
+}
+
+/// Waits for the dedicated preferences OS worker thread to drain and apply all UI events.
+fn settle_prefs(view: &Entity<BaroGuiView>, vcx: &mut VisualTestContext) -> bool {
+    let timeout = std::time::Duration::from_secs(5);
+    for _ in 0..8 {
+        if !vcx.read_entity(view, |v, _| v.wait_preferences_idle_blocking(timeout)) {
+            return false;
+        }
+        let drained = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+        vcx.run_until_parked();
+        let busy = vcx.read_entity(view, |v, _| v.preferences_io_in_flight());
+        if !busy && !drained {
+            return true;
+        }
+    }
+    !vcx.read_entity(view, |v, _| v.preferences_io_in_flight())
 }
 
 #[test]
@@ -92,6 +111,7 @@ fn toolbar_is_compact_and_appearance_panel_applies_and_saves_choices() {
     let prefs = vcx.read_entity(&view, |v, _| v.personalization());
     assert_eq!(prefs.motion, MotionStyle::Off);
     assert_eq!(prefs.cursor_effect, CursorEffect::Wake);
+    assert!(settle_prefs(&view, &mut vcx));
 
     assert_eq!(
         Personalization::load(&path),
@@ -292,8 +312,10 @@ fn gui_client_preferences_live_reload_keeps_terminal_colors_independent() -> gpu
 
     // GUI edit persists shared + GUI density while preserving TUI terminal_colors independently.
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(click(&mut vcx, "prefs-motion-natural"));
     assert!(click(&mut vcx, "prefs-density-comfortable"));
+    assert!(settle_prefs(&view, &mut vcx));
     let on_disk = load_client_preferences_at(&path, None).expect("load after GUI edit");
     assert_eq!(on_disk.motion, MotionStyle::Natural);
     assert_eq!(on_disk.window_density, WindowDensity::Comfortable);
@@ -323,6 +345,7 @@ fn gui_client_preferences_live_reload_keeps_terminal_colors_independent() -> gpu
 
     // Reset defaults resets shared + GUI density while preserving TUI terminal_colors.
     assert!(click(&mut vcx, "prefs-reset-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     let after_reset = load_client_preferences_at(&path, None).expect("load after reset");
     assert_eq!(after_reset.appearance, AppearanceChoice::System);
     assert_eq!(after_reset.motion, MotionStyle::Snappy);
@@ -359,6 +382,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     });
 
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
 
     // Another client modifies preferences.json before GUI saves.
     let external = ClientPreferences {
@@ -370,6 +394,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     let disk_before = std::fs::read(&path).expect("read competing bytes");
 
     assert!(click(&mut vcx, "prefs-appearance-light"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.personalization().appearance),
@@ -384,6 +409,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
 
     // Ordinary edits while a conflict is active must NOT auto-save over competing disk edits.
     assert!(click(&mut vcx, "prefs-motion-natural"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_conflict()),
         "ordinary edits must keep conflict state active until explicit Save over disk or Reload"
@@ -404,6 +430,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
 
     // Explicit Save over disk writes all preserved GUI edits while keeping disk terminal_colors.
     assert!(click(&mut vcx, "prefs-save-over-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     let after_overwrite = load_client_preferences_at(&path, None).expect("load overwritten");
     assert_eq!(after_overwrite.appearance, AppearanceChoice::Light);
@@ -413,6 +440,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     // Corrupt preferences.json on disk; GUI edits must not clobber the malformed bytes.
     std::fs::write(&path, "{broken").expect("write malformed");
     assert!(click(&mut vcx, "prefs-motion-off"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert_eq!(
         std::fs::read_to_string(&path).expect("read malformed"),
         "{broken",
@@ -470,7 +498,9 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     let _ = std::fs::remove_file(&lock_path);
     std::fs::create_dir(&lock_path).expect("obstruct lock path with directory");
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(click(&mut vcx, "prefs-appearance-light"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
         "failed write must surface an error banner"
@@ -492,6 +522,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     );
     vcx.simulate_keystrokes("escape");
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
         "reopening preferences must preserve failed-write error state"
@@ -504,6 +535,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
 
     // Additional session edits remain in memory without clearing failure state.
     assert!(click(&mut vcx, "prefs-motion-off"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert_eq!(
         vcx.read_entity(&view, |v, _| (
             v.personalization().appearance,
@@ -515,6 +547,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     // Remove the lock-path directory obstruction and explicitly retry save.
     std::fs::remove_dir(&lock_path).expect("remove lock path obstruction");
     assert!(click(&mut vcx, "prefs-retry-save-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_none()),
         "explicit Retry save must clear write-failed state on success"
@@ -528,9 +561,44 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     Ok(())
 }
 
-fn hold_writer_lock_on_thread(
-    lock_path: std::path::PathBuf,
-) -> std::io::Result<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
+struct WriterLockGuard {
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WriterLockGuard {
+    fn is_held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn release(mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.holder.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WriterLockGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.holder.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn hold_writer_lock_on_thread(lock_path: std::path::PathBuf) -> std::io::Result<WriterLockGuard> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let held = Arc::new(AtomicBool::new(false));
+    let bg_held = Arc::clone(&held);
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
@@ -541,15 +609,22 @@ fn hold_writer_lock_on_thread(
             .truncate(false)
             .open(&lock_path)
             .and_then(|lock_file| lock_file.lock().map(|()| lock_file));
-        let Ok(_guard) = open_res else {
+        let Ok(guard) = open_res else {
             let _ = locked_tx.send(false);
             return;
         };
+        bg_held.store(true, Ordering::SeqCst);
         let _ = locked_tx.send(true);
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+        bg_held.store(false, Ordering::SeqCst);
+        drop(guard);
     });
-    match locked_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-        Ok(true) => Ok((release_tx, holder)),
+    match locked_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(true) => Ok(WriterLockGuard {
+            held,
+            release_tx: Some(release_tx),
+            holder: Some(holder),
+        }),
         _ => Err(std::io::Error::other(
             "background lock holder failed to acquire lock",
         )),
@@ -558,9 +633,7 @@ fn hold_writer_lock_on_thread(
 
 #[test]
 fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::Result<()> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use baro_core::preferences::ClientPreferences;
     use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
@@ -582,64 +655,67 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
         });
     });
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
 
     // Hold the writer lock on a real background OS thread until explicitly released.
-    let (release_tx, holder) = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
+    let lock_guard = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
 
-    // Trigger GUI edits on the UI thread while the background thread still holds the OS lock:
-    // returns immediately without freezing, marks save in flight, and coalesces follow-up edits.
-    let started = Instant::now();
+    // First edit enters the dedicated OS worker thread and genuinely blocks on the OS file lock.
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
         });
     });
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "UI edit must not block on external writer lock"
-    );
-    assert!(vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
-    assert!(vcx.read_entity(&view, |v, _| v.has_pending_preferences_save()));
-    assert_eq!(
-        vcx.read_entity(&view, |v, _| v.personalization().appearance),
-        AppearanceChoice::Light
+        vcx.read_entity(&view, |v, _| v
+            .wait_for_preferences_save_entered(Duration::from_secs(5))),
+        "worker thread must enter its disk save attempt while writer lock is held"
     );
 
+    // While the worker thread is genuinely blocked on flock, the UI completes a follow-up edit
+    // and full GPUI render BEFORE the lock is released, and bounded quit flush returns false.
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
         });
     });
+    vcx.refresh()?;
+    assert!(
+        lock_guard.is_held(),
+        "UI edit and render must complete while writer lock is still actively held"
+    );
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| (
+            v.personalization().appearance,
+            v.personalization().motion
+        )),
+        (AppearanceChoice::Light, MotionStyle::Natural)
+    );
     assert!(
         !vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)),
         "poll must not overwrite an in-flight preferences save"
     );
-
-    // Release the background lock thread and flush via the bounded quit-flush helper.
-    let _ = release_tx.send(());
-    let _ = holder.join();
-    let flushed = Arc::new(AtomicBool::new(false));
-    let flushed_clone = Arc::clone(&flushed);
-    vcx.update(|_, cx| {
-        let flush_task =
-            BaroGuiView::flush_pending_preferences_save(&view, Duration::from_millis(1_500), cx);
-        cx.spawn(async move |_| {
-            flushed_clone.store(flush_task.await, Ordering::SeqCst);
-        })
-        .detach();
-    });
-    vcx.run_until_parked();
-    vcx.background_executor
-        .advance_clock(Duration::from_millis(40));
-    vcx.run_until_parked();
     assert!(
-        flushed.load(Ordering::SeqCst),
-        "bounded quit flush must resolve cleanly once background save finishes"
+        !vcx.read_entity(&view, |v, _| v
+            .flush_preferences_blocking(Duration::from_millis(80))),
+        "bounded quit flush must return false when writer lock remains held"
     );
-    assert!(!vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
-    let saved = load_client_preferences_at(&path, None).expect("load after async save");
+    assert!(lock_guard.is_held());
+
+    // Release the lock and flush directly on the worker Condvar WITHOUT running GPUI foreground
+    // turns first: both Save 1 and coalesced Save 2 must finish directly on the worker thread!
+    lock_guard.release();
+    assert!(
+        vcx.read_entity(&view, |v, _| v
+            .flush_preferences_blocking(Duration::from_secs(5))),
+        "synchronous worker quit flush must complete both queued saves without foreground round-trips"
+    );
+    let saved = load_client_preferences_at(&path, None).expect("load after worker flush");
     assert_eq!(saved.appearance, AppearanceChoice::Light);
     assert_eq!(saved.motion, MotionStyle::Natural);
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
@@ -650,6 +726,8 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
 #[test]
 fn gui_serialized_io_preserves_edit_made_during_inflight_reload_and_queues_reload_behind_save()
 -> gpui::Result<()> {
+    use std::time::Duration;
+
     use baro_core::preferences::{ClientPreferences, TerminalColors};
     use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
 
@@ -657,6 +735,7 @@ fn gui_serialized_io_preserves_edit_made_during_inflight_reload_and_queues_reloa
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let path = dir.join("preferences.json");
+    let lock_path = dir.join("preferences.json.lock");
 
     let initial = ClientPreferences::default();
     save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
@@ -669,57 +748,143 @@ fn gui_serialized_io_preserves_edit_made_during_inflight_reload_and_queues_reloa
         });
     });
 
-    // External client updates disk with terminal_colors = Dark and motion = Off.
-    let external = ClientPreferences {
-        motion: MotionStyle::Off,
-        terminal_colors: TerminalColors::Dark,
-        ..initial
-    };
-    save_client_preferences_at(&path, None, &initial, &external).expect("external update");
-
-    // Start async Reload, then immediately edit Appearance -> Light BEFORE Reload completes.
+    // Hold writer lock so Save 1 blocks deterministically while we queue Reload + a field edit.
+    let lock_guard = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
-            gui.reload_client_preferences(cx);
-            assert!(gui.preferences_io_in_flight());
-            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+            gui.update_personalization(|p| p.glass = false, cx);
         });
     });
-    vcx.run_until_parked();
-
-    // The edit made while Reload was in flight MUST be preserved and saved against the fresh baseline!
-    assert_eq!(
-        vcx.read_entity(&view, |v, _| v.personalization().appearance),
-        AppearanceChoice::Light,
-        "edit made during in-flight Reload must not be discarded"
-    );
-    let after = load_client_preferences_at(&path, None).expect("load after reload+edit");
-    assert_eq!(after.appearance, AppearanceChoice::Light);
-    assert_eq!(
-        after.terminal_colors,
-        TerminalColors::Dark,
-        "save queued after Reload must preserve fresh independent disk terminal_colors"
+    assert!(
+        vcx.read_entity(&view, |v, _| v
+            .wait_for_preferences_save_entered(Duration::from_secs(5))),
+        "Save 1 must be blocked on writer lock before queueing Reload"
     );
 
-    // Queueing Reload while a Save is in flight keeps the serialized lane active (never resets Save to Idle).
+    // Queue Reload behind Save 1, then edit ONLY Appearance while Reload is queued/in flight.
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
-            gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
-            assert!(gui.preferences_save_in_flight());
             gui.reload_client_preferences(cx);
             assert!(
                 gui.preferences_save_in_flight(),
                 "Reload must queue behind in-flight Save instead of resetting Save state"
             );
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
         });
     });
+
+    // External client updates motion = Off and terminal_colors = Dark on disk before lock release.
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    std::fs::write(
+        &path,
+        external.to_json_pretty().expect("serialize external"),
+    )
+    .expect("write external json");
+
+    lock_guard.release();
+    assert!(settle_prefs(&view, &mut vcx));
+
+    // Only the field edited during Reload (appearance = Light) overlays Reload's fresh baseline;
+    // unrelated external edits (motion = Off, glass = true, terminal_colors = Dark) stay intact!
+    let in_mem = vcx.read_entity(&view, |v, _| v.personalization());
+    assert_eq!(in_mem.appearance, AppearanceChoice::Light);
+    assert_eq!(in_mem.motion, MotionStyle::Off);
+    assert!(in_mem.glass);
+    let after = load_client_preferences_at(&path, None).expect("load merged reload+edit");
+    assert_eq!(after.appearance, AppearanceChoice::Light);
+    assert_eq!(after.motion, MotionStyle::Off);
+    assert!(after.glass);
+    assert_eq!(after.terminal_colors, TerminalColors::Dark);
+
+    vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
-    assert!(!vcx.read_entity(&view, |v, _| v.preferences_io_in_flight()));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() -> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-double-save-over-{}-7",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    let lock_path = dir.join("preferences.json.lock");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // External advances A -> B1; GUI edit conflicts against B1.
+    let b1 = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &b1).expect("save B1");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
-        load_client_preferences_at(&path, None)
-            .expect("load after save+reload")
-            .motion,
-        MotionStyle::Natural
+        vcx.read_entity(&view, |v, _| v.saved_client_preferences()),
+        Some(b1)
+    );
+
+    // Another client advances B1 -> B2 before user confirms overwrite of B1.
+    let b2 = ClientPreferences {
+        glass: false,
+        terminal_colors: TerminalColors::Dark,
+        ..b1
+    };
+    save_client_preferences_at(&path, None, &b1, &b2).expect("save B2");
+
+    // Hold lock so first Save over disk (for B1) is in flight when user double-clicks Save over disk.
+    let lock_guard = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+    });
+    assert!(
+        vcx.read_entity(&view, |v, _| v
+            .wait_for_preferences_save_entered(Duration::from_secs(5))),
+        "first Save over disk attempt must enter worker before double-click"
+    );
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+    });
+
+    lock_guard.release();
+    assert!(settle_prefs(&view, &mut vcx));
+
+    // Must remain conflicted against B2; double-click must NEVER overwrite unreviewed B2!
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.saved_client_preferences()),
+        Some(b2)
+    );
+    assert_eq!(
+        load_client_preferences_at(&path, None).expect("disk must remain B2"),
+        b2
     );
 
     vcx.update(|window, _| window.remove_window());
@@ -764,7 +929,9 @@ fn gui_cli_theme_override_persists_only_explicitly_edited_fields() -> gpui::Resu
     // Editing only Light theme while launched with `--theme dark` must persist light_theme
     // without leaking the one-run dark appearance or Instrument dark palette to disk.
     assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
     assert!(click(&mut vcx, "prefs-light-daylight"));
+    assert!(settle_prefs(&view, &mut vcx));
 
     let on_disk = load_client_preferences_at(&path, None).expect("load after light theme edit");
     assert_eq!(on_disk.light_theme, LightTheme::Daylight);

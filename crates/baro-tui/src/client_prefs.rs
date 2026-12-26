@@ -357,14 +357,11 @@ impl ClientPrefsEditor {
                 } else if self.pending_op.is_some() {
                     // A passive open-refresh completed behind an explicit Save or Reload in the
                     // FIFO worker queue; keep `pending` locked until that explicit op completes,
-                    // while retaining newer disk preferences so Escape cancel stays up to date if
-                    // an in-flight Save fails before reading disk.
+                    // while syncing `latest_external` so Escape cancel stays accurate on SaveFailed.
                     if self.pending_op == Some(PendingClientPrefsOp::Save)
                         && let Ok(latest) = result
-                        && self.saved != Some(latest)
                     {
-                        self.latest_external = Some(latest);
-                        self.external_changed = true;
+                        self.sync_pending_save_external(latest);
                     }
                     return;
                 }
@@ -427,10 +424,7 @@ impl ClientPrefsEditor {
                     return;
                 }
                 if self.pending_op == Some(PendingClientPrefsOp::Save) {
-                    if self.saved != Some(latest) {
-                        self.latest_external = Some(latest);
-                        self.external_changed = true;
-                    }
+                    self.sync_pending_save_external(latest);
                     return;
                 }
                 if self.is_dirty() || self.conflict {
@@ -446,6 +440,16 @@ impl ClientPrefsEditor {
                     "preferences.json became unreadable: {err}"
                 )));
             }
+        }
+    }
+
+    fn sync_pending_save_external(&mut self, latest: ClientPreferences) {
+        if self.saved == Some(latest) {
+            self.latest_external = None;
+            self.external_changed = false;
+        } else {
+            self.latest_external = Some(latest);
+            self.external_changed = true;
         }
     }
 

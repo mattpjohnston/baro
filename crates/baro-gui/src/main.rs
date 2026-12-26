@@ -363,11 +363,27 @@ struct AppRuntime {
     display: tray_display::TrayDisplay,
 }
 
+fn flush_view_preferences(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    timeout: std::time::Duration,
+    cx: &gpui::App,
+) {
+    let view_opt = runtime.borrow().view.clone();
+    if let Some(view) = view_opt {
+        let _ = view.read_with(cx, |gui, _| gui.flush_preferences_blocking(timeout));
+    }
+}
+
+fn quit_app_with_flush(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+    runtime.borrow_mut().quitting = true;
+    flush_view_preferences(runtime, std::time::Duration::from_millis(1_500), cx);
+    cx.quit();
+}
+
 fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_quit = Rc::clone(runtime);
     cx.on_action::<QuitApp>(move |_, cx| {
-        rt_quit.borrow_mut().quitting = true;
-        cx.quit();
+        quit_app_with_flush(&rt_quit, cx);
     });
     cx.on_action::<CloseWindow>(|_, cx| {
         cx.defer(|cx| {
@@ -640,8 +656,7 @@ fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: 
             }
         }
         TrayEvent::MenuAction(TrayMenuCommand::Quit) => {
-            runtime.borrow_mut().quitting = true;
-            cx.quit();
+            quit_app_with_flush(runtime, cx);
         }
     }
 }
@@ -658,8 +673,7 @@ fn install_tray_and_callbacks(
     });
     let rt_quit = Rc::clone(runtime);
     let quit_cb = Rc::new(move |cx: &mut gpui::App| {
-        rt_quit.borrow_mut().quitting = true;
-        cx.quit();
+        quit_app_with_flush(&rt_quit, cx);
     });
     view.update(cx, |gui, _| {
         gui.set_app_callbacks(open_cb, quit_cb);
@@ -759,23 +773,16 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
         if let Some(q) = queue {
             q.close();
         }
-        let flush_task = view_opt.map(|view| {
+        if let Some(view) = view_opt {
             view.update(cx, |gui, cx| {
                 gui.set_keep_alive_in_tray(false);
                 gui.close_hud_overlay(cx);
                 gui.close_quick_glance(cx);
+                // Bounded within GPUI 0.3.0's 200ms on_app_quit budget for OS-initiated quits.
+                let _ = gui.flush_preferences_blocking(std::time::Duration::from_millis(150));
             });
-            BaroGuiView::flush_pending_preferences_save(
-                &view,
-                std::time::Duration::from_millis(1_500),
-                cx,
-            )
-        });
-        async move {
-            if let Some(task) = flush_task {
-                let _ = task.await;
-            }
         }
+        async {}
     })
     .detach();
 
@@ -798,7 +805,7 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             #[cfg(target_os = "linux")]
             tray_display::schedule_release(&rt_closed, cx);
         } else {
-            cx.quit();
+            quit_app_with_flush(&rt_closed, cx);
         }
     })
     .detach();
