@@ -47,6 +47,7 @@ use crate::personalize::{
 pub use crate::prefs_worker::GuiPrefsFlushOutcome;
 use crate::prefs_worker::{
     GuiPrefsEvent, GuiPrefsWorker, PendingReloadDelta, PendingSaveRequest, PrefsEventQueue,
+    ReloadRequest,
 };
 use crate::quick_glance::{
     QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan, build_quick_glance_window_plan,
@@ -6308,18 +6309,22 @@ impl BaroGuiView {
         let result =
             barod::preferences::load_client_preferences_for(&target).map_err(|err| err.to_string());
         let changed = self.apply_external_client_preferences(result);
-        if let Some(worker) = &self.prefs_ui.worker {
-            let halted = !matches!(self.prefs_ui.sync_state, PrefsSyncState::Synced);
-            worker.ack_polled_baseline(
-                self.prefs_ui.io_generation,
-                self.prefs_ui.saved_client,
-                halted,
-            );
-        }
+        self.sync_worker_polled_state(self.prefs_ui.io_generation);
         if changed {
             cx.notify();
         }
         changed
+    }
+
+    fn sync_worker_polled_state(&self, generation: u64) {
+        if let Some(worker) = &self.prefs_ui.worker {
+            let halted = !matches!(self.prefs_ui.sync_state, PrefsSyncState::Synced);
+            let conflict = match &self.prefs_ui.sync_state {
+                PrefsSyncState::Conflict(msg) => Some(msg.as_str()),
+                _ => None,
+            };
+            worker.ack_polled_baseline(generation, self.prefs_ui.saved_client, halted, conflict);
+        }
     }
 
     fn ensure_prefs_worker(&mut self, cx: &mut Context<Self>) -> bool {
@@ -6485,6 +6490,7 @@ impl BaroGuiView {
                 self.prefs_ui.io_generation,
                 PendingReloadDelta {
                     reload_id,
+                    edit_epoch: self.prefs_ui.edit_epoch,
                     dirty_mask,
                     prefs: self.prefs_ui.prefs,
                     cli_overrides: self.prefs_ui.cli_overrides,
@@ -6564,33 +6570,40 @@ impl BaroGuiView {
             .prefs_ui
             .pending_reload
             .is_some_and(|pending| pending.dirty_mask.any() || pending.had_unsaved_edits);
-        if has_unresolved_edits
+        self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
+        self.prefs_ui.reload_seq = self.prefs_ui.reload_seq.wrapping_add(1);
+        let reload_id = self.prefs_ui.reload_seq;
+        self.prefs_ui.last_poll = Instant::now();
+        let invalidated_seq = self.prefs_ui.worker.as_ref().and_then(|worker| {
+            worker.submit_reload(ReloadRequest {
+                generation: self.prefs_ui.io_generation,
+                reload_id,
+                edit_epoch: self.prefs_ui.edit_epoch,
+                target,
+                has_unresolved_edits,
+                sync_error_worker_seq: self.prefs_ui.sync_error_worker_seq,
+            })
+        });
+        if let Some(invalidated_seq) = invalidated_seq {
+            self.prefs_ui.sync_error_worker_seq = invalidated_seq;
+        }
+        let reload_has_unsaved = self
+            .prefs_ui
+            .worker
+            .as_ref()
+            .map_or(has_unresolved_edits, |_| invalidated_seq.is_some());
+        if reload_has_unsaved
             && let PrefsSyncState::ReadError {
                 has_unsaved_edits, ..
             } = &mut self.prefs_ui.sync_state
         {
             *has_unsaved_edits = true;
         }
-        self.prefs_ui.edit_epoch = self.prefs_ui.edit_epoch.wrapping_add(1);
-        self.prefs_ui.reload_seq = self.prefs_ui.reload_seq.wrapping_add(1);
-        let reload_id = self.prefs_ui.reload_seq;
         self.prefs_ui.pending_reload = Some(PendingReloadState {
             reload_id,
             dirty_mask: PersonalizationMask::EMPTY,
-            had_unsaved_edits: has_unresolved_edits,
+            had_unsaved_edits: reload_has_unsaved,
         });
-        self.prefs_ui.last_poll = Instant::now();
-        if let Some(worker) = &self.prefs_ui.worker
-            && let Some(invalidated_seq) = worker.submit_reload(
-                self.prefs_ui.io_generation,
-                reload_id,
-                target,
-                has_unresolved_edits,
-                self.prefs_ui.sync_error_worker_seq,
-            )
-        {
-            self.prefs_ui.sync_error_worker_seq = invalidated_seq;
-        }
         cx.notify();
     }
 
@@ -6687,6 +6700,7 @@ impl BaroGuiView {
         }
         let req = PendingSaveRequest {
             generation: self.prefs_ui.io_generation,
+            edit_epoch: self.prefs_ui.edit_epoch,
             target,
             reviewed_baseline,
             prefs: self.prefs_ui.prefs,
@@ -6711,10 +6725,7 @@ impl BaroGuiView {
                 && self.prefs_ui.pending_reload.is_none() =>
             {
                 let _ = self.apply_external_client_preferences(result);
-                if let Some(worker) = &self.prefs_ui.worker {
-                    let halted = !matches!(self.prefs_ui.sync_state, PrefsSyncState::Synced);
-                    worker.ack_polled_baseline(cur_gen, self.prefs_ui.saved_client, halted);
-                }
+                self.sync_worker_polled_state(cur_gen);
             }
             GuiPrefsEvent::Reloaded {
                 generation,
@@ -6731,17 +6742,20 @@ impl BaroGuiView {
             }
             GuiPrefsEvent::Saved {
                 generation,
+                edit_epoch,
                 saved,
                 success_notice,
             } if generation == cur_gen => {
                 self.prefs_ui.explicit_save_in_flight = false;
                 self.prefs_ui.saved_client = Some(saved);
                 self.prefs_ui.sync_state = PrefsSyncState::Synced;
-                if let Some(pending) = &mut self.prefs_ui.pending_reload {
+                if edit_epoch == self.prefs_ui.edit_epoch
+                    && let Some(pending) = &mut self.prefs_ui.pending_reload
+                {
                     pending.had_unsaved_edits = false;
                 }
                 self.prefs_ui.last_poll = Instant::now();
-                if !self.has_pending_preferences_save() {
+                if !self.has_pending_preferences_save() && self.prefs_ui.pending_reload.is_none() {
                     self.prefs_ui.notice = success_notice;
                 }
             }
@@ -7235,14 +7249,13 @@ impl BaroGuiView {
                         .border_color(pal.border_hairline)
                         .text_xs()
                         .text_color(pal.text_secondary)
-                        .child(
-                            div()
-                                .id("prefs-notice")
-                                .role(gpui::Role::Status)
-                                .aria_label(notice.clone())
+                        .child(LiveStatusRegion {
+                            id: "prefs-notice",
+                            text: notice.clone(),
+                            content: div()
                                 .debug_selector(|| String::from("prefs-notice"))
                                 .child(notice.clone()),
-                        )
+                        })
                 });
             }
             PrefsSyncState::Conflict(error) => (
@@ -7605,5 +7618,217 @@ fn paint_cursor_trail(
                 BorderStyle::Solid,
             ));
         }
+    }
+}
+
+/// Live-region status wrapper exposing AccessKit `Role::Status`, `Live::Polite`, label, and value
+/// so assistive technologies announce status notices automatically across platforms.
+struct LiveStatusRegion {
+    id: &'static str,
+    text: String,
+    content: Div,
+}
+
+impl gpui::Element for LiveStatusRegion {
+    type RequestLayoutState = <Div as gpui::Element>::RequestLayoutState;
+    type PrepaintState = <Div as gpui::Element>::PrepaintState;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        Some(self.id.into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.content.source_location()
+    }
+
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::Status)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        node.set_live(accesskit::Live::Polite);
+        node.set_label(self.text.clone());
+        node.set_value(self.text.clone());
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        self.content.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Self::PrepaintState {
+        self.content
+            .prepaint(id, inspector, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.content
+            .paint(id, inspector, bounds, layout, prepaint, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod prefs_view_tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn live_status_region_sets_polite_live_label_and_value() {
+        let notice = "Reset shared and desktop preferences to defaults (terminal colors kept).";
+        let region = LiveStatusRegion {
+            id: "prefs-notice",
+            text: notice.to_owned(),
+            content: div().child(notice),
+        };
+        assert_eq!(region.a11y_role(), Some(gpui::Role::Status));
+        let mut node = accesskit::Node::new(accesskit::Role::Status);
+        region.write_a11y_info(&mut node);
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert_eq!(node.label(), Some(notice));
+        assert_eq!(node.value(), Some(notice));
+    }
+
+    fn open_test_prefs_view(
+        path: std::path::PathBuf,
+    ) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+        let (slots, mut sims) = demo_multi_host_collectors();
+        let mut state =
+            GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+        preseed_demo_multi(&mut state, &mut sims, 10);
+        let source = TelemetrySource::DemoMulti {
+            hosts: sims,
+            tick_ms: 1_000,
+            last_tick: Instant::now(),
+        };
+        let mut cx = TestAppContext::single();
+        let window = cx.open_window(size(px(1280.0), px(720.0)), |window, cx| {
+            BaroGuiView::new(state, source, window, cx)
+        });
+        let view = window.root(&mut cx)?;
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.background_executor.allow_parking();
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, _| {
+                gui.set_personalization(Personalization::default(), Some(path), false);
+            });
+        });
+        Ok((view, vcx))
+    }
+
+    #[test]
+    fn older_saved_does_not_clear_newer_reload_replacement_flags_or_unsaved_edits()
+    -> gpui::Result<()> {
+        use baro_core::preferences::ClientPreferences;
+        use barod::preferences::save_client_preferences_at;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-older-saved-reload-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let initial = ClientPreferences::default();
+        save_client_preferences_at(&path, None, &initial, &initial)?;
+
+        let (view, mut vcx) = open_test_prefs_view(path.clone())?;
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
+            });
+        });
+        assert!(vcx.read_entity(&view, |v, _| {
+            v.wait_for_preferences_save_entered(Duration::from_secs(2))
+        }));
+
+        // Queue Reload A, edit Appearance = Light, then supersede with paused Reload B.
+        let (entered_rx, release_tx) = vcx
+            .update(|_, cx| {
+                view.update(cx, |gui, cx| {
+                    gui.reload_client_preferences(cx);
+                    gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+                    let next_reload_id = gui.prefs_ui.reload_seq + 1;
+                    let pause = gui
+                        .prefs_ui
+                        .worker
+                        .as_ref()
+                        .map(|worker| worker.pause_reload_for_test(next_reload_id));
+                    gui.reload_client_preferences(cx);
+                    pause
+                })
+            })
+            .expect("worker spawned");
+
+        // Release writer lock so older Save 1 finishes and Reload B enters pause, then drain Saved.
+        drop(lock_file);
+        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events)));
+
+        // Corrupt file before releasing Reload B so Reload B fails.
+        std::fs::write(&path, "{broken-before-reload-b")?;
+        let _ = release_tx.send(());
+        let flush_outcome = vcx.read_entity(&view, |v, _| {
+            v.flush_preferences_blocking(Duration::from_secs(2))
+        });
+        assert!(
+            matches!(flush_outcome, GuiPrefsFlushOutcome::Failed(_)),
+            "failed Reload B after older Save 1 must flush Failed, got {flush_outcome:?}"
+        );
+        let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+
+        // File recovers on disk with Appearance = Dark; poll must preserve Light edit & raise Conflict.
+        let recovered = ClientPreferences {
+            appearance: AppearanceChoice::Dark,
+            ..initial
+        };
+        std::fs::remove_file(&path)?;
+        save_client_preferences_at(&path, None, &initial, &recovered)?;
+        assert!(vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)));
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.personalization().appearance),
+            AppearanceChoice::Light
+        );
+        assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+        assert!(matches!(
+            vcx.read_entity(&view, |v, _| v
+                .flush_preferences_blocking(Duration::from_secs(1))),
+            GuiPrefsFlushOutcome::Conflict(_)
+        ));
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

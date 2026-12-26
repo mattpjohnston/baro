@@ -1416,10 +1416,23 @@ fn assert_rendered_prefs_notice(vcx: &mut VisualTestContext, expected: &str) {
     let rendered_a11y = vcx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap_or_default();
+    let marker = "\"element_id\": \"Name(\\\"prefs-notice\\\")\"";
+    let start = rendered_a11y.find(marker);
     assert!(
-        rendered_a11y.contains(expected),
-        "preferences notice {expected:?} must be rendered in modal a11y tree: {rendered_a11y}"
+        start.is_some(),
+        "prefs-notice node missing from modal a11y tree: {rendered_a11y}"
     );
+    if let Some(pos) = start {
+        let node_chunk = &rendered_a11y[pos..rendered_a11y.len().min(pos + 512)];
+        let expected_label = format!("\"label\": \"{expected}\"");
+        let expected_value = format!("\"value\": \"{expected}\"");
+        assert!(
+            node_chunk.contains("\"role\": \"Status\"")
+                && node_chunk.contains(&expected_label)
+                && node_chunk.contains(&expected_value),
+            "prefs-notice node must expose Status role, label, and value {expected:?}: {node_chunk}"
+        );
+    }
 }
 
 #[test]
@@ -1943,6 +1956,15 @@ fn gui_superseding_failed_reload_preserves_unsaved_edits_across_file_recovery_po
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_conflict()),
         "recovered file poll with retained unsaved edits must transition to Conflict"
+    );
+    assert!(
+        matches!(
+            vcx.read_entity(&view, |v, _| {
+                v.flush_preferences_blocking(Duration::from_secs(1))
+            }),
+            GuiPrefsFlushOutcome::Conflict(_)
+        ),
+        "quit flush after recovery poll transitions to Conflict must report Conflict instead of stale Failed"
     );
 
     vcx.update(|window, _| window.remove_window());

@@ -67,6 +67,7 @@ enum WorkerOpKind {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingReloadDelta {
     pub reload_id: u64,
+    pub edit_epoch: u64,
     pub dirty_mask: PersonalizationMask,
     pub prefs: Personalization,
     pub cli_overrides: CliPreferenceOverrides,
@@ -77,6 +78,7 @@ impl PendingReloadDelta {
     fn empty(reload_id: u64) -> Self {
         Self {
             reload_id,
+            edit_epoch: 0,
             dirty_mask: PersonalizationMask::EMPTY,
             prefs: Personalization::default(),
             cli_overrides: CliPreferenceOverrides::default(),
@@ -93,10 +95,22 @@ struct CompletedReload {
     delta: PendingReloadDelta,
 }
 
+/// Request queued for the dedicated preferences worker to reload from disk.
+#[derive(Debug, Clone)]
+pub(crate) struct ReloadRequest {
+    pub generation: u64,
+    pub reload_id: u64,
+    pub edit_epoch: u64,
+    pub target: ClientPreferencesTarget,
+    pub has_unresolved_edits: bool,
+    pub sync_error_worker_seq: u64,
+}
+
 /// Request queued for the dedicated preferences worker to persist desktop/shared edits.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingSaveRequest {
     pub generation: u64,
+    pub edit_epoch: u64,
     pub target: ClientPreferencesTarget,
     /// When `Some`, this is an explicit overwrite/retry bound to the exact reviewed disk baseline.
     pub reviewed_baseline: Option<ClientPreferences>,
@@ -136,6 +150,7 @@ pub(crate) enum GuiPrefsEvent {
     },
     Saved {
         generation: u64,
+        edit_epoch: u64,
         saved: ClientPreferences,
         success_notice: Option<String>,
     },
@@ -248,6 +263,7 @@ struct WorkerQueue {
     clean_recovery_seq: u64,
     clean_save_seq: u64,
     latest_reload_id: u64,
+    latest_edit_epoch: u64,
     lifecycle: WorkerLifecycle,
     executing: Option<WorkerOpKind>,
     save_entered: bool,
@@ -321,6 +337,7 @@ impl GuiPrefsWorker {
                 clean_recovery_seq: 0,
                 clean_save_seq: 0,
                 latest_reload_id: 0,
+                latest_edit_epoch: 0,
                 lifecycle: WorkerLifecycle::Running,
                 executing: None,
                 save_entered: false,
@@ -357,6 +374,7 @@ impl GuiPrefsWorker {
         if let Ok(mut q) = self.shared.state.lock() {
             q.generation = generation;
             q.latest_reload_id = 0;
+            q.latest_edit_epoch = 0;
             q.known_baseline = baseline;
             q.halted_for_error = baseline.is_none();
             q.reload_replaces_unsaved = false;
@@ -373,11 +391,29 @@ impl GuiPrefsWorker {
         self.shared.state.lock().map_or(0, |q| q.clean_recovery_seq)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_reload_for_test(
+        &self,
+        target_reload_id: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = self.shared.reload_pause.lock() {
+            *slot = Some(TestReloadPause {
+                target_reload_id,
+                entered_tx,
+                release_rx,
+            });
+        }
+        (entered_rx, release_tx)
+    }
+
     pub(crate) fn ack_polled_baseline(
         &self,
         generation: u64,
         baseline: Option<ClientPreferences>,
         halted_for_error: bool,
+        recovered_conflict: Option<&str>,
     ) {
         if let Ok(mut q) = self.shared.state.lock()
             && q.generation == generation
@@ -385,6 +421,10 @@ impl GuiPrefsWorker {
         {
             q.known_baseline = baseline;
             q.halted_for_error = halted_for_error;
+            if let Some(msg) = recovered_conflict {
+                q.last_reload_error = None;
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Conflict(msg.to_owned()));
+            }
         }
     }
 
@@ -411,23 +451,17 @@ impl GuiPrefsWorker {
     /// unacknowledged earlier reload while foreground still holds unresolved conflict/edits (and
     /// no newer clean `Saved` already resolved them), returns `Some(current_clean_seq)` so the
     /// caller invalidates the superseded reload's `clean_recovery_seq` advance.
-    pub(crate) fn submit_reload(
-        &self,
-        generation: u64,
-        reload_id: u64,
-        target: ClientPreferencesTarget,
-        has_unresolved_edits: bool,
-        sync_error_worker_seq: u64,
-    ) -> Option<u64> {
+    pub(crate) fn submit_reload(&self, req: ReloadRequest) -> Option<u64> {
         let Ok(mut q) = self.shared.state.lock() else {
             return None;
         };
-        if q.is_stopping() || q.generation != generation {
+        if q.is_stopping() || q.generation != req.generation {
             return None;
         }
-        q.latest_reload_id = reload_id;
-        let saved_resolved_fg = q.clean_save_seq > sync_error_worker_seq;
-        let still_unresolved = (!saved_resolved_fg && has_unresolved_edits)
+        q.latest_reload_id = req.reload_id;
+        q.latest_edit_epoch = q.latest_edit_epoch.max(req.edit_epoch);
+        let saved_resolved_fg = q.clean_save_seq > req.sync_error_worker_seq;
+        let still_unresolved = (!saved_resolved_fg && req.has_unresolved_edits)
             || q.unresolved_save_outcome.is_some()
             || q.pending_reload_delta
                 .as_ref()
@@ -436,9 +470,9 @@ impl GuiPrefsWorker {
         q.pending_reload_delta = None;
         q.last_completed_reload = None;
         q.next_task = Some(WorkerTask::Reload {
-            generation,
-            reload_id,
-            target,
+            generation: req.generation,
+            reload_id: req.reload_id,
+            target: req.target,
         });
         let invalidated_seq = still_unresolved.then_some(q.clean_recovery_seq);
         self.shared.cv.notify_all();
@@ -459,6 +493,7 @@ impl GuiPrefsWorker {
         if q.is_stopping() || q.generation != generation {
             return false;
         }
+        q.latest_edit_epoch = q.latest_edit_epoch.max(delta.edit_epoch);
         let reload_active = q.executing == Some(WorkerOpKind::Reload(delta.reload_id))
             || matches!(
                 &q.next_task,
@@ -468,6 +503,7 @@ impl GuiPrefsWorker {
             if let Some(prev) = &mut q.pending_reload_delta
                 && prev.reload_id == delta.reload_id
             {
+                prev.edit_epoch = delta.edit_epoch;
                 prev.dirty_mask = prev.dirty_mask.union(delta.dirty_mask);
                 prev.prefs = delta.prefs;
                 prev.cli_overrides = delta.cli_overrides;
@@ -504,6 +540,7 @@ impl GuiPrefsWorker {
         let req = if let Some(completed) = &mut q.last_completed_reload
             && completed.reload_id == delta.reload_id
         {
+            completed.delta.edit_epoch = delta.edit_epoch;
             completed.delta.dirty_mask = completed.delta.dirty_mask.union(delta.dirty_mask);
             completed.delta.prefs = delta.prefs;
             completed.delta.cli_overrides = delta.cli_overrides;
@@ -511,6 +548,7 @@ impl GuiPrefsWorker {
             let merged = merge_reload_delta(completed.latest, &completed.delta);
             Some(PendingSaveRequest {
                 generation,
+                edit_epoch: completed.delta.edit_epoch,
                 target: completed.target.clone(),
                 reviewed_baseline: None,
                 prefs: merged,
@@ -533,6 +571,7 @@ impl GuiPrefsWorker {
             if q.is_stopping() || q.generation != req.generation {
                 return;
             }
+            q.latest_edit_epoch = q.latest_edit_epoch.max(req.edit_epoch);
             if req.reviewed_baseline.is_some() {
                 if q.known_baseline != req.reviewed_baseline
                     || matches!(q.next_task, Some(WorkerTask::Reload { .. }))
@@ -841,6 +880,7 @@ fn execute_reload(
                     let merged = merge_reload_delta(*latest, &delta);
                     let req = PendingSaveRequest {
                         generation,
+                        edit_epoch: delta.edit_epoch,
                         target: target.clone(),
                         reviewed_baseline: None,
                         prefs: merged,
@@ -959,15 +999,20 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
         }
         let waker = match outcome {
             SaveAttemptOutcome::Saved(saved) => {
+                let is_latest_without_reload = req.edit_epoch == q.latest_edit_epoch
+                    && !matches!(q.next_task, Some(WorkerTask::Reload { .. }));
                 q.known_baseline = Some(saved);
                 q.halted_for_error = false;
-                q.reload_replaces_unsaved = false;
                 q.last_reload_error = None;
                 q.unresolved_save_outcome = None;
-                q.clean_recovery_seq = q.clean_recovery_seq.wrapping_add(1);
-                q.clean_save_seq = q.clean_recovery_seq;
+                if is_latest_without_reload {
+                    q.reload_replaces_unsaved = false;
+                    q.clean_recovery_seq = q.clean_recovery_seq.wrapping_add(1);
+                    q.clean_save_seq = q.clean_recovery_seq;
+                }
                 events.push(GuiPrefsEvent::Saved {
                     generation: req.generation,
+                    edit_epoch: req.edit_epoch,
                     saved,
                     success_notice: req.success_notice,
                 })
@@ -1021,6 +1066,7 @@ fn enqueue_or_coalesce_save(q: &mut WorkerQueue, req: PendingSaveRequest) {
     match &mut q.next_task {
         Some(WorkerTask::Reload { .. }) => {}
         Some(WorkerTask::Save(prev)) => {
+            prev.edit_epoch = req.edit_epoch;
             prev.prefs = req.prefs;
             prev.cli_overrides = req.cli_overrides;
             // Always replace notice unconditionally so a follow-up edit clears a queued reset notice.
@@ -1110,6 +1156,7 @@ mod tests {
         prefs1.motion = MotionStyle::Off;
         worker.submit_save(PendingSaveRequest {
             generation: 1,
+            edit_epoch: 1,
             target: target.clone(),
             reviewed_baseline: None,
             prefs: prefs1,
@@ -1121,6 +1168,7 @@ mod tests {
         // Queue Reset with confirmation notice, then follow-up edit with None notice.
         worker.submit_save(PendingSaveRequest {
             generation: 1,
+            edit_epoch: 2,
             target: target.clone(),
             reviewed_baseline: None,
             prefs: Personalization::default(),
@@ -1133,6 +1181,7 @@ mod tests {
         };
         worker.submit_save(PendingSaveRequest {
             generation: 1,
+            edit_epoch: 3,
             target,
             reviewed_baseline: None,
             prefs: prefs2,
@@ -1186,22 +1235,28 @@ mod tests {
         let (worker, _events) = GuiPrefsWorker::spawn(1, Some(initial))?;
 
         // Pause Reload A (reload_id = 1) while Reload B (reload_id = 2) and B's dirty edit queue.
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        if let Ok(mut slot) = worker.shared.reload_pause.lock() {
-            *slot = Some(TestReloadPause {
-                target_reload_id: 1,
-                entered_tx,
-                release_rx,
-            });
-        }
-        let _ = worker.submit_reload(1, 1, target.clone(), false, 0);
+        let (entered_rx, release_tx) = worker.pause_reload_for_test(1);
+        let _ = worker.submit_reload(ReloadRequest {
+            generation: 1,
+            reload_id: 1,
+            edit_epoch: 1,
+            target: target.clone(),
+            has_unresolved_edits: false,
+            sync_error_worker_seq: 0,
+        });
         assert!(
             entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "Reload A must be executing before queueing Reload B"
         );
 
-        let _ = worker.submit_reload(1, 2, target, false, 0);
+        let _ = worker.submit_reload(ReloadRequest {
+            generation: 1,
+            reload_id: 2,
+            edit_epoch: 2,
+            target,
+            has_unresolved_edits: false,
+            sync_error_worker_seq: 0,
+        });
         let edited = Personalization {
             appearance: AppearanceChoice::Light,
             ..Personalization::default()
@@ -1210,6 +1265,7 @@ mod tests {
             1,
             PendingReloadDelta {
                 reload_id: 2,
+                edit_epoch: 3,
                 dirty_mask: PersonalizationMask::APPEARANCE,
                 prefs: edited,
                 cli_overrides: CliPreferenceOverrides::default(),
@@ -1257,6 +1313,7 @@ mod tests {
             1,
             PendingReloadDelta {
                 reload_id: 7,
+                edit_epoch: 1,
                 dirty_mask: PersonalizationMask::APPEARANCE,
                 prefs: Personalization {
                     appearance: AppearanceChoice::Dark,
@@ -1290,44 +1347,35 @@ mod tests {
         let target = ClientPreferencesTarget::canonical(path, None);
 
         let (worker, _events) = GuiPrefsWorker::spawn(1, None)?;
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        if let Ok(mut slot) = worker.shared.reload_pause.lock() {
-            *slot = Some(TestReloadPause {
-                target_reload_id: 2,
-                entered_tx,
-                release_rx,
-            });
-        }
+        let (entered_rx, release_tx) = worker.pause_reload_for_test(2);
 
         // Submit replacement Reload B while foreground has unresolved unsaved edits; pause it.
-        let _ = worker.submit_reload(1, 2, target, true, 0);
+        let _ = worker.submit_reload(ReloadRequest {
+            generation: 1,
+            reload_id: 2,
+            edit_epoch: 2,
+            target,
+            has_unresolved_edits: true,
+            sync_error_worker_seq: 0,
+        });
         assert!(
             entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "Reload B must enter execution before flush_blocking runs"
         );
 
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        thread::scope(|s| {
-            let worker_ref = &worker;
-            s.spawn(move || {
-                let outcome = worker_ref.flush_blocking(Duration::from_secs(3));
-                let _ = done_tx.send(outcome);
-            });
-            assert!(
-                done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
-                "flush_blocking must block while replacement Reload B is still in flight"
-            );
-            let _ = release_tx.send(());
-            let outcome = done_rx
-                .recv_timeout(Duration::from_secs(2))
-                .ok()
-                .unwrap_or(GuiPrefsFlushOutcome::TimedOut);
-            assert!(
-                matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
-                "flush_blocking must return Failed once paused malformed Reload B completes, got {outcome:?}"
-            );
-        });
+        // Deterministically prove flush_blocking sees pending persistence while Reload B is paused.
+        assert_eq!(
+            worker.flush_blocking(Duration::ZERO),
+            GuiPrefsFlushOutcome::TimedOut,
+            "flush_blocking(ZERO) must time out while replacement Reload B is paused in flight"
+        );
+
+        let _ = release_tx.send(());
+        let outcome = worker.flush_blocking(Duration::from_secs(2));
+        assert!(
+            matches!(outcome, GuiPrefsFlushOutcome::Failed(_)),
+            "flush_blocking must return Failed once paused malformed Reload B completes, got {outcome:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
