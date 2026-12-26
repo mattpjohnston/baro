@@ -275,6 +275,19 @@ impl PersonalizationMask {
         (self.0 & flag.0) == flag.0
     }
 
+    /// Full mask of fields semantically written by explicitly selecting `mode` via a theme
+    /// shortcut, so an in-flight Reload merge keeps every field implied by the chosen theme.
+    #[must_use]
+    pub const fn for_theme_choice(mode: GuiThemeMode) -> Self {
+        match mode {
+            GuiThemeMode::Native => Self::APPEARANCE
+                .union(Self::LIGHT_THEME)
+                .union(Self::DARK_THEME),
+            GuiThemeMode::Daylight => Self::APPEARANCE.union(Self::LIGHT_THEME),
+            GuiThemeMode::Dark => Self::APPEARANCE.union(Self::DARK_THEME),
+        }
+    }
+
     /// Computes which fields differ between `before` and `after`.
     #[must_use]
     pub fn diff(before: Personalization, after: Personalization) -> Self {

@@ -1389,17 +1389,40 @@ fn assert_scrolled_in_modal_viewport(
 ) -> gpui::Result<()> {
     vcx.refresh()?;
     vcx.run_until_parked();
-    let modal = vcx.debug_bounds("baro-prefs-modal");
-    let control = vcx.debug_bounds(selector);
-    assert!(modal.is_some(), "baro-prefs-modal bounds ({context})");
-    assert!(control.is_some(), "{selector} bounds ({context})");
-    if let (Some(modal), Some(control)) = (modal, control) {
-        assert!(
-            control.top() >= modal.top() && control.bottom() <= modal.bottom(),
-            "{selector} must stay inside modal viewport ({context}): control={control:?} modal={modal:?}"
-        );
+    #[cfg(debug_assertions)]
+    {
+        let modal = vcx.debug_bounds("baro-prefs-modal");
+        let control = vcx.debug_bounds(selector);
+        assert!(modal.is_some(), "baro-prefs-modal bounds ({context})");
+        assert!(control.is_some(), "{selector} bounds ({context})");
+        if let (Some(modal), Some(control)) = (modal, control) {
+            assert!(
+                control.top() >= modal.top() && control.bottom() <= modal.bottom(),
+                "{selector} must stay inside modal viewport ({context}): control={control:?} modal={modal:?}"
+            );
+        }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (selector, context);
     Ok(())
+}
+
+fn assert_initial_reset_below_modal_fold(vcx: &mut VisualTestContext) {
+    #[cfg(debug_assertions)]
+    {
+        let modal_bounds = vcx.debug_bounds("baro-prefs-modal");
+        let initial_reset = vcx.debug_bounds("prefs-reset-btn");
+        assert!(modal_bounds.is_some(), "baro-prefs-modal bounds");
+        assert!(initial_reset.is_some(), "prefs-reset-btn bounds");
+        if let (Some(modal_bounds), Some(initial_reset)) = (modal_bounds, initial_reset) {
+            assert!(
+                initial_reset.bottom() > modal_bounds.bottom(),
+                "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
+            );
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = vcx;
 }
 
 fn parse_a11y_nodes(vcx: &mut VisualTestContext) -> Vec<serde_json::Value> {
@@ -1446,6 +1469,7 @@ fn assert_rendered_prefs_live_node(
     expected_role: &str,
     expected_substr: &str,
 ) {
+    #[cfg(debug_assertions)]
     assert!(
         vcx.debug_bounds(element_id).is_some(),
         "missing rendered bounds for {element_id}"
@@ -1518,16 +1542,7 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
 
     let (view, mut vcx) = open_420px_conflict_modal(&path)?;
 
-    let modal_bounds = vcx
-        .debug_bounds("baro-prefs-modal")
-        .expect("baro-prefs-modal bounds");
-    let initial_reset = vcx
-        .debug_bounds("prefs-reset-btn")
-        .expect("prefs-reset-btn bounds");
-    assert!(
-        initial_reset.bottom() > modal_bounds.bottom(),
-        "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
-    );
+    assert_initial_reset_below_modal_fold(&mut vcx);
 
     assert_distinct_swatch_a11y_names(&mut vcx)?;
     assert_rendered_prefs_live_node(
@@ -1564,7 +1579,16 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     vcx.refresh()?;
     vcx.run_until_parked();
     assert!(vcx.read_entity(&view, |v, _| v.preferences_notice().is_none()));
+    #[cfg(debug_assertions)]
     assert!(vcx.debug_bounds("prefs-notice").is_none());
+    assert!(
+        !parse_a11y_nodes(&mut vcx).iter().any(|node| {
+            node.pointer("/aria/role")
+                .and_then(serde_json::Value::as_str)
+                == Some("Status")
+        }),
+        "notice-free prefs modal must not expose a Status a11y node"
+    );
 
     vcx.simulate_keystrokes("shift-tab");
     assert_scrolled_in_modal_viewport(&mut vcx, "prefs-reset-btn", "notice-free before reset")?;
@@ -1601,7 +1625,20 @@ fn gui_scrollable_prefs_modal_scrolls_focused_recovery_and_reset_controls_into_v
     activate_focused_key(&mut vcx, "enter")?;
     vcx.refresh()?;
     vcx.run_until_parked();
+    #[cfg(debug_assertions)]
     assert!(vcx.debug_bounds("baro-prefs-modal").is_none());
+    assert!(
+        !parse_a11y_nodes(&mut vcx).iter().any(|node| {
+            node.pointer("/aria/role")
+                .and_then(serde_json::Value::as_str)
+                == Some("Dialog")
+                && node
+                    .pointer("/aria/label")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("Appearance and motion")
+        }),
+        "Done button must dismiss the Appearance and motion dialog"
+    );
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

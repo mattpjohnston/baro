@@ -6667,23 +6667,29 @@ impl BaroGuiView {
         }
         let before = self.prefs_ui.prefs;
         let mut next = before;
-        let cleared_overrides = if action == GuiAction::ToggleDensity {
+        let (cleared_overrides, full_edit_mask) = if action == GuiAction::ToggleDensity {
             next.density = self.state.density;
-            if self.prefs_ui.cli_overrides.density {
+            let cleared = if self.prefs_ui.cli_overrides.density {
                 PersonalizationMask::DENSITY
             } else {
                 PersonalizationMask::EMPTY
-            }
+            };
+            (cleared, PersonalizationMask::DENSITY)
         } else if self.state.custom_tokens.is_none() {
             next.choose_theme(self.state.theme_mode);
-            self.prefs_ui
-                .cli_overrides
-                .cleared_mask_for_theme_choice(self.state.theme_mode)
+            (
+                self.prefs_ui
+                    .cli_overrides
+                    .cleared_mask_for_theme_choice(self.state.theme_mode),
+                PersonalizationMask::for_theme_choice(self.state.theme_mode),
+            )
         } else {
-            PersonalizationMask::EMPTY
+            (PersonalizationMask::EMPTY, PersonalizationMask::EMPTY)
         };
-        let dirty_mask = PersonalizationMask::diff(before, next).union(cleared_overrides);
-        if !dirty_mask.any() {
+        if !PersonalizationMask::diff(before, next)
+            .union(cleared_overrides)
+            .any()
+        {
             return;
         }
         self.prefs_ui.prefs = next;
@@ -6698,7 +6704,7 @@ impl BaroGuiView {
         self.prefs_ui.poll_invalidation_epoch =
             self.prefs_ui.poll_invalidation_epoch.wrapping_add(1);
         self.prefs_ui.notice = None;
-        if self.record_pending_reload_edit(dirty_mask, None) {
+        if self.record_pending_reload_edit(full_edit_mask, None) {
             return;
         }
         let _ = self.save_preferences(None, None, cx);
@@ -8419,6 +8425,108 @@ mod prefs_view_tests {
         let persisted = load_client_preferences_at(&path, None)?;
         assert_eq!(persisted.appearance, AppearanceChoice::System);
         assert_eq!(persisted.light_theme, LightTheme::Native);
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remember_appearance_preserves_full_theme_choice_across_inflight_reload() -> gpui::Result<()>
+    {
+        use baro_core::preferences::{ClientPreferences, DarkTheme, LightTheme};
+        use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-reload-daylight-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+
+        // Start with Dark appearance + LightTheme::Daylight already configured locally.
+        let initial = ClientPreferences {
+            appearance: AppearanceChoice::Dark,
+            light_theme: LightTheme::Daylight,
+            dark_theme: DarkTheme::Native,
+            ..ClientPreferences::default()
+        };
+        save_client_preferences_at(&path, None, &ClientPreferences::default(), &initial)?;
+        let (view, mut vcx) = open_test_prefs_view(path.clone())?;
+
+        // External client writes light_theme=Native, dark_theme=Instrument, motion=Off on disk.
+        let external = ClientPreferences {
+            appearance: AppearanceChoice::System,
+            light_theme: LightTheme::Native,
+            dark_theme: DarkTheme::Instrument,
+            motion: MotionStyle::Off,
+            ..ClientPreferences::default()
+        };
+        save_client_preferences_at(&path, None, &initial, &external)?;
+
+        // Start a paused Reload, then select Daylight while the Reload is in flight.
+        // Because light_theme was already Daylight locally, only appearance differs from `before`,
+        // yet the Reload merge must still keep light_theme=Daylight instead of losing it to Native!
+        let (entered_rx, release_tx) = vcx
+            .update(|_, cx| {
+                view.update(cx, |gui, cx| {
+                    assert!(gui.ensure_prefs_worker(cx));
+                    let next_reload_id = gui.prefs_ui.reload_seq + 1;
+                    let pause = gui
+                        .prefs_ui
+                        .worker
+                        .as_ref()
+                        .map(|worker| worker.pause_reload_for_test(next_reload_id));
+                    gui.reload_client_preferences(cx);
+                    pause
+                })
+            })
+            .expect("worker spawned");
+        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state
+                    .apply_action(GuiAction::SetTheme(GuiThemeMode::Daylight));
+                gui.remember_appearance(GuiAction::SetTheme(GuiThemeMode::Daylight), cx);
+            });
+        });
+
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+            if vcx.read_entity(&view, |v, _| {
+                !v.preferences_io_in_flight() && v.prefs_ui.pending_reload.is_none()
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v
+                .flush_preferences_blocking(Duration::from_secs(2))),
+            GuiPrefsFlushOutcome::Clean
+        );
+        let _ = vcx.update(|_, cx| view.update(cx, BaroGuiView::drain_preferences_events));
+
+        let active = vcx.read_entity(&view, |v, _| v.personalization());
+        assert_eq!(active.appearance, AppearanceChoice::Light);
+        assert_eq!(
+            active.light_theme,
+            LightTheme::Daylight,
+            "full theme-choice mask must preserve light_theme=Daylight across in-flight Reload"
+        );
+        assert_eq!(active.dark_theme, DarkTheme::Instrument);
+        assert_eq!(active.motion, MotionStyle::Off);
+
+        let persisted = load_client_preferences_at(&path, None)?;
+        assert_eq!(persisted.appearance, AppearanceChoice::Light);
+        assert_eq!(persisted.light_theme, LightTheme::Daylight);
+        assert_eq!(persisted.dark_theme, DarkTheme::Instrument);
+        assert_eq!(persisted.motion, MotionStyle::Off);
 
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
