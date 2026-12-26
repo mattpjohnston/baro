@@ -8,17 +8,26 @@ import atexit, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 58, 0, 0))
 # Not a session leader, so closing the terminal sends no SIGHUP.
-proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, process_group=0)
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, preexec_fn=os.setpgrp)
 atexit.register(proc.kill)
 os.close(slave)
 
-screen = bytearray()
-deadline = time.monotonic() + 10
-while b"Quit" not in screen:
-    ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
-    if not ready:
-        sys.exit("baro never drew its screen")
-    screen.extend(os.read(master, 4096))
+def wait_for(text):
+    screen = bytearray()
+    deadline = time.monotonic() + 10
+    while text not in screen:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([master], [], [], left)[0]:
+            sys.exit(f"baro never showed {text!r}")
+        chunk = os.read(master, 4096)
+        if not chunk:
+            sys.exit("baro closed the terminal early")
+        screen.extend(chunk)
+
+wait_for(b"Quit")
+# Opening settings proves that baro is reading input before the terminal closes.
+os.write(master, b",")
+wait_for(b"read-only")
 if proc.poll() is not None:
     sys.exit(f"baro exited early with {proc.returncode}")
 
@@ -39,6 +48,9 @@ fn assert_quits_when_terminal_closes(mode: &str) -> std::io::Result<()> {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &home)
         .env("XDG_RUNTIME_DIR", &home)
+        .env("BARO_HOSTS_PATH", home.join("hosts.json"))
+        .env("BARO_LENSES_PATH", home.join("lenses.json"))
+        .env("TERM", "xterm-256color")
         .output();
     let _ = std::fs::remove_dir_all(&home);
     let output = output?;
