@@ -3790,6 +3790,7 @@ const NET_TIGHT_EVENTS_REMS: f32 = NET_TIGHT_EVENT_REMS * 2.0 + NET_GAP_REMS;
 struct NetworkRowLayout {
     gauge_px: f32,
     context_budget_rems: f32,
+    wrap_context_to_second_line: bool,
 }
 
 fn network_row_layout(
@@ -3815,16 +3816,25 @@ fn network_row_layout(
     let min_tight_px = NET_TIGHT_EVENTS_REMS * rem;
     // Keep the network reading aligned with sibling rows whenever `>= 6.0rem` remain for
     // `2.75rem` `{count}d`/`{count}e` slots; reclaim unused blank gauge width below `6.0rem`
-    // (with a 2px safety margin against float rounding) before shrinking slots.
+    // (with a 2px safety margin against float rounding). If even reclaiming the full gauge
+    // leaves `< 6.0rem`, wrap context onto a dedicated second line so slots never shrink below
+    // `NET_TIGHT_EVENT_REMS` (`2.75rem`).
     let gauge_px = if remaining_with_gauge >= min_tight_px {
         SUBSYS_GAUGE_PX
     } else {
         (workspace_w - base_prefix_px - min_tight_px - 2.0).clamp(0.0, SUBSYS_GAUGE_PX)
     };
-    let context_budget_rems = (workspace_w - base_prefix_px - gauge_px).max(0.0) / rem;
+    let single_line_budget_rems = (workspace_w - base_prefix_px - gauge_px).max(0.0) / rem;
+    let wrap_context_to_second_line = single_line_budget_rems < NET_TIGHT_EVENTS_REMS;
+    let context_budget_rems = if wrap_context_to_second_line {
+        (workspace_w - 2.0 * metrics.section_pad_x).max(0.0) / rem
+    } else {
+        single_line_budget_rems
+    };
     NetworkRowLayout {
         gauge_px,
         context_budget_rems,
+        wrap_context_to_second_line,
     }
 }
 
@@ -3833,11 +3843,6 @@ fn network_context_slot(
     field: &str,
     budget_rems: f32,
 ) -> Option<(gpui::Rems, String)> {
-    let tight_w = if budget_rems >= NET_TIGHT_EVENTS_REMS {
-        NET_TIGHT_EVENT_REMS
-    } else {
-        ((budget_rems - NET_GAP_REMS) * 0.5).max(0.0)
-    };
     match field_idx {
         0 if budget_rems >= NET_RX_EVENTS_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
         1 if budget_rems >= NET_ALL_FOUR_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
@@ -3848,7 +3853,7 @@ fn network_context_slot(
         }
         2 => {
             let count = field.split_whitespace().next().unwrap_or("0");
-            Some((rems(tight_w), format!("{count}d")))
+            Some((rems(NET_TIGHT_EVENT_REMS), format!("{count}d")))
         }
         3 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_ERRORS_REMS), field.to_owned())),
         3 if budget_rems >= NET_COMPACT_EVENTS_REMS => {
@@ -3857,7 +3862,7 @@ fn network_context_slot(
         }
         3 => {
             let count = field.split_whitespace().next().unwrap_or("0");
-            Some((rems(tight_w), format!("{count}e")))
+            Some((rems(NET_TIGHT_EVENT_REMS), format!("{count}e")))
         }
         _ => None,
     }
@@ -3944,6 +3949,65 @@ fn render_subsystem_context_fields(row: &SubsystemRowView, context_budget_rems: 
         .collect()
 }
 
+fn render_wrapped_network_row(
+    idx: usize,
+    row: SubsystemRowView,
+    pal: &GuiPalette,
+    metrics: DensityMetrics,
+    fill_color: Hsla,
+    context_children: Vec<Div>,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("subsys-row-{idx}")))
+        .debug_selector(move || format!("baro-subsys-row-{idx}"))
+        .role(gpui::Role::Label)
+        .aria_value(format!("{} {}", row.label, row.primary))
+        .aria_description(row.context)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .h(px(metrics.row_height_px))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(rems(4.75))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(pal.text_secondary)
+                        .child(row.label),
+                )
+                .child(
+                    fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
+                        .debug_selector(move || format!("baro-subsys-reading-{idx}"))
+                        .font_weight(gpui::FontWeight::MEDIUM),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(if row.state == HealthState::Healthy {
+                    pal.text_secondary
+                } else {
+                    fill_color
+                })
+                .h(rems(1.0))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .children(context_children),
+        )
+}
+
 fn render_subsystem_row(
     idx: usize,
     row: SubsystemRowView,
@@ -3958,13 +4022,16 @@ fn render_subsystem_row(
     };
     let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
     let track_empty = pal.track_empty;
+    let context_children =
+        render_subsystem_context_fields(&row, network_layout.context_budget_rems);
+    if row.metric == Metric::Network && network_layout.wrap_context_to_second_line {
+        return render_wrapped_network_row(idx, row, pal, metrics, fill_color, context_children);
+    }
     let gauge_px = if row.metric == Metric::Network {
         network_layout.gauge_px
     } else {
         SUBSYS_GAUGE_PX
     };
-    let context_children =
-        render_subsystem_context_fields(&row, network_layout.context_budget_rems);
 
     div()
         .id(SharedString::from(format!("subsys-row-{idx}")))
