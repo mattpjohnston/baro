@@ -33,7 +33,7 @@ RUN_DIR="/tmp/baro-verify-$(date +%s)-$$"
 What `launch` guarantees:
 
 - Refuses any non-empty `--run-dir`.
-- Refuses missing or stale `target/<profile>/{baro,barod,baro-gui}` builds (comparing binary mtimes against Cargo manifests, lockfile, Rust sources, and bundled fonts) and verifies matching `--version` strings across all three binaries.
+- Refuses missing or stale `target/<profile>/{baro,barod,baro-gui}` builds (comparing each binary with the inputs Cargo recorded for it) and verifies matching `--version` strings across all three binaries. It can't see a dependency change in `Cargo.lock`, so always run the build above first. It takes under a second when nothing changed.
 - Allocates a free localhost TCP port (or verifies an explicit `--daemon-port` is free via `/proc/net/tcp{,6}` and `bind`).
 - Writes `$RUN_DIR/state.json` atomically **before** waiting for readiness, recording exact PIDs, PGIDs, `/proc/<pid>/stat` start ticks, binary SHA-256 digests, and isolated socket/config paths.
 - Writes a fail-closed `device-policy.jsonc` (`{"remote_pairing_enabled": false}`) inside `$RUN_DIR/scratch/config/baro/` so pairing helpers never start or open outbound connections.
@@ -52,7 +52,7 @@ Run this read-only check before driving features and whenever anything looks off
 
 `doctor` writes nothing to disk and exits `0` only when all seven invariants pass:
 
-- `build_fresh` and `build_sha_matches` (all three binaries are newer than workspace sources and match the SHA-256 digests recorded at launch)
+- `build_fresh` and `build_sha_matches` (all three binaries are newer than their recorded inputs and match the SHA-256 digests recorded at launch)
 - `daemon_alive`, `daemon_port_owned`, and `daemon_socket_exists`
 - `daemon_status_ok` (`baro server status --tcp ... --json` reports `daemon_running: true`, `host_id: "linux-ml"`, `history_len >= 120`)
 - `evidence_dir_exists` (`$RUN_DIR/evidence` exists)

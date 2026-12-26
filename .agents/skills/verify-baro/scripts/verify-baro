@@ -33,11 +33,16 @@ def check_build_freshness(profile: str) -> dict[str, Any]:
     bins = {n: bin_dir / n for n in ("baro", "barod", "baro-gui")}
     if missing := [str(p.relative_to(REPO_ROOT)) for p in bins.values() if not (p.is_file() and os.access(p, os.X_OK))]:
         return {"fresh": False, "profile": profile, "missing": missing, "stale_inputs": []}
-    bin_mtime = min(p.stat().st_mtime for p in bins.values())
-    inputs = [REPO_ROOT / "Cargo.toml", REPO_ROOT / "Cargo.lock"]
-    for root in (REPO_ROOT / "crates", REPO_ROOT / "vendor/gpui_platform_linux"):
-        if root.is_dir(): inputs.extend(p for p in root.rglob("*") if p.is_file() and (p.suffix in (".rs", ".ttf") or p.name in ("Cargo.toml", "baro.rc")))
-    stale = sorted(str(p.relative_to(REPO_ROOT)) for p in inputs if p.is_file() and p.stat().st_mtime > bin_mtime)
+    # Cargo lists each binary's real inputs in its .d file. Tests and unchanged manifests are not among them, so they never force a rebuild.
+    stale: list[str] = []
+    for path in bins.values():
+        dep_file = path.with_name(f"{path.name}.d")
+        if not dep_file.is_file():
+            return {"fresh": False, "profile": profile, "missing": [str(dep_file.relative_to(REPO_ROOT))], "stale_inputs": []}
+        listed = dep_file.read_text(encoding="utf-8").split(": ", 1)[1].replace("\\ ", "\0").split()
+        inputs = [Path(p.replace("\0", " ")) for p in listed]
+        stale.extend(str(p) for p in inputs if not p.is_file() or p.stat().st_mtime > path.stat().st_mtime)
+    stale = sorted(set(stale))
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     versions = {k: subprocess.run([str(p), "--version"], capture_output=True, text=True, check=False).stdout.strip() for k, p in bins.items()}
     ver_nums = {v.split()[-1] if v else "" for v in versions.values()}
