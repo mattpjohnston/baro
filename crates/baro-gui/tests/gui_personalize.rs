@@ -1,7 +1,9 @@
 //! Drives the appearance and motion panel through real clicks and keys.
 
+#[cfg(debug_assertions)]
+use baro_gui::personalize::CursorEffect;
 use baro_gui::personalize::{
-    AppearanceChoice, CursorEffect, DarkTheme, LightTheme, MotionStyle, Personalization,
+    AppearanceChoice, DarkTheme, LightTheme, MotionStyle, Personalization,
 };
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
@@ -9,7 +11,9 @@ use baro_gui::view::{
     BaroGuiView, GuiPrefsFlushOutcome, TelemetrySource, demo_multi_host_collectors,
     preseed_demo_multi,
 };
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+#[cfg(debug_assertions)]
+use gpui::Modifiers;
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 
 fn open_view_with_size(
     window_size: gpui::Size<gpui::Pixels>,
@@ -39,7 +43,8 @@ fn open_view() -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
     open_view_with_size(size(px(1280.0), px(1000.0)))
 }
 
-/// Clicks a rendered element; false when the selector is not on screen.
+/// Clicks a rendered element; false when the selector is not on screen (debug bounds only).
+#[cfg(debug_assertions)]
 fn click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
     let Some(bounds) = vcx.debug_bounds(selector) else {
         return false;
@@ -49,7 +54,8 @@ fn click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
     true
 }
 
-/// Dispatches a real mouse double-click (`click_count == 2`) on a rendered selector.
+/// Dispatches a real mouse double-click (`click_count == 2`) on a rendered selector (debug bounds).
+#[cfg(debug_assertions)]
 fn double_click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
     let Some(bounds) = vcx.debug_bounds(selector) else {
         return false;
@@ -72,6 +78,73 @@ fn double_click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
     true
 }
 
+/// Opens the Preferences dialog via its GPUI action and waits for initial I/O to settle.
+fn open_prefs_dialog(view: &Entity<BaroGuiView>, vcx: &mut VisualTestContext) -> gpui::Result<()> {
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.simulate_accessibility_activation();
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert!(settle_prefs(view, vcx));
+    Ok(())
+}
+
+/// Checks whether the AccessKit tree exposes a node with the given ARIA role and exact label.
+fn has_a11y_node(vcx: &mut VisualTestContext, expected_role: &str, expected_label: &str) -> bool {
+    vcx.simulate_accessibility_activation();
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+    parse_a11y_nodes(vcx).iter().any(|node| {
+        node.pointer("/aria/role")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_role)
+            && node
+                .pointer("/aria/label")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected_label)
+    })
+}
+
+/// Navigates the Preferences dialog keyboard Tab ring until the AccessKit focus lands on
+/// `(expected_role, expected_label)`, then activates it with `Enter` (works in debug and release).
+fn activate_prefs_control_by_a11y(
+    vcx: &mut VisualTestContext,
+    expected_role: &str,
+    expected_label: &str,
+) -> gpui::Result<()> {
+    vcx.simulate_accessibility_activation();
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let mut found = false;
+    for _ in 0..32 {
+        let raw = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap_or_default();
+        if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(focus_id) = root.get("gpui_focus").and_then(serde_json::Value::as_str)
+            && let Some(node) = root.get("nodes").and_then(|n| n.get(focus_id))
+            && node
+                .pointer("/aria/role")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected_role)
+            && node
+                .pointer("/aria/label")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected_label)
+        {
+            found = true;
+            break;
+        }
+        vcx.simulate_keystrokes("tab");
+        vcx.refresh()?;
+        vcx.run_until_parked();
+    }
+    assert!(
+        found,
+        "could not focus prefs control ({expected_role}, {expected_label:?}) via keyboard Tab ring"
+    );
+    activate_focused_key(vcx, "enter")
+}
+
 /// Waits for the dedicated preferences OS worker thread to drain and apply all UI events.
 fn settle_prefs(view: &Entity<BaroGuiView>, vcx: &mut VisualTestContext) -> bool {
     let timeout = std::time::Duration::from_secs(5);
@@ -89,6 +162,7 @@ fn settle_prefs(view: &Entity<BaroGuiView>, vcx: &mut VisualTestContext) -> bool
     !vcx.read_entity(view, |v, _| v.preferences_io_in_flight())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn toolbar_is_compact_and_appearance_panel_applies_and_saves_choices() {
     let dir = std::env::temp_dir().join(format!("baro-gui-prefs-{}", std::process::id()));
@@ -157,6 +231,7 @@ fn toolbar_is_compact_and_appearance_panel_applies_and_saves_choices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn changing_motion_after_using_shortcuts_keeps_the_current_theme_and_density() {
     let (view, mut vcx) = open_view().expect("open demo window");
@@ -180,6 +255,7 @@ fn changing_motion_after_using_shortcuts_keeps_the_current_theme_and_density() {
     vcx.run_until_parked();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn short_lens_lists_still_fill_the_sidebar_and_offer_an_in_place_preview() {
     let (view, mut vcx) = open_view().expect("open demo");
@@ -248,6 +324,7 @@ fn appearance_allows_keyboard_selection_and_returns_focus_to_workspace() -> gpui
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn manage_opens_from_toolbar_and_keeps_drafts_out_of_the_workspace() -> gpui::Result<()> {
     let (view, mut cx) = open_view()?;
@@ -269,6 +346,7 @@ fn manage_opens_from_toolbar_and_keeps_drafts_out_of_the_workspace() -> gpui::Re
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn manage_hosts_pair_and_grants_renders_cleanly_and_restores_focus() -> gpui::Result<()> {
     let (view, mut cx) = open_view()?;
@@ -341,10 +419,9 @@ fn gui_client_preferences_live_reload_keeps_terminal_colors_independent() -> gpu
     assert_eq!(prefs.motion, MotionStyle::Off);
 
     // GUI edit persists shared + GUI density while preserving TUI terminal_colors independently.
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
-    assert!(click(&mut vcx, "prefs-motion-natural"));
-    assert!(click(&mut vcx, "prefs-density-comfortable"));
+    open_prefs_dialog(&view, &mut vcx)?;
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Natural")?;
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Comfortable")?;
     assert!(settle_prefs(&view, &mut vcx));
     let on_disk = load_client_preferences_at(&path, None).expect("load after GUI edit");
     assert_eq!(on_disk.motion, MotionStyle::Natural);
@@ -374,7 +451,7 @@ fn gui_client_preferences_live_reload_keeps_terminal_colors_independent() -> gpu
     );
 
     // Reset defaults resets shared + GUI density while preserving TUI terminal_colors.
-    assert!(click(&mut vcx, "prefs-reset-btn"));
+    activate_prefs_control_by_a11y(&mut vcx, "Button", "Reset defaults")?;
     assert!(settle_prefs(&view, &mut vcx));
     let after_reset = load_client_preferences_at(&path, None).expect("load after reset");
     assert_eq!(after_reset.appearance, AppearanceChoice::System);
@@ -411,8 +488,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
         });
     });
 
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
+    open_prefs_dialog(&view, &mut vcx)?;
 
     // Another client modifies preferences.json before GUI saves.
     let external = ClientPreferences {
@@ -423,7 +499,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     save_client_preferences_at(&path, None, &initial, &external).expect("competing save");
     let disk_before = std::fs::read(&path).expect("read competing bytes");
 
-    assert!(click(&mut vcx, "prefs-appearance-light"));
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Light")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
@@ -438,7 +514,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     );
 
     // Ordinary edits while a conflict is active must NOT auto-save over competing disk edits.
-    assert!(click(&mut vcx, "prefs-motion-natural"));
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Natural")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_conflict()),
@@ -459,7 +535,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
     );
 
     // Explicit Save over disk writes all preserved GUI edits while keeping disk terminal_colors.
-    assert!(click(&mut vcx, "prefs-save-over-btn"));
+    activate_prefs_control_by_a11y(&mut vcx, "Button", "Save over disk")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     let after_overwrite = load_client_preferences_at(&path, None).expect("load overwritten");
@@ -469,7 +545,7 @@ fn gui_client_preferences_preserves_unsaved_edit_on_conflict_and_malformed_file(
 
     // Corrupt preferences.json on disk; GUI edits must not clobber the malformed bytes.
     std::fs::write(&path, "{broken").expect("write malformed");
-    assert!(click(&mut vcx, "prefs-motion-off"));
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Off")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert_eq!(
         std::fs::read_to_string(&path).expect("read malformed"),
@@ -527,9 +603,8 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     // while preferences.json itself remains readable.
     let _ = std::fs::remove_file(&lock_path);
     std::fs::create_dir(&lock_path).expect("obstruct lock path with directory");
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
-    assert!(click(&mut vcx, "prefs-appearance-light"));
+    open_prefs_dialog(&view, &mut vcx)?;
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Light")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
@@ -539,9 +614,14 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
         vcx.read_entity(&view, |v, _| v.personalization().appearance),
         AppearanceChoice::Light
     );
+    #[cfg(debug_assertions)]
     assert!(
         vcx.debug_bounds("prefs-retry-save-btn").is_some(),
         "failed write must offer an explicit Retry save action"
+    );
+    assert!(
+        has_a11y_node(&mut vcx, "Button", "Retry save"),
+        "failed write must expose an accessible Retry save action"
     );
 
     // Polling a readable file after a failed write must NOT clear the error or revert session edits.
@@ -551,8 +631,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
         "poll must not overwrite unsaved failed-write edits"
     );
     vcx.simulate_keystrokes("escape");
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
+    open_prefs_dialog(&view, &mut vcx)?;
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_some()),
         "reopening preferences must preserve failed-write error state"
@@ -564,7 +643,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     );
 
     // Additional session edits remain in memory without clearing failure state.
-    assert!(click(&mut vcx, "prefs-motion-off"));
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Off")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert_eq!(
         vcx.read_entity(&view, |v, _| (
@@ -576,7 +655,7 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
 
     // Remove the lock-path directory obstruction and explicitly retry save.
     std::fs::remove_dir(&lock_path).expect("remove lock path obstruction");
-    assert!(click(&mut vcx, "prefs-retry-save-btn"));
+    activate_prefs_control_by_a11y(&mut vcx, "Button", "Retry save")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(
         vcx.read_entity(&view, |v, _| v.preferences_error().is_none()),
@@ -684,8 +763,7 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
             gui.set_personalization(Personalization::default(), Some(set_path), false);
         });
     });
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
+    open_prefs_dialog(&view, &mut vcx)?;
 
     // Hold the writer lock on a real background OS thread until explicitly released.
     let lock_guard = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
@@ -865,8 +943,7 @@ fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() ->
         });
     });
 
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
+    open_prefs_dialog(&view, &mut vcx)?;
 
     // External advances A -> B1 after modal opened; GUI edit conflicts against B1.
     let b1 = ClientPreferences {
@@ -874,7 +951,7 @@ fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() ->
         ..initial
     };
     save_client_preferences_at(&path, None, &initial, &b1).expect("save B1");
-    assert!(click(&mut vcx, "prefs-appearance-light"));
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Light")?;
     assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
@@ -932,7 +1009,9 @@ fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() ->
             gui.save_over_client_preferences_conflict_for(b1, epoch_b1, cx);
         });
     });
+    #[cfg(debug_assertions)]
     assert!(double_click(&mut vcx, "prefs-save-over-btn"));
+    assert!(has_a11y_node(&mut vcx, "Button", "Save over disk"));
     assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
@@ -1181,9 +1260,8 @@ fn gui_cli_theme_override_persists_only_explicitly_edited_fields() -> gpui::Resu
 
     // Editing only Light theme while launched with `--theme dark` must persist light_theme
     // without leaking the one-run dark appearance or Instrument dark palette to disk.
-    assert!(click(&mut vcx, "open-prefs-btn"));
-    assert!(settle_prefs(&view, &mut vcx));
-    assert!(click(&mut vcx, "prefs-light-daylight"));
+    open_prefs_dialog(&view, &mut vcx)?;
+    activate_prefs_control_by_a11y(&mut vcx, "RadioButton", "Light theme Daylight")?;
     assert!(settle_prefs(&view, &mut vcx));
 
     let on_disk = load_client_preferences_at(&path, None).expect("load after light theme edit");

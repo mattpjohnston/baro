@@ -8455,6 +8455,22 @@ mod prefs_view_tests {
         };
         save_client_preferences_at(&path, None, &ClientPreferences::default(), &initial)?;
         let (view, mut vcx) = open_test_prefs_view(path.clone())?;
+        let target = ClientPreferencesTarget::canonical(path.clone(), None);
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, _| {
+                gui.set_client_preferences(ClientPreferencesInit {
+                    active: Personalization::from(initial),
+                    saved: Some(initial),
+                    target: Some(target),
+                    load_error: None,
+                    cli_overrides: CliPreferenceOverrides::default(),
+                    reduce_motion: false,
+                });
+            });
+        });
+        let starting = vcx.read_entity(&view, |v, _| v.personalization());
+        assert_eq!(starting.appearance, AppearanceChoice::Dark);
+        assert_eq!(starting.light_theme, LightTheme::Daylight);
 
         // External client writes light_theme=Native, dark_theme=Instrument, motion=Off on disk.
         let external = ClientPreferences {
