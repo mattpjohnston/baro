@@ -1019,6 +1019,133 @@ fn tui_passive_open_refresh_does_not_unlock_pending_save() {
     assert_eq!(state.client_prefs.draft, expected_saved);
 }
 
+#[test]
+fn tui_reload_key_keeps_conflict_flag_when_reload_fails_and_labels_header_reloading() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let competing = ClientPreferences {
+        motion: MotionStyle::Off,
+        ..initial
+    };
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+    state.handle_key(key(KeyCode::Char('l')));
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveConflict {
+        message: String::from("Preferences changed in another client"),
+        latest: Ok(competing),
+    });
+    assert!(state.client_prefs.conflict);
+
+    // Press `g` to reload while disk is unreadable: header shows "reloading…", conflict stays true.
+    state.handle_key(key(KeyCode::Char('g')));
+    assert!(state.client_prefs.pending);
+    assert!(
+        state.client_prefs.conflict,
+        "pressing [g] must not clear conflict before reload succeeds"
+    );
+    let reloading_header = render_to_string(&state, 58, 20);
+    assert!(
+        reloading_header.contains("reloading…") && !reloading_header.contains("saving…"),
+        "expected 'reloading…' header while explicit reload is pending:\n{reloading_header}"
+    );
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Reload {
+            overwrite_draft: true
+        })
+    );
+
+    // Reload fails on unreadable file: conflict must remain intact.
+    state.apply_client_prefs_event(ClientPrefsEvent::Reloaded {
+        result: Err(String::from("syntax error")),
+        overwrite_draft: true,
+    });
+    assert!(!state.client_prefs.pending);
+    assert!(state.client_prefs.conflict);
+    assert!(state.client_prefs.load_error.is_some());
+
+    // File recovers to the competing baseline: conflict warning banner is preserved intact.
+    state.apply_client_prefs_event(ClientPrefsEvent::ExternalUpdated(Ok(competing)));
+    assert!(state.client_prefs.load_error.is_none());
+    assert!(state.client_prefs.conflict);
+    let banner = state
+        .client_prefs
+        .banner
+        .as_ref()
+        .map_or("", |b| b.text.as_str());
+    assert!(
+        banner.contains("Conflict:") && banner.contains("[Enter] save over latest"),
+        "expected conflict warning intact after failed [g] reload + recovery, got {banner:?}"
+    );
+}
+
+#[test]
+fn tui_passive_refresh_during_pending_save_retained_for_escape_cancel_and_header_says_saving() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let initial = ClientPreferences::default();
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Inherit))
+        .with_client_preferences(Ok(initial), false);
+
+    state.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Reload {
+            overwrite_draft: false
+        })
+    );
+
+    // Quick edit + Enter queues Save and paints "saving…" in the header.
+    state.handle_key(key(KeyCode::Char('l')));
+    state.handle_key(key(KeyCode::Enter));
+    assert!(state.client_prefs.pending);
+    let saving_header = render_to_string(&state, 58, 20);
+    assert!(
+        saving_header.contains("saving…") && !saving_header.contains("reloading…"),
+        "expected 'saving…' header while Save is pending:\n{saving_header}"
+    );
+    let _ = state.take_client_prefs_command();
+
+    // Earlier passive refresh returns newer external preferences while Save is still in flight.
+    let ext = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Daylight,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::Reloaded {
+        result: Ok(ext),
+        overwrite_draft: false,
+    });
+    assert!(
+        state.client_prefs.pending,
+        "passive refresh must keep Save pending"
+    );
+    assert_eq!(
+        state.client_prefs.latest_external,
+        Some(ext),
+        "passive refresh during pending Save must retain latest_external"
+    );
+
+    // Save fails before reading disk (e.g. lock failure), then user presses Escape.
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveFailed(String::from(
+        "lock path obstructed",
+    )));
+    assert!(!state.client_prefs.pending);
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.client_prefs.saved, Some(ext));
+    assert_eq!(state.client_prefs.draft, ext);
+    assert_eq!(
+        state.palette,
+        ThemePalette::from_kind(ThemeKind::Daylight),
+        "Escape after SaveFailed must adopt passive-refresh external preferences and update palette"
+    );
+}
+
 #[cfg(unix)]
 const PTY_PREFS_DRIVER: &str = r#"
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time

@@ -315,6 +315,23 @@ impl ClientPrefsEditor {
         self.queued_command.take()
     }
 
+    /// Whether an explicit preferences save is currently queued or in flight.
+    #[must_use]
+    pub const fn has_pending_save(&self) -> bool {
+        matches!(self.pending_op, Some(PendingClientPrefsOp::Save))
+            || matches!(self.queued_command, Some(ClientPrefsCommand::Save { .. }))
+    }
+
+    /// Short header status label while an explicit preferences I/O operation is pending.
+    #[must_use]
+    pub const fn pending_label(&self) -> Option<&'static str> {
+        match self.pending_op {
+            Some(PendingClientPrefsOp::Save) => Some("saving…"),
+            Some(PendingClientPrefsOp::Reload) => Some("reloading…"),
+            None => None,
+        }
+    }
+
     /// Terminal colors currently active for live rendering or preview while editing.
     #[must_use]
     pub fn effective_terminal_colors(&self, editing: bool) -> TerminalColors {
@@ -339,7 +356,16 @@ impl ClientPrefsEditor {
                     }
                 } else if self.pending_op.is_some() {
                     // A passive open-refresh completed behind an explicit Save or Reload in the
-                    // FIFO worker queue; keep `pending` locked until that explicit operation completes.
+                    // FIFO worker queue; keep `pending` locked until that explicit op completes,
+                    // while retaining newer disk preferences so Escape cancel stays up to date if
+                    // an in-flight Save fails before reading disk.
+                    if self.pending_op == Some(PendingClientPrefsOp::Save)
+                        && let Ok(latest) = result
+                        && self.saved != Some(latest)
+                    {
+                        self.latest_external = Some(latest);
+                        self.external_changed = true;
+                    }
                     return;
                 }
                 match result {
@@ -398,6 +424,13 @@ impl ClientPrefsEditor {
                     && self.load_error.is_none()
                     && self.latest_external.is_none()
                 {
+                    return;
+                }
+                if self.pending_op == Some(PendingClientPrefsOp::Save) {
+                    if self.saved != Some(latest) {
+                        self.latest_external = Some(latest);
+                        self.external_changed = true;
+                    }
                     return;
                 }
                 if self.is_dirty() || self.conflict {
@@ -510,8 +543,6 @@ impl ClientPrefsEditor {
             }
             KeyCode::Char('g' | 'G') if is_press => {
                 self.set_pending(Some(PendingClientPrefsOp::Reload));
-                self.conflict = false;
-                self.external_changed = false;
                 self.banner = Some(SettingsBanner::info("Reloading preferences.json…"));
                 self.queued_command = Some(ClientPrefsCommand::Reload {
                     overwrite_draft: true,

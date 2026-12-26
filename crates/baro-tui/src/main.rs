@@ -60,7 +60,9 @@ use barod::client::{
 };
 use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
 use barod::preferences::{
-    HostEdit, edit_hosts, load_client_preferences, save_client_preferences, save_host, save_lens,
+    ClientPreferencesTarget, HostEdit, default_client_preferences_target, edit_hosts,
+    load_client_preferences, load_client_preferences_for, save_client_preferences_for, save_host,
+    save_lens,
 };
 use barod::remote_config::{
     RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, reset_remote,
@@ -2379,8 +2381,17 @@ struct ClientPrefsWorker {
     ev_rx: mpsc::Receiver<ClientPrefsEvent>,
 }
 
+const PREFS_QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 impl ClientPrefsWorker {
     fn spawn(initial: Result<ClientPreferences, String>) -> io::Result<Self> {
+        Self::spawn_for(initial, default_client_preferences_target())
+    }
+
+    fn spawn_for(
+        initial: Result<ClientPreferences, String>,
+        target: ClientPreferencesTarget,
+    ) -> io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClientPrefsCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<ClientPrefsEvent>();
         thread::Builder::new()
@@ -2391,13 +2402,23 @@ impl ClientPrefsWorker {
                 loop {
                     match cmd_rx.recv_timeout(Duration::from_millis(350)) {
                         Ok(cmd) => {
-                            let ev = execute_client_prefs_command(cmd, &mut last_ok, &mut last_err);
+                            let ev = execute_client_prefs_command(
+                                cmd,
+                                &target,
+                                &mut last_ok,
+                                &mut last_err,
+                            );
                             if ev_tx.send(ev).is_err() {
                                 break;
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !poll_external_client_prefs(&mut last_ok, &mut last_err, &ev_tx) {
+                            if !poll_external_client_prefs(
+                                &target,
+                                &mut last_ok,
+                                &mut last_err,
+                                &ev_tx,
+                            ) {
                                 break;
                             }
                         }
@@ -2407,15 +2428,45 @@ impl ClientPrefsWorker {
             })?;
         Ok(Self { cmd_tx, ev_rx })
     }
+
+    fn flush_pending_saves(&self, state: &mut AppState, max_wait: Duration) -> bool {
+        let _ = pump_client_prefs_worker(state, self);
+        if !state.client_prefs.has_pending_save() {
+            return true;
+        }
+        let deadline = Instant::now() + max_wait;
+        while state.client_prefs.has_pending_save() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            match self
+                .ev_rx
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(event) => {
+                    state.apply_client_prefs_event(event);
+                    let _ = pump_client_prefs_worker(state, self);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        true
+    }
 }
 
 fn execute_client_prefs_command(
     cmd: ClientPrefsCommand,
+    target: &ClientPreferencesTarget,
     last_ok: &mut Option<ClientPreferences>,
     last_err: &mut Option<String>,
 ) -> ClientPrefsEvent {
     match cmd {
-        ClientPrefsCommand::Reload { overwrite_draft } => match load_client_preferences() {
+        ClientPrefsCommand::Reload { overwrite_draft } => match load_client_preferences_for(target)
+        {
             Ok(prefs) => {
                 *last_ok = Some(prefs);
                 *last_err = None;
@@ -2434,14 +2485,14 @@ fn execute_client_prefs_command(
             }
         },
         ClientPrefsCommand::Save { expected, updated } => {
-            match save_client_preferences(&expected, &updated) {
+            match save_client_preferences_for(target, &expected, &updated) {
                 Ok(saved) => {
                     *last_ok = Some(saved);
                     *last_err = None;
                     ClientPrefsEvent::Saved(saved)
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    let latest = load_client_preferences().map_err(|e| e.to_string());
+                    let latest = load_client_preferences_for(target).map_err(|e| e.to_string());
                     match &latest {
                         Ok(prefs) => {
                             *last_ok = Some(*prefs);
@@ -2461,11 +2512,12 @@ fn execute_client_prefs_command(
 }
 
 fn poll_external_client_prefs(
+    target: &ClientPreferencesTarget,
     last_ok: &mut Option<ClientPreferences>,
     last_err: &mut Option<String>,
     ev_tx: &mpsc::Sender<ClientPrefsEvent>,
 ) -> bool {
-    match load_client_preferences() {
+    match load_client_preferences_for(target) {
         Ok(prefs) => {
             if *last_ok != Some(prefs) || last_err.is_some() {
                 *last_ok = Some(prefs);
@@ -2580,6 +2632,7 @@ fn run_tui(
         }
     }
 
+    let _ = client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
     Ok(())
 }
 
@@ -2655,6 +2708,7 @@ fn run_tui_multi(
         }
     }
 
+    let _ = client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
     Ok(())
 }
 
@@ -2719,5 +2773,74 @@ mod tests {
                 port: 47699,
             }]
         ));
+    }
+
+    #[test]
+    fn client_prefs_worker_flush_pending_saves_completes_and_bounds_wait() -> io::Result<()> {
+        use baro_core::preferences::AppearanceChoice;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = std::env::temp_dir().join(format!("baro-tui-prefs-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let prefs_path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let target = ClientPreferencesTarget::canonical(prefs_path.clone(), None);
+        let initial = ClientPreferences::default();
+        save_client_preferences_for(&target, &initial, &initial)?;
+
+        let worker = ClientPrefsWorker::spawn_for(Ok(initial), target.clone())?;
+        let mut state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+        state.open_client_preferences();
+        let _ = state.take_client_prefs_command();
+
+        // Hold lock briefly on a background thread; flush_pending_saves waits and persists cleanly.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let lock_path_bg = lock_path.clone();
+        let holder = thread::spawn(move || {
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path_bg)
+                .expect("open lock");
+            file.lock().expect("lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lock acquired");
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(state.client_prefs.has_pending_save());
+
+        // Bounded timeout returns false cleanly while lock stays held.
+        let started = Instant::now();
+        assert!(
+            !worker.flush_pending_saves(&mut state, Duration::from_millis(100)),
+            "stalled writer lock must bound quit flush wait"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Release lock and flush again: pending save completes and persists to disk.
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        assert!(
+            worker.flush_pending_saves(&mut state, Duration::from_millis(1_500)),
+            "pending save must flush cleanly once writer lock is released"
+        );
+        assert!(!state.client_prefs.has_pending_save());
+        assert_eq!(
+            load_client_preferences_for(&target)?.appearance,
+            AppearanceChoice::Light
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

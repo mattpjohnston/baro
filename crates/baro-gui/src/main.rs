@@ -759,14 +759,23 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
         if let Some(q) = queue {
             q.close();
         }
-        if let Some(view) = view_opt {
+        let flush_task = view_opt.map(|view| {
             view.update(cx, |gui, cx| {
                 gui.set_keep_alive_in_tray(false);
                 gui.close_hud_overlay(cx);
                 gui.close_quick_glance(cx);
             });
+            BaroGuiView::flush_pending_preferences_save(
+                &view,
+                std::time::Duration::from_millis(1_500),
+                cx,
+            )
+        });
+        async move {
+            if let Some(task) = flush_task {
+                let _ = task.await;
+            }
         }
-        async {}
     })
     .detach();
 

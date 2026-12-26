@@ -528,8 +528,40 @@ fn gui_failed_write_preserves_unsaved_edits_across_polls_until_retry_or_reload()
     Ok(())
 }
 
+fn hold_writer_lock_on_thread(
+    lock_path: std::path::PathBuf,
+) -> std::io::Result<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let open_res = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .and_then(|lock_file| lock_file.lock().map(|()| lock_file));
+        let Ok(_guard) = open_res else {
+            let _ = locked_tx.send(false);
+            return;
+        };
+        let _ = locked_tx.send(true);
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+    });
+    match locked_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(true) => Ok((release_tx, holder)),
+        _ => Err(std::io::Error::other(
+            "background lock holder failed to acquire lock",
+        )),
+    }
+}
+
 #[test]
 fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
     use baro_core::preferences::ClientPreferences;
     use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
 
@@ -551,34 +583,28 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
     });
     assert!(click(&mut vcx, "open-prefs-btn"));
 
-    // Hold an exclusive writer lock externally so any synchronous save on the UI thread would block.
-    let lock_file = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .expect("open lock file");
-    lock_file.lock().expect("acquire external writer lock");
+    // Hold the writer lock on a real background OS thread until explicitly released.
+    let (release_tx, holder) = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
 
-    // Triggering preference edits on the UI thread while the lock is held returns immediately
-    // without blocking on the writer lock, marks a save in flight, and coalesces follow-up edits.
+    // Trigger GUI edits on the UI thread while the background thread still holds the OS lock:
+    // returns immediately without freezing, marks save in flight, and coalesces follow-up edits.
+    let started = Instant::now();
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
         });
     });
     assert!(
-        vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()),
-        "preferences save must run asynchronously off the UI thread"
+        started.elapsed() < Duration::from_secs(1),
+        "UI edit must not block on external writer lock"
     );
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
+    assert!(vcx.read_entity(&view, |v, _| v.has_pending_preferences_save()));
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.personalization().appearance),
         AppearanceChoice::Light
     );
 
-    // Second edit while first save is queued coalesces cleanly without freezing UI interaction,
-    // and external polls do not revert the in-flight draft.
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
@@ -588,24 +614,113 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
         !vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)),
         "poll must not overwrite an in-flight preferences save"
     );
-    assert_eq!(
-        vcx.read_entity(&view, |v, _| (
-            v.personalization().appearance,
-            v.personalization().motion
-        )),
-        (AppearanceChoice::Light, MotionStyle::Natural)
-    );
 
-    // Release external lock and drain background tasks; both edits persist cleanly.
-    drop(lock_file);
+    // Release the background lock thread and flush via the bounded quit-flush helper.
+    let _ = release_tx.send(());
+    let _ = holder.join();
+    let flushed = Arc::new(AtomicBool::new(false));
+    let flushed_clone = Arc::clone(&flushed);
+    vcx.update(|_, cx| {
+        let flush_task =
+            BaroGuiView::flush_pending_preferences_save(&view, Duration::from_millis(1_500), cx);
+        cx.spawn(async move |_| {
+            flushed_clone.store(flush_task.await, Ordering::SeqCst);
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(40));
     vcx.run_until_parked();
     assert!(
-        !vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()),
-        "background save must complete once lock is released"
+        flushed.load(Ordering::SeqCst),
+        "bounded quit flush must resolve cleanly once background save finishes"
     );
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_save_in_flight()));
     let saved = load_client_preferences_at(&path, None).expect("load after async save");
     assert_eq!(saved.appearance, AppearanceChoice::Light);
     assert_eq!(saved.motion, MotionStyle::Natural);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_serialized_io_preserves_edit_made_during_inflight_reload_and_queues_reload_behind_save()
+-> gpui::Result<()> {
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-serial-io-{}-6", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // External client updates disk with terminal_colors = Dark and motion = Off.
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &external).expect("external update");
+
+    // Start async Reload, then immediately edit Appearance -> Light BEFORE Reload completes.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.reload_client_preferences(cx);
+            assert!(gui.preferences_io_in_flight());
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // The edit made while Reload was in flight MUST be preserved and saved against the fresh baseline!
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Light,
+        "edit made during in-flight Reload must not be discarded"
+    );
+    let after = load_client_preferences_at(&path, None).expect("load after reload+edit");
+    assert_eq!(after.appearance, AppearanceChoice::Light);
+    assert_eq!(
+        after.terminal_colors,
+        TerminalColors::Dark,
+        "save queued after Reload must preserve fresh independent disk terminal_colors"
+    );
+
+    // Queueing Reload while a Save is in flight keeps the serialized lane active (never resets Save to Idle).
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
+            assert!(gui.preferences_save_in_flight());
+            gui.reload_client_preferences(cx);
+            assert!(
+                gui.preferences_save_in_flight(),
+                "Reload must queue behind in-flight Save instead of resetting Save state"
+            );
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_io_in_flight()));
+    assert_eq!(
+        load_client_preferences_at(&path, None)
+            .expect("load after save+reload")
+            .motion,
+        MotionStyle::Natural
+    );
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

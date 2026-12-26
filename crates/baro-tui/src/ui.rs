@@ -3352,9 +3352,9 @@ fn render_client_prefs_header(
             Style::default().fg(palette.accent),
         ),
     ];
-    if state.client_prefs.pending {
+    if let Some(label) = state.client_prefs.pending_label() {
         spans.push(Span::styled(
-            "  saving…",
+            format!("  {label}"),
             Style::default().fg(palette.accent),
         ));
     }
