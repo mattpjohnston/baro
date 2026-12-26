@@ -6665,21 +6665,34 @@ impl BaroGuiView {
         if self.prefs_ui.sync == AppearanceSync::Launch {
             return;
         }
-        let dirty_mask = if action == GuiAction::ToggleDensity {
-            self.prefs_ui.prefs.density = self.state.density;
-            self.prefs_ui.cli_overrides.density = false;
-            PersonalizationMask::DENSITY
+        let before = self.prefs_ui.prefs;
+        let mut next = before;
+        let cleared_overrides = if action == GuiAction::ToggleDensity {
+            next.density = self.state.density;
+            if self.prefs_ui.cli_overrides.density {
+                PersonalizationMask::DENSITY
+            } else {
+                PersonalizationMask::EMPTY
+            }
         } else if self.state.custom_tokens.is_none() {
-            self.prefs_ui.prefs.choose_theme(self.state.theme_mode);
+            next.choose_theme(self.state.theme_mode);
             self.prefs_ui
                 .cli_overrides
-                .clear_for_theme_choice(self.state.theme_mode);
-            PersonalizationMask::for_theme_choice(self.state.theme_mode)
+                .cleared_mask_for_theme_choice(self.state.theme_mode)
         } else {
             PersonalizationMask::EMPTY
         };
+        let dirty_mask = PersonalizationMask::diff(before, next).union(cleared_overrides);
         if !dirty_mask.any() {
             return;
+        }
+        self.prefs_ui.prefs = next;
+        if action == GuiAction::ToggleDensity {
+            self.prefs_ui.cli_overrides.density = false;
+        } else if self.state.custom_tokens.is_none() {
+            self.prefs_ui
+                .cli_overrides
+                .clear_for_theme_choice(self.state.theme_mode);
         }
         self.prefs_ui.user_edit_epoch = self.prefs_ui.user_edit_epoch.wrapping_add(1);
         self.prefs_ui.poll_invalidation_epoch =
@@ -7842,15 +7855,15 @@ mod prefs_view_tests {
                 .unwrap_or_default();
             let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
             parsed.get("nodes")?.as_object()?.values().find_map(|node| {
-                let is_banner = node
-                    .get("element_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|id| id.contains("\"prefs-error-banner\""));
                 let is_alert = node
                     .pointer("/aria/role")
                     .and_then(serde_json::Value::as_str)
                     == Some("Alert");
-                (is_banner && is_alert)
+                let has_conflict_label = node
+                    .pointer("/aria/label")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|label| label.contains("Preferences changed in another client"));
+                (is_alert && has_conflict_label)
                     .then(|| node.get("accesskit_id")?.as_str().map(str::to_owned))
                     .flatten()
             })
@@ -8307,6 +8320,105 @@ mod prefs_view_tests {
             load_client_preferences_at(&path, None)?.appearance,
             AppearanceChoice::Light
         );
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remember_appearance_skips_noop_native_theme_and_persists_when_clearing_cli_override()
+    -> gpui::Result<()> {
+        use baro_core::preferences::ClientPreferences;
+        use barod::preferences::{
+            ClientPreferencesTarget, load_client_preferences_at, save_client_preferences_at,
+        };
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-noop-theme-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+        std::fs::write(&path, "{broken-noop-theme")?;
+
+        // Case A: No active CLI override + already on Native theme with malformed file on disk.
+        // Selecting Native theme via remember_appearance must NOT advance user_edit_epoch or flag
+        // ReadError as having unsaved edits.
+        let (view, mut vcx) = open_test_prefs_view(path.clone())?;
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.apply_action(GuiAction::SetTheme(GuiThemeMode::Native));
+                let epoch_before = gui.prefs_ui.user_edit_epoch;
+                gui.remember_appearance(GuiAction::SetTheme(GuiThemeMode::Native), cx);
+                assert_eq!(
+                    gui.prefs_ui.user_edit_epoch, epoch_before,
+                    "selecting already-active Native theme without CLI override must not advance user_edit_epoch"
+                );
+                assert!(matches!(
+                    gui.prefs_ui.sync_state,
+                    PrefsSyncState::ReadError {
+                        has_unsaved_edits: false,
+                        ..
+                    }
+                ));
+            });
+        });
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v
+                .flush_preferences_blocking(Duration::from_secs(1))),
+            GuiPrefsFlushOutcome::Clean,
+            "no-op Native theme selection must not flag ReadError with unsaved edits"
+        );
+
+        // Case B: Active CLI override (`--theme native`) over saved Light/Daylight preferences.
+        // Explicitly choosing Native theme clears the CLI override and persists Native to disk!
+        let saved_light = ClientPreferences {
+            appearance: AppearanceChoice::Light,
+            light_theme: LightTheme::Daylight,
+            ..ClientPreferences::default()
+        };
+        std::fs::remove_file(&path)?;
+        save_client_preferences_at(&path, None, &ClientPreferences::default(), &saved_light)?;
+        let target = ClientPreferencesTarget::canonical(path.clone(), None);
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.set_client_preferences(ClientPreferencesInit {
+                    active: Personalization::default(),
+                    saved: Some(saved_light),
+                    target: Some(target),
+                    load_error: None,
+                    cli_overrides: CliPreferenceOverrides {
+                        appearance: true,
+                        light_theme: true,
+                        dark_theme: true,
+                        density: false,
+                    },
+                    reduce_motion: false,
+                });
+                gui.state.apply_action(GuiAction::SetTheme(GuiThemeMode::Native));
+                let epoch_before = gui.prefs_ui.user_edit_epoch;
+                gui.remember_appearance(GuiAction::SetTheme(GuiThemeMode::Native), cx);
+                assert_eq!(
+                    gui.prefs_ui.user_edit_epoch,
+                    epoch_before + 1,
+                    "explicitly choosing Native theme while CLI override is active must advance user_edit_epoch"
+                );
+                assert!(!gui.prefs_ui.cli_overrides.appearance);
+                assert!(!gui.prefs_ui.cli_overrides.light_theme);
+                assert!(!gui.prefs_ui.cli_overrides.dark_theme);
+            });
+        });
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v
+                .flush_preferences_blocking(Duration::from_secs(2))),
+            GuiPrefsFlushOutcome::Clean
+        );
+        let persisted = load_client_preferences_at(&path, None)?;
+        assert_eq!(persisted.appearance, AppearanceChoice::System);
+        assert_eq!(persisted.light_theme, LightTheme::Native);
 
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();

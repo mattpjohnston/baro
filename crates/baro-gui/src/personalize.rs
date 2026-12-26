@@ -149,6 +149,36 @@ impl CliPreferenceOverrides {
         }
     }
 
+    /// Returns the active one-run override fields cleared when the user selects `mode` via shortcut.
+    #[must_use]
+    pub const fn cleared_mask_for_theme_choice(self, mode: GuiThemeMode) -> PersonalizationMask {
+        let mut mask = PersonalizationMask::EMPTY;
+        if self.appearance {
+            mask = mask.union(PersonalizationMask::APPEARANCE);
+        }
+        match mode {
+            GuiThemeMode::Native => {
+                if self.light_theme {
+                    mask = mask.union(PersonalizationMask::LIGHT_THEME);
+                }
+                if self.dark_theme {
+                    mask = mask.union(PersonalizationMask::DARK_THEME);
+                }
+            }
+            GuiThemeMode::Daylight => {
+                if self.light_theme {
+                    mask = mask.union(PersonalizationMask::LIGHT_THEME);
+                }
+            }
+            GuiThemeMode::Dark => {
+                if self.dark_theme {
+                    mask = mask.union(PersonalizationMask::DARK_THEME);
+                }
+            }
+        }
+        mask
+    }
+
     /// Clears only the theme fields set when the user explicitly selects `mode` via shortcut.
     pub const fn clear_for_theme_choice(&mut self, mode: GuiThemeMode) {
         match mode {
@@ -243,18 +273,6 @@ impl PersonalizationMask {
     #[must_use]
     pub const fn contains(self, flag: Self) -> bool {
         (self.0 & flag.0) == flag.0
-    }
-
-    /// Returns the fields explicitly modified by a theme shortcut choice.
-    #[must_use]
-    pub const fn for_theme_choice(mode: GuiThemeMode) -> Self {
-        match mode {
-            GuiThemeMode::Native => {
-                Self(Self::APPEARANCE.0 | Self::LIGHT_THEME.0 | Self::DARK_THEME.0)
-            }
-            GuiThemeMode::Daylight => Self(Self::APPEARANCE.0 | Self::LIGHT_THEME.0),
-            GuiThemeMode::Dark => Self(Self::APPEARANCE.0 | Self::DARK_THEME.0),
-        }
     }
 
     /// Computes which fields differ between `before` and `after`.

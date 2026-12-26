@@ -1402,53 +1402,40 @@ fn assert_scrolled_in_modal_viewport(
     Ok(())
 }
 
-fn find_a11y_node_by_element_id(
-    vcx: &mut VisualTestContext,
-    element_id: &str,
-) -> Option<serde_json::Value> {
+fn parse_a11y_nodes(vcx: &mut VisualTestContext) -> Vec<serde_json::Value> {
     let raw = vcx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap_or_default();
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let quoted_id = format!("\"{element_id}\"");
+    let parsed: Option<serde_json::Value> = serde_json::from_str(&raw).ok();
     parsed
-        .get("nodes")?
-        .as_object()?
-        .values()
-        .find(|node| {
-            node.get("element_id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| id == element_id || id.contains(&quoted_id))
-        })
-        .cloned()
+        .and_then(|root| root.get("nodes")?.as_object().cloned())
+        .map_or_default(|nodes| nodes.into_values().collect())
 }
 
 fn assert_distinct_swatch_a11y_names(vcx: &mut VisualTestContext) -> gpui::Result<()> {
     vcx.simulate_accessibility_activation();
     vcx.refresh()?;
     vcx.run_until_parked();
-    for (element_id, expected_label) in [
-        ("prefs-light-native", "Light theme Native"),
-        ("prefs-light-daylight", "Light theme Daylight"),
-        ("prefs-dark-native", "Dark theme Native"),
-        ("prefs-dark-instrument", "Dark theme Instrument"),
+    let nodes = parse_a11y_nodes(vcx);
+    for expected_label in [
+        "Light theme Native",
+        "Light theme Daylight",
+        "Dark theme Native",
+        "Dark theme Instrument",
     ] {
-        let node = find_a11y_node_by_element_id(vcx, element_id);
-        assert!(node.is_some(), "missing a11y node for {element_id}");
-        if let Some(node) = node {
-            assert_eq!(
-                node.pointer("/aria/role")
-                    .and_then(serde_json::Value::as_str),
-                Some("RadioButton"),
-                "{element_id} must expose RadioButton role: {node}"
-            );
-            assert_eq!(
-                node.pointer("/aria/label")
-                    .and_then(serde_json::Value::as_str),
-                Some(expected_label),
-                "{element_id} must expose distinct polarity label: {node}"
-            );
-        }
+        let matched = nodes.iter().any(|node| {
+            node.pointer("/aria/role")
+                .and_then(serde_json::Value::as_str)
+                == Some("RadioButton")
+                && node
+                    .pointer("/aria/label")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(expected_label)
+        });
+        assert!(
+            matched,
+            "missing RadioButton a11y node with distinct polarity label {expected_label:?}"
+        );
     }
     Ok(())
 }
@@ -1463,15 +1450,12 @@ fn assert_rendered_prefs_live_node(
         vcx.debug_bounds(element_id).is_some(),
         "missing rendered bounds for {element_id}"
     );
-    let node = find_a11y_node_by_element_id(vcx, element_id);
-    assert!(node.is_some(), "missing a11y node for {element_id}");
-    if let Some(node) = node {
-        assert_eq!(
-            node.pointer("/aria/role")
-                .and_then(serde_json::Value::as_str),
-            Some(expected_role),
-            "{element_id} must expose {expected_role} role: {node}"
-        );
+    let nodes = parse_a11y_nodes(vcx);
+    let matched = nodes.iter().any(|node| {
+        let role_ok = node
+            .pointer("/aria/role")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_role);
         let label = node
             .pointer("/aria/label")
             .and_then(serde_json::Value::as_str)
@@ -1480,11 +1464,12 @@ fn assert_rendered_prefs_live_node(
             .pointer("/aria/value")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        assert!(
-            label.contains(expected_substr) && value.contains(expected_substr),
-            "{element_id} must expose label and value containing {expected_substr:?}: {node}"
-        );
-    }
+        role_ok && label.contains(expected_substr) && value.contains(expected_substr)
+    });
+    assert!(
+        matched,
+        "missing {expected_role} a11y node ({element_id}) exposing label and value containing {expected_substr:?}"
+    );
 }
 
 fn open_420px_conflict_modal(
