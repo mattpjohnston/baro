@@ -39,7 +39,10 @@ def check_build_freshness(profile: str) -> dict[str, Any]:
         dep_file = path.with_name(f"{path.name}.d")
         if not dep_file.is_file():
             return {"fresh": False, "profile": profile, "missing": [str(dep_file.relative_to(REPO_ROOT))], "stale_inputs": []}
-        listed = dep_file.read_text(encoding="utf-8").split(": ", 1)[1].replace("\\ ", "\0").split()
+        _, sep, listed_raw = dep_file.read_text(encoding="utf-8").partition(": ")
+        if not sep:
+            return {"fresh": False, "profile": profile, "missing": [str(dep_file.relative_to(REPO_ROOT))], "stale_inputs": []}
+        listed = listed_raw.replace("\\ ", "\0").split()
         inputs = [Path(p.replace("\0", " ")) for p in listed]
         stale.extend(str(p) for p in inputs if not p.is_file() or p.stat().st_mtime > path.stat().st_mtime)
     stale = sorted(set(stale))
@@ -355,9 +358,12 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
 def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     run_dir, state = load_run(args)
     env, local_sock, tmux_sock = isolated_env(state), Path(state["local_sock"]), Path(state["tmux_sock"])
-    local_stopped = local_sock.is_socket() and subprocess.run([state["binaries"]["baro"], "server", "stop", "--socket", str(local_sock)], env=env, capture_output=True, check=False, timeout=10).returncode == 0
+    local_started = local_sock.is_socket()
+    local_stopped = local_started and subprocess.run([state["binaries"]["baro"], "server", "stop", "--socket", str(local_sock)], env=env, capture_output=True, check=False, timeout=10).returncode == 0
     if tmux_sock.exists() and shutil.which("tmux"): subprocess.run(["tmux", "-S", str(tmux_sock), "kill-server"], env=env, capture_output=True, check=False)
     stopped = {name: stop_managed_proc(rec) for name, rec in reversed(list(state["processes"].items()))}
+    if local_started and (not local_stopped or local_sock.exists()):
+        fail(f"the local daemon on {local_sock} did not stop; scratch files and state are kept so cleanup can run again", stopped=stopped)
     scratch = run_dir / "scratch"
     if scratch.exists(): shutil.rmtree(scratch)
     (run_dir / STATE_FILE).unlink(missing_ok=True)
