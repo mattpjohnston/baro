@@ -3292,21 +3292,25 @@ impl BaroGuiView {
             )
     }
 
-    fn unavailable_inspector_message(&self, view: &ActiveGuiView<'_>) -> &'static str {
-        let hidden_by_lens = self
-            .state
-            .selected_workload_id
-            .as_deref()
-            .is_some_and(|id| {
-                view.snapshot.is_some_and(|snap| {
-                    baro_core::workloads::contains_workload_id(&snap.processes, id)
-                })
-            });
-        if hidden_by_lens {
-            "Selected workload is hidden or regrouped by the current lens."
-        } else {
-            "Selected workload unavailable at this sample."
+    /// Returns the exact explanation rendered when the selected workload cannot be inspected.
+    #[must_use]
+    pub fn unavailable_inspector_message(&self, view: &ActiveGuiView<'_>) -> &'static str {
+        let Some(id) = self.state.selected_workload_id.as_deref() else {
+            return "Selected workload unavailable at this sample.";
+        };
+        if let Some(snap) = view.snapshot {
+            if baro_core::workloads::contains_workload_id(&snap.processes, id) {
+                return "Selected workload is hidden or regrouped by the current lens.";
+            }
+            if baro_core::comparison::partial_processes(snap) {
+                return if snap.compacted_omitted_procs > 0 {
+                    "Selected workload is not retained in this compacted sample."
+                } else {
+                    "Selected workload is not retained in this partial sample."
+                };
+            }
         }
+        "Selected workload unavailable at this sample."
     }
 
     fn render_inspector(
@@ -3863,8 +3867,19 @@ fn render_subsystem_row(
                     row.context
                         .split("  ")
                         .filter(|field| !field.is_empty())
-                        .map(|field| {
+                        .enumerate()
+                        .map(|(field_idx, field)| {
+                            let is_network = row.metric == Metric::Network;
+                            let net_width = match field_idx {
+                                0 | 1 => rems(6.0),
+                                2 => rems(7.0),
+                                _ => rems(7.5),
+                            };
                             div()
+                                .when(is_network, |el| {
+                                    el.w(net_width)
+                                        .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
+                                })
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .child(field.to_owned())

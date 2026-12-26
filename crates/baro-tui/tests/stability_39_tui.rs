@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 
 use baro_core::collector::Collector as _;
 use baro_core::comparison;
+use baro_core::hosts::PeerStatus;
 use baro_core::lens::ExtraWorkloadColumn;
 use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkTracker};
 use baro_core::pairing::{GapReason, StaleGapMarker};
@@ -680,6 +681,308 @@ fn hidden_or_regrouped_selection_distinguishes_lens_hiding_from_sample_absence()
 }
 
 #[test]
+fn active_text_filter_does_not_mask_disappeared_workload_as_filter_mismatch() -> TestResult {
+    let mut state = AppState::with_history(
+        vec![base_snapshot(218_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+
+    // Activate a text filter matching the selected workload via real keystrokes.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('/'))),
+        LoopAction::Redraw
+    );
+    for ch in ['L', 'a', 't', 'i', 's'] {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char(ch))),
+            LoopAction::Redraw
+        );
+    }
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert!(state.selected_workload().is_some());
+
+    // When PID 2002 genuinely disappears while the text filter is active, report absence
+    // rather than misleadingly claiming a filter mismatch.
+    let mut vanished = base_snapshot(219_000)?;
+    vanished.processes.retain(|p| p.pid.get() != 2002);
+    state.push_snapshot(vanished);
+    let absent_open = render_to_string(&state, 116, 32);
+    assert!(
+        absent_open.contains("Workload (absent)")
+            && absent_open.contains("Inspector: Workload unavailable")
+            && absent_open.contains("Selected workload is absent in")
+            && !absent_open.contains("Inspector: No matching workload"),
+        "{absent_open}"
+    );
+    state.inspector_open = false;
+    let absent_closed = render_to_string(&state, 116, 32);
+    assert!(
+        absent_closed.contains("(selection absent)"),
+        "{absent_closed}"
+    );
+    state.inspector_open = true;
+    let lines_70 = draw_lines(&state, 70, 24);
+    let hdr_70 = lines_70
+        .iter()
+        .find(|l| l.contains("Workload"))
+        .ok_or("70-col hdr")?;
+    assert!(hdr_70.contains("Workload (absent)"), "{hdr_70:?}");
+
+    // When PID 2002 returns and a non-matching text filter hides it, report filter mismatch.
+    state.push_snapshot(base_snapshot(220_000)?);
+    state.filter_text = String::from("no-such-workload");
+    let filtered_wide = render_to_string(&state, 116, 32);
+    assert!(
+        filtered_wide.contains("Inspector: No matching workload")
+            && !filtered_wide.contains("(selection absent)")
+            && !filtered_wide.contains("absent in"),
+        "{filtered_wide}"
+    );
+    Ok(())
+}
+
+#[test]
+fn compacted_history_reports_partial_sample_instead_of_confirmed_absence() -> TestResult {
+    let mut compacted = base_snapshot(218_000)?;
+    compacted.processes.retain(|p| p.pid.get() != 2002);
+    compacted.compacted_omitted_procs = 12;
+    let recent = base_snapshot(219_000)?;
+
+    let mut state = AppState::with_history(
+        vec![compacted, recent],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some("session:baro:Latis")
+    );
+    assert!(state.selected_workload().is_some());
+
+    // Scrub onto the compacted aged frame omitting PID 2002: report partial history, not absence.
+    state.set_scrub_index(Some(0));
+    let wide_open = render_to_string(&state, 116, 32);
+    assert!(
+        wide_open.contains("Workload (partial)")
+            && wide_open.contains("Inspector: Partial sample")
+            && wide_open.contains("retained in this compacted")
+            && !wide_open.contains("(selection absent)")
+            && !wide_open.contains("absent in"),
+        "{wide_open}"
+    );
+    state.inspector_open = false;
+    let wide_closed = render_to_string(&state, 116, 32);
+    assert!(
+        wide_closed.contains("(partial history)") && !wide_closed.contains("(selection absent)"),
+        "{wide_closed}"
+    );
+    state.inspector_open = true;
+    for width in [45_u16, 58, 70, 82, 100] {
+        let lines = draw_lines(&state, width, 24);
+        let wl_hdr = lines
+            .iter()
+            .find(|l| l.contains("Workload"))
+            .ok_or("wl hdr")?;
+        assert!(
+            wl_hdr.contains("Workload (partial)"),
+            "expected untruncated partial badge at {width}: {wl_hdr:?}"
+        );
+    }
+    Ok(())
+}
+
+fn open_lens_preview_at(state: &mut AppState, target_idx: usize) {
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('v'))),
+        LoopAction::Redraw
+    );
+    for _ in 0..target_idx {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('j'))),
+            LoopAction::Redraw
+        );
+    }
+    assert!(state.is_previewing_lens());
+}
+
+#[test]
+fn tui_live_preview_matches_accepted_attention_buckets_without_jumping() -> TestResult {
+    let mut cfg = LensConfig::default();
+    let mut mem_sort = Profile::preset(Lens::General);
+    mem_sort.name = String::from("Memory Sort");
+    mem_sort.sort = SortBy::Memory;
+    cfg.profiles.push(mem_sort);
+    let book = LensBook::try_from(cfg)?;
+    let mem_idx = book
+        .visible()
+        .position(|n| n == "Memory Sort")
+        .ok_or("mem sort")?;
+
+    let mut idle = base_snapshot(225_000)?;
+    idle.memory.pressure_pct = Percent::new(20.0);
+    idle.processes.truncate(1);
+    let p0 = idle.processes.first_mut().ok_or("p0")?;
+    p0.cpu_pct = NonNegF32::new(1.0);
+    p0.rss = Bytes(32 * 1_048_576);
+    p0.vram = Bytes(0);
+    p0.io_bytes_per_sec = 0;
+
+    let mut spike = idle.clone();
+    spike.timestamp_ms = 226_000;
+    spike.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+
+    // Accept path: live preview matches accepted bucket (Idle) with zero transition jump.
+    let mut accept_state =
+        AppState::with_history(vec![idle.clone()], ThemePalette::from_kind(ThemeKind::Dark))
+            .with_lenses(book.clone());
+    accept_state.push_snapshot(spike.clone());
+    assert_eq!(
+        accept_state
+            .display_workloads()
+            .first()
+            .ok_or("base")?
+            .bucket,
+        AttentionBucket::Idle
+    );
+    open_lens_preview_at(&mut accept_state, mem_idx);
+    let preview_bucket = accept_state
+        .display_workloads()
+        .first()
+        .ok_or("preview")?
+        .bucket;
+    assert_eq!(preview_bucket, AttentionBucket::Idle);
+    assert_eq!(
+        accept_state.handle_key(press(KeyCode::Enter)),
+        LoopAction::Redraw
+    );
+    assert!(!accept_state.is_previewing_lens());
+    assert_eq!(
+        accept_state
+            .display_workloads()
+            .first()
+            .ok_or("accepted")?
+            .bucket,
+        preview_bucket
+    );
+
+    // Cancel path: previewing leaves live stabilizer untouched; tick 2 still promotes to Active.
+    let mut cancel_state =
+        AppState::with_history(vec![idle], ThemePalette::from_kind(ThemeKind::Dark))
+            .with_lenses(book);
+    cancel_state.push_snapshot(spike.clone());
+    open_lens_preview_at(&mut cancel_state, mem_idx);
+    assert_eq!(
+        cancel_state
+            .display_workloads()
+            .first()
+            .ok_or("cancel preview")?
+            .bucket,
+        AttentionBucket::Idle
+    );
+    assert_eq!(
+        cancel_state.handle_key(press(KeyCode::Esc)),
+        LoopAction::Redraw
+    );
+    let mut sustained = spike;
+    sustained.timestamp_ms = 227_000;
+    cancel_state.push_snapshot(sustained);
+    assert_eq!(
+        cancel_state
+            .display_workloads()
+            .first()
+            .ok_or("promoted")?
+            .bucket,
+        AttentionBucket::Active
+    );
+    Ok(())
+}
+
+#[test]
+fn header_meta_fields_drop_power_atomically_without_partial_truncation() -> TestResult {
+    let mut snap = base_snapshot(230_000)?;
+    snap.host.uptime_secs = 14 * 86_400 + 3 * 3_600;
+    snap.cpu.power_w = Some(Watts::new(72.0));
+    snap.gpus.first_mut().ok_or("gpu0")?.power_w = Some(Watts::new(212.0));
+
+    let single =
+        AppState::with_history(vec![snap.clone()], ThemePalette::from_kind(ThemeKind::Dark));
+    for width in [86_u16, 88] {
+        let hdr = draw_lines(&single, width, 24)
+            .into_iter()
+            .next()
+            .ok_or("hdr")?;
+        assert!(
+            hdr.contains("up 14d 03h") && !hdr.contains("CPU+GPU") && !hdr.contains('…'),
+            "power truncated partially at single-host width {width}: {hdr:?}"
+        );
+    }
+    for width in [90_u16, 100, 116] {
+        let hdr = draw_lines(&single, width, 24)
+            .into_iter()
+            .next()
+            .ok_or("hdr")?;
+        assert!(
+            hdr.contains("up 14d 03h") && hdr.contains("CPU+GPU 284W") && !hdr.contains('…'),
+            "expected complete uptime and power at width {width}: {hdr:?}"
+        );
+    }
+
+    // Multi-host header keeps uptime intact and drops power cleanly without shifting health bullet.
+    let mut multi = AppState::with_peers(
+        vec![
+            (HostId::new("ws-node-01")?, PeerStatus::Local),
+            (
+                HostId::new("peer-node-02")?,
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(3),
+                },
+            ),
+        ],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    multi.push_peer_snapshot(0, snap.clone());
+    let hdr_with_power = draw_lines(&multi, 88, 24)
+        .into_iter()
+        .next()
+        .ok_or("multi hdr")?;
+    assert!(
+        hdr_with_power.contains("up 14d 03h")
+            && !hdr_with_power.contains("CPU+GPU")
+            && !hdr_with_power.contains('…'),
+        "multi-host power partially truncated at 88 cols: {hdr_with_power:?}"
+    );
+    let mut no_power = snap;
+    no_power.timestamp_ms = 231_000;
+    no_power.cpu.power_w = None;
+    no_power.gpus.first_mut().ok_or("gpu0")?.power_w = None;
+    multi.push_peer_snapshot(0, no_power);
+    let hdr_without_power = draw_lines(&multi, 88, 24)
+        .into_iter()
+        .next()
+        .ok_or("multi hdr 2")?;
+    assert_eq!(
+        health_bullet_col(&hdr_with_power)?,
+        health_bullet_col(&hdr_without_power)?
+    );
+    Ok(())
+}
+
+#[test]
 fn tui_live_auto_preview_matches_accepted_view_without_jumping() -> TestResult {
     let mut state = AppState::with_history(
         vec![base_snapshot(220_000)?],
@@ -1165,6 +1468,14 @@ fn tui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
         drops: 8,
         errors: 2,
     };
+    let bad_heavy = InterfaceInterval {
+        interface: String::from("eth0"),
+        kind: InterfaceKind::Ethernet,
+        direction: Direction::Receive,
+        packets: 1_000,
+        drops: 120,
+        errors: 12,
+    };
     let quiet = InterfaceInterval {
         interface: String::from("eth0"),
         kind: InterfaceKind::Ethernet,
@@ -1176,26 +1487,48 @@ fn tui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
 
     let mut frames = Vec::with_capacity(7);
     for tick in 0_u64..7 {
-        let active = (1..=3).contains(&tick);
         let mut f = base_snapshot(500_000 + tick * 1_000)?;
-        f.network.recv_bytes_per_sec = if active { 100 } else { 40 } * 1_048_576;
-        f.network.send_bytes_per_sec = if active { 20 } else { 10 } * 1_048_576;
-        f.network.drops_per_sec = if active { 8 } else { 0 };
-        f.network.errs_per_sec = if active { 2 } else { 0 };
-        let sample = if active { bad.clone() } else { quiet.clone() };
+        let (rx_mib, tx_mib, drops, errs, sample) = match tick {
+            1 | 3 => (100, 20, 8, 2, bad.clone()),
+            2 => (1_023, 120, 120, 12, bad_heavy.clone()),
+            _ => (40, 10, 0, 0, quiet.clone()),
+        };
+        f.network.recv_bytes_per_sec = rx_mib * 1_048_576;
+        f.network.send_bytes_per_sec = tx_mib * 1_048_576;
+        f.network.drops_per_sec = drops;
+        f.network.errs_per_sec = errs;
         f.network.evidence = tracker.observe([sample], 1_000);
         frames.push(f);
     }
     Ok(frames)
 }
 
-fn assert_active_network_order(net_line: &str, width: u16) -> TestResult {
+#[derive(Clone, Copy)]
+struct NetworkAnchors {
+    rx: Option<usize>,
+    tx: Option<usize>,
+    drops_unit: Option<usize>,
+    errs_unit: Option<usize>,
+}
+
+fn capture_network_anchors(net_line: &str) -> NetworkAnchors {
+    NetworkAnchors {
+        rx: net_line.find("Rx"),
+        tx: net_line.find("Tx"),
+        drops_unit: net_line.find("/s drops"),
+        errs_unit: net_line.find("/s errors"),
+    }
+}
+
+fn assert_active_network_order(net_line: &str, width: u16, drops: u64, errs: u64) -> TestResult {
+    let drops_tok = format!("{drops}/s drops");
+    let errs_tok = format!("{errs}/s errors");
     assert!(
-        net_line.contains("8/s drops") && net_line.contains("2/s errors"),
+        net_line.contains(&drops_tok) && net_line.contains(&errs_tok),
         "missing active network events at {width}: {net_line:?}"
     );
-    let drops_pos = net_line.find("8/s drops").ok_or("drops pos")?;
-    let errs_pos = net_line.find("2/s errors").ok_or("errs pos")?;
+    let drops_pos = net_line.find(&drops_tok).ok_or("drops pos")?;
+    let errs_pos = net_line.find(&errs_tok).ok_or("errs pos")?;
     assert!(drops_pos < errs_pos, "reordered drops/errors: {net_line:?}");
     if width >= 100 {
         let rx_pos = net_line.find("Rx").ok_or("rx pos")?;
@@ -1216,6 +1549,50 @@ fn assert_active_network_order(net_line: &str, width: u16) -> TestResult {
         );
     }
     Ok(())
+}
+
+fn assert_network_anchors(
+    net_line: &str,
+    width: u16,
+    step: usize,
+    base: NetworkAnchors,
+    active_base: &mut Option<NetworkAnchors>,
+) {
+    let cur = capture_network_anchors(net_line);
+    if width >= 100 {
+        assert_eq!(
+            cur.rx, base.rx,
+            "Rx shifted at {width} step {step}: {net_line:?}"
+        );
+        assert_eq!(
+            cur.tx, base.tx,
+            "Tx shifted at {width} step {step}: {net_line:?}"
+        );
+        assert_eq!(
+            cur.drops_unit, base.drops_unit,
+            "drops shifted at {width} step {step}: {net_line:?}"
+        );
+        assert_eq!(
+            cur.errs_unit, base.errs_unit,
+            "errors shifted at {width} step {step}: {net_line:?}"
+        );
+    } else if width >= 58 {
+        assert_eq!(
+            cur.rx, base.rx,
+            "Rx shifted at {width} step {step}: {net_line:?}"
+        );
+    }
+    if (1..=3).contains(&step) {
+        let expected = *active_base.get_or_insert(cur);
+        assert_eq!(
+            cur.drops_unit, expected.drops_unit,
+            "active drops shifted across digit growth at {width} step {step}: {net_line:?}"
+        );
+        assert_eq!(
+            cur.errs_unit, expected.errs_unit,
+            "active errors shifted across digit growth at {width} step {step}: {net_line:?}"
+        );
+    }
 }
 
 #[test]
@@ -1268,7 +1645,10 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_
             .iter()
             .position(|l| l.starts_with(" Network"))
             .ok_or("net row")?;
-        let net_edge = reading_right_col(initial.get(net_y).ok_or("net line")?, "50M/s")?;
+        let initial_net = initial.get(net_y).ok_or("net line")?;
+        let net_edge = reading_right_col(initial_net, "50M/s")?;
+        let base_anchors = capture_network_anchors(initial_net);
+        let mut active_anchors = None;
         let wl_y = initial
             .iter()
             .position(|l| l.contains("Workload"))
@@ -1283,20 +1663,26 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_layout_across_all_
                 lines.iter().position(|l| l.starts_with(" Network")),
                 Some(net_y)
             );
-            let expected_rate = if (1..=3).contains(&step) {
-                "120M/s"
-            } else {
-                "50M/s"
+            let expected_rate = match step {
+                1 | 3 => "120M/s",
+                2 => "1.1G/s",
+                _ => "50M/s",
             };
             let net_line = lines.get(net_y).ok_or("net line")?;
             assert_eq!(reading_right_col(net_line, expected_rate)?, net_edge);
+            assert_network_anchors(net_line, width, step, base_anchors, &mut active_anchors);
             assert_eq!(
                 lines.iter().position(|l| l.contains("Workload")),
                 Some(wl_y)
             );
             assert_eq!(lines.last().ok_or("footer")?, &footer);
             if (1..=3).contains(&step) {
-                assert_active_network_order(net_line, width)?;
+                assert_active_network_order(
+                    net_line,
+                    width,
+                    frame.network.drops_per_sec,
+                    frame.network.errs_per_sec,
+                )?;
             }
             if width >= 100 && step == 3 {
                 let net_ribbon = lines

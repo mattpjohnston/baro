@@ -8,11 +8,11 @@ use baro_core::comparison;
 use baro_core::hosts::PeerStatus;
 use baro_core::lens::ExtraWorkloadColumn;
 use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkTracker};
-use baro_core::profiles::{LensBook, LensConfig, Metric, Profile, SortBy};
+use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
-    Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent, Pid, ProcessSample,
-    PsiMetric, SystemSnapshot, Watts,
+    AttentionBucket, Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
+    Pid, ProcessSample, PsiMetric, SystemSnapshot, Watts,
 };
 use baro_gui::actions::GuiAction;
 use baro_gui::state::GuiState;
@@ -453,6 +453,187 @@ fn disappearing_and_reordering_workloads_preserve_selection_and_inspector() -> T
 }
 
 #[test]
+fn gui_unavailable_inspector_distinguishes_lens_hiding_compacted_history_and_absence() -> TestResult
+{
+    let mut config = LensConfig::default();
+    let mut proc_lens = Profile::preset(Lens::General);
+    proc_lens.name = String::from("Per Process");
+    proc_lens.grouping = Grouping::Process;
+    config.profiles.push(proc_lens);
+    let book = LensBook::try_from(config)?;
+    let proc_idx = book
+        .visible()
+        .position(|name| name == "Per Process")
+        .ok_or("proc lens")?;
+
+    let mut compacted = fixture_snapshot(205_000)?;
+    compacted.processes.retain(|p| p.pid.get() != 3002);
+    compacted.compacted_omitted_procs = 9;
+    let recent = fixture_snapshot(206_000)?;
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    state.push_local_snapshot(compacted);
+    state.push_local_snapshot(recent);
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+
+    vcx.simulate_keystrokes("j j enter");
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_none());
+
+    // Regrouping hides Indexer while PID 3002 is still present in the sample.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.set_lens(proc_idx);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
+    vcx.read_entity(&view, |v, _| {
+        let active = v.state.active_view();
+        assert_eq!(
+            v.unavailable_inspector_message(&active),
+            "Selected workload is hidden or regrouped by the current lens."
+        );
+    });
+
+    // Scrubbing to compacted aged history reports partial/compacted retention, not absence.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.set_lens(0);
+            gui.state.scrub_to_ratio(0.0);
+            cx.notify();
+        });
+    });
+    vcx.refresh().map_err(|err| format!("{err:?}"))?;
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
+    vcx.read_entity(&view, |v, _| {
+        let active = v.state.active_view();
+        assert_eq!(
+            v.unavailable_inspector_message(&active),
+            "Selected workload is not retained in this compacted sample."
+        );
+    });
+
+    // Returning to live and genuinely removing PID 3002 reports sample unavailability.
+    vcx.update(|_, app| {
+        view.update(app, |gui, cx| {
+            gui.state.return_to_live();
+            cx.notify();
+        });
+    });
+    let mut absent = fixture_snapshot(207_000)?;
+    absent.processes.retain(|p| p.pid.get() != 3002);
+    push_frame(&view, &mut vcx, absent)?;
+    assert!(vcx.debug_bounds("baro-inspector-unavailable").is_some());
+    vcx.read_entity(&view, |v, _| {
+        let active = v.state.active_view();
+        assert_eq!(
+            v.unavailable_inspector_message(&active),
+            "Selected workload unavailable at this sample."
+        );
+    });
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn gui_live_preview_matches_accepted_attention_buckets_without_jumping() -> TestResult {
+    let mut config = LensConfig::default();
+    let mut mem_sort = Profile::preset(Lens::General);
+    mem_sort.name = String::from("Memory Sort");
+    mem_sort.sort = SortBy::Memory;
+    config.profiles.push(mem_sort);
+    let book = LensBook::try_from(config)?;
+    let mem_idx = book
+        .visible()
+        .position(|name| name == "Memory Sort")
+        .ok_or("mem sort")?;
+
+    let mut idle = fixture_snapshot(270_000)?;
+    idle.memory.pressure_pct = Percent::new(20.0);
+    idle.processes.truncate(1);
+    let p0 = idle.processes.first_mut().ok_or("p0")?;
+    p0.cpu_pct = NonNegF32::new(1.0);
+    p0.rss = Bytes(32 * 1_048_576);
+    p0.vram = Bytes(0);
+    p0.io_bytes_per_sec = 0;
+
+    let mut spike = idle.clone();
+    spike.timestamp_ms = 271_000;
+    spike.processes.first_mut().ok_or("p0")?.cpu_pct = NonNegF32::new(40.0);
+
+    let mut state =
+        GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book.clone());
+    state.push_local_snapshot(idle.clone());
+    state.push_local_snapshot(spike.clone());
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+
+    // Single-tick CPU spike stays Idle under live hysteresis during preview AND after Enter.
+    assert_eq!(mem_idx, 6);
+    vcx.simulate_keystrokes("v");
+    let choice = vcx
+        .debug_bounds("baro-lens-choice-6")
+        .ok_or("mounted Memory Sort choice")?;
+    vcx.simulate_click(choice.center(), Modifiers::none());
+    let preview_bucket = vcx.read_entity(&view, |v, _| -> TestResult<AttentionBucket> {
+        Ok(v.state
+            .active_view()
+            .workloads
+            .first()
+            .ok_or("preview row")?
+            .bucket)
+    })?;
+    assert_eq!(preview_bucket, AttentionBucket::Idle);
+
+    vcx.simulate_keystrokes("enter");
+    let accepted_bucket = vcx.read_entity(&view, |v, _| -> TestResult<AttentionBucket> {
+        Ok(v.state
+            .active_view()
+            .workloads
+            .first()
+            .ok_or("accepted row")?
+            .bucket)
+    })?;
+    assert_eq!(accepted_bucket, preview_bucket);
+    close_gui(vcx);
+
+    // Cancel path leaves live stabilizer unmutated so tick 2 promotes cleanly to Active.
+    let mut cancel_state =
+        GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    cancel_state.push_local_snapshot(idle);
+    cancel_state.push_local_snapshot(spike.clone());
+    cancel_state.apply_action(GuiAction::PreviewLenses);
+    cancel_state.set_lens(mem_idx);
+    assert_eq!(
+        cancel_state
+            .active_view()
+            .workloads
+            .first()
+            .ok_or("cancel preview")?
+            .bucket,
+        AttentionBucket::Idle
+    );
+    cancel_state.dismiss_panel();
+    let mut sustained = spike;
+    sustained.timestamp_ms = 272_000;
+    cancel_state.push_local_snapshot(sustained);
+    assert_eq!(
+        cancel_state
+            .active_view()
+            .workloads
+            .first()
+            .ok_or("promoted")?
+            .bucket,
+        AttentionBucket::Active
+    );
+    Ok(())
+}
+
+#[test]
 fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_height() -> TestResult {
     let mut state = GuiState::with_peers(
         vec![
@@ -835,6 +1016,14 @@ fn gui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
         drops: 9,
         errors: 3,
     };
+    let degraded_heavy = InterfaceInterval {
+        interface: String::from("enp5s0"),
+        kind: InterfaceKind::Wireless,
+        direction: Direction::Transmit,
+        packets: 1_000,
+        drops: 120,
+        errors: 14,
+    };
     let clean = InterfaceInterval {
         interface: String::from("enp5s0"),
         kind: InterfaceKind::Wireless,
@@ -847,17 +1036,16 @@ fn gui_network_event_frames() -> TestResult<Vec<SystemSnapshot>> {
     let mut frames = Vec::with_capacity(7);
     for tick in 0_u64..7 {
         let mut f = fixture_snapshot(400_000 + tick * 1_000)?;
-        if (1..=3).contains(&tick) {
-            f.network.recv_bytes_per_sec = 90 * 1_048_576;
-            f.network.send_bytes_per_sec = 30 * 1_048_576;
-            f.network.drops_per_sec = 9;
-            f.network.errs_per_sec = 3;
-            f.network.evidence = tracker.observe([degraded.clone()], 1_000);
-        } else {
-            f.network.recv_bytes_per_sec = 25 * 1_048_576;
-            f.network.send_bytes_per_sec = 10 * 1_048_576;
-            f.network.evidence = tracker.observe([clean.clone()], 1_000);
-        }
+        let (rx_mib, tx_mib, drops, errs, sample) = match tick {
+            1 | 3 => (90, 30, 9, 3, degraded.clone()),
+            2 => (1_023, 120, 120, 14, degraded_heavy.clone()),
+            _ => (25, 10, 0, 0, clean.clone()),
+        };
+        f.network.recv_bytes_per_sec = rx_mib * 1_048_576;
+        f.network.send_bytes_per_sec = tx_mib * 1_048_576;
+        f.network.drops_per_sec = drops;
+        f.network.errs_per_sec = errs;
+        f.network.evidence = tracker.observe([sample], 1_000);
         frames.push(f);
     }
     Ok(frames)
@@ -947,8 +1135,34 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_m
             selectors.push(*SUBSYS_ROW_SELECTORS.get(idx).ok_or("row sel")?);
             selectors.push(*SUBSYS_READING_SELECTORS.get(idx).ok_or("reading sel")?);
         }
-        selectors.push("baro-workloads-header");
+        selectors.extend([
+            "baro-net-ctx-0",
+            "baro-net-ctx-1",
+            "baro-net-ctx-2",
+            "baro-net-ctx-3",
+            "baro-workloads-header",
+        ]);
         let before = capture_bounds(&mut vcx, &selectors)?;
+        let net_row_y = before
+            .iter()
+            .find(|(s, _)| *s == "baro-net-ctx-0")
+            .ok_or("net ctx 0")?
+            .1
+            .origin
+            .y;
+        for slot in ["baro-net-ctx-1", "baro-net-ctx-2", "baro-net-ctx-3"] {
+            let slot_y = before
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .ok_or(slot)?
+                .1
+                .origin
+                .y;
+            assert_eq!(
+                slot_y, net_row_y,
+                "network context slot {slot} wrapped onto a second line at {w}x{h}"
+            );
+        }
 
         for (step, sample) in frames.iter().enumerate().skip(1) {
             push_frame(&view, &mut vcx, sample.clone())?;
@@ -976,7 +1190,7 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_m
                         .iter()
                         .find(|t| t.metric == Metric::Network)
                         .ok_or("net track")?;
-                    assert_eq!(net_track.peak, "9/s");
+                    assert_eq!(net_track.peak, "120/s");
                     assert_eq!(
                         net_track.samples.last().map(|s| s.state),
                         Some(HealthState::Pressured)

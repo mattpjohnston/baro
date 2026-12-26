@@ -196,9 +196,20 @@ impl BaroGuiView {
     /// Returns the exact preview subtitle rendered for lens `idx` in the lens preview picker.
     #[must_use]
     pub fn rendered_lens_choice_preview(&self, idx: usize) -> Option<String> {
+        let snap = self.state.active_view().snapshot;
+        self.lens_choice_preview_for(idx, snap)
+    }
+
+    fn lens_choice_preview_for(
+        &self,
+        idx: usize,
+        snapshot: Option<&baro_core::types::SystemSnapshot>,
+    ) -> Option<String> {
         let label = self.state.lenses.label(idx);
-        let snap = self.state.active_view().snapshot?;
-        let hold = (label == "Auto").then(|| self.state.active_auto_hold()).flatten();
+        let snap = snapshot?;
+        let hold = (label == "Auto")
+            .then(|| self.state.active_auto_hold())
+            .flatten();
         let ev = if self.state.is_scrubbed() {
             self.state.lenses.evaluate(idx, snap)
         } else {
@@ -445,10 +456,11 @@ impl BaroGuiView {
     }
     fn lens_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
         let mut body = div().flex().flex_col().gap_2().text_sm();
+        let snap = self.state.active_view().snapshot;
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let selected = self.state.lens == idx;
             let hover = pal.bg_hover;
-            let preview = self.rendered_lens_choice_preview(idx);
+            let preview = self.lens_choice_preview_for(idx, snap);
             body = body.child(
                 div()
                     .id(("try-lens", idx))

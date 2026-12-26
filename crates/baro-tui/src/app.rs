@@ -1506,6 +1506,10 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) fn has_unfiltered_workload(&self, id: &str) -> bool {
+        self.cached_workloads.iter().any(|w| w.group.id == id)
+    }
+
     /// Index of the currently selected workload within [`Self::display_workloads`].
     #[must_use]
     pub fn selected_display_index(&self) -> Option<usize> {
@@ -2090,15 +2094,19 @@ impl AppState {
             && let Some(snap) = self.active_snapshot()
         {
             let active_lens = self.active_lens_index();
-            let eval = if historical {
-                self.lenses.evaluate(active_lens, snap)
+            if historical {
+                let eval = self.lenses.evaluate(active_lens, snap);
+                self.cached_workloads =
+                    classify_historical_sorted(eval.groups(snap), eval.pressure_context, eval.sort);
             } else {
-                self.lenses
+                let eval = self
+                    .lenses
                     .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
-                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
-            };
-            self.cached_workloads =
-                classify_historical_sorted(eval.groups(snap), eval.pressure_context, eval.sort);
+                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap));
+                let mut preview_stab = self.stabilizer.clone();
+                self.cached_workloads =
+                    preview_stab.reproject(eval.groups(snap), eval.pressure_context, eval.sort);
+            }
         } else {
             self.cached_workloads.clone_from(&self.live_workloads);
         }

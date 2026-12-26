@@ -850,8 +850,11 @@ fn render_header(
         ));
         if show_meta {
             let meta_width = width.saturating_sub(7 + actual_host_width + suffix);
-            let meta = format!("{}  {}", format_uptime(snap.host.uptime_secs), power_str);
-            let meta_fit = truncate(&meta, meta_width.saturating_sub(1));
+            let meta_fields = [
+                ContextField::new(format_uptime(snap.host.uptime_secs), 0),
+                ContextField::new(power_str, 1),
+            ];
+            let meta_fit = fit_context_fields(&meta_fields, meta_width.saturating_sub(1));
             spans.push(Span::styled(
                 pad_right(&meta_fit, meta_width),
                 Style::default().fg(palette.text_secondary),
@@ -1580,7 +1583,7 @@ fn append_io_net_rows(
         ));
     }
     if show_network {
-        let net_fields = network_context_fields(snap, false);
+        let net_fields = network_context_fields(snap);
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Network",
@@ -1597,24 +1600,21 @@ fn append_io_net_rows(
     }
 }
 
-fn network_context_fields(snap: &SystemSnapshot, align_rates: bool) -> [ContextField; 4] {
+fn network_context_fields(snap: &SystemSnapshot) -> [ContextField; 4] {
     let rx = format_rate(snap.network.recv_bytes_per_sec);
     let tx = format_rate(snap.network.send_bytes_per_sec);
     let drops = snap.network.drops_per_sec;
     let errs = snap.network.errs_per_sec;
     let active_events = drops > 0 || errs > 0;
-    let (rx_text, tx_text) = if align_rates {
-        (format!("Rx {rx:>6}"), format!("Tx {tx:>6}"))
-    } else {
-        (format!("Rx {rx}"), format!("Tx {tx}"))
-    };
-    // Keep fixed field order (`Rx`, `Tx`, `drops`, `errors`) whenever fields fit; only prioritize
-    // active drops/errors over `Tx`/`Rx` when narrow widths force dropping fields.
+    // Reserve fixed tabular field widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`,
+    // `{:>4}/s errors`) and keep fixed display order so readings never jump when digit width
+    // changes or counters cross zero; only prioritize active drops/errors over `Tx`/`Rx` when
+    // narrow widths force dropping fields.
     [
-        ContextField::new(rx_text, u8::from(active_events)),
-        ContextField::new(tx_text, if active_events { 2 } else { 0 }),
-        ContextField::new(format!("{drops}/s drops"), if drops > 0 { 0 } else { 2 }),
-        ContextField::new(format!("{errs}/s errors"), if errs > 0 { 0 } else { 3 }),
+        ContextField::new(format!("Rx {rx:>7}"), u8::from(active_events)),
+        ContextField::new(format!("Tx {tx:>7}"), if active_events { 2 } else { 0 }),
+        ContextField::new(format!("{drops:>4}/s drops"), if drops > 0 { 0 } else { 2 }),
+        ContextField::new(format!("{errs:>4}/s errors"), if errs > 0 { 0 } else { 3 }),
     ]
 }
 
@@ -1925,7 +1925,7 @@ fn narrow_gpu_line(snap: &SystemSnapshot, width: usize) -> String {
 fn narrow_network_line(snap: &SystemSnapshot, width: usize) -> String {
     let total = format_rate(network_rate(snap));
     let prefix = format!(" Network {total:>7}");
-    let fields = network_context_fields(snap, true);
+    let fields = network_context_fields(snap);
     narrow_row_text(&prefix, &fields, width)
 }
 
@@ -2074,6 +2074,7 @@ enum SelectionAbsence {
     Present,
     FilteredOut,
     HiddenByLens,
+    CompactedHistory,
     AbsentFromSample,
 }
 
@@ -2084,14 +2085,16 @@ fn classify_selection_absence(state: &AppState, rows: &[&StabilizedWorkload]) ->
     if rows.iter().any(|w| w.group.id == sel_id) {
         return SelectionAbsence::Present;
     }
-    if !state.filter_text.trim().is_empty() {
+    if !state.filter_text.trim().is_empty() && state.has_unfiltered_workload(sel_id) {
         return SelectionAbsence::FilteredOut;
     }
-    if state
-        .active_snapshot()
-        .is_some_and(|snap| baro_core::workloads::contains_workload_id(&snap.processes, sel_id))
-    {
-        return SelectionAbsence::HiddenByLens;
+    if let Some(snap) = state.active_snapshot() {
+        if baro_core::workloads::contains_workload_id(&snap.processes, sel_id) {
+            return SelectionAbsence::HiddenByLens;
+        }
+        if baro_core::comparison::partial_processes(snap) {
+            return SelectionAbsence::CompactedHistory;
+        }
     }
     SelectionAbsence::AbsentFromSample
 }
@@ -2106,6 +2109,7 @@ fn workload_header_notes(
     match classify_selection_absence(state, rows) {
         SelectionAbsence::Present | SelectionAbsence::FilteredOut => ("", ""),
         SelectionAbsence::HiddenByLens => ("  (hidden by lens)", " (hidden)"),
+        SelectionAbsence::CompactedHistory => ("  (partial history)", " (partial)"),
         SelectionAbsence::AbsentFromSample => ("  (selection absent)", " (absent)"),
     }
 }
@@ -2146,7 +2150,7 @@ fn render_workloads_rows(
     let fixed_cols = 36_usize;
     let flex = usize::from(area.width).saturating_sub(fixed_cols).max(20);
     let name_w = (flex * 46 / 100)
-        .clamp(17, 22)
+        .clamp(18, 22)
         .min(flex.saturating_sub(8).max(12));
     let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
@@ -2425,6 +2429,37 @@ fn render_empty_inspector(
                 )),
                 Line::from(Span::styled(
                     truncate(" regrouped by the current lens.", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), area);
+        }
+        SelectionAbsence::CompactedHistory => {
+            let detail_line = if state
+                .active_snapshot()
+                .is_some_and(|snap| snap.compacted_omitted_procs > 0)
+            {
+                " retained in this compacted"
+            } else {
+                " retained in this partial"
+            };
+            let lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Partial sample", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(" Selected workload is not", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+                Line::from(Span::styled(
+                    truncate(detail_line, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+                Line::from(Span::styled(
+                    truncate(" sample. Press j/k or Enter.", max_cols),
                     Style::default().fg(palette.text_secondary),
                 )),
             ];

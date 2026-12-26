@@ -2099,9 +2099,10 @@ impl GuiState {
             if previewing && let Some(snap) = self.active_snapshot() {
                 let preview_ev = self
                     .lenses
-                    .evaluate_live(self.lens, &self.history)
+                    .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
                     .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
-                self.cached_workloads = classify_historical_sorted(
+                let mut preview_stab = self.stabilizer.clone();
+                self.cached_workloads = preview_stab.reproject(
                     preview_ev.groups(snap),
                     preview_ev.pressure_context,
                     preview_ev.sort,
