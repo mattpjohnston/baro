@@ -357,6 +357,7 @@ struct AppRuntime {
     tray_queue: Option<TrayEventQueue>,
     last_snapshot: Option<TraySnapshot>,
     quitting: bool,
+    prefs_flushed_for_quit: bool,
     open_in_flight: bool,
     view_obs: Option<Subscription>,
     #[cfg(target_os = "linux")]
@@ -368,9 +369,19 @@ fn flush_view_preferences(
     timeout: std::time::Duration,
     cx: &gpui::App,
 ) {
-    let view_opt = runtime.borrow().view.clone();
+    let view_opt = {
+        let mut rt = runtime.borrow_mut();
+        if rt.prefs_flushed_for_quit {
+            return;
+        }
+        rt.prefs_flushed_for_quit = true;
+        rt.view.clone()
+    };
     if let Some(view) = view_opt {
-        let _ = view.read_with(cx, |gui, _| gui.flush_preferences_blocking(timeout));
+        let outcome = view.read_with(cx, |gui, _| gui.flush_preferences_blocking(timeout));
+        if let Some(warning) = outcome.warning_message() {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
+        }
     }
 }
 
@@ -763,24 +774,39 @@ fn attach_tray(
 fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_exit = Rc::clone(runtime);
     cx.on_app_quit(move |cx| {
-        let (queue, view_opt, obs) = {
+        let (queue, view_opt, obs, already_flushed) = {
             let mut rt = rt_exit.borrow_mut();
+            let already = rt.prefs_flushed_for_quit;
             rt.quitting = true;
+            rt.prefs_flushed_for_quit = true;
             rt.tray = None;
-            (rt.tray_queue.take(), rt.view.clone(), rt.view_obs.take())
+            (
+                rt.tray_queue.take(),
+                rt.view.clone(),
+                rt.view_obs.take(),
+                already,
+            )
         };
         drop(obs);
         if let Some(q) = queue {
             q.close();
         }
         if let Some(view) = view_opt {
-            view.update(cx, |gui, cx| {
+            let outcome = view.update(cx, |gui, cx| {
                 gui.set_keep_alive_in_tray(false);
                 gui.close_hud_overlay(cx);
                 gui.close_quick_glance(cx);
-                // Bounded within GPUI 0.3.0's 200ms on_app_quit budget for OS-initiated quits.
-                let _ = gui.flush_preferences_blocking(std::time::Duration::from_millis(150));
+                if already_flushed {
+                    baro_gui::view::GuiPrefsFlushOutcome::Clean
+                } else {
+                    // Bounded within GPUI 0.3.0's 200ms on_app_quit budget for OS-initiated quits.
+                    gui.flush_preferences_blocking(std::time::Duration::from_millis(150))
+                }
             });
+            if let Some(warning) = outcome.warning_message() {
+                let _ =
+                    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
+            }
         }
         async {}
     })

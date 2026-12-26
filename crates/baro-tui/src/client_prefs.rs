@@ -181,6 +181,35 @@ pub enum ClientPrefsEvent {
     ExternalUpdated(Result<ClientPreferences, String>),
 }
 
+/// Outcome of flushing pending TUI client preferences saves before exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefsFlushOutcome {
+    Clean,
+    Conflict(String),
+    Failed(String),
+    TimedOut,
+}
+
+impl PrefsFlushOutcome {
+    /// Actionable `stderr` diagnostic printed after terminal restore when exit persistence did
+    /// not complete cleanly.
+    #[must_use]
+    pub fn warning_message(&self) -> Option<String> {
+        match self {
+            Self::Clean => None,
+            Self::Conflict(msg) => Some(format!(
+                "baro warning: preferences save conflicted while exiting ({msg}); last valid file was preserved."
+            )),
+            Self::Failed(msg) => Some(format!(
+                "baro warning: could not save preferences while exiting ({msg})."
+            )),
+            Self::TimedOut => Some(String::from(
+                "baro warning: timed out waiting for preferences save while exiting; check preferences.json.",
+            )),
+        }
+    }
+}
+
 /// Outcome of handling one key event while the Client Preferences tab is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPrefsKeyOutcome {
@@ -204,6 +233,8 @@ pub struct ClientPrefsEditor {
     pub focused: ClientPrefsField,
     pub draft: ClientPreferences,
     pub saved: Option<ClientPreferences>,
+    submitted_draft: Option<ClientPreferences>,
+    unresolved_save: Option<PrefsFlushOutcome>,
     pub latest_external: Option<ClientPreferences>,
     pub load_error: Option<String>,
     pub pending: bool,
@@ -222,6 +253,8 @@ impl Default for ClientPrefsEditor {
             focused: ClientPrefsField::Appearance,
             draft: defaults,
             saved: Some(defaults),
+            submitted_draft: None,
+            unresolved_save: None,
             latest_external: None,
             load_error: None,
             pending: false,
@@ -244,6 +277,8 @@ impl ClientPrefsEditor {
     /// Seeds initial loaded preferences or startup malformed-file error without creating files.
     pub fn seed_loaded(&mut self, result: Result<ClientPreferences, String>) {
         self.set_pending(None);
+        self.submitted_draft = None;
+        self.unresolved_save = None;
         self.conflict = false;
         self.external_changed = false;
         self.latest_external = None;
@@ -275,7 +310,12 @@ impl ClientPrefsEditor {
     }
 
     /// Discards unsaved changes and adopts the latest valid external preferences when available.
+    /// When a Save is currently in flight, `submitted_draft` stays preserved so a subsequent
+    /// `SaveConflict` or `SaveFailed` event restores the submitted draft cleanly.
     pub fn cancel(&mut self) {
+        if self.pending_op != Some(PendingClientPrefsOp::Save) {
+            self.submitted_draft = None;
+        }
         self.conflict = false;
         self.external_changed = false;
         if self.load_error.is_none()
@@ -320,6 +360,13 @@ impl ClientPrefsEditor {
     pub const fn has_pending_save(&self) -> bool {
         matches!(self.pending_op, Some(PendingClientPrefsOp::Save))
             || matches!(self.queued_command, Some(ClientPrefsCommand::Save { .. }))
+    }
+
+    /// Unresolved save conflict or failure retained for quit diagnostics until cleared by a
+    /// subsequent successful save or explicit clean reload.
+    #[must_use]
+    pub fn unresolved_save_outcome(&self) -> Option<PrefsFlushOutcome> {
+        self.unresolved_save.clone()
     }
 
     /// Short header status label while an explicit preferences I/O operation is pending.
@@ -371,6 +418,10 @@ impl ClientPrefsEditor {
                             self.record_deferred_external(prefs);
                             return;
                         }
+                        if overwrite_draft {
+                            self.submitted_draft = None;
+                            self.unresolved_save = None;
+                        }
                         self.adopt_clean(prefs);
                     }
                     Err(err) => {
@@ -384,36 +435,22 @@ impl ClientPrefsEditor {
             }
             ClientPrefsEvent::Saved(saved) => {
                 self.set_pending(None);
+                self.submitted_draft = None;
+                self.unresolved_save = None;
                 self.adopt_clean(saved);
                 self.banner = Some(SettingsBanner::info(
                     "Saved preferences.json (applies live across clients).",
                 ));
             }
             ClientPrefsEvent::SaveConflict { message, latest } => {
-                self.set_pending(None);
-                self.conflict = true;
-                self.external_changed = false;
-                self.latest_external = None;
-                match latest {
-                    Ok(latest_prefs) => {
-                        // Keep the user's edited shared + TUI fields while adopting the latest independent GUI density.
-                        self.draft = latest_prefs.with_tui_fields_from(self.draft);
-                        self.saved = Some(latest_prefs);
-                        self.load_error = None;
-                        self.banner = Some(SettingsBanner::warning(
-                            "Conflict: another client updated preferences.json. Draft kept; [Enter] save over latest or [g] reload.",
-                        ));
-                    }
-                    Err(err) => {
-                        self.load_error = Some(err.clone());
-                        self.banner = Some(SettingsBanner::error(format!(
-                            "Conflict ({message}); reload failed: {err}"
-                        )));
-                    }
-                }
+                self.apply_save_conflict(&message, latest);
             }
             ClientPrefsEvent::SaveFailed(err) => {
                 self.set_pending(None);
+                if let Some(submitted) = self.submitted_draft.take() {
+                    self.draft = submitted;
+                }
+                self.unresolved_save = Some(PrefsFlushOutcome::Failed(err.clone()));
                 self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
             }
             ClientPrefsEvent::ExternalUpdated(Ok(latest)) => {
@@ -438,6 +475,33 @@ impl ClientPrefsEditor {
                 self.load_error = Some(err.clone());
                 self.banner = Some(SettingsBanner::error(format!(
                     "preferences.json became unreadable: {err}"
+                )));
+            }
+        }
+    }
+
+    fn apply_save_conflict(&mut self, message: &str, latest: Result<ClientPreferences, String>) {
+        self.set_pending(None);
+        let preserved = self.submitted_draft.take().unwrap_or(self.draft);
+        self.conflict = true;
+        self.external_changed = false;
+        self.latest_external = None;
+        self.unresolved_save = Some(PrefsFlushOutcome::Conflict(message.to_string()));
+        match latest {
+            Ok(latest_prefs) => {
+                // Keep the user's submitted shared + TUI fields while adopting the latest independent GUI density.
+                self.draft = latest_prefs.with_tui_fields_from(preserved);
+                self.saved = Some(latest_prefs);
+                self.load_error = None;
+                self.banner = Some(SettingsBanner::warning(
+                    "Conflict: another client updated preferences.json. Draft kept; [Enter] save over latest or [g] reload.",
+                ));
+            }
+            Err(err) => {
+                self.draft = preserved;
+                self.load_error = Some(err.clone());
+                self.banner = Some(SettingsBanner::error(format!(
+                    "Conflict ({message}); reload failed: {err}"
                 )));
             }
         }
@@ -584,6 +648,7 @@ impl ClientPrefsEditor {
             return;
         }
         self.set_pending(Some(PendingClientPrefsOp::Save));
+        self.submitted_draft = Some(updated);
         self.banner = Some(SettingsBanner::info("Saving preferences.json…"));
         self.queued_command = Some(ClientPrefsCommand::Save { expected, updated });
     }

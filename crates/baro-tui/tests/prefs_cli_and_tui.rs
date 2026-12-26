@@ -1281,6 +1281,82 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
 
+#[test]
+fn tui_escape_during_pending_save_preserves_submitted_draft_on_conflict_and_failure() {
+    use baro_core::preferences::{AppearanceChoice, ClientPreferences, MotionStyle, WindowDensity};
+    use baro_tui::app::{AppState, InputMode, LoopAction};
+    use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
+    use baro_tui::theme::ThemeKind;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let initial = ClientPreferences::default();
+    let mut state = AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+    state.open_client_preferences();
+    let _ = state.take_client_prefs_command();
+
+    // Edit Appearance -> Light and submit Save (Enter), then press Esc while Save is still pending.
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(state.client_prefs.draft.appearance, AppearanceChoice::Light);
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save { .. })
+    ));
+    assert!(state.client_prefs.has_pending_save());
+    assert_eq!(
+        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        LoopAction::Redraw
+    );
+    assert_eq!(state.input_mode, InputMode::Normal);
+
+    // SaveConflict arrives after Esc: must restore the submitted Light edit while adopting
+    // latest independent GUI density and keeping unresolved conflict outcome for quit flush.
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        window_density: WindowDensity::Compact,
+        ..initial
+    };
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveConflict {
+        message: String::from("changed in another client"),
+        latest: Ok(external),
+    });
+    assert!(state.client_prefs.conflict);
+    assert_eq!(
+        state.client_prefs.draft.appearance,
+        AppearanceChoice::Light,
+        "Esc during pending save must not destroy submitted draft when SaveConflict arrives"
+    );
+    assert_eq!(
+        state.client_prefs.draft.window_density,
+        WindowDensity::Compact,
+        "independent GUI density from latest disk must still be adopted"
+    );
+    assert!(matches!(
+        state.client_prefs.unresolved_save_outcome(),
+        Some(PrefsFlushOutcome::Conflict(_))
+    ));
+
+    // Reopen, retry Save over latest (Enter), press Esc while pending, then deliver SaveFailed:
+    // submitted draft must again survive and remain flagged for quit flush.
+    state.open_client_preferences();
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        state.take_client_prefs_command(),
+        Some(ClientPrefsCommand::Save { .. })
+    ));
+    let _ = state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    state.apply_client_prefs_event(ClientPrefsEvent::SaveFailed(String::from("disk full")));
+    assert_eq!(
+        state.client_prefs.draft.appearance,
+        AppearanceChoice::Light,
+        "Esc during pending save must not destroy submitted draft when SaveFailed arrives"
+    );
+    assert!(matches!(
+        state.client_prefs.unresolved_save_outcome(),
+        Some(PrefsFlushOutcome::Failed(_))
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 // REASON(2026-12-25): Drives the real `baro` TUI and CLI binaries inside an isolated 58-column PTY to verify live cross-client visibility without relaunching.

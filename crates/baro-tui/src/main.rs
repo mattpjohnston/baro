@@ -35,7 +35,7 @@ use baro_core::settings::DaemonSettings;
 use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
-use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent};
+use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
 use baro_tui::pair_cli::{
@@ -2383,42 +2383,6 @@ struct ClientPrefsWorker {
 
 const PREFS_QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PrefsFlushOutcome {
-    Clean,
-    Conflict(String),
-    Failed(String),
-    TimedOut,
-}
-
-impl PrefsFlushOutcome {
-    fn warning_message(&self) -> Option<String> {
-        match self {
-            Self::Clean => None,
-            Self::Conflict(msg) => Some(format!(
-                "baro warning: preferences save conflicted while exiting ({msg}); last valid file was preserved."
-            )),
-            Self::Failed(msg) => Some(format!(
-                "baro warning: could not save preferences while exiting ({msg})."
-            )),
-            Self::TimedOut => Some(String::from(
-                "baro warning: timed out waiting for preferences save while exiting; check preferences.json.",
-            )),
-        }
-    }
-
-    fn record_event(&mut self, event: &ClientPrefsEvent) {
-        match event {
-            ClientPrefsEvent::Saved(_) => *self = Self::Clean,
-            ClientPrefsEvent::SaveConflict { message, .. } => {
-                *self = Self::Conflict(message.clone());
-            }
-            ClientPrefsEvent::SaveFailed(err) => *self = Self::Failed(err.clone()),
-            ClientPrefsEvent::Reloaded { .. } | ClientPrefsEvent::ExternalUpdated(_) => {}
-        }
-    }
-}
-
 impl ClientPrefsWorker {
     fn spawn(initial: Result<ClientPreferences, String>) -> io::Result<Self> {
         Self::spawn_for(initial, default_client_preferences_target())
@@ -2466,16 +2430,17 @@ impl ClientPrefsWorker {
     }
 
     fn flush_pending_saves(&self, state: &mut AppState, max_wait: Duration) -> PrefsFlushOutcome {
-        let mut outcome = PrefsFlushOutcome::Clean;
         while let Some(cmd) = state.take_client_prefs_command() {
             let _ = self.cmd_tx.send(cmd);
         }
         while let Ok(event) = self.ev_rx.try_recv() {
-            outcome.record_event(&event);
             state.apply_client_prefs_event(event);
         }
         if !state.client_prefs.has_pending_save() {
-            return outcome;
+            return state
+                .client_prefs
+                .unresolved_save_outcome()
+                .unwrap_or(PrefsFlushOutcome::Clean);
         }
         let deadline = Instant::now() + max_wait;
         while state.client_prefs.has_pending_save() {
@@ -2490,7 +2455,6 @@ impl ClientPrefsWorker {
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
                 Ok(event) => {
-                    outcome.record_event(&event);
                     state.apply_client_prefs_event(event);
                     while let Some(cmd) = state.take_client_prefs_command() {
                         let _ = self.cmd_tx.send(cmd);
@@ -2504,7 +2468,10 @@ impl ClientPrefsWorker {
                 }
             }
         }
-        outcome
+        state
+            .client_prefs
+            .unresolved_save_outcome()
+            .unwrap_or(PrefsFlushOutcome::Clean)
     }
 }
 
@@ -2956,6 +2923,45 @@ mod tests {
             "expected Failed outcome, got {failed:?}"
         );
         assert!(failed.warning_message().is_some());
+
+        // Even when SaveFailed arrives during normal dashboard pumping (after closing Settings
+        // with Esc), quitting later still reports the retained failure outcome instead of Clean!
+        state.open_client_preferences();
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.client_prefs.has_pending_save() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for dashboard pump to receive SaveFailed"
+            );
+            let _ = pump_client_prefs_worker(&mut state, &worker);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let retained = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        assert!(
+            matches!(retained, PrefsFlushOutcome::Failed(_)),
+            "dashboard-pumped SaveFailed must remain reported on quit flush, got {retained:?}"
+        );
+
+        // Removing lock obstruction and explicitly reloading clears the retained outcome.
+        std::fs::remove_dir(&lock_path)?;
+        state.open_client_preferences();
+        state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.client_prefs.pending {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for explicit reload"
+            );
+            let _ = pump_client_prefs_worker(&mut state, &worker);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            worker.flush_pending_saves(&mut state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
+            "explicit clean reload must clear retained quit warning"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

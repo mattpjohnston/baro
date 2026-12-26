@@ -6,7 +6,8 @@ use baro_gui::personalize::{
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
-    BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
+    BaroGuiView, GuiPrefsFlushOutcome, TelemetrySource, demo_multi_host_collectors,
+    preseed_demo_multi,
 };
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
@@ -38,6 +39,29 @@ fn click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
         return false;
     };
     vcx.simulate_click(bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    true
+}
+
+/// Dispatches a real mouse double-click (`click_count == 2`) on a rendered selector.
+fn double_click(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
+    let Some(bounds) = vcx.debug_bounds(selector) else {
+        return false;
+    };
+    let center = bounds.center();
+    vcx.simulate_event(gpui::MouseDownEvent {
+        position: center,
+        button: gpui::MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    vcx.simulate_event(gpui::MouseUpEvent {
+        position: center,
+        button: gpui::MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
     vcx.run_until_parked();
     true
 }
@@ -696,19 +720,21 @@ fn gui_preferences_save_runs_off_ui_thread_when_writer_lock_is_held() -> gpui::R
         !vcx.update(|_, cx| view.update(cx, BaroGuiView::poll_external_client_preferences)),
         "poll must not overwrite an in-flight preferences save"
     );
-    assert!(
-        !vcx.read_entity(&view, |v, _| v
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v
             .flush_preferences_blocking(Duration::from_millis(80))),
-        "bounded quit flush must return false when writer lock remains held"
+        GuiPrefsFlushOutcome::TimedOut,
+        "bounded quit flush must return TimedOut when writer lock remains held"
     );
     assert!(lock_guard.is_held());
 
     // Release the lock and flush directly on the worker Condvar WITHOUT running GPUI foreground
     // turns first: both Save 1 and coalesced Save 2 must finish directly on the worker thread!
     lock_guard.release();
-    assert!(
+    assert_eq!(
         vcx.read_entity(&view, |v, _| v
             .flush_preferences_blocking(Duration::from_secs(5))),
+        GuiPrefsFlushOutcome::Clean,
         "synchronous worker quit flush must complete both queued saves without foreground round-trips"
     );
     let saved = load_client_preferences_at(&path, None).expect("load after worker flush");
@@ -833,23 +859,23 @@ fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() ->
         });
     });
 
-    // External advances A -> B1; GUI edit conflicts against B1.
+    assert!(click(&mut vcx, "open-prefs-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
+
+    // External advances A -> B1 after modal opened; GUI edit conflicts against B1.
     let b1 = ClientPreferences {
         motion: MotionStyle::Off,
         ..initial
     };
     save_client_preferences_at(&path, None, &initial, &b1).expect("save B1");
-    vcx.update(|_, cx| {
-        view.update(cx, |gui, cx| {
-            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
-        });
-    });
+    assert!(click(&mut vcx, "prefs-appearance-light"));
     assert!(settle_prefs(&view, &mut vcx));
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.saved_client_preferences()),
         Some(b1)
     );
+    let epoch_b1 = vcx.read_entity(&view, |v, _| v.preferences_conflict_epoch());
 
     // Another client advances B1 -> B2 before user confirms overwrite of B1.
     let b2 = ClientPreferences {
@@ -859,33 +885,254 @@ fn gui_double_click_save_over_disk_never_overwrites_newer_conflict_baseline() ->
     };
     save_client_preferences_at(&path, None, &b1, &b2).expect("save B2");
 
-    // Hold lock so first Save over disk (for B1) is in flight when user double-clicks Save over disk.
+    // Ordering A: hold lock so click 1 (B1) is in flight when click 2 fires BEFORE Conflict(B2).
     let lock_guard = hold_writer_lock_on_thread(lock_path).expect("hold writer lock");
     vcx.update(|_, cx| {
-        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+        view.update(cx, |gui, cx| {
+            gui.save_over_client_preferences_conflict_for(b1, epoch_b1, cx);
+        });
     });
     assert!(
         vcx.read_entity(&view, |v, _| v
             .wait_for_preferences_save_entered(Duration::from_secs(5))),
-        "first Save over disk attempt must enter worker before double-click"
+        "first Save over disk attempt must enter worker before click 2"
     );
     vcx.update(|_, cx| {
-        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+        view.update(cx, |gui, cx| {
+            gui.save_over_client_preferences_conflict_for(b1, epoch_b1, cx);
+        });
     });
 
     lock_guard.release();
     assert!(settle_prefs(&view, &mut vcx));
-
-    // Must remain conflicted against B2; double-click must NEVER overwrite unreviewed B2!
     assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.saved_client_preferences()),
         Some(b2)
     );
+    assert_ne!(
+        vcx.read_entity(&view, |v, _| v.preferences_conflict_epoch()),
+        epoch_b1
+    );
     assert_eq!(
-        load_client_preferences_at(&path, None).expect("disk must remain B2"),
+        load_client_preferences_at(&path, None).expect("disk must remain B2 after ordering A"),
         b2
     );
+
+    // Ordering B: Conflict(B2) already arrived before stale click 2 fires with captured (B1, epoch_b1),
+    // AND a rapid double-click (click_count == 2) on prefs-save-over-btn must also be ignored!
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.save_over_client_preferences_conflict_for(b1, epoch_b1, cx);
+        });
+    });
+    assert!(double_click(&mut vcx, "prefs-save-over-btn"));
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        load_client_preferences_at(&path, None).expect("disk must remain B2 after ordering B"),
+        b2
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn gui_quit_flush_during_inflight_reload_persists_dirty_edits_and_reports_outcomes()
+-> gpui::Result<()> {
+    use std::time::Duration;
+
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-reload-quit-flush-{}-8",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+    let lock_path = dir.join("preferences.json.lock");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // External writes motion = Off + terminal_colors = Dark; start Reload, edit Appearance
+    // while Reload is in flight, and immediately quit-flush with ZERO GPUI foreground pump!
+    let external = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &external).expect("external update");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.reload_client_preferences(cx);
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    let outcome = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(5))
+    });
+    assert_eq!(
+        outcome,
+        GuiPrefsFlushOutcome::Clean,
+        "quit flush during in-flight Reload must merge and persist dirty edit directly on worker"
+    );
+    let saved = load_client_preferences_at(&path, None).expect("load after quit flush");
+    assert_eq!(saved.appearance, AppearanceChoice::Light);
+    assert_eq!(saved.motion, MotionStyle::Off);
+    assert_eq!(saved.terminal_colors, TerminalColors::Dark);
+    assert!(settle_prefs(&view, &mut vcx));
+
+    // Conflict outcome is reported by flush_preferences_blocking instead of Clean.
+    let competing = ClientPreferences {
+        glass: false,
+        ..saved
+    };
+    save_client_preferences_at(&path, None, &saved, &competing).expect("competing edit");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.motion = MotionStyle::Natural, cx);
+        });
+    });
+    let conflict_out = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(5))
+    });
+    assert!(
+        matches!(conflict_out, GuiPrefsFlushOutcome::Conflict(_)),
+        "expected Conflict flush outcome, got {conflict_out:?}"
+    );
+    assert!(conflict_out.warning_message().is_some());
+    assert!(settle_prefs(&view, &mut vcx));
+
+    // WriteFailed outcome (directory obstructing lock path) is reported by flush_preferences_blocking.
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).expect("obstruct lock path");
+    vcx.update(|_, cx| {
+        view.update(cx, BaroGuiView::save_over_client_preferences_conflict);
+    });
+    let failed_out = vcx.read_entity(&view, |v, _| {
+        v.flush_preferences_blocking(Duration::from_secs(5))
+    });
+    assert!(
+        matches!(failed_out, GuiPrefsFlushOutcome::Failed(_)),
+        "expected Failed flush outcome, got {failed_out:?}"
+    );
+    assert!(failed_out.warning_message().is_some());
+
+    let _ = std::fs::remove_dir(&lock_path);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn activate_focused_key(vcx: &mut VisualTestContext, key: &'static str) -> gpui::Result<()> {
+    vcx.simulate_keystrokes(key);
+    vcx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key)?,
+    });
+    vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn gui_conflict_recovery_and_reset_buttons_work_via_keyboard() -> gpui::Result<()> {
+    use baro_core::preferences::{ClientPreferences, TerminalColors};
+    use barod::preferences::{load_client_preferences_at, save_client_preferences_at};
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-kbd-conflict-{}-9", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("preferences.json");
+
+    let initial = ClientPreferences::default();
+    save_client_preferences_at(&path, None, &initial, &initial).expect("seed initial");
+
+    let (view, mut vcx) = open_view()?;
+    let set_path = path.clone();
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_personalization(Personalization::default(), Some(set_path), false);
+        });
+    });
+
+    // Trigger conflict: external writes motion = Off + terminal_colors = Dark; GUI edits appearance.
+    let ext1 = ClientPreferences {
+        motion: MotionStyle::Off,
+        terminal_colors: TerminalColors::Dark,
+        ..initial
+    };
+    save_client_preferences_at(&path, None, &initial, &ext1).expect("ext1");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.appearance = AppearanceChoice::Light, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    // Open preferences via keyboard action, Shift+Tab 3 times to `prefs-save-over-btn`, press Enter.
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    activate_focused_key(&mut vcx, "enter")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    let after_save_over = load_client_preferences_at(&path, None).expect("after kbd save over");
+    assert_eq!(after_save_over.appearance, AppearanceChoice::Light);
+    assert_eq!(after_save_over.terminal_colors, TerminalColors::Dark);
+
+    // Close modal, trigger second conflict, reopen, Shift+Tab 2 times to `prefs-reload-btn`, press Space.
+    vcx.simulate_keystrokes("escape");
+    let ext2 = ClientPreferences {
+        appearance: AppearanceChoice::Dark,
+        motion: MotionStyle::Off,
+        ..after_save_over
+    };
+    save_client_preferences_at(&path, None, &after_save_over, &ext2).expect("ext2");
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            gui.update_personalization(|p| p.glass = false, cx);
+        });
+    });
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab shift-tab");
+    activate_focused_key(&mut vcx, "space")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    assert!(!vcx.read_entity(&view, |v, _| v.preferences_conflict()));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.personalization().appearance),
+        AppearanceChoice::Dark
+    );
+
+    // Close and reopen, Shift+Tab once to `prefs-reset-btn`, press Enter to reset defaults.
+    vcx.simulate_keystrokes("escape");
+    vcx.dispatch_action(baro_gui::personalize::OpenPreferences);
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab");
+    activate_focused_key(&mut vcx, "enter")?;
+    assert!(settle_prefs(&view, &mut vcx));
+    let after_reset = load_client_preferences_at(&path, None).expect("after kbd reset");
+    assert_eq!(after_reset.appearance, AppearanceChoice::System);
+    assert_eq!(after_reset.motion, MotionStyle::Snappy);
+    assert_eq!(after_reset.terminal_colors, TerminalColors::Dark);
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();

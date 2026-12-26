@@ -19,13 +19,78 @@ use barod::preferences::{
     ClientPreferencesTarget, load_client_preferences_for, save_client_preferences_for,
 };
 
-use crate::personalize::{CliPreferenceOverrides, Personalization};
+use crate::personalize::{CliPreferenceOverrides, Personalization, PersonalizationMask};
+
+/// Result of flushing pending GUI preferences saves before exiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiPrefsFlushOutcome {
+    Clean,
+    Conflict(String),
+    Failed(String),
+    TimedOut,
+}
+
+impl GuiPrefsFlushOutcome {
+    /// Whether all pending preferences saves succeeded with no unresolved conflict or error.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    /// Actionable `stderr` diagnostic when exit flush did not complete cleanly.
+    #[must_use]
+    pub fn warning_message(&self) -> Option<String> {
+        match self {
+            Self::Clean => None,
+            Self::Conflict(msg) => Some(format!(
+                "baro-gui: warning: preferences save conflicted on quit ({msg}); last valid file was preserved."
+            )),
+            Self::Failed(msg) => Some(format!(
+                "baro-gui: warning: could not save preferences on quit ({msg})."
+            )),
+            Self::TimedOut => Some(String::from(
+                "baro-gui: warning: timed out waiting for preferences.json save to finish on quit.",
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerOpKind {
     Poll,
     Reload,
     Save,
+}
+
+/// Field-level edits made while an async Reload is queued or executing, merged directly on the
+/// worker thread so quitting mid-reload still persists them with zero foreground round-trip.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReloadDelta {
+    pub reload_id: u64,
+    pub dirty_mask: PersonalizationMask,
+    pub prefs: Personalization,
+    pub cli_overrides: CliPreferenceOverrides,
+    pub success_notice: Option<String>,
+}
+
+impl PendingReloadDelta {
+    fn empty(reload_id: u64) -> Self {
+        Self {
+            reload_id,
+            dirty_mask: PersonalizationMask::EMPTY,
+            prefs: Personalization::default(),
+            cli_overrides: CliPreferenceOverrides::default(),
+            success_notice: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompletedReload {
+    reload_id: u64,
+    target: ClientPreferencesTarget,
+    latest: ClientPreferences,
+    delta: PendingReloadDelta,
 }
 
 /// Request queued for the dedicated preferences worker to persist desktop/shared edits.
@@ -182,6 +247,9 @@ struct WorkerQueue {
     known_baseline: Option<ClientPreferences>,
     halted_for_error: bool,
     next_task: Option<WorkerTask>,
+    pending_reload_delta: Option<PendingReloadDelta>,
+    last_completed_reload: Option<CompletedReload>,
+    unresolved_save_outcome: Option<GuiPrefsFlushOutcome>,
 }
 
 impl WorkerQueue {
@@ -192,6 +260,13 @@ impl WorkerQueue {
     const fn has_pending_save(&self) -> bool {
         matches!(self.executing, Some(WorkerOpKind::Save))
             || matches!(self.next_task, Some(WorkerTask::Save(_)))
+    }
+
+    const fn has_pending_persistence(&self) -> bool {
+        self.has_pending_save()
+            || (self.pending_reload_delta.is_some()
+                && (matches!(self.executing, Some(WorkerOpKind::Reload))
+                    || matches!(self.next_task, Some(WorkerTask::Reload { .. }))))
     }
 
     const fn is_busy(&self) -> bool {
@@ -231,6 +306,9 @@ impl GuiPrefsWorker {
                 known_baseline: initial_baseline,
                 halted_for_error: initial_baseline.is_none(),
                 next_task: None,
+                pending_reload_delta: None,
+                last_completed_reload: None,
+                unresolved_save_outcome: None,
             }),
             cv: Condvar::new(),
         });
@@ -256,6 +334,9 @@ impl GuiPrefsWorker {
             q.known_baseline = baseline;
             q.halted_for_error = baseline.is_none();
             q.next_task = None;
+            q.pending_reload_delta = None;
+            q.last_completed_reload = None;
+            q.unresolved_save_outcome = None;
             self.shared.cv.notify_all();
         }
     }
@@ -304,11 +385,72 @@ impl GuiPrefsWorker {
             if q.is_stopping() || q.generation != generation {
                 return;
             }
+            q.pending_reload_delta = None;
+            q.last_completed_reload = None;
             q.next_task = Some(WorkerTask::Reload {
                 generation,
                 reload_id,
                 target,
             });
+            self.shared.cv.notify_all();
+        }
+    }
+
+    /// Records a field-level edit made while `reload_id` is queued, running, or just completed so
+    /// the worker merges and saves it directly without needing a GPUI foreground round-trip.
+    pub(crate) fn record_reload_dirty(&self, generation: u64, delta: PendingReloadDelta) {
+        if !delta.dirty_mask.any() {
+            return;
+        }
+        let Ok(mut q) = self.shared.state.lock() else {
+            return;
+        };
+        if q.is_stopping() || q.generation != generation {
+            return;
+        }
+        let reload_active = matches!(q.executing, Some(WorkerOpKind::Reload))
+            || matches!(
+                &q.next_task,
+                Some(WorkerTask::Reload { reload_id, .. }) if *reload_id == delta.reload_id
+            );
+        if reload_active {
+            if let Some(prev) = &mut q.pending_reload_delta
+                && prev.reload_id == delta.reload_id
+            {
+                prev.dirty_mask = prev.dirty_mask.union(delta.dirty_mask);
+                prev.prefs = delta.prefs;
+                prev.cli_overrides = delta.cli_overrides;
+                prev.success_notice = delta.success_notice;
+            } else {
+                q.pending_reload_delta = Some(delta);
+            }
+            self.shared.cv.notify_all();
+            return;
+        }
+        if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
+            return;
+        }
+        let req = if let Some(completed) = &mut q.last_completed_reload
+            && completed.reload_id == delta.reload_id
+        {
+            completed.delta.dirty_mask = completed.delta.dirty_mask.union(delta.dirty_mask);
+            completed.delta.prefs = delta.prefs;
+            completed.delta.cli_overrides = delta.cli_overrides;
+            completed.delta.success_notice = delta.success_notice;
+            let merged = merge_reload_delta(completed.latest, &completed.delta);
+            Some(PendingSaveRequest {
+                generation,
+                target: completed.target.clone(),
+                reviewed_baseline: None,
+                prefs: merged,
+                cli_overrides: completed.delta.cli_overrides,
+                success_notice: completed.delta.success_notice.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(req) = req {
+            enqueue_or_coalesce_save(&mut q, req);
             self.shared.cv.notify_all();
         }
     }
@@ -330,19 +472,7 @@ impl GuiPrefsWorker {
                 if q.halted_for_error && q.executing != Some(WorkerOpKind::Save) {
                     return;
                 }
-                match &mut q.next_task {
-                    Some(WorkerTask::Reload { .. }) => {}
-                    Some(WorkerTask::Save(prev)) => {
-                        prev.prefs = req.prefs;
-                        prev.cli_overrides = req.cli_overrides;
-                        if req.success_notice.is_some() {
-                            prev.success_notice = req.success_notice;
-                        }
-                    }
-                    _ => {
-                        q.next_task = Some(WorkerTask::Save(req));
-                    }
-                }
+                enqueue_or_coalesce_save(&mut q, req);
             }
             self.shared.cv.notify_all();
         }
@@ -356,17 +486,29 @@ impl GuiPrefsWorker {
     }
 
     pub(crate) fn has_pending_save(&self) -> bool {
-        self.shared.state.lock().is_ok_and(|q| q.has_pending_save())
+        self.shared
+            .state
+            .lock()
+            .is_ok_and(|q| q.has_pending_persistence())
     }
 
     pub(crate) fn is_busy(&self) -> bool {
         self.shared.state.lock().is_ok_and(|q| q.is_busy())
     }
 
-    /// Blocks on the worker's `Condvar` until no preferences save is executing or queued,
-    /// up to `timeout` (zero GPUI foreground executor dependency).
-    pub(crate) fn flush_blocking(&self, timeout: Duration) -> bool {
-        self.wait_cond(timeout, |q| !q.has_pending_save())
+    /// Blocks on the worker's `Condvar` until no preferences save or dirty reload-merge is
+    /// executing or queued, up to `timeout` (zero GPUI foreground executor dependency), and
+    /// reports any unresolved conflict, failure, or timeout.
+    pub(crate) fn flush_blocking(&self, timeout: Duration) -> GuiPrefsFlushOutcome {
+        if !self.wait_cond(timeout, |q| !q.has_pending_persistence()) {
+            return GuiPrefsFlushOutcome::TimedOut;
+        }
+        self.shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|q| q.unresolved_save_outcome.clone())
+            .unwrap_or(GuiPrefsFlushOutcome::Clean)
     }
 
     /// Blocks until the worker has no executing or queued task of any kind, up to `timeout`.
@@ -496,6 +638,9 @@ fn execute_poll(
                     } else {
                         q.known_baseline = Some(latest);
                         q.halted_for_error = true;
+                        q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Conflict(
+                            String::from("preferences.json changed in another client"),
+                        ));
                         drop_queued_non_matching_saves(&mut q, Some(latest));
                         events.push(GuiPrefsEvent::Conflict { generation, latest })
                     }
@@ -513,6 +658,7 @@ fn execute_poll(
                 if save_queued {
                     q.known_baseline = None;
                     q.halted_for_error = true;
+                    q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err.clone()));
                     drop_queued_saves(&mut q);
                     events.push(GuiPrefsEvent::ReadError {
                         generation,
@@ -552,13 +698,50 @@ fn execute_reload(
             shared.cv.notify_all();
             return;
         }
-        if let Ok(latest) = &result {
-            q.known_baseline = Some(*latest);
-            q.halted_for_error = false;
-        } else {
-            q.known_baseline = None;
-            q.halted_for_error = true;
-            drop_queued_saves(&mut q);
+        let matching_delta = q
+            .pending_reload_delta
+            .take()
+            .filter(|delta| delta.reload_id == reload_id && delta.dirty_mask.any());
+        match &result {
+            Ok(latest) => {
+                q.known_baseline = Some(*latest);
+                q.halted_for_error = false;
+                if let Some(delta) = matching_delta {
+                    let merged = merge_reload_delta(*latest, &delta);
+                    let req = PendingSaveRequest {
+                        generation,
+                        target: target.clone(),
+                        reviewed_baseline: None,
+                        prefs: merged,
+                        cli_overrides: delta.cli_overrides,
+                        success_notice: delta.success_notice.clone(),
+                    };
+                    q.last_completed_reload = Some(CompletedReload {
+                        reload_id,
+                        target: target.clone(),
+                        latest: *latest,
+                        delta,
+                    });
+                    enqueue_or_coalesce_save(&mut q, req);
+                } else {
+                    q.unresolved_save_outcome = None;
+                    q.last_completed_reload = Some(CompletedReload {
+                        reload_id,
+                        target: target.clone(),
+                        latest: *latest,
+                        delta: PendingReloadDelta::empty(reload_id),
+                    });
+                }
+            }
+            Err(err) => {
+                q.known_baseline = None;
+                q.halted_for_error = true;
+                q.last_completed_reload = None;
+                if matching_delta.is_some() {
+                    q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(err.clone()));
+                }
+                drop_queued_saves(&mut q);
+            }
         }
         let waker = events.push(GuiPrefsEvent::Reloaded {
             generation,
@@ -573,47 +756,54 @@ fn execute_reload(
     }
 }
 
-fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingSaveRequest) {
-    let expected = {
-        let Ok(mut q) = shared.state.lock() else {
-            return;
-        };
-        if q.generation != req.generation {
-            q.executing = None;
-            shared.cv.notify_all();
-            return;
-        }
-        if let Some(reviewed) = req.reviewed_baseline {
-            if q.known_baseline != Some(reviewed) {
-                q.executing = None;
-                shared.cv.notify_all();
-                return;
-            }
-        } else if q.halted_for_error {
-            q.executing = None;
-            shared.cv.notify_all();
-            return;
-        }
-        let Some(expected) = req.reviewed_baseline.or(q.known_baseline) else {
-            q.halted_for_error = true;
-            q.executing = None;
-            drop_queued_saves(&mut q);
-            let waker = events.push(GuiPrefsEvent::ReadError {
-                generation: req.generation,
-                message: String::from(
-                    "Preferences file is unreadable. Repair or move it aside, then Reload.",
-                ),
-            });
-            shared.cv.notify_all();
-            drop(q);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-            return;
-        };
-        q.save_entered = true;
+fn prepare_save_expected(
+    shared: &GuiPrefsShared,
+    events: &PrefsEventQueue,
+    req: &PendingSaveRequest,
+) -> Option<ClientPreferences> {
+    let mut q = shared.state.lock().ok()?;
+    if q.generation != req.generation {
+        q.executing = None;
         shared.cv.notify_all();
-        expected
+        return None;
+    }
+    if let Some(reviewed) = req.reviewed_baseline {
+        if q.known_baseline != Some(reviewed) {
+            q.executing = None;
+            shared.cv.notify_all();
+            return None;
+        }
+    } else if q.halted_for_error {
+        q.executing = None;
+        shared.cv.notify_all();
+        return None;
+    }
+    let Some(expected) = req.reviewed_baseline.or(q.known_baseline) else {
+        let message =
+            String::from("Preferences file is unreadable. Repair or move it aside, then Reload.");
+        q.halted_for_error = true;
+        q.executing = None;
+        q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(message.clone()));
+        drop_queued_saves(&mut q);
+        let waker = events.push(GuiPrefsEvent::ReadError {
+            generation: req.generation,
+            message,
+        });
+        shared.cv.notify_all();
+        drop(q);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        return None;
+    };
+    q.save_entered = true;
+    shared.cv.notify_all();
+    Some(expected)
+}
+
+fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingSaveRequest) {
+    let Some(expected) = prepare_save_expected(shared, events, &req) else {
+        return;
     };
 
     let updated = req
@@ -635,6 +825,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
             SaveAttemptOutcome::Saved(saved) => {
                 q.known_baseline = Some(saved);
                 q.halted_for_error = false;
+                q.unresolved_save_outcome = None;
                 events.push(GuiPrefsEvent::Saved {
                     generation: req.generation,
                     saved,
@@ -644,6 +835,9 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
             SaveAttemptOutcome::Conflict(latest) => {
                 q.known_baseline = Some(latest);
                 q.halted_for_error = true;
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Conflict(String::from(
+                    "preferences.json changed in another client",
+                )));
                 // Always discard any queued Save (including duplicate explicit overwrites) so an
                 // unreviewed competing update on disk can never be silently overwritten.
                 drop_queued_saves(&mut q);
@@ -655,6 +849,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
             SaveAttemptOutcome::ReadError(message) => {
                 q.known_baseline = None;
                 q.halted_for_error = true;
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(message.clone()));
                 drop_queued_saves(&mut q);
                 events.push(GuiPrefsEvent::ReadError {
                     generation: req.generation,
@@ -663,6 +858,7 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
             }
             SaveAttemptOutcome::WriteFailed(message) => {
                 q.halted_for_error = true;
+                q.unresolved_save_outcome = Some(GuiPrefsFlushOutcome::Failed(message.clone()));
                 drop_queued_saves(&mut q);
                 events.push(GuiPrefsEvent::WriteFailed {
                     generation: req.generation,
@@ -676,6 +872,28 @@ fn execute_save(shared: &GuiPrefsShared, events: &PrefsEventQueue, req: PendingS
     if let Some(waker) = waker {
         waker.wake();
     }
+}
+
+fn enqueue_or_coalesce_save(q: &mut WorkerQueue, req: PendingSaveRequest) {
+    match &mut q.next_task {
+        Some(WorkerTask::Reload { .. }) => {}
+        Some(WorkerTask::Save(prev)) => {
+            prev.prefs = req.prefs;
+            prev.cli_overrides = req.cli_overrides;
+            // Always replace notice unconditionally so a follow-up edit clears a queued reset notice.
+            prev.success_notice = req.success_notice;
+        }
+        _ => {
+            q.next_task = Some(WorkerTask::Save(req));
+        }
+    }
+}
+
+fn merge_reload_delta(latest: ClientPreferences, delta: &PendingReloadDelta) -> Personalization {
+    let base = delta
+        .cli_overrides
+        .preserve_over_external(Personalization::from(latest), delta.prefs);
+    delta.dirty_mask.merge_dirty(base, delta.prefs)
 }
 
 fn drop_queued_saves(q: &mut WorkerQueue) {
@@ -711,5 +929,93 @@ fn perform_atomic_save(
         Err(err) => SaveAttemptOutcome::WriteFailed(format!(
             "Couldn't save preferences: {err}. Changes apply only to this session."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::personalize::{AppearanceChoice, MotionStyle};
+    use barod::preferences::save_client_preferences_at;
+
+    #[test]
+    fn coalescing_follow_up_edit_clears_stale_reset_notice() -> io::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-prefs-coalesce-notice-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let initial = ClientPreferences::default();
+        save_client_preferences_at(&path, None, &initial, &initial)?;
+        let target = ClientPreferencesTarget::canonical(path.clone(), None);
+
+        let (worker, events) = GuiPrefsWorker::spawn(1, Some(initial))?;
+
+        // Hold writer lock so Save 1 blocks while Reset + ordinary edit coalesce in next_task.
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+
+        let mut prefs1 = Personalization::from(initial);
+        prefs1.motion = MotionStyle::Off;
+        worker.submit_save(PendingSaveRequest {
+            generation: 1,
+            target: target.clone(),
+            reviewed_baseline: None,
+            prefs: prefs1,
+            cli_overrides: CliPreferenceOverrides::default(),
+            success_notice: None,
+        });
+        assert!(worker.wait_until_save_entered(Duration::from_secs(2)));
+
+        // Queue Reset with confirmation notice, then follow-up edit with None notice.
+        worker.submit_save(PendingSaveRequest {
+            generation: 1,
+            target: target.clone(),
+            reviewed_baseline: None,
+            prefs: Personalization::default(),
+            cli_overrides: CliPreferenceOverrides::default(),
+            success_notice: Some(String::from("Reset defaults.")),
+        });
+        let prefs2 = Personalization {
+            appearance: AppearanceChoice::Light,
+            ..Personalization::default()
+        };
+        worker.submit_save(PendingSaveRequest {
+            generation: 1,
+            target,
+            reviewed_baseline: None,
+            prefs: prefs2,
+            cli_overrides: CliPreferenceOverrides::default(),
+            success_notice: None,
+        });
+
+        drop(lock_file);
+        assert_eq!(
+            worker.flush_blocking(Duration::from_secs(2)),
+            GuiPrefsFlushOutcome::Clean
+        );
+        assert!(worker.wait_idle_blocking(Duration::from_secs(2)));
+
+        let mut notices = Vec::new();
+        while let Some(ev) = events.try_pop() {
+            if let GuiPrefsEvent::Saved { success_notice, .. } = ev {
+                notices.push(success_notice);
+            }
+        }
+        assert_eq!(
+            notices,
+            vec![None, None],
+            "follow-up edit coalesced over queued reset must clear stale reset confirmation notice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
