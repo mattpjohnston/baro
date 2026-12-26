@@ -464,7 +464,7 @@ mod cli_flow_unix {
     // REASON(2026-12-25): Black-box CLI regression test verifies placeholder localhost relays are omitted on open and status.
     #[allow(clippy::disallowed_types)]
     fn cli_omits_placeholder_localhost_relay_on_open_and_status() {
-        let dir = temp_dir("cli-placeholder-relay").expect("mkdir");
+        let dir = temp_dir("cli-relay").expect("mkdir");
         let sock_path = dir.join("fake-helper.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind uds");
         listener.set_nonblocking(true).expect("nonblock");

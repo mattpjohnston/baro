@@ -378,7 +378,7 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_DRIVER: &str = r#"
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+import atexit, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 mode = sys.argv[2]
@@ -395,6 +395,7 @@ else:
     cmd = [baro_bin, "--demo-multi-host"]
 
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+atexit.register(proc.kill)
 os.close(slave)
 
 buf = bytearray()

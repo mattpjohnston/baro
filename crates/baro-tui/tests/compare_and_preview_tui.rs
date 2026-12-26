@@ -699,7 +699,7 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_COMPARE_PREVIEW_DRIVER: &str = r#"
-import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+import atexit, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 master, slave = pty.openpty()
@@ -708,6 +708,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
 initial = termios.tcgetattr(slave)
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+atexit.register(proc.kill)
 
 buf = bytearray()
 def drain(duration):

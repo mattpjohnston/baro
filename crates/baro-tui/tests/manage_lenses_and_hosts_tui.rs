@@ -744,7 +744,7 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_MANAGE_DRIVER: &str = r#"
-import fcntl, json, os, pty, re, select, struct, subprocess, sys, termios, time
+import atexit, fcntl, json, os, pty, re, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 tcp_addr = sys.argv[2]
@@ -756,6 +756,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
 
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+atexit.register(proc.kill)
 os.close(slave)
 
 buf = bytearray()
@@ -997,7 +998,7 @@ fn pty_58_col_lens_and_host_management_probe_and_live_refresh()
 
 #[cfg(unix)]
 const PTY_MULTI_HOST_PREFS_DRIVER: &str = r#"
-import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+import atexit, codecs, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 master, slave = pty.openpty()
@@ -1005,9 +1006,39 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
 
 cmd = [baro_bin, "--demo-multi-host", "-S", "mac-studio"]
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+atexit.register(proc.kill)
 os.close(slave)
 
-buf = bytearray()
+# The app redraws only changed cells, so words can arrive in pieces. Keep a real 58x20 screen
+# and match against that instead of the raw output.
+ROWS, COLS = 20, 58
+grid = [[" "] * COLS for _ in range(ROWS)]
+row = col = 0
+pending = ""
+decoder = codecs.getincrementaldecoder("utf-8")("replace")
+TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
+
+def feed(chunk):
+    global row, col, pending
+    text, pending = pending + decoder.decode(chunk), ""
+    for token in TOKEN.finditer(text):
+        args, command, char = token.groups()
+        if command == "H":
+            r, c = (args or "1;1").split(";")
+            row, col = int(r) - 1, int(c) - 1
+        elif command == "J":
+            for line in grid:
+                line[:] = " " * COLS
+        elif char is not None:
+            if row < ROWS and col < COLS and char.isprintable():
+                grid[row][col] = char
+                col += 1
+        elif command is None and token.end() == len(text):
+            pending = token.group()
+
+def screen():
+    return "\n".join("".join(line) for line in grid)
+
 def drain(duration):
     end = time.monotonic() + duration
     while time.monotonic() < end:
@@ -1017,38 +1048,45 @@ def drain(duration):
                 chunk = os.read(master, 4096)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                feed(chunk)
             except OSError:
                 break
 
-def send(data, pause=0.2):
-    os.write(master, data)
-    drain(pause)
+def wait_for(text, shown=True):
+    deadline = time.monotonic() + 20
+    while (text in screen()) != shown:
+        if time.monotonic() > deadline:
+            sys.exit(f"timed out waiting for {text!r} shown={shown}:\n{screen()}")
+        drain(0.05)
 
-deadline = time.monotonic() + 6
-while b"mac-studio" not in buf and time.monotonic() < deadline:
-    drain(0.1)
+# The app ignores keys while it loads or saves, and Esc merges with a key sent right after it,
+# so each step waits for the screen the last key leads to.
+def send(data, text, shown=True):
+    os.write(master, data)
+    wait_for(text, shown)
+
+wait_for("mac-studio")
 
 # 1. Open Lens Manager and prefer Compute (row 3) for `mac-studio`.
-send(b"v", 0.25)
-send(b"m", 0.25)
-send(b"jjj", 0.15)
-send(b"p", 0.35)
-send(b"\x1b", 0.2)
+send(b"v", "[m]Manage")
+send(b"m", "host: mac-studio")
+print(screen())
+send(b"jjj", "▸   4 Compute")
+send(b"p", "Compute #2 [pref]")
+send(b"\x1b", "Manage lenses", shown=False)
 
 # 2. Open Host Manager, add a host, close, verify active host stayed mac-studio, then quit.
-send(b"h", 0.25)
-send(b"m", 0.3)
-send(b"a", 0.2)
-send(b"gpu-rack\t\ttcp://10.20.30.40:47621\r", 0.35)
-send(b"\x1b", 0.25)
-send(b"q", 0.25)
+os.write(master, b"h")
+send(b"m", "No saved hosts")
+print(screen())
+send(b"a", "Add host")
+send(b"gpu-rack\t\ttcp://10.20.30.40:47621\r", "Added host 'gpu-rack'.")
+send(b"\x1b", "Hosts registry", shown=False)
+os.write(master, b"q")
+drain(0.25)
 
-rc = proc.wait(timeout=5)
+rc = proc.wait(timeout=20)
 os.close(master)
-cleaned = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
-cleaned = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", cleaned)
-sys.stdout.buffer.write(cleaned)
 sys.exit(rc)
 "#;
 
