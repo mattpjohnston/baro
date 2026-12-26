@@ -48,19 +48,25 @@ impl GuiState {
 
     pub fn dismiss_panel(&mut self) {
         if let Some(Panel::Lenses { original, undo }) = self.panel.take() {
-            self.set_lens(original);
+            self.lens = original;
             self.undo_lens = undo;
+            let scrubbed = self.is_scrubbed();
+            self.recompute_workloads(scrubbed);
         }
     }
 
     pub fn keep_preview(&mut self) {
-        if let Some(Panel::Lenses { original, undo }) = self.panel {
+        if let Some(Panel::Lenses { original, undo }) = self.panel.take() {
             self.undo_lens = if original == self.lens {
                 undo
             } else {
                 Some(original)
             };
-            self.panel = None;
+            if self.lens != original {
+                self.commit_live_lens(self.lens);
+            }
+            let scrubbed = self.is_scrubbed();
+            self.recompute_workloads(scrubbed);
         }
     }
 

@@ -574,9 +574,7 @@ fn lens_switcher_live_previews_custom_layout_with_instant_undo_cancel_and_no_cli
     );
     assert_eq!(state.lens, 0);
     assert!(state.is_previewing_lens());
-    let expected_auto = state
-        .lenses
-        .auto_reason(state.active_snapshot().expect("active snap"));
+    let expected_auto = state.lenses.auto_reason_live(&state.history);
     let auto_preview = render_to_string(&state, 110, 32);
     assert_no_box_corners(&auto_preview);
     assert!(!auto_preview.contains("baro lenses"), "{auto_preview}");

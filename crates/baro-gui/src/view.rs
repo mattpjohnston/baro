@@ -3,6 +3,7 @@ mod investigation;
 mod management;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,8 @@ use baro_core::presentation::{history_span, network_rate, power_label, short_dir
 use baro_core::profiles::Metric;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
-    AttentionBucket, GpuMetrics, HealthState, HostId, SystemSnapshot, format_rate, format_uptime,
+    AttentionBucket, GpuMetrics, HealthState, HostId, SystemSnapshot, format_event_count,
+    format_rate, format_uptime,
 };
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
 use barod::client::MultiHostManager;
@@ -319,6 +321,7 @@ pub struct BaroGuiView {
     focus_handle: FocusHandle,
     return_focus: Option<gpui::WeakFocusHandle>,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    workspace_scrolls: HashMap<usize, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
     hud_lifecycle: HudOverlayLifecycle,
@@ -398,28 +401,7 @@ impl BaroGuiView {
         })
         .detach();
 
-        let poll_task = if matches!(source, TelemetrySource::OfflineReport) {
-            cx.spawn(async move |_, _| {})
-        } else {
-            let initial_delay = Self::initial_poll_delay(&source, &state, window);
-            cx.spawn(async move |this, cx| {
-                let mut next_delay = initial_delay;
-                loop {
-                    cx.background_executor().timer(next_delay).await;
-                    let next = this.update(cx, |view, cx| {
-                        view.refresh_lenses(cx);
-                        if view.poll_sources() {
-                            cx.notify();
-                        }
-                        view.next_poll_delay()
-                    });
-                    match next {
-                        Ok(delay) => next_delay = delay,
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
+        let poll_task = Self::spawn_poll_task(&source, &state, window, cx);
 
         let init_backend = settings_backend_for(&source);
         let init_display = crate::overlay_sys::DisplayPreferences::default();
@@ -441,6 +423,7 @@ impl BaroGuiView {
             focus_handle,
             return_focus: None,
             ribbon_bounds: Rc::new(Cell::new(None)),
+            workspace_scrolls: HashMap::new(),
             palette_scroll: ScrollHandle::new(),
             report_scroll: ScrollHandle::new(),
             hud_lifecycle: HudOverlayLifecycle::Closed,
@@ -461,6 +444,35 @@ impl BaroGuiView {
         };
         view.attach_main_window(window, cx);
         view
+    }
+
+    fn spawn_poll_task(
+        source: &TelemetrySource,
+        state: &GuiState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if matches!(source, TelemetrySource::OfflineReport) {
+            return cx.spawn(async move |_, _| {});
+        }
+        let initial_delay = Self::initial_poll_delay(source, state, window);
+        cx.spawn(async move |this, cx| {
+            let mut next_delay = initial_delay;
+            loop {
+                cx.background_executor().timer(next_delay).await;
+                let next = this.update(cx, |view, cx| {
+                    view.refresh_lenses(cx);
+                    if view.poll_sources() {
+                        cx.notify();
+                    }
+                    view.next_poll_delay()
+                });
+                match next {
+                    Ok(delay) => next_delay = delay,
+                    Err(_) => break,
+                }
+            }
+        })
     }
 
     fn initial_poll_delay(source: &TelemetrySource, state: &GuiState, window: &Window) -> Duration {
@@ -1546,6 +1558,15 @@ impl BaroGuiView {
 }
 
 impl BaroGuiView {
+    /// Active host's workspace scroll handle, preserved across refreshes and host switches.
+    #[must_use]
+    pub fn active_workspace_scroll_handle(&mut self) -> ScrollHandle {
+        self.workspace_scrolls
+            .entry(self.state.active_host_index())
+            .or_default()
+            .clone()
+    }
+
     fn render_workspace_shell(
         &mut self,
         pal: &GuiPalette,
@@ -1570,6 +1591,7 @@ impl BaroGuiView {
             .inspector_width_px
             .min((viewport_w - 24.0).max(220.0));
 
+        let workspace_scroll = self.active_workspace_scroll_handle();
         let view = self.state.active_view();
         self.motion.advance(
             &self.prefs_ui,
@@ -1589,12 +1611,19 @@ impl BaroGuiView {
                 .opacity(rail_amount.clamp(0.0, 1.0))
                 .child(self.render_left_rail(&view, &peers, pal, style, cx))
         });
-        let workspace = self.render_workspace(&view, pal, style, cx);
         let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
         let inspector_overlay = available < sidebar_w + inspector_w;
+        let net_layout = network_row_layout(
+            viewport_w - sidebar_w,
+            self.state.inspector_open && !inspector_overlay,
+            inspector_w,
+            window.rem_size() / px(1.0),
+            style.metrics,
+        );
+        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, net_layout, cx);
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
-            Self::render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
+            self.render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
                 .opacity(inspector_amount.clamp(0.0, 1.0))
         });
         let (inline_inspector, overlay_inspector) = if inspector_overlay {
@@ -1970,6 +1999,7 @@ impl BaroGuiView {
             );
 
         div()
+            .debug_selector(|| String::from("baro-toolbar"))
             .h(px(chrome.toolbar_height_px))
             .overflow_hidden()
             .bg(pal.bg_rail_surface)
@@ -2344,15 +2374,23 @@ impl BaroGuiView {
                     .child(div().text_xs().truncate().child(label.to_string())),
             )
             .when(auto_target, |el| {
-                el.child(div().text_xs().text_color(pal.accent_text).child("Active"))
+                el.child(
+                    div()
+                        .debug_selector(move || format!("baro-rail-lens-active-{idx}"))
+                        .text_xs()
+                        .text_color(pal.accent_text)
+                        .child("Active"),
+                )
             })
     }
 
     fn render_workspace(
         &self,
         view: &ActiveGuiView<'_>,
+        workspace_scroll: &ScrollHandle,
         pal: &GuiPalette,
         style: UiFrameStyle,
+        network_layout: NetworkRowLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let pad_x = px(style.metrics.section_pad_x);
@@ -2360,6 +2398,7 @@ impl BaroGuiView {
 
         let mut col = div()
             .id("workspace-scroll")
+            .track_scroll(workspace_scroll)
             .flex_1()
             .flex()
             .flex_col()
@@ -2433,6 +2472,7 @@ impl BaroGuiView {
                     pal,
                     style.metrics,
                     self.state.is_scrubbed() || self.state.waiting_for_reading(),
+                    network_layout,
                 ))
                 .child(self.render_workloads_section(view, ev, pal, style, cx));
         } else if !expired {
@@ -2485,6 +2525,7 @@ impl BaroGuiView {
         );
 
         div()
+            .debug_selector(|| String::from("baro-host-header"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -2706,6 +2747,7 @@ impl BaroGuiView {
         }
 
         div()
+            .debug_selector(|| String::from("baro-ribbon-section"))
             .px(pad_x)
             .py(pad_y)
             .border_b_1()
@@ -2818,8 +2860,9 @@ impl BaroGuiView {
                     .when(is_primary, |el| {
                         el.debug_selector(|| String::from("baro-ribbon-label"))
                     })
-                    .w(rems(4.25))
+                    .w(rems(4.75))
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(pal.text_secondary)
@@ -3105,6 +3148,7 @@ impl BaroGuiView {
         }
 
         div()
+            .debug_selector(|| String::from("baro-workloads-header"))
             .px(pad_x)
             .pb_2()
             .border_b_1()
@@ -3258,7 +3302,29 @@ impl BaroGuiView {
             )
     }
 
+    /// Returns the exact explanation rendered when the selected workload cannot be inspected.
+    #[must_use]
+    pub fn unavailable_inspector_message(&self, view: &ActiveGuiView<'_>) -> &'static str {
+        let Some(id) = self.state.selected_workload_id.as_deref() else {
+            return "Selected workload unavailable at this sample.";
+        };
+        if let Some(snap) = view.snapshot {
+            if baro_core::workloads::contains_workload_id(&snap.processes, id) {
+                return "Selected workload is hidden or regrouped by the current lens.";
+            }
+            if baro_core::comparison::partial_processes(snap) {
+                return if snap.compacted_omitted_procs > 0 {
+                    "Selected workload is not retained in this compacted sample."
+                } else {
+                    "Selected workload is not retained in this partial sample."
+                };
+            }
+        }
+        "Selected workload unavailable at this sample."
+    }
+
     fn render_inspector(
+        &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         width_px: f32,
@@ -3297,11 +3363,16 @@ impl BaroGuiView {
             .border_color(pal.border_hairline)
             .p_3();
         let Some(selected) = view.selected_workload else {
+            let unavailable_msg = self.unavailable_inspector_message(view);
             return container
                 .gap_3()
                 .text_sm()
                 .text_color(pal.text_secondary)
-                .child("Selected workload unavailable at this sample.")
+                .child(
+                    div()
+                        .debug_selector(|| String::from("baro-inspector-unavailable"))
+                        .child(unavailable_msg),
+                )
                 .child(toolbar_btn(
                     "close-inspector-btn",
                     "Close",
@@ -3700,12 +3771,132 @@ pub struct SubsystemRowView {
     pub context: String,
 }
 
+const SUBSYS_GAUGE_PX: f32 = 136.0;
+const NET_RX_TX_REMS: f32 = 5.5;
+const NET_DROPS_REMS: f32 = 6.25;
+const NET_ERRORS_REMS: f32 = 6.75;
+const NET_COMPACT_EVENT_REMS: f32 = 3.75;
+const NET_TIGHT_EVENT_REMS: f32 = 2.75;
+const NET_GAP_REMS: f32 = 0.5;
+const NET_ALL_FOUR_REMS: f32 =
+    NET_RX_TX_REMS * 2.0 + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 3.0;
+const NET_RX_EVENTS_REMS: f32 =
+    NET_RX_TX_REMS + NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS * 2.0;
+const NET_EVENTS_ONLY_REMS: f32 = NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REMS;
+const NET_COMPACT_EVENTS_REMS: f32 = NET_COMPACT_EVENT_REMS * 2.0 + NET_GAP_REMS;
+const NET_TIGHT_EVENTS_REMS: f32 = NET_TIGHT_EVENT_REMS * 2.0 + NET_GAP_REMS;
+const NET_HEADER_PAIR_REMS: f32 = 4.75 + 0.75 + 4.5;
+
+#[derive(Clone, Copy)]
+struct NetworkRowLayout {
+    gauge_px: f32,
+    context_budget_rems: f32,
+    wrap_context_to_second_line: bool,
+    stack_context_slots: bool,
+}
+
+fn network_row_layout(
+    base_workspace_w: f32,
+    inline_inspector_open: bool,
+    inspector_w: f32,
+    rem_px: f32,
+    metrics: DensityMetrics,
+) -> NetworkRowLayout {
+    let rem = rem_px.max(1.0);
+    let workspace_w = (base_workspace_w
+        - if inline_inspector_open {
+            inspector_w
+        } else {
+            0.0
+        })
+    .max(0.0);
+    // Exact rendered prefix before context (excluding the blank network gauge spacer):
+    // - literal px: section horizontal padding (`2 * section_pad_x`)
+    // - rem-scaled: label (`4.75rem`) + 3 row gaps (`2.25rem`) + `fixed_mono_cell(..., 72.0)` (`4.5rem`) = `11.5rem`
+    let base_prefix_px = 2.0 * metrics.section_pad_x + 11.5 * rem;
+    let remaining_with_gauge = (workspace_w - base_prefix_px - SUBSYS_GAUGE_PX).max(0.0);
+    let min_tight_px = NET_TIGHT_EVENTS_REMS * rem;
+    // Keep the network reading aligned with sibling rows whenever `>= 6.0rem` remain for
+    // `2.75rem` `{count}d`/`{count}e` slots; reclaim unused blank gauge width below `6.0rem`
+    // (with a 2px safety margin against float rounding). If even reclaiming the full gauge
+    // leaves `< 6.0rem`, wrap context onto a dedicated second line (stacking vertically if line 2
+    // itself is `< 6.0rem`) so slots never shrink below `NET_TIGHT_EVENT_REMS` (`2.75rem`).
+    let gauge_px = if remaining_with_gauge >= min_tight_px {
+        SUBSYS_GAUGE_PX
+    } else {
+        (workspace_w - base_prefix_px - min_tight_px - 2.0).clamp(0.0, SUBSYS_GAUGE_PX)
+    };
+    let single_line_budget_rems = (workspace_w - base_prefix_px - gauge_px).max(0.0) / rem;
+    let wrap_context_to_second_line = single_line_budget_rems < NET_TIGHT_EVENTS_REMS;
+    let context_budget_rems = if wrap_context_to_second_line {
+        (workspace_w - 2.0 * metrics.section_pad_x).max(0.0) / rem
+    } else {
+        single_line_budget_rems
+    };
+    let stack_context_slots =
+        wrap_context_to_second_line && context_budget_rems < NET_TIGHT_EVENTS_REMS;
+    NetworkRowLayout {
+        gauge_px,
+        context_budget_rems,
+        wrap_context_to_second_line,
+        stack_context_slots,
+    }
+}
+
+fn network_context_slot(
+    field_idx: usize,
+    field: &str,
+    budget_rems: f32,
+) -> Option<(gpui::Rems, String)> {
+    match field_idx {
+        0 if budget_rems >= NET_RX_EVENTS_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
+        1 if budget_rems >= NET_ALL_FOUR_REMS => Some((rems(NET_RX_TX_REMS), field.to_owned())),
+        2 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_DROPS_REMS), field.to_owned())),
+        2 if budget_rems >= NET_COMPACT_EVENTS_REMS => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}d/s")))
+        }
+        2 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_TIGHT_EVENT_REMS), format!("{count}d")))
+        }
+        3 if budget_rems >= NET_EVENTS_ONLY_REMS => Some((rems(NET_ERRORS_REMS), field.to_owned())),
+        3 if budget_rems >= NET_COMPACT_EVENTS_REMS => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_COMPACT_EVENT_REMS), format!("{count}e/s")))
+        }
+        3 => {
+            let count = field.split_whitespace().next().unwrap_or("0");
+            Some((rems(NET_TIGHT_EVENT_REMS), format!("{count}e")))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the rendered `(slot_index, text)` pairs for a network subsystem row at `budget_rems`.
+#[must_use]
+pub fn network_context_slots_for_budget(
+    row: &SubsystemRowView,
+    budget_rems: f32,
+) -> Vec<(usize, String)> {
+    row.context
+        .split("  ")
+        .filter(|field| !field.is_empty())
+        .enumerate()
+        .filter_map(|(field_idx, field)| {
+            let (_, text) = network_context_slot(field_idx, field, budget_rems)?;
+            Some((field_idx, text))
+        })
+        .collect()
+}
+
 fn render_subsystems_section(
     snap: &SystemSnapshot,
     ev: &EvaluatedView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
     scrubbed: bool,
+    network_layout: NetworkRowLayout,
 ) -> Div {
     let rows = build_subsystem_rows(snap, ev);
 
@@ -3727,25 +3918,73 @@ fn render_subsystems_section(
         ));
 
     for (idx, row) in rows.into_iter().enumerate() {
-        let fill_color = if row.state == HealthState::Healthy {
-            pal.accent
-        } else {
-            pal.status_color(row.state)
-        };
-        let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
-        let track_empty = pal.track_empty;
+        container = container.child(render_subsystem_row(idx, row, pal, metrics, network_layout));
+    }
 
-        container = container.child(
+    container
+}
+
+fn render_subsystem_context_fields(row: &SubsystemRowView, context_budget_rems: f32) -> Vec<Div> {
+    let is_network = row.metric == Metric::Network;
+    row.context
+        .split("  ")
+        .filter(|field| !field.is_empty())
+        .enumerate()
+        .filter_map(|(field_idx, field)| {
+            if is_network {
+                let (slot_w, text) = network_context_slot(field_idx, field, context_budget_rems)?;
+                Some(
+                    div()
+                        .w(slot_w)
+                        .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+            } else {
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(field.to_owned()),
+                )
+            }
+        })
+        .collect()
+}
+
+fn render_wrapped_network_row(
+    idx: usize,
+    row: SubsystemRowView,
+    pal: &GuiPalette,
+    metrics: DensityMetrics,
+    fill_color: Hsla,
+    network_layout: NetworkRowLayout,
+    context_children: Vec<Div>,
+) -> Stateful<Div> {
+    let stack_header = network_layout.context_budget_rems < NET_HEADER_PAIR_REMS;
+    let stack_slots = network_layout.stack_context_slots;
+    div()
+        .id(SharedString::from(format!("subsys-row-{idx}")))
+        .debug_selector(move || format!("baro-subsys-row-{idx}"))
+        .role(gpui::Role::Label)
+        .aria_value(format!("{} {}", row.label, row.primary))
+        .aria_description(row.context)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
             div()
-                .id(SharedString::from(format!("subsys-row-{idx}")))
-                .role(gpui::Role::Label)
-                .aria_value(format!("{} {}", row.label, row.primary))
-                .aria_description(row.context.clone())
-                .h(px(metrics.row_height_px))
+                .w_full()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
+                .when(stack_header, |el| el.flex_col().gap_1())
+                .when(!stack_header, |el| {
+                    el.h(px(metrics.row_height_px))
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                })
                 .child(
                     div()
                         .w(rems(4.75))
@@ -3755,62 +3994,121 @@ fn render_subsystems_section(
                         .text_color(pal.text_secondary)
                         .child(row.label),
                 )
-                .child(div().w(px(136.0)).flex_shrink_0().h(px(8.0)).when(
-                    row.metric != Metric::Network && row.primary != "--",
-                    |gauge| {
-                        gauge.child(
-                            canvas(
-                                |bounds, _, _| bounds,
-                                move |bounds, _, window, _| {
-                                    paint_bullet_bar(
-                                        bounds,
-                                        ratio,
-                                        track_empty,
-                                        fill_color,
-                                        window,
-                                    );
-                                },
-                            )
-                            .size_full(),
-                        )
-                    },
-                ))
                 .child(
                     fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
+                        .debug_selector(move || format!("baro-subsys-reading-{idx}"))
                         .font_weight(gpui::FontWeight::MEDIUM),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(if row.state == HealthState::Healthy {
-                            pal.text_secondary
-                        } else {
-                            fill_color
-                        })
-                        .min_w(px(0.0))
-                        .h(rems(1.0))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(
-                            row.context
-                                .split("  ")
-                                .filter(|field| !field.is_empty())
-                                .map(|field| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .child(field.to_owned())
-                                }),
-                        ),
                 ),
+        )
+        .child(
+            div()
+                .w_full()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(if row.state == HealthState::Healthy {
+                    pal.text_secondary
+                } else {
+                    fill_color
+                })
+                .flex()
+                .when(stack_slots, |el| el.flex_col().gap_1())
+                .when(!stack_slots, |el| {
+                    el.h(rems(1.0)).overflow_hidden().flex_row().gap_2()
+                })
+                .children(context_children),
+        )
+}
+
+fn render_subsystem_row(
+    idx: usize,
+    row: SubsystemRowView,
+    pal: &GuiPalette,
+    metrics: DensityMetrics,
+    network_layout: NetworkRowLayout,
+) -> Stateful<Div> {
+    let fill_color = if row.state == HealthState::Healthy {
+        pal.accent
+    } else {
+        pal.status_color(row.state)
+    };
+    let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
+    let track_empty = pal.track_empty;
+    let context_children =
+        render_subsystem_context_fields(&row, network_layout.context_budget_rems);
+    if row.metric == Metric::Network && network_layout.wrap_context_to_second_line {
+        return render_wrapped_network_row(
+            idx,
+            row,
+            pal,
+            metrics,
+            fill_color,
+            network_layout,
+            context_children,
         );
     }
+    let gauge_px = if row.metric == Metric::Network {
+        network_layout.gauge_px
+    } else {
+        SUBSYS_GAUGE_PX
+    };
 
-    container
+    div()
+        .id(SharedString::from(format!("subsys-row-{idx}")))
+        .debug_selector(move || format!("baro-subsys-row-{idx}"))
+        .role(gpui::Role::Label)
+        .aria_value(format!("{} {}", row.label, row.primary))
+        .aria_description(row.context.clone())
+        .h(px(metrics.row_height_px))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .w(rems(4.75))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(pal.text_secondary)
+                .child(row.label),
+        )
+        .child(div().w(px(gauge_px)).flex_shrink_0().h(px(8.0)).when(
+            row.metric != Metric::Network && row.primary != "--",
+            |gauge| {
+                gauge.child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            paint_bullet_bar(bounds, ratio, track_empty, fill_color, window);
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        ))
+        .child(
+            fixed_mono_cell(&row.primary, 72.0, pal.text_primary)
+                .debug_selector(move || format!("baro-subsys-reading-{idx}"))
+                .font_weight(gpui::FontWeight::MEDIUM),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(if row.state == HealthState::Healthy {
+                    pal.text_secondary
+                } else {
+                    fill_color
+                })
+                .min_w(px(0.0))
+                .h(rems(1.0))
+                .overflow_hidden()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(context_children),
+        )
 }
 
 /// Builds subsystem utilization bar view models for one snapshot.
@@ -3877,9 +4175,8 @@ pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Su
             context: String::from("Telemetry unavailable"),
         });
     }
-    for (idx, gpu) in snap.gpus.iter().enumerate() {
+    for gpu in &snap.gpus {
         rows.push(build_gpu_subsystem_row(
-            idx,
             snap.gpus.len(),
             gpu,
             evaluate_gpu_health(snap, gpu),
@@ -3927,33 +4224,32 @@ fn build_cpu_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> Subsyst
 }
 
 fn build_network_subsystem_row(snap: &SystemSnapshot, state: HealthState) -> SubsystemRowView {
+    let rx = format_rate(snap.network.recv_bytes_per_sec);
+    let tx = format_rate(snap.network.send_bytes_per_sec);
+    let drops = format_event_count(snap.network.drops_per_sec);
+    let errs = format_event_count(snap.network.errs_per_sec);
+    let context = format!("Rx {rx}  Tx {tx}  {drops} drops/s  {errs} errors/s");
     SubsystemRowView {
         metric: Metric::Network,
         label: String::from("Network"),
         primary: format_rate(network_rate(snap)),
         pct: 0.0,
         state,
-        context: format!(
-            "Rx {}  Tx {}  {} drops/s  {} errors/s",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drops_per_sec,
-            snap.network.errs_per_sec,
-        ),
+        context,
     }
 }
 
 fn build_gpu_subsystem_row(
-    idx: usize,
     gpu_count: usize,
     gpu: &GpuMetrics,
     gpu_state: HealthState,
 ) -> SubsystemRowView {
     let label = if gpu_count > 1 {
-        format!("GPU {idx}")
+        format!("GPU {}", gpu.index)
     } else {
         String::from("GPU")
     };
+    let throttle = if gpu.throttled { "Throttling  " } else { "" };
     let watts = gpu
         .power_w
         .map_or_else(String::new, |w| format!("{:.0}W  ", w.value()));
@@ -3968,7 +4264,7 @@ fn build_gpu_subsystem_row(
         pct: gpu.busy_pct.value(),
         state: gpu_state,
         context: format!(
-            "{}  VRAM {}/{}  {watts}{temp}",
+            "{throttle}{}  VRAM {}/{}  {watts}{temp}",
             gpu.name,
             gpu.vram_used.format_compact(),
             gpu.vram_total.format_compact(),
@@ -4074,7 +4370,7 @@ pub(crate) fn paint_ribbon_series(
     window: &mut Window,
 ) {
     let last_idx = samples.len().saturating_sub(1) as f32;
-    let mut active_color: Option<Hsla> = None;
+    let mut active_stroke: Option<(Hsla, bool)> = None;
     let mut builder: Option<PathBuilder> = None;
 
     for (idx, sample) in samples.iter().enumerate() {
@@ -4104,7 +4400,7 @@ pub(crate) fn paint_ribbon_series(
             continue;
         };
         let (Some(a_norm), Some(b_norm)) = (a.norm, b.norm) else {
-            flush_ribbon_path(window, builder.take(), active_color.take());
+            flush_ribbon_path(window, builder.take(), active_stroke.take().map(|(c, _)| c));
             continue;
         };
         let x1 = bounds.origin.x + px((idx as f32 / last_idx) * w);
@@ -4118,22 +4414,25 @@ pub(crate) fn paint_ribbon_series(
         } else {
             pal.status_color(seg_state)
         };
+        let emphasized = seg_state >= HealthState::Pressured;
+        let stroke_key = (stroke_col, emphasized);
 
-        if active_color == Some(stroke_col)
+        if active_stroke == Some(stroke_key)
             && let Some(path_builder) = builder.as_mut()
         {
             path_builder.line_to(point(x2, y2));
         } else {
-            flush_ribbon_path(window, builder.take(), active_color);
-            let mut next_builder = PathBuilder::stroke(px(1.0));
+            flush_ribbon_path(window, builder.take(), active_stroke.map(|(c, _)| c));
+            let stroke_w = if emphasized { px(2.0) } else { px(1.0) };
+            let mut next_builder = PathBuilder::stroke(stroke_w);
             next_builder.move_to(point(x1, y1));
             next_builder.line_to(point(x2, y2));
-            active_color = Some(stroke_col);
+            active_stroke = Some(stroke_key);
             builder = Some(next_builder);
         }
     }
 
-    flush_ribbon_path(window, builder, active_color);
+    flush_ribbon_path(window, builder, active_stroke.map(|(c, _)| c));
 }
 
 fn paint_ribbon_dot(

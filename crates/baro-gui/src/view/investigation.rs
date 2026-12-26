@@ -114,6 +114,7 @@ impl BaroGuiView {
             row = row.child(
                 div()
                     .id(id)
+                    .debug_selector(move || format!("baro-action-{id}"))
                     .role(gpui::Role::Button)
                     .aria_label(label)
                     .tab_index(0)
@@ -134,17 +135,7 @@ impl BaroGuiView {
                     .child(label),
             );
         }
-        let auto_reason = if self.state.lenses.label(self.state.lens) == "Auto" {
-            if self.state.is_scrubbed() {
-                snapshot.map_or_else(String::new, |snap| self.state.lenses.auto_reason(snap))
-            } else {
-                self.state
-                    .lenses
-                    .auto_reason_live_with_hold(self.state.history(), self.state.active_auto_hold())
-            }
-        } else {
-            String::new()
-        };
+        let auto_reason = self.rendered_auto_reason(snapshot);
         let pin_label = pinned.map_or_else(
             || "No pinned sample".to_string(),
             |when| {
@@ -172,8 +163,79 @@ impl BaroGuiView {
                         .font_family(MONO_FONT)
                         .child(pin_label),
                 )
-                .child(div().flex_1().min_w(px(0.0)).truncate().child(auto_reason)),
+                .child(
+                    div()
+                        .debug_selector(|| String::from("baro-auto-reason"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(auto_reason),
+                ),
         )
+    }
+
+    /// Returns the exact Auto explanation string rendered in the workspace status strip.
+    #[must_use]
+    pub fn rendered_auto_reason(
+        &self,
+        snapshot: Option<&baro_core::types::SystemSnapshot>,
+    ) -> String {
+        if self.state.lenses.label(self.state.lens) == "Auto" {
+            if self.state.is_scrubbed() {
+                snapshot.map_or_else(String::new, |snap| self.state.lenses.auto_reason(snap))
+            } else {
+                self.state
+                    .lenses
+                    .auto_reason_live_with_hold(self.state.history(), self.state.active_auto_hold())
+            }
+        } else {
+            String::new()
+        }
+    }
+
+    /// Returns the exact preview subtitle rendered for lens `idx` in the lens preview picker.
+    #[must_use]
+    pub fn rendered_lens_choice_preview(&self, idx: usize) -> Option<String> {
+        let snap = self.state.active_view().snapshot;
+        self.lens_choice_preview_for(idx, snap)
+    }
+
+    fn lens_choice_preview_for(
+        &self,
+        idx: usize,
+        snapshot: Option<&baro_core::types::SystemSnapshot>,
+    ) -> Option<String> {
+        let label = self.state.lenses.label(idx);
+        let snap = snapshot?;
+        let hold = (label == "Auto")
+            .then(|| self.state.committed_auto_hold())
+            .flatten();
+        let ev = if self.state.is_scrubbed() {
+            self.state.lenses.evaluate(idx, snap)
+        } else {
+            self.state
+                .lenses
+                .evaluate_live_with_hold(idx, self.state.history(), hold)
+                .unwrap_or_else(|| self.state.lenses.evaluate(idx, snap))
+        };
+        let tracks = super::build_subsystem_rows(snap, &ev)
+            .iter()
+            .map(|t| format!("{} {}", t.label, t.primary))
+            .collect::<Vec<_>>()
+            .join("   ");
+        Some(if label == "Auto" {
+            if self.state.is_scrubbed() {
+                self.state.lenses.auto_reason(snap)
+            } else {
+                self.state
+                    .lenses
+                    .auto_reason_live_with_hold(self.state.history(), hold)
+            }
+        } else if tracks.is_empty() {
+            String::from("No matching readings")
+        } else {
+            format!("{} · {tracks}", ev.health.label())
+        })
     }
 
     pub(super) fn investigation_panel(
@@ -394,28 +456,15 @@ impl BaroGuiView {
     }
     fn lens_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
         let mut body = div().flex().flex_col().gap_2().text_sm();
-        let view = self.state.active_view();
+        let snap = self.state.active_view().snapshot;
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let selected = self.state.lens == idx;
             let hover = pal.bg_hover;
-            let preview = view.snapshot.map(|snap| {
-                let ev = self.state.lenses.evaluate(idx, snap);
-                let tracks = super::build_subsystem_rows(snap, &ev)
-                    .iter()
-                    .map(|t| format!("{} {}", t.label, t.primary))
-                    .collect::<Vec<_>>()
-                    .join("   ");
-                if label == "Auto" {
-                    self.state.lenses.auto_reason(snap)
-                } else if tracks.is_empty() {
-                    String::from("No matching readings")
-                } else {
-                    format!("{} · {tracks}", ev.health.label())
-                }
-            });
+            let preview = self.lens_choice_preview_for(idx, snap);
             body = body.child(
                 div()
                     .id(("try-lens", idx))
+                    .debug_selector(move || format!("baro-lens-choice-{idx}"))
                     .role(gpui::Role::RadioButton)
                     .aria_label(label.to_owned())
                     .aria_toggled(selected.into())

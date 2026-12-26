@@ -13,8 +13,8 @@ use baro_core::presentation::{
 };
 use baro_core::profiles::Metric;
 use baro_core::types::{
-    AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts, format_rate,
-    format_uptime,
+    AttentionBucket, Celsius, GpuMetrics, HealthState, Lens, SystemSnapshot, Watts,
+    format_event_count, format_rate, format_uptime,
 };
 use baro_core::workloads::StabilizedWorkload;
 
@@ -793,7 +793,7 @@ fn render_header(
         || state
             .active_host_status()
             .is_some_and(PeerStatus::is_waiting);
-    let (offset_str, has_live_gap) =
+    let (offset_str, _has_live_gap) =
         header_offset_label(state, snap.timestamp_ms, disconnected, scrubbed, area.width);
     let power_str = power_label(snap);
     let display_host = state.active_host_label().unwrap_or(snap.host.id.as_str());
@@ -815,7 +815,8 @@ fn render_header(
         eval.label.clone()
     };
     if let Some(PeerStatus::LocalFallback { reason }) = state.active_host_status() {
-        let warning = format!("  {reason}");
+        let warning_budget = width.saturating_sub(10);
+        let warning = truncate(&format!("  {reason}"), warning_budget);
         spans.push(Span::styled(
             truncate(
                 display_host,
@@ -837,13 +838,8 @@ fn render_header(
         };
         let show_lens = width >= 43 && (state.host_count() <= 1 || width >= 55);
         let health_width = if compact { 12 } else { 13 };
-        let offset_width = if compact {
-            9
-        } else if has_live_gap {
-            16
-        } else {
-            13
-        };
+        // Keep offset width fixed across Live / Paused / Stale / Live-gap so header anchors never shift.
+        let offset_width = if compact { 9 } else { 16 };
         let suffix = if show_lens { lens_width } else { 0 } + health_width + offset_width;
         let actual_host_width = width.saturating_sub(7 + suffix).clamp(4, host_width);
         spans.extend(header_host_spans(
@@ -854,15 +850,20 @@ fn render_header(
         ));
         if show_meta {
             let meta_width = width.saturating_sub(7 + actual_host_width + suffix);
-            let meta = format!("{}  {}", format_uptime(snap.host.uptime_secs), power_str);
+            let meta_fields = [
+                ContextField::new(format_uptime(snap.host.uptime_secs), 0),
+                ContextField::new(power_str, 1),
+            ];
+            let meta_fit = fit_context_fields(&meta_fields, meta_width.saturating_sub(1));
             spans.push(Span::styled(
-                pad_right(&meta, meta_width),
+                pad_right(&meta_fit, meta_width),
                 Style::default().fg(palette.text_secondary),
             ));
         }
         if show_lens {
+            let lens_fit = truncate(&lens_label, lens_width.saturating_sub(1));
             spans.push(Span::styled(
-                pad_right(&lens_label, lens_width),
+                pad_right(&lens_fit, lens_width),
                 Style::default().fg(palette.text_secondary),
             ));
         }
@@ -873,7 +874,7 @@ fn render_header(
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
-            offset_str,
+            truncate(&offset_str, offset_width),
             Style::default().fg(if scrubbed {
                 palette.accent
             } else {
@@ -1301,23 +1302,27 @@ fn render_subsystems(
     layout: SubsystemLayout,
 ) {
     let active_idx = state.active_index().unwrap_or(0);
+    let width = usize::from(area.width);
     let sub = eval.subsystems;
     let spark_len = layout.spark_len();
     let mut lines = Vec::new();
 
-    append_frametime_row(&mut lines, state, snap, eval, active_idx, layout, palette);
-
-    let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
-    let cpu_pwr = fmt_opt_watts(snap.cpu.power_w);
-    let cpu_ctx = format!(
-        "{cpu_temp}  {cpu_pwr}  runq {}  {}",
-        snap.cpu.run_queue_len,
-        snap.cpu.psi.map_or_else(String::new, |p| format!(
-            "{:.1}% psi",
-            p.primary_some().value()
-        ))
+    append_frametime_row(
+        &mut lines, state, snap, eval, active_idx, layout, width, palette,
     );
-    let mem_ctx = format_memory_context(&snap.memory, eval.effective_lens);
+
+    let mut cpu_fields = vec![
+        ContextField::new(fmt_opt_temp(snap.cpu.temp_c), 1),
+        ContextField::new(fmt_opt_watts(snap.cpu.power_w), 1),
+        ContextField::new(format!("runq {}", snap.cpu.run_queue_len), 2),
+    ];
+    if let Some(p) = snap.cpu.psi {
+        cpu_fields.push(ContextField::new(
+            format!("{:.1}% psi", p.primary_some().value()),
+            0,
+        ));
+    }
+    let mem_fields = format_memory_context_fields(&snap.memory, eval.effective_lens);
 
     let cpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
         s.cpu.total_pct.value()
@@ -1334,8 +1339,9 @@ fn render_subsystems(
                 val_label: &format!("{:5.0}%", snap.cpu.total_pct.value()),
                 state: sub.cpu,
                 spark: &cpu_spark,
-                context: &cpu_ctx,
+                fields: &cpu_fields,
                 layout,
+                width,
             },
             palette,
         ));
@@ -1348,64 +1354,100 @@ fn render_subsystems(
                 val_label: &format!("{:5.0}%", snap.memory.used_pct.value()),
                 state: sub.memory,
                 spark: &mem_spark,
-                context: &mem_ctx,
+                fields: &mem_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
     if eval.shows(Metric::Gpu) {
         append_gpu_rows(
-            &mut lines, state, snap, sub.gpu, active_idx, layout, palette,
+            &mut lines, state, snap, sub.gpu, active_idx, layout, width, palette,
         );
     }
-    append_io_net_rows(&mut lines, state, snap, eval, active_idx, layout, palette);
+    append_io_net_rows(
+        &mut lines, state, snap, eval, active_idx, layout, width, palette,
+    );
 
-    for line in &mut lines {
-        fit_subsystem_fields(line, usize::from(area.width));
-    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn fit_subsystem_fields(line: &mut Line<'_>, width: usize) {
-    let Some(mut context) = line.spans.pop() else {
-        return;
-    };
-    let prefix_width: usize = line.spans.iter().map(Span::width).sum();
-    let budget = width.saturating_sub(prefix_width);
-    if display_width(&context.content) <= budget {
-        line.spans.push(context);
-        return;
-    }
-    if prefix_width == 0 {
-        let field_text = context.content.as_ref();
-        let cut = field_text
-            .match_indices("  ")
-            .map(|(index, _)| index)
-            .take_while(|index| display_width(&field_text[..*index]) <= budget)
-            .last();
-        context.content = cut
-            .map_or_else(String::new, |index| {
-                field_text[..index].trim_end().to_string()
-            })
-            .into();
-        line.spans.push(context);
-        return;
-    }
-    let mut fields = String::new();
-    for field in context.content.split("  ") {
-        let separator = if fields.is_empty() { "" } else { "  " };
-        if display_width(&fields) + separator.len() + display_width(field) > budget {
-            continue;
-        }
-        fields.push_str(separator);
-        fields.push_str(field);
-    }
-    context.content = fields.into();
-    line.spans.push(context);
+struct ContextField {
+    text: String,
+    compact: Option<String>,
+    priority: u8,
 }
 
-fn format_memory_context(mem: &baro_core::types::MemoryMetrics, lens: Lens) -> String {
+impl ContextField {
+    fn new(text: impl Into<String>, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            compact: None,
+            priority,
+        }
+    }
+
+    fn with_compact(text: impl Into<String>, compact: impl Into<String>, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            compact: Some(compact.into()),
+            priority,
+        }
+    }
+}
+
+fn fit_context_fields(fields: &[ContextField], budget: usize) -> String {
+    let mut active: Vec<(&str, Option<&str>, u8)> = fields
+        .iter()
+        .filter(|f| !f.text.is_empty())
+        .map(|f| (f.text.as_str(), f.compact.as_deref(), f.priority))
+        .collect();
+
+    let total_width = |items: &[(&str, Option<&str>, u8)]| -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        items
+            .iter()
+            .map(|(t, _, _)| display_width(t))
+            .sum::<usize>()
+            + 2 * items.len().saturating_sub(1)
+    };
+
+    while total_width(&active) > budget && !active.is_empty() {
+        let min_prio = active.iter().map(|(_, _, p)| *p).min().unwrap_or(0);
+        let max_prio = active.iter().map(|(_, _, p)| *p).max().unwrap_or(0);
+        if max_prio > min_prio
+            && let Some(pos) = active.iter().rposition(|(_, _, p)| *p == max_prio)
+        {
+            let _ = active.remove(pos);
+            continue;
+        }
+        if let Some(item) = active.iter_mut().rev().find(|(cur, compact, _)| {
+            compact.is_some_and(|c| display_width(c) < display_width(cur))
+        }) && let Some(c) = item.1.take()
+        {
+            item.0 = c;
+            continue;
+        }
+        let _ = active.pop();
+    }
+
+    let mut out = String::new();
+    for (text, _, _) in active {
+        if !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(text);
+    }
+    out
+}
+
+fn format_memory_context_fields(
+    mem: &baro_core::types::MemoryMetrics,
+    lens: Lens,
+) -> Vec<ContextField> {
     let pressure = mem.psi.map_or_else(
         || format!("Pressure score {:.0}/100", mem.pressure_pct.value()),
         |psi| {
@@ -1417,21 +1459,34 @@ fn format_memory_context(mem: &baro_core::types::MemoryMetrics, lens: Lens) -> S
         },
     );
     let mut fields = vec![
-        pressure,
-        format!("Avail {}", mem.available.format_compact()),
+        ContextField::new(pressure, 0),
+        ContextField::new(format!("Avail {}", mem.available.format_compact()), 1),
     ];
     if let Some(comp) = mem.compressed {
-        fields.push(format!("Comp {}", comp.format_compact()));
+        fields.push(ContextField::new(
+            format!("Comp {}", comp.format_compact()),
+            2,
+        ));
     } else if mem.active_anon.as_u64() > 0 || mem.cache.as_u64() > 0 {
-        fields.push(format!("Anon {}", mem.active_anon.format_compact()));
+        fields.push(ContextField::new(
+            format!("Anon {}", mem.active_anon.format_compact()),
+            2,
+        ));
         if lens != Lens::Agents {
-            fields.push(format!("Cache {}", mem.cache.format_compact()));
+            fields.push(ContextField::new(
+                format!("Cache {}", mem.cache.format_compact()),
+                3,
+            ));
         }
     }
-    fields.push(format!("Swap {}", mem.swap_used.format_compact()));
-    fields.join("  ")
+    fields.push(ContextField::new(
+        format!("Swap {}", mem.swap_used.format_compact()),
+        3,
+    ));
+    fields
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_frametime_row(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1439,6 +1494,7 @@ fn append_frametime_row(
     eval: &EvaluatedView,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     if !eval.shows(Metric::Frame) {
@@ -1451,12 +1507,11 @@ fn append_frametime_row(
             .map(|fr| ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0))
     });
     if let Some(f) = &snap.frame {
-        let ft_ctx = format!(
-            "1% low {:.0} fps  GPU busy {:.1}ms  {}",
-            f.one_pct_low_fps.value(),
-            f.gpu_busy_ms.value(),
-            f.target_name
-        );
+        let fields = [
+            ContextField::new(format!("1% low {:.0} fps", f.one_pct_low_fps.value()), 0),
+            ContextField::new(format!("GPU busy {:.1}ms", f.gpu_busy_ms.value()), 1),
+            ContextField::new(f.target_name.as_str(), 2),
+        ];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Frametime",
@@ -1464,12 +1519,14 @@ fn append_frametime_row(
                 val_label: &format!("{:>4.1}ms", f.frametime_ms.value()),
                 state: evaluate_frame_health(snap),
                 spark: &ft_spark,
-                context: &ft_ctx,
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
     } else {
+        let fields = [ContextField::new("Waiting for active frame stream", 0)];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Frametime",
@@ -1477,14 +1534,16 @@ fn append_frametime_row(
                 val_label: "    --",
                 state: HealthState::Healthy,
                 spark: &ft_spark,
-                context: "Waiting for active frame stream",
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_io_net_rows(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1492,6 +1551,7 @@ fn append_io_net_rows(
     eval: &EvaluatedView,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     let sub = eval.subsystems;
@@ -1503,6 +1563,11 @@ fn append_io_net_rows(
     let show_network = eval.shows(Metric::Network);
     if show_storage {
         let io_ctx = baro_core::presentation::storage_context(&snap.storage);
+        let io_fields: Vec<ContextField> = io_ctx
+            .split("  ")
+            .enumerate()
+            .map(|(i, s)| ContextField::new(s, u8::try_from(i).unwrap_or(3)))
+            .collect();
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Storage",
@@ -1510,20 +1575,15 @@ fn append_io_net_rows(
                 val_label: &format!("{:5.0}%", snap.storage.busy_pct.value()),
                 state: sub.storage,
                 spark: &io_spark,
-                context: &io_ctx,
+                fields: &io_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
     if show_network {
-        let net_ctx = format!(
-            "Rx {}  Tx {}  {}/s drops  {}/s errors",
-            format_rate(snap.network.recv_bytes_per_sec),
-            format_rate(snap.network.send_bytes_per_sec),
-            snap.network.drops_per_sec,
-            snap.network.errs_per_sec,
-        );
+        let net_fields = network_context_fields(snap);
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "Network",
@@ -1531,14 +1591,33 @@ fn append_io_net_rows(
                 val_label: &format!("{:>6}", format_rate(network_rate(snap))),
                 state: sub.network,
                 spark: "",
-                context: &net_ctx,
+                fields: &net_fields,
                 layout,
+                width,
             },
             palette,
         ));
     }
 }
 
+fn network_context_fields(snap: &SystemSnapshot) -> [ContextField; 4] {
+    let rx = format_rate(snap.network.recv_bytes_per_sec);
+    let tx = format_rate(snap.network.send_bytes_per_sec);
+    let drops = format_event_count(snap.network.drops_per_sec);
+    let errs = format_event_count(snap.network.errs_per_sec);
+    // Reserve fixed tabular widths (`Rx {:>7}`, `Tx {:>7}`, `{:>4}/s drops`, `{:>4}/s errors`)
+    // and width-only priorities (`drops`/`errors` > `Rx` > `Tx`) so readings never shift
+    // horizontally across digit growth or independent zero/non-zero counter transitions.
+    // Compact forms (`{:>4}d/s`, `{:>4}e/s`) keep both drops and errors visible below 45 cols.
+    [
+        ContextField::new(format!("Rx {rx:>7}"), 1),
+        ContextField::new(format!("Tx {tx:>7}"), 2),
+        ContextField::with_compact(format!("{drops:>4}/s drops"), format!("{drops:>4}d/s"), 0),
+        ContextField::with_compact(format!("{errs:>4}/s errors"), format!("{errs:>4}e/s"), 0),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Subsystem row helper threads explicit area width for atomic field fitting.
 fn append_gpu_rows(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -1546,6 +1625,7 @@ fn append_gpu_rows(
     gpu_state: HealthState,
     active_idx: usize,
     layout: SubsystemLayout,
+    width: usize,
     palette: &ThemePalette,
 ) {
     let spark_len = layout.spark_len();
@@ -1554,6 +1634,7 @@ fn append_gpu_rows(
     });
 
     if snap.gpus.is_empty() {
+        let fields = [ContextField::new("GPU telemetry unavailable", 0)];
         lines.push(subsystem_line(
             &SubsystemRow {
                 name: "GPU",
@@ -1561,8 +1642,9 @@ fn append_gpu_rows(
                 val_label: "    --",
                 state: HealthState::Healthy,
                 spark: &gpu_spark,
-                context: "GPU telemetry unavailable",
+                fields: &fields,
                 layout,
+                width,
             },
             palette,
         ));
@@ -1571,23 +1653,45 @@ fn append_gpu_rows(
 
     if layout != SubsystemLayout::Compact && snap.gpus.len() > 1 {
         let extra_gpus = snap.gpus.len().saturating_sub(3);
+        let hidden_throttled = throttled_gpu_indices(snap.gpus.get(3..).unwrap_or(&[]));
         for (idx, g) in snap.gpus.iter().take(3).enumerate() {
-            let label = format!("GPU {idx}");
+            let gpu_index = g.index;
+            let label = format!("GPU {gpu_index}");
             let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-                s.gpus.get(idx).map(|gpu| gpu.busy_pct.value())
+                s.gpus
+                    .iter()
+                    .find(|gpu| gpu.index == gpu_index)
+                    .map(|gpu| gpu.busy_pct.value())
             });
-            let more = if idx == 2 && extra_gpus > 0 {
-                format!("  (+{extra_gpus} more)")
-            } else {
-                String::new()
-            };
-            let ctx = format!(
-                "{}  {}/{}  {}{more}",
-                g.name,
-                g.vram_used.format_compact(),
-                g.vram_total.format_compact(),
-                gpu_power_temp_str(g)
-            );
+            let mut fields = Vec::with_capacity(6);
+            if g.throttled {
+                fields.push(ContextField::new("Throttling", 0));
+            }
+            if idx == 2 && extra_gpus > 0 {
+                if hidden_throttled.is_empty() {
+                    fields.push(ContextField::new(format!("(+{extra_gpus} more)"), 0));
+                } else {
+                    let full = format!(
+                        "(+{extra_gpus} more: GPU {} throttling)",
+                        format_gpu_index_list(&hidden_throttled)
+                    );
+                    let short = format!(
+                        "(+{extra_gpus}: {})",
+                        compact_throttled_label(&hidden_throttled)
+                    );
+                    fields.push(ContextField::with_compact(full, short, 0));
+                }
+            }
+            fields.push(ContextField::new(g.name.as_str(), 2));
+            fields.push(ContextField::new(
+                format!(
+                    "{}/{}",
+                    g.vram_used.format_compact(),
+                    g.vram_total.format_compact()
+                ),
+                1,
+            ));
+            push_gpu_power_temp_fields(&mut fields, g, 2);
             let st = evaluate_gpu_health(snap, g);
             lines.push(subsystem_line(
                 &SubsystemRow {
@@ -1596,38 +1700,98 @@ fn append_gpu_rows(
                     val_label: &format!("{:5.0}%", g.busy_pct.value()),
                     state: st,
                     spark: &single_spark,
-                    context: &ctx,
+                    fields: &fields,
                     layout,
+                    width,
                 },
                 palette,
             ));
         }
     } else if let Some(g) = busiest_gpu(&snap.gpus) {
-        let prefix = if snap.gpus.len() > 1 {
-            format!("{} GPUs  ", snap.gpus.len())
-        } else {
-            String::new()
-        };
-        let ctx = format!(
-            "{prefix}{}  {}/{}  {}",
-            g.name,
-            g.vram_used.format_compact(),
-            g.vram_total.format_compact(),
-            gpu_power_temp_str(g)
-        );
-        lines.push(subsystem_line(
-            &SubsystemRow {
-                name: "GPU",
-                pct: g.busy_pct.value(),
-                val_label: &format!("{:5.0}%", g.busy_pct.value()),
-                state: gpu_state,
-                spark: &gpu_spark,
-                context: &ctx,
-                layout,
-            },
-            palette,
+        lines.push(compact_gpu_row(
+            snap, g, gpu_state, &gpu_spark, layout, width, palette,
         ));
     }
+}
+
+fn push_gpu_power_temp_fields(fields: &mut Vec<ContextField>, g: &GpuMetrics, priority: u8) {
+    let pt = gpu_power_temp_str(g);
+    for part in pt.split("  ").filter(|s| !s.is_empty()) {
+        fields.push(ContextField::new(part, priority));
+    }
+}
+
+fn compact_throttled_label(throttled: &[u32]) -> String {
+    match throttled {
+        [] => String::new(),
+        [only] => format!("GPU {only} thr"),
+        [first, rest @ ..] => format!("GPU {first} (+{}) thr", rest.len()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Compact GPU builder takes explicit width for atomic field fitting.
+fn compact_gpu_row(
+    snap: &SystemSnapshot,
+    busiest: &GpuMetrics,
+    gpu_state: HealthState,
+    gpu_spark: &str,
+    layout: SubsystemLayout,
+    width: usize,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let throttled = throttled_gpu_indices(&snap.gpus);
+    let mut fields = Vec::with_capacity(7);
+    if snap.gpus.len() > 1 {
+        fields.push(ContextField::new(format!("{} GPUs", snap.gpus.len()), 1));
+        if !throttled.is_empty() {
+            fields.push(ContextField::with_compact(
+                format!("GPU {} throttling", format_gpu_index_list(&throttled)),
+                compact_throttled_label(&throttled),
+                0,
+            ));
+        }
+        fields.push(ContextField::new(format!("GPU {}", busiest.index), 0));
+    } else if busiest.throttled {
+        fields.push(ContextField::new("Throttling", 0));
+    }
+    fields.push(ContextField::new(busiest.name.as_str(), 3));
+    fields.push(ContextField::new(
+        format!(
+            "{}/{}",
+            busiest.vram_used.format_compact(),
+            busiest.vram_total.format_compact()
+        ),
+        2,
+    ));
+    push_gpu_power_temp_fields(&mut fields, busiest, 3);
+    subsystem_line(
+        &SubsystemRow {
+            name: "GPU",
+            pct: busiest.busy_pct.value(),
+            val_label: &format!("{:5.0}%", busiest.busy_pct.value()),
+            state: gpu_state,
+            spark: gpu_spark,
+            fields: &fields,
+            layout,
+            width,
+        },
+        palette,
+    )
+}
+
+fn throttled_gpu_indices(gpus: &[GpuMetrics]) -> Vec<u32> {
+    gpus.iter()
+        .filter(|g| g.throttled)
+        .map(|g| g.index)
+        .collect()
+}
+
+fn format_gpu_index_list(indices: &[u32]) -> String {
+    indices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn busiest_gpu(gpus: &[GpuMetrics]) -> Option<&GpuMetrics> {
@@ -1646,8 +1810,9 @@ struct SubsystemRow<'a> {
     val_label: &'a str,
     state: HealthState,
     spark: &'a str,
-    context: &'a str,
+    fields: &'a [ContextField],
     layout: SubsystemLayout,
+    width: usize,
 }
 
 fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'static> {
@@ -1696,8 +1861,10 @@ fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'stati
     } else if row.layout != SubsystemLayout::WithRibbon {
         spans.push(Span::raw(" ".repeat(10)));
     }
+    let prefix_width: usize = spans.iter().map(Span::width).sum();
+    let fitted = fit_context_fields(row.fields, row.width.saturating_sub(prefix_width));
     spans.push(Span::styled(
-        row.context.to_string(),
+        fitted,
         Style::default().fg(if row.state <= HealthState::Notice {
             palette.text_secondary
         } else {
@@ -1707,6 +1874,69 @@ fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'stati
     Line::from(spans)
 }
 
+fn narrow_bar(pct: f32) -> String {
+    let filled = ((pct / 100.0) * 10.0).round().clamp(0.0, 10.0) as usize;
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+fn narrow_row_text(prefix: &str, fields: &[ContextField], width: usize) -> String {
+    let budget = width.saturating_sub(display_width(prefix) + 2);
+    let fitted = fit_context_fields(fields, budget);
+    if fitted.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}  {fitted}")
+    }
+}
+
+fn narrow_gpu_line(snap: &SystemSnapshot, width: usize) -> String {
+    let Some(primary) = busiest_gpu(&snap.gpus) else {
+        return narrow_row_text(
+            " GPU       --",
+            &[ContextField::new("Unavailable", 0)],
+            width,
+        );
+    };
+    let pct = primary.busy_pct.value();
+    let vram = primary.vram_used.format_compact();
+    let prefix = format!(" GPU     {pct:3.0}%  {}", narrow_bar(pct));
+    let mut fields = Vec::with_capacity(3);
+    if snap.gpus.len() > 1 {
+        let throttled = throttled_gpu_indices(&snap.gpus);
+        if !throttled.is_empty() {
+            fields.push(ContextField::with_compact(
+                format!("GPU {} throttling", format_gpu_index_list(&throttled)),
+                compact_throttled_label(&throttled),
+                0,
+            ));
+        }
+        fields.push(ContextField::new(format!("{} GPUs", snap.gpus.len()), 1));
+        fields.push(ContextField::new(vram, 2));
+    } else {
+        if primary.throttled {
+            fields.push(ContextField::new("Throttling", 0));
+        }
+        fields.push(ContextField::new(vram, 1));
+    }
+    narrow_row_text(&prefix, &fields, width)
+}
+
+fn narrow_network_line(snap: &SystemSnapshot, width: usize) -> String {
+    let total = format_rate(network_rate(snap));
+    let prefix = format!(" Network {total:>7}");
+    let budget = width.saturating_sub(display_width(&prefix) + 2);
+    let mut fields = network_context_fields(snap);
+    // Only when even compact `drops + errors` (16 cells) cannot fit, prefer active errors over
+    // idle drops so errors never vanish silently.
+    if budget < 16 && snap.network.drops_per_sec == 0 && snap.network.errs_per_sec > 0 {
+        let [rx, tx, drops, _errs] = &mut fields;
+        drops.priority = 1;
+        rx.priority = 2;
+        tx.priority = 3;
+    }
+    narrow_row_text(&prefix, &fields, width)
+}
+
 fn render_subsystems_narrow(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1714,29 +1944,23 @@ fn render_subsystems_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let bar = |pct: f32| {
-        let filled = ((pct / 100.0) * 10.0).round().clamp(0.0, 10.0) as usize;
-        format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
-    };
-    let primary_gpu = busiest_gpu(&snap.gpus);
-    let gpu_pct = primary_gpu.map_or(0.0, |g| g.busy_pct.value());
-    let gpu_vram = primary_gpu.map_or_else(|| String::from("--"), |g| g.vram_used.format_compact());
-    let gpu_line = if primary_gpu.is_some() {
-        format!(" GPU     {gpu_pct:3.0}%  {}  {gpu_vram}", bar(gpu_pct))
-    } else {
-        String::from(" GPU      --   Unavailable")
-    };
+    let width = usize::from(area.width);
     let cpu_temp = fmt_opt_temp(snap.cpu.temp_c);
-
     let frame_row = snap.frame.as_ref().map_or_else(
-        || String::from(" Frame   Waiting for active frame stream"),
-        |f| {
-            format!(
-                " Frame   {:4.1}ms  GPU busy {:.1}ms  {:.0}fps",
-                f.frametime_ms.value(),
-                f.gpu_busy_ms.value(),
-                f.one_pct_low_fps.value()
+        || {
+            narrow_row_text(
+                " Frame        --",
+                &[ContextField::new("Waiting for frame stream", 0)],
+                width,
             )
+        },
+        |f| {
+            let prefix = format!(" Frame   {:>5.1}ms", f.frametime_ms.value());
+            let fields = [
+                ContextField::new(format!("GPU busy {:.1}ms", f.gpu_busy_ms.value()), 0),
+                ContextField::new(format!("{:.0}fps", f.one_pct_low_fps.value()), 1),
+            ];
+            narrow_row_text(&prefix, &fields, width)
         },
     );
     let sub_color = |st: HealthState| match st {
@@ -1747,64 +1971,68 @@ fn render_subsystems_narrow(
     };
 
     let sub = eval.subsystems;
+    let mem_detail = snap.memory.psi.map_or_else(
+        || format!("{:.0}/100 pressure", snap.memory.pressure_pct.value()),
+        |psi| format!("{:.1}% wait", psi.primary_some().value()),
+    );
     let candidates = [
         (
             Metric::Cpu,
-            format!(
-                " CPU     {:3.0}%  {}  {cpu_temp}",
-                snap.cpu.total_pct.value(),
-                bar(snap.cpu.total_pct.value())
+            narrow_row_text(
+                &format!(
+                    " CPU     {:3.0}%  {}",
+                    snap.cpu.total_pct.value(),
+                    narrow_bar(snap.cpu.total_pct.value())
+                ),
+                &[ContextField::new(cpu_temp, 0)],
+                width,
             ),
             sub.cpu,
         ),
         (
             Metric::Memory,
-            format!(
-                " Memory  {:3.0}%  {}  {}",
-                snap.memory.used_pct.value(),
-                bar(snap.memory.used_pct.value()),
-                snap.memory.psi.map_or_else(
-                    || format!("{:.0}/100 pressure", snap.memory.pressure_pct.value()),
-                    |psi| format!("{:.1}% wait", psi.primary_some().value()),
-                )
+            narrow_row_text(
+                &format!(
+                    " Memory  {:3.0}%  {}",
+                    snap.memory.used_pct.value(),
+                    narrow_bar(snap.memory.used_pct.value())
+                ),
+                &[ContextField::new(mem_detail, 0)],
+                width,
             ),
             sub.memory,
         ),
         (Metric::Frame, frame_row, evaluate_frame_health(snap)),
-        (Metric::Gpu, gpu_line, sub.gpu),
+        (Metric::Gpu, narrow_gpu_line(snap, width), sub.gpu),
         (
             Metric::Storage,
-            format!(
-                " I/O     {:3.0}%  {}  {:.1}ms",
-                snap.storage.busy_pct.value(),
-                bar(snap.storage.busy_pct.value()),
-                snap.storage.await_ms.value()
+            narrow_row_text(
+                &format!(
+                    " I/O     {:3.0}%  {}",
+                    snap.storage.busy_pct.value(),
+                    narrow_bar(snap.storage.busy_pct.value())
+                ),
+                &[ContextField::new(
+                    format!("{:.1}ms", snap.storage.await_ms.value()),
+                    0,
+                )],
+                width,
             ),
             sub.storage,
         ),
         (
             Metric::Network,
-            format!(
-                " Network {:>6}  Rx {:>6}  Tx {:>6}  {}/s drops  {}/s errors",
-                format_rate(network_rate(snap)),
-                format_rate(snap.network.recv_bytes_per_sec),
-                format_rate(snap.network.send_bytes_per_sec),
-                snap.network.drops_per_sec,
-                snap.network.errs_per_sec
-            ),
+            narrow_network_line(snap, width),
             sub.network,
         ),
     ];
-    let mut lines: Vec<_> = candidates
+    let lines: Vec<_> = candidates
         .into_iter()
         .filter(|(metric, _, _)| eval.shows(*metric))
         .map(|(_, label, state)| {
             Line::from(Span::styled(label, Style::default().fg(sub_color(state))))
         })
         .collect();
-    for line in &mut lines {
-        fit_subsystem_fields(line, usize::from(area.width));
-    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1849,6 +2077,51 @@ fn render_workloads(
     render_workloads_rows(frame, area, state, eval, &rows, sel_idx, palette, narrow);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionAbsence {
+    Present,
+    FilteredOut,
+    HiddenByLens,
+    CompactedHistory,
+    AbsentFromSample,
+}
+
+fn classify_selection_absence(state: &AppState, rows: &[&StabilizedWorkload]) -> SelectionAbsence {
+    let Some(sel_id) = state.selected_workload_id.as_deref() else {
+        return SelectionAbsence::Present;
+    };
+    if rows.iter().any(|w| w.group.id == sel_id) {
+        return SelectionAbsence::Present;
+    }
+    if !state.filter_text.trim().is_empty() && state.has_unfiltered_workload(sel_id) {
+        return SelectionAbsence::FilteredOut;
+    }
+    if let Some(snap) = state.active_snapshot() {
+        if baro_core::workloads::contains_workload_id(&snap.processes, sel_id) {
+            return SelectionAbsence::HiddenByLens;
+        }
+        if baro_core::comparison::partial_processes(snap) {
+            return SelectionAbsence::CompactedHistory;
+        }
+    }
+    SelectionAbsence::AbsentFromSample
+}
+
+fn workload_header_notes(
+    state: &AppState,
+    rows: &[&StabilizedWorkload],
+) -> (&'static str, &'static str) {
+    if state.stabilizer.is_hover_frozen() {
+        return ("  (order frozen)", " (frozen)");
+    }
+    match classify_selection_absence(state, rows) {
+        SelectionAbsence::Present | SelectionAbsence::FilteredOut => ("", ""),
+        SelectionAbsence::HiddenByLens => ("  (hidden by lens)", " (hidden)"),
+        SelectionAbsence::CompactedHistory => ("  (partial history)", " (partial)"),
+        SelectionAbsence::AbsentFromSample => ("  (selection absent)", " (absent)"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // REASON(2026-12-19): Shared renderer accepts explicit workload rows for non-mutating live draft preview.
 fn render_workloads_rows(
     frame: &mut Frame<'_>,
@@ -1860,11 +2133,7 @@ fn render_workloads_rows(
     palette: &ThemePalette,
     narrow: bool,
 ) {
-    let frozen_note = if state.stabilizer.is_hover_frozen() {
-        "  (order frozen)"
-    } else {
-        ""
-    };
+    let (header_note, narrow_note) = workload_header_notes(state, rows);
     let aged_notice = aged_omitted_line(state, narrow, palette);
     let pressured_color = if eval.health == HealthState::Stalled {
         palette.stall
@@ -1878,6 +2147,7 @@ fn render_workloads_rows(
             area,
             rows,
             sel_idx,
+            narrow_note,
             pressured_color,
             palette,
             aged_notice,
@@ -1887,10 +2157,20 @@ fn render_workloads_rows(
 
     let fixed_cols = 36_usize;
     let flex = usize::from(area.width).saturating_sub(fixed_cols).max(20);
-    let name_w = (flex * 46 / 100).clamp(12, 22);
+    let name_w = (flex * 46 / 100)
+        .clamp(18, 22)
+        .min(flex.saturating_sub(8).max(12));
     let dir_w = flex.saturating_sub(name_w).clamp(8, 28);
 
-    let header = workload_header(name_w, dir_w, eval, frozen_note, palette);
+    let header = workload_header(
+        usize::from(area.width),
+        name_w,
+        dir_w,
+        eval,
+        header_note,
+        narrow_note,
+        palette,
+    );
 
     let mut body_lines: Vec<(Option<usize>, Line<'_>)> = Vec::new();
     let mut prev_bucket: Option<AttentionBucket> = None;
@@ -1956,35 +2236,65 @@ fn render_workloads_rows(
     render_workloads_lines(frame, area, header, aged_notice, body_lines, sel_idx);
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Header layout needs both trailing and compact notes so absence/freeze badges never clip at 82 or 100 cols.
 fn workload_header(
+    area_width: usize,
     name_w: usize,
     dir_w: usize,
     eval: &EvaluatedView,
-    frozen_note: &'static str,
+    wide_note: &'static str,
+    compact_note: &'static str,
     palette: &ThemePalette,
 ) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!(
-                "    {} {} {:>5} {:>8} {:>7} {:>7}",
-                pad_right("Workload", name_w),
-                pad_right(
-                    if dir_w >= 17 {
-                        "Project/Directory"
-                    } else {
-                        "Directory"
-                    },
-                    dir_w
-                ),
-                "Procs",
-                "CPU/core",
-                "Memory",
-                eval.extra_col.header()
-            ),
+    let base_width = 36_usize + name_w + dir_w;
+    let fits_trailing =
+        !wide_note.is_empty() && base_width + display_width(wide_note) <= area_width;
+    let inline_note = if fits_trailing { "" } else { compact_note };
+    let mut spans = vec![Span::styled(
+        "    ",
+        Style::default().fg(palette.text_secondary),
+    )];
+    if inline_note.is_empty() {
+        spans.push(Span::styled(
+            pad_right("Workload", name_w),
             Style::default().fg(palette.text_secondary),
+        ));
+    } else {
+        let base_label = truncate("Workload", name_w);
+        let note_room = name_w.saturating_sub(display_width(&base_label));
+        let note_fit = truncate(inline_note, note_room);
+        let tail_pad = name_w.saturating_sub(display_width(&base_label) + display_width(&note_fit));
+        spans.push(Span::styled(
+            base_label,
+            Style::default().fg(palette.text_secondary),
+        ));
+        spans.push(Span::styled(note_fit, Style::default().fg(palette.accent)));
+        if tail_pad > 0 {
+            spans.push(Span::raw(" ".repeat(tail_pad)));
+        }
+    }
+    spans.push(Span::styled(
+        format!(
+            " {} {:>5} {:>8} {:>7} {:>7}",
+            pad_right(
+                if dir_w >= 17 {
+                    "Project/Directory"
+                } else {
+                    "Directory"
+                },
+                dir_w
+            ),
+            "Procs",
+            "CPU/core",
+            "Memory",
+            eval.extra_col.header()
         ),
-        Span::styled(frozen_note, Style::default().fg(palette.accent)),
-    ])
+        Style::default().fg(palette.text_secondary),
+    ));
+    if fits_trailing {
+        spans.push(Span::styled(wide_note, Style::default().fg(palette.accent)));
+    }
+    Line::from(spans)
 }
 
 fn render_workloads_lines(
@@ -2016,20 +2326,23 @@ fn narrow_workload_identity(group: &baro_core::workloads::WorkloadGroup, width: 
     format!("{application} · {}", truncate(&project, project_width))
 }
 
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-25): Narrow table shares selection/note/color context from render_workloads_rows without duplicating layout state.
 fn render_workloads_narrow(
     frame: &mut Frame<'_>,
     area: Rect,
     rows: &[&StabilizedWorkload],
     sel_idx: Option<usize>,
+    header_note: &str,
     pressured_color: Color,
     palette: &ThemePalette,
     aged_notice: Option<Line<'static>>,
 ) {
     let name_w = usize::from(area.width).saturating_sub(24).max(10);
+    let heading = format!("Workload{header_note}");
     let header = Line::from(Span::styled(
         format!(
             "   {} {:>5} {:>5} {:>7}",
-            pad_right("Workload", name_w),
+            pad_right(&truncate(&heading, name_w), name_w),
             "Procs",
             "CPU/c",
             "Mem"
@@ -2053,7 +2366,12 @@ fn render_workloads_narrow(
                 palette.text_primary
             };
             let text = format!(
-                " {} {} {:>5} {:>4.0}% {:>7}",
+                "{}{} {} {:>5} {:>4.0}% {:>7}",
+                if wl.bucket == AttentionBucket::Pressured {
+                    "!"
+                } else {
+                    " "
+                },
                 if is_sel { "▶" } else { " " },
                 pad_right(&narrow_workload_identity(&wl.group, name_w), name_w),
                 wl.group.proc_count,
@@ -2096,17 +2414,110 @@ pub(crate) fn windowed_body_lines(
         .collect()
 }
 
-fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
-    let Some(wl) = state.selected_workload() else {
-        frame.render_widget(
-            Paragraph::new(" Inspector: No matching workload")
+fn render_empty_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    max_cols: usize,
+    palette: &ThemePalette,
+) {
+    let rows = state.display_workloads();
+    let action_hint = if state.input_mode == InputMode::Filtering {
+        None
+    } else if rows.is_empty() {
+        Some(" Enter to close.")
+    } else {
+        Some(" j/k to select, Enter to close.")
+    };
+    match classify_selection_absence(state, &rows) {
+        SelectionAbsence::HiddenByLens => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Workload hidden", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(" Selected workload is hidden or", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+                Line::from(Span::styled(
+                    truncate(" regrouped by the current lens.", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), area);
+        }
+        SelectionAbsence::CompactedHistory => {
+            let detail_line = if state
+                .active_snapshot()
+                .is_some_and(|snap| snap.compacted_omitted_procs > 0)
+            {
+                " Not kept in compacted sample."
+            } else {
+                " Not kept in partial sample."
+            };
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Partial sample", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(detail_line, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            if let Some(hint) = action_hint {
+                lines.push(Line::from(Span::styled(
+                    truncate(hint, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines), area);
+        }
+        SelectionAbsence::AbsentFromSample => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    truncate(" Inspector: Workload unavailable", max_cols),
+                    Style::default()
+                        .fg(palette.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate(" Workload absent in this sample.", max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )),
+            ];
+            if let Some(hint) = action_hint {
+                lines.push(Line::from(Span::styled(
+                    truncate(hint, max_cols),
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines), area);
+        }
+        SelectionAbsence::Present | SelectionAbsence::FilteredOut => {
+            frame.render_widget(
+                Paragraph::new(truncate(
+                    " Inspector: No matching workload",
+                    usize::from(area.width),
+                ))
                 .style(Style::default().fg(palette.text_secondary)),
-            area,
-        );
+                area,
+            );
+        }
+    }
+}
+
+fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    let max_cols = usize::from(area.width).saturating_sub(1);
+    let Some(wl) = state.selected_workload() else {
+        render_empty_inspector(frame, area, state, max_cols, palette);
         return;
     };
-
-    let max_cols = usize::from(area.width).saturating_sub(1);
     let mut lines = vec![
         Line::from(Span::styled(
             truncate(

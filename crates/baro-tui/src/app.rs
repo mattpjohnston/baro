@@ -163,6 +163,13 @@ struct HelpViewport {
     page_rows: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+enum SavedPreviewSelection {
+    #[default]
+    Inactive,
+    Saved(Option<String>),
+}
+
 /// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
 #[derive(Debug)]
 pub struct AppState {
@@ -192,7 +199,7 @@ pub struct AppState {
     pub last_poll_error: Option<String>,
     pinned_baseline: Option<PinnedBaseline>,
     comparison_notice: Option<ComparisonNotice>,
-    pre_preview_workload_id: Option<String>,
+    pre_preview_workload_id: SavedPreviewSelection,
     cached_workloads: Vec<StabilizedWorkload>,
     live_workloads: Vec<StabilizedWorkload>,
     last_stabilized_ts: Option<u64>,
@@ -244,7 +251,7 @@ impl AppState {
             last_poll_error: None,
             pinned_baseline: None,
             comparison_notice: None,
-            pre_preview_workload_id: None,
+            pre_preview_workload_id: SavedPreviewSelection::Inactive,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -310,7 +317,7 @@ impl AppState {
             last_poll_error: None,
             pinned_baseline: None,
             comparison_notice: None,
-            pre_preview_workload_id: None,
+            pre_preview_workload_id: SavedPreviewSelection::Inactive,
             cached_workloads: Vec::new(),
             live_workloads: Vec::new(),
             last_stabilized_ts: None,
@@ -333,6 +340,10 @@ impl AppState {
         for frame in frames {
             state.push_snapshot(frame);
         }
+        // Start initial selection on the latest seeded frame rather than a workload that
+        // already exited earlier during history replay before the TUI was displayed.
+        state.selected_workload_id = None;
+        state.reconcile_selection();
         state
     }
 
@@ -641,10 +652,14 @@ impl AppState {
             peer.stabilizer = WorkloadStabilizer::new();
             peer.cached_workloads.clear();
             peer.live_workloads.clear();
+            peer.selected_workload_id = None;
         }
         let preferred = self.peers.get(self.active_host).map_or(0, |peer| peer.lens);
         self.last_stabilized_ts = None;
         self.stabilizer = WorkloadStabilizer::new();
+        // Re-initialize startup selection under the preferred lens rather than keeping
+        // a pre-seeded Default grouping ID (e.g. `tree:`/`session:` vs `pid:`).
+        self.selected_workload_id = None;
         self.set_lens(preferred);
         self
     }
@@ -654,11 +669,12 @@ impl AppState {
         if self.lenses.visible().nth(index).is_none() {
             return;
         }
+        let changed = self.lens != index || self.live_lens != index;
         self.lens = index;
         self.lens_picker_idx = index;
         self.lens_notice = None;
         self.sync_auto_hold();
-        self.project_workloads(self.is_scrubbed(), true);
+        self.project_workloads(self.is_scrubbed(), changed);
     }
 
     /// Total number of configured peers (1 in single-host mode).
@@ -740,7 +756,7 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
-        self.pre_preview_workload_id = None;
+        self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
         self.sync_auto_hold();
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
             self.refresh_report_preview();
@@ -1240,6 +1256,13 @@ impl AppState {
         .flatten()
     }
 
+    #[must_use]
+    fn committed_auto_hold(&self) -> Option<usize> {
+        (self.is_inspecting_auto() && self.lenses.label(self.lens) == Lens::Auto.label())
+            .then_some(self.held_auto_lens)
+            .flatten()
+    }
+
     fn sync_auto_hold(&mut self) {
         if self.lenses.label(self.lens) != Lens::Auto.label() {
             self.held_auto_lens = None;
@@ -1264,7 +1287,7 @@ impl AppState {
             return None;
         }
         let snap = self.active_snapshot()?;
-        Some(if self.is_scrubbed() || self.is_previewing_lens() {
+        Some(if self.is_scrubbed() {
             self.lenses.auto_reason(snap)
         } else {
             self.lenses
@@ -1275,7 +1298,7 @@ impl AppState {
     /// Evaluated lens, subsystem health, and anomaly view for the active snapshot.
     #[must_use]
     pub fn evaluated(&self) -> Option<EvaluatedView> {
-        if self.is_scrubbed() || self.is_previewing_lens() {
+        if self.is_scrubbed() {
             self.active_snapshot()
                 .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
         } else {
@@ -1496,6 +1519,10 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) fn has_unfiltered_workload(&self, id: &str) -> bool {
+        self.cached_workloads.iter().any(|w| w.group.id == id)
+    }
+
     /// Index of the currently selected workload within [`Self::display_workloads`].
     #[must_use]
     pub fn selected_display_index(&self) -> Option<usize> {
@@ -1504,10 +1531,7 @@ impl AppState {
             return None;
         }
         if let Some(sel_id) = &self.selected_workload_id {
-            let position = rows.iter().position(|w| &w.group.id == sel_id);
-            if position.is_some() || self.inspector_open {
-                return position;
-            }
+            return rows.iter().position(|w| &w.group.id == sel_id);
         }
         Some(0)
     }
@@ -1648,7 +1672,11 @@ impl AppState {
                 self.move_selection(-1);
                 return LoopAction::Redraw;
             }
-            KeyCode::Enter if self.selected_workload().is_some() => {
+            KeyCode::Enter
+                if self.inspector_open
+                    || self.selected_workload().is_some()
+                    || self.selected_workload_id.is_some() =>
+            {
                 self.inspector_open = !self.inspector_open;
                 self.release_auto_hold_if_done();
                 return LoopAction::Redraw;
@@ -1667,7 +1695,7 @@ impl AppState {
             LoopAction::Redraw
         } else if !self.filter_text.is_empty() {
             self.filter_text.clear();
-            self.reconcile_selection();
+            self.reconcile_filter_selection();
             LoopAction::Redraw
         } else if self.clear_baseline() || self.lens_notice.take().is_some() {
             LoopAction::Redraw
@@ -1846,7 +1874,8 @@ impl AppState {
         match ch {
             'v' => {
                 self.lens_picker_idx = self.lens;
-                self.pre_preview_workload_id = self.selected_workload_id.clone();
+                self.pre_preview_workload_id =
+                    SavedPreviewSelection::Saved(self.selected_workload_id.clone());
                 self.input_mode = InputMode::LensSwitcher;
             }
             'V' => {
@@ -1859,7 +1888,11 @@ impl AppState {
                     return LoopAction::Ignore;
                 }
                 self.input_mode = InputMode::Normal;
-                self.pre_preview_workload_id = None;
+                if let SavedPreviewSelection::Saved(orig_sel) =
+                    mem::take(&mut self.pre_preview_workload_id)
+                {
+                    self.selected_workload_id = orig_sel;
+                }
                 self.set_lens(index);
             }
             _ => return LoopAction::Ignore,
@@ -1869,19 +1902,20 @@ impl AppState {
 
     fn preview_lens_at(&mut self, next_idx: usize) {
         self.lens_picker_idx = next_idx;
-        if let Some(orig_sel) = self.pre_preview_workload_id.clone() {
-            self.selected_workload_id = Some(orig_sel);
+        if let SavedPreviewSelection::Saved(orig_sel) = &self.pre_preview_workload_id {
+            self.selected_workload_id.clone_from(orig_sel);
         }
-        self.project_workloads(self.is_scrubbed(), true);
+        self.project_workloads(self.is_scrubbed(), false);
     }
 
     fn cancel_lens_preview(&mut self) {
         self.input_mode = InputMode::Normal;
         self.lens_picker_idx = self.lens;
-        if let Some(orig_sel) = self.pre_preview_workload_id.take() {
-            self.selected_workload_id = Some(orig_sel);
+        if let SavedPreviewSelection::Saved(orig_sel) = mem::take(&mut self.pre_preview_workload_id)
+        {
+            self.selected_workload_id = orig_sel;
         }
-        self.project_workloads(self.is_scrubbed(), true);
+        self.project_workloads(self.is_scrubbed(), false);
     }
 
     fn handle_lens_switcher_key(&mut self, key: KeyEvent) -> LoopAction {
@@ -1919,7 +1953,7 @@ impl AppState {
             KeyCode::Enter if is_press => {
                 let chosen = self.lens_picker_idx;
                 self.input_mode = InputMode::Normal;
-                self.pre_preview_workload_id = None;
+                self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
                 self.set_lens(chosen);
             }
             KeyCode::Char('m') if is_press => {
@@ -1987,17 +2021,17 @@ impl AppState {
             }
             KeyCode::Backspace => {
                 let _ = self.filter_text.pop();
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                 self.filter_text.clear();
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             KeyCode::Char(ch) if plain_mod && key.kind == KeyEventKind::Press => {
                 self.filter_text.push(ch);
-                self.reconcile_selection();
+                self.reconcile_filter_selection();
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,
@@ -2022,7 +2056,6 @@ impl AppState {
         let rows = self.display_workloads();
         let count = rows.len();
         if count == 0 {
-            self.selected_workload_id = None;
             return;
         }
         let next = self
@@ -2036,54 +2069,77 @@ impl AppState {
     }
 
     fn project_workloads(&mut self, historical: bool, lens_changed: bool) {
-        let Some(snap) = self.active_snapshot() else {
+        let Some(snap_ts) = self.active_snapshot().map(|s| s.timestamp_ms) else {
             self.cached_workloads.clear();
             self.selected_workload_id = None;
             self.inspector_open = false;
             return;
         };
-        let snap_ts = snap.timestamp_ms;
-        let active_lens = self.active_lens_index();
-        if !historical
-            && !lens_changed
-            && self.live_lens == active_lens
-            && self.last_stabilized_ts == Some(snap_ts)
-        {
-            self.cached_workloads.clone_from(&self.live_workloads);
-            self.reconcile_selection();
-            return;
+        let previewing = self.is_previewing_lens();
+        if !historical {
+            let needs_live_update = self.last_stabilized_ts != Some(snap_ts)
+                || self.live_lens != self.lens
+                || lens_changed;
+            if needs_live_update && let Some(snap) = self.active_snapshot() {
+                let live_eval = self
+                    .lenses
+                    .evaluate_live_with_hold(self.lens, &self.history, self.committed_auto_hold())
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+                let live_groups = live_eval.groups(snap);
+                self.live_workloads = if self.last_stabilized_ts == Some(snap_ts) {
+                    self.stabilizer.reproject(
+                        live_groups,
+                        live_eval.pressure_context,
+                        live_eval.sort,
+                    )
+                } else {
+                    self.last_stabilized_ts = Some(snap_ts);
+                    self.stabilizer.update_sorted(
+                        live_groups,
+                        live_eval.pressure_context,
+                        live_eval.sort,
+                    )
+                };
+                self.live_lens = self.lens;
+            }
         }
-        let eval = if historical || self.is_previewing_lens() {
-            self.lenses.evaluate(active_lens, snap)
-        } else {
-            self.lenses
-                .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
-                .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap))
-        };
-        let groups = eval.groups(snap);
-        self.cached_workloads = if historical {
-            classify_historical_sorted(groups, eval.pressure_context, eval.sort)
-        } else {
-            let updated = if self.last_stabilized_ts == Some(snap_ts) {
-                self.stabilizer
-                    .reproject(groups, eval.pressure_context, eval.sort)
+        if (historical || previewing)
+            && let Some(snap) = self.active_snapshot()
+        {
+            let active_lens = self.active_lens_index();
+            if historical {
+                let eval = self.lenses.evaluate(active_lens, snap);
+                self.cached_workloads =
+                    classify_historical_sorted(eval.groups(snap), eval.pressure_context, eval.sort);
             } else {
-                self.last_stabilized_ts = Some(snap_ts);
-                self.stabilizer
-                    .update_sorted(groups, eval.pressure_context, eval.sort)
-            };
-            self.live_lens = active_lens;
-            self.live_workloads.clone_from(&updated);
-            updated
-        };
+                let eval = self
+                    .lenses
+                    .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
+                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap));
+                let mut preview_stab = self.stabilizer.clone();
+                self.cached_workloads =
+                    preview_stab.reproject(eval.groups(snap), eval.pressure_context, eval.sort);
+            }
+        } else {
+            self.cached_workloads.clone_from(&self.live_workloads);
+        }
         self.reconcile_selection();
     }
 
     fn reconcile_selection(&mut self) {
+        if self.selected_workload_id.is_some() {
+            // Never silently retarget an explicit or inspected selection when its workload disappears.
+            return;
+        }
         let rows = self.display_workloads();
+        self.selected_workload_id = rows.first().map(|w| w.group.id.clone());
+    }
+
+    fn reconcile_filter_selection(&mut self) {
         if self.inspector_open && self.selected_workload_id.is_some() {
             return;
         }
+        let rows = self.display_workloads();
         if rows.is_empty() {
             self.selected_workload_id = None;
             return;

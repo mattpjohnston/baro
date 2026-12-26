@@ -461,6 +461,17 @@ pub fn group_workloads(processes: &[ProcessSample]) -> Vec<WorkloadGroup> {
     group_by(processes, Grouping::Workload)
 }
 
+/// Returns whether `id` exists under any unfiltered workload or process grouping for `processes`.
+#[must_use]
+pub fn contains_workload_id(processes: &[ProcessSample], id: &str) -> bool {
+    group_by(processes, Grouping::Workload)
+        .iter()
+        .any(|g| g.id == id)
+        || group_by(processes, Grouping::Process)
+            .iter()
+            .any(|g| g.id == id)
+}
+
 pub(crate) fn group_by(processes: &[ProcessSample], grouping: Grouping) -> Vec<WorkloadGroup> {
     let by_pid: HashMap<u32, usize> = processes
         .iter()
