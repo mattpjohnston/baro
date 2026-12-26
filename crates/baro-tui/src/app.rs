@@ -1252,6 +1252,13 @@ impl AppState {
         .flatten()
     }
 
+    #[must_use]
+    fn committed_auto_hold(&self) -> Option<usize> {
+        (self.is_inspecting_auto() && self.lenses.label(self.lens) == Lens::Auto.label())
+            .then_some(self.held_auto_lens)
+            .flatten()
+    }
+
     fn sync_auto_hold(&mut self) {
         if self.lenses.label(self.lens) != Lens::Auto.label() {
             self.held_auto_lens = None;
@@ -2070,7 +2077,7 @@ impl AppState {
             if needs_live_update && let Some(snap) = self.active_snapshot() {
                 let live_eval = self
                     .lenses
-                    .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
+                    .evaluate_live_with_hold(self.lens, &self.history, self.committed_auto_hold())
                     .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
                 let live_groups = live_eval.groups(snap);
                 self.live_workloads = if self.last_stabilized_ts == Some(snap_ts) {

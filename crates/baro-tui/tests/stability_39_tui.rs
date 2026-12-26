@@ -2007,3 +2007,113 @@ fn cli_and_tui_match_exact_timestamp_semantics_for_unavailable_gpu_network_and_w
     listener.join().map_err(|_| "listener thread panicked")?;
     Ok(())
 }
+
+fn compute_and_quiet_pair_with_cpu_worker() -> TestResult<(SystemSnapshot, SystemSnapshot)> {
+    let mut compute = SimCollector::with_scenario(7, SimScenario::MlDataloader).collect()?;
+    compute.frame = None;
+    compute.memory.psi = None;
+    compute.memory.pressure_pct = Percent::new(20.0);
+    compute.processes.push(ProcessSample {
+        pid: Pid::new(4040).ok_or("pid")?,
+        ppid: 1,
+        name: Arc::from("worker-cpu"),
+        cmdline: Arc::from("worker-cpu --batch"),
+        cwd: Some(Arc::from("/srv/batch")),
+        session_tag: None,
+        cpu_pct: NonNegF32::new(480.0),
+        rss: Bytes(512 * 1_048_576),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+    });
+    let mut quiet = compute.clone();
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+    Ok((compute, quiet))
+}
+
+#[test]
+fn tui_lens_preview_preserves_committed_auto_hold_across_live_ticks() -> TestResult {
+    let mut config = LensConfig::default();
+    let compute = config
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.base == Lens::MlCompute)
+        .ok_or("compute profile")?;
+    compute.filter = String::from("train");
+    let book = LensBook::try_from(config)?;
+    let auto_idx = book
+        .visible()
+        .position(|label| label == "Auto")
+        .ok_or("Auto lens")?;
+
+    let (compute_snap, quiet) = compute_and_quiet_pair_with_cpu_worker()?;
+    let mut state = AppState::new(ThemeKind::Dark).with_lenses(book);
+    state.set_lens(auto_idx);
+    for i in 0..3_u64 {
+        let mut frame = quiet.clone();
+        frame.timestamp_ms += i * 1_000;
+        state.push_snapshot(frame);
+    }
+    assert_eq!(state.evaluated().ok_or("eval")?.label, "Auto (Default)");
+    assert!(
+        state
+            .display_workloads()
+            .iter()
+            .any(|row| row.group.label == "worker-cpu")
+    );
+
+    // Inspect so committed Auto holds Default, then preview a non-Auto lens while Compute ticks.
+    state.handle_key(press(KeyCode::Enter));
+    assert!(state.inspector_open);
+    state.handle_key(press(KeyCode::Char('v')));
+    state.handle_key(press(KeyCode::Down));
+    assert!(state.is_previewing_lens() && state.active_lens_index() != auto_idx);
+    for i in 3..6_u64 {
+        let mut frame = compute_snap.clone();
+        frame.timestamp_ms += i * 1_000;
+        state.push_snapshot(frame);
+    }
+
+    // Cancelling preview must restore held Auto (Default) rows instead of Compute's filtered cache.
+    state.handle_key(press(KeyCode::Esc));
+    assert!(state.inspector_open && !state.is_previewing_lens());
+    assert_eq!(
+        state.evaluated().ok_or("held eval")?.label,
+        "Auto (Default)"
+    );
+    assert!(
+        state
+            .auto_reason()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("held while inspecting")),
+        "{:?}",
+        state.auto_reason()
+    );
+    let restored: Vec<&str> = state
+        .display_workloads()
+        .iter()
+        .map(|row| row.group.label.as_str())
+        .collect();
+    assert!(restored.contains(&"worker-cpu"), "{restored:?}");
+
+    // Closing the inspector releases the Auto hold and applies Compute's filter immediately.
+    state.handle_key(press(KeyCode::Esc));
+    assert!(!state.inspector_open);
+    assert_eq!(
+        state.evaluated().ok_or("released eval")?.label,
+        "Auto (Compute)"
+    );
+    let released: Vec<&str> = state
+        .display_workloads()
+        .iter()
+        .map(|row| row.group.label.as_str())
+        .collect();
+    assert!(
+        !released.contains(&"worker-cpu") && released.iter().any(|label| label.contains("train")),
+        "{released:?}"
+    );
+    Ok(())
+}

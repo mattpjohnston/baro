@@ -208,7 +208,7 @@ impl BaroGuiView {
         let label = self.state.lenses.label(idx);
         let snap = snapshot?;
         let hold = (label == "Auto")
-            .then(|| self.state.active_auto_hold())
+            .then(|| self.state.committed_auto_hold())
             .flatten();
         let ev = if self.state.is_scrubbed() {
             self.state.lenses.evaluate(idx, snap)

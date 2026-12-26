@@ -1062,7 +1062,9 @@ impl GuiState {
             .flatten()
     }
 
-    fn committed_auto_hold(&self) -> Option<usize> {
+    /// Resolved lens held for the committed `Auto` lens during active inspection, or `None`.
+    #[must_use]
+    pub fn committed_auto_hold(&self) -> Option<usize> {
         (self.is_inspecting() && self.lenses.label(self.committed_lens()) == Lens::Auto.label())
             .then_some(self.held_auto_lens)
             .flatten()

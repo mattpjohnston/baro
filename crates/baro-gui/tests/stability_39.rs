@@ -1590,3 +1590,126 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
     )?;
     Ok(())
 }
+
+fn ml_and_quiet_pair() -> TestResult<(SystemSnapshot, SystemSnapshot)> {
+    let mut compute = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+        .collect()
+        .map_err(|err| err.to_string())?;
+    compute.frame = None;
+    compute.memory.psi = None;
+    compute.memory.pressure_pct = Percent::new(20.0);
+    let mut quiet = compute.clone();
+    quiet.gpus.clear();
+    for proc in &mut quiet.processes {
+        proc.vram = Bytes(0);
+        proc.session_tag = None;
+    }
+    Ok((compute, quiet))
+}
+
+#[test]
+fn gui_auto_picker_subtitle_preserves_inspection_hold_while_previewing_other_lens() -> TestResult {
+    let book = LensBook::default();
+    let default_idx = book
+        .visible()
+        .position(|label| label == "Default")
+        .ok_or("Default lens")?;
+    let auto_idx = book
+        .visible()
+        .position(|label| label == "Auto")
+        .ok_or("Auto lens")?;
+    let (compute_snap, quiet) = ml_and_quiet_pair()?;
+
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable).with_lenses(book);
+    state.set_lens(auto_idx);
+    for i in 0..3_u64 {
+        let mut frame = quiet.clone();
+        frame.timestamp_ms += i * 1_000;
+        state.push_local_snapshot(frame);
+    }
+    assert_eq!(state.lens_label(), "Auto (Default)");
+
+    let (view, mut vcx) =
+        mount_gui(state, size(px(1120.0), px(700.0))).map_err(|err| format!("{err:?}"))?;
+    vcx.update_entity(&view, |v, cx| {
+        v.state
+            .select_workload(String::from("inspect-target"), true);
+        cx.notify();
+    });
+    for i in 3..6_u64 {
+        let mut frame = compute_snap.clone();
+        frame.timestamp_ms += i * 1_000;
+        push_frame(&view, &mut vcx, frame)?;
+    }
+
+    let expected_held = "Default · Auto suggests Compute (held while inspecting)";
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(v.state.lens_label(), "Auto (Default)");
+        assert_eq!(
+            v.rendered_auto_reason(v.state.active_view().snapshot),
+            expected_held
+        );
+        Ok(())
+    })?;
+
+    // Preview Compute in mounted picker: Auto row subtitle must retain the committed hold.
+    vcx.simulate_keystrokes("v");
+    let compute_choice = vcx
+        .debug_bounds("baro-lens-choice-3")
+        .ok_or("mounted Compute choice in picker")?;
+    vcx.simulate_click(compute_choice.center(), Modifiers::none());
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(v.state.lens_label(), "Compute");
+        assert_eq!(
+            v.rendered_lens_choice_preview(auto_idx).as_deref(),
+            Some(expected_held)
+        );
+        Ok(())
+    })?;
+
+    // Escape cancels preview and restores held Auto (Default); CloseInspector releases the hold.
+    vcx.simulate_keystrokes("escape");
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(v.state.lens_label(), "Auto (Default)");
+        assert_eq!(
+            v.rendered_auto_reason(v.state.active_view().snapshot),
+            expected_held
+        );
+        Ok(())
+    })?;
+    vcx.update_entity(&view, |v, cx| {
+        v.state.apply_action(GuiAction::CloseInspector);
+        cx.notify();
+    });
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(v.state.lens_label(), "Auto (Compute)");
+        let unheld = v
+            .rendered_lens_choice_preview(auto_idx)
+            .ok_or("unheld Auto picker subtitle")?;
+        assert!(
+            unheld.starts_with("Compute") && !unheld.contains("held while inspecting"),
+            "{unheld:?}"
+        );
+        Ok(())
+    })?;
+
+    // Non-Auto committed lens during inspection must not attach a hold to Auto preview.
+    vcx.update_entity(&view, |v, cx| {
+        v.state.set_lens(default_idx);
+        v.state
+            .select_workload(String::from("inspect-target"), true);
+        cx.notify();
+    });
+    vcx.read_entity(&view, |v, _| -> TestResult {
+        assert_eq!(v.state.committed_auto_hold(), None);
+        let sub = v
+            .rendered_lens_choice_preview(auto_idx)
+            .ok_or("Auto picker subtitle while committed Default")?;
+        assert!(
+            sub.starts_with("Compute") && !sub.contains("held while inspecting"),
+            "{sub:?}"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
