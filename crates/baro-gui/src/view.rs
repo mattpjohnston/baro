@@ -1613,14 +1613,14 @@ impl BaroGuiView {
         });
         let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
         let inspector_overlay = available < sidebar_w + inspector_w;
-        let net_budget = subsystem_context_budget_rems(
+        let net_layout = network_row_layout(
             viewport_w - sidebar_w,
             self.state.inspector_open && !inspector_overlay,
             inspector_w,
             window.rem_size() / px(1.0),
             style.metrics,
         );
-        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, net_budget, cx);
+        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, net_layout, cx);
         let inspector_amount = self.motion.inspector.value_at(Instant::now());
         let inspector = self.state.inspector_open.then(|| {
             self.render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
@@ -2390,7 +2390,7 @@ impl BaroGuiView {
         workspace_scroll: &ScrollHandle,
         pal: &GuiPalette,
         style: UiFrameStyle,
-        context_budget_rems: f32,
+        network_layout: NetworkRowLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let pad_x = px(style.metrics.section_pad_x);
@@ -2472,7 +2472,7 @@ impl BaroGuiView {
                     pal,
                     style.metrics,
                     self.state.is_scrubbed() || self.state.waiting_for_reading(),
-                    context_budget_rems,
+                    network_layout,
                 ))
                 .child(self.render_workloads_section(view, ev, pal, style, cx));
         } else if !expired {
@@ -3771,6 +3771,7 @@ pub struct SubsystemRowView {
     pub context: String,
 }
 
+const SUBSYS_GAUGE_PX: f32 = 136.0;
 const NET_RX_TX_REMS: f32 = 5.5;
 const NET_DROPS_REMS: f32 = 6.25;
 const NET_ERRORS_REMS: f32 = 6.75;
@@ -3785,13 +3786,19 @@ const NET_EVENTS_ONLY_REMS: f32 = NET_DROPS_REMS + NET_ERRORS_REMS + NET_GAP_REM
 const NET_COMPACT_EVENTS_REMS: f32 = NET_COMPACT_EVENT_REMS * 2.0 + NET_GAP_REMS;
 const NET_TIGHT_EVENTS_REMS: f32 = NET_TIGHT_EVENT_REMS * 2.0 + NET_GAP_REMS;
 
-fn subsystem_context_budget_rems(
+#[derive(Clone, Copy)]
+struct NetworkRowLayout {
+    gauge_px: f32,
+    context_budget_rems: f32,
+}
+
+fn network_row_layout(
     base_workspace_w: f32,
     inline_inspector_open: bool,
     inspector_w: f32,
     rem_px: f32,
     metrics: DensityMetrics,
-) -> f32 {
+) -> NetworkRowLayout {
     let rem = rem_px.max(1.0);
     let workspace_w = (base_workspace_w
         - if inline_inspector_open {
@@ -3800,11 +3807,25 @@ fn subsystem_context_budget_rems(
             0.0
         })
     .max(0.0);
-    // Exact rendered prefix before context:
-    // - literal px: section horizontal padding (`2 * section_pad_x`) + gauge (`136px`)
+    // Exact rendered prefix before context (excluding the blank network gauge spacer):
+    // - literal px: section horizontal padding (`2 * section_pad_x`)
     // - rem-scaled: label (`4.75rem`) + 3 row gaps (`2.25rem`) + `fixed_mono_cell(..., 72.0)` (`4.5rem`) = `11.5rem`
-    let fixed_px = 2.0 * metrics.section_pad_x + 136.0 + 11.5 * rem;
-    (workspace_w - fixed_px).max(0.0) / rem
+    let base_prefix_px = 2.0 * metrics.section_pad_x + 11.5 * rem;
+    let remaining_with_gauge = (workspace_w - base_prefix_px - SUBSYS_GAUGE_PX).max(0.0);
+    let min_tight_px = NET_TIGHT_EVENTS_REMS * rem;
+    // Keep the network reading aligned with sibling rows whenever `>= 6.0rem` remain for
+    // `2.75rem` `{count}d`/`{count}e` slots; reclaim unused blank gauge width below `6.0rem`
+    // (with a 2px safety margin against float rounding) before shrinking slots.
+    let gauge_px = if remaining_with_gauge >= min_tight_px {
+        SUBSYS_GAUGE_PX
+    } else {
+        (workspace_w - base_prefix_px - min_tight_px - 2.0).clamp(0.0, SUBSYS_GAUGE_PX)
+    };
+    let context_budget_rems = (workspace_w - base_prefix_px - gauge_px).max(0.0) / rem;
+    NetworkRowLayout {
+        gauge_px,
+        context_budget_rems,
+    }
 }
 
 fn network_context_slot(
@@ -3865,7 +3886,7 @@ fn render_subsystems_section(
     pal: &GuiPalette,
     metrics: DensityMetrics,
     scrubbed: bool,
-    context_budget_rems: f32,
+    network_layout: NetworkRowLayout,
 ) -> Div {
     let rows = build_subsystem_rows(snap, ev);
 
@@ -3887,13 +3908,7 @@ fn render_subsystems_section(
         ));
 
     for (idx, row) in rows.into_iter().enumerate() {
-        container = container.child(render_subsystem_row(
-            idx,
-            row,
-            pal,
-            metrics,
-            context_budget_rems,
-        ));
+        container = container.child(render_subsystem_row(idx, row, pal, metrics, network_layout));
     }
 
     container
@@ -3913,6 +3928,7 @@ fn render_subsystem_context_fields(row: &SubsystemRowView, context_budget_rems: 
                         .w(slot_w)
                         .debug_selector(move || format!("baro-net-ctx-{field_idx}"))
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .whitespace_nowrap()
                         .child(text),
                 )
@@ -3933,7 +3949,7 @@ fn render_subsystem_row(
     row: SubsystemRowView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
-    context_budget_rems: f32,
+    network_layout: NetworkRowLayout,
 ) -> Stateful<Div> {
     let fill_color = if row.state == HealthState::Healthy {
         pal.accent
@@ -3942,7 +3958,13 @@ fn render_subsystem_row(
     };
     let ratio = (row.pct / 100.0).clamp(0.0, 1.0);
     let track_empty = pal.track_empty;
-    let context_children = render_subsystem_context_fields(&row, context_budget_rems);
+    let gauge_px = if row.metric == Metric::Network {
+        network_layout.gauge_px
+    } else {
+        SUBSYS_GAUGE_PX
+    };
+    let context_children =
+        render_subsystem_context_fields(&row, network_layout.context_budget_rems);
 
     div()
         .id(SharedString::from(format!("subsys-row-{idx}")))
@@ -3964,7 +3986,7 @@ fn render_subsystem_row(
                 .text_color(pal.text_secondary)
                 .child(row.label),
         )
-        .child(div().w(px(136.0)).flex_shrink_0().h(px(8.0)).when(
+        .child(div().w(px(gauge_px)).flex_shrink_0().h(px(8.0)).when(
             row.metric != Metric::Network && row.primary != "--",
             |gauge| {
                 gauge.child(

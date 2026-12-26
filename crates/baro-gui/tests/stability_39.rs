@@ -1322,6 +1322,13 @@ fn verify_compact_network_slots_mounted(
     let drops_bounds = before.get(1).ok_or("drops")?.1;
     let errs_bounds = before.get(2).ok_or("errs")?.1;
     let expected_slot_px = spec.expected_slot_rems * actual_rem;
+    if spec.zoom_steps == 8 {
+        assert!(
+            drops_bounds.size.width / px(1.0) >= 73.0 && errs_bounds.size.width / px(1.0) >= 73.0,
+            "{}: 2x slot width too narrow for 9999d/9999e (72.7px): drops={drops_bounds:?} errs={errs_bounds:?}",
+            spec.label
+        );
+    }
     assert!(
         (drops_bounds.size.width / px(1.0) - expected_slot_px).abs() < 0.5
             && (errs_bounds.size.width / px(1.0) - expected_slot_px).abs() < 0.5,
@@ -1375,20 +1382,22 @@ fn verify_compact_network_slots_mounted(
 
 #[test]
 fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() -> TestResult {
-    let compact_cases: [(u64, u64, &str, &str); 6] = [
+    let compact_cases: [(u64, u64, &str, &str); 7] = [
         (0, 0, "0d/s", "0e/s"),
         (8, 0, "8d/s", "0e/s"),
         (8, 2, "8d/s", "2e/s"),
         (0, 2, "0d/s", "2e/s"),
-        (10_000, 2, "10kd/s", "2e/s"),
+        (9_999, 9_999, "9999d/s", "9999e/s"),
+        (10_000, 10_000, "10kd/s", "10ke/s"),
         (0, 0, "0d/s", "0e/s"),
     ];
-    let tight_cases: [(u64, u64, &str, &str); 6] = [
+    let tight_cases: [(u64, u64, &str, &str); 7] = [
         (0, 0, "0d", "0e"),
         (8, 0, "8d", "0e"),
         (8, 2, "8d", "2e"),
         (0, 2, "0d", "2e"),
-        (10_000, 2, "10kd", "2e"),
+        (9_999, 9_999, "9999d", "9999e"),
+        (10_000, 10_000, "10kd", "10ke"),
         (0, 0, "0d", "0e"),
     ];
     let mut frames = Vec::with_capacity(compact_cases.len());
@@ -1404,7 +1413,8 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
 
     // 560px@1x (`13.0rem`), 900px@2x (`11.375rem` — catches rem-vs-px overestimate of 13.625rem),
     // and 800px@2x (`8.25rem`) select compact `3.75rem` slots (`d/s`, `e/s`); 768px@2x (`7.25rem`)
-    // selects tight `2.75rem` slots (`d`, `e`), keeping both counters on line 1 within row bounds.
+    // and 640px@2x (reclaiming unused blank network gauge width to hold `>= 6.0rem`) both keep full
+    // `2.75rem` (`88px >= 73px` for `9999d`/`9999e` at 2x) tight slots on line 1 without clipping.
     for spec in [
         CompactNetCase {
             viewport: size(px(560.0), px(700.0)),
@@ -1430,16 +1440,23 @@ fn narrow_gui_network_slots_preserve_identity_and_geometry_across_transitions() 
     ] {
         verify_compact_network_slots_mounted(&spec, &frames, &compact_cases)?;
     }
-    verify_compact_network_slots_mounted(
-        &CompactNetCase {
+    for spec in [
+        CompactNetCase {
             viewport: size(px(768.0), px(700.0)),
             zoom_steps: 8,
             expected_budget_rems: 7.25,
             expected_slot_rems: 2.75,
             label: "768px@2x",
         },
-        &frames,
-        &tight_cases,
-    )?;
+        CompactNetCase {
+            viewport: size(px(640.0), px(700.0)),
+            zoom_steps: 8,
+            expected_budget_rems: 6.0625,
+            expected_slot_rems: 2.75,
+            label: "640px@2x",
+        },
+    ] {
+        verify_compact_network_slots_mounted(&spec, &frames, &tight_cases)?;
+    }
     Ok(())
 }
