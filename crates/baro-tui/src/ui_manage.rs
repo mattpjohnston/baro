@@ -992,7 +992,7 @@ fn render_host_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
     let hosts = hm.registry.list();
     let body_h = usize::from(chrome.body.height);
     if hosts.is_empty() {
-        let empty_msg = if hm.pending_io && !hm.loaded {
+        let empty_msg = if hm.pending_io {
             " Loading saved hosts..."
         } else {
             " No saved hosts in hosts.json. Press [a] to add a host."
