@@ -2117,3 +2117,71 @@ fn tui_lens_preview_preserves_committed_auto_hold_across_live_ticks() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn tui_startup_preferred_process_lens_initializes_visible_selection() -> TestResult {
+    let mut config = LensConfig::default();
+    let mut procs = Profile::preset(Lens::General);
+    procs.name = String::from("Procs");
+    procs.grouping = Grouping::Process;
+    config.profiles.push(procs);
+    config
+        .hosts
+        .insert(String::from("local"), String::from("Procs"));
+    let book = LensBook::try_from(config)?;
+
+    // Mirror `baro --demo` startup: seed history under Default, then apply local preferred lenses.
+    let seeded = AppState::with_history(
+        vec![base_snapshot(410_000)?],
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let seeded_id = seeded
+        .selected_workload_id
+        .clone()
+        .ok_or("seeded default selection")?;
+    assert!(
+        !seeded_id.starts_with("pid:"),
+        "expected Default grouping ID before preferred lens load, got {seeded_id:?}"
+    );
+
+    let mut state = seeded.with_lenses(book);
+    assert_eq!(state.lenses.label(state.lens), "Procs");
+    assert_eq!(state.selected_display_index(), Some(0));
+    let startup_id = state
+        .selected_workload_id
+        .clone()
+        .ok_or("preferred lens startup selection")?;
+    assert!(
+        startup_id.starts_with("pid:"),
+        "expected process-grouped startup selection under Procs, got {startup_id:?}"
+    );
+    assert_eq!(
+        state
+            .display_workloads()
+            .first()
+            .map(|row| row.group.id.as_str()),
+        Some(startup_id.as_str())
+    );
+
+    // Pressing Enter opens the inspector on the highlighted process rather than "Workload hidden".
+    state.handle_key(press(KeyCode::Enter));
+    assert!(state.inspector_open);
+    let inspected_screen = render_to_string(&state, 100, 32);
+    assert!(
+        inspected_screen.contains("Inspector:") && !inspected_screen.contains("Workload hidden"),
+        "startup preferred lens should inspect the visible process:\n{inspected_screen}"
+    );
+
+    // Subsequent lens changes after startup still preserve selection without silent retargeting.
+    state.set_lens(0);
+    assert_eq!(
+        state.selected_workload_id.as_deref(),
+        Some(startup_id.as_str())
+    );
+    let switched_screen = render_to_string(&state, 100, 32);
+    assert!(
+        switched_screen.contains("Workload hidden"),
+        "post-startup lens change should preserve inspected selection as hidden:\n{switched_screen}"
+    );
+    Ok(())
+}

@@ -652,10 +652,14 @@ impl AppState {
             peer.stabilizer = WorkloadStabilizer::new();
             peer.cached_workloads.clear();
             peer.live_workloads.clear();
+            peer.selected_workload_id = None;
         }
         let preferred = self.peers.get(self.active_host).map_or(0, |peer| peer.lens);
         self.last_stabilized_ts = None;
         self.stabilizer = WorkloadStabilizer::new();
+        // Re-initialize startup selection under the preferred lens rather than keeping
+        // a pre-seeded Default grouping ID (e.g. `tree:`/`session:` vs `pid:`).
+        self.selected_workload_id = None;
         self.set_lens(preferred);
         self
     }
