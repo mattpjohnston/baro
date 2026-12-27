@@ -731,9 +731,34 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 35] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 40] = [
     ("connection timed out", "Connection timed out", &[]),
     ("I/O error", "I/O error", &[]),
+    (
+        "timed out resolving lab:47621: DNS lookup capacity reached",
+        "DNS lookup capacity reached",
+        &["lab", "47621"],
+    ),
+    (
+        "tcp://lab:47621: timed out resolving lab:47621: DNS lookup capacity reached",
+        "tcp endpoint: DNS lookup capacity reached",
+        &["lab", "47621"],
+    ),
+    (
+        "unix:///tmp/Team: timeout.sock. Network is unreachable",
+        "unix endpoint: Network is unreachable",
+        &["/tmp", "Team", "timeout.sock"],
+    ),
+    (
+        "unix:///tmp/Dr. timeout.sock",
+        "unix endpoint",
+        &["/tmp", "Dr.", "timeout"],
+    ),
+    (
+        "unix:///tmp/caf\u{00e9}\u{001b}[31m.sock: PERMISSION DENIED",
+        "unix endpoint: Permission denied",
+        &["/tmp", "caf\u{00e9}", "[31m", ".sock"],
+    ),
     (
         "[2001:db8::1]:47621",
         "Connection failed",

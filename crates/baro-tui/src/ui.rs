@@ -3766,8 +3766,29 @@ fn find_earliest_endpoint_or_path(s: &str) -> Option<(usize, &'static str)> {
     None
 }
 
+fn contains_cause_token(haystack: &str, needle: &str) -> bool {
+    for (idx, _) in haystack.match_indices(needle) {
+        let before = haystack.get(..idx).and_then(|s| s.chars().next_back());
+        let before_ok = before.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-'));
+        let after_slice = haystack.get(idx + needle.len()..).unwrap_or("");
+        let mut after_chars = after_slice.chars();
+        let after = after_chars.next();
+        let after_next = after_chars.next();
+        let after_ok = match after {
+            None => true,
+            Some('.') => after_next.is_none_or(|c| !c.is_alphanumeric()),
+            Some(c) => !c.is_alphanumeric() && !matches!(c, '_' | '-'),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_poll_error_cause(text: &str) -> Option<&'static str> {
-    const CAUSES: [(&str, &str); 24] = [
+    const CAUSES: [(&str, &str); 26] = [
+        ("dns lookup capacity reached", "DNS lookup capacity reached"),
         ("no such file or directory", "No such file or directory"),
         ("permission denied", "Permission denied"),
         ("access is denied", "Permission denied"),
@@ -3789,14 +3810,15 @@ fn classify_poll_error_cause(text: &str) -> Option<&'static str> {
         ("unknown host", "Unknown host"),
         ("failed to resolve", "Unknown host"),
         ("name or service not known", "Unknown host"),
-        ("dns", "Unknown host"),
+        ("no address associated with hostname", "Unknown host"),
+        ("temporary failure in name resolution", "Unknown host"),
         ("daemon stopped", "Daemon stopped"),
         ("too many active subscribers", "Too many active subscribers"),
     ];
     let lower = text.to_ascii_lowercase();
     CAUSES
         .iter()
-        .find_map(|&(needle, label)| lower.contains(needle).then_some(label))
+        .find_map(|&(needle, label)| contains_cause_token(&lower, needle).then_some(label))
 }
 
 fn sanitize_poll_error_for_display(raw: &str) -> String {
@@ -3811,7 +3833,7 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
         let tail = cleaned.get(start..).unwrap_or("");
         let cause = tail
             .rfind(": ")
-            .or_else(|| tail.rfind(". "))
+            .max(tail.rfind(". "))
             .and_then(|pos| tail.get(pos + 2..))
             .and_then(classify_poll_error_cause);
         return match cause {
