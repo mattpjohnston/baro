@@ -630,6 +630,11 @@ fn f02_uri_shaped_saved_labels_never_leak_endpoints() -> Result<(), Box<dyn std:
             "unix:///private/ssh-payroll.sock",
             &["ssh:", "alice", "payroll.internal", "ssh-payroll"][..],
         ),
+        (
+            "TcP:payroll",
+            "unix:///private/tcp-payroll.sock",
+            &["TcP:", "tcp:", "payroll", "tcp-payroll"][..],
+        ),
     ] {
         let _ = fs::remove_file(&hosts_path);
         let add_uri_label = sb.run(&["hosts", "add", saved_label, saved_endpoint])?;

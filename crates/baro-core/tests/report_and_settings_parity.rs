@@ -576,6 +576,11 @@ fn short_history_and_unconstrained_notice_baselines_report_honest_provenance()
             .rationale
             .contains("Selected representative reading")
     );
+    assert_eq!(
+        baro_core::report::baseline_label(&short_rep.baseline),
+        "Short preceding baseline"
+    );
+    assert_eq!(short_rep.baseline.label(), "Short preceding baseline");
     assert!(
         short_rep
             .render_text_summary()
@@ -611,6 +616,14 @@ fn short_history_and_unconstrained_notice_baselines_report_honest_provenance()
             && notice_base_rep.baseline.rationale.contains("Notice"),
         "expected unconstrained Notice rationale, got: {}",
         notice_base_rep.baseline.rationale
+    );
+    assert_eq!(
+        baro_core::report::baseline_label(&notice_base_rep.baseline),
+        "Preceding unconstrained period"
+    );
+    assert_eq!(
+        notice_base_rep.baseline.label(),
+        "Preceding unconstrained period"
     );
     assert!(
         notice_base_rep

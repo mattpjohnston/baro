@@ -901,7 +901,7 @@ impl IncidentReport {
         let _ = writeln!(
             out,
             "Baseline: {} ({} candidates) — {}",
-            baseline_summary_label(&self.baseline),
+            baseline_label(&self.baseline),
             self.baseline.candidate_sample_count,
             self.baseline.rationale
         );
@@ -1873,7 +1873,18 @@ fn select_pinned_baseline(
     ))
 }
 
-fn baseline_summary_label(baseline: &BaselineSelection) -> &'static str {
+impl BaselineSelection {
+    /// Returns the human-readable baseline provenance label shared across CLI, TUI, and GUI.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        baseline_label(self)
+    }
+}
+
+/// Formats a truthful sentence-case baseline provenance label distinguishing short,
+/// Notice-bearing unconstrained, and contiguous healthy baselines.
+#[must_use]
+pub fn baseline_label(baseline: &BaselineSelection) -> &'static str {
     if baseline.strategy == BaselineStrategy::PrecedingContiguousHealthy {
         if baseline.rationale.starts_with("Short baseline:") {
             return "Short preceding baseline";
