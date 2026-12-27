@@ -29,7 +29,7 @@ export BARO_LENSES_PATH="$out/lenses.json" BARO_HOSTS_PATH="$out/hosts.json"
 export BARO_GUI_PREFS_PATH="$out/gui-preferences"
 cleanup() {
     if [[ -n ${panel:-} ]]; then kill -CONT "$panel" 2>/dev/null || true; fi
-    for pid in "${keyboard:-}" "${app:-}" "${panel:-}" "${daemon:-}" "${compositor:-}" "${registry:-}" "${bus:-}"; do
+    for pid in "${keyboard:-}" "${app:-}" "${panel:-}" "${daemon:-}" "${compositor:-}" "${registry:-}" "${a11y_launcher:-}" "${bus:-}"; do
         if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
     done
     wait
@@ -97,6 +97,10 @@ if $tray; then
     bus=$!
     wait_until test -S "$out/bus"
     if $accessibility; then
+        "${ATSPI_LAUNCHER:-/usr/libexec/at-spi-bus-launcher}" --launch-immediately >"$out/a11y-launcher.log" 2>&1 &
+        a11y_launcher=$!
+        a11y_bus_ready() { busctl --user status org.a11y.Bus >/dev/null 2>&1; }
+        wait_until a11y_bus_ready
         busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true
         export AT_SPI_BUS_ADDRESS
         AT_SPI_BUS_ADDRESS=$(busctl --user --json=short call org.a11y.Bus /org/a11y/bus org.a11y.Bus GetAddress | jq -er '.data[0]')

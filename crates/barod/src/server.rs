@@ -11,10 +11,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::fs::DirBuilder;
 #[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
+#[cfg(unix)]
+use rustix::event::{PollFd, PollFlags, poll};
 use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
@@ -22,7 +26,7 @@ use baro_core::history::HistoryStore;
 use baro_core::pairing::AccessScope;
 use baro_core::protocol::{
     ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
-    RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage,
+    RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage, StreamFrame,
     check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
 use baro_core::settings::DaemonSettings;
@@ -88,6 +92,10 @@ struct DaemonShared {
     changed: Condvar,
     shutdown: AtomicBool,
     restart_requested: AtomicBool,
+    #[cfg(unix)]
+    shutdown_pipe_rx: io::PipeReader,
+    #[cfg(unix)]
+    shutdown_pipe_tx: Mutex<Option<io::PipeWriter>>,
     instance_id: u64,
     active_tcp_clients: AtomicUsize,
     active_unix_clients: AtomicUsize,
@@ -187,6 +195,9 @@ impl DaemonServer {
             .unwrap_or_default()
             .as_nanos() as u64;
         let instance_id = (now_nanos ^ (u64::from(std::process::id()) << 32) ^ seq) | 1;
+        #[cfg(unix)]
+        let (shutdown_pipe_rx, shutdown_pipe_tx) =
+            io::pipe().map_err(|err| CollectError::Io(err.to_string()))?;
         let shared = Arc::new(DaemonShared {
             state: Mutex::new(DaemonState {
                 history,
@@ -196,6 +207,10 @@ impl DaemonServer {
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
+            #[cfg(unix)]
+            shutdown_pipe_rx,
+            #[cfg(unix)]
+            shutdown_pipe_tx: Mutex::new(Some(shutdown_pipe_tx)),
             instance_id,
             active_tcp_clients: AtomicUsize::new(0),
             active_unix_clients: AtomicUsize::new(0),
@@ -512,12 +527,101 @@ fn wait_tick_or_shutdown(shared: &Arc<DaemonShared>, interval: Duration) {
     }
 }
 
-fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
+#[cfg(unix)]
+fn wait_listener_or_shutdown<Fd: AsFd>(listener: &Fd, shared: &DaemonShared) -> bool {
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut fds = [
+            PollFd::new(listener, PollFlags::IN),
+            PollFd::new(&shared.shutdown_pipe_rx, PollFlags::IN | PollFlags::HUP),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return false;
+                }
+                if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+                    return false;
+                }
+                if let Some(listener_fd) = fds.first() {
+                    let revents = listener_fd.revents();
+                    if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                        return false;
+                    }
+                    if !revents.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_accept_loop<Fd, Conn, Accept, OnConn>(
+    listener: &Fd,
+    shared: &Arc<DaemonShared>,
+    mut accept: Accept,
+    mut on_conn: OnConn,
+) where
+    Fd: AsFd,
+    Accept: FnMut(&Fd) -> io::Result<Conn>,
+    OnConn: FnMut(Conn),
+{
+    while wait_listener_or_shutdown(listener, shared) {
+        while !shared.shutdown.load(Ordering::Acquire) {
+            match accept(listener) {
+                Ok(conn) => on_conn(conn),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+const NONBLOCKING_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[cfg(any(test, not(unix)))]
+fn wait_nonblocking_accept_backoff(shared: &DaemonShared, wait_for: Duration) {
+    let guard = match shared.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if !shared.shutdown.load(Ordering::Acquire) {
+        let _ = shared.changed.wait_timeout(guard, wait_for);
+    }
+}
+
+#[cfg(not(unix))]
+fn run_tcp_accept_loop<OnConn>(
+    listener: &TcpListener,
+    shared: &Arc<DaemonShared>,
+    mut on_conn: OnConn,
+) where
+    OnConn: FnMut((TcpStream, SocketAddr)),
+{
     while !shared.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _peer)) => spawn_tcp_client(stream, Arc::clone(shared)),
+            Ok(conn) => {
+                if shared.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                on_conn(conn);
+            }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
+                wait_nonblocking_accept_backoff(shared, NONBLOCKING_ACCEPT_POLL_INTERVAL);
             }
             Err(err)
                 if matches!(
@@ -531,28 +635,28 @@ fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
     }
 }
 
+fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
+    #[cfg(unix)]
+    run_accept_loop(listener, shared, TcpListener::accept, |(stream, _peer)| {
+        spawn_tcp_client(stream, Arc::clone(shared));
+    });
+    #[cfg(not(unix))]
+    run_tcp_accept_loop(listener, shared, |(stream, _peer)| {
+        spawn_tcp_client(stream, Arc::clone(shared));
+    });
+}
+
 fn accept_admin_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>, secret: [u8; 32]) {
-    while !shared.shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                if !peer.ip().is_loopback() {
-                    continue;
-                }
-                spawn_admin_tcp_client(stream, Arc::clone(shared), secret);
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::Interrupted
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionReset
-                ) => {}
-            Err(_) => break,
+    let handle_conn = |(stream, peer): (TcpStream, SocketAddr)| {
+        if !peer.ip().is_loopback() {
+            return;
         }
-    }
+        spawn_admin_tcp_client(stream, Arc::clone(shared), secret);
+    };
+    #[cfg(unix)]
+    run_accept_loop(listener, shared, TcpListener::accept, handle_conn);
+    #[cfg(not(unix))]
+    run_tcp_accept_loop(listener, shared, handle_conn);
 }
 
 fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secret: [u8; 32]) {
@@ -662,6 +766,20 @@ fn request_shutdown(shared: &Arc<DaemonShared>) {
     shared.shutdown.store(true, Ordering::Release);
     drop(guard);
     shared.changed.notify_all();
+    #[cfg(unix)]
+    signal_accept_shutdown(shared);
+}
+
+#[cfg(unix)]
+fn signal_accept_shutdown(shared: &DaemonShared) {
+    let writer = match shared.shutdown_pipe_tx.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(mut tx) = writer {
+        let _ = tx.write_all(&[1_u8]);
+        // Dropping `tx` closes the write end so every poll(2) accept loop wakes immediately.
+    }
 }
 
 fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
@@ -771,22 +889,9 @@ fn accept_unix_loop(
     shared: &Arc<DaemonShared>,
     privilege: ClientPrivilege,
 ) {
-    while !shared.shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _addr)) => spawn_unix_client(stream, Arc::clone(shared), privilege),
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::Interrupted
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionReset
-                ) => {}
-            Err(_) => break,
-        }
-    }
+    run_accept_loop(listener, shared, UnixListener::accept, |(stream, _addr)| {
+        spawn_unix_client(stream, Arc::clone(shared), privilege);
+    });
 }
 
 #[cfg(unix)]
@@ -895,35 +1000,39 @@ fn serve_stream<R: Read, W: Write>(
                 protocol_version,
                 since_ts_ms,
             } => {
-                if let Err(err) = check_protocol_version(protocol_version) {
-                    write_frame(
-                        &mut writer,
-                        &ServerMessage::Error {
-                            message: err.to_string(),
-                        },
-                    )?;
-                    return Err(err);
-                }
+                check_request_protocol_version(&mut writer, protocol_version)?;
                 let mut encoder = DeltaEncoder::new();
                 let _ = send_hello_and_backfill(&mut writer, shared, since_ts_ms, &mut encoder)?;
+            }
+            ClientRequest::RequestLatest { protocol_version } => {
+                check_request_protocol_version(&mut writer, protocol_version)?;
+                send_hello_and_latest(&mut writer, shared)?;
             }
             ClientRequest::Subscribe {
                 protocol_version,
                 since_ts_ms,
             } => {
-                if let Err(err) = check_protocol_version(protocol_version) {
-                    write_frame(
-                        &mut writer,
-                        &ServerMessage::Error {
-                            message: err.to_string(),
-                        },
-                    )?;
-                    return Err(err);
-                }
+                check_request_protocol_version(&mut writer, protocol_version)?;
                 stream_subscription(&mut writer, shared, since_ts_ms)?;
                 return Ok(());
             }
         }
+    }
+    Ok(())
+}
+
+fn check_request_protocol_version<W: Write>(
+    writer: &mut W,
+    protocol_version: u32,
+) -> Result<(), ProtocolError> {
+    if let Err(err) = check_protocol_version(protocol_version) {
+        write_frame(
+            writer,
+            &ServerMessage::Error {
+                message: err.to_string(),
+            },
+        )?;
+        return Err(err);
     }
     Ok(())
 }
@@ -1216,6 +1325,38 @@ fn handle_remote_restart<W: Write>(
     Ok(true)
 }
 
+fn send_hello_and_latest<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+) -> Result<(), ProtocolError> {
+    let (host_id, history_len, capacity, latest_snap) = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        (
+            guard.host_id.clone(),
+            guard.history.len(),
+            guard.history.capacity(),
+            guard.history.latest().cloned(),
+        )
+    };
+
+    write_frame(
+        writer,
+        &ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_id,
+            history_len,
+            history_capacity: capacity,
+            tick_ms: shared.tick_ms,
+        },
+    )?;
+
+    let frames = latest_snap.map_or_default(|snap| vec![StreamFrame::Full(Box::new(snap))]);
+    write_frame(writer, &ServerMessage::Backfill { frames, done: true })
+}
+
 fn send_hello_and_backfill<W: Write>(
     writer: &mut W,
     shared: &Arc<DaemonShared>,
@@ -1342,6 +1483,7 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     }
                     ClientRequest::Ping { .. }
                     | ClientRequest::RequestBackfill { .. }
+                    | ClientRequest::RequestLatest { .. }
                     | ClientRequest::Subscribe { .. } => None,
                 };
                 if let Some(message) = blocked_msg {
@@ -1451,10 +1593,11 @@ fn read_raw_frame<R: Read>(reader: &mut R) -> io::Result<Option<([u8; 4], Vec<u8
     Ok(Some((header, payload)))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn default_socket_parent_rejects_broad_mode_and_symlink_dirs() {
         use std::os::unix::fs::symlink;
@@ -1484,5 +1627,46 @@ mod tests {
             .expect("private directory default socket parent should succeed");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nonblocking_accept_backoff_wakes_immediately_on_shutdown() {
+        use baro_core::sim::SimCollector;
+
+        let mut sim = SimCollector::new(7);
+        let preseed = sim.preseed_history(1);
+        let srv = DaemonServer::spawn(
+            SimCollector::new(7),
+            DaemonConfig {
+                tick_ms: 500,
+                preseed,
+                ..DaemonConfig::default()
+            },
+        )
+        .expect("spawn server");
+        let shared = Arc::clone(&srv.shared);
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = Arc::clone(&entered);
+        let waiter = thread::spawn(move || {
+            entered_w.store(true, Ordering::Release);
+            let t0 = Instant::now();
+            wait_nonblocking_accept_backoff(&shared, Duration::from_secs(5));
+            t0.elapsed()
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(15));
+        srv.shutdown();
+        let elapsed = waiter.join().expect("waiter joined");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown must wake nonblocking accept condvar immediately: {elapsed:?}"
+        );
+
+        // Once shutdown is already set, backoff returns immediately without waiting.
+        let t_after = Instant::now();
+        wait_nonblocking_accept_backoff(&srv.shared, Duration::from_secs(5));
+        assert!(t_after.elapsed() < Duration::from_millis(100));
     }
 }
