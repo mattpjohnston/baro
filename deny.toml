@@ -1,5 +1,13 @@
 [advisories]
 yanked = "deny"
+ignore = [
+    # REASON(2026-12-27): zbus 6.x is upgraded to 6.9.0, while zbus 5.19.0 is transitively
+    # pinned by gpui_platform_linux 0.3.0 (accesskit_unix ^0.22, ashpd ^0.13) with no 5.x
+    # patch release on crates.io. Baro connects only to the local user session bus (out of
+    # scope per docs/SECURITY.md). Remove once upstream migrates to zbus >= 6.9.0 or ships
+    # a patched 5.x release.
+    { id = "RUSTSEC-2026-0724", reason = "Transitive zbus 5.19.0 pin via gpui_platform_linux 0.3.0 on local session bus; zbus 6.x upgraded to 6.9.0" },
+]
 
 [licenses]
 allow = [
