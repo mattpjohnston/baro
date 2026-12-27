@@ -601,11 +601,12 @@ pub struct BaroGuiView {
     hud_lifecycle: HudOverlayLifecycle,
     hud_generation: u64,
     active_hud_bounds: Option<Bounds<Pixels>>,
+    active_hud_display_id: Option<gpui::DisplayId>,
     quick_glance_lifecycle: QuickGlanceLifecycle,
     quick_glance_generation: u64,
     active_quick_glance_bounds: Option<Bounds<Pixels>>,
     last_quick_glance_anchor: Option<TrayAnchorPoint>,
-    last_overlay_text_scale: f32,
+    last_overlay_clearance: Pixels,
     last_quick_glance_blur: Option<Instant>,
     main_window_id: Option<WindowId>,
     keep_alive_in_tray: bool,
@@ -685,7 +686,6 @@ impl BaroGuiView {
         let init_display = crate::overlay_sys::display_preferences(
             crate::overlay_sys::DisplayPreferences::default(),
         );
-        let init_text_scale = init_display.text_scale.max(cx.text_scale_factor());
         let mut view = Self {
             state,
             settings: SettingsEditor::default(),
@@ -714,11 +714,12 @@ impl BaroGuiView {
             hud_lifecycle: HudOverlayLifecycle::Closed,
             hud_generation: 0,
             active_hud_bounds: None,
+            active_hud_display_id: None,
             quick_glance_lifecycle: QuickGlanceLifecycle::Closed,
             quick_glance_generation: 0,
             active_quick_glance_bounds: None,
             last_quick_glance_anchor: None,
-            last_overlay_text_scale: init_text_scale,
+            last_overlay_clearance: px(0.0),
             last_quick_glance_blur: None,
             main_window_id: None,
             keep_alive_in_tray: false,
@@ -795,6 +796,7 @@ impl BaroGuiView {
         self.focus_handle.focus(window, cx);
         self.state.set_window_active(window.is_window_active());
         self.sync_platform_appearance(window, cx);
+        self.reposition_overlays_for_clearance(Some(window), cx);
 
         let act_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.state.set_window_active(window.is_window_active());
@@ -995,7 +997,7 @@ impl BaroGuiView {
         if self.is_hud_active() {
             self.close_hud_overlay(cx);
         } else {
-            self.open_hud_overlay_inner(window, cx);
+            self.open_hud_overlay_inner(window, None, cx);
         }
     }
 
@@ -1057,6 +1059,10 @@ impl BaroGuiView {
         }
     }
 
+    fn current_overlay_toolbar_clearance(&self, cx: &gpui::App) -> Pixels {
+        self.overlay_toolbar_clearance(self.main_window_id.is_some(), cx)
+    }
+
     fn overlay_toolbar_clearance(&self, has_main_window: bool, cx: &gpui::App) -> Pixels {
         if !has_main_window {
             return px(0.0);
@@ -1065,23 +1071,24 @@ impl BaroGuiView {
         px(self.state.platform_chrome().toolbar_height_px * scale + 8.0)
     }
 
-    fn reposition_overlays_for_text_scale(
+    fn reposition_overlays_for_clearance(
         &mut self,
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
-        let current = self.text_scale(cx);
-        if (current - self.last_overlay_text_scale).abs() <= 0.001 {
+        let current = self.current_overlay_toolbar_clearance(cx);
+        if (current - self.last_overlay_clearance).abs() <= px(0.5) {
             return;
         }
-        self.last_overlay_text_scale = current;
+        self.last_overlay_clearance = current;
         let reopen_hud = self.is_hud_active() && !self.is_hud_in_window();
         let reopen_qg = self.is_quick_glance_open();
+        let hud_display = self.active_hud_display_id;
         if reopen_hud && reopen_qg {
             self.active_quick_glance_bounds = None;
         }
         if reopen_hud {
-            self.open_hud_overlay_inner(window, cx);
+            self.open_hud_overlay_inner(window, hud_display, cx);
         }
         if reopen_qg {
             let anchor = self.last_quick_glance_anchor;
@@ -1154,8 +1161,9 @@ impl BaroGuiView {
             chrome: self.state.platform_chrome(),
             wayland_layer_shell,
         };
+        let current_clearance = self.current_overlay_toolbar_clearance(cx);
         let top_clearance = if anchor.is_none() {
-            self.overlay_toolbar_clearance(self.main_window_id.is_some(), cx)
+            current_clearance
         } else {
             px(0.0)
         };
@@ -1164,6 +1172,7 @@ impl BaroGuiView {
             .flatten();
         let plan = build_quick_glance_window_plan_avoiding(target, top_clearance, avoid_hud);
         self.last_quick_glance_anchor = anchor;
+        self.last_overlay_clearance = current_clearance;
         self.active_quick_glance_bounds = Some(plan.target_bounds);
         let main_entity = cx.entity();
         self.quick_glance_lifecycle = QuickGlanceLifecycle::Opening { generation };
@@ -1210,7 +1219,7 @@ impl BaroGuiView {
 
     /// Opens (or re-anchors) the Gaming HUD overlay window at `self.state.hud_corner`.
     pub fn open_hud_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.open_hud_overlay_inner(Some(window), cx);
+        self.open_hud_overlay_inner(Some(window), None, cx);
     }
 
     fn probe_hud_overlay_support(
@@ -1237,7 +1246,50 @@ impl BaroGuiView {
         }
     }
 
-    fn open_hud_overlay_inner(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+    fn resolve_hud_display_bounds(
+        window: Option<&Window>,
+        server: OverlayDisplayServer,
+        preferred_display: Option<gpui::DisplayId>,
+        cx: &gpui::App,
+    ) -> (Option<gpui::DisplayId>, Bounds<Pixels>) {
+        let to_candidate = |d: Rc<dyn gpui::PlatformDisplay>| DisplayCandidate {
+            id: d.id(),
+            visible_bounds: d.visible_bounds(),
+        };
+        let window_display = window.and_then(|win| win.display(cx)).map(to_candidate);
+        let displays: Vec<DisplayCandidate> = cx.displays().into_iter().map(to_candidate).collect();
+        let primary_display = cx.primary_display().map(to_candidate);
+        let target = resolve_hud_display_target(
+            preferred_display,
+            window_display,
+            &displays,
+            primary_display,
+        );
+        let display_id = target.map(|d| d.id);
+        let display_bounds = target.map_or_else(
+            || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+            |d| d.visible_bounds,
+        );
+        let using_other_display = target
+            .zip(window_display)
+            .is_some_and(|(chosen, win_disp)| chosen.id != win_disp.id);
+        let overlay_bounds = if server == OverlayDisplayServer::X11
+            && !using_other_display
+            && let Some(win) = window
+        {
+            crate::overlay_sys::resolve_x11_monitor_bounds(win).unwrap_or(display_bounds)
+        } else {
+            display_bounds
+        };
+        (display_id, overlay_bounds)
+    }
+
+    fn open_hud_overlay_inner(
+        &mut self,
+        window: Option<&Window>,
+        preferred_display: Option<gpui::DisplayId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_offline_report_mode() {
             return;
         }
@@ -1277,23 +1329,10 @@ impl BaroGuiView {
             }
         }
 
-        let display = window
-            .and_then(|win| win.display(cx))
-            .or_else(|| cx.primary_display());
-        let display_id = display.as_ref().map(|d| d.id());
-        let display_bounds = display.map_or_else(
-            || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
-            |d| d.visible_bounds(),
-        );
-        let overlay_bounds = if server == OverlayDisplayServer::X11
-            && let Some(win) = window
-        {
-            crate::overlay_sys::resolve_x11_monitor_bounds(win).unwrap_or(display_bounds)
-        } else {
-            display_bounds
-        };
+        let (display_id, overlay_bounds) =
+            Self::resolve_hud_display_bounds(window, server, preferred_display, cx);
         let corner = self.state.hud_corner;
-        let top_clearance = self.overlay_toolbar_clearance(self.main_window_id.is_some(), cx);
+        let top_clearance = self.current_overlay_toolbar_clearance(cx);
         let avoid_qg = self
             .is_quick_glance_open()
             .then_some(self.active_quick_glance_bounds)
@@ -1309,7 +1348,9 @@ impl BaroGuiView {
             self.open_hud_in_window(cx);
             return;
         };
+        self.active_hud_display_id = display_id;
         self.active_hud_bounds = Some(plan.target_bounds);
+        self.last_overlay_clearance = top_clearance;
         let target_scale = window.map_or(1.0, |win| win.scale_factor().max(0.1));
         let main_entity = cx.entity();
 
@@ -1353,6 +1394,7 @@ impl BaroGuiView {
             });
         }
         self.active_hud_bounds = None;
+        self.active_hud_display_id = None;
         self.hud_lifecycle = HudOverlayLifecycle::InWindow;
         if self.main_window_id.is_none() {
             self.request_open_main_window(cx);
@@ -1367,7 +1409,8 @@ impl BaroGuiView {
         }
         self.state.apply_action(GuiAction::CycleHudCorner);
         if self.is_hud_active() && !self.is_hud_in_window() {
-            self.open_hud_overlay_inner(window, cx);
+            let hud_display = self.active_hud_display_id;
+            self.open_hud_overlay_inner(window, hud_display, cx);
         }
         cx.notify();
     }
@@ -1412,6 +1455,7 @@ impl BaroGuiView {
     fn take_hud_for_shutdown(&mut self) -> Option<WindowHandle<HudOverlayView>> {
         self.hud_generation = self.hud_generation.wrapping_add(1);
         self.active_hud_bounds = None;
+        self.active_hud_display_id = None;
         match std::mem::replace(&mut self.hud_lifecycle, HudOverlayLifecycle::Closed) {
             HudOverlayLifecycle::Closed
             | HudOverlayLifecycle::Opening { .. }
@@ -1426,6 +1470,7 @@ impl BaroGuiView {
         {
             self.hud_generation = self.hud_generation.wrapping_add(1);
             self.active_hud_bounds = None;
+            self.active_hud_display_id = None;
             self.hud_lifecycle = HudOverlayLifecycle::Closed;
             cx.notify();
         }
@@ -1433,7 +1478,8 @@ impl BaroGuiView {
 
     fn reanchor_hud_after_corner_change(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.is_hud_active() && !self.is_hud_in_window() {
-            self.open_hud_overlay(window, cx);
+            let hud_display = self.active_hud_display_id;
+            self.open_hud_overlay_inner(Some(window), hud_display, cx);
         }
     }
 
@@ -2629,7 +2675,7 @@ impl Render for BaroGuiView {
             self.sync_platform_appearance(window, cx);
         }
         window.set_rem_size(px(16.0 * self.text_scale(cx)));
-        self.reposition_overlays_for_text_scale(Some(window), cx);
+        self.reposition_overlays_for_clearance(Some(window), cx);
         let pal = self.palette();
         self.sync_modal_focus(window, cx);
         let content = self.render_workspace_shell(&pal, window, cx);
@@ -2768,7 +2814,7 @@ impl BaroGuiView {
                     (scale < system && *new >= system) || (scale > system && *new <= system);
                 !crossed && (*new - system).abs() > f32::EPSILON
             });
-            self.reposition_overlays_for_text_scale(Some(window), cx);
+            self.reposition_overlays_for_clearance(Some(window), cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -6472,6 +6518,24 @@ async fn run_quick_glance_open_task(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayCandidate<Id = gpui::DisplayId> {
+    id: Id,
+    visible_bounds: Bounds<Pixels>,
+}
+
+fn resolve_hud_display_target<Id: Copy + Eq>(
+    preferred_display_id: Option<Id>,
+    window_display: Option<DisplayCandidate<Id>>,
+    displays: &[DisplayCandidate<Id>],
+    primary_display: Option<DisplayCandidate<Id>>,
+) -> Option<DisplayCandidate<Id>> {
+    preferred_display_id
+        .and_then(|preferred| displays.iter().copied().find(|d| d.id == preferred))
+        .or(window_display)
+        .or(primary_display)
+}
+
 fn clear_opening_hud_state(
     this: &gpui::WeakEntity<BaroGuiView>,
     generation: u64,
@@ -6480,6 +6544,7 @@ fn clear_opening_hud_state(
     let _ = this.update(cx, |view, cx| {
         if view.is_hud_expecting_generation(generation) {
             view.active_hud_bounds = None;
+            view.active_hud_display_id = None;
             view.hud_lifecycle = HudOverlayLifecycle::Closed;
             cx.notify();
         }
@@ -10122,7 +10187,6 @@ mod prefs_view_tests {
             view.update(cx, |gui, cx| {
                 gui.display.text_scale = 1.0;
                 gui.text_size_override = Some(1.0);
-                gui.last_overlay_text_scale = 1.0;
                 gui.open_hud_overlay(window, cx);
             });
         });
@@ -10133,7 +10197,7 @@ mod prefs_view_tests {
         vcx.update(|window, cx| {
             view.update(cx, |gui, cx| {
                 gui.text_size_override = Some(2.0);
-                gui.reposition_overlays_for_text_scale(Some(window), cx);
+                gui.reposition_overlays_for_clearance(Some(window), cx);
             });
         });
         vcx.run_until_parked();
@@ -10149,6 +10213,151 @@ mod prefs_view_tests {
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
         Ok(())
+    }
+
+    #[test]
+    fn tray_restore_at_same_2x_scale_repositions_detached_hud_below_toolbar() -> gpui::Result<()> {
+        let mut cx = gpui::TestAppContext::single();
+        let first_window = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            let mut gui = BaroGuiView::new(
+                GuiState::new(GuiThemeMode::Dark, Density::Comfortable),
+                TelemetrySource::DemoSingle {
+                    sim: SimCollector::new(7),
+                    tick_ms: 60_000,
+                    last_tick: Instant::now(),
+                },
+                window,
+                cx,
+            );
+            gui.display.text_scale = 2.0;
+            gui.set_keep_alive_in_tray(true);
+            gui
+        });
+        let view = first_window.root(&mut cx)?;
+        let expected_2x = px(view
+            .read_with(&cx, |gui, _| gui.state.platform_chrome().toolbar_height_px)
+            * 2.0
+            + 8.0);
+        cx.run_until_parked();
+
+        // Close the main window into the tray while keeping text scale at 2x.
+        let _ = first_window.update(&mut cx, |_, win, _| win.remove_window());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(&cx, |gui, _| gui.main_window_id.is_none()),
+            "closing main window in tray mode must clear main_window_id"
+        );
+
+        // Open detached HUD via Quick-Glance while main window is hidden (0 toolbar clearance).
+        let qg_window = cx.open_window(size(px(340.0), px(340.0)), |_, _| gpui::Empty);
+        qg_window.update(&mut cx, |_, qg_win, cx| {
+            view.update(cx, |gui, cx| gui.toggle_hud_overlay(qg_win, cx));
+        })?;
+        cx.run_until_parked();
+        let bounds_tray = view
+            .read_with(&cx, |gui, _| gui.active_hud_bounds)
+            .expect("hud bounds while hidden in tray");
+        assert!(
+            bounds_tray.origin.y < expected_2x,
+            "tray-mode detached HUD should start without main toolbar clearance: {bounds_tray:?}"
+        );
+
+        // Reopen the main window at the exact same 2x text scale (mirroring main.rs tray restore).
+        let view_for_reopen = view.clone();
+        let restored_slot = Rc::new(Cell::new(None));
+        let restored_out = Rc::clone(&restored_slot);
+        cx.spawn(async move |cx| {
+            if let Ok(win) = cx
+                .open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1280.0), px(800.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        view_for_reopen.update(cx, |gui, cx| gui.attach_main_window(window, cx));
+                        view_for_reopen
+                    },
+                )
+                .await
+            {
+                restored_out.set(Some(win));
+            }
+        })
+        .detach();
+        cx.run_until_parked();
+        let restored_window = restored_slot.get().expect("restored main window handle");
+        cx.run_until_parked();
+        let bounds_restored = view
+            .read_with(&cx, |gui, _| gui.active_hud_bounds)
+            .expect("hud bounds after restoring main window");
+        assert!(
+            bounds_restored.origin.y >= expected_2x
+                && bounds_restored.origin.y > bounds_tray.origin.y,
+            "reopening Baro from tray at same 2x scale must reposition HUD below toolbar: tray={bounds_tray:?} restored={bounds_restored:?} expected>={expected_2x:?}"
+        );
+
+        let _ = qg_window.update(&mut cx, |_, win, _| win.remove_window());
+        let _ = restored_window.update(&mut cx, |_, win, _| win.remove_window());
+        cx.run_until_parked();
+        Ok(())
+    }
+
+    #[test]
+    fn hud_reposition_preserves_original_display_and_falls_back_when_disconnected() {
+        let display_a = DisplayCandidate {
+            id: 1u64,
+            visible_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+        };
+        let display_b = DisplayCandidate {
+            id: 2u64,
+            visible_bounds: Bounds::new(point(px(1920.0), px(0.0)), size(px(2560.0), px(1440.0))),
+        };
+
+        // Workspace moved to display B while HUD was opened on display A: keep display A.
+        assert_eq!(
+            resolve_hud_display_target(
+                Some(display_a.id),
+                Some(display_b),
+                &[display_a, display_b],
+                Some(display_a),
+            ),
+            Some(display_a),
+            "repositioning HUD must stay on its original monitor when still connected"
+        );
+
+        // Display A disconnected: fall back to the workspace's current display B.
+        assert_eq!(
+            resolve_hud_display_target(
+                Some(display_a.id),
+                Some(display_b),
+                &[display_b],
+                Some(display_b),
+            ),
+            Some(display_b),
+            "disconnected original HUD monitor must fall back to the workspace display"
+        );
+
+        // Display A disconnected with no window (tray mode): fall back to primary display.
+        assert_eq!(
+            resolve_hud_display_target(Some(display_a.id), None, &[display_b], Some(display_b)),
+            Some(display_b),
+            "disconnected HUD monitor with no main window must fall back to primary display"
+        );
+
+        // Fresh open (no preferred display): follow the window's current monitor.
+        assert_eq!(
+            resolve_hud_display_target(
+                None,
+                Some(display_b),
+                &[display_a, display_b],
+                Some(display_a)
+            ),
+            Some(display_b),
+            "fresh HUD open should anchor to the active window's display"
+        );
     }
 
     #[test]
