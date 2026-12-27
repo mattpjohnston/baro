@@ -1574,9 +1574,11 @@ fn tray_event_queue_wakes_and_drains_in_order() {
     let producer = queue.clone();
     let ev1 = TrayEvent::ToggleQuickGlance(Some(TrayAnchorPoint::new(120.0, 24.0)));
     let ev2 = TrayEvent::MenuAction(TrayMenuCommand::SelectHost(1));
+    let ev1_send = ev1.clone();
+    let ev2_send = ev2.clone();
     let handle = std::thread::spawn(move || {
-        producer.push(ev1);
-        producer.push(ev2);
+        producer.push(ev1_send);
+        producer.push(ev2_send);
     });
     handle.join().expect("producer join");
 
@@ -1588,7 +1590,7 @@ fn tray_event_queue_wakes_and_drains_in_order() {
 
     assert_eq!(
         Pin::new(&mut recv).poll(&mut task_cx),
-        Poll::Ready(Some(ev1))
+        Poll::Ready(Some(ev1.clone()))
     );
     assert_eq!(
         Pin::new(&mut recv).poll(&mut task_cx),

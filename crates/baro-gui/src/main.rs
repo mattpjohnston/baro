@@ -35,7 +35,7 @@ use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
 use barod::client::{
-    MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
+    LivePeerPlan, LiveSessionConfig, MultiHostManager, default_hosts_registry_path,
     load_host_registry, load_lenses,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
@@ -144,7 +144,11 @@ fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std:
 }
 
 enum LaunchSourcePlan {
-    Live(Vec<PeerSpec>),
+    Live {
+        plan: LivePeerPlan,
+        session: LiveSessionConfig,
+        initial_hosts: HostRegistry,
+    },
     DemoMulti {
         hosts: Vec<SimCollector>,
         tick_ms: u64,
@@ -162,10 +166,22 @@ struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    fn into_state_and_source(self) -> (GuiState, TelemetrySource) {
+    fn into_state_and_source(
+        self,
+    ) -> (
+        GuiState,
+        TelemetrySource,
+        Option<(LiveSessionConfig, HostRegistry)>,
+    ) {
+        let mut live_meta = None;
         let source = match self.source {
-            LaunchSourcePlan::Live(specs) => {
-                TelemetrySource::LiveMulti(MultiHostManager::start(specs))
+            LaunchSourcePlan::Live {
+                plan,
+                session,
+                initial_hosts,
+            } => {
+                live_meta = Some((session, initial_hosts));
+                TelemetrySource::LiveMulti(MultiHostManager::start_plan(&plan))
             }
             LaunchSourcePlan::DemoMulti { hosts, tick_ms } => TelemetrySource::DemoMulti {
                 hosts,
@@ -179,7 +195,7 @@ impl LaunchPlan {
             },
             LaunchSourcePlan::OfflineReport => TelemetrySource::OfflineReport,
         };
-        (self.state, source)
+        (self.state, source, live_meta)
     }
 }
 
@@ -258,20 +274,30 @@ fn build_launch_plan(
         });
     }
 
-    let plan = build_live_peer_plan(
-        cli.host.as_deref(),
-        &cli.peers,
+    build_live_launch_plan(cli, registry, custom_tokens, tick_ms)
+}
+
+fn build_live_launch_plan(
+    cli: &Cli,
+    registry: &HostRegistry,
+    custom_tokens: Option<BaroThemeTokens>,
+    tick_ms: u64,
+) -> Result<LaunchPlan, Box<dyn std::error::Error>> {
+    let session = LiveSessionConfig::new(
+        cli.host.clone(),
+        cli.peers.clone(),
         !cli.no_autostart,
         tick_ms,
-        registry,
-    )?;
+    );
+    let plan = session.build_initial_plan(registry)?;
     let mut state = GuiState::with_peers(
-        plan.initial_slots,
+        plan.initial_slots.clone(),
         plan.active_idx,
         cli.theme,
         cli.density,
         custom_tokens,
-    );
+    )
+    .with_plan_endpoints(&plan);
     state.hud_corner = cli.hud_corner;
     state.set_tray_readout(cli.tray_readout);
     let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
@@ -285,7 +311,11 @@ fn build_launch_plan(
     }
     Ok(LaunchPlan {
         state,
-        source: LaunchSourcePlan::Live(plan.specs),
+        source: LaunchSourcePlan::Live {
+            plan,
+            session,
+            initial_hosts: registry.clone(),
+        },
     })
 }
 
@@ -710,10 +740,24 @@ fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: 
                 }
             });
         }
-        TrayEvent::MenuAction(TrayMenuCommand::SelectHost(idx)) => {
+        TrayEvent::SelectHost(origin) => {
             if let Some(view) = view_opt {
                 view.update(cx, |gui, cx| {
-                    gui.state.apply_action(GuiAction::SelectHost(idx));
+                    let _ = gui.select_host_by_origin_flushing_deferred(&origin);
+                    cx.notify();
+                });
+            }
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::SelectHost(idx)) => {
+            let target_origin = runtime
+                .borrow()
+                .last_snapshot
+                .as_ref()
+                .and_then(|snap| snap.peers.get(idx))
+                .map(|peer| peer.origin.clone());
+            if let (Some(view), Some(origin)) = (view_opt, target_origin) {
+                view.update(cx, |gui, cx| {
+                    let _ = gui.select_host_by_origin_flushing_deferred(&origin);
                     cx.notify();
                 });
             }
@@ -816,7 +860,7 @@ fn attach_tray(
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         while let Some(ev) = queue_rx.recv().await {
             #[cfg(target_os = "linux")]
-            if !tray_display::prepare(&rt_events, ev, cx).await {
+            if !tray_display::prepare(&rt_events, &ev, cx).await {
                 continue;
             }
             let keep = cx.update(|cx| {
@@ -927,7 +971,7 @@ fn open_initial_main_window(
             ..Default::default()
         },
         move |window, cx| {
-            let (init_state, init_source) = plan.into_state_and_source();
+            let (init_state, init_source, live_meta) = plan.into_state_and_source();
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             window.on_next_frame(|_, cx| {
                 cx.background_spawn(async { baro_gui::release_startup_memory() })
@@ -935,6 +979,9 @@ fn open_initial_main_window(
             });
             let view = cx.new(|cx| {
                 let mut gui = BaroGuiView::new(init_state, init_source, window, cx);
+                if let Some((session, initial_hosts)) = live_meta {
+                    gui.set_live_session(session, initial_hosts);
+                }
                 gui.set_client_preferences(prefs);
                 gui
             });
@@ -1025,7 +1072,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
     let mut launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
     if !is_offline_report {
-        launch_plan.state = launch_plan.state.with_lenses(load_lenses()?);
+        launch_plan.state = launch_plan
+            .state
+            .with_host_registry(registry)
+            .with_lenses(load_lenses()?);
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -1156,11 +1206,11 @@ mod tests {
         assert_eq!(live_plan.state.host_count(), 2);
         assert!(matches!(
             &live_plan.source,
-            LaunchSourcePlan::Live(specs)
-                if specs.len() == 2
+            LaunchSourcePlan::Live { plan, .. }
+                if plan.specs.len() == 2
                     && matches!(
-                        specs.first(),
-                        Some(PeerSpec::LocalDaemonOrFallback {
+                        plan.specs.first(),
+                        Some(barod::client::PeerSpec::LocalDaemonOrFallback {
                             autostart: false,
                             ..
                         })

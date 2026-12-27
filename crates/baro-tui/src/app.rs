@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
-use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, PeerSummary};
+use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_subsystems};
 use baro_core::markers::TaskMarkerStore;
 use baro_core::pairing::StaleGapMarker;
@@ -20,7 +20,7 @@ use baro_core::report::{
 };
 use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
-use barod::client::PeerUpdate;
+use barod::client::{LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec, PeerUpdate};
 
 use crate::client_prefs::{
     ClientPrefsCommand, ClientPrefsEditor, ClientPrefsEvent, ClientPrefsKeyOutcome,
@@ -116,6 +116,7 @@ pub enum ComparisonState {
 #[derive(Debug)]
 struct PeerSlot {
     label: HostId,
+    origin: PeerOrigin,
     endpoints: Vec<Endpoint>,
     lens: usize,
     status: PeerStatus,
@@ -141,8 +142,14 @@ struct PeerSlot {
 
 impl PeerSlot {
     fn new(label: HostId, status: PeerStatus, cap: NonZeroUsize) -> Self {
+        let origin = if matches!(status, PeerStatus::Local | PeerStatus::LocalFallback { .. }) {
+            PeerOrigin::Local
+        } else {
+            PeerOrigin::Registry { key: label.clone() }
+        };
         Self {
             label,
+            origin,
             endpoints: Vec::new(),
             lens: 0,
             status,
@@ -189,6 +196,13 @@ struct SavedFilterEdit {
 }
 
 /// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HostPickerSelection {
+    #[default]
+    Valid,
+    Removed,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub history: HistoryStore,
@@ -226,6 +240,7 @@ pub struct AppState {
     peers: Vec<PeerSlot>,
     active_host: usize,
     pub host_picker_idx: usize,
+    host_picker_selection: HostPickerSelection,
     pub settings_tab: SettingsTab,
     settings_daemon_bound: bool,
     pub settings: DaemonSettingsEditor,
@@ -233,6 +248,10 @@ pub struct AppState {
     pub lens_manager: LensManagerState,
     pub host_manager: HostManagerState,
     pub lens_notice: Option<String>,
+    pub host_notice: Option<String>,
+    last_lenses_err: Option<String>,
+    last_hosts_err: Option<String>,
+    reconnecting_notice_origin: Option<PeerOrigin>,
     help_viewport: Cell<HelpViewport>,
 }
 
@@ -286,6 +305,7 @@ impl AppState {
             )],
             active_host: 0,
             host_picker_idx: 0,
+            host_picker_selection: HostPickerSelection::Valid,
             settings_tab: SettingsTab::Daemon,
             settings_daemon_bound: false,
             settings: DaemonSettingsEditor::default(),
@@ -293,6 +313,10 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
+            host_notice: None,
+            last_lenses_err: None,
+            last_hosts_err: None,
+            reconnecting_notice_origin: None,
             help_viewport: Cell::new(HelpViewport::default()),
         }
     }
@@ -309,9 +333,25 @@ impl AppState {
         }
         let cap = NonZeroUsize::MIN.saturating_add(899);
         let clamped = active_host.min(specs.len().saturating_sub(1));
+        let multi_peer = specs.len() > 1;
+        let mut local_claimed = false;
         let mut peers: Vec<PeerSlot> = specs
             .into_iter()
-            .map(|(label, status)| PeerSlot::new(label, status, cap))
+            .map(|(label, status)| {
+                let mut slot = PeerSlot::new(label, status, cap);
+                if slot.origin == PeerOrigin::Local {
+                    let named_demo_peer =
+                        multi_peer && !slot.label.as_str().eq_ignore_ascii_case("local");
+                    if local_claimed || named_demo_peer {
+                        slot.origin = PeerOrigin::Registry {
+                            key: slot.label.clone(),
+                        };
+                    } else {
+                        local_claimed = true;
+                    }
+                }
+                slot
+            })
             .collect();
         if let Some(active_slot) = peers.get_mut(clamped) {
             active_slot.history = HistoryStore::new(NonZeroUsize::MIN);
@@ -352,6 +392,7 @@ impl AppState {
             peers,
             active_host: clamped,
             host_picker_idx: clamped,
+            host_picker_selection: HostPickerSelection::Valid,
             settings_tab: SettingsTab::Daemon,
             settings_daemon_bound: false,
             settings: DaemonSettingsEditor::default(),
@@ -359,6 +400,10 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             lens_notice: None,
+            host_notice: None,
+            last_lenses_err: None,
+            last_hosts_err: None,
+            reconnecting_notice_origin: None,
             help_viewport: Cell::new(HelpViewport::default()),
         }
     }
@@ -393,6 +438,21 @@ impl AppState {
         self
     }
 
+    /// Attaches resolved endpoints and stable origins from a [`LivePeerPlan`].
+    #[must_use]
+    pub fn with_plan_metadata(mut self, plan: &LivePeerPlan) -> Self {
+        for ((slot, eps), origin) in self
+            .peers
+            .iter_mut()
+            .zip(plan.peer_endpoints())
+            .zip(plan.origins.iter().cloned())
+        {
+            slot.endpoints = eps;
+            slot.origin = origin;
+        }
+        self
+    }
+
     /// Resolves the locked [`SettingsTarget`] for the peer slot at `idx`.
     #[must_use]
     pub fn settings_target_for_peer(&self, idx: usize) -> SettingsTarget {
@@ -405,6 +465,15 @@ impl AppState {
         ) {
             return SettingsTarget::Local;
         }
+        if self.settings.demo_mode || slot.source_kind == Some(ReplaySourceKind::DemoSimulation) {
+            return SettingsTarget::UnsupportedRemote {
+                label: slot.label.as_str().to_owned(),
+                transport: String::from("demo"),
+                reason: String::from(
+                    "Demo mode is read-only. Simulated remote daemon configuration is unavailable.",
+                ),
+            };
+        }
         let endpoints: &[Endpoint] = if slot.endpoints.is_empty() {
             self.host_manager
                 .registry
@@ -414,15 +483,6 @@ impl AppState {
             slot.endpoints.as_slice()
         };
         if endpoints.is_empty() {
-            if self.settings.demo_mode {
-                return SettingsTarget::UnsupportedRemote {
-                    label: slot.label.as_str().to_owned(),
-                    transport: String::from("demo"),
-                    reason: String::from(
-                        "Demo peer is simulated; remote daemon configuration is unavailable.",
-                    ),
-                };
-            }
             return SettingsTarget::UnsupportedRemote {
                 label: slot.label.as_str().to_owned(),
                 transport: String::from("unknown"),
@@ -542,9 +602,194 @@ impl AppState {
             || self.host_manager.has_pending_work()
     }
 
-    /// Canonical host key used for per-host lens preferences (`"local"` in single-host mode).
+    /// Canonical host label displayed for per-host lens preferences (`"local"` in single-host mode).
     #[must_use]
     pub fn preferred_host_key(&self) -> String {
+        if self.is_single_local_peer() {
+            String::from("local")
+        } else {
+            self.active_host_label().unwrap_or("local").to_owned()
+        }
+    }
+
+    /// Stable [`PeerOrigin`] for the currently focused host slot.
+    #[must_use]
+    pub fn active_host_origin(&self) -> Option<&PeerOrigin> {
+        self.peers.get(self.active_host).map(|slot| &slot.origin)
+    }
+
+    /// Whether this TUI session is running simulated demo telemetry (where host registry edits do
+    /// not reconcile live demo peers).
+    #[must_use]
+    pub const fn is_demo_mode(&self) -> bool {
+        self.settings.demo_mode
+    }
+
+    fn is_single_local_peer(&self) -> bool {
+        matches!(
+            self.peers.as_slice(),
+            [PeerSlot {
+                status: PeerStatus::Local | PeerStatus::LocalFallback { .. },
+                ..
+            }]
+        )
+    }
+
+    /// Display label currently targeted by the Lens Manager `[p]` prefer action.
+    #[must_use]
+    pub fn preferred_host_display_label(&self) -> String {
+        let active = self.preferred_host_key();
+        self.lens_manager.effective_host_key(&active).to_owned()
+    }
+
+    /// Stable storage key in `LensConfig::peer_hosts` for the Lens Manager `[p]` prefer target.
+    #[must_use]
+    pub fn preferred_host_storage_key(&self) -> String {
+        let display = self.preferred_host_display_label();
+        self.lens_manager
+            .target_host_origin
+            .as_ref()
+            .or_else(|| self.active_host_origin())
+            .map_or_else(|| display, PeerOrigin::preference_key)
+    }
+
+    /// Preferred lens name currently configured for the Lens Manager's target host (checking
+    /// structured `peer_hosts` first, then unambiguous legacy `hosts` fallback).
+    #[must_use]
+    pub fn preferred_lens_name_for_manager(&self) -> Option<&str> {
+        let display = self.preferred_host_display_label();
+        if let Some(origin) = self
+            .lens_manager
+            .target_host_origin
+            .as_ref()
+            .or_else(|| self.active_host_origin())
+        {
+            self.lenses
+                .preferred_name_for_origin(origin, Some(&self.host_manager.registry))
+        } else {
+            self.lenses.config().hosts.get(&display).map(String::as_str)
+        }
+    }
+
+    /// Applies one background lens worker event and keeps active/background peer lenses consistent.
+    pub fn apply_lens_event(&mut self, event: &LensEvent) {
+        let prev_reg = self.host_manager.registry.clone();
+        let _ = self.apply_lens_event_with_prev_registry(event, &prev_reg);
+    }
+
+    fn apply_lens_event_with_prev_registry(
+        &mut self,
+        event: &LensEvent,
+        previous_registry: &HostRegistry,
+    ) -> bool {
+        let mut applied_book = false;
+        match event {
+            LensEvent::Reloaded(Ok(book))
+            | LensEvent::ExternalUpdated(Ok(book))
+            | LensEvent::SaveConflict {
+                latest: Ok(book), ..
+            } => {
+                self.last_lenses_err = None;
+                if self
+                    .lens_notice
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Invalid lenses.json"))
+                {
+                    self.lens_notice = None;
+                }
+                self.replace_lenses_book_with_prev_registry(
+                    book.clone(),
+                    None,
+                    true,
+                    previous_registry,
+                );
+                applied_book = true;
+            }
+            LensEvent::Saved { book, intent } => {
+                self.last_lenses_err = None;
+                if self
+                    .lens_notice
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Invalid lenses.json"))
+                {
+                    self.lens_notice = None;
+                }
+                let renamed = match intent {
+                    LensSaveIntent::Replace { original, new_name } => {
+                        Some((original.as_str(), new_name.as_str()))
+                    }
+                    _ => None,
+                };
+                self.replace_lenses_book_with_prev_registry(
+                    book.clone(),
+                    renamed,
+                    true,
+                    previous_registry,
+                );
+                applied_book = true;
+            }
+            LensEvent::ExternalUpdated(Err(err))
+            | LensEvent::Reloaded(Err(err))
+            | LensEvent::SaveConflict {
+                latest: Err(err), ..
+            } => {
+                self.last_lenses_err = Some(err.clone());
+                if self.input_mode != InputMode::LensManager {
+                    self.lens_notice = Some(format!(
+                        "Invalid lenses.json (keeping last valid lenses): {err}"
+                    ));
+                }
+            }
+            LensEvent::SaveFailed(_) => {}
+        }
+        self.lens_manager.apply_event(&self.lenses, event);
+        applied_book
+    }
+
+    /// Applies one background host worker event to the Host Manager and surfaces malformed-file notices.
+    pub fn apply_host_event(&mut self, event: HostEvent) {
+        let previous_registry = self.host_manager.registry.clone();
+        self.apply_host_event_only(event);
+        if self.host_manager.registry != previous_registry {
+            self.reconcile_preferences_after_registry_change(&previous_registry);
+        }
+    }
+
+    fn apply_host_event_only(&mut self, event: HostEvent) {
+        match &event {
+            HostEvent::Reloaded(Ok(_))
+            | HostEvent::Saved { .. }
+            | HostEvent::ExternalUpdated(Ok(_))
+            | HostEvent::SaveConflict { latest: Ok(_), .. }
+            | HostEvent::PairAccepted { hosts: Some(_), .. } => {
+                self.last_hosts_err = None;
+                if self
+                    .host_notice
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Invalid hosts.json"))
+                {
+                    self.host_notice = None;
+                }
+            }
+            HostEvent::ExternalUpdated(Err(err))
+            | HostEvent::Reloaded(Err(err))
+            | HostEvent::SaveConflict {
+                latest: Err(err), ..
+            } => {
+                self.last_hosts_err = Some(err.clone());
+                if self.input_mode != InputMode::HostManager {
+                    self.host_notice = Some(format!(
+                        "Invalid hosts.json (keeping last valid hosts): {err}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+        self.host_manager.apply_event(event);
+        self.sync_lens_manager_target_host();
+    }
+
+    fn live_prefer_host_targets(&self) -> Vec<(String, PeerOrigin)> {
         let single_local = matches!(
             self.peers.as_slice(),
             [PeerSlot {
@@ -553,42 +798,333 @@ impl AppState {
             }]
         );
         if single_local {
-            String::from("local")
+            return vec![(String::from("local"), PeerOrigin::Local)];
+        }
+        self.peers
+            .iter()
+            .map(|slot| (slot.label.as_str().to_owned(), slot.origin.clone()))
+            .collect()
+    }
+
+    fn sync_lens_manager_target_host(&mut self) {
+        let targets = self.live_prefer_host_targets();
+        self.lens_manager
+            .sync_target_host(&targets, &self.host_manager.registry);
+    }
+
+    /// Applies a simultaneous host-registry and lens-book reload batch in strict order:
+    /// 1. Update stored `HostRegistry` first so legacy-ownership resolution sees the incoming registry.
+    /// 2. Reconcile surviving pre-existing peer slots against the incoming `LensBook`.
+    /// 3. Reconcile live peers last so newly added or replaced peer slots initialize directly from
+    ///    both the incoming `LensBook` and the incoming `HostRegistry`.
+    pub fn apply_external_prefs_batch(
+        &mut self,
+        host_event: Option<HostEvent>,
+        lens_event: Option<&LensEvent>,
+        live_sync: Option<(&mut MultiHostManager, &LiveSessionConfig)>,
+    ) {
+        let previous_registry = self.host_manager.registry.clone();
+        let updated_registry = host_event.as_ref().and_then(|event| match event {
+            HostEvent::Saved { registry, .. }
+            | HostEvent::ExternalUpdated(Ok(registry))
+            | HostEvent::Reloaded(Ok(registry))
+            | HostEvent::SaveConflict {
+                latest: Ok(registry),
+                ..
+            }
+            | HostEvent::PairAccepted {
+                hosts: Some(registry),
+                ..
+            } => Some(registry.clone()),
+            _ => None,
+        });
+        if let Some(event) = host_event {
+            self.apply_host_event_only(event);
+        }
+        let applied_lenses = if let Some(event) = lens_event {
+            self.apply_lens_event_with_prev_registry(event, &previous_registry)
         } else {
-            self.active_host_label().unwrap_or("local").to_owned()
+            false
+        };
+        if !applied_lenses && self.host_manager.registry != previous_registry {
+            self.reconcile_preferences_after_registry_change(&previous_registry);
+        }
+        if !self.settings.demo_mode
+            && let (Some(reg), Some((manager, session))) = (updated_registry, live_sync)
+            && let Ok(Some(plan)) = manager.reconcile_registry(session, &reg)
+        {
+            self.reconcile_live_peers(&plan);
         }
     }
 
-    /// Applies one background lens worker event and keeps active/background peer lenses consistent.
-    pub fn apply_lens_event(&mut self, event: &LensEvent) {
-        match event {
-            LensEvent::Reloaded(Ok(book))
-            | LensEvent::ExternalUpdated(Ok(book))
-            | LensEvent::SaveConflict {
-                latest: Ok(book), ..
-            } => {
-                self.replace_lenses_book(book.clone(), None, true);
-            }
-            LensEvent::Saved { book, intent } => {
-                let renamed = match intent {
-                    LensSaveIntent::Replace { original, new_name } => {
-                        Some((original.as_str(), new_name.as_str()))
+    /// Applies one background host worker event and reconciles live peers whenever the event
+    /// carries an updated registry snapshot (including save conflicts with a valid disk snapshot).
+    pub fn apply_host_event_live(
+        &mut self,
+        event: HostEvent,
+        live_sync: Option<(&mut MultiHostManager, &LiveSessionConfig)>,
+    ) {
+        self.apply_external_prefs_batch(Some(event), None, live_sync);
+    }
+
+    /// Active workspace notice (host removal/error notices take priority over lens fallback notices).
+    #[must_use]
+    pub fn active_notice(&self) -> Option<&str> {
+        self.host_notice.as_deref().or(self.lens_notice.as_deref())
+    }
+
+    /// Configured primary transport label (`unix`, `tcp`, `pair`, `ssh`) for peer slot `idx`, if known.
+    #[must_use]
+    pub fn peer_transport(&self, idx: usize) -> Option<&'static str> {
+        self.peers
+            .get(idx)
+            .and_then(|slot| Endpoint::primary_transport(&slot.endpoints))
+    }
+
+    /// Reconciles live peer slots against a rebuilt [`LivePeerPlan`] without relaunching.
+    ///
+    /// Preserves slot `0` (`local`) and unchanged remote slots across adds, edits, reorders, and
+    /// removals. Resets replaced remote entries (same label with changed endpoints) so identity
+    /// and history never bleed across machines. When the currently active peer is removed, switches
+    /// explicitly to `local` with a visible [`Self::host_notice`] instead of silently retargeting.
+    pub fn reconcile_live_peers(&mut self, plan: &LivePeerPlan) {
+        if plan.initial_slots.is_empty() {
+            return;
+        }
+        let old_active_idx = self.active_host;
+        self.swap_active_with_slot(old_active_idx);
+        let old_active_label = self
+            .peers
+            .get(old_active_idx)
+            .map(|slot| slot.label.clone());
+        let old_active_origin = self
+            .peers
+            .get(old_active_idx)
+            .map(|slot| slot.origin.clone());
+        let prev_picker_origin = if self.input_mode == InputMode::HostSwitcher
+            && self.host_picker_selection == HostPickerSelection::Valid
+        {
+            self.peers
+                .get(self.host_picker_idx)
+                .map(|slot| slot.origin.clone())
+        } else {
+            None
+        };
+
+        let mut old_peers = mem::take(&mut self.peers);
+        let cap = NonZeroUsize::MIN.saturating_add(899);
+        let mut new_peers = Vec::with_capacity(plan.initial_slots.len());
+
+        let mut old_local = if old_peers.is_empty() {
+            PeerSlot::new(
+                plan.initial_slots
+                    .first()
+                    .map_or_else(HostId::localhost, |(label, _)| label.clone()),
+                PeerStatus::Local,
+                cap,
+            )
+        } else {
+            old_peers.remove(0)
+        };
+        if plan.initial_slots.len() > 1
+            && let Some((local_label, _)) = plan.initial_slots.first()
+        {
+            old_local.label = local_label.clone();
+        }
+        old_local.origin = PeerOrigin::Local;
+        new_peers.push(old_local);
+
+        let mut old_remotes: Vec<Option<PeerSlot>> = old_peers.into_iter().map(Some).collect();
+        let active_replaced_label = self.rebuild_remote_slots(
+            plan,
+            &mut old_remotes,
+            old_active_idx,
+            old_active_origin.as_ref(),
+            cap,
+            &mut new_peers,
+        );
+
+        let active_replaced = active_replaced_label.is_some();
+        let next_active_idx = self.resolve_reconciled_active_host(
+            &new_peers,
+            old_active_idx,
+            old_active_origin.as_ref(),
+            old_active_label.as_ref(),
+            active_replaced_label,
+        );
+
+        let active_changed = old_active_idx > 0 && (next_active_idx == 0 || active_replaced);
+
+        self.peers = new_peers;
+        self.active_host = next_active_idx;
+        self.sync_lens_manager_target_host();
+        self.reconcile_host_picker_selection(next_active_idx, prev_picker_origin);
+        self.swap_active_with_slot(next_active_idx);
+        if active_changed {
+            self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
+            self.lens_picker_idx = self.lens;
+            self.sync_auto_hold();
+            self.recompute_workloads(self.is_scrubbed());
+        }
+    }
+
+    fn rebuild_remote_slots(
+        &self,
+        plan: &LivePeerPlan,
+        old_remotes: &mut [Option<PeerSlot>],
+        old_active_idx: usize,
+        old_active_origin: Option<&PeerOrigin>,
+        cap: NonZeroUsize,
+        new_peers: &mut Vec<PeerSlot>,
+    ) -> Option<String> {
+        let mut active_replaced_label: Option<String> = None;
+        for (idx, (label, status)) in plan.initial_slots.iter().enumerate().skip(1) {
+            let endpoints = match plan.specs.get(idx) {
+                Some(PeerSpec::Remote { endpoints, .. }) => endpoints.clone(),
+                _ => Vec::new(),
+            };
+            let origin = plan
+                .origins
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| PeerOrigin::Registry { key: label.clone() });
+            let existing = old_remotes
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|s| s.origin == origin))
+                .and_then(Option::take);
+
+            match existing {
+                Some(mut slot) if slot.endpoints == endpoints => {
+                    slot.label = label.clone();
+                    new_peers.push(slot);
+                }
+                other => {
+                    if other.is_some() && old_active_idx > 0 && old_active_origin == Some(&origin) {
+                        active_replaced_label = Some(label.as_str().to_owned());
                     }
-                    _ => None,
-                };
-                self.replace_lenses_book(book.clone(), renamed, true);
+                    let mut fresh = PeerSlot::new(label.clone(), status.clone(), cap);
+                    fresh.origin = origin;
+                    fresh.endpoints = endpoints;
+                    fresh.lens = self
+                        .lenses
+                        .preferred_for_origin(&fresh.origin, Some(&self.host_manager.registry));
+                    new_peers.push(fresh);
+                }
             }
-            LensEvent::Reloaded(Err(_))
-            | LensEvent::SaveConflict { latest: Err(_), .. }
-            | LensEvent::SaveFailed(_)
-            | LensEvent::ExternalUpdated(Err(_)) => {}
         }
-        self.lens_manager.apply_event(&self.lenses, event);
+        active_replaced_label
     }
 
-    /// Applies one background host worker event without changing active telemetry session targeting.
-    pub fn apply_host_event(&mut self, event: HostEvent) {
-        self.host_manager.apply_event(event);
+    fn resolve_reconciled_active_host(
+        &mut self,
+        new_peers: &[PeerSlot],
+        old_active_idx: usize,
+        old_active_origin: Option<&PeerOrigin>,
+        old_active_label: Option<&HostId>,
+        active_replaced_label: Option<String>,
+    ) -> usize {
+        let next_idx = if old_active_idx == 0 {
+            0
+        } else if let Some(found) = new_peers
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, slot)| (old_active_origin == Some(&slot.origin)).then_some(i))
+        {
+            if let Some(label) = active_replaced_label {
+                self.host_notice = Some(format!("Host '{label}' endpoints changed; reconnecting"));
+                self.reconnecting_notice_origin =
+                    new_peers.get(found).map(|slot| slot.origin.clone());
+                self.dismiss_active_host_ephemeral_modes();
+            }
+            found
+        } else {
+            let removed_name = old_active_label.map_or("active peer", HostId::as_str);
+            self.host_notice = Some(format!(
+                "Switched to local: host '{removed_name}' was removed"
+            ));
+            self.reconnecting_notice_origin = None;
+            self.dismiss_active_host_ephemeral_modes();
+            0
+        };
+        let current_label = self.reconnecting_notice_origin.as_ref().and_then(|o| {
+            new_peers
+                .iter()
+                .find(|s| &s.origin == o)
+                .map(|s| s.label.as_str().to_owned())
+        });
+        baro_core::hosts::sync_reconnecting_notice(
+            &mut self.host_notice,
+            &mut self.reconnecting_notice_origin,
+            current_label.as_deref(),
+        );
+        next_idx
+    }
+
+    fn reconcile_host_picker_selection(
+        &mut self,
+        next_active_idx: usize,
+        prev_picker_origin: Option<PeerOrigin>,
+    ) {
+        if self.input_mode != InputMode::HostSwitcher {
+            self.host_picker_idx = next_active_idx;
+            self.host_picker_selection = HostPickerSelection::Valid;
+            return;
+        }
+        if let Some(target_origin) = prev_picker_origin {
+            if let Some(found) = self
+                .peers
+                .iter()
+                .position(|slot| slot.origin == target_origin)
+            {
+                self.host_picker_idx = found;
+                self.host_picker_selection = HostPickerSelection::Valid;
+            } else {
+                self.host_picker_selection = HostPickerSelection::Removed;
+                self.host_picker_idx = next_active_idx;
+                if self.host_notice.is_none() {
+                    self.host_notice = Some(String::from(
+                        "Highlighted host was removed; select another host",
+                    ));
+                }
+            }
+        } else {
+            self.host_picker_idx = self.host_picker_idx.min(self.peers.len().saturating_sub(1));
+        }
+    }
+
+    fn dismiss_active_host_ephemeral_modes(&mut self) {
+        if self.input_mode == InputMode::Filtering {
+            self.filter_text.clear();
+            self.input_mode = InputMode::Normal;
+        } else if self.input_mode == InputMode::LensSwitcher {
+            self.input_mode = InputMode::Normal;
+        } else if self.input_mode == InputMode::ReportPreview && !self.offline_only {
+            self.close_report_preview();
+        }
+    }
+
+    fn swap_active_with_slot(&mut self, slot_idx: usize) {
+        if let Some(slot) = self.peers.get_mut(slot_idx) {
+            mem::swap(&mut self.lens, &mut slot.lens);
+            mem::swap(&mut self.history, &mut slot.history);
+            mem::swap(&mut self.markers, &mut slot.markers);
+            mem::swap(&mut self.stabilizer, &mut slot.stabilizer);
+            mem::swap(&mut self.playback, &mut slot.playback);
+            mem::swap(&mut self.inspector_open, &mut slot.inspector_open);
+            mem::swap(&mut self.held_auto_lens, &mut slot.held_auto_lens);
+            mem::swap(&mut self.pinned_baseline, &mut slot.pinned_baseline);
+            mem::swap(&mut self.comparison_notice, &mut slot.comparison_notice);
+            mem::swap(&mut self.last_poll_error, &mut slot.last_poll_error);
+            mem::swap(
+                &mut self.selected_workload_id,
+                &mut slot.selected_workload_id,
+            );
+            mem::swap(&mut self.cached_workloads, &mut slot.cached_workloads);
+            mem::swap(&mut self.live_workloads, &mut slot.live_workloads);
+            mem::swap(&mut self.live_lens, &mut slot.live_lens);
+            mem::swap(&mut self.last_stabilized_ts, &mut slot.last_stabilized_ts);
+        }
     }
 
     /// Pure live preview of an unsaved lens edit draft evaluated on the active snapshot.
@@ -605,11 +1141,48 @@ impl AppState {
         Some((eval, workloads))
     }
 
-    fn replace_lenses_book(
+    fn reconcile_preferences_after_registry_change(&mut self, previous_registry: &HostRegistry) {
+        let mut active_changed = false;
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
+            let old_idx = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(previous_registry));
+            let next_idx = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(&self.host_manager.registry));
+            if old_idx == next_idx {
+                continue;
+            }
+            if idx == self.active_host {
+                if self.lens != next_idx {
+                    self.lens = next_idx;
+                    active_changed = true;
+                }
+            } else if peer.lens != next_idx {
+                peer.lens = next_idx;
+                peer.held_auto_lens = None;
+                peer.last_stabilized_ts = None;
+                peer.stabilizer = WorkloadStabilizer::new();
+                peer.cached_workloads.clear();
+                peer.live_workloads.clear();
+            }
+        }
+        if active_changed {
+            if self.input_mode != InputMode::LensSwitcher {
+                self.lens_picker_idx = self.lens;
+            }
+            self.held_auto_lens = None;
+            self.sync_auto_hold();
+            self.project_workloads(self.is_scrubbed(), true);
+        }
+    }
+
+    fn replace_lenses_book_with_prev_registry(
         &mut self,
         next_book: LensBook,
         renamed: Option<(&str, &str)>,
         notify_on_fallback: bool,
+        previous_registry: &HostRegistry,
     ) {
         let resolve_name = |old_name: &str| -> String {
             if let Some((orig, new_name)) = renamed
@@ -620,54 +1193,64 @@ impl AppState {
             old_name.to_owned()
         };
 
-        let active_target = resolve_name(self.lenses.label(self.lens));
-        let peer_targets: Vec<String> = self
-            .peers
-            .iter()
-            .enumerate()
-            .map(|(idx, slot)| {
-                let raw = if idx == self.active_host {
-                    self.lenses.label(self.lens)
-                } else {
-                    self.lenses.label(slot.lens)
-                };
-                resolve_name(raw)
-            })
-            .collect();
-
-        self.lenses = next_book;
-
+        let previous = mem::replace(&mut self.lenses, next_book);
         let find_visible = |target: &str| -> Option<usize> {
             self.lenses
                 .visible()
                 .position(|vis| vis.to_lowercase() == target.to_lowercase())
         };
 
-        for (idx, (peer, target)) in self.peers.iter_mut().zip(peer_targets).enumerate() {
+        let mut active_fallback_from: Option<String> = None;
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
+            let preferred = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(&self.host_manager.registry));
+            let old_eff = resolve_name(
+                previous
+                    .label(previous.preferred_for_origin(&peer.origin, Some(previous_registry))),
+            );
+            let new_eff = self.lenses.label(preferred);
+            let pref_changed = old_eff.to_lowercase() != new_eff.to_lowercase();
+
+            let current_raw = if idx == self.active_host {
+                previous.label(self.lens)
+            } else {
+                previous.label(peer.lens)
+            };
+            let current_name = resolve_name(current_raw);
+            let visible_match = find_visible(&current_name);
+
+            let next_idx = if visible_match.is_none() {
+                if idx == self.active_host
+                    && current_name.to_lowercase() != Lens::General.label().to_lowercase()
+                {
+                    active_fallback_from = Some(current_name);
+                }
+                0
+            } else if pref_changed {
+                preferred
+            } else {
+                visible_match.unwrap_or(0)
+            };
+
             if idx == self.active_host {
-                continue;
-            }
-            let next_idx = find_visible(&target).unwrap_or(0);
-            peer.held_auto_lens = None;
-            if peer.lens != next_idx {
+                self.lens = next_idx;
+            } else {
                 peer.lens = next_idx;
+                peer.held_auto_lens = None;
                 peer.last_stabilized_ts = None;
+                peer.stabilizer = WorkloadStabilizer::new();
                 peer.cached_workloads.clear();
                 peer.live_workloads.clear();
             }
         }
 
-        if let Some(next_active) = find_visible(&active_target) {
-            self.lens = next_active;
-        } else {
-            self.lens = 0;
-            if notify_on_fallback
-                && active_target.to_lowercase() != Lens::General.label().to_lowercase()
-            {
-                self.lens_notice = Some(format!(
-                    "Lens '{active_target}' is no longer visible; switched to Default"
-                ));
-            }
+        if let Some(missing) = active_fallback_from
+            && notify_on_fallback
+        {
+            self.lens_notice = Some(format!(
+                "Lens '{missing}' is no longer visible; switched to Default"
+            ));
         }
 
         let vis_count = self.lenses.visible().count().max(1);
@@ -711,17 +1294,10 @@ impl AppState {
     #[must_use]
     pub fn with_lenses(mut self, lenses: LensBook) -> Self {
         self.lenses = lenses;
-        let single_local = matches!(
-            self.peers.as_slice(),
-            [PeerSlot {
-                status: PeerStatus::Local,
-                ..
-            }]
-        );
         for peer in &mut self.peers {
             peer.lens = self
                 .lenses
-                .preferred_for_peer(peer.label.as_str(), single_local);
+                .preferred_for_origin(&peer.origin, Some(&self.host_manager.registry));
             peer.last_stabilized_ts = None;
             peer.stabilizer = WorkloadStabilizer::new();
             peer.cached_workloads.clear();
@@ -746,7 +1322,13 @@ impl AppState {
         let changed = self.lens != index || self.live_lens != index;
         self.lens = index;
         self.lens_picker_idx = index;
-        self.lens_notice = None;
+        if !self
+            .lens_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Invalid lenses.json"))
+        {
+            self.lens_notice = None;
+        }
         self.sync_auto_hold();
         self.project_workloads(self.is_scrubbed(), changed);
     }
@@ -774,63 +1356,22 @@ impl AppState {
         if next_idx >= self.peers.len() || next_idx == self.active_host {
             return;
         }
+        if !self
+            .host_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Invalid hosts.json"))
+        {
+            self.host_notice = None;
+        }
+        self.reconnecting_notice_origin = None;
         let prev_idx = self.active_host;
-        if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
-            prev_slot.lens = self.lens;
-            mem::swap(&mut self.history, &mut prev_slot.history);
-            mem::swap(&mut self.markers, &mut prev_slot.markers);
-            mem::swap(&mut self.stabilizer, &mut prev_slot.stabilizer);
-            mem::swap(&mut self.playback, &mut prev_slot.playback);
-            mem::swap(&mut self.inspector_open, &mut prev_slot.inspector_open);
-            mem::swap(&mut self.held_auto_lens, &mut prev_slot.held_auto_lens);
-            mem::swap(&mut self.pinned_baseline, &mut prev_slot.pinned_baseline);
-            mem::swap(
-                &mut self.comparison_notice,
-                &mut prev_slot.comparison_notice,
-            );
-            mem::swap(&mut self.last_poll_error, &mut prev_slot.last_poll_error);
-            mem::swap(
-                &mut self.selected_workload_id,
-                &mut prev_slot.selected_workload_id,
-            );
-            mem::swap(&mut self.cached_workloads, &mut prev_slot.cached_workloads);
-            mem::swap(&mut self.live_workloads, &mut prev_slot.live_workloads);
-            mem::swap(&mut self.live_lens, &mut prev_slot.live_lens);
-            mem::swap(
-                &mut self.last_stabilized_ts,
-                &mut prev_slot.last_stabilized_ts,
-            );
-        }
-        if let Some(next_slot) = self.peers.get_mut(next_idx) {
-            self.lens = next_slot.lens;
-            self.lens_picker_idx = next_slot.lens;
-            mem::swap(&mut self.history, &mut next_slot.history);
-            mem::swap(&mut self.markers, &mut next_slot.markers);
-            mem::swap(&mut self.stabilizer, &mut next_slot.stabilizer);
-            mem::swap(&mut self.playback, &mut next_slot.playback);
-            mem::swap(&mut self.inspector_open, &mut next_slot.inspector_open);
-            mem::swap(&mut self.held_auto_lens, &mut next_slot.held_auto_lens);
-            mem::swap(&mut self.pinned_baseline, &mut next_slot.pinned_baseline);
-            mem::swap(
-                &mut self.comparison_notice,
-                &mut next_slot.comparison_notice,
-            );
-            mem::swap(&mut self.last_poll_error, &mut next_slot.last_poll_error);
-            mem::swap(
-                &mut self.selected_workload_id,
-                &mut next_slot.selected_workload_id,
-            );
-            mem::swap(&mut self.cached_workloads, &mut next_slot.cached_workloads);
-            mem::swap(&mut self.live_workloads, &mut next_slot.live_workloads);
-            mem::swap(&mut self.live_lens, &mut next_slot.live_lens);
-            mem::swap(
-                &mut self.last_stabilized_ts,
-                &mut next_slot.last_stabilized_ts,
-            );
-        }
+        self.swap_active_with_slot(prev_idx);
+        self.swap_active_with_slot(next_idx);
+        self.lens_picker_idx = self.lens;
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
         self.saved_filter_edit = None;
+        self.host_picker_selection = HostPickerSelection::Valid;
         self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
         self.sync_auto_hold();
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
@@ -1054,6 +1595,7 @@ impl AppState {
 
     /// Updates transport status for peer `host_idx`.
     pub fn set_peer_status(&mut self, host_idx: usize, status: PeerStatus) {
+        let is_connected = matches!(status, PeerStatus::Connected { .. });
         let err_msg = match &status {
             PeerStatus::Reconnecting { last_error } => last_error.clone(),
             _ => None,
@@ -1065,6 +1607,21 @@ impl AppState {
                     self.last_poll_error = err_msg;
                 } else {
                     self.last_poll_error = None;
+                }
+                if is_connected
+                    && self
+                        .reconnecting_notice_origin
+                        .as_ref()
+                        .is_some_and(|origin| origin == &slot.origin)
+                {
+                    if self
+                        .host_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.ends_with("endpoints changed; reconnecting"))
+                    {
+                        self.host_notice = None;
+                    }
+                    self.reconnecting_notice_origin = None;
                 }
             } else {
                 slot.last_poll_error = err_msg;
@@ -1683,6 +2240,7 @@ impl AppState {
             }
             KeyCode::Char('h' | 'H') => {
                 self.host_picker_idx = self.active_host;
+                self.host_picker_selection = HostPickerSelection::Valid;
                 self.input_mode = InputMode::HostSwitcher;
                 return LoopAction::Redraw;
             }
@@ -1773,7 +2331,11 @@ impl AppState {
             self.filter_text.clear();
             self.reconcile_filter_selection();
             LoopAction::Redraw
-        } else if self.clear_baseline() || self.lens_notice.take().is_some() {
+        } else if self.clear_baseline()
+            || self.host_notice.take().is_some()
+            || self.lens_notice.take().is_some()
+        {
+            self.reconnecting_notice_origin = None;
             LoopAction::Redraw
         } else {
             LoopAction::Ignore
@@ -1877,23 +2439,38 @@ impl AppState {
             KeyCode::Char('q') if plain_mod && is_press => LoopAction::Quit,
             KeyCode::Down | KeyCode::Char('j') if plain_mod => {
                 self.host_picker_idx = (self.host_picker_idx + 1).min(count - 1);
+                self.host_picker_selection = HostPickerSelection::Valid;
                 LoopAction::Redraw
             }
             KeyCode::Up | KeyCode::Char('k') if plain_mod => {
                 self.host_picker_idx = self.host_picker_idx.saturating_sub(1);
+                self.host_picker_selection = HostPickerSelection::Valid;
                 LoopAction::Redraw
             }
             KeyCode::Tab if plain_mod => {
                 self.host_picker_idx = (self.host_picker_idx + 1) % count;
+                self.host_picker_selection = HostPickerSelection::Valid;
                 LoopAction::Redraw
             }
             KeyCode::Enter if plain_mod && is_press => {
+                if self.host_picker_selection == HostPickerSelection::Removed {
+                    self.host_notice = Some(String::from(
+                        "Highlighted host was removed; select a host first",
+                    ));
+                    return LoopAction::Redraw;
+                }
                 let target = self.host_picker_idx;
                 self.input_mode = InputMode::Normal;
                 self.switch_host(target);
                 LoopAction::Redraw
             }
             KeyCode::Char('c' | 'C') if plain_mod && is_press => {
+                if self.host_picker_selection == HostPickerSelection::Removed {
+                    self.host_notice = Some(String::from(
+                        "Highlighted host was removed; select a host first",
+                    ));
+                    return LoopAction::Redraw;
+                }
                 let target = self.settings_target_for_peer(self.host_picker_idx);
                 self.settings_tab = SettingsTab::Daemon;
                 self.settings.open_for_target(target);
@@ -1916,22 +2493,85 @@ impl AppState {
             HostKeyOutcome::Redraw => LoopAction::Redraw,
             HostKeyOutcome::Close => {
                 self.input_mode = InputMode::Normal;
+                if let Some(err) = self.last_hosts_err.as_deref() {
+                    self.host_notice = Some(format!(
+                        "Invalid hosts.json (keeping last valid hosts): {err}"
+                    ));
+                }
                 LoopAction::Redraw
             }
         }
     }
 
     fn handle_lens_manager_key(&mut self, key: KeyEvent) -> LoopAction {
-        let active_name = self.lenses.label(self.lens).to_owned();
-        let host_key = self.preferred_host_key();
-        match self
-            .lens_manager
-            .handle_key(key, &self.lenses, &active_name, &host_key)
+        let active_host_key = self.preferred_host_key();
+        if matches!(
+            self.lens_manager.view,
+            crate::lens_manager::LensManagerView::List
+        ) && !self.lens_manager.pending
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Char('P')
+            && (key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT)
         {
+            let mut known: Vec<(String, Option<PeerOrigin>)> = self
+                .live_prefer_host_targets()
+                .into_iter()
+                .map(|(label, origin)| (label, Some(origin)))
+                .collect();
+            for entry in self.host_manager.registry.list() {
+                let origin = PeerOrigin::Registry {
+                    key: entry.label.clone(),
+                };
+                if !known
+                    .iter()
+                    .any(|(h, o)| o.as_ref() == Some(&origin) || h == entry.label.as_str())
+                {
+                    known.push((entry.label.as_str().to_owned(), Some(origin)));
+                }
+            }
+            let active_origin = self.peers.get(self.active_host).map(|s| &s.origin);
+            self.lens_manager.cycle_target_host_with_origins(
+                &active_host_key,
+                active_origin,
+                &known,
+            );
+            return LoopAction::Redraw;
+        }
+        let active_name = self.lenses.label(self.lens).to_owned();
+        let storage_key = self.preferred_host_storage_key();
+        let display_label = self.preferred_host_display_label();
+        let current_pref = self.preferred_lens_name_for_manager().map(str::to_owned);
+        let guard = self
+            .lens_manager
+            .target_host_origin
+            .as_ref()
+            .or_else(|| self.active_host_origin())
+            .map(|origin| barod::preferences::PreferTargetGuard {
+                expected_hosts: self.host_manager.registry.clone(),
+                origin: origin.clone(),
+                display_label: display_label.clone(),
+            });
+        let target = crate::lens_manager::PreferTargetContext {
+            storage_key: &storage_key,
+            display_label: &display_label,
+            current_pref: current_pref.as_deref(),
+            guard,
+        };
+        match self.lens_manager.handle_key_with_prefer_target(
+            key,
+            &self.lenses,
+            &active_name,
+            &target,
+        ) {
             LensKeyOutcome::Ignore => LoopAction::Ignore,
             LensKeyOutcome::Redraw => LoopAction::Redraw,
             LensKeyOutcome::Close => {
                 self.input_mode = InputMode::Normal;
+                if let Some(err) = self.last_lenses_err.as_deref() {
+                    self.lens_notice = Some(format!(
+                        "Invalid lenses.json (keeping last valid lenses): {err}"
+                    ));
+                }
                 LoopAction::Redraw
             }
             LensKeyOutcome::ActivateLens(name) => {
@@ -1943,6 +2583,11 @@ impl AppState {
                     self.set_lens(vis_idx);
                 }
                 self.input_mode = InputMode::Normal;
+                if let Some(err) = self.last_lenses_err.as_deref() {
+                    self.lens_notice = Some(format!(
+                        "Invalid lenses.json (keeping last valid lenses): {err}"
+                    ));
+                }
                 LoopAction::Redraw
             }
         }

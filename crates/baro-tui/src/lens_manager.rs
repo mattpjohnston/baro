@@ -1,9 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use baro_core::hosts::{HostRegistry, PeerOrigin};
 use baro_core::lens::ExtraWorkloadColumn;
 use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortBy, Trigger};
 use baro_core::types::Lens;
-use barod::preferences::{LensEdit, preview_lens};
+use barod::preferences::{LensEdit, PreferTargetGuard, preview_lens};
 
 const MAX_NAME_CHARS: usize = 48;
 const MAX_FILTER_CHARS: usize = 120;
@@ -484,7 +485,19 @@ pub enum LensCommand {
         expected: Box<LensBook>,
         edit: Box<LensEdit>,
         intent: LensSaveIntent,
+        prefer_guard: Option<Box<PreferTargetGuard>>,
     },
+}
+
+/// Target host metadata passed into [`LensManagerState::handle_key_with_prefer_target`] so `[p]`
+/// saves persist under stable keys, clear legacy fallbacks cleanly, and validate target identity
+/// against `hosts.json` at save time.
+#[derive(Debug, Clone)]
+pub struct PreferTargetContext<'a> {
+    pub storage_key: &'a str,
+    pub display_label: &'a str,
+    pub current_pref: Option<&'a str>,
+    pub guard: Option<PreferTargetGuard>,
 }
 
 /// Result delivered from the background worker back to [`LensManagerState`].
@@ -520,6 +533,9 @@ pub struct LensManagerState {
     pub pending: bool,
     pub conflict: bool,
     pub banner: Option<LensBanner>,
+    /// Optional explicit host target for per-host lens preference (`Shift+P` cycles known hosts).
+    pub target_host: Option<String>,
+    pub target_host_origin: Option<PeerOrigin>,
     queued_command: Option<LensCommand>,
 }
 
@@ -529,6 +545,8 @@ impl LensManagerState {
         self.view = LensManagerView::List;
         self.conflict = false;
         self.banner = None;
+        self.target_host = None;
+        self.target_host_origin = None;
         self.select_by_name(book, focus_name);
     }
 
@@ -536,6 +554,8 @@ impl LensManagerState {
     pub fn open_create(&mut self, book: &LensBook, initial_from: Option<&str>) {
         self.conflict = false;
         self.banner = None;
+        self.target_host = None;
+        self.target_host_origin = None;
         self.select_by_name(book, initial_from);
         self.view = LensManagerView::Create(CreateLensDraft::new(book, initial_from));
     }
@@ -544,6 +564,8 @@ impl LensManagerState {
     pub fn open_edit(&mut self, book: &LensBook, profile_name: &str) {
         self.conflict = false;
         self.banner = None;
+        self.target_host = None;
+        self.target_host_origin = None;
         self.select_by_name(book, Some(profile_name));
         if let Some(profile) = book
             .config()
@@ -557,6 +579,103 @@ impl LensManagerState {
             self.banner = Some(LensBanner::info(format!(
                 "{profile_name} is built-in. Press [n] to create a copy or [p] to prefer for this host."
             )));
+        }
+    }
+
+    /// Host label currently targeted by `[p]` prefer actions.
+    #[must_use]
+    pub fn effective_host_key<'a>(&'a self, active_host_key: &'a str) -> &'a str {
+        self.target_host.as_deref().unwrap_or(active_host_key)
+    }
+
+    /// Cycles the target host for `[p]` prefer actions across active and saved hosts.
+    pub fn cycle_target_host(&mut self, active_host_key: &str, known_hosts: &[String]) {
+        let targets: Vec<(String, Option<PeerOrigin>)> =
+            known_hosts.iter().map(|h| (h.clone(), None)).collect();
+        self.cycle_target_host_with_origins(active_host_key, None, &targets);
+    }
+
+    /// Cycles the target host for `[p]` prefer actions while recording stable [`PeerOrigin`]
+    /// identity so disambiguated labels (`local-2` -> `local-3`) keep targeting the same peer.
+    pub fn cycle_target_host_with_origins(
+        &mut self,
+        active_host_key: &str,
+        active_origin: Option<&PeerOrigin>,
+        known_hosts: &[(String, Option<PeerOrigin>)],
+    ) {
+        let mut hosts: Vec<(String, Option<PeerOrigin>)> =
+            Vec::with_capacity(known_hosts.len() + 2);
+        hosts.push((active_host_key.to_owned(), active_origin.cloned()));
+        for (host, origin) in known_hosts {
+            let duplicate = hosts
+                .iter()
+                .any(|(h, o)| (origin.is_some() && o == origin) || (origin.is_none() && h == host));
+            if !duplicate {
+                hosts.push((host.clone(), origin.clone()));
+            }
+        }
+        if active_origin.is_none()
+            && !hosts
+                .iter()
+                .any(|(h, o)| h == "local" || *o == Some(PeerOrigin::Local))
+        {
+            hosts.push((String::from("local"), Some(PeerOrigin::Local)));
+        }
+        if hosts.len() <= 1 {
+            return;
+        }
+        let current_origin = self.target_host_origin.as_ref().or(active_origin);
+        let current_label = self.effective_host_key(active_host_key);
+        let current_idx = current_origin
+            .and_then(|co| hosts.iter().position(|(_, o)| o.as_ref() == Some(co)))
+            .or_else(|| hosts.iter().position(|(h, _)| h == current_label));
+        let next_idx = current_idx.map_or(0, |i| (i + 1) % hosts.len());
+        if let Some((next_label, next_origin)) = hosts.get(next_idx).cloned() {
+            self.banner = Some(LensBanner::info(format!(
+                "Host preference target set to '{next_label}'."
+            )));
+            self.target_host = Some(next_label);
+            self.target_host_origin = next_origin;
+        }
+    }
+
+    /// Reconciles an explicit [`Self::target_host`] against updated live peers and saved hosts so
+    /// label shifts (`local-2` -> `local-3`) track the original [`PeerOrigin`] and removed peers
+    /// invalidate cleanly instead of targeting a newly added host.
+    pub fn sync_target_host(&mut self, peers: &[(String, PeerOrigin)], registry: &HostRegistry) {
+        let Some(origin) = self.target_host_origin.as_ref() else {
+            return;
+        };
+        let prev = self.target_host.clone();
+        let next = if let Some((label, _)) = peers.iter().find(|(_, o)| o == origin) {
+            Some(label.clone())
+        } else if let PeerOrigin::Registry { key } = origin
+            && registry.get(key.as_str()).is_some()
+        {
+            Some(key.as_str().to_owned())
+        } else {
+            None
+        };
+        if let Some(next_label) = next {
+            if prev.as_deref() != Some(next_label.as_str())
+                && self
+                    .banner
+                    .as_ref()
+                    .is_some_and(|b| b.text.starts_with("Host preference target set to '"))
+            {
+                self.banner = Some(LensBanner::info(format!(
+                    "Host preference target set to '{next_label}'."
+                )));
+            }
+            self.target_host = Some(next_label);
+        } else {
+            self.target_host = None;
+            self.target_host_origin = None;
+            if matches!(self.view, LensManagerView::List) {
+                self.banner = Some(LensBanner::info(
+                    "Selected host target was removed; reverted to active host.",
+                ));
+            }
         }
     }
 
@@ -731,10 +850,12 @@ impl LensManagerState {
         match latest {
             Ok(_) => {
                 self.reconcile_selection(book, None);
-                let hint = if self.has_open_draft() {
-                    "Draft kept; [Enter/Ctrl+S] save over latest or [Ctrl+R] reload."
+                let hint = if message.contains("Host target") {
+                    message.to_owned()
+                } else if self.has_open_draft() {
+                    String::from("Draft kept; [Enter/Ctrl+S] save over latest or [Ctrl+R] reload.")
                 } else {
-                    "Reloaded latest list; repeat action or press [g] to refresh."
+                    String::from("Reloaded latest list; repeat action or press [g] to refresh.")
                 };
                 self.banner = Some(LensBanner::warning(format!("Conflict: {hint}")));
             }
@@ -754,11 +875,40 @@ impl LensManagerState {
         active_lens_name: &str,
         host_key: &str,
     ) -> LensKeyOutcome {
+        let current_pref = if host_key == "local" {
+            book.config()
+                .peer_hosts
+                .get("local")
+                .or_else(|| book.config().hosts.get("local"))
+                .map(String::as_str)
+        } else if baro_core::hosts::is_valid_peer_host_key(host_key) {
+            book.config().peer_hosts.get(host_key).map(String::as_str)
+        } else {
+            book.config().hosts.get(host_key).map(String::as_str)
+        };
+        let target = PreferTargetContext {
+            storage_key: host_key,
+            display_label: host_key,
+            current_pref,
+            guard: None,
+        };
+        self.handle_key_with_prefer_target(key, book, active_lens_name, &target)
+    }
+
+    /// Handles one keyboard event while the Lens Manager is open, using rich [`PreferTargetContext`]
+    /// metadata so `[p]` host-preference actions persist stable keys and carry save-time host guards.
+    pub fn handle_key_with_prefer_target(
+        &mut self,
+        key: KeyEvent,
+        book: &LensBook,
+        active_lens_name: &str,
+        target: &PreferTargetContext<'_>,
+    ) -> LensKeyOutcome {
         if self.pending {
             return LensKeyOutcome::Ignore;
         }
         match self.view {
-            LensManagerView::List => self.handle_list_key(key, book, active_lens_name, host_key),
+            LensManagerView::List => self.handle_list_key(key, book, active_lens_name, target),
             LensManagerView::Create(_) => self.handle_create_key(key, book),
             LensManagerView::Edit(_) => self.handle_edit_key(key, book),
             LensManagerView::ConfirmDelete { .. } => self.handle_confirm_delete_key(key, book),
@@ -770,7 +920,7 @@ impl LensManagerState {
         key: KeyEvent,
         book: &LensBook,
         active_lens_name: &str,
-        host_key: &str,
+        target: &PreferTargetContext<'_>,
     ) -> LensKeyOutcome {
         let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         if !plain {
@@ -819,7 +969,7 @@ impl LensManagerState {
                 self.request_delete_confirm(book, &rows, active_lens_name)
             }
             KeyCode::Char('r') if is_press => self.request_restore(book, &rows),
-            KeyCode::Char('p') if is_press => self.request_prefer(book, &rows, host_key),
+            KeyCode::Char('p') if is_press => self.request_prefer(book, &rows, target),
             KeyCode::Char('g') if is_press => {
                 self.pending = true;
                 self.conflict = false;
@@ -996,12 +1146,7 @@ impl LensManagerState {
             ));
             return LensKeyOutcome::Redraw;
         };
-        let affected_hosts = book
-            .config()
-            .hosts
-            .values()
-            .filter(|pref| same_name(pref, name))
-            .count();
+        let affected_hosts = book.preference_count_for_lens(name);
         self.banner = None;
         self.view = LensManagerView::ConfirmDelete {
             name: name.clone(),
@@ -1039,7 +1184,7 @@ impl LensManagerState {
         &mut self,
         book: &LensBook,
         rows: &[LensCatalogRow],
-        host_key: &str,
+        target: &PreferTargetContext<'_>,
     ) -> LensKeyOutcome {
         let Some(row) = rows.get(self.selected_idx) else {
             return LensKeyOutcome::Ignore;
@@ -1050,23 +1195,34 @@ impl LensManagerState {
             ));
             return LensKeyOutcome::Redraw;
         }
-        let current_pref = book.config().hosts.get(host_key).map(String::as_str);
-        let target_name = if current_pref.is_some_and(|pref| same_name(pref, row.name())) {
+        let target_name = if target
+            .current_pref
+            .is_some_and(|pref| same_name(pref, row.name()))
+        {
             Lens::General.label().to_owned()
         } else {
             row.name().to_owned()
         };
-        self.queue_save(
-            book,
-            LensEdit::Prefer {
-                host: host_key.to_owned(),
+        let edit = if baro_core::hosts::is_valid_peer_host_key(target.storage_key) {
+            LensEdit::PreferPeer {
+                key: target.storage_key.to_owned(),
                 name: target_name.clone(),
-            },
+            }
+        } else {
+            LensEdit::Prefer {
+                host: target.storage_key.to_owned(),
+                name: target_name.clone(),
+            }
+        };
+        self.queue_save_with_guard(
+            book,
+            edit,
             LensSaveIntent::Prefer {
-                host: host_key.to_owned(),
+                host: target.display_label.to_owned(),
                 name: target_name,
             },
-            format!("Saving host preference for '{host_key}'..."),
+            format!("Saving host preference for '{}'...", target.display_label),
+            target.guard.clone().map(Box::new),
         );
         LensKeyOutcome::Redraw
     }
@@ -1322,12 +1478,24 @@ impl LensManagerState {
         intent: LensSaveIntent,
         status_text: String,
     ) {
+        self.queue_save_with_guard(book, edit, intent, status_text, None);
+    }
+
+    fn queue_save_with_guard(
+        &mut self,
+        book: &LensBook,
+        edit: LensEdit,
+        intent: LensSaveIntent,
+        status_text: String,
+        prefer_guard: Option<Box<PreferTargetGuard>>,
+    ) {
         self.pending = true;
         self.banner = Some(LensBanner::info(status_text));
         self.queued_command = Some(LensCommand::Save {
             expected: Box::new(book.clone()),
             edit: Box::new(edit),
             intent,
+            prefer_guard,
         });
     }
 }

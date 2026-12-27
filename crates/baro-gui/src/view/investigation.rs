@@ -1,5 +1,5 @@
 use super::{
-    BaroGuiView, GuiAction, GuiPalette, MONO_FONT, dot_badge, format_peer_status,
+    BaroGuiView, GuiAction, GuiPalette, MONO_FONT, dot_badge, format_peer_status_with_transport,
     scroll_overflow_indicator, tabular_features,
 };
 use crate::state::Panel;
@@ -59,6 +59,7 @@ impl BaroGuiView {
         self.close_report_modal();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
         self.state.apply_action(action);
         cx.notify();
     }
@@ -87,17 +88,22 @@ impl BaroGuiView {
                 super::map_workspace_key(key, false, event.is_held)
             {
                 self.state.dismiss_panel();
+                let _ = self.apply_pending_lenses_if_ready();
                 self.state.apply_action(action);
             }
         } else if key == "escape" {
             self.state.dismiss_panel();
+            let _ = self.apply_pending_lenses_if_ready();
         } else if matches!(panel, Panel::Lenses { .. }) {
             let index = self.state.lens;
             let last = self.state.lenses.visible().count().saturating_sub(1);
             match key {
                 "down" | "j" => self.state.set_lens(index.saturating_add(1).min(last)),
                 "up" | "k" => self.state.set_lens(index.saturating_sub(1)),
-                "enter" => self.state.keep_preview(),
+                "enter" => {
+                    self.state.keep_preview();
+                    let _ = self.apply_pending_lenses_if_ready();
+                }
                 _ => {}
             }
         } else if matches!(panel, Panel::Hosts { .. }) {
@@ -114,11 +120,15 @@ impl BaroGuiView {
                         self.host_picker_scroll.scroll_to_item(selected);
                     }
                 }
-                "enter" => self.state.keep_host_picker(),
+                "enter" => {
+                    self.state.keep_host_picker();
+                    let _ = self.apply_pending_lenses_if_ready();
+                }
                 _ => {}
             }
         } else if key == "enter" {
             self.state.dismiss_panel();
+            let _ = self.apply_pending_lenses_if_ready();
         }
         cx.stop_propagation();
         cx.notify();
@@ -164,7 +174,6 @@ impl BaroGuiView {
                 cx,
             ));
         }
-        let auto_reason = self.rendered_auto_reason(snapshot);
         let pin_label = pinned.map_or_else(
             || "No pinned sample".to_string(),
             |when| {
@@ -175,6 +184,7 @@ impl BaroGuiView {
                 }
             },
         );
+        let (status_line, status_color) = self.investigation_status_line(snapshot, pal);
         if short_viewport {
             return row.child(
                 div()
@@ -199,7 +209,8 @@ impl BaroGuiView {
                             .debug_selector(|| String::from("baro-auto-reason"))
                             .min_w(px(0.0))
                             .truncate()
-                            .child(auto_reason),
+                            .text_color(status_color)
+                            .child(status_line),
                     ),
             );
         }
@@ -226,9 +237,24 @@ impl BaroGuiView {
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .child(auto_reason),
+                        .text_color(status_color)
+                        .child(status_line),
                 ),
         )
+    }
+
+    fn investigation_status_line(
+        &self,
+        snapshot: Option<&baro_core::types::SystemSnapshot>,
+        pal: &GuiPalette,
+    ) -> (String, gpui::Hsla) {
+        if let Some(notice) = self.state.active_notice() {
+            return (
+                notice.to_owned(),
+                pal.status_color(baro_core::types::HealthState::Pressured),
+            );
+        }
+        (self.rendered_auto_reason(snapshot), pal.text_muted)
     }
 
     /// Returns the exact Auto explanation string rendered in the workspace status strip.
@@ -436,6 +462,7 @@ impl BaroGuiView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.state.dismiss_panel();
+                    let _ = this.apply_pending_lenses_if_ready();
                     cx.notify();
                 }),
             )
@@ -495,6 +522,7 @@ impl BaroGuiView {
                         this.state.apply_action(GuiAction::Guide);
                     } else {
                         this.state.dismiss_panel();
+                        let _ = this.apply_pending_lenses_if_ready();
                     }
                     cx.notify();
                 })),
@@ -510,6 +538,7 @@ impl BaroGuiView {
                     .child("Use lens")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.keep_preview();
+                        let _ = this.apply_pending_lenses_if_ready();
                         cx.notify();
                     })),
             );
@@ -524,6 +553,7 @@ impl BaroGuiView {
                     .child("Use host")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.keep_host_picker();
+                        let _ = this.apply_pending_lenses_if_ready();
                         cx.notify();
                     })),
             );
@@ -591,6 +621,7 @@ impl BaroGuiView {
                     .child(caption)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.dismiss_panel();
+                        let _ = this.apply_pending_lenses_if_ready();
                         this.state.apply_action(action);
                         cx.notify();
                     })),
@@ -664,7 +695,8 @@ impl BaroGuiView {
             let idx = peer.host_idx;
             let selected = idx == selected_idx;
             let hover = pal.bg_hover;
-            let status_text = format_peer_status(&peer.status);
+            let status_text =
+                format_peer_status_with_transport(&peer.status, peer.primary_transport);
             let watts_text = if peer.power_label.is_empty() {
                 String::from("--")
             } else {
@@ -729,6 +761,7 @@ impl BaroGuiView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.commit_host_picker(idx);
+                        let _ = this.apply_pending_lenses_if_ready();
                         cx.notify();
                     })),
             );

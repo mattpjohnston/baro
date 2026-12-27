@@ -111,7 +111,10 @@ impl Profile {
 pub struct LensConfig {
     pub hide_auto: bool,
     pub profiles: Vec<Profile>,
+    #[serde(default)]
     pub hosts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_hosts: BTreeMap<String, String>,
 }
 
 impl Default for LensConfig {
@@ -123,6 +126,7 @@ impl Default for LensConfig {
                 .map(Profile::preset)
                 .collect(),
             hosts: BTreeMap::new(),
+            peer_hosts: BTreeMap::new(),
         }
     }
 }
@@ -139,6 +143,31 @@ impl LensConfig {
             return Err(format!("Invalid host label {host:?}"));
         }
         self.hosts.remove(host);
+        Ok(())
+    }
+
+    /// Stores a structured origin-keyed preference in [`Self::peer_hosts`] without touching legacy
+    /// [`Self::hosts`].
+    ///
+    /// # Errors
+    /// Returns an error if `key` is not a valid canonical [`crate::hosts::PeerOrigin::preference_key`].
+    pub fn set_peer_preference(&mut self, key: String, preferred: String) -> Result<(), String> {
+        if !crate::hosts::is_valid_peer_host_key(&key) {
+            return Err(format!("Invalid peer preference key {key:?}"));
+        }
+        self.peer_hosts.insert(key, preferred);
+        Ok(())
+    }
+
+    /// Removes a structured origin-keyed preference from [`Self::peer_hosts`].
+    ///
+    /// # Errors
+    /// Returns an error if `key` is not a valid canonical [`crate::hosts::PeerOrigin::preference_key`].
+    pub fn clear_peer_preference(&mut self, key: &str) -> Result<(), String> {
+        if !crate::hosts::is_valid_peer_host_key(key) {
+            return Err(format!("Invalid peer preference key {key:?}"));
+        }
+        self.peer_hosts.remove(key);
         Ok(())
     }
 
@@ -206,6 +235,11 @@ impl TryFrom<LensConfig> for LensBook {
                 return Err(format!("Invalid host preference {host:?} → {name:?}"));
             }
         }
+        for (key, name) in &config.peer_hosts {
+            if !crate::hosts::is_valid_peer_host_key(key) || !names.contains(&name.to_lowercase()) {
+                return Err(format!("Invalid peer host preference {key:?} → {name:?}"));
+            }
+        }
         Ok(Self(config))
     }
 }
@@ -264,11 +298,53 @@ impl LensBook {
         }
     }
 
+    /// Returns human-readable display labels for all hosts (structured `peer_hosts` and legacy
+    /// `hosts`) currently preferring `lens_name`.
+    #[must_use]
+    pub fn preferred_hosts_for_lens(&self, lens_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (key, pref) in &self.0.peer_hosts {
+            if pref.eq_ignore_ascii_case(lens_name) {
+                out.push(format_peer_host_display(key));
+            }
+        }
+        for (host, pref) in &self.0.hosts {
+            if pref.eq_ignore_ascii_case(lens_name) && !out.iter().any(|existing| existing == host)
+            {
+                out.push(host.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns the total number of saved preference bindings (across `peer_hosts` and legacy
+    /// `hosts`) pointing at `lens_name`.
+    #[must_use]
+    pub fn preference_count_for_lens(&self, lens_name: &str) -> usize {
+        self.0
+            .peer_hosts
+            .values()
+            .chain(self.0.hosts.values())
+            .filter(|pref| pref.eq_ignore_ascii_case(lens_name))
+            .count()
+    }
+
     #[must_use]
     pub fn preferred(&self, host: &str) -> usize {
-        self.0
-            .hosts
-            .get(host)
+        let configured = if host == "local" {
+            self.0
+                .peer_hosts
+                .get("local")
+                .or_else(|| self.0.hosts.get("local"))
+        } else if crate::hosts::is_valid_peer_host_key(host) {
+            self.0.peer_hosts.get(host)
+        } else {
+            self.0
+                .peer_hosts
+                .get(&format!("registry:{host}"))
+                .or_else(|| self.0.hosts.get(host))
+        };
+        configured
             .and_then(|name| {
                 self.visible()
                     .position(|v| v.to_lowercase() == name.to_lowercase())
@@ -280,6 +356,43 @@ impl LensBook {
     #[must_use]
     pub fn preferred_for_peer(&self, label: &str, single_local: bool) -> usize {
         self.preferred(if single_local { "local" } else { label })
+    }
+
+    /// Raw configured preferred lens name for `origin`, checking structured [`LensConfig::peer_hosts`]
+    /// first and falling back to legacy [`LensConfig::hosts`] only when [`unambiguous_legacy_host_key`]
+    /// authorizes it against `registry`.
+    #[must_use]
+    pub fn preferred_name_for_origin(
+        &self,
+        origin: &crate::hosts::PeerOrigin,
+        registry: Option<&crate::hosts::HostRegistry>,
+    ) -> Option<&str> {
+        let primary = origin.preference_key();
+        if let Some(name) = self.0.peer_hosts.get(&primary) {
+            return Some(name.as_str());
+        }
+        if let Some(legacy) = unambiguous_legacy_host_key(origin, registry)
+            && let Some(name) = self.0.hosts.get(legacy)
+        {
+            return Some(name.as_str());
+        }
+        None
+    }
+
+    /// Visible lens index preferred for `origin`, resolving structured [`LensConfig::peer_hosts`]
+    /// first and falling back to unambiguous legacy [`LensConfig::hosts`] entries when absent.
+    #[must_use]
+    pub fn preferred_for_origin(
+        &self,
+        origin: &crate::hosts::PeerOrigin,
+        registry: Option<&crate::hosts::HostRegistry>,
+    ) -> usize {
+        self.preferred_name_for_origin(origin, registry)
+            .and_then(|name| {
+                self.visible()
+                    .position(|v| v.to_lowercase() == name.to_lowercase())
+            })
+            .unwrap_or(0)
     }
 
     fn profiles(&self) -> impl Iterator<Item = (usize, &Profile)> {
@@ -515,5 +628,165 @@ impl EvaluatedView {
             groups.retain(|g| g.matches_query(&self.filter));
         }
         groups
+    }
+}
+
+/// Formats a canonical [`LensConfig::peer_hosts`] key for concise UI display without leaking
+/// ad-hoc endpoint hashes.
+#[must_use]
+pub fn format_peer_host_display(key: &str) -> String {
+    if key == "local" {
+        return String::from("local");
+    }
+    if let Some(rest) = key.strip_prefix("registry:") {
+        if rest == "local" {
+            return String::from("local (saved)");
+        }
+        return rest.to_owned();
+    }
+    if let Some(rest) = key.strip_prefix("alias:") {
+        return format!("{rest} (alias)");
+    }
+    if key.starts_with("adhoc:") {
+        return String::from("ad-hoc peer");
+    }
+    key.to_owned()
+}
+
+/// Returns the single unambiguous static legacy [`LensConfig::hosts`] key corresponding to
+/// `origin` against `registry`, if any.
+///
+/// Legacy ownership depends strictly on static [`PeerOrigin`] identity and never on runtime
+/// display-label collision suffixes (such as `local-2` or `local-3`):
+/// - [`PeerOrigin::Local`] owns legacy `"local"`.
+/// - [`PeerOrigin::Registry`] owns legacy `key` iff `key` is not a reserved preference key (so a
+///   saved host named `"local"` uses `peer_hosts["registry:local"]` exclusively).
+/// - [`PeerOrigin::CliAlias`] owns legacy `label` iff `label` is not reserved and not present in
+///   `registry`.
+/// - [`PeerOrigin::CliAdHoc`] never owns any legacy `hosts` entry (uses hashed `adhoc:<sha256>`).
+///
+/// Both [`LensBook::preferred_name_for_origin`] (read fallback) and preference writers across
+/// GUI, TUI, and CLI share this rule so legacy entries are never misattributed across origins
+/// and never resurface after being updated or cleared.
+#[must_use]
+pub fn unambiguous_legacy_host_key<'a>(
+    origin: &'a crate::hosts::PeerOrigin,
+    registry: Option<&crate::hosts::HostRegistry>,
+) -> Option<&'a str> {
+    match origin {
+        crate::hosts::PeerOrigin::Local => Some("local"),
+        crate::hosts::PeerOrigin::Registry { key } => {
+            (!crate::hosts::is_reserved_preference_key(key.as_str())).then_some(key.as_str())
+        }
+        crate::hosts::PeerOrigin::CliAlias { label } => {
+            (!crate::hosts::is_reserved_preference_key(label.as_str())
+                && registry.is_some_and(|reg| reg.get(label.as_str()).is_none()))
+            .then_some(label.as_str())
+        }
+        crate::hosts::PeerOrigin::CliAdHoc { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::{Endpoint, HostEntry, HostRegistry, PeerOrigin};
+
+    #[test]
+    fn peer_hosts_and_legacy_hosts_separate_tricky_labels_and_registry_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut reg = HostRegistry::default();
+        reg.upsert(HostEntry {
+            label: HostId::new("lab")?,
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.1:47621")?],
+            icon: None,
+        });
+        reg.upsert(HostEntry {
+            label: HostId::new("registry:lab")?,
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.2:47621")?],
+            icon: None,
+        });
+
+        let mut cfg = LensConfig::default();
+        // Pre-existing legacy entries, including a literal `registry:lab` label and `lab`.
+        cfg.hosts
+            .insert(String::from("lab"), String::from("Gaming"));
+        cfg.hosts
+            .insert(String::from("registry:lab"), String::from("Server"));
+        cfg.hosts
+            .insert(String::from("local"), String::from("Development"));
+        cfg.hosts
+            .insert(String::from("workstation"), String::from("Compute"));
+        cfg.set_peer_preference(String::from("registry:lab"), String::from("Compute"))?;
+        cfg.set_peer_preference(String::from("registry:local"), String::from("Server"))?;
+        let book = LensBook::try_from(cfg)?;
+
+        // 1. Structured `peer_hosts` wins for Registry("lab") without colliding with legacy `hosts["registry:lab"]`.
+        let reg_lab = PeerOrigin::Registry {
+            key: HostId::new("lab")?,
+        };
+        assert_eq!(
+            book.preferred_name_for_origin(&reg_lab, Some(&reg)),
+            Some("Compute")
+        );
+        assert_eq!(
+            book.config().hosts.get("registry:lab").map(String::as_str),
+            Some("Server")
+        );
+
+        // 2. CLI alias `--peer lab=tcp://other:47621` must NOT inherit registry-owned legacy `hosts["lab"]`.
+        let alias_lab = PeerOrigin::CliAlias {
+            label: HostId::new("lab")?,
+        };
+        assert_eq!(book.preferred_name_for_origin(&alias_lab, Some(&reg)), None);
+        // When `lab` is NOT in hosts.json, unowned legacy `hosts["lab"]` still applies cleanly.
+        assert_eq!(
+            book.preferred_name_for_origin(&alias_lab, Some(&HostRegistry::default())),
+            Some("Gaming")
+        );
+        // Unknown registry (`None`) fails closed for CLI alias peers.
+        assert_eq!(book.preferred_name_for_origin(&alias_lab, None), None);
+
+        // 3. CLI alias named `registry:local` cannot read saved `local`'s `peer_hosts["registry:local"]`.
+        let alias_reserved = PeerOrigin::CliAlias {
+            label: HostId::new("registry:local")?,
+        };
+        assert_eq!(
+            book.preferred_name_for_origin(&alias_reserved, Some(&reg)),
+            None
+        );
+
+        // 4. `PeerOrigin::Local` falls back to legacy `hosts["local"]` and never to arbitrary hostnames.
+        assert_eq!(
+            book.preferred_name_for_origin(&PeerOrigin::Local, Some(&reg)),
+            Some("Development")
+        );
+
+        // 4b. Saved host `local` (`Registry("local")`) and `CliAdHoc` NEVER own legacy `hosts` keys
+        //     (including runtime collision suffixes like `local-2`), while `--peer local-2=...` does.
+        let reg_local = PeerOrigin::Registry {
+            key: HostId::new("local")?,
+        };
+        let adhoc = PeerOrigin::CliAdHoc {
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.9:47621")?],
+        };
+        let alias_local2 = PeerOrigin::CliAlias {
+            label: HostId::new("local-2")?,
+        };
+        assert_eq!(unambiguous_legacy_host_key(&reg_local, Some(&reg)), None);
+        assert_eq!(unambiguous_legacy_host_key(&adhoc, Some(&reg)), None);
+        assert_eq!(
+            unambiguous_legacy_host_key(&alias_local2, Some(&reg)),
+            Some("local-2")
+        );
+
+        // 5. Invalid `peer_hosts` keys are rejected by validation, while `peer_hosts` omits cleanly when empty.
+        let default_json = serde_json::to_string(&LensBook::default())?;
+        assert!(!default_json.contains("peer_hosts"));
+        let mut bad = LensConfig::default();
+        bad.peer_hosts
+            .insert(String::from("lab"), String::from("Gaming"));
+        assert!(LensBook::try_from(bad).is_err());
+        Ok(())
     }
 }

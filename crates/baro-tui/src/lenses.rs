@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use baro_core::lens::ExtraWorkloadColumn;
 use baro_core::profiles::{Grouping, Metric, Profile, SortBy, Trigger};
 use barod::client::{edit_lenses, load_lenses};
-use barod::preferences::LensEdit;
+use barod::preferences::{LensEdit, prefer_lens_for_cli_host, prefer_lens_for_cli_local};
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Subcommand)]
@@ -40,8 +40,19 @@ pub(crate) enum LensAction {
     Delete { name: String },
     /// Add back a deleted factory preset without overwriting existing lenses.
     Restore { name: String },
-    /// Choose a starting lens by host label. Use Default to clear the preference.
-    Prefer { host: String, name: String },
+    /// Choose a starting lens by host label, or pass `--local` for the physical local machine.
+    /// Use Default to clear the preference.
+    Prefer {
+        /// Target the physical local machine even when `hosts.json` contains a saved host named `local`.
+        #[arg(long)]
+        local: bool,
+        /// Host label (or lens name when `--local` is passed).
+        #[arg(value_name = "HOST_OR_LENS")]
+        first: String,
+        /// Lens name to prefer, or Default to clear (omit when `--local` is passed).
+        #[arg(value_name = "NAME")]
+        second: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -128,6 +139,13 @@ fn list(json: bool) -> io::Result<()> {
     for p in book.config().profiles.iter().filter(|p| p.hidden) {
         writeln!(out, "-  {} (hidden)", p.name)?;
     }
+    for (key, name) in &book.config().peer_hosts {
+        writeln!(
+            out,
+            "{} → {name}",
+            baro_core::profiles::format_peer_host_display(key)
+        )?;
+    }
     for (host, name) in &book.config().hosts {
         writeln!(out, "{host} → {name}")?;
     }
@@ -138,9 +156,30 @@ pub(crate) fn run(action: LensAction) -> io::Result<()> {
     if let LensAction::List { json } = action {
         return list(json);
     }
+    if let LensAction::Prefer {
+        local,
+        first,
+        second,
+    } = action
+    {
+        return match (local, second) {
+            (true, None) => prefer_lens_for_cli_local(&first).map(|_| ()),
+            (true, Some(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Pass either `baro lenses prefer --local <NAME>` or `baro lenses prefer <HOST> <NAME>`, not both",
+            )),
+            (false, Some(name)) => prefer_lens_for_cli_host(&first, &name).map(|_| ()),
+            (false, None) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing lens name; pass `baro lenses prefer <HOST> <NAME>` or `baro lenses prefer --local <NAME>`",
+            )),
+        };
+    }
     edit_lenses(move |config| {
         let edit = match action {
-            LensAction::List { .. } => return Err("Cannot edit with list".into()),
+            LensAction::List { .. } | LensAction::Prefer { .. } => {
+                return Err("Handled before edit_lenses".into());
+            }
             LensAction::Create {
                 name,
                 from,
@@ -178,7 +217,6 @@ pub(crate) fn run(action: LensAction) -> io::Result<()> {
             },
             LensAction::Delete { name } => LensEdit::Delete(name),
             LensAction::Restore { name } => LensEdit::Restore(name),
-            LensAction::Prefer { host, name } => LensEdit::Prefer { host, name },
         };
         edit.apply(config)
     })

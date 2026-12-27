@@ -1671,7 +1671,9 @@ try:
                 and sum(
                     1
                     for line in s.lines()
-                    if "local" in line and line.rstrip().endswith("%")
+                    if "●" in line
+                    and any(h in line for h in ("mbp-m4", "linux-ml", "win-gaming"))
+                    and line.rstrip().endswith("%")
                 )
                 >= 3
             ),
@@ -1784,7 +1786,13 @@ finally:
         let switcher = snapshot_field(&multi, "switcher_45")?;
         let pct_rows = switcher
             .lines()
-            .filter(|line| line.contains("local") && line.trim_end().ends_with('%'))
+            .filter(|line| {
+                line.contains('●')
+                    && ["mbp-m4", "linux-ml", "win-gaming"]
+                        .iter()
+                        .any(|host| line.contains(host))
+                    && line.trim_end().ends_with('%')
+            })
             .count();
         assert!(
             pct_rows >= 3,

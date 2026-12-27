@@ -1,6 +1,6 @@
 use std::fmt;
 
-use baro_core::hosts::PeerStatus;
+use baro_core::hosts::{PeerOrigin, PeerStatus};
 use baro_core::lens::EvaluatedView;
 use baro_core::types::{HealthState, SystemSnapshot};
 use gpui::{
@@ -9,7 +9,6 @@ use gpui::{
     WindowKind, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 
-use crate::actions::GuiAction;
 use crate::hud::OverlayDisplayServer;
 use crate::ribbon::RibbonSample;
 use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
@@ -37,6 +36,7 @@ pub struct QuickGlanceVital {
 pub struct QuickGlancePeerRow {
     pub host_idx: usize,
     pub label: String,
+    pub origin: PeerOrigin,
     pub health: HealthState,
     pub status: PeerStatus,
     pub summary: String,
@@ -175,6 +175,7 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
         .map(|peer| QuickGlancePeerRow {
             host_idx: peer.host_idx,
             label: String::from(peer.label.as_str()),
+            origin: peer.origin.clone(),
             health: peer.health,
             status: peer.status.clone(),
             summary: format_peer_summary_line(peer),
@@ -516,7 +517,7 @@ impl QuickGlanceView {
                 gui.request_open_main_window(cx);
             }),
             "h" => main.update(cx, |gui, cx| {
-                gui.state.cycle_host();
+                gui.cycle_host_flushing_deferred();
                 cx.notify();
             }),
             _ => return,
@@ -808,12 +809,16 @@ impl QuickGlanceView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(main) = this.main_view.upgrade() {
-                                main.update(cx, |gui, cx| {
-                                    gui.state.apply_action(GuiAction::SelectHost(idx));
-                                    cx.notify();
-                                });
+                        cx.listener({
+                            let origin = peer.origin.clone();
+                            move |this, _, _, cx| {
+                                if let Some(main) = this.main_view.upgrade() {
+                                    main.update(cx, |gui, cx| {
+                                        let _ =
+                                            gui.select_host_by_origin_flushing_deferred(&origin);
+                                        cx.notify();
+                                    });
+                                }
                             }
                         }),
                     )
