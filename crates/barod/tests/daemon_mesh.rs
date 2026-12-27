@@ -143,6 +143,23 @@ fn check_late_daemon(disconnect_before_tick: bool) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+struct RelabeledSimCollector {
+    inner: SimCollector,
+    label: HostId,
+}
+
+impl Collector for RelabeledSimCollector {
+    fn collect(&mut self) -> Result<SystemSnapshot, baro_core::collector::CollectError> {
+        let mut snap = self.inner.collect()?;
+        snap.host.id = self.label.clone();
+        Ok(snap)
+    }
+
+    fn needs_priming(&self) -> bool {
+        self.inner.needs_priming()
+    }
+}
+
 fn spawn_sim_tcp_server_with_batch(
     scenario: SimScenario,
     seed: u64,
@@ -164,7 +181,10 @@ fn spawn_sim_tcp_server_with_batch(
         s.host.id = label.clone();
     }
 
-    let collector = SimCollector::with_scenario(seed + 100, scenario);
+    let collector = RelabeledSimCollector {
+        inner: SimCollector::with_scenario(seed + 100, scenario),
+        label,
+    };
     let cap = NonZeroUsize::MIN.saturating_add(199);
     let server = DaemonServer::spawn(
         collector,
@@ -1519,10 +1539,27 @@ fn request_latest_transfers_only_one_frame_from_multi_frame_daemon() {
         }
     };
 
-    // High-level client API returns latest snapshot matching or newer than raw query.
-    let fetched = fetch_latest_snapshot(&[ep]).expect("fetch_latest_snapshot");
+    // High-level client API returns latest snapshot matching or newer than raw query,
+    // including live-ticked frames emitted after startup.
+    let fetched = fetch_latest_snapshot(std::slice::from_ref(&ep)).expect("fetch_latest_snapshot");
     assert_eq!(fetched.host.id.as_str(), "latest-box");
     assert!(fetched.timestamp_ms >= latest_ts);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let live_fetched = loop {
+        let snap = fetch_latest_snapshot(std::slice::from_ref(&ep))
+            .expect("fetch_latest_snapshot live tick");
+        assert_eq!(snap.host.id.as_str(), "latest-box");
+        if snap.timestamp_ms > latest_ts {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a live tick newer than {latest_ts}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(live_fetched.host.id.as_str(), "latest-box");
 
     server.shutdown();
     let _ = accept_h.join();
