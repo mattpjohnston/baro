@@ -26,14 +26,12 @@ pub(crate) fn about_mark_image(cx: &gpui::App) -> Option<Arc<RenderImage>> {
     .clone()
 }
 
-fn active_lens_hint_label(lens_label: &str) -> String {
+fn comparison_lens_context_label(lens_label: &str) -> String {
     let trimmed = lens_label.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         String::from("Default lens")
-    } else if trimmed.to_ascii_lowercase().ends_with("lens") {
-        trimmed.to_owned()
     } else {
-        format!("{trimmed} lens")
+        format!("Active lens: {trimmed} · Comparison evaluated with Default thresholds")
     }
 }
 
@@ -51,6 +49,9 @@ fn time(ms: u64) -> String {
 impl BaroGuiView {
     pub(super) fn show_information(&mut self, action: GuiAction, cx: &mut Context<Self>) {
         if self.manager.open || self.settings.open {
+            return;
+        }
+        if self.is_offline_report_mode() && !matches!(action, GuiAction::About) {
             return;
         }
         self.close_palette_view();
@@ -99,11 +100,9 @@ impl BaroGuiView {
                 _ => {}
             }
         } else if matches!(panel, Panel::Hosts { .. }) {
-            let index = self.state.active_host_index();
-            let last = self.state.host_count().saturating_sub(1);
             match key {
-                "down" | "j" => self.state.select_host(index.saturating_add(1).min(last)),
-                "up" | "k" => self.state.select_host(index.saturating_sub(1)),
+                "down" | "j" => self.state.step_host_picker(1),
+                "up" | "k" => self.state.step_host_picker(-1),
                 "enter" => self.state.keep_host_picker(),
                 _ => {}
             }
@@ -320,7 +319,7 @@ impl BaroGuiView {
     }
 
     fn panel_header_copy(&self, panel: &Panel) -> (&'static str, String) {
-        let active_lens = active_lens_hint_label(&self.state.lens_label());
+        let active_lens = comparison_lens_context_label(&self.state.lens_label());
         match panel {
             Panel::Guide => (
                 "Getting started",
@@ -616,10 +615,13 @@ impl BaroGuiView {
     }
     fn host_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
         let mut body = div().flex().flex_col().gap_2().text_sm();
-        let active_idx = self.state.active_host_index();
+        let selected_idx = match self.state.panel {
+            Some(Panel::Hosts { selected, .. }) => selected,
+            _ => self.state.active_host_index(),
+        };
         for peer in self.state.peer_summaries() {
             let idx = peer.host_idx;
-            let selected = idx == active_idx;
+            let selected = idx == selected_idx;
             let hover = pal.bg_hover;
             let status_text = format_peer_status(&peer.status);
             let watts_text = if peer.power_label.is_empty() {

@@ -19,6 +19,7 @@ pub enum Panel {
     },
     Hosts {
         original: usize,
+        selected: usize,
     },
     Changes(Box<Comparison>),
     Notice(&'static str),
@@ -50,17 +51,11 @@ impl GuiState {
     }
 
     pub fn dismiss_panel(&mut self) {
-        match self.panel.take() {
-            Some(Panel::Lenses { original, undo }) => {
-                self.lens = original;
-                self.undo_lens = undo;
-                let scrubbed = self.is_scrubbed();
-                self.recompute_workloads(scrubbed);
-            }
-            Some(Panel::Hosts { original }) => {
-                self.select_host(original);
-            }
-            _ => {}
+        if let Some(Panel::Lenses { original, undo }) = self.panel.take() {
+            self.lens = original;
+            self.undo_lens = undo;
+            let scrubbed = self.is_scrubbed();
+            self.recompute_workloads(scrubbed);
         }
     }
 
@@ -70,13 +65,32 @@ impl GuiState {
         self.dismiss_panel();
         self.panel = Some(Panel::Hosts {
             original: self.active_host,
+            selected: self.active_host,
         });
+    }
+
+    /// Moves the highlighted host inside [`Panel::Hosts`] without closing the picker.
+    pub fn step_host_picker(&mut self, delta: isize) {
+        let count = self.peers.len();
+        if count == 0 {
+            return;
+        }
+        if let Some(Panel::Hosts { selected, .. }) = &mut self.panel {
+            let next = if delta >= 0 {
+                selected
+                    .saturating_add(delta.unsigned_abs())
+                    .min(count.saturating_sub(1))
+            } else {
+                selected.saturating_sub(delta.unsigned_abs())
+            };
+            *selected = next;
+        }
     }
 
     /// Confirms the currently highlighted host inside [`Panel::Hosts`] and closes the picker.
     pub fn keep_host_picker(&mut self) {
-        if matches!(self.panel, Some(Panel::Hosts { .. })) {
-            self.panel = None;
+        if let Some(Panel::Hosts { selected, .. }) = self.panel.take() {
+            self.select_host(selected);
         }
     }
 

@@ -13,6 +13,7 @@ use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health}
 use baro_core::markers::MarkerKind;
 use baro_core::presentation::{history_span, network_rate, power_label, short_directory};
 use baro_core::profiles::Metric;
+use baro_core::report::baseline_label;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
     AttentionBucket, GpuMetrics, HealthState, HostId, SystemSnapshot, format_event_count,
@@ -34,10 +35,10 @@ use crate::actions::{
     WorkspaceKeyOutcome, lens_shortcut, map_workspace_key,
 };
 use crate::hud::{
-    HUD_HEIGHT_PX, HUD_MARGIN_PX, HudCorner, HudOpenResolution, HudOverlayConfig, HudOverlayView,
-    OverlayBackendKind, OverlayClickThrough, OverlayDisplayServer, OverlayWindowPlan,
-    build_hud_readout, build_overlay_window_plan_with_insets, detect_display_server,
-    in_window_hud_rect, render_hud_card, resolve_hud_open_outcome,
+    HudCorner, HudOpenResolution, HudOverlayConfig, HudOverlayView, OverlayBackendKind,
+    OverlayClickThrough, OverlayDisplayServer, OverlayWindowPlan, build_hud_readout,
+    build_overlay_window_plan_avoiding, detect_display_server, in_window_hud_rect, render_hud_card,
+    resolve_hud_open_outcome,
 };
 use crate::personalize::{
     AppearanceChoice, CliPreferenceOverrides, ClientPreferences, ClientPreferencesInit,
@@ -50,10 +51,10 @@ use crate::prefs_worker::{
     ReloadRequest,
 };
 use crate::quick_glance::{
-    QUICK_GLANCE_MARGIN_PX, QUICK_GLANCE_WIDTH_PX, QuickGlanceTarget, QuickGlanceView,
-    QuickGlanceWindowPlan, build_quick_glance_window_plan_with_insets,
+    QuickGlanceTarget, QuickGlanceView, QuickGlanceWindowPlan,
+    build_quick_glance_window_plan_avoiding,
 };
-use crate::report_modal::{ReportModalInput, baseline_strategy_label, render_report_modal};
+use crate::report_modal::{ReportModalInput, render_report_modal};
 use crate::ribbon::{RibbonMarkerTick, RibbonSample, RibbonSnapshot, RibbonTrackData};
 use crate::settings::{
     SettingsBackend, SettingsBusy, SettingsConfirm, SettingsEditor, SettingsField, SettingsNotice,
@@ -411,6 +412,161 @@ impl MotionRuntime {
     }
 }
 
+struct WorkspaceFocusState {
+    handles: HashMap<SharedString, (u64, FocusHandle)>,
+    mounted_keys: Vec<SharedString>,
+    next_key: u64,
+    last_rail_scroll: Rc<Cell<Option<PrefsFocusScrollKey>>>,
+    last_workspace_scroll: Rc<Cell<Option<PrefsFocusScrollKey>>>,
+}
+
+impl Default for WorkspaceFocusState {
+    fn default() -> Self {
+        Self {
+            handles: HashMap::new(),
+            mounted_keys: Vec::new(),
+            next_key: 1,
+            last_rail_scroll: Rc::new(Cell::new(None)),
+            last_workspace_scroll: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+impl WorkspaceFocusState {
+    fn begin_frame(&mut self) {
+        self.mounted_keys.clear();
+    }
+
+    fn track_handle(
+        &mut self,
+        key: impl Into<SharedString>,
+        tab_stop: bool,
+        cx: &mut Context<BaroGuiView>,
+    ) -> (u64, FocusHandle) {
+        let key = key.into();
+        self.mounted_keys.push(key.clone());
+        let next_id = self.next_key;
+        let entry = self.handles.entry(key).or_insert_with(|| {
+            self.next_key = next_id.wrapping_add(1);
+            (next_id, cx.focus_handle().tab_stop(tab_stop).tab_index(0))
+        });
+        entry.1 = entry.1.clone().tab_stop(tab_stop);
+        (entry.0, entry.1.clone())
+    }
+
+    fn rail_focus_scroll(
+        &mut self,
+        key: impl Into<SharedString>,
+        tab_stop: bool,
+        scroll: &ScrollHandle,
+        cx: &mut Context<BaroGuiView>,
+    ) -> PrefsFocusScroll {
+        let (focus_key, focus_handle) = self.track_handle(key, tab_stop, cx);
+        PrefsFocusScroll {
+            focus_key,
+            banner_state: 0,
+            focus_handle,
+            scroll: scroll.clone(),
+            last_scrolled: Rc::clone(&self.last_rail_scroll),
+        }
+    }
+
+    fn workspace_focus_scroll(
+        &mut self,
+        key: impl Into<SharedString>,
+        tab_stop: bool,
+        scroll: &ScrollHandle,
+        cx: &mut Context<BaroGuiView>,
+    ) -> PrefsFocusScroll {
+        let (focus_key, focus_handle) = self.track_handle(key, tab_stop, cx);
+        PrefsFocusScroll {
+            focus_key,
+            banner_state: 1,
+            focus_handle,
+            scroll: scroll.clone(),
+            last_scrolled: Rc::clone(&self.last_workspace_scroll),
+        }
+    }
+
+    fn pick_surviving_focus(
+        &self,
+        lost_key: &str,
+        selected_workload_id: Option<&str>,
+        root_focus: &FocusHandle,
+    ) -> FocusHandle {
+        if lost_key == "toggle-rail-btn" || lost_key.starts_with("rail-") {
+            for candidate in ["toolbar-host-switcher-btn", "toggle-rail-btn"] {
+                if let Some((_, handle)) = self.handles.get(candidate) {
+                    return handle.clone();
+                }
+            }
+            return root_focus.clone();
+        }
+        if lost_key == "toolbar-host-switcher-btn"
+            && let Some((_, handle)) = self.handles.get("toggle-rail-btn")
+        {
+            return handle.clone();
+        }
+        if lost_key == "close-inspector-btn" || lost_key.starts_with("wl-row-") {
+            if let Some(sel_id) = selected_workload_id {
+                let sel_key = SharedString::from(format!("wl-row-{sel_id}"));
+                if let Some((_, handle)) = self.handles.get(&sel_key) {
+                    return handle.clone();
+                }
+            }
+            if let Some((_, (_, handle))) = self
+                .handles
+                .iter()
+                .filter(|(k, _)| k.starts_with("wl-row-"))
+                .min_by_key(|(_, (id, _))| *id)
+            {
+                return handle.clone();
+            }
+        }
+        root_focus.clone()
+    }
+
+    fn finish_frame(
+        &mut self,
+        window: &mut Window,
+        workspace_interactive: bool,
+        selected_workload_id: Option<&str>,
+        root_focus: &FocusHandle,
+        cx: &mut Context<BaroGuiView>,
+    ) {
+        let mounted = std::mem::take(&mut self.mounted_keys);
+        let mut lost_focused_key: Option<SharedString> = None;
+        self.handles.retain(|k, (_, handle)| {
+            let keep = mounted.contains(k);
+            if !keep && handle.is_focused(window) {
+                lost_focused_key = Some(k.clone());
+            }
+            keep
+        });
+        if workspace_interactive {
+            if let Some(lost_key) = lost_focused_key {
+                let fallback =
+                    self.pick_surviving_focus(&lost_key, selected_workload_id, root_focus);
+                fallback.focus(window, cx);
+            } else if window.is_window_active() && window.focused(cx).is_none() {
+                root_focus.focus(window, cx);
+            }
+        }
+    }
+}
+
+struct WorkspaceRenderCtx<'a> {
+    scroll: &'a ScrollHandle,
+    focus: &'a mut WorkspaceFocusState,
+    network_layout: NetworkRowLayout,
+}
+
+#[derive(Clone, Copy)]
+struct InspectorLayout {
+    width_px: f32,
+    overlay: bool,
+}
+
 pub struct BaroGuiView {
     pub state: GuiState,
     /// Daemon settings dialog; locked to its target when opened until closed.
@@ -429,15 +585,19 @@ pub struct BaroGuiView {
     motion: MotionRuntime,
     focus_handle: FocusHandle,
     return_focus: Option<gpui::WeakFocusHandle>,
+    workspace_focus: WorkspaceFocusState,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     rail_scroll: ScrollHandle,
     workspace_scrolls: HashMap<usize, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
+    report_status_epoch: u64,
     hud_lifecycle: HudOverlayLifecycle,
     hud_generation: u64,
+    active_hud_bounds: Option<Bounds<Pixels>>,
     quick_glance_lifecycle: QuickGlanceLifecycle,
     quick_glance_generation: u64,
+    active_quick_glance_bounds: Option<Bounds<Pixels>>,
     last_quick_glance_blur: Option<Instant>,
     main_window_id: Option<WindowId>,
     keep_alive_in_tray: bool,
@@ -532,15 +692,19 @@ impl BaroGuiView {
             motion: MotionRuntime::default(),
             focus_handle,
             return_focus: None,
+            workspace_focus: WorkspaceFocusState::default(),
             ribbon_bounds: Rc::new(Cell::new(None)),
             rail_scroll: ScrollHandle::new(),
             workspace_scrolls: HashMap::new(),
             palette_scroll: ScrollHandle::new(),
             report_scroll: ScrollHandle::new(),
+            report_status_epoch: 0,
             hud_lifecycle: HudOverlayLifecycle::Closed,
             hud_generation: 0,
+            active_hud_bounds: None,
             quick_glance_lifecycle: QuickGlanceLifecycle::Closed,
             quick_glance_generation: 0,
+            active_quick_glance_bounds: None,
             last_quick_glance_blur: None,
             main_window_id: None,
             keep_alive_in_tray: false,
@@ -811,6 +975,9 @@ impl BaroGuiView {
     }
 
     fn toggle_hud_overlay_with_window(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if self.is_hud_active() {
             self.close_hud_overlay(cx);
         } else {
@@ -848,6 +1015,9 @@ impl BaroGuiView {
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if self.is_quick_glance_open() {
             self.close_quick_glance(cx);
             return;
@@ -862,6 +1032,9 @@ impl BaroGuiView {
 
     /// Toggles the tray Quick-Glance popover unconditionally from keyboard or palette actions.
     pub fn toggle_quick_glance(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if self.is_quick_glance_open() {
             self.close_quick_glance(cx);
         } else {
@@ -871,14 +1044,16 @@ impl BaroGuiView {
     }
 
     fn overlay_toolbar_clearance(&self, window: Option<&Window>) -> Pixels {
-        if window.is_some() {
-            px(self.state.platform_chrome().toolbar_height_px + 8.0)
-        } else {
-            px(0.0)
-        }
+        let Some(win) = window else {
+            return px(0.0);
+        };
+        let scale = (win.rem_size() / px(16.0)).max(1.0);
+        px(self.state.platform_chrome().toolbar_height_px * scale + 8.0)
     }
 
-    fn is_offline_report_mode(&self) -> bool {
+    /// Whether this desktop window is running as a strictly offline reopened-report viewer.
+    #[must_use]
+    pub fn is_offline_report_mode(&self) -> bool {
         self.state.is_offline_report_session()
             || matches!(self.source, TelemetrySource::OfflineReport)
     }
@@ -890,6 +1065,9 @@ impl BaroGuiView {
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if let Some(old_win) = self.take_quick_glance_for_shutdown() {
             cx.defer(move |cx| {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
@@ -938,20 +1116,16 @@ impl BaroGuiView {
             chrome: self.state.platform_chrome(),
             wayland_layer_shell,
         };
-        let toolbar_clearance = self.overlay_toolbar_clearance(window);
-        let top_clearance = if anchor.is_none()
-            && self.is_hud_active()
-            && !self.is_hud_in_window()
-            && self.state.hud_corner == HudCorner::TopRight
-        {
-            let hud_top = toolbar_clearance.max(px(HUD_MARGIN_PX));
-            hud_top + px(HUD_HEIGHT_PX + QUICK_GLANCE_MARGIN_PX)
-        } else if anchor.is_none() {
-            toolbar_clearance
+        let top_clearance = if anchor.is_none() {
+            self.overlay_toolbar_clearance(window)
         } else {
             px(0.0)
         };
-        let plan = build_quick_glance_window_plan_with_insets(target, top_clearance);
+        let avoid_hud = (self.is_hud_active() && !self.is_hud_in_window())
+            .then_some(self.active_hud_bounds)
+            .flatten();
+        let plan = build_quick_glance_window_plan_avoiding(target, top_clearance, avoid_hud);
+        self.active_quick_glance_bounds = Some(plan.target_bounds);
         let main_entity = cx.entity();
         self.quick_glance_lifecycle = QuickGlanceLifecycle::Opening { generation };
         cx.notify();
@@ -962,7 +1136,7 @@ impl BaroGuiView {
                 main_entity,
                 target,
                 plan,
-                top_clearance,
+                (top_clearance, avoid_hud),
                 generation,
                 cx,
             )
@@ -1025,6 +1199,9 @@ impl BaroGuiView {
     }
 
     fn open_hud_overlay_inner(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if let Some(old_win) = self.take_hud_for_shutdown() {
             cx.defer(move |cx| {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
@@ -1078,22 +1255,22 @@ impl BaroGuiView {
         };
         let corner = self.state.hud_corner;
         let top_clearance = self.overlay_toolbar_clearance(window);
-        let right_clearance = if self.is_quick_glance_open() && corner == HudCorner::TopRight {
-            px(QUICK_GLANCE_WIDTH_PX + QUICK_GLANCE_MARGIN_PX + 8.0)
-        } else {
-            px(0.0)
-        };
-        let Some(plan) = build_overlay_window_plan_with_insets(
+        let avoid_qg = self
+            .is_quick_glance_open()
+            .then_some(self.active_quick_glance_bounds)
+            .flatten();
+        let Some(plan) = build_overlay_window_plan_avoiding(
             server,
             corner,
             overlay_bounds,
             display_id,
             top_clearance,
-            right_clearance,
+            avoid_qg,
         ) else {
             self.open_hud_in_window(cx);
             return;
         };
+        self.active_hud_bounds = Some(plan.target_bounds);
         let target_scale = window.map_or(1.0, |win| win.scale_factor().max(0.1));
         let main_entity = cx.entity();
 
@@ -1128,11 +1305,15 @@ impl BaroGuiView {
 
     /// Opens the Gaming HUD card inside the main workspace corner fallback (reopening the main window if closed in tray).
     pub fn open_hud_in_window(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         if let Some(old_win) = self.take_hud_for_shutdown() {
             cx.defer(move |cx| {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
             });
         }
+        self.active_hud_bounds = None;
         self.hud_lifecycle = HudOverlayLifecycle::InWindow;
         if self.main_window_id.is_none() {
             self.request_open_main_window(cx);
@@ -1142,6 +1323,9 @@ impl BaroGuiView {
 
     /// Cycles the Gaming HUD corner and re-anchors an active detached HUD from global menus or the main window.
     pub fn cycle_hud_corner_from_app(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() {
+            return;
+        }
         self.state.apply_action(GuiAction::CycleHudCorner);
         if self.is_hud_active() && !self.is_hud_in_window() {
             self.open_hud_overlay_inner(window, cx);
@@ -1165,6 +1349,7 @@ impl BaroGuiView {
 
     fn take_quick_glance_for_shutdown(&mut self) -> Option<WindowHandle<QuickGlanceView>> {
         self.quick_glance_generation = self.quick_glance_generation.wrapping_add(1);
+        self.active_quick_glance_bounds = None;
         match std::mem::replace(
             &mut self.quick_glance_lifecycle,
             QuickGlanceLifecycle::Closed,
@@ -1179,6 +1364,7 @@ impl BaroGuiView {
             && window.window_id() == closed_id
         {
             self.quick_glance_generation = self.quick_glance_generation.wrapping_add(1);
+            self.active_quick_glance_bounds = None;
             self.quick_glance_lifecycle = QuickGlanceLifecycle::Closed;
             cx.notify();
         }
@@ -1186,6 +1372,7 @@ impl BaroGuiView {
 
     fn take_hud_for_shutdown(&mut self) -> Option<WindowHandle<HudOverlayView>> {
         self.hud_generation = self.hud_generation.wrapping_add(1);
+        self.active_hud_bounds = None;
         match std::mem::replace(&mut self.hud_lifecycle, HudOverlayLifecycle::Closed) {
             HudOverlayLifecycle::Closed
             | HudOverlayLifecycle::Opening { .. }
@@ -1199,6 +1386,7 @@ impl BaroGuiView {
             && window.window_id() == closed_id
         {
             self.hud_generation = self.hud_generation.wrapping_add(1);
+            self.active_hud_bounds = None;
             self.hud_lifecycle = HudOverlayLifecycle::Closed;
             cx.notify();
         }
@@ -1211,6 +1399,23 @@ impl BaroGuiView {
     }
 
     fn dispatch_gui_action(&mut self, action: GuiAction, window: &Window, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode()
+            && !matches!(
+                action,
+                GuiAction::OpenPreferences
+                    | GuiAction::OpenReportPreview
+                    | GuiAction::CloseReportPreview
+                    | GuiAction::CopyReportJson
+                    | GuiAction::CopyReportSummary
+                    | GuiAction::ExportReport
+                    | GuiAction::ReopenReport
+                    | GuiAction::ToggleTheme
+                    | GuiAction::SetTheme(_)
+                    | GuiAction::ToggleDensity
+            )
+        {
+            return;
+        }
         match action {
             GuiAction::ToggleHudOverlay => self.toggle_hud_overlay(window, cx),
             GuiAction::ToggleQuickGlance => self.toggle_quick_glance(Some(window), cx),
@@ -1272,6 +1477,7 @@ impl BaroGuiView {
         self.state.dismiss_panel();
         self.state.open_report_preview();
         self.report_scroll = ScrollHandle::new();
+        self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
     }
 
     pub(crate) fn close_report_modal(&mut self) {
@@ -1296,6 +1502,7 @@ impl BaroGuiView {
                 self.state.report_status = Some(format!("Copy JSON failed: {err}"));
             }
         }
+        self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
     }
 
     pub(crate) fn copy_report_summary(&mut self, cx: &mut Context<Self>) {
@@ -1314,15 +1521,18 @@ impl BaroGuiView {
                 self.state.report_status = Some(format!("Copy summary failed: {err}"));
             }
         }
+        self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
     }
 
     pub(crate) fn export_report_local(&mut self) {
         self.state.apply_action(GuiAction::ExportReport);
+        self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
     }
 
     pub(crate) fn reopen_saved_report(&mut self) {
         self.state.apply_action(GuiAction::ReopenReport);
         self.report_scroll = ScrollHandle::new();
+        self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
     }
 
     fn scroll_report(&mut self, delta: isize) {
@@ -1470,6 +1680,14 @@ impl BaroGuiView {
         }
     }
 
+    fn quit_offline_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_app_cb.is_some() {
+            self.request_quit_app(cx);
+        } else {
+            window.remove_window();
+        }
+    }
+
     fn handle_offline_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1505,7 +1723,7 @@ impl BaroGuiView {
                 cx.notify();
             }
             "q" => {
-                window.remove_window();
+                self.quit_offline_window(window, cx);
                 cx.stop_propagation();
             }
             _ => {}
@@ -1839,66 +2057,51 @@ impl BaroGuiView {
             .min((viewport_w - 24.0).max(220.0));
 
         let workspace_scroll = self.active_workspace_scroll_handle();
-        let view = self.state.active_view();
-        self.motion.advance(
-            &self.prefs_ui,
-            &self.state,
-            hide_rail,
-            view.ribbon.cursor_ratio,
-            window,
-        );
-        let toolbar = self.render_toolbar(&view, pal, style, cx);
-        let rail_amount = self.motion.rail.value_at(Instant::now());
-        let rail = (!hide_rail).then(|| {
-            div()
-                .flex_shrink_0()
-                .h_full()
-                .overflow_hidden()
-                .w(px(style.metrics.rail_width_px))
-                .opacity(rail_amount.clamp(0.0, 1.0))
-                .child(self.render_left_rail(&view, &peers, pal, style, cx))
-        });
-        let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
-        let inspector_overlay = available < sidebar_w + inspector_w;
-        let net_layout = network_row_layout(
-            viewport_w - sidebar_w,
-            self.state.inspector_open && !inspector_overlay,
-            inspector_w,
-            window.rem_size() / px(1.0),
-            style.metrics,
-        );
-        let workspace = self.render_workspace(&view, &workspace_scroll, pal, style, net_layout, cx);
-        let inspector_amount = self.motion.inspector.value_at(Instant::now());
-        let inspector = self.state.inspector_open.then(|| {
-            self.render_inspector(&view, pal, inspector_w, inspector_overlay, style, cx)
-                .opacity(inspector_amount.clamp(0.0, 1.0))
-        });
-        let (inline_inspector, overlay_inspector) = if inspector_overlay {
-            (None, inspector)
-        } else {
-            (inspector, None)
-        };
-
-        let in_window_hud = self
-            .is_hud_in_window()
-            .then(|| self.render_in_window_hud(&view, pal, style.chrome, window));
-
-        let dashboard = div().size_full().flex().flex_col().child(toolbar).child(
-            div()
-                .relative()
+        let mut focus = std::mem::take(&mut self.workspace_focus);
+        focus.begin_frame();
+        let (dashboard, host_label) = {
+            let view = self.state.active_view();
+            self.motion.advance(
+                &self.prefs_ui,
+                &self.state,
+                hide_rail,
+                view.ribbon.cursor_ratio,
+                window,
+            );
+            let toolbar = self.render_toolbar(&view, pal, style, &mut focus, cx);
+            let body = self.render_dashboard_body(
+                &view,
+                &mut DashboardBodyCtx {
+                    peers: &peers,
+                    workspace_scroll: &workspace_scroll,
+                    focus: &mut focus,
+                    hide_rail,
+                    available,
+                    viewport_w,
+                    inspector_w,
+                },
+                pal,
+                style,
+                window,
+                cx,
+            );
+            let dashboard = div()
+                .size_full()
                 .flex()
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .children(rail)
-                .child(workspace)
-                .children(inline_inspector)
-                .children(in_window_hud)
-                .children(overlay_inspector),
+                .flex_col()
+                .child(toolbar)
+                .child(body);
+            (dashboard, view.host_label.to_owned())
+        };
+        focus.finish_frame(
+            window,
+            !self.modal_open(),
+            self.state.selected_workload_id.as_deref(),
+            &self.focus_handle,
+            cx,
         );
+        self.workspace_focus = focus;
 
-        let host_label = view.host_label.to_owned();
         let content = div()
             .relative()
             .flex_1()
@@ -1990,11 +2193,7 @@ impl BaroGuiView {
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, window, cx| {
-                    if this.quit_app_cb.is_some() {
-                        this.request_quit_app(cx);
-                    } else {
-                        window.remove_window();
-                    }
+                    this.quit_offline_window(window, cx);
                 }),
             ))
     }
@@ -2077,7 +2276,7 @@ impl BaroGuiView {
                 rep.coverage.status.label(),
                 rep.coverage.sample_count
             ));
-            summary_lines.push(format!("Baseline: {}", baseline_strategy_label(rep)));
+            summary_lines.push(format!("Baseline: {}", baseline_label(&rep.baseline)));
             let schema_suffix = format!(".v{}", rep.schema_version);
             let schema_label = if rep.schema.ends_with(&schema_suffix) {
                 rep.schema.clone()
@@ -2206,11 +2405,7 @@ impl BaroGuiView {
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, window, cx| {
-                    if this.quit_app_cb.is_some() {
-                        this.request_quit_app(cx);
-                    } else {
-                        window.remove_window();
-                    }
+                    this.quit_offline_window(window, cx);
                 }),
             ))
     }
@@ -2256,6 +2451,7 @@ impl BaroGuiView {
                     is_reopened: self.state.is_report_reopened(),
                     is_offline_session: self.is_offline_report_mode(),
                     status: self.state.report_status.as_deref(),
+                    status_epoch: self.report_status_epoch,
                     scroll_handle: &self.report_scroll,
                 },
                 pal,
@@ -2267,13 +2463,95 @@ impl BaroGuiView {
     }
 }
 
-impl Render for BaroGuiView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.prefs_ui.sync == AppearanceSync::Pending {
-            self.sync_platform_appearance(window, cx);
-        }
-        window.set_rem_size(px(16.0 * self.text_scale(cx)));
-        let pal = self.palette();
+struct DashboardBodyCtx<'a> {
+    peers: &'a [GuiPeerSummary],
+    workspace_scroll: &'a ScrollHandle,
+    focus: &'a mut WorkspaceFocusState,
+    hide_rail: bool,
+    available: f32,
+    viewport_w: f32,
+    inspector_w: f32,
+}
+
+impl BaroGuiView {
+    fn render_dashboard_body(
+        &self,
+        view: &ActiveGuiView<'_>,
+        ctx: &mut DashboardBodyCtx<'_>,
+        pal: &GuiPalette,
+        style: UiFrameStyle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rail_amount = self.motion.rail.value_at(Instant::now());
+        let rail = (!ctx.hide_rail).then(|| {
+            div()
+                .flex_shrink_0()
+                .h_full()
+                .overflow_hidden()
+                .w(px(style.metrics.rail_width_px))
+                .opacity(rail_amount.clamp(0.0, 1.0))
+                .child(self.render_left_rail(view, ctx.peers, pal, style, ctx.focus, cx))
+        });
+        let sidebar_w = rail.as_ref().map_or(0., |_| style.metrics.rail_width_px);
+        let inspector_overlay = ctx.available < sidebar_w + ctx.inspector_w;
+        let net_layout = network_row_layout(
+            ctx.viewport_w - sidebar_w,
+            self.state.inspector_open && !inspector_overlay,
+            ctx.inspector_w,
+            window.rem_size() / px(1.0),
+            style.metrics,
+        );
+        let workspace = self.render_workspace(
+            view,
+            WorkspaceRenderCtx {
+                scroll: ctx.workspace_scroll,
+                focus: ctx.focus,
+                network_layout: net_layout,
+            },
+            pal,
+            style,
+            cx,
+        );
+        let inspector_amount = self.motion.inspector.value_at(Instant::now());
+        let inspector = self.state.inspector_open.then(|| {
+            self.render_inspector(
+                view,
+                pal,
+                InspectorLayout {
+                    width_px: ctx.inspector_w,
+                    overlay: inspector_overlay,
+                },
+                style,
+                ctx.focus,
+                cx,
+            )
+            .opacity(inspector_amount.clamp(0.0, 1.0))
+        });
+        let (inline_inspector, overlay_inspector) = if inspector_overlay {
+            (None, inspector)
+        } else {
+            (inspector, None)
+        };
+        let in_window_hud = self
+            .is_hud_in_window()
+            .then(|| self.render_in_window_hud(view, pal, style.chrome, window));
+
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .children(rail)
+            .child(workspace)
+            .children(inline_inspector)
+            .children(in_window_hud)
+            .children(overlay_inspector)
+    }
+
+    fn sync_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             if self.return_focus.is_none() {
                 self.return_focus = Some(
@@ -2296,6 +2574,17 @@ impl Render for BaroGuiView {
                 .unwrap_or(&self.focus_handle)
                 .focus(window, cx);
         }
+    }
+}
+
+impl Render for BaroGuiView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.prefs_ui.sync == AppearanceSync::Pending {
+            self.sync_platform_appearance(window, cx);
+        }
+        window.set_rem_size(px(16.0 * self.text_scale(cx)));
+        let pal = self.palette();
+        self.sync_modal_focus(window, cx);
         let content = self.render_workspace_shell(&pal, window, cx);
 
         div()
@@ -2316,15 +2605,21 @@ impl Render for BaroGuiView {
                 this.show_information(GuiAction::About, cx);
             }))
             .on_action::<crate::actions::GettingStarted>(cx.listener(|this, _, _, cx| {
-                this.show_information(GuiAction::Guide, cx);
+                if !this.is_offline_report_mode() {
+                    this.show_information(GuiAction::Guide, cx);
+                }
             }))
-            .on_action::<crate::actions::ManagePreferences>(
-                cx.listener(|this, _, _, cx| this.open_manager(cx)),
-            )
+            .on_action::<crate::actions::ManagePreferences>(cx.listener(|this, _, _, cx| {
+                if !this.is_offline_report_mode() {
+                    this.open_manager(cx);
+                }
+            }))
             .on_action::<crate::actions::DaemonSettings>(cx.listener(|this, _, _, cx| {
-                this.close_palette_view();
-                this.open_settings(cx);
-                cx.notify();
+                if !this.is_offline_report_mode() {
+                    this.close_palette_view();
+                    this.open_settings(cx);
+                    cx.notify();
+                }
             }))
             .on_action::<OpenPreferences>(cx.listener(|this, _, _, cx| {
                 this.open_preferences(cx);
@@ -2339,16 +2634,24 @@ impl Render for BaroGuiView {
                 window.remove_window();
             }))
             .on_action::<ToggleHudOverlay>(cx.listener(|this, _, window, cx| {
-                this.toggle_hud_overlay(window, cx);
+                if !this.is_offline_report_mode() {
+                    this.toggle_hud_overlay(window, cx);
+                }
             }))
             .on_action::<ToggleQuickGlance>(cx.listener(|this, _, window, cx| {
-                this.toggle_quick_glance(Some(window), cx);
+                if !this.is_offline_report_mode() {
+                    this.toggle_quick_glance(Some(window), cx);
+                }
             }))
             .on_action::<CycleTrayReadout>(cx.listener(|this, _, window, cx| {
-                this.dispatch_gui_action(GuiAction::CycleTrayReadout, window, cx);
+                if !this.is_offline_report_mode() {
+                    this.dispatch_gui_action(GuiAction::CycleTrayReadout, window, cx);
+                }
             }))
             .on_action::<CycleHudCorner>(cx.listener(|this, _, window, cx| {
-                this.dispatch_gui_action(GuiAction::CycleHudCorner, window, cx);
+                if !this.is_offline_report_mode() {
+                    this.dispatch_gui_action(GuiAction::CycleHudCorner, window, cx);
+                }
             }))
             .on_key_down(cx.listener(Self::route_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -2485,6 +2788,7 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         control_radius_px: f32,
+        focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let host_health = view
@@ -2492,13 +2796,16 @@ impl BaroGuiView {
             .as_ref()
             .map_or(HealthState::Healthy, |ev| ev.health);
         let host_aria = format!("Switch host · {}", view.host_label);
+        let tab_stop = !self.modal_open();
+        let (_, track) = focus.track_handle("toolbar-host-switcher-btn", tab_stop, cx);
         div()
             .id("toolbar-host-switcher-btn")
             .role(gpui::Role::Button)
             .aria_label(host_aria)
             .debug_selector(|| String::from("baro-toolbar-host-switcher"))
+            .track_focus(&track)
             .tab_index(0)
-            .tab_stop(!self.modal_open())
+            .tab_stop(tab_stop)
             .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -2530,11 +2837,13 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         style: UiFrameStyle,
+        focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Div {
         let chrome = style.chrome;
         let rail_auto_collapsed = self.state.is_rail_auto_collapsed();
         let show_host_switcher = rail_auto_collapsed || self.state.rail_collapsed;
+        let tab_stop = !self.modal_open();
         let mut left = div()
             .flex_1()
             .h_full()
@@ -2545,22 +2854,27 @@ impl BaroGuiView {
             .items_center()
             .gap_2();
         if !rail_auto_collapsed {
-            left = left.child(self.workspace_button(
-                "toggle-rail-btn",
-                "Sidebar",
-                pal,
-                chrome.control_radius_px,
-                cx.listener(|this, _, _, cx| {
-                    this.state.apply_action(GuiAction::ToggleRail);
-                    cx.notify();
-                }),
-            ));
+            let (_, rail_btn_focus) = focus.track_handle("toggle-rail-btn", tab_stop, cx);
+            left = left.child(
+                self.workspace_button(
+                    "toggle-rail-btn",
+                    "Sidebar",
+                    pal,
+                    chrome.control_radius_px,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.apply_action(GuiAction::ToggleRail);
+                        cx.notify();
+                    }),
+                )
+                .track_focus(&rail_btn_focus),
+            );
         }
         if show_host_switcher {
             left = left.child(self.render_toolbar_host_switcher(
                 view,
                 pal,
                 chrome.control_radius_px,
+                focus,
                 cx,
             ));
         }
@@ -2590,23 +2904,7 @@ impl BaroGuiView {
                 .truncate()
                 .text_xs()
                 .text_color(pal.text_secondary)
-                .child({
-                    let status = format_peer_status(view.peer_status);
-                    let latest_ts = self.state.history().latest().map(|s| s.timestamp_ms);
-                    let gap_suffix = latest_ts
-                        .and_then(|ts| {
-                            self.state.active_stale_gaps().last().filter(|g| {
-                                g.is_recent(
-                                    ts,
-                                    baro_core::pairing::StaleGapMarker::RECENT_DISPLAY_WINDOW_MS,
-                                )
-                            })
-                        })
-                        .map_or_default(|g| {
-                            format!(" · gap {}s", g.duration_ms().div_ceil(1_000).max(1))
-                        });
-                    format!("{} · {status}{gap_suffix}", self.state.lens_label())
-                }),
+                .child(self.toolbar_title_subtitle(view)),
         );
 
         div()
@@ -2632,6 +2930,22 @@ impl BaroGuiView {
                     .child(left.child(title_drag))
                     .child(self.render_toolbar_actions(pal, chrome.control_radius_px, cx)),
             )
+    }
+
+    fn toolbar_title_subtitle(&self, view: &ActiveGuiView<'_>) -> String {
+        let status = format_peer_status(view.peer_status);
+        let latest_ts = self.state.history().latest().map(|s| s.timestamp_ms);
+        let gap_suffix = latest_ts
+            .and_then(|ts| {
+                self.state.active_stale_gaps().last().filter(|g| {
+                    g.is_recent(
+                        ts,
+                        baro_core::pairing::StaleGapMarker::RECENT_DISPLAY_WINDOW_MS,
+                    )
+                })
+            })
+            .map_or_default(|g| format!(" · gap {}s", g.duration_ms().div_ceil(1_000).max(1)));
+        format!("{} · {status}{gap_suffix}", self.state.lens_label())
     }
 
     fn render_toolbar_actions(
@@ -2715,6 +3029,7 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         chrome: PlatformChrome,
+        focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_lens = self.state.lens;
@@ -2729,21 +3044,31 @@ impl BaroGuiView {
                 self.state.active_auto_hold(),
             )
         };
-        let modal_open = self.modal_open();
+        let tab_stop = !self.modal_open();
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
+            let focus_scroll = focus.rail_focus_scroll(
+                SharedString::from(format!("rail-lens-{idx}")),
+                tab_stop,
+                &self.rail_scroll,
+                cx,
+            );
             lens_col = lens_col.child(Self::render_rail_lens_row(
                 (idx, label),
                 active_lens,
                 resolved_lens,
-                !modal_open,
+                focus_scroll,
                 pal,
                 chrome,
                 cx,
             ));
         }
+        let preview_focus_scroll =
+            focus.rail_focus_scroll("rail-preview", tab_stop, &self.rail_scroll, cx);
+        let preview_track = preview_focus_scroll.focus_handle.clone();
         lens_col.child(
             div()
+                .relative()
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -2751,8 +3076,9 @@ impl BaroGuiView {
                 .id("rail-preview")
                 .role(gpui::Role::Button)
                 .aria_label("Preview lenses")
+                .track_focus(&preview_track)
                 .tab_index(0)
-                .tab_stop(!modal_open)
+                .tab_stop(tab_stop)
                 .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
                 .debug_selector(|| String::from("rail-preview"))
                 .cursor_pointer()
@@ -2761,6 +3087,7 @@ impl BaroGuiView {
                     this.state.apply_action(GuiAction::PreviewLenses);
                     cx.notify();
                 }))
+                .child(scroll_into_view_probe(preview_focus_scroll))
                 .child("Preview lenses…"),
         )
     }
@@ -2793,6 +3120,7 @@ impl BaroGuiView {
         peers: &[GuiPeerSummary],
         pal: &GuiPalette,
         style: UiFrameStyle,
+        focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_idx = self.state.active_host_index();
@@ -2802,17 +3130,23 @@ impl BaroGuiView {
 
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
+            let focus_scroll = focus.rail_focus_scroll(
+                SharedString::from(format!("rail-host-{}", peer.host_idx)),
+                tab_stop,
+                &self.rail_scroll,
+                cx,
+            );
             host_col = host_col.child(Self::render_rail_host_row(
                 peer,
                 peer.host_idx == active_idx,
-                tab_stop,
+                focus_scroll,
                 pal,
                 style.chrome,
                 cx,
             ));
         }
 
-        let lens_col = self.render_lens_list(view, pal, style.chrome, cx);
+        let lens_col = self.render_lens_list(view, pal, style.chrome, focus, cx);
         div()
             .debug_selector(|| String::from("baro-left-rail"))
             .h_full()
@@ -2886,7 +3220,7 @@ impl BaroGuiView {
     fn render_rail_host_row(
         peer: &GuiPeerSummary,
         is_active: bool,
-        tab_stop: bool,
+        focus_scroll: PrefsFocusScroll,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
@@ -2903,19 +3237,23 @@ impl BaroGuiView {
         } else {
             gpui::transparent_black()
         };
+        let track = focus_scroll.focus_handle.clone();
 
         div()
             .id(SharedString::from(format!("rail-host-{host_idx}")))
+            .debug_selector(move || format!("baro-rail-host-{host_idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(peer.label.as_str().to_owned())
             .aria_description(format!("{status_label} · {watts_label}"))
             .aria_toggled(is_active.into())
+            .track_focus(&track)
             .tab_index(0)
-            .tab_stop(tab_stop)
-            .focus_visible(|s| s.bg(pal.accent_soft).border_1().border_color(pal.accent))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.bg(pal.accent_soft).border_color(pal.accent))
             .relative()
             .px_1p5()
-            .py(px(5.0))
+            .py(px(4.0))
             .rounded(px(chrome.row_radius_px))
             .bg(row_bg)
             .hover(|s| s.bg(pal.bg_hover))
@@ -2927,6 +3265,7 @@ impl BaroGuiView {
                 this.state.select_host(host_idx);
                 cx.notify();
             }))
+            .child(scroll_into_view_probe(focus_scroll))
             .when(chrome.fluent_active_indicator && is_active, |el| {
                 el.child(fluent_active_pill(pal.accent, "baro-fluent-active-host"))
             })
@@ -2993,7 +3332,7 @@ impl BaroGuiView {
         spec: (usize, &str),
         active_lens: usize,
         resolved_lens: usize,
-        tab_stop: bool,
+        focus_scroll: PrefsFocusScroll,
         pal: &GuiPalette,
         chrome: PlatformChrome,
         cx: &mut Context<Self>,
@@ -3007,18 +3346,22 @@ impl BaroGuiView {
         } else {
             gpui::transparent_black()
         };
+        let track = focus_scroll.focus_handle.clone();
 
         div()
             .id(SharedString::from(format!("rail-lens-{idx}")))
+            .debug_selector(move || format!("baro-rail-lens-{idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(label.to_string())
             .aria_toggled(selected.into())
+            .track_focus(&track)
             .tab_index(0)
-            .tab_stop(tab_stop)
-            .focus_visible(|s| s.bg(pal.accent_soft).border_1().border_color(pal.accent))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.bg(pal.accent_soft).border_color(pal.accent))
             .relative()
             .px_1p5()
-            .py(px(5.0))
+            .py(px(4.0))
             .rounded(px(chrome.row_radius_px))
             .bg(row_bg)
             .hover(|s| s.bg(pal.bg_hover))
@@ -3031,6 +3374,7 @@ impl BaroGuiView {
                 this.state.set_lens(idx);
                 cx.notify();
             }))
+            .child(scroll_into_view_probe(focus_scroll))
             .when(chrome.fluent_active_indicator && selected, |el| {
                 el.child(fluent_active_pill(pal.accent, "baro-fluent-active-lens"))
             })
@@ -3109,10 +3453,9 @@ impl BaroGuiView {
     fn render_workspace(
         &self,
         view: &ActiveGuiView<'_>,
-        workspace_scroll: &ScrollHandle,
+        mut ws: WorkspaceRenderCtx<'_>,
         pal: &GuiPalette,
         style: UiFrameStyle,
-        network_layout: NetworkRowLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let pad_x = px(style.metrics.section_pad_x);
@@ -3123,7 +3466,8 @@ impl BaroGuiView {
 
         let mut col = div()
             .id("workspace-scroll")
-            .track_scroll(workspace_scroll)
+            .debug_selector(|| String::from("baro-workspace-scroll"))
+            .track_scroll(ws.scroll)
             .flex_1()
             .flex()
             .flex_col()
@@ -3164,9 +3508,9 @@ impl BaroGuiView {
                     style.metrics,
                     self.state.is_scrubbed() || self.state.waiting_for_reading(),
                     short_viewport,
-                    network_layout,
+                    ws.network_layout,
                 ))
-                .child(self.render_workloads_section(view, ev, pal, style, cx));
+                .child(self.render_workloads_section(view, ev, &mut ws, pal, style, cx));
         } else if !expired {
             col = col.child(
                 div()
@@ -3675,10 +4019,57 @@ impl BaroGuiView {
             ))
     }
 
+    fn render_workload_bucket_header(
+        bucket: AttentionBucket,
+        visible: &VisibleWorkloads<'_>,
+        ev: &EvaluatedView,
+        pal: &GuiPalette,
+        pad_x: Pixels,
+        short_viewport: bool,
+    ) -> Div {
+        let bucket_color = match bucket {
+            AttentionBucket::Pressured => {
+                if ev.health == HealthState::Stalled {
+                    pal.stall
+                } else {
+                    pal.pressure
+                }
+            }
+            AttentionBucket::Active => pal.accent,
+            AttentionBucket::Idle => pal.text_muted,
+        };
+        let mut bucket_header = div()
+            .px(pad_x)
+            .when(short_viewport, |el| el.pt_1().pb_0p5())
+            .when(!short_viewport, |el| el.pt_2().pb_1())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(dot_badge(bucket_color))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(pal.text_secondary)
+                    .child(bucket.label()),
+            );
+        if bucket == AttentionBucket::Idle && visible.hidden_idle > 0 {
+            bucket_header =
+                bucket_header.child(div().text_xs().text_color(pal.text_muted).child(format!(
+                    "{} of {}",
+                    visible.idle.len(),
+                    visible.total_idle
+                )));
+        }
+        bucket_header
+    }
+
     fn render_workloads_section(
         &self,
         view: &ActiveGuiView<'_>,
         ev: &EvaluatedView,
+        ws: &mut WorkspaceRenderCtx<'_>,
         pal: &GuiPalette,
         style: UiFrameStyle,
         cx: &mut Context<Self>,
@@ -3704,6 +4095,7 @@ impl BaroGuiView {
 
         let visible =
             select_visible_workloads(view.workloads, selected_id, self.state.show_all_idle());
+        let tab_stop = !self.modal_open();
         let mut row_idx = 0_usize;
         for (bucket, group_items) in [
             (AttentionBucket::Pressured, visible.pressured.as_slice()),
@@ -3713,48 +4105,32 @@ impl BaroGuiView {
             if group_items.is_empty() {
                 continue;
             }
-            let bucket_color = match bucket {
-                AttentionBucket::Pressured => {
-                    if ev.health == HealthState::Stalled {
-                        pal.stall
-                    } else {
-                        pal.pressure
-                    }
-                }
-                AttentionBucket::Active => pal.accent,
-                AttentionBucket::Idle => pal.text_muted,
-            };
-            let mut bucket_header = div()
-                .px(pad_x)
-                .when(style.is_short_viewport(), |el| el.pt_1().pb_0p5())
-                .when(!style.is_short_viewport(), |el| el.pt_2().pb_1())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(dot_badge(bucket_color))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(pal.text_secondary)
-                        .child(bucket.label()),
-                );
-            if bucket == AttentionBucket::Idle && visible.hidden_idle > 0 {
-                bucket_header =
-                    bucket_header.child(div().text_xs().text_color(pal.text_muted).child(format!(
-                        "{} of {}",
-                        visible.idle.len(),
-                        visible.total_idle
-                    )));
-            }
-            list = list.child(bucket_header);
+            list = list.child(Self::render_workload_bucket_header(
+                bucket,
+                &visible,
+                ev,
+                pal,
+                pad_x,
+                style.is_short_viewport(),
+            ));
 
-            let tab_stop = !self.modal_open();
             for item in group_items {
                 let is_sel = selected_id == Some(item.group.id.as_str());
+                let focus_scroll = ws.focus.workspace_focus_scroll(
+                    SharedString::from(format!("wl-row-{}", item.group.id)),
+                    tab_stop,
+                    ws.scroll,
+                    cx,
+                );
                 let row = Self::render_workload_row(
-                    row_idx, item, is_sel, tab_stop, ev, pal, metrics, cx,
+                    row_idx,
+                    item,
+                    is_sel,
+                    focus_scroll,
+                    ev,
+                    pal,
+                    metrics,
+                    cx,
                 );
                 list = list.child(row.when(style.accessibility, |row| {
                     self.describe_workload(row, item, is_sel, style.root_focused)
@@ -3763,8 +4139,9 @@ impl BaroGuiView {
             }
 
             if bucket == AttentionBucket::Idle {
-                list =
-                    Self::append_idle_bucket_controls(list, &visible, tab_stop, pal, metrics, cx);
+                list = Self::append_idle_bucket_controls(
+                    list, &visible, tab_stop, ws, pal, metrics, cx,
+                );
             }
         }
 
@@ -3788,10 +4165,45 @@ impl BaroGuiView {
             .child(list)
     }
 
+    fn render_idle_toggle_button(
+        label: String,
+        focus_scroll: PrefsFocusScroll,
+        pal: &GuiPalette,
+        metrics: DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let track = focus_scroll.focus_handle.clone();
+        div()
+            .relative()
+            .id("workloads-toggle-idle")
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .track_focus(&track)
+            .tab_index(0)
+            .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
+            .debug_selector(|| String::from("baro-workloads-toggle-idle"))
+            .h(px(metrics.row_height_px))
+            .px(px(metrics.section_pad_x))
+            .hover(|s| s.bg(pal.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .text_xs()
+            .text_color(pal.accent_text)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.apply_action(GuiAction::ToggleShowAllIdle);
+                cx.notify();
+            }))
+            .child(scroll_into_view_probe(focus_scroll))
+            .child(label)
+    }
+
     fn append_idle_bucket_controls(
         mut list: Stateful<Div>,
         visible: &VisibleWorkloads<'_>,
         tab_stop: bool,
+        ws: &mut WorkspaceRenderCtx<'_>,
         pal: &GuiPalette,
         metrics: DensityMetrics,
         cx: &mut Context<Self>,
@@ -3813,55 +4225,27 @@ impl BaroGuiView {
                 };
                 format!("Show {} more background {unit}", visible.expandable_idle)
             };
-            list = list.child(
-                div()
-                    .id("workloads-toggle-idle")
-                    .role(gpui::Role::Button)
-                    .aria_label(toggle_label.clone())
-                    .tab_index(0)
-                    .tab_stop(tab_stop)
-                    .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
-                    .debug_selector(|| String::from("baro-workloads-toggle-idle"))
-                    .h(px(metrics.row_height_px))
-                    .px(pad_x)
-                    .hover(|s| s.bg(pal.bg_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .text_xs()
-                    .text_color(pal.accent_text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.apply_action(GuiAction::ToggleShowAllIdle);
-                        cx.notify();
-                    }))
-                    .child(toggle_label),
-            );
+            let focus_scroll =
+                ws.focus
+                    .workspace_focus_scroll("workloads-toggle-idle", tab_stop, ws.scroll, cx);
+            list = list.child(Self::render_idle_toggle_button(
+                toggle_label,
+                focus_scroll,
+                pal,
+                metrics,
+                cx,
+            ));
         } else if visible.show_all_idle && visible.total_idle > COLLAPSED_IDLE_WORKLOAD_LIMIT {
-            list = list.child(
-                div()
-                    .id("workloads-toggle-idle")
-                    .role(gpui::Role::Button)
-                    .aria_label("Show fewer background workloads")
-                    .tab_index(0)
-                    .tab_stop(tab_stop)
-                    .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
-                    .debug_selector(|| String::from("baro-workloads-toggle-idle"))
-                    .h(px(metrics.row_height_px))
-                    .px(pad_x)
-                    .hover(|s| s.bg(pal.bg_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .text_xs()
-                    .text_color(pal.accent_text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.apply_action(GuiAction::ToggleShowAllIdle);
-                        cx.notify();
-                    }))
-                    .child("Show fewer background workloads"),
-            );
+            let focus_scroll =
+                ws.focus
+                    .workspace_focus_scroll("workloads-toggle-idle", tab_stop, ws.scroll, cx);
+            list = list.child(Self::render_idle_toggle_button(
+                String::from("Show fewer background workloads"),
+                focus_scroll,
+                pal,
+                metrics,
+                cx,
+            ));
             if visible.hidden_idle > 0 {
                 let unit = if visible.hidden_idle == 1 {
                     "workload"
@@ -3993,13 +4377,13 @@ impl BaroGuiView {
             )
     }
 
-    // REASON(2026-12-27): Workload row styling needs explicit selection, tab-stop, lens, palette, and density inputs.
+    // REASON(2026-12-27): Workload row styling needs explicit selection, focus/scroll, lens, palette, and density inputs.
     #[allow(clippy::too_many_arguments)]
     fn render_workload_row(
         row_idx: usize,
         item: &StabilizedWorkload,
         is_sel: bool,
-        tab_stop: bool,
+        focus_scroll: PrefsFocusScroll,
         ev: &EvaluatedView,
         pal: &GuiPalette,
         metrics: DensityMetrics,
@@ -4025,12 +4409,16 @@ impl BaroGuiView {
         } else {
             pal.text_primary
         };
+        let track = focus_scroll.focus_handle.clone();
 
         div()
+            .relative()
             .id(SharedString::from(format!("wl-row-{row_id}")))
+            .track_focus(&track)
             .tab_index(0)
-            .tab_stop(tab_stop)
-            .focus_visible(|s| s.bg(pal.accent_soft).border_1().border_color(pal.accent))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.bg(pal.accent_soft).border_color(pal.accent))
             .debug_selector(move || format!("baro-workload-row-{row_idx}"))
             .h(px(metrics.row_height_px))
             .px(pad_x)
@@ -4046,6 +4434,7 @@ impl BaroGuiView {
                 this.state.select_workload(row_id.clone(), true);
                 cx.notify();
             }))
+            .child(scroll_into_view_probe(focus_scroll))
             .child(
                 div()
                     .flex_1()
@@ -4126,16 +4515,16 @@ impl BaroGuiView {
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        width_px: f32,
-        overlay: bool,
+        layout: InspectorLayout,
         style: UiFrameStyle,
+        focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let region_label = view.selected_workload.map_or_else(
             || String::from("Workload inspector"),
             |selected| format!("Workload inspector · {}", selected.group.display_name()),
         );
-        let container = if overlay {
+        let container = if layout.overlay {
             div()
                 .id("workload-inspector")
                 .role(gpui::Role::Region)
@@ -4144,7 +4533,7 @@ impl BaroGuiView {
                 .top_0()
                 .right_0()
                 .bottom_0()
-                .w(px(width_px))
+                .w(px(layout.width_px))
                 .shadow_lg()
                 .occlude()
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -4161,7 +4550,7 @@ impl BaroGuiView {
                 .id("workload-inspector")
                 .role(gpui::Role::Region)
                 .aria_label(region_label)
-                .w(px(width_px))
+                .w(px(layout.width_px))
                 .flex_shrink_0()
         };
 
@@ -4173,6 +4562,7 @@ impl BaroGuiView {
             .border_l_1()
             .border_color(pal.border_hairline)
             .p_3();
+        let (_, close_focus) = focus.track_handle("close-inspector-btn", !self.modal_open(), cx);
         let Some(selected) = view.selected_workload else {
             let unavailable_msg = self.unavailable_inspector_message(view);
             return container
@@ -4188,16 +4578,19 @@ impl BaroGuiView {
                         .debug_selector(|| String::from("baro-inspector-unavailable"))
                         .child(unavailable_msg),
                 )
-                .child(self.workspace_button(
-                    "close-inspector-btn",
-                    "Close",
-                    pal,
-                    style.chrome.control_radius_px,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.apply_action(GuiAction::CloseInspector);
-                        cx.notify();
-                    }),
-                ));
+                .child(
+                    self.workspace_button(
+                        "close-inspector-btn",
+                        "Close",
+                        pal,
+                        style.chrome.control_radius_px,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.apply_action(GuiAction::CloseInspector);
+                            cx.notify();
+                        }),
+                    )
+                    .track_focus(&close_focus),
+                );
         };
         container.child(
             div()
@@ -4211,6 +4604,7 @@ impl BaroGuiView {
                     selected,
                     pal,
                     style.chrome.control_radius_px,
+                    &close_focus,
                     cx,
                 ))
                 .child(Self::render_inspector_summary(selected, pal))
@@ -4264,6 +4658,7 @@ impl BaroGuiView {
         selected: &StabilizedWorkload,
         pal: &GuiPalette,
         control_radius_px: f32,
+        close_focus: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> Div {
         let heading = selected.group.display_name();
@@ -4320,16 +4715,19 @@ impl BaroGuiView {
                             .child(session),
                     ),
             )
-            .child(self.workspace_button(
-                "close-inspector-btn",
-                "Close",
-                pal,
-                control_radius_px,
-                cx.listener(|this, _, _, cx| {
-                    this.state.apply_action(GuiAction::CloseInspector);
-                    cx.notify();
-                }),
-            ))
+            .child(
+                self.workspace_button(
+                    "close-inspector-btn",
+                    "Close",
+                    pal,
+                    control_radius_px,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.apply_action(GuiAction::CloseInspector);
+                        cx.notify();
+                    }),
+                )
+                .track_focus(close_focus),
+            )
     }
 
     fn render_inspector_process_tree(members: &[ProcessEntry], pal: &GuiPalette) -> Stateful<Div> {
@@ -5630,7 +6028,7 @@ fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
     let banner_state = target.banner_state;
     canvas(
         move |bounds, window, cx| {
-            if !target.focus_handle.is_focused(window) {
+            if !target.focus_handle.is_focused(window) || !window.last_input_was_keyboard() {
                 return;
             }
             let viewport = target.scroll.bounds();
@@ -5650,7 +6048,7 @@ fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
             }
             target.last_scrolled.set(Some(cache_key));
             let current_y = target.scroll.offset().y;
-            let pad = px(12.0);
+            let pad = px(12.0).min((viewport.size.height - bounds.size.height).max(px(0.0)) * 0.5);
             let delta = if bounds.top() < viewport.top() + pad {
                 (viewport.top() + pad) - bounds.top()
             } else if bounds.bottom() > viewport.bottom() - pad {
@@ -5744,7 +6142,7 @@ pub(crate) fn dot_badge(color: Hsla) -> Div {
 fn fluent_active_pill(color: Hsla, selector: &'static str) -> Div {
     div()
         .absolute()
-        .left(px(0.0))
+        .left(px(-1.0))
         .top_0()
         .bottom_0()
         .flex()
@@ -5936,12 +6334,13 @@ async fn run_quick_glance_open_task(
     main_entity: gpui::Entity<BaroGuiView>,
     target: QuickGlanceTarget,
     plan: QuickGlanceWindowPlan,
-    top_clearance: Pixels,
+    avoidance: (Pixels, Option<Bounds<Pixels>>),
     generation: u64,
     cx: &mut gpui::AsyncApp,
 ) {
+    let (top_clearance, avoid_hud) = avoidance;
     #[cfg(not(target_os = "linux"))]
-    let _ = top_clearance;
+    let _ = (top_clearance, avoid_hud);
     let native_panel_frame = crate::quick_glance::uses_native_panel_frame(target.server);
     let still_expected = this
         .read_with(cx, |view, _| {
@@ -5983,14 +6382,21 @@ async fn run_quick_glance_open_task(
             .downcast_ref::<gpui::layer_shell::LayerShellNotSupportedError>()
             .is_some()
     {
-        let _ = this.update(cx, |view, _| view.wayland_layer_shell_unsupported = true);
-        let fallback = build_quick_glance_window_plan_with_insets(
+        let fallback = build_quick_glance_window_plan_avoiding(
             QuickGlanceTarget {
                 wayland_layer_shell: false,
                 ..target
             },
             top_clearance,
+            avoid_hud,
         );
+        let fallback_bounds = fallback.target_bounds;
+        let _ = this.update(cx, |view, _| {
+            view.wayland_layer_shell_unsupported = true;
+            if view.is_quick_glance_expecting_generation(generation) {
+                view.active_quick_glance_bounds = Some(fallback_bounds);
+            }
+        });
         let main_fallback = main_entity;
         opened = cx
             .open_window(fallback.options, move |win, cx| {
@@ -6004,6 +6410,7 @@ async fn run_quick_glance_open_task(
     let Ok(handle) = opened else {
         let _ = this.update(cx, |view, cx| {
             if view.is_quick_glance_expecting_generation(generation) {
+                view.active_quick_glance_bounds = None;
                 view.quick_glance_lifecycle = QuickGlanceLifecycle::Closed;
                 cx.notify();
             }
@@ -6031,6 +6438,7 @@ fn clear_opening_hud_state(
 ) {
     let _ = this.update(cx, |view, cx| {
         if view.is_hud_expecting_generation(generation) {
+            view.active_hud_bounds = None;
             view.hud_lifecycle = HudOverlayLifecycle::Closed;
             cx.notify();
         }
@@ -6146,7 +6554,7 @@ impl BaroGuiView {
 
     /// Opens daemon settings locked to the currently selected host and loads off the UI thread.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if self.manager.open || self.settings.open {
+        if self.is_offline_report_mode() || self.manager.open || self.settings.open {
             return;
         }
         let backend = self.backend_for_active_host();
@@ -8473,7 +8881,9 @@ impl BaroGuiView {
             }),
         );
         div()
-            .pt_2()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
             .border_t_1()
             .border_color(pal.border_hairline)
             .flex()
@@ -8525,8 +8935,7 @@ impl BaroGuiView {
                     .child("Interface"),
             )
             .child(Self::pref_group(parts.interface_rows, pal))
-            .children(parts.status_row)
-            .child(parts.footer);
+            .children(parts.status_row);
 
         div()
             .absolute()
@@ -8597,7 +9006,8 @@ impl BaroGuiView {
                                 pal,
                                 "baro-prefs-scroll-cue",
                             )),
-                    ),
+                    )
+                    .child(parts.footer),
             )
     }
 }
@@ -8665,7 +9075,7 @@ fn paint_cursor_trail(
 
 /// Live-region status/alert wrapper exposing AccessKit role, live politeness, label, and value
 /// so assistive technologies announce notices and recovery banners automatically across platforms.
-struct LiveStatusRegion {
+pub(crate) struct LiveStatusRegion {
     id: gpui::ElementId,
     role: gpui::Role,
     live: accesskit::Live,
@@ -8674,6 +9084,42 @@ struct LiveStatusRegion {
 }
 
 impl LiveStatusRegion {
+    pub(crate) fn report_status(
+        text: String,
+        is_error: bool,
+        epoch: u64,
+        pal: &GuiPalette,
+    ) -> Self {
+        Self {
+            id: ("report-status", epoch).into(),
+            role: if is_error {
+                gpui::Role::Alert
+            } else {
+                gpui::Role::Status
+            },
+            live: if is_error {
+                accesskit::Live::Assertive
+            } else {
+                accesskit::Live::Polite
+            },
+            text: text.clone(),
+            content: div()
+                .debug_selector(|| String::from("baro-report-status"))
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .bg(pal.bg_hover)
+                .text_xs()
+                .text_color(if is_error {
+                    pal.stall
+                } else {
+                    pal.text_secondary
+                })
+                .child(text),
+        }
+    }
+
     fn settings_status(text: String, is_error: bool, color: Hsla) -> Self {
         Self {
             id: "settings-status".into(),

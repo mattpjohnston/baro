@@ -418,6 +418,15 @@ fn base_overlay_window_options(
     }
 }
 
+/// Returns `true` when two axis-aligned screen rectangles overlap in area.
+#[must_use]
+pub fn bounds_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.origin.x < b.right()
+        && b.origin.x < a.right()
+        && a.origin.y < b.bottom()
+        && b.origin.y < a.bottom()
+}
+
 /// Computes detached [`WindowOptions`] for the HUD corner overlay, or `None` when in-window mode is required.
 #[must_use]
 pub fn build_overlay_window_plan(
@@ -426,14 +435,7 @@ pub fn build_overlay_window_plan(
     display_bounds: Bounds<Pixels>,
     display_id: Option<DisplayId>,
 ) -> Option<OverlayWindowPlan> {
-    build_overlay_window_plan_with_insets(
-        server,
-        corner,
-        display_bounds,
-        display_id,
-        px(0.0),
-        px(0.0),
-    )
+    build_overlay_window_plan_avoiding(server, corner, display_bounds, display_id, px(0.0), None)
 }
 
 /// Computes detached [`WindowOptions`] for the HUD corner overlay while clearing top toolbar or side popover insets.
@@ -446,9 +448,33 @@ pub fn build_overlay_window_plan_with_insets(
     top_clearance: Pixels,
     right_clearance: Pixels,
 ) -> Option<OverlayWindowPlan> {
+    let avoid_rect = (right_clearance > px(0.0)).then(|| {
+        let avoid_x = (display_bounds.right() - right_clearance).max(display_bounds.origin.x);
+        let avoid_y = display_bounds.origin.y + top_clearance.max(px(0.0));
+        Bounds::new(
+            point(avoid_x, avoid_y),
+            size(right_clearance, px(HUD_HEIGHT_PX)),
+        )
+    });
+    build_overlay_window_plan_avoiding(
+        server,
+        corner,
+        display_bounds,
+        display_id,
+        top_clearance,
+        avoid_rect,
+    )
+}
+
+fn resolve_hud_bounds_avoiding(
+    corner: HudCorner,
+    display_bounds: Bounds<Pixels>,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
     let overlay_size = size(px(HUD_WIDTH_PX), px(HUD_HEIGHT_PX));
-    let mut bounds =
-        corner.window_bounds_for_display(display_bounds, overlay_size, px(HUD_MARGIN_PX));
+    let margin = px(HUD_MARGIN_PX);
+    let mut bounds = corner.window_bounds_for_display(display_bounds, overlay_size, margin);
     let min_x = display_bounds.origin.x;
     let max_x = (display_bounds.right() - bounds.size.width).max(min_x);
     let min_y = display_bounds.origin.y;
@@ -460,12 +486,61 @@ pub fn build_overlay_window_plan_with_insets(
             .max(display_bounds.origin.y + top_clearance)
             .clamp(min_y, max_y);
     }
-    if matches!(corner, HudCorner::TopRight | HudCorner::BottomRight) && right_clearance > px(0.0) {
-        let shifted_x = display_bounds.right() - bounds.size.width - right_clearance;
-        if shifted_x >= min_x + px(HUD_MARGIN_PX) {
-            bounds.origin.x = shifted_x.clamp(min_x, max_x);
+
+    let Some(avoid) = avoid_rect else {
+        return bounds;
+    };
+    if !bounds_overlap(bounds, avoid) {
+        return bounds;
+    }
+
+    let gap = px(8.0);
+    let horizontal_x = match corner {
+        HudCorner::TopRight | HudCorner::BottomRight => {
+            let cand_x = avoid.origin.x - bounds.size.width - gap;
+            (cand_x >= min_x + margin).then_some(cand_x.clamp(min_x, max_x))
+        }
+        HudCorner::TopLeft | HudCorner::BottomLeft => {
+            let cand_x = avoid.right() + gap;
+            (cand_x <= max_x).then_some(cand_x.clamp(min_x, max_x))
+        }
+    };
+    if let Some(next_x) = horizontal_x {
+        let candidate = Bounds::new(point(next_x, bounds.origin.y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
         }
     }
+
+    // Horizontal shift did not fit (e.g., 800 px display): fall back vertically clear of `avoid`.
+    let below_y = avoid.bottom() + gap;
+    if below_y <= max_y {
+        let candidate = Bounds::new(point(bounds.origin.x, below_y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+    let above_y = avoid.origin.y - bounds.size.height - gap;
+    if above_y >= min_y {
+        let candidate = Bounds::new(point(bounds.origin.x, above_y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+    bounds
+}
+
+/// Computes detached [`WindowOptions`] for the HUD overlay while clearing top toolbar and avoiding `avoid_rect`.
+#[must_use]
+pub fn build_overlay_window_plan_avoiding(
+    server: OverlayDisplayServer,
+    corner: HudCorner,
+    display_bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> Option<OverlayWindowPlan> {
+    let bounds = resolve_hud_bounds_avoiding(corner, display_bounds, top_clearance, avoid_rect);
     let popup_options = |kind| base_overlay_window_options(bounds, display_id, kind);
 
     match server {

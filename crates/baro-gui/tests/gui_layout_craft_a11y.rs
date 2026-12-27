@@ -1,28 +1,37 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
+use baro_core::report::{
+    HostAlias, IncidentReport, ReportBuildOptions, baseline_label, save_incident_report_file,
+};
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_gui::actions::GuiAction;
+use baro_core::types::{Bytes, NonNegF32, Pid, ProcessSample};
+use baro_gui::actions::{
+    CycleHudCorner, CycleTrayReadout, DaemonSettings, GettingStarted, GuiAction, ManagePreferences,
+    ToggleHudOverlay, ToggleQuickGlance,
+};
 use baro_gui::hud::{
-    HUD_HEIGHT_PX, HUD_MARGIN_PX, HudCorner, OverlayDisplayServer,
-    build_overlay_window_plan_with_insets, hud_a11y_label,
+    HudCorner, OverlayDisplayServer, bounds_overlap, build_overlay_window_plan_avoiding,
+    hud_a11y_label,
 };
 use baro_gui::quick_glance::{
-    QUICK_GLANCE_MARGIN_PX, QUICK_GLANCE_WIDTH_PX, QuickGlanceTarget,
-    build_quick_glance_window_plan_with_insets,
+    QuickGlanceTarget, build_quick_glance_window_plan_avoiding, quick_glance_window_bounds_avoiding,
 };
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, PlatformChrome, TargetOs};
+use baro_gui::tray::TrayAnchorPoint;
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
     scroll_thumb_geometry,
 };
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext,
-    point, px, size,
+    AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers, Pixels, Size,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 
 fn open_multi_host_gui(
@@ -157,6 +166,43 @@ fn gui_02_sidebar_host_labels_have_full_width_without_2_to_4_char_truncation() -
                 "host label {idx} too narrow in {density:?}: {bounds:?} (expected >= {min_label_w}px)"
             );
         }
+        let host0_before = vcx
+            .debug_bounds("baro-rail-host-0")
+            .expect("host 0 bounds before focus");
+        let host1_before = vcx
+            .debug_bounds("baro-rail-host-1")
+            .expect("host 1 bounds before focus");
+        let lens0_before = vcx
+            .debug_bounds("baro-rail-lens-0")
+            .expect("lens 0 bounds before focus");
+        // Tab through toolbar (5 buttons) onto host 0, then past hosts onto lens 0.
+        for _ in 0..6 {
+            vcx.simulate_keystrokes("tab");
+        }
+        let host0_focused = vcx
+            .debug_bounds("baro-rail-host-0")
+            .expect("host 0 bounds focused");
+        let host1_after = vcx
+            .debug_bounds("baro-rail-host-1")
+            .expect("host 1 bounds after focus");
+        assert!(
+            (host0_focused.size.height - host0_before.size.height).abs() < px(0.5),
+            "focusing host row must not change row height: before={host0_before:?} after={host0_focused:?}"
+        );
+        assert!(
+            (host1_after.origin.y - host1_before.origin.y).abs() < px(0.5),
+            "focusing host row must not shift neighbor row: before={host1_before:?} after={host1_after:?}"
+        );
+        for _ in 0..3 {
+            vcx.simulate_keystrokes("tab");
+        }
+        let lens0_focused = vcx
+            .debug_bounds("baro-rail-lens-0")
+            .expect("lens 0 bounds focused");
+        assert!(
+            (lens0_focused.size.height - lens0_before.size.height).abs() < px(0.5),
+            "focusing lens row must not change row height: before={lens0_before:?} after={lens0_focused:?}"
+        );
         close_gui(vcx);
     }
     Ok(())
@@ -203,12 +249,31 @@ fn gui_04_what_changed_displays_actual_active_lens_label() -> gpui::Result<()> {
         })
         .expect("What changed? dialog description");
     assert!(
-        dialog_desc.contains("Compute lens"),
+        dialog_desc.contains("Active lens: Compute"),
         "expected active Compute lens in What changed? subtitle, got: {dialog_desc:?}"
     );
     assert!(
-        !dialog_desc.contains("Default lens"),
-        "must not hardcode Default lens when Compute is active: {dialog_desc:?}"
+        dialog_desc.contains("Comparison evaluated with Default thresholds"),
+        "expected truthful Default threshold disclosure when Compute is active, got: {dialog_desc:?}"
+    );
+    vcx.simulate_keystrokes("escape 1 x");
+    let default_tree = a11y_tree(&mut vcx);
+    let default_desc = a11y_nodes(&default_tree)
+        .into_iter()
+        .find(|n| {
+            n.pointer("/aria/role").and_then(serde_json::Value::as_str) == Some("Dialog")
+                && n.pointer("/aria/label").and_then(serde_json::Value::as_str)
+                    == Some("What changed?")
+        })
+        .and_then(|n| {
+            n.pointer("/aria/description")
+                .and_then(serde_json::Value::as_str)
+        })
+        .expect("Default What changed? dialog description");
+    assert!(
+        default_desc.contains("Default lens")
+            && !default_desc.contains("Comparison evaluated with Default thresholds"),
+        "Default lens comparison subtitle should stay concise: {default_desc:?}"
     );
     close_gui(vcx);
     Ok(())
@@ -271,11 +336,23 @@ fn gui_05_offline_report_mode_hides_live_controls_and_recovers_cleanly_on_escape
     assert!(vcx.debug_bounds("baro-offline-card").is_some());
     assert!(vcx.debug_bounds("baro-ribbon-section").is_none());
 
-    // Live modal shortcuts stay disabled in offline mode.
+    // Live modal shortcuts and direct actions stay disabled in offline mode.
     vcx.simulate_keystrokes("ctrl-, ctrl-shift-m ctrl-k");
+    vcx.dispatch_action(ManagePreferences);
+    vcx.dispatch_action(DaemonSettings);
+    vcx.dispatch_action(GettingStarted);
+    vcx.dispatch_action(ToggleHudOverlay);
+    vcx.dispatch_action(ToggleQuickGlance);
+    vcx.dispatch_action(CycleHudCorner);
+    vcx.dispatch_action(CycleTrayReadout);
+    vcx.refresh()?;
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("baro-settings-dialog").is_none());
     assert!(vcx.debug_bounds("baro-management").is_none());
     assert!(vcx.debug_bounds("baro-palette-dialog").is_none());
+    assert!(vcx.read_entity(&view, |v, _| {
+        !v.is_hud_active() && !v.is_quick_glance_open() && v.state.panel.is_none()
+    }));
 
     // Pressing `r` reopens the preserved offline report cleanly.
     vcx.simulate_keystrokes("r");
@@ -283,6 +360,23 @@ fn gui_05_offline_report_mode_hides_live_controls_and_recovers_cleanly_on_escape
         v.state.is_report_modal_open() && v.state.is_report_reopened()
     }));
     assert!(vcx.debug_bounds("baro-report-dialog").is_some());
+
+    // Escape + `q` routes through `request_quit_app` (matching Quit buttons).
+    let quit_called = Arc::new(AtomicBool::new(false));
+    let quit_flag = Arc::clone(&quit_called);
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, _| {
+            gui.set_app_callbacks(
+                Rc::new(|_| {}),
+                Rc::new(move |_| quit_flag.store(true, Ordering::SeqCst)),
+            );
+        });
+    });
+    vcx.simulate_keystrokes("escape q");
+    assert!(
+        quit_called.load(Ordering::SeqCst),
+        "offline `q` shortcut must invoke quit callback"
+    );
 
     close_gui(vcx);
     let _ = std::fs::remove_dir_all(&dir);
@@ -319,6 +413,9 @@ fn gui_06_command_palette_and_appearance_fit_short_and_narrow_viewports_with_scr
             .debug_bounds("baro-prefs-modal")
             .expect("prefs modal bounds");
         let done = vcx.debug_bounds("prefs-close-btn").expect("Done button");
+        let reset = vcx
+            .debug_bounds("prefs-reset-btn")
+            .expect("Pinned Reset defaults button");
         assert!(
             prefs.top() >= px(0.0) && prefs.bottom() <= px(h),
             "Appearance modal overflowed {w}x{h}: {prefs:?}"
@@ -326,6 +423,10 @@ fn gui_06_command_palette_and_appearance_fit_short_and_narrow_viewports_with_scr
         assert!(
             done.top() >= prefs.top() && done.bottom() <= prefs.bottom(),
             "Pinned Done header button clipped at {w}x{h}: done={done:?} prefs={prefs:?}"
+        );
+        assert!(
+            reset.top() >= prefs.top() && reset.bottom() <= prefs.bottom(),
+            "Pinned Reset defaults footer button clipped at {w}x{h}: reset={reset:?} prefs={prefs:?}"
         );
         assert!(vcx.debug_bounds("baro-prefs-scroll-cue").is_some());
         close_gui(vcx);
@@ -337,72 +438,147 @@ fn gui_06_command_palette_and_appearance_fit_short_and_narrow_viewports_with_scr
 fn gui_07_hud_and_quick_glance_clear_toolbar_and_avoid_collision() {
     let display = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
     let toolbar_clearance = px(44.0);
-    let hud_plan = build_overlay_window_plan_with_insets(
-        OverlayDisplayServer::Wayland,
+    let hud_plan = build_overlay_window_plan_avoiding(
+        OverlayDisplayServer::Headless,
         HudCorner::TopRight,
         display,
         None,
         toolbar_clearance,
-        px(0.0),
+        None,
     )
-    .expect("hud plan");
+    .expect("portable headless hud plan");
     assert!(
         hud_plan.target_bounds.origin.y >= toolbar_clearance,
         "HUD must clear top toolbar: {:?}",
         hud_plan.target_bounds
     );
 
-    let qg_top =
-        toolbar_clearance.max(px(HUD_MARGIN_PX)) + px(HUD_HEIGHT_PX + QUICK_GLANCE_MARGIN_PX);
     let chrome = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Dark, false, false);
-    let qg_plan = build_quick_glance_window_plan_with_insets(
-        QuickGlanceTarget {
-            server: OverlayDisplayServer::Wayland,
-            anchor: None,
-            display_bounds: display,
-            display_id: None,
-            peer_count: 3,
-            target_os: TargetOs::Linux,
-            chrome,
-            wayland_layer_shell: true,
-        },
-        qg_top,
+    let qg_target = |display_bounds, anchor| QuickGlanceTarget {
+        server: OverlayDisplayServer::Headless,
+        anchor,
+        display_bounds,
+        display_id: None,
+        peer_count: 3,
+        target_os: TargetOs::Linux,
+        chrome,
+        wayland_layer_shell: false,
+    };
+
+    let qg_below_hud = build_quick_glance_window_plan_avoiding(
+        qg_target(display, None),
+        toolbar_clearance,
+        Some(hud_plan.target_bounds),
     );
     assert!(
-        qg_plan.target_bounds.origin.y >= hud_plan.target_bounds.bottom(),
+        !bounds_overlap(hud_plan.target_bounds, qg_below_hud.target_bounds)
+            && qg_below_hud.target_bounds.origin.y >= hud_plan.target_bounds.bottom(),
         "Quick-Glance must sit below TopRight HUD without overlap: hud={:?} qg={:?}",
         hud_plan.target_bounds,
-        qg_plan.target_bounds
+        qg_below_hud.target_bounds
     );
 
-    // Reverse open order: HUD opened while Quick-Glance already occupies TopRight shifts left cleanly.
-    let qg_first = build_quick_glance_window_plan_with_insets(
-        QuickGlanceTarget {
-            server: OverlayDisplayServer::Wayland,
-            anchor: None,
-            display_bounds: display,
-            display_id: None,
-            peer_count: 3,
-            target_os: TargetOs::Linux,
-            chrome,
-            wayland_layer_shell: true,
-        },
-        toolbar_clearance,
+    // Tray-anchored Quick-Glance near TopRight HUD must shift clear of actual HUD bounds.
+    let tray_anchor = Some(TrayAnchorPoint {
+        x: 1180.0,
+        y: 24.0,
+        display_id: None,
+    });
+    let anchored_qg = quick_glance_window_bounds_avoiding(
+        tray_anchor,
+        display,
+        3,
+        TargetOs::Linux,
+        px(0.0),
+        Some(hud_plan.target_bounds),
     );
-    let hud_side = build_overlay_window_plan_with_insets(
+    assert!(
+        !bounds_overlap(hud_plan.target_bounds, anchored_qg),
+        "tray-anchored Quick-Glance must avoid active HUD: hud={:?} qg={:?}",
+        hud_plan.target_bounds,
+        anchored_qg
+    );
+
+    // Reverse open order on 1280px: HUD shifts left of already-open Quick-Glance.
+    let qg_first =
+        build_quick_glance_window_plan_avoiding(qg_target(display, None), toolbar_clearance, None);
+    let hud_side = build_overlay_window_plan_avoiding(
+        OverlayDisplayServer::Headless,
+        HudCorner::TopRight,
+        display,
+        None,
+        toolbar_clearance,
+        Some(qg_first.target_bounds),
+    )
+    .expect("side HUD plan");
+    assert!(
+        !bounds_overlap(hud_side.target_bounds, qg_first.target_bounds)
+            && hud_side.target_bounds.right() <= qg_first.target_bounds.origin.x,
+        "HUD opened beside Quick-Glance must shift left on 1280px: hud={:?} qg={:?}",
+        hud_side.target_bounds,
+        qg_first.target_bounds
+    );
+
+    // Reverse open order on narrow 800x600 display: horizontal shift fails -> vertical fallback!
+    let narrow = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+    let qg_narrow =
+        build_quick_glance_window_plan_avoiding(qg_target(narrow, None), toolbar_clearance, None);
+    let hud_narrow = build_overlay_window_plan_avoiding(
+        OverlayDisplayServer::Headless,
+        HudCorner::TopRight,
+        narrow,
+        None,
+        toolbar_clearance,
+        Some(qg_narrow.target_bounds),
+    )
+    .expect("800px vertical fallback HUD plan");
+    assert!(
+        !bounds_overlap(hud_narrow.target_bounds, qg_narrow.target_bounds)
+            && hud_narrow.target_bounds.bottom() <= narrow.bottom(),
+        "HUD must fall back vertically clear of Quick-Glance on 800px display: hud={:?} qg={:?}",
+        hud_narrow.target_bounds,
+        qg_narrow.target_bounds
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gui_07_wayland_layer_shell_margins_honor_toolbar_and_avoidance() {
+    use baro_gui::hud::{HUD_HEIGHT_PX, HUD_MARGIN_PX};
+    use baro_gui::quick_glance::QUICK_GLANCE_MARGIN_PX;
+
+    let display = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+    let toolbar_clearance = px(80.0);
+    let hud_plan = build_overlay_window_plan_avoiding(
         OverlayDisplayServer::Wayland,
         HudCorner::TopRight,
         display,
         None,
         toolbar_clearance,
-        px(QUICK_GLANCE_WIDTH_PX + QUICK_GLANCE_MARGIN_PX + 8.0),
+        None,
     )
-    .expect("side HUD plan");
+    .expect("linux wayland hud plan");
+    assert!(hud_plan.target_bounds.origin.y >= toolbar_clearance);
+    assert!(hud_plan.target_bounds.origin.y >= px(HUD_MARGIN_PX));
+    let chrome = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Dark, false, false);
+    let qg_plan = build_quick_glance_window_plan_avoiding(
+        QuickGlanceTarget {
+            server: OverlayDisplayServer::Wayland,
+            anchor: None,
+            display_bounds: display,
+            display_id: None,
+            peer_count: 3,
+            target_os: TargetOs::Linux,
+            chrome,
+            wayland_layer_shell: true,
+        },
+        toolbar_clearance,
+        Some(hud_plan.target_bounds),
+    );
     assert!(
-        hud_side.target_bounds.right() <= qg_first.target_bounds.origin.x,
-        "HUD opened beside Quick-Glance must not overlap it: hud={:?} qg={:?}",
-        hud_side.target_bounds,
-        qg_first.target_bounds
+        qg_plan.target_bounds.origin.y >= hud_plan.target_bounds.bottom()
+            && qg_plan.target_bounds.origin.y
+                >= toolbar_clearance + px(HUD_HEIGHT_PX + QUICK_GLANCE_MARGIN_PX) - px(1.0)
     );
 }
 
@@ -472,6 +648,22 @@ fn gui_08_redacted_report_modal_exposes_dialog_focus_body_and_export_status() ->
                     .is_some_and(|s| s.contains("Coverage:"))
         }),
         "expected report summary body lines in a11y tree"
+    );
+    let expected_baseline = vcx
+        .read_entity(&view, |v, _| {
+            v.state
+                .report_preview()
+                .map(|r| baseline_label(&r.baseline))
+        })
+        .expect("report preview baseline label");
+    assert!(
+        nodes.iter().any(|n| {
+            n.pointer("/aria/role").and_then(serde_json::Value::as_str) == Some("Group")
+                && n.pointer("/aria/label")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.contains(expected_baseline))
+        }),
+        "report meta strip must reuse baro_core::report::baseline_label ({expected_baseline:?})"
     );
 
     // Export updates the accessible Status node with the export confirmation.
@@ -630,7 +822,7 @@ fn gui_10_inspector_a11y_and_expanded_workspace_tab_ring() -> gpui::Result<()> {
 #[test]
 fn gui_11_auto_collapsed_sidebar_renders_toolbar_host_switcher_and_picker() -> gpui::Result<()> {
     // 1. Narrow viewport (<= 800px) auto-collapses sidebar and exposes toolbar host switcher.
-    let (view, mut vcx) = open_multi_host_gui(1, Density::Comfortable, size(px(760.0), px(600.0)))?;
+    let (view, mut vcx) = open_multi_host_gui(0, Density::Comfortable, size(px(760.0), px(600.0)))?;
     assert!(vcx.debug_bounds("toggle-rail-btn").is_none());
     let switcher = vcx
         .debug_bounds("baro-toolbar-host-switcher")
@@ -642,16 +834,27 @@ fn gui_11_auto_collapsed_sidebar_renders_toolbar_host_switcher_and_picker() -> g
     assert!(a11y_nodes(&tree).into_iter().any(|n| {
         n.pointer("/aria/role").and_then(serde_json::Value::as_str) == Some("Button")
             && n.pointer("/aria/label").and_then(serde_json::Value::as_str)
-                == Some("Switch host · linux-ml")
+                == Some("Switch host · mbp-m4")
     }));
 
+    // Keyboard navigation: Down, Down stays open and Escape restores original host (`mbp-m4`).
     vcx.simulate_click(switcher.center(), Modifiers::none());
-    assert!(vcx.debug_bounds("baro-host-choice-0").is_some());
-    assert!(vcx.debug_bounds("baro-host-choice-2").is_some());
-    let win_choice = vcx
-        .debug_bounds("baro-host-choice-2")
-        .expect("win-gaming choice");
-    vcx.simulate_click(win_choice.center(), Modifiers::none());
+    vcx.simulate_keystrokes("down");
+    assert!(
+        vcx.debug_bounds("baro-host-choice-2").is_some(),
+        "first Down arrow must keep Switch host picker open"
+    );
+    vcx.simulate_keystrokes("down escape");
+    assert!(vcx.debug_bounds("baro-host-choice-0").is_none());
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
+        "mbp-m4"
+    );
+
+    // Keyboard commit: Down, Down, Enter commits `win-gaming` and closes picker.
+    vcx.simulate_click(switcher.center(), Modifiers::none());
+    vcx.simulate_keystrokes("down down enter");
+    assert!(vcx.debug_bounds("baro-host-choice-0").is_none());
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
         "win-gaming"
@@ -671,6 +874,190 @@ fn gui_11_auto_collapsed_sidebar_renders_toolbar_host_switcher_and_picker() -> g
             .is_some()
     );
     close_gui(zoom_vcx);
+    Ok(())
+}
+
+#[test]
+fn gui_10_focus_recovers_when_focused_workspace_control_unmounts() -> gpui::Result<()> {
+    let (view, mut vcx) =
+        open_multi_host_gui(1, Density::Comfortable, size(px(1440.0), px(900.0)))?;
+    vcx.simulate_keystrokes("enter");
+    assert!(vcx.read_entity(&view, |v, _| v.state.inspector_open));
+
+    // Tab until Inspector Close button is focused, then activate Enter to close Inspector.
+    let mut reached_close = false;
+    for _ in 0..40 {
+        vcx.simulate_keystrokes("tab");
+        let tree = a11y_tree(&mut vcx);
+        if focused_a11y_node(&tree) == Some((String::from("Button"), String::from("Close"))) {
+            reached_close = true;
+            break;
+        }
+    }
+    assert!(reached_close, "Tab ring must reach Inspector Close button");
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter")?,
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.state.inspector_open));
+    assert!(
+        vcx.update(|window, cx| window.focused(cx).is_some()),
+        "closing focused Inspector Close button must restore focus instead of blurring"
+    );
+
+    // Focus a sidebar host row, then shrink window so sidebar auto-collapses -> focus recovers.
+    let mut reached_host = false;
+    for _ in 0..40 {
+        vcx.simulate_keystrokes("tab");
+        let tree = a11y_tree(&mut vcx);
+        if focused_a11y_node(&tree) == Some((String::from("RadioButton"), String::from("mbp-m4"))) {
+            reached_host = true;
+            break;
+        }
+    }
+    assert!(reached_host, "Tab ring must reach sidebar host row");
+    vcx.simulate_resize(size(px(720.0), px(600.0)));
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let after_collapse = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_a11y_node(&after_collapse),
+        Some((
+            String::from("Button"),
+            String::from("Switch host · linux-ml")
+        )),
+        "auto-collapsing focused sidebar must recover focus onto toolbar host switcher"
+    );
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn gui_01_10_tab_auto_scrolls_focused_sidebar_lenses_and_workloads_at_900x420() -> gpui::Result<()>
+{
+    let (view, mut vcx) = open_multi_host_gui(1, Density::Comfortable, size(px(900.0), px(420.0)))?;
+    // Seed 10 extra active processes so workload rows overflow the 420px workspace scroll viewport.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            if let Some(mut snap) = gui.state.active_view().snapshot.cloned() {
+                snap.timestamp_ms += 1_000;
+                for extra in 0..10_u32 {
+                    snap.processes.push(ProcessSample {
+                        pid: Pid::new(5100 + extra).expect("pid"),
+                        ppid: 1,
+                        name: Arc::from(format!("tab-worker-{extra}")),
+                        cmdline: Arc::from(format!("tab-worker-{extra} --run")),
+                        cwd: Some(Arc::from(format!("/srv/tab-worker-{extra}"))),
+                        session_tag: None,
+                        cpu_pct: NonNegF32::new(22.0),
+                        rss: Bytes(128 * 1_048_576),
+                        vram: Bytes(0),
+                        io_bytes_per_sec: 1_048_576,
+                    });
+                }
+                gui.state.push_peer_snapshot(1, snap);
+                cx.notify();
+            }
+        });
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    let rail_viewport = vcx
+        .debug_bounds("baro-rail-scroll")
+        .expect("rail scroll viewport");
+    let mut reached_preview = false;
+    for _ in 0..25 {
+        vcx.simulate_keystrokes("tab");
+        vcx.refresh()?;
+        vcx.run_until_parked();
+        let tree = a11y_tree(&mut vcx);
+        if focused_a11y_node(&tree)
+            == Some((String::from("Button"), String::from("Preview lenses")))
+        {
+            reached_preview = true;
+            break;
+        }
+    }
+    assert!(reached_preview, "Tab must reach overflowing Preview lenses");
+    let preview_bounds = vcx
+        .debug_bounds("rail-preview")
+        .expect("Preview lenses bounds");
+    assert!(
+        preview_bounds.top() >= rail_viewport.top()
+            && preview_bounds.bottom() <= rail_viewport.bottom() + px(1.0),
+        "focused sidebar Preview lenses must auto-scroll into rail viewport: row={preview_bounds:?} rail={rail_viewport:?}"
+    );
+
+    let ws_viewport = vcx
+        .debug_bounds("baro-workspace-scroll")
+        .expect("workspace scroll viewport");
+    let mut reached_deep_worker = false;
+    for _ in 0..30 {
+        vcx.simulate_keystrokes("tab");
+        vcx.refresh()?;
+        vcx.run_until_parked();
+        let tree = a11y_tree(&mut vcx);
+        if focused_a11y_node(&tree)
+            .is_some_and(|(r, l)| r == "ListBoxOption" && l.contains("tab-worker-9"))
+        {
+            reached_deep_worker = true;
+            break;
+        }
+    }
+    assert!(
+        reached_deep_worker,
+        "Tab must reach overflowing workload row tab-worker-9"
+    );
+    let deep_row = vcx
+        .debug_bounds("baro-workload-row-11")
+        .expect("deep workload row bounds");
+    assert!(
+        deep_row.top() >= ws_viewport.top() && deep_row.bottom() <= ws_viewport.bottom() + px(1.0),
+        "focused workload row must auto-scroll into workspace viewport: row={deep_row:?} ws={ws_viewport:?}"
+    );
+    close_gui(vcx);
+    Ok(())
+}
+
+#[test]
+fn gui_10_focus_recovers_when_focused_workload_row_disappears() -> gpui::Result<()> {
+    let (view, mut vcx) =
+        open_multi_host_gui(1, Density::Comfortable, size(px(1440.0), px(900.0)))?;
+    let mut reached_workload = false;
+    for _ in 0..40 {
+        vcx.simulate_keystrokes("tab");
+        let tree = a11y_tree(&mut vcx);
+        if focused_a11y_node(&tree)
+            .is_some_and(|(r, l)| r == "ListBoxOption" && l.contains("Claude Code"))
+        {
+            reached_workload = true;
+            break;
+        }
+    }
+    assert!(reached_workload, "Tab ring must reach Claude Code workload");
+
+    // Push a fresh snapshot omitting Claude Code so the focused workload row unmounts.
+    vcx.update(|_, cx| {
+        view.update(cx, |gui, cx| {
+            if let Some(mut snap) = gui.state.active_view().snapshot.cloned() {
+                snap.timestamp_ms += 1_000;
+                snap.processes
+                    .retain(|p| !p.name.contains("claude") && !p.cmdline.contains("claude"));
+                gui.state.push_peer_snapshot(1, snap);
+                cx.notify();
+            }
+        });
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|window, cx| window.focused(cx).is_some()),
+        "disappearing focused workload row must recover focus instead of blurring"
+    );
+    close_gui(vcx);
     Ok(())
 }
 

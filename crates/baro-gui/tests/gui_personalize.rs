@@ -1490,12 +1490,21 @@ fn assert_initial_reset_below_modal_fold(vcx: &mut VisualTestContext) {
     {
         let modal_bounds = vcx.debug_bounds("baro-prefs-modal");
         let initial_reset = vcx.debug_bounds("prefs-reset-btn");
+        let initial_recovery = vcx.debug_bounds("prefs-save-over-btn");
         assert!(modal_bounds.is_some(), "baro-prefs-modal bounds");
         assert!(initial_reset.is_some(), "prefs-reset-btn bounds");
-        if let (Some(modal_bounds), Some(initial_reset)) = (modal_bounds, initial_reset) {
+        assert!(initial_recovery.is_some(), "prefs-save-over-btn bounds");
+        if let (Some(modal_bounds), Some(initial_reset), Some(initial_recovery)) =
+            (modal_bounds, initial_reset, initial_recovery)
+        {
             assert!(
-                initial_reset.bottom() > modal_bounds.bottom(),
-                "420px window must require scrolling to reveal bottom recovery/reset buttons: reset={initial_reset:?} modal={modal_bounds:?}"
+                initial_reset.top() >= modal_bounds.top()
+                    && initial_reset.bottom() <= modal_bounds.bottom(),
+                "pinned footer Reset defaults must stay visible inside 420px modal: reset={initial_reset:?} modal={modal_bounds:?}"
+            );
+            assert!(
+                initial_recovery.bottom() > modal_bounds.bottom(),
+                "420px window must require scrolling to reveal bottom recovery buttons: recovery={initial_recovery:?} modal={modal_bounds:?}"
             );
         }
     }

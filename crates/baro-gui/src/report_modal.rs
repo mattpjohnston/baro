@@ -1,22 +1,10 @@
-use baro_core::report::{BaselineStrategy, IncidentReport};
-use baro_core::types::HealthState;
+use baro_core::report::{IncidentReport, baseline_label};
 use gpui::{Context, Div, MouseButton, ScrollHandle, SharedString, Stateful, div, prelude::*, px};
 
 use crate::theme::{GuiPalette, PlatformChrome};
-use crate::view::{BaroGuiView, MONO_FONT, mono_text, scroll_overflow_indicator, toolbar_btn};
-
-/// Returns the baseline provenance label aligned with Notice-bearing unconstrained periods.
-pub(crate) fn baseline_strategy_label(report: &IncidentReport) -> &'static str {
-    if report.baseline.strategy == BaselineStrategy::PrecedingContiguousHealthy
-        && (report.baseline.selected_health == Some(HealthState::Notice)
-            || report.baseline.rationale.contains("Notice")
-            || report.baseline.rationale.contains("unconstrained"))
-    {
-        "Preceding contiguous unconstrained period"
-    } else {
-        report.baseline.strategy.label()
-    }
-}
+use crate::view::{
+    BaroGuiView, LiveStatusRegion, MONO_FONT, mono_text, scroll_overflow_indicator, toolbar_btn,
+};
 
 /// Inputs required to render the incident-report preview/copy/export/reopen modal.
 #[derive(Clone, Copy)]
@@ -25,6 +13,7 @@ pub(crate) struct ReportModalInput<'a> {
     pub(crate) is_reopened: bool,
     pub(crate) is_offline_session: bool,
     pub(crate) status: Option<&'a str>,
+    pub(crate) status_epoch: u64,
     pub(crate) scroll_handle: &'a ScrollHandle,
 }
 
@@ -106,7 +95,12 @@ pub(crate) fn render_report_modal(
                     cx,
                 ))
                 .child(render_report_actions(pal, chrome.control_radius_px, cx))
-                .child(render_report_status_bar(status_text, status_is_error, pal))
+                .child(LiveStatusRegion::report_status(
+                    status_text.to_owned(),
+                    status_is_error,
+                    input.status_epoch,
+                    pal,
+                ))
                 .children(input.report.map(|rep| render_report_meta_strip(rep, pal)))
                 .child(
                     div()
@@ -125,35 +119,6 @@ pub(crate) fn render_report_modal(
                         )),
                 ),
         )
-}
-
-fn render_report_status_bar(
-    status_text: &str,
-    status_is_error: bool,
-    pal: &GuiPalette,
-) -> Stateful<Div> {
-    div()
-        .id("report-status")
-        .role(if status_is_error {
-            gpui::Role::Alert
-        } else {
-            gpui::Role::Status
-        })
-        .aria_label(status_text.to_owned())
-        .aria_value(status_text.to_owned())
-        .debug_selector(|| String::from("baro-report-status"))
-        .px_3()
-        .py_1p5()
-        .border_b_1()
-        .border_color(pal.border_hairline)
-        .bg(pal.bg_hover)
-        .text_xs()
-        .text_color(if status_is_error {
-            pal.stall
-        } else {
-            pal.text_secondary
-        })
-        .child(status_text.to_owned())
 }
 
 fn render_report_header(
@@ -306,7 +271,7 @@ fn render_report_meta_strip(report: &IncidentReport, pal: &GuiPalette) -> Statef
     let schema_text = format!("{} v{}", report.schema, report.schema_version);
     let host_text = format!("Host {}", report.host_alias.as_str());
     let coverage_text = format!("Coverage {}", report.coverage.status.label());
-    let baseline_text = format!("Baseline {}", baseline_strategy_label(report));
+    let baseline_text = format!("Baseline {}", baseline_label(&report.baseline));
     let summary =
         format!("{schema_text} · {host_text} · {coverage_text} · {baseline_text} · {marker_note}");
     div()

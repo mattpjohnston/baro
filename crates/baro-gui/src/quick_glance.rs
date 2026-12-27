@@ -283,18 +283,86 @@ pub fn build_quick_glance_window_plan(spec: QuickGlanceTarget) -> QuickGlanceWin
     build_quick_glance_window_plan_with_insets(spec, px(0.0))
 }
 
+/// Estimates popover height from `peer_count` while honoring `top_clearance` and avoiding `avoid_rect`
+/// (both for unanchored top-right opens and tray-anchored opens that intersect an active HUD).
+#[must_use]
+pub fn quick_glance_window_bounds_avoiding(
+    anchor: Option<TrayAnchorPoint>,
+    display_bounds: Bounds<Pixels>,
+    peer_count: usize,
+    target_os: TargetOs,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let bounds = quick_glance_window_bounds_with_insets(
+        anchor,
+        display_bounds,
+        peer_count,
+        target_os,
+        top_clearance,
+    );
+    let Some(avoid) = avoid_rect else {
+        return bounds;
+    };
+    if !crate::hud::bounds_overlap(bounds, avoid) {
+        return bounds;
+    }
+
+    let margin = QUICK_GLANCE_MARGIN_PX;
+    let disp_w = f32::from(display_bounds.size.width).max(0.0);
+    let disp_h = f32::from(display_bounds.size.height).max(0.0);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let left = f32::from(display_bounds.origin.x);
+    let top = f32::from(display_bounds.origin.y);
+    let inset_x = margin.min((disp_w - width).max(0.0) * 0.5);
+    let inset_y = margin.min((disp_h - height).max(0.0) * 0.5);
+    let min_x = px(left + inset_x);
+    let max_x = px((left + disp_w - width - inset_x).max(left + inset_x));
+    let min_y = px(top + inset_y);
+    let max_y = px((top + disp_h - height - inset_y).max(top + inset_y));
+    let gap = px(margin);
+
+    let candidates = [
+        (avoid.bottom() + gap <= max_y).then(|| point(bounds.origin.x, avoid.bottom() + gap)),
+        (avoid.origin.y - bounds.size.height - gap >= min_y)
+            .then(|| point(bounds.origin.x, avoid.origin.y - bounds.size.height - gap)),
+        (avoid.origin.x - bounds.size.width - gap >= min_x)
+            .then(|| point(avoid.origin.x - bounds.size.width - gap, bounds.origin.y)),
+        (avoid.right() + gap <= max_x).then(|| point(avoid.right() + gap, bounds.origin.y)),
+    ];
+    for origin in candidates.into_iter().flatten() {
+        let candidate = Bounds::new(origin, bounds.size);
+        if !crate::hud::bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+    bounds
+}
+
 /// Computes native [`WindowOptions`] for Quick-Glance while avoiding `top_clearance` when unanchored.
 #[must_use]
 pub fn build_quick_glance_window_plan_with_insets(
     spec: QuickGlanceTarget,
     top_clearance: Pixels,
 ) -> QuickGlanceWindowPlan {
-    let bounds = quick_glance_window_bounds_with_insets(
+    build_quick_glance_window_plan_avoiding(spec, top_clearance, None)
+}
+
+/// Computes native [`WindowOptions`] for Quick-Glance while avoiding `top_clearance` and `avoid_rect`.
+#[must_use]
+pub fn build_quick_glance_window_plan_avoiding(
+    spec: QuickGlanceTarget,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> QuickGlanceWindowPlan {
+    let bounds = quick_glance_window_bounds_avoiding(
         spec.anchor,
         spec.display_bounds,
         spec.peer_count,
         spec.target_os,
         top_clearance,
+        avoid_rect,
     );
 
     let (kind, window_background) = match spec.server {
