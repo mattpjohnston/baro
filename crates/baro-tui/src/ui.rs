@@ -217,10 +217,10 @@ fn render_top_status_line(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    if let Some(reason) = state.auto_reason() {
-        render_auto_reason(frame, area, &reason, palette);
-    } else if let Some(msg) = state.lens_notice.as_deref() {
+    if let Some(msg) = state.active_notice() {
         render_lens_notice(frame, area, msg, palette);
+    } else if let Some(reason) = state.auto_reason() {
+        render_auto_reason(frame, area, &reason, palette);
     }
 }
 
@@ -373,7 +373,7 @@ fn render_compact(
     palette: &ThemePalette,
 ) {
     let auto_reason = state.auto_reason();
-    let notice = state.lens_notice.as_deref();
+    let notice = state.active_notice();
     let auto_h = 1;
     let anomaly_h = 1;
     let sub_rows = subsystem_line_count(snap, eval, false);
@@ -414,10 +414,10 @@ fn render_compact(
     let slot = |idx| chunks.get(idx).copied().unwrap_or(area);
 
     render_header(frame, slot(0), state, snap, eval, palette, false);
-    if let Some(reason) = &auto_reason {
-        render_auto_reason(frame, slot(1), reason, palette);
-    } else if let Some(msg) = notice {
+    if let Some(msg) = notice {
         render_lens_notice(frame, slot(1), msg, palette);
+    } else if let Some(reason) = &auto_reason {
+        render_auto_reason(frame, slot(1), reason, palette);
     }
     render_hairline(frame, slot(2), palette);
     if let Some(anomaly) = &eval.anomaly {
@@ -488,10 +488,26 @@ fn render_narrow_status_rows(
             &anomaly.detail,
             palette,
         );
+        if secondary_h > 0 {
+            if let Some(msg) = notice {
+                render_lens_notice(frame, secondary, msg, palette);
+            } else if let Some(reason) = auto_reason {
+                render_auto_reason(frame, secondary, reason, palette);
+            }
+        }
+    } else if let Some(msg) = notice {
+        render_lens_notice(frame, primary, msg, palette);
         if secondary_h > 0
-            && let Some(reason) = auto_reason
+            && let Some(anomaly) = &eval.anomaly
         {
-            render_auto_reason(frame, secondary, reason, palette);
+            render_anomaly(
+                frame,
+                secondary,
+                anomaly.state,
+                &anomaly.title,
+                &anomaly.detail,
+                palette,
+            );
         }
     } else if let Some(reason) = auto_reason {
         render_auto_reason(frame, primary, reason, palette);
@@ -507,8 +523,6 @@ fn render_narrow_status_rows(
                 palette,
             );
         }
-    } else if let Some(msg) = notice {
-        render_lens_notice(frame, primary, msg, palette);
     } else if let Some(anomaly) = &eval.anomaly {
         render_anomaly(
             frame,
@@ -529,13 +543,13 @@ fn render_narrow(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let auto_reason = if area.height >= 12 {
-        state.auto_reason()
+    let notice = if area.height >= 12 {
+        state.active_notice()
     } else {
         None
     };
-    let notice = if auto_reason.is_none() && area.height >= 12 {
-        state.lens_notice.as_deref()
+    let auto_reason = if notice.is_none() && area.height >= 12 {
+        state.auto_reason()
     } else {
         None
     };
@@ -546,7 +560,7 @@ fn render_narrow(
     // open on a short terminal (e.g. 45x20 Gaming/Auto) so Comparison never starves to 0 rows.
     let min_height_with_secondary = 14 + primary_status_h + sub_rows;
     let secondary_status_h = u16::from(
-        auto_reason.is_some()
+        (auto_reason.is_some() || notice.is_some())
             && area.height >= 18
             && !(show_inspector
                 && state.has_comparison_state()
@@ -3345,13 +3359,13 @@ fn render_lens_switcher(
     }
 
     let narrow = area.width < 70;
-    let auto_reason = if area.height >= 12 {
-        state.auto_reason()
+    let notice = if area.height >= 12 {
+        state.active_notice()
     } else {
         None
     };
-    let notice = if auto_reason.is_none() && area.height >= 12 {
-        state.lens_notice.as_deref()
+    let auto_reason = if notice.is_none() && area.height >= 12 {
+        state.auto_reason()
     } else {
         None
     };
@@ -3392,7 +3406,9 @@ fn render_lens_switcher(
     ];
 
     render_header(frame, hdr, state, snap, &eval, palette, narrow);
-    if let Some(reason) = &auto_reason {
+    if let Some(msg) = notice {
+        render_lens_notice(frame, auto_area, msg, palette);
+    } else if let Some(reason) = &auto_reason {
         render_auto_reason(frame, auto_area, reason, palette);
     }
     render_hairline(frame, r1, palette);
@@ -3821,6 +3837,27 @@ fn classify_poll_error_cause(text: &str) -> Option<&'static str> {
         .find_map(|&(needle, label)| contains_cause_token(&lower, needle).then_some(label))
 }
 
+fn find_sanitized_transport_prefix(s: &str) -> Option<(&'static str, &str)> {
+    const PREFIXES: [(&str, &str); 6] = [
+        ("unix:", "unix endpoint"),
+        ("tcp:", "tcp endpoint"),
+        ("ssh:", "ssh endpoint"),
+        ("paired:", "pair endpoint"),
+        ("pair:", "pair endpoint"),
+        ("pipe:", "local endpoint"),
+    ];
+    for (prefix, label) in PREFIXES {
+        if let Some(head) = s.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+            && let Some(rest) = s.get(prefix.len()..)
+            && !rest.starts_with("//")
+        {
+            return Some((label, rest.trim_start()));
+        }
+    }
+    None
+}
+
 fn sanitize_poll_error_for_display(raw: &str) -> String {
     // Pure static allowlist: zero bytes from `raw` are ever echoed into the UI.
     let cleaned: String = raw
@@ -3836,6 +3873,20 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
             .max(tail.rfind(". "))
             .and_then(|pos| tail.get(pos + 2..))
             .and_then(classify_poll_error_cause);
+        return match cause {
+            Some(c) => format!("{ep}: {c}"),
+            None => ep.to_owned(),
+        };
+    }
+    if let Some((ep, rest)) = find_sanitized_transport_prefix(&cleaned) {
+        let cause = rest
+            .rfind(": ")
+            .max(rest.rfind(". "))
+            .and_then(|pos| rest.get(pos + 2..))
+            .map_or_else(
+                || classify_poll_error_cause(rest),
+                classify_poll_error_cause,
+            );
         return match cause {
             Some(c) => format!("{ep}: {c}"),
             None => ep.to_owned(),
@@ -3861,9 +3912,33 @@ fn empty_state_parts(
         let summaries = state.peer_summaries();
         let active_summary = summaries.get(state.active_host_index());
         let label = active_summary.map_or("peer", |s| s.label.as_str());
+        let active_transport = state.peer_transport(state.active_host_index());
         let (_, status_str, status_color) = active_summary.map_or(
             ("○", String::from("connecting"), palette.text_secondary),
-            |s| peer_status_meta(&s.status, palette),
+            |s| match &s.status {
+                PeerStatus::Connecting => (
+                    "○",
+                    match active_transport {
+                        Some(t) => format!("{t} · connecting"),
+                        None => String::from("connecting"),
+                    },
+                    palette.text_secondary,
+                ),
+                PeerStatus::Reconnecting { .. } => (
+                    "●",
+                    match active_transport {
+                        Some(t) => format!("{t} · reconnecting"),
+                        None => String::from("reconnecting"),
+                    },
+                    palette.pressure,
+                ),
+                _ => peer_status_meta_with_transport(
+                    &s.status,
+                    active_transport,
+                    width >= 56,
+                    palette,
+                ),
+            },
         );
         let peer_idx = format!(
             " ({}/{})",
@@ -3932,6 +4007,13 @@ fn render_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
     let width = usize::from(area.width);
     let (header, recovery, footer) = empty_state_parts(state, width, palette);
     let mut body_lines = Vec::new();
+    if let Some(notice) = state.active_notice() {
+        body_lines.extend(
+            wrap_lines(" Notice: ", notice, width)
+                .into_iter()
+                .map(|line| Line::styled(line, palette.pressure)),
+        );
+    }
     if let Some(err) = &state.last_poll_error {
         let sanitized = sanitize_poll_error_for_display(err);
         for (message, color) in [
@@ -5382,6 +5464,7 @@ fn render_host_switcher(
                 host_switcher_row_line(
                     idx,
                     peer,
+                    state.peer_transport(idx),
                     active_idx,
                     state.host_picker_idx,
                     width,
@@ -5404,6 +5487,7 @@ fn render_host_switcher(
 fn host_switcher_row_line(
     idx: usize,
     peer: &PeerSummary,
+    configured_transport: Option<&str>,
     active_idx: usize,
     picker_idx: usize,
     width: usize,
@@ -5417,7 +5501,8 @@ fn host_switcher_row_line(
     } else {
         palette.bg
     };
-    let (dot, transport_str, status_color) = peer_status_meta(&peer.status, palette);
+    let (dot, transport_str, status_color) =
+        peer_status_meta_with_transport(&peer.status, configured_transport, wide, palette);
     let health_str = if peer.frame_count == 0 {
         "--"
     } else {
@@ -5481,18 +5566,37 @@ fn host_switcher_row_line(
     }
 }
 
-fn peer_status_meta(status: &PeerStatus, palette: &ThemePalette) -> (&'static str, String, Color) {
+fn peer_status_meta_with_transport(
+    status: &PeerStatus,
+    configured_transport: Option<&str>,
+    wide: bool,
+    palette: &ThemePalette,
+) -> (&'static str, String, Color) {
     match status {
         PeerStatus::Local => ("●", String::from("local"), palette.healthy),
         PeerStatus::LocalFallback { reason } => {
             ("●", format!("local · {reason}"), palette.pressure)
         }
-        PeerStatus::Connecting => ("○", String::from("connecting"), palette.text_secondary),
+        PeerStatus::Connecting => {
+            let label = match configured_transport {
+                Some(t) if wide => format!("{t} connecting"),
+                Some(t) => format!("{t} · conn"),
+                None => String::from("connecting"),
+            };
+            ("○", label, palette.text_secondary)
+        }
         PeerStatus::Connected { rtt_ms, transport } => {
             let desc = rtt_ms.map_or_else(|| transport.clone(), |ms| format!("{transport} {ms}ms"));
             ("●", desc, palette.healthy)
         }
-        PeerStatus::Reconnecting { .. } => ("●", String::from("reconnecting"), palette.pressure),
+        PeerStatus::Reconnecting { .. } => {
+            let label = match configured_transport {
+                Some(t) if wide => format!("{t} retrying"),
+                Some(t) => format!("{t} · retry"),
+                None => String::from("reconnecting"),
+            };
+            ("●", label, palette.pressure)
+        }
     }
 }
 

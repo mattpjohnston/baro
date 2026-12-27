@@ -45,6 +45,8 @@ pub enum GuiAction {
     ToggleShowAllIdle,
     OpenSettings,
     OpenPreferences,
+    OpenManageLenses,
+    OpenManageHosts,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -187,6 +189,17 @@ pub fn build_palette_commands(
         ),
         ("Lens", "Preview lenses", "V", GuiAction::PreviewLenses),
         ("Lens", "Undo lens selection", "U", GuiAction::UndoLens),
+        (
+            "Lens",
+            "Manage lenses",
+            if cfg!(target_os = "macos") {
+                "Cmd+Shift+M"
+            } else {
+                "Ctrl+Shift+M"
+            },
+            GuiAction::OpenManageLenses,
+        ),
+        ("Host", "Manage hosts", "", GuiAction::OpenManageHosts),
         ("Help", "Getting started", "?", GuiAction::Guide),
         ("Help", "About Baro", "", GuiAction::About),
     ] {

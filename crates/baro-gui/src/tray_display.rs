@@ -48,16 +48,17 @@ pub(super) fn schedule_release(runtime: &Rc<RefCell<AppRuntime>>, cx: &App) {
 
 pub(super) async fn prepare(
     runtime: &Rc<RefCell<AppRuntime>>,
-    event: TrayEvent,
+    event: &TrayEvent,
     cx: &mut AsyncApp,
 ) -> bool {
     if matches!(
         event,
-        TrayEvent::MenuAction(
-            TrayMenuCommand::Quit
-                | TrayMenuCommand::SelectHost(_)
-                | TrayMenuCommand::SetReadoutMode(_)
-        )
+        TrayEvent::SelectHost(_)
+            | TrayEvent::MenuAction(
+                TrayMenuCommand::Quit
+                    | TrayMenuCommand::SelectHost(_)
+                    | TrayMenuCommand::SetReadoutMode(_)
+            )
     ) {
         return true;
     }

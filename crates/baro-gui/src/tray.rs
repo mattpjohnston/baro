@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use baro_core::hosts::PeerStatus;
+use baro_core::hosts::{PeerOrigin, PeerStatus};
 use baro_core::theme::Rgb;
 use baro_core::types::HealthState;
 
@@ -14,7 +14,14 @@ use crate::theme::SystemAppearance;
 pub use crate::tray_sys::NativeTrayHandle;
 
 const HOST_MENU_ID_BASE: u32 = 100;
+const HOST_MENU_ID_MAX: u32 = 0x3FFF_FFFF;
 const MAX_HOST_MENU_ITEMS: usize = 128;
+
+/// Returns `true` when `id` lies within the monotonic host menu item ID range.
+#[must_use]
+pub const fn is_host_menu_id(id: u32) -> bool {
+    id >= HOST_MENU_ID_BASE && id <= HOST_MENU_ID_MAX
+}
 
 /// Overall health summary surfaced by the native menu bar / system tray indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -178,6 +185,7 @@ pub enum TrayMenuItem {
 pub struct TrayPeerItem {
     pub host_idx: usize,
     pub label: String,
+    pub origin: PeerOrigin,
     pub health: HealthState,
     pub status: PeerStatus,
     pub is_active: bool,
@@ -215,6 +223,7 @@ pub fn build_tray_snapshot(state: &GuiState, hud_active: bool) -> TraySnapshot {
         .map(|peer| TrayPeerItem {
             host_idx: peer.host_idx,
             label: String::from(peer.label.as_str()),
+            origin: peer.origin.clone(),
             health: peer.health,
             status: peer.status.clone(),
             is_active: peer.host_idx == active_idx,
@@ -254,9 +263,10 @@ fn peer_menu_status_suffix(status: &PeerStatus, health: HealthState) -> &'static
     }
 }
 
-/// Builds the cross-platform tray context menu items for `snapshot`.
-#[must_use]
-pub fn build_tray_menu(snapshot: &TraySnapshot) -> Vec<TrayMenuItem> {
+fn build_tray_menu_with_ids(
+    snapshot: &TraySnapshot,
+    mut host_id: impl FnMut(&TrayPeerItem) -> Option<u32>,
+) -> Vec<TrayMenuItem> {
     let mut items = Vec::with_capacity(snapshot.peers.len() + 10);
     items.push(TrayMenuItem::Action {
         id: command_to_id(TrayMenuCommand::OpenMainWindow),
@@ -281,7 +291,9 @@ pub fn build_tray_menu(snapshot: &TraySnapshot) -> Vec<TrayMenuItem> {
     if !snapshot.peers.is_empty() {
         items.push(TrayMenuItem::Separator);
         for peer in snapshot.peers.iter().take(MAX_HOST_MENU_ITEMS) {
-            let id = command_to_id(TrayMenuCommand::SelectHost(peer.host_idx));
+            let Some(id) = host_id(peer) else {
+                continue;
+            };
             if id == 0 {
                 continue;
             }
@@ -316,11 +328,125 @@ pub fn build_tray_menu(snapshot: &TraySnapshot) -> Vec<TrayMenuItem> {
     items
 }
 
+/// Builds the cross-platform tray context menu items for `snapshot` using static positional host IDs.
+#[must_use]
+pub fn build_tray_menu(snapshot: &TraySnapshot) -> Vec<TrayMenuItem> {
+    build_tray_menu_with_ids(snapshot, |peer| {
+        let id = command_to_id(TrayMenuCommand::SelectHost(peer.host_idx));
+        (id != 0).then_some(id)
+    })
+}
+
 /// Event emitted by an OS tray backend onto the GPUI UI thread queue.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrayEvent {
     ToggleQuickGlance(Option<TrayAnchorPoint>),
     MenuAction(TrayMenuCommand),
+    /// Host selection resolved directly against a stable [`PeerOrigin`] menu ID.
+    SelectHost(PeerOrigin),
+}
+
+/// Stateful tray menu ID registry assigning monotonic, never-reused `u32` IDs per [`PeerOrigin`].
+///
+/// Existing [`PeerOrigin`] entries retain their assigned menu ID across reorders, newly appearing
+/// origins receive strictly increasing fresh IDs, and removed origins have their IDs permanently
+/// retired so stale menu clicks return `None` instead of retargeting another peer.
+#[derive(Debug, Clone)]
+pub struct TrayMenuRegistry {
+    next_host_id: u32,
+    active_by_origin: HashMap<PeerOrigin, u32>,
+    active_by_id: HashMap<u32, PeerOrigin>,
+}
+
+impl Default for TrayMenuRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrayMenuRegistry {
+    /// Creates an empty [`TrayMenuRegistry`] starting host IDs at [`HOST_MENU_ID_BASE`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_host_id: HOST_MENU_ID_BASE,
+            active_by_origin: HashMap::new(),
+            active_by_id: HashMap::new(),
+        }
+    }
+
+    /// Synchronizes active host menu IDs with `snapshot`:
+    /// - Existing origins keep their previously assigned ID (even when reordered).
+    /// - Newly appearing origins receive the next monotonic ID.
+    /// - Removed origins are retired permanently and never reassigned.
+    pub fn sync(&mut self, snapshot: &TraySnapshot) {
+        let current_origins: HashSet<&PeerOrigin> = snapshot
+            .peers
+            .iter()
+            .take(MAX_HOST_MENU_ITEMS)
+            .map(|peer| &peer.origin)
+            .collect();
+
+        let retired_ids: Vec<u32> = self
+            .active_by_origin
+            .iter()
+            .filter_map(|(origin, &id)| (!current_origins.contains(origin)).then_some(id))
+            .collect();
+        for id in retired_ids {
+            if let Some(origin) = self.active_by_id.remove(&id) {
+                self.active_by_origin.remove(&origin);
+            }
+        }
+
+        for peer in snapshot.peers.iter().take(MAX_HOST_MENU_ITEMS) {
+            if self.active_by_origin.contains_key(&peer.origin) {
+                continue;
+            }
+            if self.next_host_id > HOST_MENU_ID_MAX {
+                break;
+            }
+            let id = self.next_host_id;
+            self.next_host_id = self.next_host_id.saturating_add(1);
+            self.active_by_origin.insert(peer.origin.clone(), id);
+            self.active_by_id.insert(id, peer.origin.clone());
+        }
+    }
+
+    /// Synchronizes with `snapshot` and builds menu items carrying stable monotonic host IDs.
+    #[must_use]
+    pub fn build_menu(&mut self, snapshot: &TraySnapshot) -> Vec<TrayMenuItem> {
+        self.sync(snapshot);
+        let mut emitted = HashSet::with_capacity(snapshot.peers.len());
+        build_tray_menu_with_ids(snapshot, |peer| {
+            let id = self.active_by_origin.get(&peer.origin).copied()?;
+            emitted.insert(id).then_some(id)
+        })
+    }
+
+    /// Returns the currently active menu ID assigned to `origin`, if present.
+    #[must_use]
+    pub fn host_id_for(&self, origin: &PeerOrigin) -> Option<u32> {
+        self.active_by_origin.get(origin).copied()
+    }
+
+    /// Resolves a clicked native menu item `id` into a [`TrayEvent`].
+    ///
+    /// Returns `None` for any retired or unknown host menu ID so stale clicks never retarget
+    /// newly added or reordered peers.
+    #[must_use]
+    pub fn resolve_event(&self, id: u32) -> Option<TrayEvent> {
+        if id >= HOST_MENU_ID_BASE {
+            return self
+                .active_by_id
+                .get(&id)
+                .cloned()
+                .map(TrayEvent::SelectHost);
+        }
+        match id_to_command(id)? {
+            TrayMenuCommand::SelectHost(_) => None,
+            other => Some(TrayEvent::MenuAction(other)),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -671,4 +797,129 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     write_png_chunk(&mut png, *b"IDAT", &zlib);
     write_png_chunk(&mut png, *b"IEND", &[]);
     png
+}
+
+#[cfg(test)]
+mod tests {
+    use baro_core::hosts::{PeerOrigin, PeerStatus};
+    use baro_core::types::{HealthState, HostId};
+
+    use super::{
+        TrayEvent, TrayHealthBadge, TrayMenuCommand, TrayMenuItem, TrayMenuRegistry, TrayPeerItem,
+        TrayReadoutMode, TraySnapshot, command_to_id, is_host_menu_id,
+    };
+
+    fn peer_item(host_idx: usize, label: &str, origin: PeerOrigin, active: bool) -> TrayPeerItem {
+        TrayPeerItem {
+            host_idx,
+            label: label.to_owned(),
+            origin,
+            health: HealthState::Healthy,
+            status: PeerStatus::Local,
+            is_active: active,
+        }
+    }
+
+    fn snap_with(peers: Vec<TrayPeerItem>) -> TraySnapshot {
+        TraySnapshot {
+            badge: TrayHealthBadge::Healthy,
+            readout_mode: TrayReadoutMode::Off,
+            menu_bar_title: String::new(),
+            tooltip: String::from("Baro"),
+            hud_active: false,
+            dark_panel: true,
+            peers,
+        }
+    }
+
+    #[test]
+    fn tray_menu_registry_preserves_ids_across_reorder_and_retires_removed_ids() {
+        let local = PeerOrigin::Local;
+        let alpha = PeerOrigin::Registry {
+            key: HostId::new("alpha").expect("alpha"),
+        };
+        let beta = PeerOrigin::Registry {
+            key: HostId::new("beta").expect("beta"),
+        };
+        let gamma = PeerOrigin::Registry {
+            key: HostId::new("gamma").expect("gamma"),
+        };
+
+        let mut registry = TrayMenuRegistry::new();
+
+        // 1. Add [local, alpha, beta] -> monotonic IDs starting at HOST_MENU_ID_BASE.
+        let s1 = snap_with(vec![
+            peer_item(0, "local", local.clone(), true),
+            peer_item(1, "alpha", alpha.clone(), false),
+            peer_item(2, "beta", beta.clone(), false),
+        ]);
+        let menu1 = registry.build_menu(&s1);
+        let local_id = registry.host_id_for(&local).expect("local id");
+        let alpha_id = registry.host_id_for(&alpha).expect("alpha id");
+        let beta_id = registry.host_id_for(&beta).expect("beta id");
+        assert!(is_host_menu_id(local_id));
+        assert!(local_id < alpha_id && alpha_id < beta_id);
+        assert!(menu1.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Action { id, label, .. } if *id == alpha_id && label.starts_with("alpha")
+        )));
+
+        // 2. Reorder to [local, beta, alpha]: existing origins retain exact same IDs.
+        let s2 = snap_with(vec![
+            peer_item(0, "local", local.clone(), false),
+            peer_item(1, "beta", beta.clone(), false),
+            peer_item(2, "alpha", alpha.clone(), true),
+        ]);
+        let _ = registry.build_menu(&s2);
+        assert_eq!(registry.host_id_for(&local), Some(local_id));
+        assert_eq!(registry.host_id_for(&alpha), Some(alpha_id));
+        assert_eq!(registry.host_id_for(&beta), Some(beta_id));
+        assert_eq!(
+            registry.resolve_event(alpha_id),
+            Some(TrayEvent::SelectHost(alpha.clone()))
+        );
+        assert_eq!(
+            registry.resolve_event(beta_id),
+            Some(TrayEvent::SelectHost(beta.clone()))
+        );
+
+        // 3. Remove `alpha` and add `gamma` in its slot: `alpha_id` is permanently retired and
+        //    `gamma` receives a strictly higher fresh ID; stale click on `alpha_id` returns `None`.
+        let s3 = snap_with(vec![
+            peer_item(0, "local", local.clone(), true),
+            peer_item(1, "gamma", gamma.clone(), false),
+            peer_item(2, "beta", beta.clone(), false),
+        ]);
+        let _ = registry.build_menu(&s3);
+        let gamma_id = registry.host_id_for(&gamma).expect("gamma id");
+        assert!(gamma_id > beta_id);
+        assert_eq!(registry.host_id_for(&alpha), None);
+        assert_eq!(registry.resolve_event(alpha_id), None);
+        assert_eq!(
+            registry.resolve_event(gamma_id),
+            Some(TrayEvent::SelectHost(gamma))
+        );
+
+        // 4. Even re-adding `alpha` assigns a fresh higher ID, never reusing `alpha_id`.
+        let s4 = snap_with(vec![
+            peer_item(0, "local", local, true),
+            peer_item(1, "alpha", alpha.clone(), false),
+            peer_item(2, "beta", beta, false),
+        ]);
+        let _ = registry.build_menu(&s4);
+        let alpha_readded_id = registry.host_id_for(&alpha).expect("readded alpha id");
+        assert!(alpha_readded_id > gamma_id);
+        assert_eq!(registry.resolve_event(alpha_id), None);
+        assert_eq!(
+            registry.resolve_event(alpha_readded_id),
+            Some(TrayEvent::SelectHost(alpha))
+        );
+
+        // Static non-host commands continue resolving cleanly.
+        assert_eq!(
+            registry.resolve_event(command_to_id(TrayMenuCommand::Quit)),
+            Some(TrayEvent::MenuAction(TrayMenuCommand::Quit))
+        );
+        assert_eq!(registry.resolve_event(0), None);
+    }
 }

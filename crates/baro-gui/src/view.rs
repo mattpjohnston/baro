@@ -5,14 +5,16 @@ mod management;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use baro_core::collector::Collector as _;
+use baro_core::hosts::HostRegistry;
 use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health};
 use baro_core::markers::MarkerKind;
 use baro_core::presentation::{history_span, network_rate, power_label, short_directory};
-use baro_core::profiles::Metric;
+use baro_core::profiles::{LensBook, Metric};
 use baro_core::report::baseline_label;
 use baro_core::sim::SimCollector;
 use baro_core::types::{
@@ -20,7 +22,7 @@ use baro_core::types::{
     format_rate, format_uptime,
 };
 use baro_core::workloads::{ProcessEntry, StabilizedWorkload};
-use barod::client::MultiHostManager;
+use barod::client::{LiveSessionConfig, MultiHostManager};
 use barod::preferences::ClientPreferencesTarget;
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, Context, Corners, Div, Edges, FocusHandle, Focusable,
@@ -466,10 +468,12 @@ impl WorkspaceFocusState {
         scroll: &ScrollHandle,
         cx: &mut Context<BaroGuiView>,
     ) -> PrefsFocusScroll {
+        let item_slot = u32::try_from(self.mounted_keys.len()).unwrap_or(u32::MAX);
         let (focus_key, focus_handle) = self.track_handle(key, tab_stop, cx);
         PrefsFocusScroll {
             focus_key,
             banner_state: 0,
+            item_slot,
             focus_handle,
             scroll: scroll.clone(),
             last_scrolled: Rc::clone(&self.last_rail_scroll),
@@ -487,6 +491,7 @@ impl WorkspaceFocusState {
         PrefsFocusScroll {
             focus_key,
             banner_state: 1,
+            item_slot: 0,
             focus_handle,
             scroll: scroll.clone(),
             last_scrolled: Rc::clone(&self.last_workspace_scroll),
@@ -572,6 +577,246 @@ struct InspectorLayout {
     overlay: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum BusyJobKind {
+    #[default]
+    Idle,
+    Load,
+    Mutate,
+    Probe,
+}
+
+#[cfg(test)]
+type ContentionHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+#[derive(Default, Clone)]
+pub(super) struct PrefsReadCoordinator {
+    io_lock: Arc<Mutex<()>>,
+    next_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    on_contended: ContentionHook,
+}
+
+impl std::fmt::Debug for PrefsReadCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefsReadCoordinator")
+            .field("next_gen", &self.next_gen.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl PrefsReadCoordinator {
+    /// Lock-free generation allocation safe to call from the UI thread without blocking on disk I/O.
+    pub(super) fn allocate_gen(&self) -> u64 {
+        self.next_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Serializes a background filesystem read together with generation assignment under `io_lock`.
+    ///
+    /// Acquires `io_lock`, allocates the generation, and then executes `read` while holding
+    /// `io_lock`: later serialized reads always receive a strictly larger generation, and a
+    /// lock-free UI barrier allocated while an older read is mid-I/O strictly exceeds that
+    /// in-flight read's generation.
+    pub(super) fn read_with<R>(&self, read: impl FnOnce() -> R) -> (u64, R) {
+        #[cfg(test)]
+        let _guard = match self.io_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Some(hook) = self
+                    .on_contended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    hook();
+                }
+                self.io_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        #[cfg(not(test))]
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_gen = self.allocate_gen();
+        let result = read();
+        (read_gen, result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_on_contended_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .on_contended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Allocates a post-write generation barrier on a background thread after any in-flight
+    /// serialized read finishes.
+    pub(super) fn allocate_barrier_on_bg(&self) -> u64 {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.allocate_gen()
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_io_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_lock_io_for_test(
+        &self,
+    ) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, ()>> {
+        self.io_lock.try_lock()
+    }
+
+    pub(super) fn read_all(
+        &self,
+    ) -> (
+        u64,
+        std::io::Result<LensBook>,
+        std::io::Result<HostRegistry>,
+    ) {
+        let (read_gen, (lenses, hosts)) = self.read_with(crate::manage::load_all);
+        (read_gen, lenses, hosts)
+    }
+
+    pub(super) fn read_hosts(&self) -> (u64, std::io::Result<HostRegistry>) {
+        self.read_with(|| {
+            barod::client::load_host_registry(&barod::client::default_hosts_registry_path())
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct FileGenTrack {
+    pub(super) applied_valid: u64,
+    pub(super) applied_err: u64,
+    pub(super) editor_valid: u64,
+    pub(super) editor_err: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct DeferredManagerReload<T> {
+    pub(super) valid: Option<(u64, T)>,
+    pub(super) error: Option<(u64, String)>,
+}
+
+impl<T> Default for DeferredManagerReload<T> {
+    fn default() -> Self {
+        Self {
+            valid: None,
+            error: None,
+        }
+    }
+}
+
+impl<T> DeferredManagerReload<T> {
+    pub(super) fn stash(&mut self, read_gen: u64, res: std::io::Result<T>) {
+        match res {
+            Ok(value) => {
+                if self
+                    .valid
+                    .as_ref()
+                    .is_none_or(|(prev, _)| *prev <= read_gen)
+                {
+                    self.valid = Some((read_gen, value));
+                }
+                if self
+                    .error
+                    .as_ref()
+                    .is_some_and(|(prev, _)| *prev <= read_gen)
+                {
+                    self.error = None;
+                }
+            }
+            Err(err) => {
+                if self
+                    .valid
+                    .as_ref()
+                    .is_none_or(|(v_gen, _)| *v_gen <= read_gen)
+                    && self
+                        .error
+                        .as_ref()
+                        .is_none_or(|(prev, _)| *prev <= read_gen)
+                {
+                    self.error = Some((read_gen, err.to_string()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn purge_older_than(&mut self, min_gen: u64) {
+        if self.valid.as_ref().is_some_and(|(prev, _)| *prev < min_gen) {
+            self.valid = None;
+        }
+        if self.error.as_ref().is_some_and(|(prev, _)| *prev < min_gen) {
+            self.error = None;
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExternalPrefsWatch {
+    live_session: Option<LiveSessionConfig>,
+    read_coordinator: PrefsReadCoordinator,
+    lenses_gen: FileGenTrack,
+    hosts_gen: FileGenTrack,
+    busy_job: BusyJobKind,
+    lens_save_in_flight: Option<u64>,
+    last_lenses: Option<LensBook>,
+    last_lenses_err: Option<String>,
+    pending_lenses: Option<LensBook>,
+    pending_lenses_prev_registry: Option<HostRegistry>,
+    pending_hosts_sync: Option<HostRegistry>,
+    last_hosts: Option<HostRegistry>,
+    last_hosts_err: Option<String>,
+    deferred_manager_lenses: DeferredManagerReload<LensBook>,
+    deferred_manager_hosts: DeferredManagerReload<HostRegistry>,
+    manage_scroll: ScrollHandle,
+}
+
+impl ExternalPrefsWatch {
+    fn new(lenses: LensBook) -> Self {
+        Self {
+            live_session: None,
+            read_coordinator: PrefsReadCoordinator::default(),
+            lenses_gen: FileGenTrack::default(),
+            hosts_gen: FileGenTrack::default(),
+            busy_job: BusyJobKind::Idle,
+            lens_save_in_flight: None,
+            last_lenses: Some(lenses),
+            last_lenses_err: None,
+            pending_lenses: None,
+            pending_lenses_prev_registry: None,
+            pending_hosts_sync: None,
+            last_hosts: Some(HostRegistry::default()),
+            last_hosts_err: None,
+            deferred_manager_lenses: DeferredManagerReload::default(),
+            deferred_manager_hosts: DeferredManagerReload::default(),
+            manage_scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn allocate_read_gen(&self) -> u64 {
+        self.read_coordinator.allocate_gen()
+    }
+}
+
 pub struct BaroGuiView {
     pub state: GuiState,
     /// Daemon settings dialog; locked to its target when opened until closed.
@@ -581,6 +826,7 @@ pub struct BaroGuiView {
     source: TelemetrySource,
     prefs_ui: PrefsUi,
     manager: crate::manage::ManageEditor,
+    prefs_watch: ExternalPrefsWatch,
     last_preferences_check: Instant,
     refreshing_lenses: bool,
     os_appearance: SystemAppearance,
@@ -594,7 +840,7 @@ pub struct BaroGuiView {
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     rail_scroll: ScrollHandle,
     host_picker_scroll: ScrollHandle,
-    workspace_scrolls: HashMap<usize, ScrollHandle>,
+    workspace_scrolls: HashMap<String, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
     report_status_epoch: u64,
@@ -686,6 +932,7 @@ impl BaroGuiView {
         let init_display = crate::overlay_sys::display_preferences(
             crate::overlay_sys::DisplayPreferences::default(),
         );
+        let initial_lenses = state.lenses.clone();
         let mut view = Self {
             state,
             settings: SettingsEditor::default(),
@@ -693,7 +940,8 @@ impl BaroGuiView {
             settings_backend: init_backend,
             source,
             prefs_ui: PrefsUi::default(),
-            manager: crate::manage::ManageEditor::default(),
+            manager: crate::manage::ManageEditor::with_lenses(initial_lenses.clone()),
+            prefs_watch: ExternalPrefsWatch::new(initial_lenses),
             last_preferences_check: Instant::now(),
             refreshing_lenses: false,
             os_appearance: init_os_appearance,
@@ -751,7 +999,7 @@ impl BaroGuiView {
             loop {
                 cx.background_executor().timer(next_delay).await;
                 let next = this.update(cx, |view, cx| {
-                    view.refresh_lenses(cx);
+                    view.refresh_external_preferences(cx);
                     view.refresh_client_preferences(cx);
                     if view.poll_sources() {
                         cx.notify();
@@ -814,6 +1062,35 @@ impl BaroGuiView {
         // AppKit must make the window key after GPUI installs its accessibility adapter.
         #[cfg(target_os = "macos")]
         window.activate_window();
+    }
+
+    /// Attaches launch-time live session targeting config and initial `hosts.json` so external
+    /// registry edits reconcile live peers without relaunching.
+    pub fn set_live_session(&mut self, session: LiveSessionConfig, initial_hosts: HostRegistry) {
+        if self.is_offline_report_mode() {
+            return;
+        }
+        self.prefs_watch.live_session = Some(session);
+        self.prefs_watch.last_hosts = Some(initial_hosts.clone());
+        self.prefs_watch.last_hosts_err = None;
+        self.state.set_host_registry(initial_hosts.clone());
+        self.manager.hosts = initial_hosts;
+    }
+
+    /// Read-only view of the Manage lenses/hosts modal state.
+    #[must_use]
+    pub const fn manager(&self) -> &crate::manage::ManageEditor {
+        &self.manager
+    }
+
+    /// Mutable access to the Manage lenses/hosts modal state for deterministic integration tests.
+    pub const fn manager_mut(&mut self) -> &mut crate::manage::ManageEditor {
+        &mut self.manager
+    }
+
+    /// Drains pending live peer updates immediately into workspace state.
+    pub fn poll_live_sources_now(&mut self) -> bool {
+        self.poll_sources()
     }
 
     /// Configures whether closing the main window leaves `BaroGuiView` active in the OS tray.
@@ -1547,6 +1824,14 @@ impl BaroGuiView {
                 self.open_preferences(cx);
                 cx.notify();
             }
+            GuiAction::OpenManageLenses => {
+                self.open_manager_tab(crate::manage::ManageTab::Lenses, cx);
+                cx.notify();
+            }
+            GuiAction::OpenManageHosts => {
+                self.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
+                cx.notify();
+            }
             GuiAction::OpenReportPreview => {
                 self.open_report_modal();
                 cx.notify();
@@ -1584,6 +1869,7 @@ impl BaroGuiView {
         }
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
         self.state.open_report_preview();
         self.report_scroll = ScrollHandle::new();
         self.report_status_epoch = self.report_status_epoch.wrapping_add(1);
@@ -1689,6 +1975,7 @@ impl BaroGuiView {
         let mut changed = false;
         match &mut self.source {
             TelemetrySource::LiveMulti(manager) => {
+                let _ = manager.retry_dead_workers();
                 changed = self.state.apply_peer_updates(manager.drain_updates());
             }
             TelemetrySource::DemoMulti {
@@ -1952,16 +2239,9 @@ impl BaroGuiView {
             WorkspaceKeyOutcome::StepScrub(delta) => self.state.step_scrub(delta),
             WorkspaceKeyOutcome::MoveWorkload(delta) => self.state.move_workload_selection(delta),
             WorkspaceKeyOutcome::ToggleInspector => self.state.toggle_inspector(),
-            WorkspaceKeyOutcome::CycleHost => self.state.cycle_host(),
-            WorkspaceKeyOutcome::Escape => {
-                if self.state.inspector_open {
-                    self.state.apply_action(GuiAction::CloseInspector);
-                } else if self.state.is_scrubbed() {
-                    self.state.return_to_live();
-                } else {
-                    return;
-                }
-            }
+            WorkspaceKeyOutcome::CycleHost => self.cycle_host_flushing_deferred(),
+            WorkspaceKeyOutcome::Escape if !self.handle_workspace_escape() => return,
+            WorkspaceKeyOutcome::Escape => {}
         }
         cx.notify();
     }
@@ -1987,6 +2267,18 @@ impl BaroGuiView {
         self.dispatch_gui_action(action, window, cx);
     }
 
+    fn handle_workspace_escape(&mut self) -> bool {
+        if self.state.inspector_open {
+            self.state.apply_action(GuiAction::CloseInspector);
+            true
+        } else if self.state.is_scrubbed() {
+            self.state.return_to_live();
+            true
+        } else {
+            self.state.host_notice.take().is_some() || self.state.lens_notice.take().is_some()
+        }
+    }
+
     fn handle_palette_key(
         &mut self,
         event: &KeyDownEvent,
@@ -2006,21 +2298,15 @@ impl BaroGuiView {
                 self.palette_scroll
                     .scroll_to_item(self.state.palette_selected);
             }
-            "enter" if !event.is_held => {
-                let filtered = self.state.filtered_palette_commands();
-                let selected = filtered
-                    .get(
-                        self.state
-                            .palette_selected
-                            .min(filtered.len().saturating_sub(1)),
-                    )
-                    .map(|entry| entry.action);
-                if let Some(action) = selected {
+            "enter" if !event.is_held => match self.state.resolve_selected_palette_action() {
+                crate::state::PaletteEnterOutcome::Execute(action) => {
                     self.execute_palette_action(action, window, cx);
-                } else {
+                }
+                crate::state::PaletteEnterOutcome::CloseEmpty => {
                     self.close_palette_view();
                 }
-            }
+                crate::state::PaletteEnterOutcome::RemovedHostBlocked => {}
+            },
             "backspace" => {
                 let mut next = self.state.palette_query.clone();
                 let _ = next.pop();
@@ -2136,13 +2422,15 @@ impl BaroGuiView {
 }
 
 impl BaroGuiView {
-    /// Active host's workspace scroll handle, preserved across refreshes and host switches.
+    /// Active host's workspace scroll handle, preserved by stable [`PeerOrigin`] across
+    /// refreshes, peer reorderings, and host switches.
     #[must_use]
     pub fn active_workspace_scroll_handle(&mut self) -> ScrollHandle {
-        self.workspace_scrolls
-            .entry(self.state.active_host_index())
-            .or_default()
-            .clone()
+        let key = self.state.active_peer_origin().map_or_else(
+            || String::from("local"),
+            baro_core::hosts::PeerOrigin::preference_key,
+        );
+        self.workspace_scrolls.entry(key).or_default().clone()
     }
 
     fn render_workspace_shell(
@@ -2155,6 +2443,11 @@ impl BaroGuiView {
             return self.render_offline_shell(pal, window, cx);
         }
         let peers = self.state.peer_summaries();
+        self.workspace_scrolls.retain(|key, _| {
+            peers
+                .iter()
+                .any(|peer| peer.origin.preference_key() == *key)
+        });
         let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
         let available = viewport_w - MONITOR_WIDTH_PX * self.text_scale(cx);
@@ -3056,7 +3349,8 @@ impl BaroGuiView {
     }
 
     fn toolbar_title_subtitle(&self, view: &ActiveGuiView<'_>) -> String {
-        let status = format_peer_status(view.peer_status);
+        let status =
+            format_peer_status_with_transport(view.peer_status, self.state.active_peer_transport());
         let latest_ts = self.state.history().latest().map(|s| s.timestamp_ms);
         let gap_suffix = latest_ts
             .and_then(|ts| {
@@ -3171,7 +3465,7 @@ impl BaroGuiView {
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let focus_scroll = focus.rail_focus_scroll(
-                SharedString::from(format!("rail-lens-{idx}")),
+                SharedString::from(format!("rail-lens-{}", label.to_lowercase())),
                 tab_stop,
                 &self.rail_scroll,
                 cx,
@@ -3186,33 +3480,71 @@ impl BaroGuiView {
                 cx,
             ));
         }
-        let preview_focus_scroll =
-            focus.rail_focus_scroll("rail-preview", tab_stop, &self.rail_scroll, cx);
-        let preview_track = preview_focus_scroll.focus_handle.clone();
-        lens_col.child(
-            div()
-                .relative()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .id("rail-preview")
-                .role(gpui::Role::Button)
-                .aria_label("Preview lenses")
-                .track_focus(&preview_track)
-                .tab_index(0)
-                .tab_stop(tab_stop)
-                .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
-                .debug_selector(|| String::from("rail-preview"))
-                .cursor_pointer()
-                .text_color(pal.accent_text)
-                .on_click(cx.listener(|this, _, _, cx| {
+        lens_col
+            .child(self.render_rail_action_button(
+                (
+                    "rail-preview",
+                    "Preview lenses",
+                    "Preview lenses…",
+                    pal.accent_text,
+                ),
+                tab_stop,
+                pal,
+                focus,
+                cx.listener(|this, _, _, cx| {
                     this.state.apply_action(GuiAction::PreviewLenses);
                     cx.notify();
-                }))
-                .child(scroll_into_view_probe(preview_focus_scroll))
-                .child("Preview lenses…"),
-        )
+                }),
+                cx,
+            ))
+            .child(self.render_rail_action_button(
+                (
+                    "rail-manage-lenses",
+                    "Manage lenses",
+                    "Manage lenses…",
+                    pal.text_secondary,
+                ),
+                tab_stop,
+                pal,
+                focus,
+                cx.listener(|this, _, _, cx| {
+                    this.open_manager_tab(crate::manage::ManageTab::Lenses, cx);
+                }),
+                cx,
+            ))
+    }
+
+    fn render_rail_action_button(
+        &self,
+        spec: (&'static str, &'static str, &'static str, Hsla),
+        tab_stop: bool,
+        pal: &GuiPalette,
+        focus: &mut WorkspaceFocusState,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (id, aria_label, label, text_color) = spec;
+        let focus_scroll = focus.rail_focus_scroll(id, tab_stop, &self.rail_scroll, cx);
+        let track = focus_scroll.focus_handle.clone();
+        div()
+            .relative()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(aria_label)
+            .track_focus(&track)
+            .tab_index(0)
+            .tab_stop(tab_stop)
+            .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
+            .debug_selector(move || String::from(id))
+            .cursor_pointer()
+            .text_color(text_color)
+            .on_click(on_click)
+            .child(scroll_into_view_probe(focus_scroll))
+            .child(label)
     }
 
     fn render_rail_footer(retained_span: &str, pal: &GuiPalette) -> Div {
@@ -3237,24 +3569,20 @@ impl BaroGuiView {
             )
     }
 
-    fn render_left_rail(
+    fn render_host_list(
         &self,
-        view: &ActiveGuiView<'_>,
         peers: &[GuiPeerSummary],
         pal: &GuiPalette,
-        style: UiFrameStyle,
+        chrome: PlatformChrome,
         focus: &mut WorkspaceFocusState,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_idx = self.state.active_host_index();
-        let retained_span = history_span(self.state.history());
         let tab_stop = !self.modal_open();
-        let short_viewport = style.is_short_viewport();
-
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
             let focus_scroll = focus.rail_focus_scroll(
-                SharedString::from(format!("rail-host-{}", peer.host_idx)),
+                SharedString::from(format!("rail-host-{}", peer.origin.preference_key())),
                 tab_stop,
                 &self.rail_scroll,
                 cx,
@@ -3264,11 +3592,39 @@ impl BaroGuiView {
                 peer.host_idx == active_idx,
                 focus_scroll,
                 pal,
-                style.chrome,
+                chrome,
                 cx,
             ));
         }
+        host_col.child(self.render_rail_action_button(
+            (
+                "rail-manage-hosts",
+                "Manage hosts",
+                "Manage hosts…",
+                pal.text_secondary,
+            ),
+            tab_stop,
+            pal,
+            focus,
+            cx.listener(|this, _, _, cx| {
+                this.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
+            }),
+            cx,
+        ))
+    }
 
+    fn render_left_rail(
+        &self,
+        view: &ActiveGuiView<'_>,
+        peers: &[GuiPeerSummary],
+        pal: &GuiPalette,
+        style: UiFrameStyle,
+        focus: &mut WorkspaceFocusState,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let retained_span = history_span(self.state.history());
+        let short_viewport = style.is_short_viewport();
+        let host_col = self.render_host_list(peers, pal, style.chrome, focus, cx);
         let lens_col = self.render_lens_list(view, pal, style.chrome, focus, cx);
         div()
             .debug_selector(|| String::from("baro-left-rail"))
@@ -3354,7 +3710,7 @@ impl BaroGuiView {
         } else {
             peer.power_label.as_str()
         };
-        let status_label = format_peer_status(&peer.status);
+        let status_label = format_peer_status_with_transport(&peer.status, peer.primary_transport);
         let row_bg = if is_active {
             pal.bg_hover
         } else {
@@ -3363,7 +3719,10 @@ impl BaroGuiView {
         let track = focus_scroll.focus_handle.clone();
 
         div()
-            .id(SharedString::from(format!("rail-host-{host_idx}")))
+            .id(SharedString::from(format!(
+                "rail-host-{}",
+                peer.origin.preference_key()
+            )))
             .debug_selector(move || format!("baro-rail-host-{host_idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(peer.label.as_str().to_owned())
@@ -3384,9 +3743,12 @@ impl BaroGuiView {
             .flex()
             .flex_row()
             .items_center()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.select_host(host_idx);
-                cx.notify();
+            .on_click(cx.listener({
+                let origin = peer.origin.clone();
+                move |this, _, _, cx| {
+                    let _ = this.select_host_by_origin_flushing_deferred(&origin);
+                    cx.notify();
+                }
             }))
             .child(scroll_into_view_probe(focus_scroll))
             .when(chrome.fluent_active_indicator && is_active, |el| {
@@ -3421,33 +3783,39 @@ impl BaroGuiView {
                                     .child(peer.label.as_str().to_string()),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .text_xs()
-                                    .text_color(pal.text_muted)
-                                    .truncate()
-                                    .child(status_label),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT)
-                                    .font_features(tabular_features())
-                                    .text_xs()
-                                    .text_color(pal.text_secondary)
-                                    .child(watts_label.to_owned()),
-                            ),
-                    ),
+                    .child(Self::render_rail_host_meta_row(
+                        status_label,
+                        watts_label,
+                        pal,
+                    )),
+            )
+    }
+
+    fn render_rail_host_meta_row(status_label: String, watts_label: &str, pal: &GuiPalette) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .truncate()
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT)
+                    .font_features(tabular_features())
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(watts_label.to_owned()),
             )
     }
 
@@ -3472,7 +3840,10 @@ impl BaroGuiView {
         let track = focus_scroll.focus_handle.clone();
 
         div()
-            .id(SharedString::from(format!("rail-lens-{idx}")))
+            .id(SharedString::from(format!(
+                "rail-lens-{}",
+                label.to_lowercase()
+            )))
             .debug_selector(move || format!("baro-rail-lens-{idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(label.to_string())
@@ -3635,18 +4006,7 @@ impl BaroGuiView {
                 ))
                 .child(self.render_workloads_section(view, ev, &mut ws, pal, style, cx));
         } else if !expired {
-            col = col.child(
-                div()
-                    .px(pad_x)
-                    .py_6()
-                    .text_sm()
-                    .text_color(pal.text_secondary)
-                    .child(format!(
-                        "Waiting for telemetry from {} ({})...",
-                        view.host_label,
-                        format_peer_status(view.peer_status)
-                    )),
-            );
+            col = col.child(self.render_waiting_placeholder(view, pal, pad_x));
         }
 
         div()
@@ -3722,6 +4082,25 @@ impl BaroGuiView {
                         .child(lens_desc),
                 )
         }
+    }
+
+    fn render_waiting_placeholder(
+        &self,
+        view: &ActiveGuiView<'_>,
+        pal: &GuiPalette,
+        pad_x: Pixels,
+    ) -> Div {
+        let status =
+            format_peer_status_with_transport(view.peer_status, self.state.active_peer_transport());
+        div()
+            .px(pad_x)
+            .py_6()
+            .text_sm()
+            .text_color(pal.text_secondary)
+            .child(format!(
+                "Waiting for telemetry from {} ({status})...",
+                view.host_label
+            ))
     }
 
     fn render_host_header(
@@ -6105,6 +6484,7 @@ pub(crate) fn toolbar_btn(
 struct PrefsFocusScrollKey {
     focus_key: u64,
     banner_state: u8,
+    item_slot: u32,
     viewport_h_tenths: i32,
     max_scroll_tenths: i32,
     rem_tenths: i32,
@@ -6113,6 +6493,7 @@ struct PrefsFocusScrollKey {
 struct PrefsFocusScroll {
     focus_key: u64,
     banner_state: u8,
+    item_slot: u32,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     last_scrolled: Rc<Cell<Option<PrefsFocusScrollKey>>>,
@@ -6137,6 +6518,7 @@ struct PrefsActionSpec {
 fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
     let focus_key = target.focus_key;
     let banner_state = target.banner_state;
+    let item_slot = target.item_slot;
     canvas(
         move |bounds, window, cx| {
             if !target.focus_handle.is_focused(window) || !window.last_input_was_keyboard() {
@@ -6150,6 +6532,7 @@ fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
             let cache_key = PrefsFocusScrollKey {
                 focus_key,
                 banner_state,
+                item_slot,
                 viewport_h_tenths: ((viewport.size.height / px(1.0)) * 10.0).round() as i32,
                 max_scroll_tenths: (max_scroll_y * 10.0).round() as i32,
                 rem_tenths: ((window.rem_size() / px(1.0)) * 10.0).round() as i32,
@@ -6297,7 +6680,10 @@ pub(crate) fn tabular_features() -> FontFeatures {
     FontFeatures(Arc::new(vec![(String::from("tnum"), 1)]))
 }
 
-fn format_peer_status(status: &baro_core::hosts::PeerStatus) -> String {
+fn format_peer_status_with_transport(
+    status: &baro_core::hosts::PeerStatus,
+    configured_transport: Option<&str>,
+) -> String {
     match status {
         baro_core::hosts::PeerStatus::Local => String::from("local"),
         baro_core::hosts::PeerStatus::LocalFallback { reason } => format!("local · {reason}"),
@@ -6305,8 +6691,14 @@ fn format_peer_status(status: &baro_core::hosts::PeerStatus) -> String {
             Some(ms) => format!("{transport} {ms}ms"),
             None => transport.clone(),
         },
-        baro_core::hosts::PeerStatus::Connecting => String::from("connecting"),
-        baro_core::hosts::PeerStatus::Reconnecting { .. } => String::from("reconnecting"),
+        baro_core::hosts::PeerStatus::Connecting => match configured_transport {
+            Some(transport) => format!("{transport} · connecting"),
+            None => String::from("connecting"),
+        },
+        baro_core::hosts::PeerStatus::Reconnecting { .. } => match configured_transport {
+            Some(transport) => format!("{transport} · reconnecting"),
+            None => String::from("reconnecting"),
+        },
     }
 }
 
@@ -6789,6 +7181,8 @@ impl BaroGuiView {
         if self.is_offline_report_mode() || self.manager.open || self.settings.open {
             return;
         }
+        self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
         let backend = self.backend_for_active_host();
         self.open_settings_with_backend(backend, cx);
     }
@@ -6813,6 +7207,7 @@ impl BaroGuiView {
         self.close_report_modal();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
         let is_remote = backend.is_remote();
         let is_unsupported = backend.is_unsupported();
         let label = backend.label();
@@ -7886,6 +8281,7 @@ impl BaroGuiView {
         }
         self.close_report_modal();
         self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();
         if let Some(target) = self.prefs_ui.target.clone()
             && !self.preferences_io_in_flight()
@@ -8565,6 +8961,7 @@ impl BaroGuiView {
         PrefsFocusScroll {
             focus_key,
             banner_state: self.prefs_ui.banner_state(),
+            item_slot: 0,
             focus_handle,
             scroll: self.prefs_ui.scroll.clone(),
             last_scrolled: Rc::clone(&self.prefs_ui.last_scrolled_focus),

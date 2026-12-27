@@ -224,6 +224,23 @@ impl Endpoint {
         }
     }
 
+    /// Returns the short, safe transport name without hostnames, socket paths, usernames, or query parameters.
+    #[must_use]
+    pub const fn transport_name(&self) -> &'static str {
+        match self {
+            Self::Unix(_) => "unix",
+            Self::Tcp { .. } => "tcp",
+            Self::Pair { .. } => "pair",
+            Self::Ssh { .. } => "ssh",
+        }
+    }
+
+    /// Returns the transport name of the primary (first) configured endpoint, if any.
+    #[must_use]
+    pub fn primary_transport(endpoints: &[Self]) -> Option<&'static str> {
+        endpoints.first().map(Self::transport_name)
+    }
+
     /// Canonical transport preference rank (`unix://` -> `tailnet/LAN` -> `pair://` -> `tcp://` -> `ssh://`).
     #[must_use]
     pub fn route_priority(&self) -> u8 {
@@ -433,8 +450,8 @@ fn parse_pair(rest: &str) -> Result<Endpoint, EndpointParseError> {
                 }
                 "addr" => {
                     let parsed: SocketAddr = val.parse().map_err(|_| {
-                        EndpointParseError::InvalidTarget(format!(
-                            "invalid direct socket address `{val}` on pair:// endpoint"
+                        EndpointParseError::InvalidTarget(String::from(
+                            "invalid direct socket address on pair:// endpoint (expected ip:port)",
                         ))
                     })?;
                     if parsed.port() == 0 {
@@ -484,8 +501,8 @@ fn validate_pair_components(
     }
     for addr in direct_addrs {
         let parsed: SocketAddr = addr.parse().map_err(|_| {
-            EndpointParseError::InvalidTarget(format!(
-                "invalid direct socket address `{addr}` on pair:// endpoint"
+            EndpointParseError::InvalidTarget(String::from(
+                "invalid direct socket address on pair:// endpoint (expected ip:port)",
             ))
         })?;
         if parsed.port() == 0 {
@@ -674,13 +691,326 @@ impl HostEntry {
     }
 }
 
+/// Stable origin distinguishing slot 0 (`local`), saved `hosts.json` entries, explicit
+/// CLI aliases (`--peer name=uri`), and ad-hoc derived CLI URIs (`--peer uri` / `-S uri`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PeerOrigin {
+    /// Local host (always slot 0).
+    Local,
+    /// Saved host entry in `hosts.json`, keyed by its registry label.
+    Registry { key: HostId },
+    /// Explicit CLI alias (`--peer alias=uri1,uri2`).
+    CliAlias { label: HostId },
+    /// Ad-hoc CLI URI (`--peer uri` or `-S uri`) whose display label is derived from its endpoints.
+    CliAdHoc { endpoints: Vec<Endpoint> },
+}
+
+/// Returns whether `raw` uses the `local` sentinel (any case) or a namespaced [`PeerOrigin`]
+/// preference prefix (`registry:`, `alias:`, `adhoc:`) and must therefore never be consulted or
+/// deleted as a legacy bare display-label fallback.
+#[must_use]
+pub fn is_reserved_preference_key(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("local")
+        || raw.starts_with("registry:")
+        || raw.starts_with("alias:")
+        || raw.starts_with("adhoc:")
+}
+
+/// Returns whether `key` is a canonical [`PeerOrigin::preference_key`] accepted in
+/// `LensConfig::peer_hosts`: `"local"`, `"registry:<host>"`, `"alias:<label>"`, or
+/// `"adhoc:<32-lowercase-hex>"`.
+#[must_use]
+pub fn is_valid_peer_host_key(key: &str) -> bool {
+    if key == "local" {
+        return true;
+    }
+    if let Some(rest) = key
+        .strip_prefix("registry:")
+        .or_else(|| key.strip_prefix("alias:"))
+    {
+        return rest.trim() == rest && HostId::new(rest).is_ok();
+    }
+    if let Some(hex) = key.strip_prefix("adhoc:") {
+        return hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    }
+    false
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut schedule = [0u32; 64];
+        for (slot, word) in schedule.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for idx in 16..64 {
+            let w15 = schedule.get(idx - 15).copied().unwrap_or(0);
+            let w2 = schedule.get(idx - 2).copied().unwrap_or(0);
+            let w16 = schedule.get(idx - 16).copied().unwrap_or(0);
+            let w7 = schedule.get(idx - 7).copied().unwrap_or(0);
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            if let Some(dst) = schedule.get_mut(idx) {
+                *dst = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+            }
+        }
+        let [
+            mut w0,
+            mut w1,
+            mut w2,
+            mut w3,
+            mut w4,
+            mut w5,
+            mut w6,
+            mut w7,
+        ] = state;
+        for (word, k) in schedule.into_iter().zip(SHA256_K) {
+            let s1 = w4.rotate_right(6) ^ w4.rotate_right(11) ^ w4.rotate_right(25);
+            let ch = (w4 & w5) ^ ((!w4) & w6);
+            let temp1 = w7
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = w0.rotate_right(2) ^ w0.rotate_right(13) ^ w0.rotate_right(22);
+            let maj = (w0 & w1) ^ (w0 & w2) ^ (w1 & w2);
+            let temp2 = s0.wrapping_add(maj);
+            w7 = w6;
+            w6 = w5;
+            w5 = w4;
+            w4 = w3.wrapping_add(temp1);
+            w3 = w2;
+            w2 = w1;
+            w1 = w0;
+            w0 = temp1.wrapping_add(temp2);
+        }
+        for (dst, delta) in state.iter_mut().zip([w0, w1, w2, w3, w4, w5, w6, w7]) {
+            *dst = dst.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *dst = word.to_be_bytes();
+    }
+    out
+}
+
+fn hash_adhoc_endpoints_hex(endpoints: &[Endpoint]) -> String {
+    use std::fmt::Write as _;
+
+    let mut payload = Vec::from(&b"baro.adhoc.v1\0"[..]);
+    for ep in endpoints {
+        let canonical = ep.to_string();
+        payload.extend_from_slice(&(canonical.len() as u64).to_be_bytes());
+        payload.extend_from_slice(canonical.as_bytes());
+    }
+    let digest = sha256_bytes(&payload);
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+impl PeerOrigin {
+    /// Stable, unconditionally namespaced, case-preserving storage key for per-host lens
+    /// preferences in `LensConfig::peer_hosts`.
+    ///
+    /// Every origin maps injectively into its own namespace so no two distinct origins can ever
+    /// collide across origins, cases, or legacy `LensConfig::hosts` entries:
+    /// - [`PeerOrigin::Local`] -> `"local"`
+    /// - [`PeerOrigin::Registry`] -> `format!("registry:{key}")` (verbatim)
+    /// - [`PeerOrigin::CliAlias`] -> `format!("alias:{label}")` (verbatim)
+    /// - [`PeerOrigin::CliAdHoc`] -> `"adhoc:<32-hex>"` via deterministic SHA-256 with zero
+    ///   plaintext IP, hostname, or socket path leakage.
+    #[must_use]
+    pub fn preference_key(&self) -> String {
+        match self {
+            Self::Local => String::from("local"),
+            Self::Registry { key } => format!("registry:{}", key.as_str()),
+            Self::CliAlias { label } => format!("alias:{}", label.as_str()),
+            Self::CliAdHoc { endpoints } => {
+                format!("adhoc:{}", hash_adhoc_endpoints_hex(endpoints))
+            }
+        }
+    }
+}
+
 /// Ordered collection of configured peer hosts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawHostRegistry")]
 pub struct HostRegistry {
     pub hosts: Vec<HostEntry>,
 }
 
+struct RawHostRegistry {
+    hosts: Vec<HostEntry>,
+}
+
+struct RawHostRegistryVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RawHostRegistryVisitor {
+    type Value = RawHostRegistry;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a host registry JSON object with a `hosts` array")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut hosts: Option<Vec<HostEntry>> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "hosts" {
+                if hosts.is_some() {
+                    return Err(serde::de::Error::duplicate_field("hosts"));
+                }
+                hosts = Some(map.next_value()?);
+            } else {
+                return Err(serde::de::Error::custom(
+                    "unknown field in host registry object; expected only `hosts`",
+                ));
+            }
+        }
+        let hosts = hosts.ok_or_else(|| serde::de::Error::missing_field("hosts"))?;
+        Ok(RawHostRegistry { hosts })
+    }
+}
+
+impl<'de> Deserialize<'de> for RawHostRegistry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(RawHostRegistryVisitor)
+    }
+}
+
+impl TryFrom<RawHostRegistry> for HostRegistry {
+    type Error = String;
+
+    fn try_from(raw: RawHostRegistry) -> Result<Self, String> {
+        let registry = Self { hosts: raw.hosts };
+        registry.validate()?;
+        Ok(registry)
+    }
+}
+
 impl HostRegistry {
+    /// Validates that every host entry has a unique label, at least one valid endpoint, and a safe icon.
+    ///
+    /// # Errors
+    /// Returns an actionable error string when duplicate labels, empty endpoints, or unsafe icons exist.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::with_capacity(self.hosts.len());
+        for entry in &self.hosts {
+            if !seen.insert(entry.label.as_str()) {
+                return Err(format!(
+                    "duplicate host label `{}` in host registry",
+                    entry.label.as_str()
+                ));
+            }
+            if entry.endpoints.is_empty() {
+                return Err(format!(
+                    "host `{}` must specify at least one endpoint",
+                    entry.label.as_str()
+                ));
+            }
+            for ep in &entry.endpoints {
+                ep.validate()
+                    .map_err(|err| format!("host `{}`: {err}", entry.label.as_str()))?;
+            }
+            if let Some(icon) = &entry.icon
+                && icon.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "host `{}` icon cannot contain control characters",
+                    entry.label.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Inserts or replaces an entry matching `entry.label`.
     pub fn upsert(&mut self, entry: HostEntry) {
         if let Some(existing) = self.hosts.iter_mut().find(|item| item.label == entry.label) {
@@ -916,4 +1246,264 @@ pub struct PeerSummary {
     pub cpu_pct: Option<Percent>,
     pub frame_count: usize,
     pub last_timestamp_ms: Option<u64>,
+}
+
+/// Refreshes an active endpoint-change reconnecting notice when the tracked peer's rendered label
+/// changes after live peer reconciliation, or clears it when that peer was removed.
+pub fn sync_reconnecting_notice(
+    host_notice: &mut Option<String>,
+    reconnecting_origin: &mut Option<PeerOrigin>,
+    current_label: Option<&str>,
+) {
+    if reconnecting_origin.is_none() {
+        return;
+    }
+    let is_reconnecting = host_notice
+        .as_deref()
+        .is_some_and(|n| n.ends_with("endpoints changed; reconnecting"));
+    if let Some(label) = current_label {
+        if is_reconnecting {
+            *host_notice = Some(format!("Host '{label}' endpoints changed; reconnecting"));
+        }
+    } else {
+        if is_reconnecting {
+            *host_notice = None;
+        }
+        *reconnecting_origin = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_name_hides_paths_hosts_and_query_details() {
+        let eps = [
+            (
+                Endpoint::parse("unix:///private/secret/barod.sock").expect("unix"),
+                "unix",
+            ),
+            (Endpoint::parse("tcp://10.0.0.5:47621").expect("tcp"), "tcp"),
+            (
+                Endpoint::parse(&format!(
+                    "pair://{}?relay=https://relay.example.com/&addr=192.168.1.9:51234",
+                    "a".repeat(64)
+                ))
+                .expect("pair"),
+                "pair",
+            ),
+            (
+                Endpoint::parse("ssh://admin@secret-host:2222?bin=/opt/internal/barod")
+                    .expect("ssh"),
+                "ssh",
+            ),
+        ];
+        for (ep, expected) in &eps {
+            assert_eq!(ep.transport_name(), *expected);
+            assert_eq!(
+                Endpoint::primary_transport(std::slice::from_ref(ep)),
+                Some(*expected)
+            );
+        }
+        assert_eq!(Endpoint::primary_transport(&[]), None);
+    }
+
+    #[test]
+    fn host_registry_deserialization_rejects_duplicates_empty_endpoints_and_control_icons() {
+        let dup_json = r#"{"hosts":[
+            {"label":"lab","endpoints":[{"Tcp":{"host":"127.0.0.1","port":47621}}],"icon":null},
+            {"label":"lab","endpoints":[{"Tcp":{"host":"127.0.0.1","port":47622}}],"icon":null}
+        ]}"#;
+        assert!(serde_json::from_str::<HostRegistry>(dup_json).is_err());
+
+        let empty_eps_json = r#"{"hosts":[{"label":"lab","endpoints":[],"icon":null}]}"#;
+        assert!(serde_json::from_str::<HostRegistry>(empty_eps_json).is_err());
+
+        let bad_icon_json = r#"{"hosts":[
+            {"label":"lab","endpoints":[{"Tcp":{"host":"127.0.0.1","port":47621}}],"icon":"bad\nicon"}
+        ]}"#;
+        assert!(serde_json::from_str::<HostRegistry>(bad_icon_json).is_err());
+
+        // Missing, misspelled, duplicate, or sequence-shaped registries must fail.
+        assert!(serde_json::from_str::<HostRegistry>("{}").is_err());
+        assert!(serde_json::from_str::<HostRegistry>(r#"{"host":[]}"#).is_err());
+        assert!(serde_json::from_str::<HostRegistry>("[[]]").is_err());
+        assert!(serde_json::from_str::<HostRegistry>("[]").is_err());
+        assert!(serde_json::from_str::<HostRegistry>(r#"{"hosts":[],"hosts":[]}"#).is_err());
+        assert!(serde_json::from_str::<HostRegistry>(r#"{"hosts":[],"unexpected":true}"#).is_err());
+        // Valid empty registry still succeeds.
+        assert!(serde_json::from_str::<HostRegistry>(r#"{"hosts":[]}"#).is_ok());
+
+        // Invalid pair direct address errors must not leak private addresses or secrets.
+        let bad_pair_uri = format!("pair://{}?addr=10.99.88.77:badport", "a".repeat(64));
+        let parse_err = Endpoint::parse(&bad_pair_uri)
+            .expect_err("bad direct addr")
+            .to_string();
+        assert!(
+            !parse_err.contains("10.99.88.77"),
+            "leaked addr: {parse_err}"
+        );
+        assert!(
+            !parse_err.contains("badport"),
+            "leaked raw val: {parse_err}"
+        );
+
+        let bad_pair_json = format!(
+            r#"{{"hosts":[{{"label":"p","endpoints":[{{"Pair":{{"endpoint_id":"{}","direct_addrs":["10.99.88.77:secret"]}}}}],"icon":null}}]}}"#,
+            "a".repeat(64)
+        );
+        let de_err = serde_json::from_str::<HostRegistry>(&bad_pair_json)
+            .expect_err("bad direct addr json")
+            .to_string();
+        assert!(!de_err.contains("10.99.88.77"), "leaked addr: {de_err}");
+        assert!(!de_err.contains("secret"), "leaked raw val: {de_err}");
+    }
+
+    #[test]
+    fn peer_origin_preference_key_is_injective_case_preserving_and_privacy_safe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashSet;
+
+        // All variants and tricky names must produce strictly pairwise-distinct keys.
+        let mut seen = HashSet::new();
+        let local_key = PeerOrigin::Local.preference_key();
+        assert_eq!(local_key, "local");
+        assert!(is_valid_peer_host_key(&local_key));
+        assert!(seen.insert(local_key));
+        for raw in [
+            "local",
+            "LOCAL",
+            "Local",
+            "registry:local",
+            "registry:LOCAL",
+            "registry:registry:local",
+            "alias:local",
+            "adhoc:0123456789abcdef0123456789abcdef",
+            "lab",
+            "alpha",
+            "ALPHA",
+        ] {
+            let key = HostId::new(raw)?;
+            let reg_key = PeerOrigin::Registry { key: key.clone() }.preference_key();
+            let alias_key = PeerOrigin::CliAlias { label: key }.preference_key();
+            assert!(is_valid_peer_host_key(&reg_key), "invalid key {reg_key:?}");
+            assert!(
+                is_valid_peer_host_key(&alias_key),
+                "invalid key {alias_key:?}"
+            );
+            assert!(
+                seen.insert(reg_key.clone()),
+                "collision for registry key {raw:?} -> {reg_key:?}"
+            );
+            assert!(
+                seen.insert(alias_key.clone()),
+                "collision for alias key {raw:?} -> {alias_key:?}"
+            );
+        }
+        for (origin, expected) in [
+            (
+                PeerOrigin::Registry {
+                    key: HostId::new("local")?,
+                },
+                "registry:local",
+            ),
+            (
+                PeerOrigin::Registry {
+                    key: HostId::new("LOCAL")?,
+                },
+                "registry:LOCAL",
+            ),
+            (
+                PeerOrigin::Registry {
+                    key: HostId::new("registry:local")?,
+                },
+                "registry:registry:local",
+            ),
+            (
+                PeerOrigin::Registry {
+                    key: HostId::new("lab")?,
+                },
+                "registry:lab",
+            ),
+            (
+                PeerOrigin::CliAlias {
+                    label: HostId::new("lab")?,
+                },
+                "alias:lab",
+            ),
+            (
+                PeerOrigin::CliAlias {
+                    label: HostId::new("registry:local")?,
+                },
+                "alias:registry:local",
+            ),
+        ] {
+            assert_eq!(origin.preference_key(), expected);
+        }
+        let ep_a = Endpoint::parse("tcp://10.99.88.77:47621")?;
+        let ep_b = Endpoint::parse("tcp://10.99.88.78:47621")?;
+        let key_a = PeerOrigin::CliAdHoc {
+            endpoints: vec![ep_a],
+        }
+        .preference_key();
+        let key_b = PeerOrigin::CliAdHoc {
+            endpoints: vec![ep_b],
+        }
+        .preference_key();
+        assert!(is_valid_peer_host_key(&key_a));
+        assert!(seen.insert(key_a));
+        assert!(seen.insert(key_b));
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_and_valid_peer_host_keys_follow_namespace_contract() {
+        for reserved in [
+            "local",
+            "LOCAL",
+            "registry:local",
+            "alias:lab",
+            "adhoc:deadbeef",
+        ] {
+            assert!(is_reserved_preference_key(reserved));
+        }
+        assert!(!is_reserved_preference_key("lab"));
+        for bad in ["lab", "LOCAL", "registry:", "alias: ", "adhoc:not-32-hex"] {
+            assert!(!is_valid_peer_host_key(bad));
+        }
+    }
+
+    #[test]
+    fn adhoc_peer_origin_key_uses_sha256_and_leaks_no_endpoint_details()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+
+        // Verify pure-Rust SHA-256 against the FIPS 180-4 "abc" vector.
+        let abc_digest = sha256_bytes(b"abc");
+        let mut abc_hex = String::with_capacity(64);
+        for b in abc_digest {
+            let _ = write!(&mut abc_hex, "{b:02x}");
+        }
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let origin_a = PeerOrigin::CliAdHoc {
+            endpoints: vec![Endpoint::parse("tcp://10.99.88.77:47621")?],
+        };
+        let origin_b = PeerOrigin::CliAdHoc {
+            endpoints: vec![Endpoint::parse("tcp://10.99.88.78:47621")?],
+        };
+        let key_a = origin_a.preference_key();
+        let key_b = origin_b.preference_key();
+        assert_ne!(key_a, key_b);
+        assert!(key_a.starts_with("adhoc:"));
+        assert_eq!(key_a.len(), "adhoc:".len() + 32);
+        assert!(is_valid_peer_host_key(&key_a));
+        assert!(!key_a.contains("10.99.88.77"));
+        assert!(!key_a.contains("47621"));
+        Ok(())
+    }
 }

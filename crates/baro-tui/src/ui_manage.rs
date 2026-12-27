@@ -146,13 +146,13 @@ fn render_modal_footer(frame: &mut Frame<'_>, area: Rect, hint: &str, palette: &
 fn render_lens_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
     let chrome = split_modal_chrome(area);
     let width = usize::from(area.width);
-    let host_key = state.preferred_host_key();
+    let host_display = state.preferred_host_display_label();
 
     if let Some(hdr) = chrome.hdr {
         let suffix = if state.lens_manager.pending {
             String::from("  saving…")
         } else {
-            format!("  host: {host_key}")
+            format!("  host: {host_display}")
         };
         render_modal_header(frame, hdr, "Manage lenses", Some(&suffix), palette);
     }
@@ -172,7 +172,7 @@ fn render_lens_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
     let reserved = banner_lines.len() + detail_lines.len() + usize::from(!detail_lines.is_empty());
     let list_cap = body_h.saturating_sub(reserved).max(2);
 
-    let list_items = build_lens_catalog_items(state, &rows, selected, &host_key, width, palette);
+    let list_items = build_lens_catalog_items(state, &rows, selected, width, palette);
     let mut out = windowed_body_lines(list_items, Some(selected), list_cap);
     if !detail_lines.is_empty() && out.len() + 1 < body_h {
         out.push(Line::from(Span::styled(
@@ -206,18 +206,13 @@ fn build_lens_catalog_items(
     state: &AppState,
     rows: &[LensCatalogRow],
     selected: usize,
-    host_key: &str,
     width: usize,
     palette: &ThemePalette,
 ) -> Vec<(Option<usize>, Line<'static>)> {
     let active_label = state.lenses.label(state.lens);
-    let has_host_pref = state.lenses.config().hosts.contains_key(host_key);
-    let preferred_name = state
-        .lenses
-        .config()
-        .hosts
-        .get(host_key)
-        .map_or(Lens::General.label(), String::as_str);
+    let preferred_opt = state.preferred_lens_name_for_manager();
+    let has_host_pref = preferred_opt.is_some();
+    let preferred_name = preferred_opt.unwrap_or(Lens::General.label());
     let visible_names: Vec<&str> = state.lenses.visible().collect();
 
     rows.iter()
@@ -981,7 +976,7 @@ fn render_host_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
 
     let mut lines = vec![Line::from(Span::styled(
         truncate(
-            &format!(" Active target: {active_host} (unchanged by registry edits)"),
+            &format!(" Active target: {active_host} (changes apply live)"),
             width,
         ),
         Style::default().fg(palette.text_secondary),
@@ -1204,11 +1199,24 @@ fn render_host_edit(
     let form_rows = build_host_edit_rows(hm, draft, narrow, width, palette);
     let status_lines = build_host_edit_status_lines(hm, width, palette);
 
+    let edits_active = !state.is_demo_mode()
+        && draft.original_label.as_deref().is_some_and(|orig| {
+            matches!(
+                state.active_host_origin(),
+                Some(baro_core::hosts::PeerOrigin::Registry { key }) if key.as_str() == orig
+            )
+        });
+    let target_note = if edits_active {
+        if draft.original_label.as_deref() == Some(draft.label.trim()) {
+            format!(" Active target: {active_host} (endpoint changes reconnect)")
+        } else {
+            format!(" Active target: {active_host} (renaming switches to local)")
+        }
+    } else {
+        format!(" Active target: {active_host} (saved edits never switch target)")
+    };
     let mut out = vec![Line::from(Span::styled(
-        truncate(
-            &format!(" Active target: {active_host} (saved edits never switch target)"),
-            width,
-        ),
+        truncate(&target_note, width),
         Style::default().fg(palette.text_secondary),
     ))];
     let body_h = usize::from(chrome.body.height);
@@ -1410,11 +1418,27 @@ fn render_host_confirm_remove(
             .fg(palette.pressure)
             .add_modifier(Modifier::BOLD),
     ))];
-    for wrapped in wrap_lines(
-        " ",
-        &format!("Active telemetry target remains '{active_host}'."),
-        width,
-    ) {
+    let removes_active = !state.is_demo_mode()
+        && matches!(
+            state.active_host_origin(),
+            Some(baro_core::hosts::PeerOrigin::Registry { key }) if key.as_str() == label
+        );
+    let impact = if removes_active {
+        if label == active_host {
+            format!(
+                "Removing active host '{label}' disconnects it and switches to local. Its daemon and access grants stay untouched."
+            )
+        } else {
+            format!(
+                "Removing active host '{active_host}' (saved as '{label}') disconnects it and switches to local. Its daemon and access grants stay untouched."
+            )
+        }
+    } else {
+        format!(
+            "Active telemetry target remains '{active_host}'. Removing leaves its daemon and access grants untouched."
+        )
+    };
+    for wrapped in wrap_lines(" ", &impact, width) {
         lines.push(Line::from(Span::styled(
             wrapped,
             Style::default().fg(palette.text_secondary),

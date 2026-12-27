@@ -18,21 +18,22 @@ Press `V` on the desktop or `v` in the terminal to try saved views against the c
 
 On the desktop, select a lens and choose the host beside **Set preferred**. Choose Default to clear a host preference. The keyboard equivalents are Shift+P to cycle hosts and P to set the preference. Use Tab to move between draft fields and the arrow keys to cycle choices.
 
-Running monitors refresh saved lenses. Close the desktop editor or preview to see changes made elsewhere. Host edits affect the local registry. Reconnect to use a changed endpoint. Demo telemetry also uses your local preferences, so changes you confirm in demo mode persist.
+Running monitors refresh saved lenses and hosts live without restarting. Close an open desktop panel or preview to apply deferred lens updates made elsewhere. Editing a saved host’s endpoints reconnects that peer automatically, and removing the active saved host falls back cleanly to `local`. Demo telemetry also uses your local preferences, so changes you confirm in demo mode persist.
 
 ## Make a view for a server
 
-Run these commands on the machine where you use the clients. A preferred lens changes how this client displays a host. The remote daemon and other machines’ preferences stay unchanged. [Planned backups and opt-in sync](PLAN.md#how-the-workflows-fit-together) will let you move selected preferences between devices. Replace `home-lab` with a host label from `baro hosts list`. Use `local` for the current machine or a single-host demo.
+Run these commands on the machine where you use the clients. A preferred lens changes how this client displays a host. The remote daemon and other machines’ preferences stay unchanged. [Planned backups and opt-in sync](PLAN.md#how-the-workflows-fit-together) will let you move selected preferences between devices. Replace `home-lab` with a host label from `baro hosts list` (or a multi-host demo name such as `mac-studio`, `linux-ml`, or `win-gaming`). Use `--local` to target the physical local machine explicitly—even if `hosts.json` also contains a saved host named `local`—or pass `local` when no saved host uses that name.
 
 ```sh
 baro lenses create "Database" --from Server --filter postgres --sort memory
 baro lenses edit "Database" --metrics cpu,memory,storage,network --memory-warning 55
 baro lenses move "Database" 1
 baro lenses prefer home-lab "Database"
+baro lenses prefer --local "Development"
 baro lenses list
 ```
 
-Each running client remembers the last selection per host until exit. Set a host preference to `Default` to clear it.
+Each running client remembers the last selection per host until exit. Set a host preference to `Default` (for example `baro lenses prefer home-lab Default` or `baro lenses prefer --local Default`) to clear it. Origin-scoped host preferences are stored in `lenses.json` under `peer_hosts`, while legacy `hosts` entries remain readable and are cleaned up automatically when updated or cleared.
 
 ## Manage the list
 

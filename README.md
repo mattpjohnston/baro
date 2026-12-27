@@ -105,7 +105,7 @@ Readings update immediately. Live workload order tolerates small fluctuations an
 
 Baro starts in **Default**, a stable general-purpose monitoring view. **Auto** adapts the view to the current workload. Optional presets for Development, Compute, Gaming and Server provide starting points for custom lenses. Use the desktop sidebar or command palette, or press `v` in the TUI to open the picker and `V` to cycle. Digits select the first nine visible lenses.
 
-Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses or `h` then `m` for hosts. Use `baro lenses` and `baro hosts` in scripts. All three edit the same local files. Saving a connection leaves the current monitoring session on its original host. See [Editing lenses](LENSES.md#editing-lenses) for previews, shortcuts and per-host defaults.
+Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses or `h` then `m` for hosts. Use `baro lenses` and `baro hosts` in scripts. All three edit the same local files and reload in running monitors without restarting. Unchanged connections stay active; editing a saved host’s endpoints reconnects that peer automatically, and removing the active saved host falls back cleanly to `local`. See [Editing lenses](LENSES.md#editing-lenses) for previews, shortcuts and per-host defaults.
 
 All views consume the same normalized telemetry schema on Linux, macOS and Windows. Available metrics depend on OS APIs, hardware, drivers and process permissions. The Gaming HUD can operate with CPU and GPU telemetry while waiting for game frame timing.
 

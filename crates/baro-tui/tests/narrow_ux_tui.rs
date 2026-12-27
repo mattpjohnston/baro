@@ -731,7 +731,7 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 40] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 43] = [
     ("connection timed out", "Connection timed out", &[]),
     ("I/O error", "I/O error", &[]),
     (
@@ -743,6 +743,21 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 40] = [
         "tcp://lab:47621: timed out resolving lab:47621: DNS lookup capacity reached",
         "tcp endpoint: DNS lookup capacity reached",
         &["lab", "47621"],
+    ),
+    (
+        "tcp: timeout. Network is unreachable",
+        "tcp endpoint: Network is unreachable",
+        &["timeout"],
+    ),
+    (
+        "tcp: Connection refused",
+        "tcp endpoint: Connection refused",
+        &[],
+    ),
+    (
+        "tcp: timeout: unknown detail",
+        "tcp endpoint",
+        &["timeout", "unknown detail"],
     ),
     (
         "unix:///tmp/Team: timeout.sock. Network is unreachable",
@@ -1671,7 +1686,9 @@ try:
                 and sum(
                     1
                     for line in s.lines()
-                    if "local" in line and line.rstrip().endswith("%")
+                    if "●" in line
+                    and any(h in line for h in ("mbp-m4", "linux-ml", "win-gaming"))
+                    and line.rstrip().endswith("%")
                 )
                 >= 3
             ),
@@ -1784,7 +1801,13 @@ finally:
         let switcher = snapshot_field(&multi, "switcher_45")?;
         let pct_rows = switcher
             .lines()
-            .filter(|line| line.contains("local") && line.trim_end().ends_with('%'))
+            .filter(|line| {
+                line.contains('●')
+                    && ["mbp-m4", "linux-ml", "win-gaming"]
+                        .iter()
+                        .any(|host| line.contains(host))
+                    && line.trim_end().ends_with('%')
+            })
             .count();
         assert!(
             pct_rows >= 3,

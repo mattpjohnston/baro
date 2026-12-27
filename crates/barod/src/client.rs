@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +22,7 @@ use baro_core::collector::{CollectError, Collector};
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
 };
-use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
+use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, validate_ssh_components};
 use baro_core::pairing::{
     ConnectionSupervisorState, RouteKind, StaleGapMarker, SupervisorAction, SupervisorConfig,
     SupervisorEvent,
@@ -267,7 +267,7 @@ pub fn connect_ordered(endpoints: &[Endpoint]) -> Result<(BarodStream, String), 
     for ep in endpoints {
         match connect_single(ep, None, None) {
             Ok((stream, label)) => return Ok((stream, label)),
-            Err(err) => last_err = format!("{ep}: {err}"),
+            Err(err) => last_err = format!("{}: {err}", ep.transport_name()),
         }
     }
     Err(CollectError::Io(last_err))
@@ -553,13 +553,10 @@ fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
 }
 
 #[cfg(not(unix))]
-fn connect_unix(path: &Path) -> io::Result<(BarodStream, String)> {
+fn connect_unix(_path: &Path) -> io::Result<(BarodStream, String)> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
-        format!(
-            "unix sockets unavailable on this platform ({})",
-            path.display()
-        ),
+        "unix sockets unavailable on this platform",
     ))
 }
 
@@ -788,13 +785,13 @@ fn try_endpoints_rpc<T>(
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
         match connect_single(ep, None, None) {
-            Err(err) => last_err = format!("{ep}: {err}"),
+            Err(err) => last_err = format!("{}: {err}", ep.transport_name()),
             Ok((mut stream, transport)) => {
                 let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
                 match action(&mut stream, &transport) {
                     Ok(res) => return Ok(res),
-                    Err(err) => last_err = format!("{ep}: {err}"),
+                    Err(err) => last_err = format!("{}: {err}", ep.transport_name()),
                 }
             }
         }
@@ -1288,10 +1285,18 @@ pub(crate) fn config_dir() -> PathBuf {
     std::env::temp_dir().join("baro")
 }
 
-fn lenses_path() -> PathBuf {
+pub(crate) fn lenses_path() -> PathBuf {
     std::env::var_os("BARO_LENSES_PATH")
         .filter(|p| !p.is_empty())
         .map_or_else(|| config_dir().join("lenses.json"), PathBuf::from)
+}
+
+/// Reads the shared client lens configuration from `path`, using presets when absent.
+///
+/// # Errors
+/// Returns an error for unreadable, invalid or ambiguous profiles.
+pub fn load_lenses_from(path: &Path) -> io::Result<LensBook> {
+    load_config(path)
 }
 
 /// Reads the shared client lens configuration, using presets on first launch.
@@ -1299,7 +1304,7 @@ fn lenses_path() -> PathBuf {
 /// # Errors
 /// Returns an error for unreadable, invalid or ambiguous profiles.
 pub fn load_lenses() -> io::Result<LensBook> {
-    load_config(&lenses_path())
+    load_lenses_from(&lenses_path())
 }
 
 /// Serializes concurrent CLI edits and validates before replacing the previous file.
@@ -1314,6 +1319,21 @@ pub(crate) fn update_lenses(
     expected: Option<&LensBook>,
     edit: impl FnOnce(&mut LensConfig) -> Result<(), String>,
 ) -> io::Result<LensBook> {
+    update_lenses_io(expected, |config| edit(config).map_err(io::Error::other))
+}
+
+pub(crate) fn update_lenses_io(
+    expected: Option<&LensBook>,
+    edit: impl FnOnce(&mut LensConfig) -> io::Result<()>,
+) -> io::Result<LensBook> {
+    update_lenses_io_with_commit_hook(expected, edit, || {})
+}
+
+pub(crate) fn update_lenses_io_with_commit_hook(
+    expected: Option<&LensBook>,
+    edit: impl FnOnce(&mut LensConfig) -> io::Result<()>,
+    before_commit: impl FnOnce(),
+) -> io::Result<LensBook> {
     let path = lenses_path();
     let _lock = lock_config(&path, "lenses.lock")?;
     let current = load_lenses()?;
@@ -1321,18 +1341,140 @@ pub(crate) fn update_lenses(
         crate::preferences::check_current(&current, expected, "Lenses")?;
     }
     let mut config = current.config().clone();
-    edit(&mut config).map_err(io::Error::other)?;
+    edit(&mut config)?;
     let book = LensBook::try_from(config).map_err(io::Error::other)?;
+    before_commit();
     save_config(&path, &book)?;
     Ok(book)
 }
 
 /// Loads [`HostRegistry`] from disk, returning empty default when absent.
 ///
+/// Parse and validation errors are sanitized so raw field values (such as private direct socket
+/// addresses, Unix socket paths, or SSH targets) are never echoed into UI notices or CLI stderr.
+///
 /// # Errors
 /// Returns an `io::Error` if the file exists and cannot be read or parsed.
 pub fn load_host_registry(path: &Path) -> io::Result<HostRegistry> {
-    load_config(path)
+    match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| {
+            let reason = sanitize_hosts_parse_error(&e);
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{}: {reason}. Repair this file or move it aside to use defaults",
+                    path.display()
+                ),
+            )
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(HostRegistry::default()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+fn sanitize_hosts_parse_error(err: &serde_json::Error) -> String {
+    if err.is_syntax() || err.is_eof() {
+        return format!(
+            "invalid JSON syntax at line {}, column {}",
+            err.line(),
+            err.column()
+        );
+    }
+    let raw = err.to_string();
+    // Never inspect or echo Serde type/value/variant errors, which quote raw JSON field values.
+    if raw.starts_with("invalid type:")
+        || raw.starts_with("invalid value:")
+        || raw.starts_with("invalid length:")
+        || raw.starts_with("unknown variant ")
+        || raw.starts_with("unknown field `")
+    {
+        return format!(
+            "invalid host registry format at line {}, column {}",
+            err.line(),
+            err.column()
+        );
+    }
+    static_hosts_validation_message(&raw).map_or_else(
+        || {
+            format!(
+                "invalid host registry format at line {}, column {}",
+                err.line(),
+                err.column()
+            )
+        },
+        String::from,
+    )
+}
+
+fn static_hosts_validation_message(raw: &str) -> Option<&'static str> {
+    if raw.starts_with("duplicate field `hosts`") {
+        return Some("duplicate field `hosts` in host registry");
+    }
+    if raw.starts_with("missing field `hosts`") {
+        return Some("missing required `hosts` field in host registry");
+    }
+    if raw.starts_with("unknown field in host registry object") {
+        return Some("unknown field in host registry object; expected only `hosts`");
+    }
+    if raw.starts_with("duplicate host label `") {
+        return Some("duplicate host label in host registry");
+    }
+    if let Some(rest) = raw.strip_prefix("host `")
+        && let Some((label, suffix)) = rest.split_once('`')
+        && HostId::new(label).is_ok()
+    {
+        if suffix.starts_with(" must specify at least one endpoint") {
+            return Some("host entry must specify at least one endpoint");
+        }
+        if suffix.starts_with(" icon cannot contain control characters") {
+            return Some("host icon cannot contain control characters");
+        }
+        if let Some(ep_err) = suffix.strip_prefix(": ") {
+            return static_endpoint_validation_message(ep_err);
+        }
+    }
+    static_endpoint_validation_message(raw)
+}
+
+fn static_endpoint_validation_message(raw: &str) -> Option<&'static str> {
+    if raw.starts_with("endpoint cannot be empty") {
+        return Some("endpoint cannot be empty");
+    }
+    if raw.starts_with("endpoint must specify a scheme") {
+        return Some(
+            "endpoint must specify a scheme (`unix://`, `tcp://`, `pair://`, or `ssh://`)",
+        );
+    }
+    if raw.starts_with("invalid port `0`") {
+        return Some("invalid endpoint port `0`");
+    }
+    let target = raw.strip_prefix("invalid endpoint target: ")?;
+    if target.starts_with("unix socket path ") {
+        return Some("unix socket path cannot be empty or contain control characters");
+    }
+    if target.starts_with("invalid tcp host") {
+        return Some("invalid tcp host");
+    }
+    if target.starts_with("invalid direct socket address on pair:// endpoint") {
+        return Some("invalid direct socket address on pair:// endpoint (expected ip:port)");
+    }
+    if target.starts_with("pair endpoint_id ") || target.starts_with("endpoint_id ") {
+        return Some("invalid pair:// endpoint_id");
+    }
+    if target.starts_with("relay url ") || target.starts_with("relay ") {
+        return Some("invalid relay URL on pair:// endpoint");
+    }
+    if target.starts_with("invalid remote barod binary path") {
+        return Some("invalid remote barod binary path");
+    }
+    if target.starts_with("ssh ")
+        || target.starts_with("malformed user@host ssh target")
+        || target.starts_with("malformed ssh host")
+        || target.starts_with("invalid IPv6 ssh host")
+    {
+        return Some("invalid ssh:// endpoint target");
+    }
+    Some("invalid endpoint target")
 }
 
 pub(crate) fn load_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
@@ -1360,6 +1502,14 @@ pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()
 }
 
 pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
+    lock_config_with_contention_hook(path, extension, || {})
+}
+
+pub(crate) fn lock_config_with_contention_hook(
+    path: &Path,
+    extension: &str,
+    on_contended: impl FnOnce(),
+) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1369,8 +1519,33 @@ pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> 
         .create(true)
         .truncate(false)
         .open(path.with_extension(extension))?;
-    lock.lock()?;
-    Ok(lock)
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            on_contended();
+            lock.lock()?;
+            Ok(lock)
+        }
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_lock_config(path: &Path, extension: &str) -> io::Result<Option<fs::File>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension(extension))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 
 pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
@@ -1396,7 +1571,7 @@ pub(crate) fn save_config(path: &Path, value: &impl serde::Serialize) -> io::Res
 }
 
 /// Peer stream specification passed to [`MultiHostManager::start`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerSpec {
     Remote {
         label: HostId,
@@ -1415,15 +1590,212 @@ pub enum PeerSpec {
         scenario: SimScenario,
         preseed_count: usize,
         tick_ms: u64,
+        status: PeerStatus,
     },
 }
 
-/// Resolved host slots, active focus index, and worker specs for live multi-host UIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchPeerInput {
+    ExplicitAlias {
+        label: HostId,
+        endpoints: Vec<Endpoint>,
+    },
+    RegistryRef {
+        key: String,
+    },
+    DerivedUri {
+        label: HostId,
+        endpoints: Vec<Endpoint>,
+    },
+}
+
+/// Launch-time session targeting parameters retained so live clients can reconcile `hosts.json`
+/// changes without losing slot 0 (`local`) or ad-hoc literal-URI CLI peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSessionConfig {
+    host: Option<String>,
+    peers: Vec<String>,
+    autostart: bool,
+    tick_ms: u64,
+    launch_peers: OnceLock<Vec<LaunchPeerInput>>,
+}
+
+impl LiveSessionConfig {
+    /// Creates a live session configuration preserving launch-time `--peer` classifications across
+    /// later `hosts.json` reloads.
+    #[must_use]
+    pub fn new(host: Option<String>, peers: Vec<String>, autostart: bool, tick_ms: u64) -> Self {
+        Self {
+            host,
+            peers,
+            autostart,
+            tick_ms,
+            launch_peers: OnceLock::new(),
+        }
+    }
+
+    /// Builds the initial launch plan, rejecting unknown host or peer labels and freezing each
+    /// `--peer` argument's launch-time classification (explicit alias vs registry lookup vs
+    /// literal URI) for subsequent reloads.
+    ///
+    /// # Errors
+    /// Returns an error if any label or endpoint fails validation.
+    pub fn build_initial_plan(&self, registry: &HostRegistry) -> Result<LivePeerPlan, String> {
+        let mut parsed_peers = Vec::with_capacity(self.peers.len());
+        let mut classified = Vec::with_capacity(self.peers.len());
+        for raw in &self.peers {
+            let parsed = parse_peer_input(raw, registry)?;
+            classified.push(match parsed.kind {
+                PeerInputKind::ExplicitAlias => LaunchPeerInput::ExplicitAlias {
+                    label: parsed.label.clone(),
+                    endpoints: parsed.endpoints.clone(),
+                },
+                PeerInputKind::RegistryEntry => LaunchPeerInput::RegistryRef {
+                    key: parsed.label.as_str().to_owned(),
+                },
+                PeerInputKind::DerivedUri => LaunchPeerInput::DerivedUri {
+                    label: parsed.label.clone(),
+                    endpoints: parsed.endpoints.clone(),
+                },
+            });
+            parsed_peers.push(parsed);
+        }
+        let plan = build_live_peer_plan_from_parsed(
+            self.host.as_deref(),
+            parsed_peers,
+            self.autostart,
+            self.tick_ms,
+            registry,
+            false,
+        )?;
+        let _ = self.launch_peers.set(classified);
+        Ok(plan)
+    }
+
+    /// Rebuilds the live peer plan after `hosts.json` changes externally or via Manage hosts.
+    ///
+    /// Uses the launch-time `--peer` classification captured during [`Self::build_initial_plan`]
+    /// so a literal URI peer always stays `CliAdHoc` even if a saved host later uses the same
+    /// literal string as its label, while plain-label registry references track registry edits or
+    /// disappear cleanly when removed.
+    ///
+    /// # Errors
+    /// Returns an error if any remaining explicit alias or literal endpoint is invalid.
+    pub fn rebuild_plan_for_reload(&self, registry: &HostRegistry) -> Result<LivePeerPlan, String> {
+        if let Some(classified) = self.launch_peers.get() {
+            let mut parsed_peers = Vec::with_capacity(classified.len());
+            for item in classified {
+                match item {
+                    LaunchPeerInput::ExplicitAlias { label, endpoints } => {
+                        parsed_peers.push(ParsedPeerInput {
+                            label: label.clone(),
+                            endpoints: endpoints.clone(),
+                            kind: PeerInputKind::ExplicitAlias,
+                        });
+                    }
+                    LaunchPeerInput::DerivedUri { label, endpoints } => {
+                        parsed_peers.push(ParsedPeerInput {
+                            label: label.clone(),
+                            endpoints: endpoints.clone(),
+                            kind: PeerInputKind::DerivedUri,
+                        });
+                    }
+                    LaunchPeerInput::RegistryRef { key } => {
+                        if let Some(entry) = registry.get(key) {
+                            parsed_peers.push(ParsedPeerInput {
+                                label: entry.label.clone(),
+                                endpoints: entry.endpoints.clone(),
+                                kind: PeerInputKind::RegistryEntry,
+                            });
+                        }
+                    }
+                }
+            }
+            return build_live_peer_plan_from_parsed(
+                self.host.as_deref(),
+                parsed_peers,
+                self.autostart,
+                self.tick_ms,
+                registry,
+                true,
+            );
+        }
+        build_live_peer_plan_inner(
+            self.host.as_deref(),
+            &self.peers,
+            self.autostart,
+            self.tick_ms,
+            registry,
+            true,
+        )
+    }
+}
+
+/// Resolved host slots, active focus index, stable origins, and worker specs for live multi-host UIs.
 #[derive(Debug, Clone)]
 pub struct LivePeerPlan {
     pub specs: Vec<PeerSpec>,
     pub initial_slots: Vec<(HostId, PeerStatus)>,
+    pub origins: Vec<PeerOrigin>,
     pub active_idx: usize,
+}
+
+impl LivePeerPlan {
+    /// Returns the resolved endpoint list for each peer slot (empty for local or demo slots).
+    #[must_use]
+    pub fn peer_endpoints(&self) -> Vec<Vec<Endpoint>> {
+        self.specs.iter().map(endpoints_for_spec).collect()
+    }
+}
+
+struct PlanDraft {
+    labels: Vec<HostId>,
+    specs: Vec<PeerSpec>,
+    statuses: Vec<PeerStatus>,
+    origins: Vec<PeerOrigin>,
+}
+
+impl PlanDraft {
+    fn update_remote_at(&mut self, idx: usize, endpoints: Vec<Endpoint>, origin: PeerOrigin) {
+        if let Some(PeerSpec::Remote {
+            endpoints: slot_eps,
+            ..
+        }) = self.specs.get_mut(idx)
+        {
+            *slot_eps = endpoints;
+        }
+        if let Some(st) = self.statuses.get_mut(idx) {
+            *st = PeerStatus::Connecting;
+        }
+        if let Some(slot_origin) = self.origins.get_mut(idx) {
+            *slot_origin = origin;
+        }
+    }
+
+    fn push_or_update_remote(
+        &mut self,
+        label: &HostId,
+        endpoints: Vec<Endpoint>,
+        origin: PeerOrigin,
+        allow_overwrite_remote: bool,
+    ) -> Result<usize, String> {
+        if allow_overwrite_remote
+            && let Some(rel) = self.labels.iter().skip(1).position(|id| id == label)
+        {
+            let idx = rel + 1;
+            self.update_remote_at(idx, endpoints, origin);
+            return Ok(idx);
+        }
+        let final_label = disambiguate_label(&self.labels, label)?;
+        self.labels.push(final_label.clone());
+        self.specs.push(PeerSpec::Remote {
+            label: final_label,
+            endpoints,
+        });
+        self.statuses.push(PeerStatus::Connecting);
+        self.origins.push(origin);
+        Ok(self.labels.len().saturating_sub(1))
+    }
 }
 
 /// Builds deduplicated peer slots and worker specs shared by `baro` TUI and `baro-gui`.
@@ -1441,29 +1813,68 @@ pub fn build_live_peer_plan(
     tick_ms: u64,
     registry: &HostRegistry,
 ) -> Result<LivePeerPlan, String> {
-    let clamped_tick = tick_ms.max(100);
-    let local_label = HostId::new("local").map_err(|err| err.to_string())?;
+    build_live_peer_plan_inner(host, peers, autostart, tick_ms, registry, false)
+}
 
-    let mut labels = vec![local_label.clone()];
-    let mut specs = vec![PeerSpec::LocalDaemonOrFallback {
-        label: local_label,
-        socket_path: default_socket_path(),
-        tcp_fallback: Some(format!("tcp://{}", default_tcp_addr())),
-        autostart,
-        tick_ms: clamped_tick,
-    }];
+fn build_live_peer_plan_inner(
+    host: Option<&str>,
+    peers: &[String],
+    autostart: bool,
+    tick_ms: u64,
+    registry: &HostRegistry,
+    allow_missing_registry_refs: bool,
+) -> Result<LivePeerPlan, String> {
     let mut parsed_peers = Vec::with_capacity(peers.len());
     for raw in peers {
-        parsed_peers.push(parse_peer_input(raw, registry)?);
+        match parse_peer_input(raw, registry) {
+            Ok(parsed) => parsed_peers.push(parsed),
+            Err(_) if allow_missing_registry_refs && !raw.contains("://") && !raw.contains('=') => {
+            }
+            Err(err) => return Err(err),
+        }
     }
+    build_live_peer_plan_from_parsed(
+        host,
+        parsed_peers,
+        autostart,
+        tick_ms,
+        registry,
+        allow_missing_registry_refs,
+    )
+}
 
-    let mut statuses = vec![PeerStatus::Local];
+fn build_live_peer_plan_from_parsed(
+    host: Option<&str>,
+    parsed_peers: Vec<ParsedPeerInput>,
+    autostart: bool,
+    tick_ms: u64,
+    registry: &HostRegistry,
+    allow_missing_registry_refs: bool,
+) -> Result<LivePeerPlan, String> {
+    let clamped_tick = tick_ms.max(100);
+    let local_label = HostId::new("local").map_err(|err| err.to_string())?;
+    let mut draft = PlanDraft {
+        labels: vec![local_label.clone()],
+        specs: vec![PeerSpec::LocalDaemonOrFallback {
+            label: local_label,
+            socket_path: default_socket_path(),
+            tcp_fallback: Some(format!("tcp://{}", default_tcp_addr())),
+            autostart,
+            tick_ms: clamped_tick,
+        }],
+        statuses: vec![PeerStatus::Local],
+        origins: vec![PeerOrigin::Local],
+    };
+
     let mut registry_slots: HashMap<String, usize> = HashMap::new();
-    let mut reserved_labels = collect_reserved_labels(&labels, registry, &parsed_peers)?;
+    let mut reserved_labels = collect_reserved_labels(&draft.labels, registry, &parsed_peers)?;
 
     for entry in registry.list() {
+        let origin = PeerOrigin::Registry {
+            key: entry.label.clone(),
+        };
         if let Some(&slot_idx) = registry_slots.get(entry.label.as_str()) {
-            update_remote_at(&mut specs, &mut statuses, slot_idx, entry.endpoints.clone());
+            draft.update_remote_at(slot_idx, entry.endpoints.clone(), origin);
             continue;
         }
         let label = if entry.label.as_str() == "local" {
@@ -1473,50 +1884,53 @@ pub fn build_live_peer_plan(
         } else {
             entry.label.clone()
         };
-        let slot_idx = push_or_update_remote(
-            &mut labels,
-            &mut specs,
-            &mut statuses,
-            &label,
-            entry.endpoints.clone(),
-            false,
-        )?;
+        let slot_idx =
+            draft.push_or_update_remote(&label, entry.endpoints.clone(), origin, false)?;
         registry_slots.insert(entry.label.as_str().to_string(), slot_idx);
     }
 
     for parsed in parsed_peers {
-        let label = match parsed.kind {
-            PeerInputKind::ExplicitAlias => parsed.label,
+        let (label, origin, allow_overwrite) = match parsed.kind {
+            PeerInputKind::ExplicitAlias => (
+                parsed.label.clone(),
+                PeerOrigin::CliAlias {
+                    label: parsed.label,
+                },
+                true,
+            ),
             PeerInputKind::RegistryEntry => {
+                let origin = PeerOrigin::Registry {
+                    key: parsed.label.clone(),
+                };
                 if let Some(&slot_idx) = registry_slots.get(parsed.label.as_str()) {
-                    update_remote_at(&mut specs, &mut statuses, slot_idx, parsed.endpoints);
+                    draft.update_remote_at(slot_idx, parsed.endpoints, origin);
                     continue;
                 }
-                parsed.label
+                (parsed.label, origin, true)
             }
             PeerInputKind::DerivedUri => {
-                if find_remote_by_endpoints(&specs, &parsed.endpoints).is_some() {
+                if find_cli_adhoc_by_endpoints(&draft.specs, &draft.origins, &parsed.endpoints)
+                    .is_some()
+                {
                     continue;
                 }
-                disambiguate_label(&labels, &parsed.label)?
+                let label = disambiguate_label(&reserved_labels, &parsed.label)?;
+                reserved_labels.push(label.clone());
+                let origin = PeerOrigin::CliAdHoc {
+                    endpoints: parsed.endpoints.clone(),
+                };
+                (label, origin, false)
             }
         };
-        let allow_overwrite = !matches!(parsed.kind, PeerInputKind::DerivedUri);
-        let _ = push_or_update_remote(
-            &mut labels,
-            &mut specs,
-            &mut statuses,
-            &label,
-            parsed.endpoints,
-            allow_overwrite,
-        )?;
+        let _ = draft.push_or_update_remote(&label, parsed.endpoints, origin, allow_overwrite)?;
     }
 
-    let active_idx = apply_host_target(host, &mut labels, &mut specs, &mut statuses, registry)?;
-    let initial_slots = labels.into_iter().zip(statuses).collect();
+    let active_idx = apply_host_target(host, &mut draft, allow_missing_registry_refs)?;
+    let initial_slots = draft.labels.into_iter().zip(draft.statuses).collect();
     Ok(LivePeerPlan {
-        specs,
+        specs: draft.specs,
         initial_slots,
+        origins: draft.origins,
         active_idx,
     })
 }
@@ -1635,84 +2049,55 @@ fn parse_peer_input(raw: &str, registry: &HostRegistry) -> Result<ParsedPeerInpu
 
 fn apply_host_target(
     host: Option<&str>,
-    labels: &mut Vec<HostId>,
-    specs: &mut Vec<PeerSpec>,
-    statuses: &mut Vec<PeerStatus>,
-    registry: &HostRegistry,
+    draft: &mut PlanDraft,
+    allow_missing_registry_refs: bool,
 ) -> Result<usize, String> {
     let Some(target) = host else {
         return Ok(0);
     };
     if target.contains("://") {
         let ep = Endpoint::parse(target).map_err(|err| err.to_string())?;
-        if let Some(existing_idx) = find_remote_by_endpoints(specs, std::slice::from_ref(&ep)) {
+        // Only deduplicate against an existing `CliAdHoc` slot (never a saved `Registry` slot)
+        // so editing or removing a saved host that happened to share the same endpoint cannot
+        // silently redirect an explicit `-S <uri>` session.
+        if let Some(existing_idx) =
+            find_cli_adhoc_by_endpoints(&draft.specs, &draft.origins, std::slice::from_ref(&ep))
+        {
             return Ok(existing_idx);
         }
         let derived = derive_label_from_endpoint(&ep)?;
-        if derived.as_str() != "local"
-            && registry.get(derived.as_str()).is_some()
-            && let Some(pos) = labels.iter().skip(1).position(|id| id == &derived)
-        {
-            let remote_idx = pos + 1;
-            let _ = push_or_update_remote(labels, specs, statuses, &derived, vec![ep], true)?;
-            return Ok(remote_idx);
-        }
-        let label = disambiguate_label(labels, &derived)?;
-        return push_or_update_remote(labels, specs, statuses, &label, vec![ep], false);
+        let label = disambiguate_label(&draft.labels, &derived)?;
+        let origin = PeerOrigin::CliAdHoc {
+            endpoints: vec![ep.clone()],
+        };
+        return draft.push_or_update_remote(&label, vec![ep], origin, false);
     }
-    if let Some(pos) = labels.iter().position(|id| id.as_str() == target) {
+    if let Some(pos) = draft.labels.iter().position(|id| id.as_str() == target) {
         return Ok(pos);
+    }
+    if allow_missing_registry_refs {
+        return Ok(0);
     }
     Err(format!(
         "unknown host `{target}` (add via `baro hosts add` or pass a URI)"
     ))
 }
 
-fn find_remote_by_endpoints(specs: &[PeerSpec], target: &[Endpoint]) -> Option<usize> {
-    specs.iter().enumerate().skip(1).find_map(|(idx, spec)| {
-        matches!(spec, PeerSpec::Remote { endpoints, .. } if endpoints == target).then_some(idx)
-    })
-}
-
-fn update_remote_at(
-    specs: &mut [PeerSpec],
-    statuses: &mut [PeerStatus],
-    idx: usize,
-    endpoints: Vec<Endpoint>,
-) {
-    if let Some(PeerSpec::Remote {
-        endpoints: slot_eps,
-        ..
-    }) = specs.get_mut(idx)
-    {
-        *slot_eps = endpoints;
-    }
-    if let Some(st) = statuses.get_mut(idx) {
-        *st = PeerStatus::Connecting;
-    }
-}
-
-fn push_or_update_remote(
-    labels: &mut Vec<HostId>,
-    specs: &mut Vec<PeerSpec>,
-    statuses: &mut Vec<PeerStatus>,
-    label: &HostId,
-    endpoints: Vec<Endpoint>,
-    allow_overwrite_remote: bool,
-) -> Result<usize, String> {
-    if allow_overwrite_remote && let Some(rel) = labels.iter().skip(1).position(|id| id == label) {
-        let idx = rel + 1;
-        update_remote_at(specs, statuses, idx, endpoints);
-        return Ok(idx);
-    }
-    let final_label = disambiguate_label(labels, label)?;
-    labels.push(final_label.clone());
-    specs.push(PeerSpec::Remote {
-        label: final_label,
-        endpoints,
-    });
-    statuses.push(PeerStatus::Connecting);
-    Ok(labels.len().saturating_sub(1))
+fn find_cli_adhoc_by_endpoints(
+    specs: &[PeerSpec],
+    origins: &[PeerOrigin],
+    target: &[Endpoint],
+) -> Option<usize> {
+    specs
+        .iter()
+        .zip(origins)
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, (spec, origin))| {
+            (matches!(origin, PeerOrigin::CliAdHoc { .. })
+                && matches!(spec, PeerSpec::Remote { endpoints, .. } if endpoints == target))
+            .then_some(idx)
+        })
 }
 
 fn disambiguate_label(labels: &[HostId], base: &HostId) -> Result<HostId, String> {
@@ -1859,14 +2244,198 @@ impl ManagerConfig {
     }
 }
 
+#[derive(Debug)]
+struct WorkerTx {
+    slot_id: u64,
+    tx: mpsc::Sender<(u64, PeerUpdate)>,
+}
+
+impl WorkerTx {
+    fn send(&self, update: PeerUpdate) -> Result<(), mpsc::SendError<(u64, PeerUpdate)>> {
+        self.tx.send((self.slot_id, update))
+    }
+}
+
+const WORKER_RECOVERY_UPTIME: Duration = Duration::from_secs(30);
+
+struct WorkerRuntime {
+    tx: WorkerTx,
+    stop: Arc<AtomicBool>,
+    recovered: Arc<AtomicBool>,
+    signals: Arc<SupervisorSignals>,
+    children: ChildRegistry,
+    config: ManagerConfig,
+}
+
+#[derive(Debug)]
+struct WorkerEntry {
+    slot_id: u64,
+    spec: PeerSpec,
+    origin: PeerOrigin,
+    stop: Arc<AtomicBool>,
+    recovered: Arc<AtomicBool>,
+    children: ChildRegistry,
+    handle: Option<JoinHandle<()>>,
+    spawned_at: Instant,
+    spawn_attempts: u32,
+    next_retry_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerLifecycle {
+    Alive,
+    InBackoff,
+    ReadyToRespawn,
+}
+
+impl WorkerEntry {
+    fn is_alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn demonstrated_recovery(&self) -> bool {
+        self.recovered.load(Ordering::Acquire)
+            || self.spawned_at.elapsed() >= WORKER_RECOVERY_UPTIME
+    }
+
+    /// Snapshots worker liveness once, reaping any finished handle and transitioning prematurely
+    /// exited workers into bounded exponential backoff without re-polling `is_alive()`.
+    fn snapshot_lifecycle(&mut self, now: Instant) -> WorkerLifecycle {
+        if self.is_alive() {
+            return WorkerLifecycle::Alive;
+        }
+        if let Some(handle) = self.handle.take() {
+            self.stop.store(true, Ordering::Release);
+            kill_registry_children(&self.children);
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            if self.demonstrated_recovery() {
+                self.spawn_attempts = 0;
+                self.next_retry_at = None;
+            } else if self.next_retry_at.is_none() {
+                self.spawn_attempts = self.spawn_attempts.saturating_add(1);
+                self.next_retry_at = Some(now + worker_retry_backoff(self.spawn_attempts));
+            }
+        }
+        if self.next_retry_at.is_some_and(|at| now < at) {
+            WorkerLifecycle::InBackoff
+        } else {
+            WorkerLifecycle::ReadyToRespawn
+        }
+    }
+}
+
+fn default_origin_for_spec(spec: &PeerSpec) -> PeerOrigin {
+    match spec {
+        PeerSpec::LocalDaemonOrFallback { .. } => PeerOrigin::Local,
+        PeerSpec::DemoSimulated { label, status, .. } => {
+            if matches!(status, PeerStatus::Local | PeerStatus::LocalFallback { .. }) {
+                PeerOrigin::Local
+            } else {
+                PeerOrigin::Registry { key: label.clone() }
+            }
+        }
+        PeerSpec::Remote { label, .. } => PeerOrigin::Registry { key: label.clone() },
+    }
+}
+
+fn worker_retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    Duration::from_secs((1_u64 << shift).min(30))
+}
+
+fn spec_matches_connection(a: &PeerSpec, b: &PeerSpec) -> bool {
+    match (a, b) {
+        (PeerSpec::Remote { endpoints: lhs, .. }, PeerSpec::Remote { endpoints: rhs, .. }) => {
+            lhs == rhs
+        }
+        _ => a == b,
+    }
+}
+
+fn emit_worker_spawn_failure(tx: &WorkerTx, host_idx: usize, err: &io::Error) {
+    let _ = tx.send(PeerUpdate::Status {
+        host_idx,
+        status: PeerStatus::Reconnecting {
+            last_error: Some(format!("failed to start peer worker: {err}")),
+        },
+    });
+}
+
+#[derive(Debug)]
+struct RetiredWorker {
+    stop: Arc<AtomicBool>,
+    children: ChildRegistry,
+    handle: JoinHandle<()>,
+}
+
+fn kill_registry_children(children: &ChildRegistry) {
+    let slots: Vec<ChildSlot> = match children.lock() {
+        Ok(mut guard) => guard.drain(..).collect(),
+        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+    };
+    let mut to_reap = Vec::new();
+    for slot in slots {
+        if let Ok(mut guard) = slot.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            to_reap.push(child);
+        }
+    }
+    for mut child in to_reap {
+        let _ = child.wait();
+    }
+}
+
+fn remap_update_host_idx(update: PeerUpdate, host_idx: usize) -> PeerUpdate {
+    match update {
+        PeerUpdate::Backfill { frames, status, .. } => PeerUpdate::Backfill {
+            host_idx,
+            frames,
+            status,
+        },
+        PeerUpdate::Tick {
+            snapshot, status, ..
+        } => PeerUpdate::Tick {
+            host_idx,
+            snapshot,
+            status,
+        },
+        PeerUpdate::Status { status, .. } => PeerUpdate::Status { host_idx, status },
+        PeerUpdate::Provenance {
+            source_kind,
+            history_capacity,
+            tick_ms,
+            ..
+        } => PeerUpdate::Provenance {
+            host_idx,
+            source_kind,
+            history_capacity,
+            tick_ms,
+        },
+        PeerUpdate::StaleGap { gap, .. } => PeerUpdate::StaleGap { host_idx, gap },
+    }
+}
+
+fn endpoints_for_spec(spec: &PeerSpec) -> Vec<Endpoint> {
+    match spec {
+        PeerSpec::Remote { endpoints, .. } => endpoints.clone(),
+        PeerSpec::LocalDaemonOrFallback { .. } | PeerSpec::DemoSimulated { .. } => Vec::new(),
+    }
+}
+
 /// Background multi-host worker supervisor funneling delta streams into one non-blocking channel.
 #[derive(Debug)]
 pub struct MultiHostManager {
-    shutdown: Arc<AtomicBool>,
     signals: Arc<SupervisorSignals>,
-    children: ChildRegistry,
-    handles: Vec<JoinHandle<()>>,
-    rx: mpsc::Receiver<PeerUpdate>,
+    config: ManagerConfig,
+    tx: mpsc::Sender<(u64, PeerUpdate)>,
+    rx: mpsc::Receiver<(u64, PeerUpdate)>,
+    next_slot_id: u64,
+    workers: Vec<WorkerEntry>,
+    retired: Vec<RetiredWorker>,
     peer_endpoints: Vec<Vec<Endpoint>>,
 }
 
@@ -1880,52 +2449,277 @@ impl MultiHostManager {
     /// Launches one background worker thread per host in `specs` with custom [`ManagerConfig`].
     #[must_use]
     pub fn start_with_config(specs: Vec<PeerSpec>, config: ManagerConfig) -> Self {
+        let origins = specs.iter().map(default_origin_for_spec).collect();
+        Self::start_with_origins(specs, origins, config)
+    }
+
+    /// Launches background workers for a resolved [`LivePeerPlan`], preserving exact peer origins.
+    #[must_use]
+    pub fn start_plan(plan: &LivePeerPlan) -> Self {
+        Self::start_plan_with_config(plan, ManagerConfig::from_env())
+    }
+
+    /// Launches background workers for a resolved [`LivePeerPlan`] with custom [`ManagerConfig`].
+    #[must_use]
+    pub fn start_plan_with_config(plan: &LivePeerPlan, config: ManagerConfig) -> Self {
+        Self::start_with_origins(plan.specs.clone(), plan.origins.clone(), config)
+    }
+
+    fn start_with_origins(
+        specs: Vec<PeerSpec>,
+        origins: Vec<PeerOrigin>,
+        config: ManagerConfig,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
         let signals = Arc::new(SupervisorSignals::default());
+        let mut manager = Self {
+            signals,
+            config,
+            tx,
+            rx,
+            next_slot_id: 1,
+            workers: Vec::with_capacity(specs.len()),
+            retired: Vec::new(),
+            peer_endpoints: Vec::with_capacity(specs.len()),
+        };
+        manager.reconcile_peers_with_origins(specs, origins);
+        manager
+    }
+
+    fn spawn_worker(
+        &mut self,
+        host_idx: usize,
+        spec: PeerSpec,
+        origin: PeerOrigin,
+        prev_attempts: u32,
+    ) -> WorkerEntry {
+        let slot_id = self.next_slot_id;
+        self.next_slot_id = self.next_slot_id.saturating_add(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let recovered = Arc::new(AtomicBool::new(false));
         let children: ChildRegistry = Arc::default();
-        let mut handles = Vec::with_capacity(specs.len());
-        let peer_endpoints: Vec<Vec<Endpoint>> = specs
-            .iter()
-            .map(|spec| match spec {
-                PeerSpec::Remote { endpoints, .. } => endpoints.clone(),
-                PeerSpec::LocalDaemonOrFallback { .. } | PeerSpec::DemoSimulated { .. } => {
-                    Vec::new()
-                }
+        let failure_tx = WorkerTx {
+            slot_id,
+            tx: self.tx.clone(),
+        };
+        let rt = WorkerRuntime {
+            tx: WorkerTx {
+                slot_id,
+                tx: self.tx.clone(),
+            },
+            stop: Arc::clone(&stop),
+            recovered: Arc::clone(&recovered),
+            signals: Arc::clone(&self.signals),
+            children: Arc::clone(&children),
+            config: self.config,
+        };
+        let worker_spec = spec.clone();
+        let spawned_at = Instant::now();
+        let (handle, spawn_attempts, next_retry_at) = match thread::Builder::new()
+            .name(format!("baro-peer-{slot_id}"))
+            .spawn(move || {
+                run_peer_worker(host_idx, worker_spec, &rt);
+            }) {
+            Ok(handle) => (Some(handle), prev_attempts, None),
+            Err(err) => {
+                emit_worker_spawn_failure(&failure_tx, host_idx, &err);
+                let attempts = prev_attempts.saturating_add(1);
+                (
+                    None,
+                    attempts,
+                    Some(Instant::now() + worker_retry_backoff(attempts)),
+                )
+            }
+        };
+        WorkerEntry {
+            slot_id,
+            spec,
+            origin,
+            stop,
+            recovered,
+            children,
+            handle,
+            spawned_at,
+            spawn_attempts,
+            next_retry_at,
+        }
+    }
+
+    fn prune_retired(&mut self) {
+        let mut remaining = Vec::with_capacity(self.retired.len());
+        for worker in self.retired.drain(..) {
+            if worker.handle.is_finished() {
+                let _ = worker.handle.join();
+            } else {
+                remaining.push(worker);
+            }
+        }
+        self.retired = remaining;
+    }
+
+    /// Dynamically reconciles running peer workers against `next_specs` without disconnecting
+    /// unchanged peers or blocking the UI thread on stopped workers.
+    pub fn reconcile_peers(&mut self, next_specs: Vec<PeerSpec>) {
+        let origins = next_specs.iter().map(default_origin_for_spec).collect();
+        self.reconcile_peers_with_origins(next_specs, origins);
+    }
+
+    /// Dynamically reconciles running peer workers against `next_specs` and `next_origins`.
+    ///
+    /// A running worker is reused strictly when both its stable [`PeerOrigin`] and connection
+    /// endpoints match, keeping worker backfill/provenance lifecycle aligned with UI slot reuse.
+    pub fn reconcile_peers_with_origins(
+        &mut self,
+        next_specs: Vec<PeerSpec>,
+        next_origins: Vec<PeerOrigin>,
+    ) {
+        self.prune_retired();
+        let now = Instant::now();
+        let old_workers: Vec<Option<(WorkerEntry, WorkerLifecycle)>> = self
+            .workers
+            .drain(..)
+            .map(|mut w| {
+                let state = w.snapshot_lifecycle(now);
+                Some((w, state))
             })
             .collect();
+        self.reconcile_peers_with_snapshots(next_specs, next_origins, old_workers);
+    }
 
-        for (host_idx, spec) in specs.into_iter().enumerate() {
-            let worker_tx = tx.clone();
-            let worker_stop = Arc::clone(&shutdown);
-            let worker_signals = Arc::clone(&signals);
-            let worker_children = Arc::clone(&children);
-            if let Ok(handle) = thread::Builder::new()
-                .name(format!("baro-peer-{host_idx}"))
-                .spawn(move || {
-                    run_peer_worker(
-                        host_idx,
-                        spec,
-                        &worker_tx,
-                        &worker_stop,
-                        &worker_signals,
-                        &worker_children,
-                        config,
-                    );
+    fn reconcile_peers_with_snapshots(
+        &mut self,
+        next_specs: Vec<PeerSpec>,
+        next_origins: Vec<PeerOrigin>,
+        mut old_workers: Vec<Option<(WorkerEntry, WorkerLifecycle)>>,
+    ) {
+        let mut next_workers = Vec::with_capacity(next_specs.len());
+        let mut next_endpoints = Vec::with_capacity(next_specs.len());
+
+        for (host_idx, (spec, origin)) in next_specs.into_iter().zip(next_origins).enumerate() {
+            next_endpoints.push(endpoints_for_spec(&spec));
+            if let Some((mut slot, _)) = old_workers
+                .iter_mut()
+                .find(|entry| {
+                    entry.as_ref().is_some_and(|(w, state)| {
+                        matches!(state, WorkerLifecycle::Alive | WorkerLifecycle::InBackoff)
+                            && w.origin == origin
+                            && spec_matches_connection(&w.spec, &spec)
+                    })
                 })
+                .and_then(Option::take)
             {
-                handles.push(handle);
+                slot.spec = spec;
+                next_workers.push(slot);
+            } else {
+                let prev_attempts = old_workers
+                    .iter_mut()
+                    .find(|entry| {
+                        entry.as_ref().is_some_and(|(w, state)| {
+                            *state == WorkerLifecycle::ReadyToRespawn
+                                && w.origin == origin
+                                && spec_matches_connection(&w.spec, &spec)
+                        })
+                    })
+                    .and_then(Option::take)
+                    .map_or(0, |(w, _)| w.spawn_attempts);
+                next_workers.push(self.spawn_worker(host_idx, spec, origin, prev_attempts));
             }
         }
 
-        Self {
-            shutdown,
-            signals,
-            children,
-            handles,
-            rx,
-            peer_endpoints,
+        for (worker, _) in old_workers.into_iter().flatten() {
+            worker.stop.store(true, Ordering::Release);
+            kill_registry_children(&worker.children);
+            if let Some(handle) = worker.handle {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    self.retired.push(RetiredWorker {
+                        stop: worker.stop,
+                        children: worker.children,
+                        handle,
+                    });
+                }
+            }
         }
+
+        self.workers = next_workers;
+        self.peer_endpoints = next_endpoints;
+    }
+
+    /// Reconciles running workers against an updated [`HostRegistry`] using `session`.
+    ///
+    /// Returns `Ok(Some(plan))` when the live peer list, peer origins, or endpoints changed or
+    /// when a failed/finished worker needs respawning; returns `Ok(None)` when running workers
+    /// already match `registry` (including workers waiting on retry backoff deadlines).
+    ///
+    /// # Errors
+    /// Returns an error if rebuilding the live peer plan fails.
+    pub fn reconcile_registry(
+        &mut self,
+        session: &LiveSessionConfig,
+        registry: &HostRegistry,
+    ) -> Result<Option<LivePeerPlan>, String> {
+        let plan = session.rebuild_plan_for_reload(registry)?;
+        let now = Instant::now();
+        let states: Vec<WorkerLifecycle> = self
+            .workers
+            .iter_mut()
+            .map(|worker| worker.snapshot_lifecycle(now))
+            .collect();
+        let unchanged = self.workers.len() == plan.specs.len()
+            && self
+                .workers
+                .iter()
+                .zip(&states)
+                .zip(plan.specs.iter().zip(&plan.origins))
+                .all(|((worker, &state), (spec, origin))| {
+                    matches!(state, WorkerLifecycle::Alive | WorkerLifecycle::InBackoff)
+                        && &worker.spec == spec
+                        && &worker.origin == origin
+                });
+        if unchanged {
+            return Ok(None);
+        }
+        self.prune_retired();
+        let old_workers: Vec<Option<(WorkerEntry, WorkerLifecycle)>> =
+            self.workers.drain(..).zip(states).map(Some).collect();
+        self.reconcile_peers_with_snapshots(plan.specs.clone(), plan.origins.clone(), old_workers);
+        Ok(Some(plan))
+    }
+
+    /// Retries any missing or finished worker threads whose bounded backoff deadline has elapsed,
+    /// without touching healthy workers or requiring an external `hosts.json` change.
+    ///
+    /// Prematurely exited workers that never demonstrated recovery (successful connect/frame or
+    /// sustained uptime) enter bounded exponential backoff before respawning so a crash-looping
+    /// worker cannot tight-loop thread creation.
+    pub fn retry_dead_workers(&mut self) -> bool {
+        self.prune_retired();
+        let now = Instant::now();
+        let mut due: Vec<usize> = Vec::new();
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
+            if worker.snapshot_lifecycle(now) == WorkerLifecycle::ReadyToRespawn {
+                due.push(idx);
+            }
+        }
+        if due.is_empty() {
+            return false;
+        }
+        for idx in due {
+            let Some(old) = self.workers.get_mut(idx) else {
+                continue;
+            };
+            let spec = old.spec.clone();
+            let origin = old.origin.clone();
+            let prev_attempts = old.spawn_attempts;
+            old.stop.store(true, Ordering::Release);
+            kill_registry_children(&old.children);
+            let replacement = self.spawn_worker(idx, spec, origin, prev_attempts);
+            if let Some(slot) = self.workers.get_mut(idx) {
+                *slot = replacement;
+            }
+        }
+        true
     }
 
     /// Configured endpoints for the peer slot at `host_idx` (empty for local or demo slots).
@@ -1969,11 +2763,16 @@ impl MultiHostManager {
     }
 
     /// Drains all currently queued updates without blocking the UI thread.
+    ///
+    /// Updates from stopped or removed workers are discarded automatically, and updates from
+    /// reordered workers are remapped to their current slot index.
     #[must_use]
     pub fn drain_updates(&self) -> Vec<PeerUpdate> {
         let mut out = Vec::new();
-        while let Ok(upd) = self.rx.try_recv() {
-            out.push(upd);
+        while let Ok((slot_id, upd)) = self.rx.try_recv() {
+            if let Some(host_idx) = self.workers.iter().position(|w| w.slot_id == slot_id) {
+                out.push(remap_update_host_idx(upd, host_idx));
+            }
         }
         out
     }
@@ -1981,38 +2780,30 @@ impl MultiHostManager {
 
 impl Drop for MultiHostManager {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let slots: Vec<ChildSlot> = match self.children.lock() {
-            Ok(mut guard) => guard.drain(..).collect(),
-            Err(poisoned) => poisoned.into_inner().drain(..).collect(),
-        };
-        let mut to_reap = Vec::new();
-        for slot in slots {
-            if let Ok(mut guard) = slot.lock()
-                && let Some(mut child) = guard.take()
-            {
-                let _ = child.kill();
-                to_reap.push(child);
+        for worker in &self.workers {
+            worker.stop.store(true, Ordering::Release);
+        }
+        for worker in &self.retired {
+            worker.stop.store(true, Ordering::Release);
+        }
+        for worker in &self.workers {
+            kill_registry_children(&worker.children);
+        }
+        for worker in &self.retired {
+            kill_registry_children(&worker.children);
+        }
+        for mut worker in self.workers.drain(..) {
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
             }
         }
-        for mut child in to_reap {
-            let _ = child.wait();
-        }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        for worker in self.retired.drain(..) {
+            let _ = worker.handle.join();
         }
     }
 }
 
-fn run_peer_worker(
-    host_idx: usize,
-    spec: PeerSpec,
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &Arc<AtomicBool>,
-    signals: &SupervisorSignals,
-    children: &ChildRegistry,
-    config: ManagerConfig,
-) {
+fn run_peer_worker(host_idx: usize, spec: PeerSpec, rt: &WorkerRuntime) {
     match spec {
         PeerSpec::DemoSimulated {
             label,
@@ -2020,6 +2811,7 @@ fn run_peer_worker(
             scenario,
             preseed_count,
             tick_ms,
+            status,
         } => {
             let ctx = DemoContext {
                 host_idx,
@@ -2028,16 +2820,15 @@ fn run_peer_worker(
                 scenario,
                 preseed_count,
                 tick_ms,
+                status: &status,
             };
-            run_demo_worker(&ctx, tx, shutdown);
+            run_demo_worker(&ctx, &rt.tx, &rt.stop, &rt.recovered);
         }
         PeerSpec::Remote {
             label: _,
             endpoints,
         } => {
-            run_remote_worker(
-                host_idx, &endpoints, tx, shutdown, signals, children, None, config,
-            );
+            run_remote_worker(host_idx, &endpoints, rt, None);
         }
         PeerSpec::LocalDaemonOrFallback {
             label: _,
@@ -2064,16 +2855,7 @@ fn run_peer_worker(
                 },
                 _ => PeerStatus::Local,
             };
-            run_remote_worker(
-                host_idx,
-                &endpoints,
-                tx,
-                shutdown,
-                signals,
-                children,
-                Some((tick_ms, &fallback)),
-                config,
-            );
+            run_remote_worker(host_idx, &endpoints, rt, Some((tick_ms, &fallback)));
         }
     }
 }
@@ -2085,9 +2867,15 @@ struct DemoContext<'a> {
     scenario: SimScenario,
     preseed_count: usize,
     tick_ms: u64,
+    status: &'a PeerStatus,
 }
 
-fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdown: &AtomicBool) {
+fn run_demo_worker(
+    ctx: &DemoContext<'_>,
+    tx: &WorkerTx,
+    shutdown: &AtomicBool,
+    recovered: &AtomicBool,
+) {
     let mut sim = SimCollector::with_scenario(ctx.seed, ctx.scenario);
     let mut preseed = sim.preseed_history(ctx.preseed_count.max(1));
     for frame in &mut preseed {
@@ -2108,12 +2896,13 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
         .send(PeerUpdate::Backfill {
             host_idx: ctx.host_idx,
             frames: preseed,
-            status: PeerStatus::Local,
+            status: ctx.status.clone(),
         })
         .is_err()
     {
         return;
     }
+    recovered.store(true, Ordering::Release);
 
     let sleep_dur = Duration::from_millis(ctx.tick_ms.max(100));
     while !shutdown.load(Ordering::Acquire) {
@@ -2127,7 +2916,7 @@ fn run_demo_worker(ctx: &DemoContext<'_>, tx: &mpsc::Sender<PeerUpdate>, shutdow
                 .send(PeerUpdate::Tick {
                     host_idx: ctx.host_idx,
                     snapshot: Box::new(snap),
-                    status: PeerStatus::Local,
+                    status: ctx.status.clone(),
                 })
                 .is_err()
             {
@@ -2176,25 +2965,34 @@ fn collect_until_retry(
     while !ctx.shutdown.load(Ordering::Acquire)
         && start.elapsed() < Duration::from_millis(backoff_ms)
     {
-        let update = match native.collect() {
+        let (update, collected_ok) = match native.collect() {
             Ok(snapshot) => {
                 // The daemon may still be behind these samples. Subscribe live without replaying older history.
                 *last_seen_ts = Some(u64::MAX);
-                PeerUpdate::Tick {
-                    host_idx: ctx.host_idx,
-                    snapshot: Box::new(snapshot),
-                    status: status.clone(),
-                }
+                (
+                    PeerUpdate::Tick {
+                        host_idx: ctx.host_idx,
+                        snapshot: Box::new(snapshot),
+                        status: status.clone(),
+                    },
+                    true,
+                )
             }
-            Err(err) => PeerUpdate::Status {
-                host_idx: ctx.host_idx,
-                status: PeerStatus::Reconnecting {
-                    last_error: Some(err.to_string()),
+            Err(err) => (
+                PeerUpdate::Status {
+                    host_idx: ctx.host_idx,
+                    status: PeerStatus::Reconnecting {
+                        last_error: Some(err.to_string()),
+                    },
                 },
-            },
+                false,
+            ),
         };
         if ctx.tx.send(update).is_err() {
             return;
+        }
+        if collected_ok {
+            ctx.recovered.store(true, Ordering::Release);
         }
         // A short first interval gives CPU, disk and network counters a second sample.
         let wait = if first { 150 } else { effective_tick_ms };
@@ -2217,9 +3015,10 @@ enum StreamOutcome {
 
 struct StreamCtx<'a> {
     host_idx: usize,
-    tx: &'a mpsc::Sender<PeerUpdate>,
+    tx: &'a WorkerTx,
     shutdown_arc: &'a Arc<AtomicBool>,
     shutdown: &'a AtomicBool,
+    recovered: &'a AtomicBool,
     signals: &'a SupervisorSignals,
     children: &'a ChildRegistry,
     endpoints: &'a [Endpoint],
@@ -2452,11 +3251,7 @@ fn ordered_endpoint_indices(endpoints: &[Endpoint], last_working_idx: Option<usi
     order
 }
 
-fn emit_supervisor_gaps(
-    host_idx: usize,
-    tx: &mpsc::Sender<PeerUpdate>,
-    actions: Vec<SupervisorAction>,
-) -> bool {
+fn emit_supervisor_gaps(host_idx: usize, tx: &WorkerTx, actions: Vec<SupervisorAction>) -> bool {
     for action in actions {
         if let SupervisorAction::RecordGap(gap) = action
             && tx.send(PeerUpdate::StaleGap { host_idx, gap }).is_err()
@@ -2560,10 +3355,10 @@ impl WorkerLoopState {
     ) -> AttemptControl {
         let route = RouteKind::from_endpoint(ep);
         if let Err(err) = stream.set_read_timeout(Some(ctx.stream_read_timeout)) {
-            return AttemptControl::TryNext(format!("{ep}: {err}"));
+            return AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()));
         }
         if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
-            return AttemptControl::TryNext(format!("{ep}: {err}"));
+            return AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()));
         }
         match stream_endpoint(
             ctx,
@@ -2594,7 +3389,9 @@ impl WorkerLoopState {
                 self.promoted_stream = Some((endpoint_idx, next_stream, next_transport));
                 AttemptControl::RestartCycle
             }
-            StreamOutcome::HandshakeFailed(err) => AttemptControl::TryNext(format!("{ep}: {err}")),
+            StreamOutcome::HandshakeFailed(err) => {
+                AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()))
+            }
             StreamOutcome::Disconnected(err) => {
                 self.ever_connected = self.collector.is_none();
                 self.last_working_idx = Some(idx);
@@ -2602,7 +3399,7 @@ impl WorkerLoopState {
                     now_ms: supervisor_now_ms(self.origin),
                     reason: err.to_string(),
                 });
-                AttemptControl::Backoff(format!("{ep}: {err}"))
+                AttemptControl::Backoff(format!("{}: {err}", ep.transport_name()))
             }
         }
     }
@@ -2615,18 +3412,15 @@ enum AttemptControl {
     Backoff(String),
 }
 
-// REASON(2026-12-23): Worker loop coordinates endpoints, supervisor signals, and fallback state cleanly.
-#[allow(clippy::too_many_arguments)]
 fn run_remote_worker(
     host_idx: usize,
     endpoints: &[Endpoint],
-    tx: &mpsc::Sender<PeerUpdate>,
-    shutdown: &Arc<AtomicBool>,
-    signals: &SupervisorSignals,
-    children: &ChildRegistry,
+    rt: &WorkerRuntime,
     local_fallback: Option<(u64, &PeerStatus)>,
-    config: ManagerConfig,
 ) {
+    let shutdown = &rt.stop;
+    let signals = rt.signals.as_ref();
+    let config = rt.config;
     let mut state = WorkerLoopState::new(endpoints, signals, config);
     let handshake_timeout = config.handshake_timeout.max(Duration::from_millis(50));
     let stream_read_timeout = config
@@ -2636,11 +3430,12 @@ fn run_remote_worker(
         .max(Duration::from_millis(10));
     let ctx = StreamCtx {
         host_idx,
-        tx,
+        tx: &rt.tx,
         shutdown_arc: shutdown,
         shutdown: shutdown.as_ref(),
+        recovered: rt.recovered.as_ref(),
         signals,
-        children,
+        children: &rt.children,
         endpoints,
         is_local: local_fallback.is_some(),
         handshake_timeout,
@@ -2740,7 +3535,7 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
                     route,
                     reachable: false,
                 });
-                last_err = format!("{ep}: {err}");
+                last_err = format!("{}: {err}", ep.transport_name());
                 continue;
             }
         };
@@ -2864,6 +3659,7 @@ fn stream_endpoint(
     ) else {
         return StreamOutcome::ChannelClosed;
     };
+    ctx.recovered.store(true, Ordering::Release);
     *backoff_ms = 500;
     *last_seen_ts = batch_last_ts;
 
@@ -3129,13 +3925,18 @@ fn emit_live_tick_snap(
     {
         return false;
     }
-    ctx.tx
+    let sent = ctx
+        .tx
         .send(PeerUpdate::Tick {
             host_idx: ctx.host_idx,
             snapshot: Box::new(snap),
             status: status.clone(),
         })
-        .is_ok()
+        .is_ok();
+    if sent {
+        ctx.recovered.store(true, Ordering::Release);
+    }
+    sent
 }
 
 enum ReadPoll {
@@ -3508,13 +4309,31 @@ mod tests {
             let _ = ssh_stream.read(&mut buf);
         });
 
-        let (_tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let manager = MultiHostManager {
-            shutdown: Arc::new(AtomicBool::new(false)),
             signals: Arc::new(SupervisorSignals::default()),
-            children,
-            handles: vec![handle],
+            config: ManagerConfig::default(),
+            tx,
             rx,
+            next_slot_id: 2,
+            workers: vec![WorkerEntry {
+                slot_id: 1,
+                spec: PeerSpec::Remote {
+                    label: HostId::new("hanging-ssh").expect("id"),
+                    endpoints: Vec::new(),
+                },
+                origin: PeerOrigin::Registry {
+                    key: HostId::new("hanging-ssh").expect("id"),
+                },
+                stop: Arc::new(AtomicBool::new(false)),
+                recovered: Arc::new(AtomicBool::new(false)),
+                children,
+                handle: Some(handle),
+                spawned_at: Instant::now(),
+                spawn_attempts: 0,
+                next_retry_at: None,
+            }],
+            retired: Vec::new(),
             peer_endpoints: Vec::new(),
         };
 
@@ -4151,5 +4970,1050 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(CAP_SLOTS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn live_session_reload_drops_removed_registry_selector_and_keeps_adhoc_uris() {
+        let mut reg = HostRegistry::default();
+        reg.upsert(baro_core::hosts::HostEntry {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: 47621,
+            }],
+            icon: None,
+        });
+        let session = LiveSessionConfig::new(
+            Some(String::from("lab")),
+            vec![
+                String::from("lab"),
+                String::from("adhoc=tcp://127.0.0.1:47699"),
+            ],
+            false,
+            1_000,
+        );
+        let initial = session.build_initial_plan(&reg).expect("initial plan");
+        assert_eq!(initial.active_idx, 1);
+        assert_eq!(initial.initial_slots.len(), 3);
+
+        // Removing `lab` from hosts.json must succeed on reload and omit `lab` while keeping local + adhoc.
+        let empty = HostRegistry::default();
+        let reloaded = session
+            .rebuild_plan_for_reload(&empty)
+            .expect("reload plan after active removal");
+        let labels: Vec<&str> = reloaded
+            .initial_slots
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(labels, vec!["local", "adhoc"]);
+        assert_eq!(reloaded.active_idx, 0);
+
+        // Removing saved `lab` while an ad-hoc `--peer tcp://lab:47699` exists must keep distinct
+        // origins (Registry vs CliAdHoc) so the ad-hoc peer does not impersonate removed `lab`.
+        let adhoc_session = LiveSessionConfig::new(
+            Some(String::from("lab")),
+            vec![String::from("tcp://lab:47699")],
+            false,
+            1_000,
+        );
+        let init_adhoc = adhoc_session.build_initial_plan(&reg).expect("init adhoc");
+        assert_eq!(
+            init_adhoc.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("id"),
+            })
+        );
+        let adhoc_ep = Endpoint::Tcp {
+            host: String::from("lab"),
+            port: 47699,
+        };
+        assert_eq!(
+            init_adhoc.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![adhoc_ep.clone()],
+            })
+        );
+        let after_remove = adhoc_session
+            .rebuild_plan_for_reload(&empty)
+            .expect("reload adhoc");
+        assert_eq!(
+            after_remove.origins.get(1),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![adhoc_ep],
+            })
+        );
+    }
+
+    fn wait_for_slot_host_id(
+        manager: &mut MultiHostManager,
+        expected_idx: usize,
+        expected_host: &HostId,
+        min_ts: u64,
+        forbidden_host: Option<&HostId>,
+    ) -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let mut matched_ts: Option<u64> = None;
+            for upd in manager.drain_updates() {
+                if let Some(forbid) = forbidden_host {
+                    match &upd {
+                        PeerUpdate::Backfill { frames, .. } => {
+                            for snap in frames {
+                                assert_ne!(
+                                    &snap.host.id,
+                                    forbid,
+                                    "stale backfill frame leaked from removed worker `{}`",
+                                    forbid.as_str()
+                                );
+                            }
+                        }
+                        PeerUpdate::Tick { snapshot, .. } => {
+                            assert_ne!(
+                                &snapshot.host.id,
+                                forbid,
+                                "stale tick leaked from removed worker `{}`",
+                                forbid.as_str()
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                let frame = match upd {
+                    PeerUpdate::Backfill {
+                        host_idx, frames, ..
+                    } if host_idx == expected_idx => frames.into_iter().last(),
+                    PeerUpdate::Tick {
+                        host_idx, snapshot, ..
+                    } if host_idx == expected_idx => Some(*snapshot),
+                    _ => None,
+                };
+                if let Some(snap) = frame
+                    && &snap.host.id == expected_host
+                    && snap.timestamp_ms > min_ts
+                {
+                    matched_ts = Some(
+                        matched_ts.map_or(snap.timestamp_ms, |prev| prev.max(snap.timestamp_ms)),
+                    );
+                }
+            }
+            if let Some(ts) = matched_ts {
+                return Some(ts);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn assert_renamed_worker_backfills_and_reports_provenance(
+        manager: &mut MultiHostManager,
+        session: &LiveSessionConfig,
+        beta_ep: &Endpoint,
+    ) {
+        let renamed_beta = registry_from(&[("beta-renamed", beta_ep)]);
+        let renamed_plan = manager
+            .reconcile_registry(session, &renamed_beta)
+            .expect("renamed")
+            .expect("rename must reconcile worker");
+        assert_eq!(renamed_plan.initial_slots.len(), 2);
+        let mut saw_backfill = false;
+        let mut saw_provenance = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !(saw_backfill && saw_provenance) && Instant::now() < deadline {
+            for upd in manager.drain_updates() {
+                match upd {
+                    PeerUpdate::Backfill { host_idx: 1, .. } => saw_backfill = true,
+                    PeerUpdate::Provenance { host_idx: 1, .. } => saw_provenance = true,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_backfill && saw_provenance,
+            "renamed host worker must emit Backfill ({saw_backfill}) and Provenance ({saw_provenance})"
+        );
+    }
+
+    fn registry_from(entries: &[(&str, &Endpoint)]) -> HostRegistry {
+        let mut reg = HostRegistry::default();
+        for (label, ep) in entries {
+            reg.upsert(baro_core::hosts::HostEntry {
+                label: HostId::new(*label).expect("id"),
+                endpoints: vec![(*ep).clone()],
+                icon: None,
+            });
+        }
+        reg
+    }
+
+    #[test]
+    fn multi_host_manager_reconcile_registry_remaps_and_drops_removed_workers() {
+        use baro_core::sim::{SimCollector, SimScenario};
+
+        use crate::server::{DaemonConfig, DaemonServer};
+
+        let cfg = DaemonConfig {
+            tick_ms: 100,
+            ..DaemonConfig::default()
+        };
+        let alpha_srv = DaemonServer::spawn(
+            SimCollector::with_scenario(19, SimScenario::AgentsMemory),
+            cfg,
+        )
+        .expect("alpha server");
+        let (alpha_addr, alpha_listener) = alpha_srv.serve_tcp("127.0.0.1:0").expect("alpha tcp");
+        let beta_srv = DaemonServer::spawn(
+            SimCollector::with_scenario(29, SimScenario::MlDataloader),
+            DaemonConfig {
+                tick_ms: 100,
+                ..DaemonConfig::default()
+            },
+        )
+        .expect("beta server");
+        let (beta_addr, beta_listener) = beta_srv.serve_tcp("127.0.0.1:0").expect("beta tcp");
+        let alpha_id = alpha_srv.host_id().clone();
+        let beta_id = beta_srv.host_id().clone();
+        assert_ne!(alpha_id, beta_id);
+
+        let alpha_ep = Endpoint::parse(&format!("tcp://{alpha_addr}")).expect("alpha ep");
+        let beta_ep = Endpoint::parse(&format!("tcp://{beta_addr}")).expect("beta ep");
+
+        let session = LiveSessionConfig::new(None, Vec::new(), false, 100);
+        let reg = registry_from(&[("alpha", &alpha_ep)]);
+        let initial = session.build_initial_plan(&reg).expect("initial");
+        let mut manager = MultiHostManager::start_plan_with_config(
+            &initial,
+            ManagerConfig {
+                handshake_timeout: Duration::from_secs(2),
+                stream_read_timeout: Duration::from_millis(250),
+                ..ManagerConfig::default()
+            },
+        );
+        let alpha_ts0 = wait_for_slot_host_id(&mut manager, 1, &alpha_id, 0, None)
+            .expect("initial alpha frame at slot 1");
+        assert!(
+            manager
+                .reconcile_registry(&session, &reg)
+                .expect("unchanged")
+                .is_none()
+        );
+
+        // Add beta and reorder [beta, alpha]: fresh live updates must remap to idx 1=beta, idx 2=alpha.
+        let reordered = registry_from(&[("beta", &beta_ep), ("alpha", &alpha_ep)]);
+        let plan = manager
+            .reconcile_registry(&session, &reordered)
+            .expect("reordered")
+            .expect("plan changed");
+        assert_eq!(plan.initial_slots.len(), 3);
+        assert_eq!(manager.peer_endpoints(1), std::slice::from_ref(&beta_ep));
+        assert_eq!(manager.peer_endpoints(2), std::slice::from_ref(&alpha_ep));
+
+        let beta_ts1 = wait_for_slot_host_id(&mut manager, 1, &beta_id, 0, None)
+            .expect("beta frames mapped to slot 1 after reorder");
+        let _alpha_ts1 = wait_for_slot_host_id(&mut manager, 2, &alpha_id, alpha_ts0, None)
+            .expect("fresh alpha frames mapped to slot 2 after reorder");
+
+        // Remove alpha while keeping beta: assert ZERO leaked alpha frames across the entire wait!
+        let only_beta = registry_from(&[("beta", &beta_ep)]);
+        let removed_plan = manager
+            .reconcile_registry(&session, &only_beta)
+            .expect("removed")
+            .expect("plan changed");
+        assert_eq!(removed_plan.initial_slots.len(), 2);
+        assert_eq!(manager.peer_endpoints(1), std::slice::from_ref(&beta_ep));
+        assert_eq!(manager.peer_endpoints(2), []);
+
+        let _ = wait_for_slot_host_id(&mut manager, 1, &beta_id, beta_ts1, Some(&alpha_id))
+            .expect("beta keeps streaming after alpha removal without leaking alpha frames");
+
+        assert_renamed_worker_backfills_and_reports_provenance(&mut manager, &session, &beta_ep);
+
+        drop(manager);
+        alpha_srv.shutdown();
+        beta_srv.shutdown();
+        alpha_listener.join().expect("alpha listener");
+        beta_listener.join().expect("beta listener");
+    }
+
+    #[test]
+    fn reconcile_registry_detects_origin_change_with_identical_specs() {
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let reg = registry_from(&[("lab", &ep)]);
+        let alias_session = LiveSessionConfig::new(
+            None,
+            vec![String::from("lab=tcp://127.0.0.1:1")],
+            false,
+            1_000,
+        );
+        let registry_session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+        let initial = alias_session
+            .build_initial_plan(&HostRegistry::default())
+            .expect("initial");
+        assert_eq!(
+            initial.origins.get(1),
+            Some(&PeerOrigin::CliAlias {
+                label: HostId::new("lab").expect("id"),
+            })
+        );
+        let mut manager = MultiHostManager::start_plan_with_config(
+            &initial,
+            ManagerConfig {
+                handshake_timeout: Duration::from_millis(50),
+                stream_read_timeout: Duration::from_millis(50),
+                ..ManagerConfig::default()
+            },
+        );
+        let before_slot_id = manager.workers.get(1).expect("slot 1").slot_id;
+        assert!(manager.workers.get(1).is_some_and(WorkerEntry::is_alive));
+
+        // Reconciling against a registry session produces identical `specs` (label `lab` + `ep`)
+        // while changing slot 1's origin from CliAlias -> Registry; reconcile_registry must detect
+        // this origin change and replace the worker.
+        let reloaded = manager
+            .reconcile_registry(&registry_session, &reg)
+            .expect("reconcile")
+            .expect("origin change must trigger reconciliation");
+        assert_eq!(reloaded.specs, initial.specs);
+        assert_ne!(reloaded.origins, initial.origins);
+        assert_eq!(
+            reloaded.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("id"),
+            })
+        );
+        let registry_slot_id = manager.workers.get(1).expect("slot 1").slot_id;
+        assert_ne!(
+            registry_slot_id, before_slot_id,
+            "origin change must replace worker rather than reusing old slot"
+        );
+
+        // Direct `reconcile_peers_with_origins` with identical `specs` and changed origin must
+        // likewise replace slot 1.
+        manager.reconcile_peers_with_origins(
+            reloaded.specs,
+            vec![
+                PeerOrigin::Local,
+                PeerOrigin::CliAdHoc {
+                    endpoints: vec![ep],
+                },
+            ],
+        );
+        assert_ne!(
+            manager.workers.get(1).map(|w| w.slot_id),
+            Some(registry_slot_id),
+            "direct origin change must replace worker"
+        );
+    }
+
+    #[test]
+    fn literal_peer_uri_keeps_cli_adhoc_origin_when_matching_saved_host_is_added() {
+        let ep = Endpoint::Tcp {
+            host: String::from("10.0.0.10"),
+            port: 47621,
+        };
+        let session = LiveSessionConfig::new(
+            None,
+            vec![String::from("tcp://10.0.0.10:47621")],
+            false,
+            1_000,
+        );
+        let initial = session
+            .build_initial_plan(&HostRegistry::default())
+            .expect("initial");
+        assert_eq!(
+            initial.origins.get(1),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep.clone()],
+            })
+        );
+
+        // Saving a registry host with identical endpoints must preserve the literal `--peer`
+        // slot's `CliAdHoc` origin so active GUI/TUI views keep their history instead of
+        // collapsing into `local`.
+        let reg_lab = registry_from(&[("lab", &ep)]);
+        let with_lab = session.rebuild_plan_for_reload(&reg_lab).expect("with lab");
+        assert_eq!(
+            with_lab.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("lab"),
+            })
+        );
+        assert_eq!(
+            with_lab.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep.clone()],
+            })
+        );
+
+        // Even when the saved host uses the exact same derived label `10.0.0.10`, the literal
+        // `--peer` keeps its `CliAdHoc` origin under a disambiguated label.
+        let reg_same_label = registry_from(&[("10.0.0.10", &ep)]);
+        let with_same = session
+            .rebuild_plan_for_reload(&reg_same_label)
+            .expect("with same label");
+        assert_eq!(
+            with_same.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("10.0.0.10").expect("id"),
+            })
+        );
+        assert_eq!(
+            with_same.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep],
+            })
+        );
+        assert_eq!(
+            with_same.initial_slots.get(2).map(|(h, _)| h.as_str()),
+            Some("10.0.0.10-2")
+        );
+    }
+
+    #[test]
+    fn derived_peer_uri_disambiguation_reserves_explicit_aliases() {
+        let ep_lab = Endpoint::Tcp {
+            host: String::from("lab"),
+            port: 47621,
+        };
+        let ep_other = Endpoint::Tcp {
+            host: String::from("other"),
+            port: 47621,
+        };
+        let session = LiveSessionConfig::new(
+            None,
+            vec![
+                String::from("tcp://lab:47621"),
+                String::from("lab-2=tcp://other:47621"),
+            ],
+            false,
+            1_000,
+        );
+
+        let init = session
+            .build_initial_plan(&HostRegistry::default())
+            .expect("initial");
+        assert_eq!(
+            init.origins.get(1),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_lab.clone()],
+            })
+        );
+        assert_eq!(
+            init.origins.get(2),
+            Some(&PeerOrigin::CliAlias {
+                label: HostId::new("lab-2").expect("lab-2"),
+            })
+        );
+
+        // Saving `lab` with the first endpoint must disambiguate the derived URI around the
+        // reserved explicit alias `lab-2` -> `lab-3`, so `lab-2=` never overwrites `CliAdHoc`.
+        let reg = registry_from(&[("lab", &ep_lab)]);
+        let reloaded = session.rebuild_plan_for_reload(&reg).expect("reload");
+        let labels: Vec<&str> = reloaded
+            .initial_slots
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .collect();
+        assert_eq!(labels, vec!["local", "lab", "lab-3", "lab-2"]);
+        assert_eq!(
+            reloaded.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("lab"),
+            })
+        );
+        assert_eq!(
+            reloaded.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_lab],
+            })
+        );
+        assert_eq!(
+            reloaded.origins.get(3),
+            Some(&PeerOrigin::CliAlias {
+                label: HostId::new("lab-2").expect("lab-2"),
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(3),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "lab-2" && endpoints == &vec![ep_other]
+        ));
+    }
+
+    #[test]
+    fn literal_peer_uri_stays_cli_adhoc_even_when_saved_host_uses_uri_as_label() {
+        let ep_orig = Endpoint::Tcp {
+            host: String::from("lab"),
+            port: 47621,
+        };
+        let ep_other = Endpoint::Tcp {
+            host: String::from("other"),
+            port: 47621,
+        };
+        let session =
+            LiveSessionConfig::new(None, vec![String::from("tcp://lab:47621")], false, 1_000);
+        let initial = session
+            .build_initial_plan(&HostRegistry::default())
+            .expect("initial");
+        assert_eq!(
+            initial.origins.get(1),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_orig.clone()],
+            })
+        );
+
+        // Saving a registry host literally named `tcp://lab:47621` with different endpoints must
+        // NOT reclassify the launch-time literal URI peer into a RegistryEntry.
+        let reg = registry_from(&[("tcp://lab:47621", &ep_other)]);
+        let reloaded = session.rebuild_plan_for_reload(&reg).expect("reload");
+        assert_eq!(
+            reloaded.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("tcp://lab:47621").expect("id"),
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(1),
+            Some(PeerSpec::Remote { endpoints, .. }) if endpoints == &vec![ep_other]
+        ));
+        assert_eq!(
+            reloaded.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_orig.clone()],
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(2),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "lab" && endpoints == &vec![ep_orig]
+        ));
+    }
+
+    #[test]
+    fn explicit_host_uri_keeps_cli_adhoc_origin_across_saved_host_label_collision() {
+        let adhoc_ep = Endpoint::Tcp {
+            host: String::from("lab"),
+            port: 47699,
+        };
+        let saved_ep = Endpoint::Tcp {
+            host: String::from("10.0.0.1"),
+            port: 47621,
+        };
+        let session = LiveSessionConfig::new(
+            Some(String::from("tcp://lab:47699")),
+            Vec::new(),
+            false,
+            1_000,
+        );
+
+        // Launch with `-S tcp://lab:47699` while registry has no `lab`.
+        let initial = session
+            .build_initial_plan(&HostRegistry::default())
+            .expect("initial");
+        assert_eq!(initial.active_idx, 1);
+        assert_eq!(
+            initial.origins.get(1),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![adhoc_ep.clone()],
+            })
+        );
+
+        // Reload after adding saved `lab` with different endpoints: saved `lab` keeps its own
+        // endpoints at slot 1 (`Registry`), while active `-S tcp://lab:47699` stays `CliAdHoc`
+        // under disambiguated label `lab-2` at slot 2 without falling back to `local`.
+        let reg = registry_from(&[("lab", &saved_ep)]);
+        let reloaded = session.rebuild_plan_for_reload(&reg).expect("reload");
+        assert_eq!(reloaded.active_idx, 2);
+        assert_eq!(
+            reloaded.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("lab"),
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(1),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "lab" && endpoints == &vec![saved_ep]
+        ));
+        assert_eq!(
+            reloaded.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![adhoc_ep.clone()],
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(2),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "lab-2" && endpoints == &vec![adhoc_ep]
+        ));
+    }
+
+    #[test]
+    fn load_host_registry_sanitizes_wrong_type_fields_and_rejects_sequences() {
+        let dir = std::env::temp_dir().join(format!("barod-sanitize-hosts-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("hosts.json");
+        for payload in [
+            "192.0.2.10:badport",
+            "192.0.2.10:badport must specify at least one endpoint",
+            "192.0.2.10:badport icon cannot contain control characters",
+        ] {
+            let wrong_type = format!(
+                r#"{{"hosts":[{{"label":"p","endpoints":[{{"Pair":{{"endpoint_id":"{}","direct_addrs":"{payload}"}}}}],"icon":null}}]}}"#,
+                "a".repeat(64)
+            );
+            fs::write(&path, &wrong_type).expect("write");
+            let err = load_host_registry(&path)
+                .expect_err("wrong type direct_addrs")
+                .to_string();
+            assert!(!err.contains("192.0.2.10"), "leaked IP ({payload}): {err}");
+            assert!(
+                !err.contains("badport"),
+                "leaked raw val ({payload}): {err}"
+            );
+        }
+
+        fs::write(&path, "[[]]").expect("write seq");
+        assert!(load_host_registry(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn finished_thread_handle() -> JoinHandle<()> {
+        let handle = thread::spawn(|| {});
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle
+    }
+
+    fn dead_worker_manager(spec: &PeerSpec, slot0_recovered: bool) -> MultiHostManager {
+        let (tx, rx) = mpsc::channel();
+        let failed_tx = WorkerTx {
+            slot_id: 7,
+            tx: tx.clone(),
+        };
+        emit_worker_spawn_failure(
+            &failed_tx,
+            1,
+            &io::Error::new(ErrorKind::WouldBlock, "resource unavailable"),
+        );
+        MultiHostManager {
+            signals: Arc::new(SupervisorSignals::default()),
+            config: ManagerConfig {
+                handshake_timeout: Duration::from_millis(50),
+                stream_read_timeout: Duration::from_millis(50),
+                ..ManagerConfig::default()
+            },
+            tx,
+            rx,
+            next_slot_id: 10,
+            workers: vec![
+                WorkerEntry {
+                    slot_id: 1,
+                    spec: PeerSpec::LocalDaemonOrFallback {
+                        label: HostId::new("local").expect("id"),
+                        socket_path: default_socket_path(),
+                        tcp_fallback: Some(format!("tcp://{}", default_tcp_addr())),
+                        autostart: false,
+                        tick_ms: 1_000,
+                    },
+                    origin: PeerOrigin::Local,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    recovered: Arc::new(AtomicBool::new(slot0_recovered)),
+                    children: Arc::default(),
+                    handle: Some(finished_thread_handle()),
+                    spawned_at: Instant::now(),
+                    spawn_attempts: if slot0_recovered { 3 } else { 0 },
+                    next_retry_at: None,
+                },
+                WorkerEntry {
+                    slot_id: 7,
+                    spec: spec.clone(),
+                    origin: PeerOrigin::Registry {
+                        key: HostId::new("lab").expect("id"),
+                    },
+                    stop: Arc::new(AtomicBool::new(false)),
+                    recovered: Arc::new(AtomicBool::new(false)),
+                    children: Arc::default(),
+                    handle: None,
+                    spawned_at: Instant::now(),
+                    spawn_attempts: 1,
+                    next_retry_at: Some(Instant::now() + Duration::from_secs(60)),
+                },
+            ],
+            retired: Vec::new(),
+            peer_endpoints: vec![Vec::new(), endpoints_for_spec(spec)],
+        }
+    }
+
+    #[test]
+    fn failed_or_finished_worker_reports_status_and_is_not_reused_on_reconcile() {
+        let spec = PeerSpec::Remote {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: 1,
+            }],
+        };
+        let mut manager = dead_worker_manager(&spec, true);
+
+        // Spawn failure must surface as explicit PeerStatus::Reconnecting rather than silent Connecting.
+        let updates = manager.drain_updates();
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            PeerUpdate::Status {
+                host_idx: 1,
+                status: PeerStatus::Reconnecting {
+                    last_error: Some(msg),
+                }
+            } if msg.contains("failed to start peer worker")
+        )));
+
+        // A worker that demonstrated recovery resets `spawn_attempts` to 0 and respawns immediately,
+        // while slot 1 respects its future backoff deadline.
+        assert!(manager.retry_dead_workers());
+        let slot0 = manager.workers.first().expect("slot 0");
+        let slot0_id = slot0.slot_id;
+        assert!(slot0_id >= 10 && slot0.handle.is_some());
+        assert_eq!(slot0.spawn_attempts, 0);
+        assert_eq!(manager.workers.get(1).map(|w| w.slot_id), Some(7));
+        assert!(manager.workers.get(1).is_some_and(|w| w.handle.is_none()));
+
+        // Once slot 1's backoff expires, retry_dead_workers respawns it without resetting attempts
+        // until the respawned worker demonstrates recovery.
+        if let Some(w1) = manager.workers.get_mut(1) {
+            w1.next_retry_at = Some(
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap_or_else(Instant::now),
+            );
+        }
+        assert!(manager.retry_dead_workers());
+        assert!(manager.workers.get(1).is_some_and(|w| {
+            w.slot_id > slot0_id && w.handle.is_some() && w.spawn_attempts == 1
+        }));
+
+        // And reconcile_registry also respawns dead workers when called directly.
+        let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let reg = registry_from(&[("lab", &ep)]);
+        if let Some(w1) = manager.workers.get_mut(1) {
+            w1.handle = None;
+        }
+        let reconciled = manager
+            .reconcile_registry(&session, &reg)
+            .expect("reconcile")
+            .expect("dead workers must trigger respawn");
+        assert_eq!(reloaded_len(&reconciled), 2);
+        assert!(manager.workers.iter().all(|w| w.handle.is_some()));
+    }
+
+    fn reloaded_len(plan: &LivePeerPlan) -> usize {
+        plan.specs.len()
+    }
+
+    #[test]
+    fn prematurely_exiting_worker_enters_exponential_backoff_until_recovery() {
+        let spec = PeerSpec::Remote {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: 1,
+            }],
+        };
+        let mut manager = dead_worker_manager(&spec, false);
+
+        // Slot 0 exited immediately without demonstrating recovery: first poll joins it and enters
+        // backoff rather than tight-loop respawning.
+        assert!(!manager.retry_dead_workers());
+        let w0 = manager.workers.first().expect("slot 0");
+        assert_eq!(w0.slot_id, 1);
+        assert!(w0.handle.is_none());
+        assert_eq!(w0.spawn_attempts, 1);
+        assert!(w0.next_retry_at.is_some_and(|at| at > Instant::now()));
+
+        // Very next poll must still hold off while backoff is active.
+        assert!(!manager.retry_dead_workers());
+        assert_eq!(manager.workers.first().map(|w| w.slot_id), Some(1));
+
+        // Once backoff elapses, worker respawns while retaining `spawn_attempts == 1`.
+        if let Some(w0) = manager.workers.first_mut() {
+            w0.next_retry_at = Some(
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap_or_else(Instant::now),
+            );
+        }
+        assert!(manager.retry_dead_workers());
+        let respawned_id = manager.workers.first().expect("slot 0").slot_id;
+        assert!(respawned_id >= 10);
+        assert_eq!(manager.workers.first().map(|w| w.spawn_attempts), Some(1));
+
+        // Simulate a second premature exit without recovery: backoff escalates to attempt 2 (>= 2s).
+        if let Some(w0) = manager.workers.first_mut() {
+            w0.stop.store(true, Ordering::Release);
+            if let Some(h) = w0.handle.take() {
+                let _ = h.join();
+            }
+            w0.recovered.store(false, Ordering::Release);
+            w0.spawned_at = Instant::now();
+            w0.handle = Some(finished_thread_handle());
+            w0.next_retry_at = None;
+        }
+        let before_second_backoff = Instant::now();
+        assert!(!manager.retry_dead_workers());
+        let w0 = manager.workers.first().expect("slot 0");
+        assert!(w0.handle.is_none());
+        assert_eq!(w0.spawn_attempts, 2);
+        assert!(
+            w0.next_retry_at
+                .is_some_and(|at| at >= before_second_backoff + Duration::from_millis(1_500))
+        );
+    }
+
+    #[test]
+    fn reconcile_registry_preserves_backoff_state_for_prematurely_exited_worker() {
+        let lab_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let beta_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 2,
+        };
+        let spec = PeerSpec::Remote {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![lab_ep.clone()],
+        };
+        let mut manager = dead_worker_manager(&spec, true);
+        // Let slot 0 stay alive by respawning it first, then put slot 1 (`lab`) into premature exit.
+        assert!(manager.retry_dead_workers());
+        if let Some(w1) = manager.workers.get_mut(1) {
+            w1.handle = Some(finished_thread_handle());
+            w1.recovered.store(false, Ordering::Release);
+            w1.spawned_at = Instant::now();
+            w1.spawn_attempts = 1;
+            w1.next_retry_at = None;
+        }
+
+        let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+        let reg_lab = registry_from(&[("lab", &lab_ep)]);
+
+        // Reconciling an unchanged registry transitions the prematurely exited worker into backoff
+        // (attempts 1 -> 2, deadline in future) and returns Ok(None) without immediate respawn.
+        assert!(
+            manager
+                .reconcile_registry(&session, &reg_lab)
+                .expect("unchanged reconcile")
+                .is_none()
+        );
+        let w1_after_unchanged = manager.workers.get(1).expect("slot 1");
+        let saved_slot_id = w1_after_unchanged.slot_id;
+        let saved_deadline = w1_after_unchanged.next_retry_at.expect("backoff deadline");
+        assert!(w1_after_unchanged.handle.is_none());
+        assert_eq!(w1_after_unchanged.spawn_attempts, 2);
+        assert!(saved_deadline > Instant::now());
+
+        // Adding an unrelated host `beta` triggers reconciliation, yet `lab` must retain its exact
+        // backoff state (`slot_id`, `spawn_attempts`, `next_retry_at`, no live handle) instead of
+        // immediately respawning with `spawn_attempts == 0`.
+        let reg_with_beta = registry_from(&[("lab", &lab_ep), ("beta", &beta_ep)]);
+        let plan = manager
+            .reconcile_registry(&session, &reg_with_beta)
+            .expect("unrelated reconcile")
+            .expect("plan changed for beta");
+        assert_eq!(plan.specs.len(), 3);
+        let w1_after_beta = manager.workers.get(1).expect("slot 1");
+        assert_eq!(w1_after_beta.slot_id, saved_slot_id);
+        assert!(w1_after_beta.handle.is_none());
+        assert_eq!(w1_after_beta.spawn_attempts, 2);
+        assert_eq!(w1_after_beta.next_retry_at, Some(saved_deadline));
+        assert!(manager.workers.get(2).is_some_and(|w| w.handle.is_some()));
+    }
+
+    #[test]
+    fn reconcile_peers_directly_transitions_finished_worker_into_backoff_without_immediate_respawn()
+    {
+        let lab_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let spec = PeerSpec::Remote {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![lab_ep],
+        };
+        let mut manager = dead_worker_manager(&spec, true);
+        assert!(manager.retry_dead_workers());
+        if let Some(w1) = manager.workers.get_mut(1) {
+            w1.handle = Some(finished_thread_handle());
+            w1.recovered.store(false, Ordering::Release);
+            w1.spawned_at = Instant::now();
+            w1.spawn_attempts = 1;
+            w1.next_retry_at = None;
+        }
+        let saved_slot_id = manager.workers.get(1).expect("slot 1").slot_id;
+        let specs: Vec<PeerSpec> = manager.workers.iter().map(|w| w.spec.clone()).collect();
+        let origins: Vec<PeerOrigin> = manager.workers.iter().map(|w| w.origin.clone()).collect();
+
+        // Calling `reconcile_peers_with_origins` directly must snapshot the finished handle once,
+        // transition it into backoff (`spawn_attempts == 2`, `handle == None`), and reuse it
+        // rather than respawning with `attempts = 0`.
+        manager.reconcile_peers_with_origins(specs, origins);
+        let w1 = manager.workers.get(1).expect("slot 1");
+        assert_eq!(w1.slot_id, saved_slot_id);
+        assert!(w1.handle.is_none());
+        assert_eq!(w1.spawn_attempts, 2);
+        assert!(w1.next_retry_at.is_some_and(|at| at > Instant::now()));
+    }
+
+    #[test]
+    fn reconcile_peers_with_snapshots_ignores_worker_exit_after_lifecycle_snapshot() {
+        let lab_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let spec = PeerSpec::Remote {
+            label: HostId::new("lab").expect("id"),
+            endpoints: vec![lab_ep],
+        };
+        let mut manager = dead_worker_manager(&spec, true);
+        let (exit_tx, exit_rx) = mpsc::channel::<()>();
+        let gated_handle = thread::spawn(move || {
+            let _ = exit_rx.recv();
+        });
+        if let Some(w1) = manager.workers.get_mut(1) {
+            w1.handle = Some(gated_handle);
+            w1.recovered.store(false, Ordering::Release);
+            w1.spawned_at = Instant::now();
+            w1.spawn_attempts = 1;
+            w1.next_retry_at = None;
+        }
+        let saved_slot_id = manager.workers.get(1).expect("slot 1").slot_id;
+        let specs: Vec<PeerSpec> = manager.workers.iter().map(|w| w.spec.clone()).collect();
+        let origins: Vec<PeerOrigin> = manager.workers.iter().map(|w| w.origin.clone()).collect();
+
+        // Capture lifecycle snapshot while slot 1 is still alive, then let the thread exit
+        // BEFORE `reconcile_peers_with_snapshots` makes its reuse/respawn decision.
+        let now = Instant::now();
+        let old_workers: Vec<Option<(WorkerEntry, WorkerLifecycle)>> = manager
+            .workers
+            .drain(..)
+            .map(|mut w| {
+                let state = w.snapshot_lifecycle(now);
+                Some((w, state))
+            })
+            .collect();
+        assert_eq!(
+            old_workers.get(1).and_then(|e| e.as_ref().map(|(_, s)| *s)),
+            Some(WorkerLifecycle::Alive)
+        );
+        drop(exit_tx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let finished = old_workers
+                .get(1)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|(w, _)| !w.is_alive());
+            if finished {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            old_workers
+                .get(1)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|(w, _)| !w.is_alive()),
+            "worker thread must have finished before reconciliation decision"
+        );
+
+        // Reconciliation must trust the `WorkerLifecycle::Alive` snapshot without re-polling
+        // `is_alive()`, reusing slot 1 instead of respawning it immediately with `attempts = 0`.
+        manager.reconcile_peers_with_snapshots(specs, origins, old_workers);
+        let w1 = manager.workers.get(1).expect("slot 1");
+        assert_eq!(w1.slot_id, saved_slot_id);
+        assert_eq!(w1.spawn_attempts, 1);
+
+        // Subsequent retry pass cleanly observes the finished handle and enters backoff.
+        assert!(!manager.retry_dead_workers());
+        let w1_after = manager.workers.get(1).expect("slot 1");
+        assert_eq!(w1_after.slot_id, saved_slot_id);
+        assert!(w1_after.handle.is_none());
+        assert_eq!(w1_after.spawn_attempts, 2);
+        assert!(w1_after.next_retry_at.is_some_and(|at| at > Instant::now()));
+    }
+
+    #[test]
+    fn explicit_host_uri_stays_pinned_when_saved_host_with_same_endpoint_changes() {
+        let ep_a = Endpoint::Tcp {
+            host: String::from("10.0.0.10"),
+            port: 47621,
+        };
+        let ep_b = Endpoint::Tcp {
+            host: String::from("10.0.0.20"),
+            port: 47621,
+        };
+        let reg_a = registry_from(&[("lab", &ep_a)]);
+        let session = LiveSessionConfig::new(
+            Some(String::from("tcp://10.0.0.10:47621")),
+            Vec::new(),
+            false,
+            1_000,
+        );
+
+        // Launching `-S tcp://10.0.0.10:47621` while saved `lab` already uses `ep_a` keeps the
+        // explicit `-S` target on its own `CliAdHoc` origin rather than collapsing onto `Registry`.
+        let init = session.build_initial_plan(&reg_a).expect("init");
+        assert_eq!(init.active_idx, 2);
+        assert_eq!(
+            init.origins.get(1),
+            Some(&PeerOrigin::Registry {
+                key: HostId::new("lab").expect("lab"),
+            })
+        );
+        assert_eq!(
+            init.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_a.clone()],
+            })
+        );
+
+        // Editing saved `lab` from `ep_a` -> `ep_b` updates `lab` at slot 1 while keeping the
+        // explicit `-S` target pinned to `ep_a` (`CliAdHoc`) at slot 2.
+        let reg_b = registry_from(&[("lab", &ep_b)]);
+        let reloaded = session.rebuild_plan_for_reload(&reg_b).expect("reload");
+        assert_eq!(reloaded.active_idx, 2);
+        assert!(matches!(
+            reloaded.specs.get(1),
+            Some(PeerSpec::Remote { label, endpoints })
+                if label.as_str() == "lab" && endpoints == &vec![ep_b]
+        ));
+        assert_eq!(
+            reloaded.origins.get(2),
+            Some(&PeerOrigin::CliAdHoc {
+                endpoints: vec![ep_a.clone()],
+            })
+        );
+        assert!(matches!(
+            reloaded.specs.get(2),
+            Some(PeerSpec::Remote { endpoints, .. }) if endpoints == &vec![ep_a]
+        ));
+    }
+
+    #[test]
+    fn probe_endpoints_error_redacts_private_paths_and_credentials() {
+        let secret_unix =
+            Endpoint::parse("unix:///private/secret-token-dir/barod.sock").expect("unix endpoint");
+        let err = probe_endpoints(&[secret_unix]).expect_err("unreachable unix");
+        let text = err.to_string();
+        assert!(!text.contains("secret-token-dir"), "leaked path: {text}");
+        assert!(text.contains("unix"), "expected transport name: {text}");
     }
 }

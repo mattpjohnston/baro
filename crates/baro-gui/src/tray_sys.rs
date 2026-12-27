@@ -72,8 +72,8 @@ mod linux {
 
     use crate::tray::{
         TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuCommand, TrayMenuItem,
-        TraySnapshot, build_tray_menu, id_to_command, render_tray_icon_rgba_outlined,
-        rgba_to_argb32_be,
+        TrayMenuRegistry, TraySnapshot, id_to_command, is_host_menu_id,
+        render_tray_icon_rgba_outlined, rgba_to_argb32_be,
     };
 
     const SNI_PATH: &str = "/StatusNotifierItem";
@@ -90,6 +90,8 @@ mod linux {
 
     struct LinuxTrayState {
         snapshot: TraySnapshot,
+        menu_registry: TrayMenuRegistry,
+        menu_items: Vec<(i32, TrayMenuItem)>,
         menu_revision: u32,
     }
 
@@ -113,8 +115,12 @@ mod linux {
             if !has_status_notifier_watcher(&conn) {
                 return None;
             }
+            let mut menu_registry = TrayMenuRegistry::new();
+            let menu_items = indexed_menu_entries(&mut menu_registry, &initial);
             let shared = Arc::new(Mutex::new(LinuxTrayState {
                 snapshot: initial,
+                menu_registry,
+                menu_items,
                 menu_revision: 1,
             }));
             register_item(&conn, &shared, queue).ok()?;
@@ -213,8 +219,10 @@ mod linux {
             let tip_changed = prev.tooltip != next.tooltip || icon_changed;
             let status_changed = (prev.badge == TrayHealthBadge::Healthy)
                 != (next.badge == TrayHealthBadge::Healthy);
-            guard.snapshot = next;
-            guard.menu_revision = guard.menu_revision.saturating_add(1);
+            let state = &mut *guard;
+            state.snapshot = next;
+            state.menu_items = indexed_menu_entries(&mut state.menu_registry, &state.snapshot);
+            state.menu_revision = state.menu_revision.saturating_add(1);
             (
                 icon_changed,
                 tip_changed,
@@ -383,11 +391,15 @@ mod linux {
         }
     }
 
-    const SEPARATOR_ID_BASE: i32 = 1_000;
+    const SEPARATOR_ID_BASE: i32 = 0x4000_0000;
 
-    fn indexed_menu_entries(snapshot: &TraySnapshot) -> Vec<(i32, TrayMenuItem)> {
+    fn indexed_menu_entries(
+        registry: &mut TrayMenuRegistry,
+        snapshot: &TraySnapshot,
+    ) -> Vec<(i32, TrayMenuItem)> {
         let mut sep_id = SEPARATOR_ID_BASE;
-        build_tray_menu(snapshot)
+        registry
+            .build_menu(snapshot)
             .into_iter()
             .map(|item| {
                 let id = match &item {
@@ -420,14 +432,15 @@ mod linux {
                 );
                 props.insert(String::from("enabled"), OwnedValue::from(true));
                 props.insert(String::from("visible"), OwnedValue::from(true));
-                let checkable = !matches!(
-                    id_to_command(*id),
-                    Some(
-                        TrayMenuCommand::OpenMainWindow
-                            | TrayMenuCommand::ToggleQuickGlance
-                            | TrayMenuCommand::Quit
-                    )
-                );
+                let checkable = is_host_menu_id(*id)
+                    || !matches!(
+                        id_to_command(*id),
+                        Some(
+                            TrayMenuCommand::OpenMainWindow
+                                | TrayMenuCommand::ToggleQuickGlance
+                                | TrayMenuCommand::Quit
+                        )
+                    );
                 if checkable {
                     props.insert(
                         String::from("toggle-type"),
@@ -443,11 +456,11 @@ mod linux {
         }
     }
 
-    fn build_dbus_menu_children(snapshot: &TraySnapshot) -> Vec<OwnedValue> {
+    fn build_dbus_menu_children(entries: &[(i32, TrayMenuItem)]) -> Vec<OwnedValue> {
         let mut out = Vec::new();
-        for (id, item) in indexed_menu_entries(snapshot) {
-            let props = menu_item_props(&item);
-            let tuple = Structure::from((id, props, Vec::<OwnedValue>::new()));
+        for (id, item) in entries {
+            let props = menu_item_props(item);
+            let tuple = Structure::from((*id, props, Vec::<OwnedValue>::new()));
             if let Ok(val) = OwnedValue::try_from(Value::from(tuple)) {
                 out.push(val);
             }
@@ -506,11 +519,10 @@ mod linux {
             let rev = guard.menu_revision;
             if parent_id != 0 {
                 let mut props = HashMap::new();
-                if let Some((item_id, item)) = indexed_menu_entries(&guard.snapshot)
-                    .into_iter()
-                    .find(|(id, _)| *id == parent_id)
+                if let Some((item_id, item)) =
+                    guard.menu_items.iter().find(|(id, _)| *id == parent_id)
                 {
-                    return Ok((rev, (item_id, menu_item_props(&item), Vec::new())));
+                    return Ok((rev, (*item_id, menu_item_props(item), Vec::new())));
                 }
                 props.insert(String::from("visible"), OwnedValue::from(false));
                 return Ok((rev, (parent_id, props, Vec::new())));
@@ -518,7 +530,7 @@ mod linux {
             let children = if recursion_depth == 0 {
                 Vec::new()
             } else {
-                build_dbus_menu_children(&guard.snapshot)
+                build_dbus_menu_children(&guard.menu_items)
             };
             Ok((rev, (0, root_menu_props(), children)))
         }
@@ -532,14 +544,14 @@ mod linux {
             let Ok(guard) = self.state.lock() else {
                 return Err(zbus::fdo::Error::Failed(String::from("lock poisoned")));
             };
-            let entries = indexed_menu_entries(&guard.snapshot);
             let mut result = Vec::new();
             for id in ids {
                 if id == 0 {
                     result.push((0, root_menu_props()));
                     continue;
                 }
-                if let Some((_, item)) = entries.iter().find(|(item_id, _)| *item_id == id) {
+                if let Some((_, item)) = guard.menu_items.iter().find(|(item_id, _)| *item_id == id)
+                {
                     result.push((id, menu_item_props(item)));
                 }
             }
@@ -555,9 +567,9 @@ mod linux {
                     .remove(name)
                     .ok_or_else(|| zbus::fdo::Error::Failed(String::from("missing property")));
             }
-            for (item_id, item) in indexed_menu_entries(&guard.snapshot) {
-                if item_id == id {
-                    return menu_item_props(&item)
+            for (item_id, item) in &guard.menu_items {
+                if *item_id == id {
+                    return menu_item_props(item)
                         .remove(name)
                         .ok_or_else(|| zbus::fdo::Error::Failed(String::from("missing property")));
                 }
@@ -569,20 +581,33 @@ mod linux {
             let _ = (data, timestamp);
             if event_id == "clicked"
                 && let Ok(raw_id) = u32::try_from(id)
-                && let Some(cmd) = id_to_command(raw_id)
+                && let Some(ev) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.menu_registry.resolve_event(raw_id))
             {
-                self.queue.push(TrayEvent::MenuAction(cmd));
+                self.queue.push(ev);
             }
         }
 
         fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
-            for (id, event_id, _, _) in events {
-                if event_id == "clicked"
-                    && let Ok(raw_id) = u32::try_from(id)
-                    && let Some(cmd) = id_to_command(raw_id)
-                {
-                    self.queue.push(TrayEvent::MenuAction(cmd));
-                }
+            let resolved: Vec<TrayEvent> = {
+                let Ok(guard) = self.state.lock() else {
+                    return Vec::new();
+                };
+                events
+                    .into_iter()
+                    .filter_map(|(id, event_id, _, _)| {
+                        (event_id == "clicked")
+                            .then(|| u32::try_from(id).ok())
+                            .flatten()
+                            .and_then(|raw_id| guard.menu_registry.resolve_event(raw_id))
+                    })
+                    .collect()
+            };
+            for ev in resolved {
+                self.queue.push(ev);
             }
             Vec::new()
         }
@@ -617,13 +642,14 @@ mod macos {
     };
 
     use crate::tray::{
-        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem, TraySnapshot,
-        build_tray_menu, encode_rgba_png, id_to_command, render_tray_icon_rgba,
+        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem,
+        TrayMenuRegistry, TraySnapshot, encode_rgba_png, render_tray_icon_rgba,
     };
 
     struct MacTrayIvars {
         queue: TrayEventQueue,
         snapshot: Rc<RefCell<TraySnapshot>>,
+        menu_registry: RefCell<TrayMenuRegistry>,
     }
 
     define_class!(
@@ -653,9 +679,9 @@ mod macos {
                     return;
                 };
                 if let Ok(id) = u32::try_from(item.tag())
-                    && let Some(cmd) = id_to_command(id)
+                    && let Some(ev) = self.ivars().menu_registry.borrow().resolve_event(id)
                 {
-                    self.ivars().queue.push(TrayEvent::MenuAction(cmd));
+                    self.ivars().queue.push(ev);
                 }
             }
         }
@@ -667,7 +693,13 @@ mod macos {
             queue: TrayEventQueue,
             snapshot: Rc<RefCell<TraySnapshot>>,
         ) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(MacTrayIvars { queue, snapshot });
+            let mut menu_registry = TrayMenuRegistry::new();
+            menu_registry.sync(&snapshot.borrow());
+            let this = Self::alloc(mtm).set_ivars(MacTrayIvars {
+                queue,
+                snapshot,
+                menu_registry: RefCell::new(menu_registry),
+            });
             // SAFETY: Calling designated initializer `init` on newly allocated `NSObject` subclass on the main thread.
             unsafe { msg_send![super(this), init] }
         }
@@ -755,8 +787,13 @@ mod macos {
 
         pub(super) fn update(&self, snapshot: TraySnapshot) {
             *self.target.ivars().snapshot.borrow_mut() = snapshot;
+            let current = self.target.ivars().snapshot.borrow().clone();
+            self.target
+                .ivars()
+                .menu_registry
+                .borrow_mut()
+                .sync(&current);
             if let Some(button) = self.item.button(self.mtm) {
-                let current = self.target.ivars().snapshot.borrow().clone();
                 apply_button_snapshot(&button, &current);
             }
         }
@@ -830,9 +867,14 @@ mod macos {
             });
 
             if is_context_click {
+                let entries = target
+                    .ivars()
+                    .menu_registry
+                    .borrow_mut()
+                    .build_menu(snapshot);
                 let menu = NSMenu::new(mtm);
                 let empty = NSString::from_str("");
-                for entry in build_tray_menu(snapshot) {
+                for entry in entries {
                     match entry {
                         TrayMenuItem::Separator => {
                             menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -902,7 +944,7 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows_tray {
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
     use core::ffi::c_void;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -934,8 +976,8 @@ mod windows_tray {
     use windows::core::{PCWSTR, w};
 
     use crate::tray::{
-        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem, TrayReadoutMode,
-        TraySnapshot, build_tray_menu, id_to_command, render_tray_icon_rgba, rgba_to_bgra,
+        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem,
+        TrayMenuRegistry, TrayReadoutMode, TraySnapshot, render_tray_icon_rgba, rgba_to_bgra,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -1030,6 +1072,7 @@ mod windows_tray {
     struct WinTrayProcState {
         shared: Arc<Mutex<TraySnapshot>>,
         queue: TrayEventQueue,
+        menu_registry: RefCell<TrayMenuRegistry>,
         hicon: Cell<Option<HICON>>,
         taskbar_dark: Cell<bool>,
         taskbar_created_msg: u32,
@@ -1129,6 +1172,8 @@ mod windows_tray {
         };
 
         let snapshot = clone_snapshot(&shared);
+        let mut menu_registry = TrayMenuRegistry::new();
+        menu_registry.sync(&snapshot);
         let taskbar_dark = win32_taskbar_uses_dark_theme(snapshot.dark_panel);
         let initial_icon = create_tray_hicon(&snapshot, taskbar_dark);
         // SAFETY: `RegisterWindowMessageW` takes a NUL-terminated static UTF-16 string.
@@ -1136,6 +1181,7 @@ mod windows_tray {
         let mut state = WinTrayProcState {
             shared,
             queue,
+            menu_registry: RefCell::new(menu_registry),
             hicon: Cell::new(initial_icon),
             taskbar_dark: Cell::new(taskbar_dark),
             taskbar_created_msg,
@@ -1220,6 +1266,7 @@ mod windows_tray {
 
         if msg == WM_TRAY_UPDATE {
             let snapshot = clone_snapshot(&state.shared);
+            state.menu_registry.borrow_mut().sync(&snapshot);
             refresh_win32_tray_icon(hwnd, state, &snapshot, NIM_MODIFY);
             return LRESULT(0);
         }
@@ -1261,12 +1308,13 @@ mod windows_tray {
 
     fn show_win32_context_menu(hwnd: HWND, state: &WinTrayProcState) {
         let snapshot = clone_snapshot(&state.shared);
+        let items = state.menu_registry.borrow_mut().build_menu(&snapshot);
         let queue = state.queue.clone();
         // SAFETY: Creates a native Win32 popup menu handle for synchronous tracking.
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
-        for item in build_tray_menu(&snapshot) {
+        for item in items {
             match item {
                 TrayMenuItem::Separator => {
                     // SAFETY: Appends menu separator to valid `hmenu`.
@@ -1317,9 +1365,14 @@ mod windows_tray {
         }
         if let Ok(raw_id) = u32::try_from(selected.0)
             && raw_id > 0
-            && let Some(cmd) = id_to_command(raw_id)
         {
-            queue.push(TrayEvent::MenuAction(cmd));
+            let latest = clone_snapshot(&state.shared);
+            let mut registry = state.menu_registry.borrow_mut();
+            registry.sync(&latest);
+            if let Some(ev) = registry.resolve_event(raw_id) {
+                drop(registry);
+                queue.push(ev);
+            }
         }
     }
 

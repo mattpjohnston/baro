@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
-use baro_core::hosts::PeerStatus;
+use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus};
 use baro_core::lens::EvaluatedView;
 use baro_core::markers::{
     MarkerError, MarkerIngestStatus, MarkerIngestSummary, TaskMarker, TaskMarkerStore,
@@ -22,7 +22,7 @@ use baro_core::report::{
 use baro_core::theme::BaroThemeTokens;
 use baro_core::types::{AttentionBucket, HealthState, HostId, Lens, Percent, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
-use barod::client::PeerUpdate;
+use barod::client::{LivePeerPlan, PeerSpec, PeerUpdate};
 
 use crate::actions::{CommandEntry, GuiAction, build_palette_commands, filter_palette_commands};
 use crate::hud::HudCorner;
@@ -249,16 +249,44 @@ impl WindowsBackdropSupport {
 pub struct GuiPeerSummary {
     pub host_idx: usize,
     pub label: HostId,
+    pub origin: PeerOrigin,
     pub status: PeerStatus,
+    pub primary_transport: Option<&'static str>,
     pub health: HealthState,
     pub power_label: String,
     pub cpu_pct: Option<Percent>,
     pub frame_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteSelection {
+    Host(PeerOrigin),
+    Action(GuiAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PaletteSelectionState {
+    #[default]
+    Valid,
+    RemovedHost,
+}
+
+/// Resolution result for confirming the highlighted Command Palette entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteEnterOutcome {
+    /// Execute the resolved action and close the palette.
+    Execute(GuiAction),
+    /// The filtered palette list is empty; close the palette without action.
+    CloseEmpty,
+    /// The previously highlighted host was removed; keep the palette open with a notice.
+    RemovedHostBlocked,
+}
+
 #[derive(Debug)]
 struct PeerSlot {
     label: HostId,
+    origin: PeerOrigin,
+    endpoints: Vec<Endpoint>,
     status: PeerStatus,
     chosen_lens: usize,
     source_kind: Option<ReplaySourceKind>,
@@ -285,8 +313,15 @@ struct PeerSlot {
 
 impl PeerSlot {
     fn new(label: HostId, status: PeerStatus, cap: NonZeroUsize) -> Self {
+        let origin = if matches!(status, PeerStatus::Local | PeerStatus::LocalFallback { .. }) {
+            PeerOrigin::Local
+        } else {
+            PeerOrigin::Registry { key: label.clone() }
+        };
         Self {
             label,
+            origin,
+            endpoints: Vec::new(),
             status,
             chosen_lens: 0,
             source_kind: None,
@@ -340,7 +375,11 @@ pub struct GuiState {
     spike_count: usize,
     pub stabilizer: WorkloadStabilizer,
     pub lenses: LensBook,
+    host_registry: HostRegistry,
     pub lens: usize,
+    pub lens_notice: Option<String>,
+    pub host_notice: Option<String>,
+    reconnecting_notice_origin: Option<PeerOrigin>,
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
     pub inspector_open: bool,
@@ -360,6 +399,7 @@ pub struct GuiState {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
+    palette_selection_state: PaletteSelectionState,
     report_modal: ReportModalState,
     session_mode: GuiSessionMode,
     offline_document: Option<IncidentReport>,
@@ -410,9 +450,25 @@ impl GuiState {
         };
         let cap = NonZeroUsize::MIN.saturating_add(899);
         let clamped = active_host.min(specs.len().saturating_sub(1));
+        let multi_peer = specs.len() > 1;
+        let mut local_claimed = false;
         let peers: Vec<PeerSlot> = specs
             .into_iter()
-            .map(|(label, status)| PeerSlot::new(label, status, cap))
+            .map(|(label, status)| {
+                let mut slot = PeerSlot::new(label, status, cap);
+                if slot.origin == PeerOrigin::Local {
+                    let named_demo_peer =
+                        multi_peer && !slot.label.as_str().eq_ignore_ascii_case("local");
+                    if local_claimed || named_demo_peer {
+                        slot.origin = PeerOrigin::Registry {
+                            key: slot.label.clone(),
+                        };
+                    } else {
+                        local_claimed = true;
+                    }
+                }
+                slot
+            })
             .collect();
 
         Self {
@@ -426,7 +482,11 @@ impl GuiState {
             spike_count: 0,
             stabilizer: WorkloadStabilizer::new(),
             lenses: LensBook::default(),
+            host_registry: HostRegistry::default(),
             lens: 0,
+            lens_notice: None,
+            host_notice: None,
+            reconnecting_notice_origin: None,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
             inspector_open: false,
@@ -448,6 +508,7 @@ impl GuiState {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_selection_state: PaletteSelectionState::Valid,
             report_modal: ReportModalState::Closed,
             session_mode: GuiSessionMode::Live,
             offline_document: None,
@@ -470,6 +531,106 @@ impl GuiState {
         }
     }
 
+    /// Attaches resolved endpoints and stable origins from `plan` so connecting states show
+    /// transport cleanly and peer identity stays stable across live reloads.
+    #[must_use]
+    pub fn with_plan_endpoints(mut self, plan: &LivePeerPlan) -> Self {
+        let mut ep_iter = plan.peer_endpoints().into_iter();
+        let mut origin_iter = plan.origins.iter().cloned();
+        for slot in &mut self.peers {
+            slot.endpoints = ep_iter.next().unwrap_or_default();
+            if let Some(origin) = origin_iter.next() {
+                slot.origin = origin;
+            }
+        }
+        self
+    }
+
+    /// Active workspace notice (host removal/error notices take priority over lens fallback notices).
+    #[must_use]
+    pub fn active_notice(&self) -> Option<&str> {
+        self.host_notice.as_deref().or(self.lens_notice.as_deref())
+    }
+
+    /// Configured primary transport label (`unix`, `tcp`, `pair`, `ssh`) for the active peer, if known.
+    #[must_use]
+    pub fn active_peer_transport(&self) -> Option<&'static str> {
+        self.peers
+            .get(self.active_host)
+            .and_then(|slot| Endpoint::primary_transport(&slot.endpoints))
+    }
+
+    /// Attaches the saved `hosts.json` registry snapshot so legacy per-host lens preference
+    /// fallback never misattributes registry-owned labels to ad-hoc or alias CLI peers.
+    #[must_use]
+    pub fn with_host_registry(mut self, registry: HostRegistry) -> Self {
+        self.host_registry = registry;
+        self
+    }
+
+    /// Updates the cached `hosts.json` registry snapshot used for unambiguous legacy preference
+    /// fallback.
+    pub fn set_host_registry(&mut self, registry: HostRegistry) {
+        self.host_registry = registry;
+    }
+
+    /// Cached `hosts.json` registry snapshot currently used for legacy preference ownership checks.
+    #[must_use]
+    pub const fn host_registry(&self) -> &HostRegistry {
+        &self.host_registry
+    }
+
+    /// Reconciles surviving peer slots whose effective preferred lens changed solely because the
+    /// cached `HostRegistry` changed (for example, adding saved `lab` revokes legacy `hosts["lab"]`
+    /// fallback from `--peer lab=...`). Leaves slots with unchanged preferences untouched.
+    pub fn reconcile_preferences_after_registry_change(
+        &mut self,
+        previous_registry: &HostRegistry,
+    ) -> bool {
+        let mut any_changed = false;
+        let mut active_changed = false;
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
+            let old_idx = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(previous_registry));
+            let preferred = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(&self.host_registry));
+            if old_idx == preferred {
+                continue;
+            }
+            let current = if idx == self.active_host {
+                self.lens
+            } else {
+                peer.chosen_lens
+            };
+            peer.chosen_lens = preferred;
+            if current != preferred {
+                any_changed = true;
+                if idx == self.active_host {
+                    active_changed = true;
+                }
+                peer.last_stabilized_ts = None;
+                peer.held_auto_lens = None;
+                peer.stabilizer = WorkloadStabilizer::new();
+                peer.cached_workloads.clear();
+                peer.live_workloads.clear();
+            }
+        }
+        if active_changed {
+            self.lens = self
+                .peers
+                .get(self.active_host)
+                .map_or(0, |peer| peer.chosen_lens);
+            self.held_auto_lens = None;
+            self.sync_auto_hold();
+            self.stabilizer = WorkloadStabilizer::new();
+            self.last_stabilized_ts = None;
+            self.recompute_workloads(self.is_scrubbed());
+        }
+        any_changed
+    }
+
     /// Sets the configured lens collection and restores the preferred lens for each host.
     #[must_use]
     pub fn with_lenses(mut self, lenses: LensBook) -> Self {
@@ -477,29 +638,82 @@ impl GuiState {
         self
     }
 
+    /// Replaces the active lens book, falling back to `Default` with an explanatory notice if the
+    /// currently active lens became hidden or deleted.
     pub fn replace_lenses(&mut self, lenses: LensBook) {
+        self.replace_lenses_with_rename(lenses, None);
+    }
+
+    /// Replaces the active lens book while optionally following a local rename `(original, new_name)`.
+    pub fn replace_lenses_with_rename(&mut self, lenses: LensBook, renamed: Option<(&str, &str)>) {
+        let prev_reg = self.host_registry.clone();
+        self.replace_lenses_with_rename_and_prev_registry(lenses, renamed, &prev_reg);
+    }
+
+    /// Replaces the active lens book while comparing prior peer preferences against
+    /// `previous_registry` and incoming preferences against the updated [`Self::host_registry`].
+    pub fn replace_lenses_with_rename_and_prev_registry(
+        &mut self,
+        lenses: LensBook,
+        renamed: Option<(&str, &str)>,
+        previous_registry: &HostRegistry,
+    ) {
         self.dismiss_panel();
         self.undo_lens = None;
+        if self
+            .lens_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Invalid lenses.json"))
+        {
+            self.lens_notice = None;
+        }
         let previous = std::mem::replace(&mut self.lenses, lenses);
-        let single_local = matches!(
-            self.peers.as_slice(),
-            [PeerSlot {
-                status: PeerStatus::Local,
-                ..
-            }]
-        );
-        for peer in &mut self.peers {
-            let host = peer.label.as_str();
-            let preferred = self.lenses.preferred_for_peer(host, single_local);
-            let old_preference = previous.preferred_for_peer(host, single_local);
-            peer.chosen_lens = if previous.label(old_preference) == self.lenses.label(preferred) {
-                self.lenses
-                    .visible()
-                    .position(|name| name == previous.label(peer.chosen_lens))
-                    .unwrap_or(preferred)
+        let resolve_name = |old_name: &str| -> String {
+            if let Some((orig, new_name)) = renamed
+                && old_name.to_lowercase() == orig.to_lowercase()
+            {
+                return new_name.to_owned();
+            }
+            old_name.to_owned()
+        };
+
+        let mut active_fallback_from: Option<String> = None;
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
+            let preferred = self
+                .lenses
+                .preferred_for_origin(&peer.origin, Some(&self.host_registry));
+            let old_eff = resolve_name(
+                previous
+                    .label(previous.preferred_for_origin(&peer.origin, Some(previous_registry))),
+            );
+            let new_eff = self.lenses.label(preferred);
+            let pref_changed = old_eff.to_lowercase() != new_eff.to_lowercase();
+
+            let current_name = resolve_name(previous.label(if idx == self.active_host {
+                self.lens
             } else {
-                preferred
-            };
+                peer.chosen_lens
+            }));
+
+            let visible_match = self
+                .lenses
+                .visible()
+                .position(|name| name.to_lowercase() == current_name.to_lowercase());
+
+            if visible_match.is_none() {
+                peer.chosen_lens = 0;
+                if idx == self.active_host
+                    && current_name.to_lowercase()
+                        != baro_core::types::Lens::General.label().to_lowercase()
+                {
+                    active_fallback_from = Some(current_name);
+                }
+            } else if pref_changed {
+                peer.chosen_lens = preferred;
+            } else if let Some(found) = visible_match {
+                peer.chosen_lens = found;
+            }
+
             peer.last_stabilized_ts = None;
             peer.held_auto_lens = None;
             peer.stabilizer = WorkloadStabilizer::new();
@@ -512,9 +726,257 @@ impl GuiState {
             .map_or(0, |peer| peer.chosen_lens);
         self.held_auto_lens = None;
         self.sync_auto_hold();
+        if let Some(missing) = active_fallback_from {
+            self.lens_notice = Some(format!(
+                "Lens '{missing}' is no longer visible; switched to Default"
+            ));
+        }
         self.stabilizer = WorkloadStabilizer::new();
         self.last_stabilized_ts = None;
         self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Reconciles live peer slots against a rebuilt [`LivePeerPlan`] without relaunching.
+    ///
+    /// Preserves slot `0` (`local`) and unchanged remote slots across adds, edits, reorders, and
+    /// removals. Resets replaced hosts (same label with changed endpoints) so identity and history
+    /// never bleed across machines. When the currently active peer is removed, switches explicitly
+    /// to `local` with a visible [`Self::host_notice`] instead of silently retargeting.
+    fn rebuild_remote_slots(
+        &self,
+        plan: &LivePeerPlan,
+        old_remotes: &mut [Option<PeerSlot>],
+        old_active_idx: usize,
+        old_active_origin: Option<&PeerOrigin>,
+        cap: NonZeroUsize,
+        new_peers: &mut Vec<PeerSlot>,
+    ) -> Option<String> {
+        let mut active_replaced_label = None;
+        for (idx, (label, status)) in plan.initial_slots.iter().enumerate().skip(1) {
+            let endpoints = match plan.specs.get(idx) {
+                Some(PeerSpec::Remote { endpoints, .. }) => endpoints.clone(),
+                _ => Vec::new(),
+            };
+            let origin = plan
+                .origins
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| PeerOrigin::Registry { key: label.clone() });
+            let existing = old_remotes
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|s| s.origin == origin))
+                .and_then(Option::take);
+
+            match existing {
+                Some(mut slot) if slot.endpoints == endpoints => {
+                    slot.label = label.clone();
+                    new_peers.push(slot);
+                }
+                other => {
+                    if other.is_some() && old_active_idx > 0 && old_active_origin == Some(&origin) {
+                        active_replaced_label = Some(label.as_str().to_owned());
+                    }
+                    let mut fresh = PeerSlot::new(label.clone(), status.clone(), cap);
+                    fresh.origin = origin;
+                    fresh.endpoints = endpoints;
+                    fresh.chosen_lens = self
+                        .lenses
+                        .preferred_for_origin(&fresh.origin, Some(&self.host_registry));
+                    new_peers.push(fresh);
+                }
+            }
+        }
+        active_replaced_label
+    }
+
+    pub fn reconcile_live_peers(&mut self, plan: &LivePeerPlan) {
+        if plan.initial_slots.is_empty() {
+            return;
+        }
+        let prev_palette_target = self.current_palette_selection();
+        let old_active_idx = self.active_host;
+        self.swap_active_with_slot(old_active_idx);
+        let old_active_label = self
+            .peers
+            .get(old_active_idx)
+            .map(|slot| slot.label.clone());
+        let old_active_origin = self
+            .peers
+            .get(old_active_idx)
+            .map(|slot| slot.origin.clone());
+
+        let mut old_peers = mem::take(&mut self.peers);
+        let cap = NonZeroUsize::MIN.saturating_add(899);
+        let mut new_peers = Vec::with_capacity(plan.initial_slots.len());
+        let local_label = plan
+            .initial_slots
+            .first()
+            .map_or_else(HostId::localhost, |(label, _)| label.clone());
+        let mut old_local = if old_peers.is_empty() {
+            PeerSlot::new(local_label.clone(), PeerStatus::Local, cap)
+        } else {
+            old_peers.remove(0)
+        };
+        if plan.initial_slots.len() > 1 {
+            old_local.label = local_label;
+        }
+        old_local.origin = PeerOrigin::Local;
+        new_peers.push(old_local);
+
+        let mut old_remotes: Vec<Option<PeerSlot>> = old_peers.into_iter().map(Some).collect();
+        let active_replaced_label = self.rebuild_remote_slots(
+            plan,
+            &mut old_remotes,
+            old_active_idx,
+            old_active_origin.as_ref(),
+            cap,
+            &mut new_peers,
+        );
+
+        let active_replaced = active_replaced_label.is_some();
+        let next_active_idx = if old_active_idx == 0 {
+            0
+        } else if let Some(found) =
+            new_peers.iter().enumerate().skip(1).find_map(|(i, slot)| {
+                (old_active_origin.as_ref() == Some(&slot.origin)).then_some(i)
+            })
+        {
+            if let Some(label) = active_replaced_label {
+                self.dismiss_active_host_ephemeral_ui();
+                self.host_notice = Some(format!("Host '{label}' endpoints changed; reconnecting"));
+                self.reconnecting_notice_origin =
+                    new_peers.get(found).map(|slot| slot.origin.clone());
+            }
+            found
+        } else {
+            let removed_name = old_active_label
+                .as_ref()
+                .map_or("active peer", HostId::as_str);
+            self.dismiss_active_host_ephemeral_ui();
+            self.host_notice = Some(format!(
+                "Switched to local: host '{removed_name}' was removed"
+            ));
+            self.reconnecting_notice_origin = None;
+            0
+        };
+
+        let active_changed = old_active_idx > 0 && (next_active_idx == 0 || active_replaced);
+        self.peers = new_peers;
+        self.active_host = next_active_idx;
+        let current_label = self.reconnecting_notice_origin.as_ref().and_then(|o| {
+            self.peers
+                .iter()
+                .find(|s| &s.origin == o)
+                .map(|s| s.label.as_str().to_owned())
+        });
+        baro_core::hosts::sync_reconnecting_notice(
+            &mut self.host_notice,
+            &mut self.reconnecting_notice_origin,
+            current_label.as_deref(),
+        );
+        self.swap_active_with_slot(next_active_idx);
+        if active_changed {
+            self.end_scrubbing();
+            self.lens = self
+                .peers
+                .get(next_active_idx)
+                .map_or(0, |peer| peer.chosen_lens);
+            self.sync_auto_hold();
+            if self.history.is_empty() {
+                self.workloads_hover = WorkloadsHoverState::Away;
+                self.stabilizer.set_hover_frozen(false);
+            } else {
+                self.stabilizer
+                    .set_hover_frozen(matches!(self.workloads_hover, WorkloadsHoverState::Hovered));
+            }
+            self.recompute_workloads(self.is_scrubbed());
+        }
+        self.reconcile_palette_after_peer_change(prev_palette_target);
+    }
+
+    fn current_palette_selection(&self) -> Option<PaletteSelection> {
+        if !self.palette_open || self.palette_selection_state == PaletteSelectionState::RemovedHost
+        {
+            return None;
+        }
+        let filtered = self.filtered_palette_commands();
+        let entry = filtered.get(self.palette_selected)?;
+        if let GuiAction::SelectHost(idx) = entry.action {
+            self.peers
+                .get(idx)
+                .map(|slot| PaletteSelection::Host(slot.origin.clone()))
+        } else {
+            Some(PaletteSelection::Action(entry.action))
+        }
+    }
+
+    fn reconcile_palette_after_peer_change(&mut self, prev_target: Option<PaletteSelection>) {
+        if !self.palette_open {
+            return;
+        }
+        let filtered = self.filtered_palette_commands();
+        match prev_target {
+            Some(PaletteSelection::Host(origin)) => {
+                if let Some(new_host_idx) = self.peers.iter().position(|s| s.origin == origin)
+                    && let Some(pos) = filtered
+                        .iter()
+                        .position(|cmd| cmd.action == GuiAction::SelectHost(new_host_idx))
+                {
+                    self.palette_selected = pos;
+                    self.palette_selection_state = PaletteSelectionState::Valid;
+                    return;
+                }
+                self.palette_selection_state = PaletteSelectionState::RemovedHost;
+                self.clamp_palette_selection_len(filtered.len());
+                if self.host_notice.is_none() {
+                    self.host_notice = Some(String::from(
+                        "Highlighted host was removed; pick another host",
+                    ));
+                }
+            }
+            Some(PaletteSelection::Action(action)) => {
+                if let Some(pos) = filtered.iter().position(|cmd| cmd.action == action) {
+                    self.palette_selected = pos;
+                } else {
+                    self.clamp_palette_selection_len(filtered.len());
+                }
+            }
+            None => self.clamp_palette_selection_len(filtered.len()),
+        }
+    }
+
+    fn dismiss_active_host_ephemeral_ui(&mut self) {
+        self.dismiss_panel();
+        self.undo_lens = None;
+        if self.report_modal == ReportModalState::PreviewLive {
+            self.close_report_preview();
+        }
+    }
+
+    fn swap_active_with_slot(&mut self, slot_idx: usize) {
+        if let Some(slot) = self.peers.get_mut(slot_idx) {
+            swap_slot(
+                slot,
+                &mut ActiveMut {
+                    history: &mut self.history,
+                    markers: &mut self.markers,
+                    ribbon_frames: &mut self.ribbon_frames,
+                    ribbon_viewport: &mut self.ribbon_viewport,
+                    spike_count: &mut self.spike_count,
+                    stabilizer: &mut self.stabilizer,
+                    playback: &mut self.playback,
+                    pinned_time: &mut self.pinned_time,
+                    last_poll_error: &mut self.last_poll_error,
+                    selected_workload_id: &mut self.selected_workload_id,
+                    inspector_open: &mut self.inspector_open,
+                    held_auto_lens: &mut self.held_auto_lens,
+                    idle_visibility: &mut self.idle_visibility,
+                    cached_workloads: &mut self.cached_workloads,
+                    live_workloads: &mut self.live_workloads,
+                    last_stabilized_ts: &mut self.last_stabilized_ts,
+                },
+            );
+        }
     }
 
     /// Current selected lens label, including the resolved target of Auto.
@@ -1352,6 +1814,7 @@ impl GuiState {
     }
 
     fn set_peer_status(&mut self, host_idx: usize, status: PeerStatus) {
+        let is_connected = matches!(status, PeerStatus::Connected { .. });
         let err_msg = match &status {
             PeerStatus::Reconnecting { last_error } => last_error.clone(),
             _ => None,
@@ -1360,6 +1823,21 @@ impl GuiState {
             slot.status = status;
             if host_idx == self.active_host {
                 self.last_poll_error = err_msg;
+                if is_connected
+                    && self
+                        .reconnecting_notice_origin
+                        .as_ref()
+                        .is_some_and(|origin| origin == &slot.origin)
+                {
+                    if self
+                        .host_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.ends_with("endpoints changed; reconnecting"))
+                    {
+                        self.host_notice = None;
+                    }
+                    self.reconnecting_notice_origin = None;
+                }
             } else {
                 slot.last_poll_error = err_msg;
             }
@@ -1380,57 +1858,21 @@ impl GuiState {
         if next_idx >= self.peers.len() || next_idx == self.active_host {
             return;
         }
+        if !self
+            .host_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Invalid hosts.json"))
+        {
+            self.host_notice = None;
+        }
+        self.reconnecting_notice_origin = None;
         self.dismiss_panel();
         self.undo_lens = None;
         // Release outgoing slot's hover-freeze flag so it never lingers off-screen.
         self.stabilizer.set_hover_frozen(false);
         let prev_idx = self.active_host;
-        if let Some(prev_slot) = self.peers.get_mut(prev_idx) {
-            swap_slot(
-                prev_slot,
-                &mut ActiveMut {
-                    history: &mut self.history,
-                    markers: &mut self.markers,
-                    ribbon_frames: &mut self.ribbon_frames,
-                    ribbon_viewport: &mut self.ribbon_viewport,
-                    spike_count: &mut self.spike_count,
-                    stabilizer: &mut self.stabilizer,
-                    playback: &mut self.playback,
-                    pinned_time: &mut self.pinned_time,
-                    last_poll_error: &mut self.last_poll_error,
-                    selected_workload_id: &mut self.selected_workload_id,
-                    inspector_open: &mut self.inspector_open,
-                    held_auto_lens: &mut self.held_auto_lens,
-                    idle_visibility: &mut self.idle_visibility,
-                    cached_workloads: &mut self.cached_workloads,
-                    live_workloads: &mut self.live_workloads,
-                    last_stabilized_ts: &mut self.last_stabilized_ts,
-                },
-            );
-        }
-        if let Some(next_slot) = self.peers.get_mut(next_idx) {
-            swap_slot(
-                next_slot,
-                &mut ActiveMut {
-                    history: &mut self.history,
-                    markers: &mut self.markers,
-                    ribbon_frames: &mut self.ribbon_frames,
-                    ribbon_viewport: &mut self.ribbon_viewport,
-                    spike_count: &mut self.spike_count,
-                    stabilizer: &mut self.stabilizer,
-                    playback: &mut self.playback,
-                    pinned_time: &mut self.pinned_time,
-                    last_poll_error: &mut self.last_poll_error,
-                    selected_workload_id: &mut self.selected_workload_id,
-                    inspector_open: &mut self.inspector_open,
-                    held_auto_lens: &mut self.held_auto_lens,
-                    idle_visibility: &mut self.idle_visibility,
-                    cached_workloads: &mut self.cached_workloads,
-                    live_workloads: &mut self.live_workloads,
-                    last_stabilized_ts: &mut self.last_stabilized_ts,
-                },
-            );
-        }
+        self.swap_active_with_slot(prev_idx);
+        self.swap_active_with_slot(next_idx);
         self.active_host = next_idx;
         self.lens = self.peers.get(next_idx).map_or(0, |peer| peer.chosen_lens);
         self.sync_auto_hold();
@@ -1447,6 +1889,24 @@ impl GuiState {
                 .set_hover_frozen(matches!(self.workloads_hover, WorkloadsHoverState::Hovered));
         }
         self.recompute_workloads(self.is_scrubbed());
+    }
+
+    /// Active peer slot's stable [`PeerOrigin`], if available.
+    #[must_use]
+    pub fn active_peer_origin(&self) -> Option<&PeerOrigin> {
+        self.peers.get(self.active_host).map(|slot| &slot.origin)
+    }
+
+    /// Selects a peer by stable [`PeerOrigin`], avoiding silent retargeting across live reorders
+    /// or removals. Returns `false` and surfaces a notice if the host was removed.
+    pub fn select_host_by_origin(&mut self, origin: &PeerOrigin) -> bool {
+        if let Some(idx) = self.peers.iter().position(|slot| &slot.origin == origin) {
+            self.select_host(idx);
+            true
+        } else {
+            self.host_notice = Some(String::from("Selected host is no longer available"));
+            false
+        }
     }
 
     /// Cycles focus to the next configured peer host.
@@ -1467,6 +1927,13 @@ impl GuiState {
             let scrubbed = self.is_scrubbed();
             self.recompute_workloads(scrubbed);
             return;
+        }
+        if !self
+            .lens_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Invalid lenses.json"))
+        {
+            self.lens_notice = None;
         }
         self.undo_lens = Some(self.lens);
         self.lens = lens;
@@ -1691,6 +2158,7 @@ impl GuiState {
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.palette_selection_state = PaletteSelectionState::Valid;
     }
 
     /// Closes the Command Palette modal.
@@ -1698,10 +2166,12 @@ impl GuiState {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.palette_selection_state = PaletteSelectionState::Valid;
     }
 
     /// Replaces the Command Palette query string (capped at 64 chars) and clamps selection.
     pub fn set_palette_query(&mut self, query: String) {
+        self.palette_selection_state = PaletteSelectionState::Valid;
         self.palette_query = if query.chars().count() > MAX_PALETTE_QUERY_CHARS {
             query.chars().take(MAX_PALETTE_QUERY_CHARS).collect()
         } else {
@@ -1713,6 +2183,7 @@ impl GuiState {
 
     /// Moves the Command Palette highlight up or down within filtered items.
     pub fn move_palette_selection(&mut self, delta: isize) {
+        self.palette_selection_state = PaletteSelectionState::Valid;
         let len = self.filtered_palette_commands().len();
         if len == 0 {
             self.palette_selected = 0;
@@ -1764,21 +2235,37 @@ impl GuiState {
         self.filtered_palette_commands_for(&peers)
     }
 
+    /// Resolves the highlighted Command Palette entry without executing it, preserving the
+    /// removed-host safety guard for both keyboard `Enter` and programmatic execution.
+    pub fn resolve_selected_palette_action(&mut self) -> PaletteEnterOutcome {
+        if self.palette_selection_state == PaletteSelectionState::RemovedHost {
+            self.host_notice = Some(String::from(
+                "Highlighted host was removed; pick another host",
+            ));
+            return PaletteEnterOutcome::RemovedHostBlocked;
+        }
+        let filtered = self.filtered_palette_commands();
+        let idx = self.palette_selected.min(filtered.len().saturating_sub(1));
+        filtered
+            .get(idx)
+            .map_or(PaletteEnterOutcome::CloseEmpty, |entry| {
+                PaletteEnterOutcome::Execute(entry.action)
+            })
+    }
+
     /// Executes the highlighted Command Palette entry and closes the palette, returning its [`GuiAction`].
     pub fn execute_selected_palette_command(&mut self) -> Option<GuiAction> {
-        let filtered = self.filtered_palette_commands();
-        if filtered.is_empty() {
-            self.close_palette();
-            return None;
-        }
-        let idx = self.palette_selected.min(filtered.len().saturating_sub(1));
-        let Some(entry) = filtered.get(idx).cloned() else {
-            self.close_palette();
-            return None;
+        let action = match self.resolve_selected_palette_action() {
+            PaletteEnterOutcome::Execute(action) => action,
+            PaletteEnterOutcome::CloseEmpty => {
+                self.close_palette();
+                return None;
+            }
+            PaletteEnterOutcome::RemovedHostBlocked => return None,
         };
         self.close_palette();
         if !matches!(
-            entry.action,
+            action,
             GuiAction::OpenReportPreview
                 | GuiAction::CloseReportPreview
                 | GuiAction::CopyReportJson
@@ -1788,8 +2275,8 @@ impl GuiState {
         ) {
             self.close_report_preview();
         }
-        self.apply_action(entry.action);
-        Some(entry.action)
+        self.apply_action(action);
+        Some(action)
     }
 
     /// Dispatches a typed [`GuiAction`].
@@ -1868,6 +2355,8 @@ impl GuiState {
             | GuiAction::ToggleQuickGlance
             | GuiAction::OpenSettings
             | GuiAction::OpenPreferences
+            | GuiAction::OpenManageLenses
+            | GuiAction::OpenManageHosts
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
@@ -1979,7 +2468,9 @@ impl GuiState {
                 GuiPeerSummary {
                     host_idx,
                     label: slot.label.clone(),
+                    origin: slot.origin.clone(),
                     status: slot.status.clone(),
+                    primary_transport: Endpoint::primary_transport(&slot.endpoints),
                     health,
                     power_label: latest
                         .map_or_else(String::new, baro_core::presentation::power_label),

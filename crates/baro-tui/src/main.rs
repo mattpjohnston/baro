@@ -53,8 +53,10 @@ use baro_tui::settings::{
 };
 use baro_tui::theme::{ThemeKind, ThemePalette, load_ghostty_theme_file};
 use baro_tui::ui;
+#[cfg(test)]
+use barod::client::build_live_peer_plan;
 use barod::client::{
-    MultiHostManager, PeerSpec, build_live_peer_plan, default_hosts_registry_path,
+    LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
     ensure_local_daemon, fetch_latest_snapshot, load_host_registry, load_lenses, probe_endpoints,
     resolve_target_endpoints, stop_local_daemon,
 };
@@ -62,7 +64,7 @@ use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
 use barod::preferences::{
     ClientPreferencesTarget, HostEdit, default_client_preferences_target, edit_hosts,
     load_client_preferences, load_client_preferences_for, save_client_preferences_for, save_host,
-    save_lens,
+    save_lens_checked,
 };
 use barod::remote_config::{
     RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, reset_remote,
@@ -1642,13 +1644,25 @@ fn handle_demo_multi(
             scenario.host_name()
         };
         let label = HostId::new(name)?;
-        initial_slots.push((label.clone(), PeerStatus::Local));
+        let status = match scenario {
+            SimScenario::AgentsMemory => PeerStatus::Local,
+            SimScenario::MlDataloader => PeerStatus::Connected {
+                transport: String::from("ts"),
+                rtt_ms: Some(4),
+            },
+            SimScenario::GamingStutter => PeerStatus::Connected {
+                transport: String::from("ssh"),
+                rtt_ms: Some(12),
+            },
+        };
+        initial_slots.push((label.clone(), status.clone()));
         peer_specs.push(PeerSpec::DemoSimulated {
             label,
             seed,
             scenario,
             preseed_count: 120,
             tick_ms,
+            status,
         });
     }
 
@@ -1657,8 +1671,8 @@ fn handle_demo_multi(
         .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
-    let manager = MultiHostManager::start(peer_specs);
-    run_tui_multi(&manager, state, initial_client_prefs)
+    let mut manager = MultiHostManager::start(peer_specs);
+    run_tui_multi(&mut manager, state, initial_client_prefs, None, None)
 }
 
 fn run_live_multi(
@@ -1668,33 +1682,31 @@ fn run_live_multi(
     cli_theme_override: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
-    let plan = build_live_peer_plan(
-        cli.host.as_deref(),
-        &cli.peers,
+    let session = LiveSessionConfig::new(
+        cli.host.clone(),
+        cli.peers.clone(),
         !cli.no_autostart,
         cli.tick_ms,
-        &registry,
-    )?;
+    );
+    let plan = session.build_initial_plan(&registry)?;
     let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
         baro_core::report::ReplaySourceKind::LiveDaemon
     };
-    let peer_endpoints: Vec<Vec<Endpoint>> = plan
-        .specs
-        .iter()
-        .map(|spec| match spec {
-            PeerSpec::Remote { endpoints, .. } => endpoints.clone(),
-            PeerSpec::LocalDaemonOrFallback { .. } | PeerSpec::DemoSimulated { .. } => Vec::new(),
-        })
-        .collect();
-    let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette)
-        .with_peer_endpoints(peer_endpoints)
+    let mut state = AppState::with_peers(plan.initial_slots.clone(), plan.active_idx, palette)
+        .with_plan_metadata(&plan)
         .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(source_kind);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
-    let manager = MultiHostManager::start(plan.specs);
-    run_tui_multi(&manager, state, initial_client_prefs)
+    let mut manager = MultiHostManager::start_plan(&plan);
+    run_tui_multi(
+        &mut manager,
+        state,
+        initial_client_prefs,
+        Some(&session),
+        Some(registry),
+    )
 }
 
 fn load_optional_tui_markers(
@@ -2206,6 +2218,10 @@ enum PrefsCommand {
 enum PrefsEvent {
     Lens(LensEvent),
     Host(HostEvent),
+    ExternalBatch {
+        hosts: Option<HostEvent>,
+        lenses: Option<LensEvent>,
+    },
 }
 
 struct PrefsWorker {
@@ -2218,10 +2234,37 @@ struct PrefsWatchState {
     lenses_err: Option<String>,
     hosts: Option<HostRegistry>,
     hosts_err: Option<String>,
+    hosts_path: Option<PathBuf>,
+    lenses_path: Option<PathBuf>,
+}
+
+impl PrefsWatchState {
+    fn load_hosts(&self) -> io::Result<HostRegistry> {
+        match &self.hosts_path {
+            Some(path) => load_host_registry(path),
+            None => load_host_registry(&default_hosts_registry_path()),
+        }
+    }
+
+    fn load_lenses(&self) -> io::Result<LensBook> {
+        match &self.lenses_path {
+            Some(path) => barod::client::load_lenses_from(path),
+            None => load_lenses(),
+        }
+    }
 }
 
 impl PrefsWorker {
     fn spawn(initial_lenses: LensBook, initial_hosts: HostRegistry) -> io::Result<Self> {
+        Self::spawn_with_paths(initial_lenses, initial_hosts, None, None)
+    }
+
+    fn spawn_with_paths(
+        initial_lenses: LensBook,
+        initial_hosts: HostRegistry,
+        hosts_path: Option<PathBuf>,
+        lenses_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PrefsCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<PrefsEvent>();
         thread::Builder::new()
@@ -2232,6 +2275,8 @@ impl PrefsWorker {
                     lenses_err: None,
                     hosts: Some(initial_hosts),
                     hosts_err: None,
+                    hosts_path,
+                    lenses_path,
                 };
                 loop {
                     match cmd_rx.recv_timeout(Duration::from_millis(500)) {
@@ -2259,9 +2304,51 @@ fn execute_prefs_command(
     ev_tx: &mpsc::Sender<PrefsEvent>,
 ) -> bool {
     match cmd {
+        PrefsCommand::Lens(LensCommand::Reload) => {
+            let host_ev = poll_hosts_if_changed(watch);
+            let lens_ev = match watch.load_lenses() {
+                Ok(book) => {
+                    watch.lenses = Some(book.clone());
+                    watch.lenses_err = None;
+                    LensEvent::Reloaded(Ok(book))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    watch.lenses_err = Some(msg.clone());
+                    LensEvent::Reloaded(Err(msg))
+                }
+            };
+            ev_tx
+                .send(PrefsEvent::ExternalBatch {
+                    hosts: host_ev,
+                    lenses: Some(lens_ev),
+                })
+                .is_ok()
+        }
         PrefsCommand::Lens(lens_cmd) => {
             let ev = execute_lens_command(lens_cmd, watch);
             ev_tx.send(PrefsEvent::Lens(ev)).is_ok()
+        }
+        PrefsCommand::Host(HostCommand::Reload) => {
+            let host_ev = match watch.load_hosts() {
+                Ok(reg) => {
+                    watch.hosts = Some(reg.clone());
+                    watch.hosts_err = None;
+                    HostEvent::Reloaded(Ok(reg))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    watch.hosts_err = Some(msg.clone());
+                    HostEvent::Reloaded(Err(msg))
+                }
+            };
+            let lens_ev = poll_lenses_if_changed(watch);
+            ev_tx
+                .send(PrefsEvent::ExternalBatch {
+                    hosts: Some(host_ev),
+                    lenses: lens_ev,
+                })
+                .is_ok()
         }
         PrefsCommand::Host(HostCommand::Probe {
             probe_id,
@@ -2323,7 +2410,8 @@ fn execute_lens_command(cmd: LensCommand, watch: &mut PrefsWatchState) -> LensEv
             expected,
             edit,
             intent,
-        } => match save_lens(&expected, *edit) {
+            prefer_guard,
+        } => match save_lens_checked(&expected, *edit, prefer_guard.as_deref()) {
             Ok(book) => {
                 watch.lenses = Some(book.clone());
                 watch.lenses_err = None;
@@ -2415,11 +2503,11 @@ fn execute_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEv
             target,
             result: Err(String::from("probe dispatched separately")),
         },
-        other => execute_pair_host_command(other),
+        other => execute_pair_host_command(other, watch),
     }
 }
 
-fn execute_pair_host_command(cmd: HostCommand) -> HostEvent {
+fn execute_pair_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEvent {
     let client = PairHelperClient::from_env();
     match cmd {
         HostCommand::PairRefresh => {
@@ -2467,7 +2555,11 @@ fn execute_pair_host_command(cmd: HostCommand) -> HostEvent {
                                 barod::preferences::save_accepted_pair_host(&label, ep)
                                     .map_err(|err| err.to_string())
                             }) {
-                            Ok(reg) => updated_hosts = Some(reg),
+                            Ok(reg) => {
+                                watch.hosts = Some(reg.clone());
+                                watch.hosts_err = None;
+                                updated_hosts = Some(reg);
+                            }
                             Err(err) => save_error = Some(err),
                         }
                     }
@@ -2519,65 +2611,72 @@ fn execute_pair_host_command(cmd: HostCommand) -> HostEvent {
     }
 }
 
-fn poll_external_prefs(watch: &mut PrefsWatchState, ev_tx: &mpsc::Sender<PrefsEvent>) -> bool {
-    match load_lenses() {
-        Ok(book) => {
-            if watch.lenses.as_ref() != Some(&book) || watch.lenses_err.is_some() {
-                watch.lenses = Some(book.clone());
-                watch.lenses_err = None;
-                if ev_tx
-                    .send(PrefsEvent::Lens(LensEvent::ExternalUpdated(Ok(book))))
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            if watch.lenses_err.as_deref() != Some(msg.as_str()) {
-                watch.lenses_err = Some(msg.clone());
-                if ev_tx
-                    .send(PrefsEvent::Lens(LensEvent::ExternalUpdated(Err(msg))))
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-    }
-
-    let hosts_path = default_hosts_registry_path();
-    match load_host_registry(&hosts_path) {
+fn poll_hosts_if_changed(watch: &mut PrefsWatchState) -> Option<HostEvent> {
+    match watch.load_hosts() {
         Ok(reg) => {
             if watch.hosts.as_ref() != Some(&reg) || watch.hosts_err.is_some() {
                 watch.hosts = Some(reg.clone());
                 watch.hosts_err = None;
-                if ev_tx
-                    .send(PrefsEvent::Host(HostEvent::ExternalUpdated(Ok(reg))))
-                    .is_err()
-                {
-                    return false;
-                }
+                Some(HostEvent::ExternalUpdated(Ok(reg)))
+            } else {
+                None
             }
         }
         Err(err) => {
             let msg = err.to_string();
-            if watch.hosts_err.as_deref() != Some(msg.as_str()) {
+            if watch.hosts_err.as_deref() == Some(msg.as_str()) {
+                None
+            } else {
                 watch.hosts_err = Some(msg.clone());
-                if ev_tx
-                    .send(PrefsEvent::Host(HostEvent::ExternalUpdated(Err(msg))))
-                    .is_err()
-                {
-                    return false;
-                }
+                Some(HostEvent::ExternalUpdated(Err(msg)))
             }
         }
+    }
+}
+
+fn poll_lenses_if_changed(watch: &mut PrefsWatchState) -> Option<LensEvent> {
+    match watch.load_lenses() {
+        Ok(book) => {
+            if watch.lenses.as_ref() != Some(&book) || watch.lenses_err.is_some() {
+                watch.lenses = Some(book.clone());
+                watch.lenses_err = None;
+                Some(LensEvent::ExternalUpdated(Ok(book)))
+            } else {
+                None
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if watch.lenses_err.as_deref() == Some(msg.as_str()) {
+                None
+            } else {
+                watch.lenses_err = Some(msg.clone());
+                Some(LensEvent::ExternalUpdated(Err(msg)))
+            }
+        }
+    }
+}
+
+fn poll_external_prefs(watch: &mut PrefsWatchState, ev_tx: &mpsc::Sender<PrefsEvent>) -> bool {
+    let host_event = poll_hosts_if_changed(watch);
+    let lens_event = poll_lenses_if_changed(watch);
+
+    if host_event.is_some() || lens_event.is_some() {
+        return ev_tx
+            .send(PrefsEvent::ExternalBatch {
+                hosts: host_event,
+                lenses: lens_event,
+            })
+            .is_ok();
     }
     true
 }
 
-fn pump_prefs_worker(state: &mut AppState, worker: &PrefsWorker) -> bool {
+fn pump_prefs_worker(
+    state: &mut AppState,
+    worker: &PrefsWorker,
+    mut live_sync: Option<(&mut MultiHostManager, &LiveSessionConfig)>,
+) -> bool {
     while let Some(cmd) = state.take_lens_command() {
         let _ = worker.cmd_tx.send(PrefsCommand::Lens(cmd));
     }
@@ -2588,7 +2687,16 @@ fn pump_prefs_worker(state: &mut AppState, worker: &PrefsWorker) -> bool {
     while let Ok(event) = worker.ev_rx.try_recv() {
         match event {
             PrefsEvent::Lens(ev) => state.apply_lens_event(&ev),
-            PrefsEvent::Host(ev) => state.apply_host_event(ev),
+            PrefsEvent::Host(ev) => {
+                state.apply_host_event_live(ev, live_sync.as_mut().map(|(m, s)| (&mut **m, *s)));
+            }
+            PrefsEvent::ExternalBatch { hosts, lenses } => {
+                state.apply_external_prefs_batch(
+                    hosts,
+                    lenses.as_ref(),
+                    live_sync.as_mut().map(|(m, s)| (&mut **m, *s)),
+                );
+            }
         }
         changed = true;
     }
@@ -2798,8 +2906,8 @@ fn run_tui(
     let initial_lenses = load_lenses()?;
     let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
     state = state
-        .with_lenses(initial_lenses.clone())
-        .with_host_registry(initial_hosts.clone());
+        .with_host_registry(initial_hosts.clone())
+        .with_lenses(initial_lenses.clone());
     let worker = if state.settings.demo_mode {
         None
     } else {
@@ -2823,7 +2931,7 @@ fn run_tui(
         if pump_settings_worker(&mut state, worker.as_ref()) {
             needs_redraw = true;
         }
-        if pump_prefs_worker(&mut state, &prefs_worker) {
+        if pump_prefs_worker(&mut state, &prefs_worker, None) {
             needs_redraw = true;
         }
         if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
@@ -2846,7 +2954,7 @@ fn run_tui(
                     LoopAction::Quit => break,
                     LoopAction::Redraw => {
                         let _ = pump_settings_worker(&mut state, worker.as_ref());
-                        let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        let _ = pump_prefs_worker(&mut state, &prefs_worker, None);
                         let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
                         needs_redraw = true;
                     }
@@ -2879,15 +2987,18 @@ fn run_tui(
 }
 
 fn run_tui_multi(
-    manager: &MultiHostManager,
+    manager: &mut MultiHostManager,
     mut state: AppState,
     initial_client_prefs: Result<ClientPreferences, String>,
+    session: Option<&LiveSessionConfig>,
+    initial_hosts: Option<HostRegistry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let initial_lenses = load_lenses()?;
-    let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
+    let initial_hosts = initial_hosts
+        .unwrap_or_else(|| load_host_registry(&default_hosts_registry_path()).unwrap_or_default());
     state = state
-        .with_lenses(initial_lenses.clone())
-        .with_host_registry(initial_hosts.clone());
+        .with_host_registry(initial_hosts.clone())
+        .with_lenses(initial_lenses.clone());
     let worker = if state.settings.demo_mode {
         None
     } else {
@@ -2903,6 +3014,7 @@ fn run_tui_multi(
     let mut next_marker_poll = Instant::now() + marker_poll_interval;
 
     loop {
+        let _ = manager.retry_dead_workers();
         let updates = manager.drain_updates();
         if !updates.is_empty() {
             for upd in updates {
@@ -2920,7 +3032,11 @@ fn run_tui_multi(
         if pump_settings_worker(&mut state, worker.as_ref()) {
             needs_redraw = true;
         }
-        if pump_prefs_worker(&mut state, &prefs_worker) {
+        if pump_prefs_worker(
+            &mut state,
+            &prefs_worker,
+            session.map(|cfg| (&mut *manager, cfg)),
+        ) {
             needs_redraw = true;
         }
         if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
@@ -2938,7 +3054,11 @@ fn run_tui_multi(
                     LoopAction::Quit => break,
                     LoopAction::Redraw => {
                         let _ = pump_settings_worker(&mut state, worker.as_ref());
-                        let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        let _ = pump_prefs_worker(
+                            &mut state,
+                            &prefs_worker,
+                            session.map(|cfg| (&mut *manager, cfg)),
+                        );
                         let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
                         needs_redraw = true;
                     }
@@ -3003,7 +3123,8 @@ mod tests {
         assert_eq!(alias.as_str(), "gpu");
         assert_eq!(multi_eps.len(), 2);
 
-        // M7: `-S tcp://linux-ml:47699` updates colliding registry entry endpoints instead of keeping port 47621.
+        // Explicit `-S tcp://linux-ml:47699` keeps its own `CliAdHoc` slot (disambiguated label)
+        // and leaves the saved `linux-ml` registry entry untouched on port 47621.
         let cli = Cli::try_parse_from(["baro", "-S", "tcp://linux-ml:47699"]).expect("cli");
         let plan = build_live_peer_plan(
             cli.host.as_deref(),
@@ -3013,14 +3134,32 @@ mod tests {
             &registry,
         )
         .expect("specs");
-        assert_eq!(plan.active_idx, 1);
+        assert_eq!(plan.active_idx, 2);
+        assert!(matches!(
+            plan.specs.get(1),
+            Some(PeerSpec::Remote { label, endpoints }) if label.as_str() == "linux-ml"
+                && endpoints == &vec![Endpoint::Tcp {
+                    host: String::from("linux-ml"),
+                    port: 47621,
+                }]
+        ));
         assert!(matches!(
             plan.specs.get(plan.active_idx),
-            Some(PeerSpec::Remote { endpoints, .. }) if endpoints == &vec![Endpoint::Tcp {
-                host: String::from("linux-ml"),
-                port: 47699,
-            }]
+            Some(PeerSpec::Remote { label, endpoints }) if label.as_str() == "linux-ml-2"
+                && endpoints == &vec![Endpoint::Tcp {
+                    host: String::from("linux-ml"),
+                    port: 47699,
+                }]
         ));
+        assert_eq!(
+            plan.origins.get(plan.active_idx),
+            Some(&baro_core::hosts::PeerOrigin::CliAdHoc {
+                endpoints: vec![Endpoint::Tcp {
+                    host: String::from("linux-ml"),
+                    port: 47699,
+                }],
+            })
+        );
     }
 
     #[test]
@@ -3192,6 +3331,106 @@ mod tests {
             worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500)),
             PrefsFlushOutcome::Clean,
             "explicit clean reload must clear retained quit warning"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn host_reload_command_batches_simultaneous_host_and_lens_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+        use baro_core::types::HostId;
+        use barod::client::{LiveSessionConfig, ManagerConfig, MultiHostManager};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir =
+            std::env::temp_dir().join(format!("baro-tui-host-reload-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let hosts_path = dir.join("hosts.json");
+        let lenses_path = dir.join("lenses.json");
+
+        // Initial disk state: empty hosts.json, and lenses.json with `registry:lab -> Gaming`
+        // while `Gaming` is hidden.
+        let initial_hosts = HostRegistry::default();
+        let mut cfg = LensBook::default().config().clone();
+        cfg.peer_hosts
+            .insert(String::from("registry:lab"), String::from("Gaming"));
+        if let Some(gaming) = cfg.profiles.iter_mut().find(|p| p.name == "Gaming") {
+            gaming.hidden = true;
+        }
+        let initial_lenses = LensBook::try_from(cfg.clone())?;
+        barod::client::save_host_registry(&hosts_path, &initial_hosts)?;
+        std::fs::write(&lenses_path, serde_json::to_string_pretty(&initial_lenses)?)?;
+
+        let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+        let initial_plan = session.build_initial_plan(&initial_hosts)?;
+        let mut manager = MultiHostManager::start_plan_with_config(
+            &initial_plan,
+            ManagerConfig {
+                handshake_timeout: Duration::from_millis(50),
+                stream_read_timeout: Duration::from_millis(50),
+                ..ManagerConfig::default()
+            },
+        );
+        let mut state = AppState::with_peers(
+            initial_plan.initial_slots.clone(),
+            0,
+            ThemePalette::from_kind(ThemeKind::Dark),
+        )
+        .with_plan_metadata(&initial_plan)
+        .with_host_registry(initial_hosts.clone())
+        .with_lenses(initial_lenses.clone());
+
+        let worker = PrefsWorker::spawn_with_paths(
+            initial_lenses,
+            initial_hosts,
+            Some(hosts_path.clone()),
+            Some(lenses_path.clone()),
+        )?;
+
+        // Another client simultaneously adds saved `lab` and unhides `Gaming`.
+        let mut next_hosts = HostRegistry::default();
+        next_hosts.upsert(HostEntry {
+            label: HostId::new("lab")?,
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.1:47621")?],
+            icon: None,
+        });
+        if let Some(gaming) = cfg.profiles.iter_mut().find(|p| p.name == "Gaming") {
+            gaming.hidden = false;
+        }
+        let next_lenses = LensBook::try_from(cfg)?;
+        barod::client::save_host_registry(&hosts_path, &next_hosts)?;
+        std::fs::write(&lenses_path, serde_json::to_string_pretty(&next_lenses)?)?;
+
+        // Trigger explicit `HostCommand::Reload` immediately (opening Manage hosts) before any poll.
+        state.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(state.host_manager.pending_io);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.host_manager.pending_io {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for HostCommand::Reload batch"
+            );
+            let _ = pump_prefs_worker(&mut state, &worker, Some((&mut manager, &session)));
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(manager);
+
+        assert!(state.host_manager.registry.get("lab").is_some());
+        let lab_idx = state
+            .peer_summaries()
+            .iter()
+            .position(|p| p.label.as_str() == "lab")
+            .ok_or("lab missing after HostCommand::Reload")?;
+        state.switch_host(lab_idx);
+        assert_eq!(
+            state.lenses.label(state.lens),
+            "Gaming",
+            "explicit HostCommand::Reload must apply incoming lenses before initializing new lab slot"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
