@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
-use baro_core::pairing::{AccessScope, EndpointIdHex, PeerGrant};
+use baro_core::pairing::{AccessScope, EndpointIdHex, PairingSession, PeerGrant, SasCode};
 use baro_core::profiles::{LensBook, LensConfig, Profile};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, Lens, Percent};
@@ -197,6 +197,102 @@ fn auto_gaming_keeps_comparison_and_two_pids_visible_at_45x20_and_100x30() -> Te
     }
 
     Ok(())
+}
+
+#[test]
+fn three_gpu_gaming_at_100x30_keeps_comparison_and_two_pids_visible() -> TestResult {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::GamingStutter);
+    let mut frames = sim.preseed_history(120);
+    let helper_pid = baro_core::types::Pid::new(9099).ok_or("helper pid")?;
+    for frame in &mut frames {
+        if let Some(base_gpu) = frame.gpus.first().cloned() {
+            for extra_idx in 1..3_u32 {
+                let mut g = base_gpu.clone();
+                g.index = extra_idx;
+                frame.gpus.push(g);
+            }
+        }
+        if let Some(parent) = frame
+            .processes
+            .iter()
+            .max_by(|a, b| a.cpu_pct.value().total_cmp(&b.cpu_pct.value()))
+            .cloned()
+        {
+            let mut child = parent.clone();
+            child.pid = helper_pid;
+            child.ppid = parent.pid.get();
+            frame.processes.push(child);
+        }
+    }
+    let mut gaming = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark))
+        .with_demo_mode(true);
+    assert_eq!(
+        gaming.handle_key(press(KeyCode::Char('2'))),
+        LoopAction::Redraw
+    );
+    assert_eq!(
+        gaming.handle_key(press(KeyCode::Char('c'))),
+        LoopAction::Redraw
+    );
+    let pids: Vec<String> = gaming
+        .selected_workload()
+        .ok_or("missing 3-gpu gaming workload")?
+        .group
+        .members
+        .iter()
+        .take(2)
+        .map(|m| m.pid.get().to_string())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert_eq!(gaming.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+
+    let screen = render_to_string(&gaming, 100, 30);
+    assert_inline_inspector_has_two_pids_and_hairline(
+        &screen,
+        [
+            pids.first().map_or("", String::as_str),
+            pids.get(1).map_or("", String::as_str),
+        ],
+        "3-GPU Gaming 100x30",
+    )?;
+    assert!(
+        screen.contains("Baseline period")
+            || screen.contains("Comparison")
+            || screen.contains("->"),
+        "3-GPU Gaming 100x30 hid Comparison while Inspector was open:\n{screen}"
+    );
+    assert!(
+        screen.contains("3 GPUs"),
+        "3-GPU Gaming 100x30 missing summarized GPU count:\n{screen}"
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_matching_workload_stays_visible_with_inspector_open_at_80x21_and_100x28() {
+    let mut state = demo_ml_state(120);
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+    assert!(state.inspector_open);
+    state.handle_key(press(KeyCode::Char('/')));
+    for ch in "claude".chars() {
+        state.handle_key(press(KeyCode::Char(ch)));
+    }
+    state.handle_key(press(KeyCode::Enter));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.display_workloads().len(), 1);
+
+    for (w, h) in [(80_u16, 21_u16), (100, 28)] {
+        let screen = render_to_string(&state, w, h);
+        assert_no_box_corners(&screen);
+        assert!(
+            screen.contains("Claude Code"),
+            "matching workload 'Claude Code' vanished into empty table at {w}x{h} with Inspector open:\n{screen}"
+        );
+        assert!(
+            screen.contains("Inspector: No matching workload"),
+            "open Inspector missing filter-hidden status at {w}x{h}:\n{screen}"
+        );
+    }
 }
 
 #[test]
@@ -463,6 +559,36 @@ fn zero_result_filter_recovery_hint_matches_active_esc_precedence() {
 }
 
 #[test]
+fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
+    let mut state = demo_ml_state(120);
+    state.handle_key(press(KeyCode::Char('c')));
+    state.handle_key(press(KeyCode::Char('/')));
+    for ch in "no_match_for_mode_hint".chars() {
+        state.handle_key(press(KeyCode::Char(ch)));
+    }
+    state.handle_key(press(KeyCode::Enter));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.display_workloads().len(), 0);
+
+    let screen = render_to_string(&state, 45, 20);
+    assert_no_box_corners(&screen);
+    assert!(
+        screen.contains("No workloads match")
+            && (screen.contains("[Esc] to clear") || screen.contains("[Esc] clear")),
+        "empty-filter recovery action 'clear' clipped at 45x20 with Comparison open:\n{screen}"
+    );
+
+    state.inspector_open = true;
+    let insp_screen = render_to_string(&state, 45, 20);
+    assert_no_box_corners(&insp_screen);
+    assert!(
+        !insp_screen.contains("[Esc] to clear")
+            && (insp_screen.contains("close inspector") || insp_screen.contains("close insp.")),
+        "empty-filter inspector recovery hint clipped or wrong at 45x20:\n{insp_screen}"
+    );
+}
+
+#[test]
 fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     let mut state = demo_ml_state(120);
 
@@ -541,7 +667,7 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 10] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 14] = [
     (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
         "unix endpoint",
@@ -553,6 +679,18 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 10] = [
         "unix endpoint",
         "No such file or directory",
         &["my private dir", "baro.sock"],
+    ),
+    (
+        "unix:///tmp/foo(bar)/barod.sock: permission denied",
+        "unix endpoint",
+        "permission denied",
+        &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
+    ),
+    (
+        "(unix:///tmp/foo(bar)/barod.sock): failed",
+        "(unix endpoint): failed",
+        "failed",
+        &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
     ),
     (
         "tcp://10.0.0.5:47621: Connection refused (os error 111)",
@@ -577,6 +715,19 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 10] = [
         "pair endpoint",
         "handshake failed",
         &["0123456789abcdef", "10.0.0.9"],
+    ),
+    (
+        "pair://0123456789abcdef?host_id=lab(old)&addr=[2001:db8::1]:47621&addr=[2001:db8::2]:47621: timed out",
+        "pair endpoint",
+        "timed out",
+        &[
+            "0123456789abcdef",
+            "lab",
+            "old",
+            "2001:db8::1",
+            "2001:db8::2",
+            "47621",
+        ],
     ),
     (
         "pair://0123456789abcdef?relay=https://relay.internal&addr=[2001:db8::1]:47621&addr=[fe80::2]:47621: dial timeout",
@@ -607,6 +758,12 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 10] = [
         "local endpoint",
         "permission denied",
         &["/var/private", "secret.sock"],
+    ),
+    (
+        "failed on /tmp/foo(bar)/baz.sock: permission denied",
+        "failed on local endpoint",
+        "permission denied",
+        &["/tmp", "foo(bar)", "(bar)", "baz.sock"],
     ),
 ];
 
@@ -996,6 +1153,96 @@ fn pair_modal_hides_open_and_join_when_policy_disabled_even_with_grants() -> Tes
             && enabled_ftr.contains("[Esc]"),
         "policy-enabled 58x24 Pair modal hid narrow actions: {enabled_ftr:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn pair_modal_policy_disabled_with_pending_hides_confirm_sas_and_keeps_esc_at_72_and_80_cols()
+-> TestResult {
+    let mut state = tcp_peer_state()?;
+    state.host_manager.open();
+    let _ = state.take_host_command();
+    state.apply_host_event(HostEvent::Reloaded(Ok(HostRegistry::default())));
+    state.input_mode = InputMode::HostManager;
+    state.handle_key(press(KeyCode::Char('p')));
+    let _ = state.take_host_command();
+
+    let peer_eid =
+        EndpointIdHex::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?;
+    let sas = SasCode::parse("482913")?;
+    let pending = PairingSession {
+        invite_id: String::from("inv-99"),
+        invite_token: None,
+        scope: AccessScope::MonitoringReadOnly,
+        peer_id: Some(peer_eid.clone()),
+        peer_label: Some(String::from("work-laptop")),
+        sas_code: Some(sas),
+        expires_at_unix: 2_000_000_000,
+        relay_url: None,
+        qr_text: None,
+        qr_error: None,
+    };
+    let grant = PeerGrant {
+        peer_id: peer_eid,
+        label: Some(String::from("mbp-gui")),
+        scope: AccessScope::MonitoringReadOnly,
+        created_at_unix: 1_700_000_000,
+        expires_at_unix: None,
+        verified_host_id: HostId::new("mbp-m4").ok(),
+        revoked: false,
+    };
+
+    for with_grants in [false, true] {
+        state.apply_host_event(HostEvent::PairStatusLoaded(Ok(PairingStatus {
+            availability: PairAvailability::PolicyDisabled {
+                reason: String::from("disabled in policy"),
+            },
+            policy_enabled: false,
+            policy_path: String::from("/etc/baro/device-policy.jsonc"),
+            policy_error: None,
+            helper_available: true,
+            endpoint_online: false,
+            endpoint_id: None,
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            grants: if with_grants {
+                vec![grant.clone()]
+            } else {
+                Vec::new()
+            },
+            pending_sessions: vec![pending.clone()],
+        })));
+        for w in [72_u16, 80, 58, 45] {
+            let screen = render_to_string(&state, w, 24);
+            let ftr = screen.lines().last().unwrap_or("");
+            assert!(
+                !ftr.contains("Confirm SAS")
+                    && !ftr.contains("[c]")
+                    && !ftr.contains("[o]")
+                    && !ftr.contains("Open")
+                    && !ftr.contains("[i]")
+                    && !ftr.contains("Join")
+                    && !ftr.contains("Accept"),
+                "policy-disabled pending Pair modal advertised Confirm SAS / Open / Join at {w} cols: {ftr:?}"
+            );
+            assert!(
+                ftr.contains("[x]") && ftr.contains("[g]") && ftr.contains("[Esc]"),
+                "policy-disabled pending Pair modal dropped Reject/Refresh/Esc at {w} cols: {ftr:?}"
+            );
+            if w >= 72 {
+                assert!(
+                    ftr.contains("[Esc] Back") && ftr.contains("[x] Reject"),
+                    "policy-disabled pending Pair modal clipped [Esc] Back at {w} cols: {ftr:?}"
+                );
+                if with_grants {
+                    assert!(
+                        ftr.contains("[r] Revoke"),
+                        "policy-disabled pending+grants Pair modal dropped [r] Revoke at {w} cols: {ftr:?}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 

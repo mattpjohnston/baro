@@ -225,6 +225,41 @@ fn render_top_status_line(
     }
 }
 
+fn should_collapse_multi_gpu(
+    area_height: u16,
+    ribbon_divider: u16,
+    ribbon_h: u16,
+    show_inline: bool,
+    state: &AppState,
+    snap: &SystemSnapshot,
+    eval: &EvaluatedView,
+) -> bool {
+    show_inline
+        && state.has_comparison_state()
+        && snap.gpus.len() > 1
+        && area_height
+            .saturating_sub(7 + ribbon_divider + ribbon_h + subsystem_line_count(snap, eval, true))
+            < 9
+}
+
+fn render_optional_anomaly(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    eval: &EvaluatedView,
+    palette: &ThemePalette,
+) {
+    if let Some(anomaly) = &eval.anomaly {
+        render_anomaly(
+            frame,
+            area,
+            anomaly.state,
+            &anomaly.title,
+            &anomaly.detail,
+            palette,
+        );
+    }
+}
+
 fn render_full(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -235,10 +270,19 @@ fn render_full(
 ) {
     let ribbon_h = ribbon_height(eval);
     let ribbon_divider = u16::from(ribbon_h > 0);
-    let sub_rows = subsystem_line_count(snap, eval, true);
     let show_inspector = should_show_inspector(state);
-    let base_reserved = 7 + ribbon_divider + ribbon_h + sub_rows;
     let show_inline = show_inspector && area.width < 112;
+    let collapse_multi_gpu = should_collapse_multi_gpu(
+        area.height,
+        ribbon_divider,
+        ribbon_h,
+        show_inline,
+        state,
+        snap,
+        eval,
+    );
+    let sub_rows = subsystem_line_count(snap, eval, !collapse_multi_gpu);
+    let base_reserved = 7 + ribbon_divider + ribbon_h + sub_rows;
     let avail = area.height.saturating_sub(base_reserved);
     let work_min = if show_inline {
         if avail <= 9 { 2 } else { 3 }
@@ -285,16 +329,7 @@ fn render_full(
         render_hairline(frame, slot(2), palette);
         render_pressure_ribbon(frame, slot(3), state, snap, eval, palette);
     }
-    if let Some(anomaly) = &eval.anomaly {
-        render_anomaly(
-            frame,
-            slot(4),
-            anomaly.state,
-            &anomaly.title,
-            &anomaly.detail,
-            palette,
-        );
-    }
+    render_optional_anomaly(frame, slot(4), eval, palette);
     render_hairline(frame, slot(5), palette);
     render_subsystems(
         frame,
@@ -303,7 +338,7 @@ fn render_full(
         snap,
         eval,
         palette,
-        SubsystemLayout::wide(ribbon_h),
+        SubsystemLayout::wide(ribbon_h, !collapse_multi_gpu),
     );
     if layout.comp_h > 0 {
         render_hairline(frame, slot(7), palette);
@@ -1406,24 +1441,34 @@ fn render_anomaly(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubsystemLayout {
     Compact,
-    Wide,
-    WithRibbon,
+    Wide { expand_multi_gpu: bool },
+    WithRibbon { expand_multi_gpu: bool },
 }
 
 impl SubsystemLayout {
-    fn wide(ribbon_height: u16) -> Self {
+    fn wide(ribbon_height: u16, expand_multi_gpu: bool) -> Self {
         if ribbon_height > 0 {
-            Self::WithRibbon
+            Self::WithRibbon { expand_multi_gpu }
         } else {
-            Self::Wide
+            Self::Wide { expand_multi_gpu }
         }
     }
 
-    fn spark_len(self) -> usize {
+    fn expand_multi_gpu(self) -> bool {
         match self {
-            Self::WithRibbon => 0,
-            Self::Wide | Self::Compact => 8,
+            Self::Compact => false,
+            Self::Wide { expand_multi_gpu } | Self::WithRibbon { expand_multi_gpu } => {
+                expand_multi_gpu
+            }
         }
+    }
+
+    fn has_ribbon(self) -> bool {
+        matches!(self, Self::WithRibbon { .. })
+    }
+
+    fn spark_len(self) -> usize {
+        if self.has_ribbon() { 0 } else { 8 }
     }
 }
 
@@ -1786,7 +1831,7 @@ fn append_gpu_rows(
         return;
     }
 
-    if layout != SubsystemLayout::Compact && snap.gpus.len() > 1 {
+    if layout.expand_multi_gpu() && snap.gpus.len() > 1 {
         let extra_gpus = snap.gpus.len().saturating_sub(3);
         let hidden_throttled = throttled_gpu_indices(snap.gpus.get(3..).unwrap_or(&[]));
         for (idx, g) in snap.gpus.iter().take(3).enumerate() {
@@ -1993,7 +2038,7 @@ fn subsystem_line(row: &SubsystemRow<'_>, palette: &ThemePalette) -> Line<'stati
             format!("{}  ", row.spark),
             Style::default().fg(palette.text_secondary),
         ));
-    } else if row.layout != SubsystemLayout::WithRibbon {
+    } else if !row.layout.has_ribbon() {
         spans.push(Span::raw(" ".repeat(10)));
     }
     let prefix_width: usize = spans.iter().map(Span::width).sum();
@@ -2478,6 +2523,29 @@ fn empty_filter_recovery_hint(state: &AppState) -> Option<(&'static str, &'stati
     }
 }
 
+fn fit_empty_filter_wrapped(
+    prefix: &str,
+    query: &str,
+    suffix: &str,
+    width: usize,
+    visible_rows: usize,
+) -> Option<Vec<String>> {
+    let full = format!("{prefix}{query}{suffix}");
+    let full_lines = wrap_lines(" ", &full, width);
+    if full_lines.len() <= visible_rows {
+        return Some(full_lines);
+    }
+    let max_q = display_width(query).min(36);
+    for q_budget in (4..=max_q).rev() {
+        let candidate = format!("{prefix}{}{suffix}", truncate(query, q_budget));
+        let wrapped = wrap_lines(" ", &candidate, width);
+        if wrapped.len() <= visible_rows {
+            return Some(wrapped);
+        }
+    }
+    None
+}
+
 fn empty_filter_body_lines(
     state: &AppState,
     width: usize,
@@ -2502,11 +2570,16 @@ fn empty_filter_body_lines(
                 None => String::from("\""),
             };
             let prefix = " No workloads match \"";
-            let q_budget = width
-                .saturating_sub(display_width(prefix) + display_width(&suffix))
-                .max(4);
-            let compact = format!("{prefix}{}{suffix}", truncate(query, q_budget));
-            truncate(&compact, width)
+            let needed = display_width(prefix) + display_width(&suffix);
+            if width >= needed + 4 {
+                format!("{prefix}{}{suffix}", truncate(query, width - needed))
+            } else {
+                let compact = match recovery {
+                    Some((_, short_hint)) => format!(" No match — {short_hint}"),
+                    None => String::from(" No workloads match"),
+                };
+                truncate(&compact, width)
+            }
         };
         return vec![(
             None,
@@ -2516,18 +2589,42 @@ fn empty_filter_body_lines(
             )),
         )];
     }
-    let capped_query = truncate(query, width.saturating_sub(14).clamp(8, 36));
-    let message = if display_width(&full) < width {
-        full
-    } else {
-        match recovery {
-            Some((full_hint, _)) => {
-                format!("No workloads match filter \"{capped_query}\" — {full_hint}")
-            }
-            None => format!("No workloads match filter \"{capped_query}\""),
-        }
+
+    let full_suffix = match recovery {
+        Some((full_hint, _)) => format!("\" — {full_hint}"),
+        None => String::from("\""),
     };
-    wrap_lines(" ", &message, width)
+    let short_suffix = match recovery {
+        Some((_, short_hint)) => format!("\" — {short_hint}"),
+        None => String::from("\""),
+    };
+    let wrapped = fit_empty_filter_wrapped(
+        "No workloads match filter \"",
+        query,
+        &full_suffix,
+        width,
+        visible_rows,
+    )
+    .or_else(|| {
+        fit_empty_filter_wrapped(
+            "No workloads match \"",
+            query,
+            &short_suffix,
+            width,
+            visible_rows,
+        )
+    })
+    .unwrap_or_else(|| {
+        let fallback = match recovery {
+            Some((_, short_hint)) => format!("No match — {short_hint}"),
+            None => String::from("No workloads match"),
+        };
+        wrap_lines(" ", &fallback, width)
+            .into_iter()
+            .take(visible_rows)
+            .collect()
+    });
+    wrapped
         .into_iter()
         .map(|line| {
             (
@@ -2662,6 +2759,7 @@ fn windowed_body_items(
     }
     let sel_line_pos = sel_idx
         .and_then(|target| items.iter().position(|(r, _)| *r == Some(target)))
+        .or_else(|| items.iter().position(|(r, _)| r.is_some()))
         .unwrap_or(0);
     let half = visible_cap / 2;
     let max_start = items.len().saturating_sub(visible_cap);
@@ -3446,7 +3544,7 @@ fn render_lens_preview_with_rows_and_sel(
             snap,
             eval,
             palette,
-            SubsystemLayout::wide(ribbon_h),
+            SubsystemLayout::wide(ribbon_h, true),
         );
         render_hairline(frame, r2, palette);
         render_workloads_rows(frame, work_area, state, eval, rows, sel_idx, palette, false);
@@ -3624,13 +3722,38 @@ fn find_endpoint_scheme_prefix(s: &str) -> Option<(usize, &'static str)> {
     None
 }
 
-fn endpoint_uri_len(after_scheme: &str, allow_spaces: bool) -> usize {
-    let bytes = after_scheme.as_bytes();
+fn matching_outer_delim(out: &str) -> Option<u8> {
+    match out.as_bytes().last().copied() {
+        Some(b'[') => Some(b']'),
+        Some(b'(') => Some(b')'),
+        Some(q @ (b'"' | b'\'' | b'`')) => Some(q),
+        _ => None,
+    }
+}
+
+fn sanitized_token_len(
+    s: &str,
+    allow_spaces: bool,
+    outer_delim: Option<u8>,
+    min_colon_idx: usize,
+) -> usize {
+    let bytes = s.as_bytes();
+    let allow_spaces_here = allow_spaces && s.contains(": ");
     let mut bracket_depth: usize = 0;
+    let mut paren_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let is_colon_sep = b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-        let is_comma_sep = b == b',' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-        if is_colon_sep || (!allow_spaces && b.is_ascii_whitespace()) {
+        let next = bytes.get(i + 1).copied();
+        let next_is_sep =
+            next.is_none_or(|n| n.is_ascii_whitespace() || matches!(n, b':' | b',' | b';'));
+        let next_is_space_or_eol = next.is_none_or(|n| n == b' ');
+
+        if !allow_spaces_here && b.is_ascii_whitespace() {
+            return i;
+        }
+        if bracket_depth == 0 && b == b':' && i >= min_colon_idx && next_is_space_or_eol {
+            return i;
+        }
+        if bracket_depth == 0 && matches!(b, b',' | b';') && next_is_space_or_eol {
             return i;
         }
         if b == b'[' {
@@ -3642,13 +3765,39 @@ fn endpoint_uri_len(after_scheme: &str, allow_spaces: bool) -> usize {
                 bracket_depth -= 1;
                 continue;
             }
-            return i;
+            if outer_delim == Some(b']') && next_is_sep {
+                return i;
+            }
+            continue;
         }
-        if bracket_depth == 0 && (is_comma_sep || matches!(b, b')' | b';' | b'"' | b'\'' | b'`')) {
+        if b == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+            continue;
+        }
+        if b == b')' {
+            if paren_depth > 0 {
+                paren_depth -= 1;
+                continue;
+            }
+            if outer_delim == Some(b')') && bracket_depth == 0 && next_is_sep {
+                return i;
+            }
+            continue;
+        }
+        if outer_delim == Some(b)
+            && matches!(b, b'"' | b'\'' | b'`')
+            && bracket_depth == 0
+            && paren_depth == 0
+            && next_is_sep
+        {
             return i;
         }
     }
-    after_scheme.len()
+    s.len()
+}
+
+fn endpoint_uri_len(after_scheme: &str, allow_spaces: bool, outer_delim: Option<u8>) -> usize {
+    sanitized_token_len(after_scheme, allow_spaces, outer_delim, 0)
 }
 
 fn starts_with_bare_path(s: &str) -> bool {
@@ -3664,30 +3813,8 @@ fn starts_with_bare_path(s: &str) -> bool {
     matches!(bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-fn bare_path_token_len(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut bracket_depth: usize = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let is_colon_sep = b == b':' && i > 1 && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-        if b.is_ascii_whitespace() || is_colon_sep {
-            return i;
-        }
-        if b == b'[' {
-            bracket_depth = bracket_depth.saturating_add(1);
-            continue;
-        }
-        if b == b']' {
-            if bracket_depth > 0 {
-                bracket_depth -= 1;
-                continue;
-            }
-            return i;
-        }
-        if bracket_depth == 0 && matches!(b, b',' | b')' | b';' | b'"' | b'\'' | b'`') {
-            return i;
-        }
-    }
-    s.len()
+fn bare_path_token_len(s: &str, outer_delim: Option<u8>) -> usize {
+    sanitized_token_len(s, false, outer_delim, 2)
 }
 
 fn sanitize_poll_error_for_display(raw: &str) -> String {
@@ -3699,9 +3826,10 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
     let mut rest = cleaned.as_str();
     while !rest.is_empty() {
         if let Some((scheme_end, label)) = find_endpoint_scheme_prefix(rest) {
+            let outer_delim = matching_outer_delim(&out);
             out.push_str(label);
             let after_scheme = rest.get(scheme_end..).unwrap_or("");
-            let consume = endpoint_uri_len(after_scheme, label == "unix endpoint");
+            let consume = endpoint_uri_len(after_scheme, label == "unix endpoint", outer_delim);
             rest = after_scheme.get(consume..).unwrap_or("");
             continue;
         }
@@ -3710,8 +3838,9 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
                 c.is_whitespace() || matches!(c, '(' | '[' | '\'' | '"' | '`' | '=')
             });
         if at_boundary && starts_with_bare_path(rest) {
+            let outer_delim = matching_outer_delim(&out);
             out.push_str("local endpoint");
-            let consume = bare_path_token_len(rest);
+            let consume = bare_path_token_len(rest, outer_delim);
             rest = rest.get(consume..).unwrap_or("");
             continue;
         }

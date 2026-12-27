@@ -1525,19 +1525,31 @@ fn render_host_pair_overview(
     }
     if let Some(ftr) = chrome.ftr {
         let hint = if !pair.actions_allowed() {
-            if items.is_empty() {
-                " [g] Refresh  [Esc] Back"
-            } else if items.iter().any(|it| matches!(it, PairRowItem::Pending(_))) {
-                if width >= 72 {
-                    " [j/k] Select  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
-                } else {
-                    " [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
-                }
-            } else if width >= 54 {
-                " [j/k] Select  [r] Revoke  [g] Refresh  [Esc] Back"
-            } else {
-                " [j/k] [r]Revoke [g]Ref [Esc]"
-            }
+            let has_pending = items.iter().any(|it| matches!(it, PairRowItem::Pending(_)));
+            let has_grants = items.iter().any(|it| matches!(it, PairRowItem::Grant(_)));
+            let candidates: &[&str] = match (has_pending, has_grants) {
+                (false, false) => &[" [g] Refresh  [Esc] Back", " [g]Ref [Esc]"],
+                (true, true) => &[
+                    " [j/k] Select  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back",
+                    " [x]Reject [r]Revoke [g]Refresh [Esc] Back",
+                    " [x]Rej [r]Rev [g]Ref [Esc]",
+                ],
+                (true, false) => &[
+                    " [j/k] Select  [x] Reject  [g] Refresh  [Esc] Back",
+                    " [x]Reject [g]Refresh [Esc] Back",
+                    " [x]Rej [g]Ref [Esc]",
+                ],
+                (false, true) => &[
+                    " [j/k] Select  [r] Revoke  [g] Refresh  [Esc] Back",
+                    " [j/k] [r]Revoke [g]Ref [Esc] Back",
+                    " [r]Rev [g]Ref [Esc]",
+                ],
+            };
+            candidates
+                .iter()
+                .copied()
+                .find(|h| h.len() <= width)
+                .unwrap_or_else(|| candidates.last().copied().unwrap_or(" [Esc]"))
         } else if width >= 104 {
             " [o] Open  [t] Scope  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
         } else if width >= 57 {
