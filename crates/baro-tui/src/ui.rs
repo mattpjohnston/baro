@@ -3879,7 +3879,15 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
         };
     }
     if let Some((ep, rest)) = find_sanitized_transport_prefix(&cleaned) {
-        return match classify_poll_error_cause(rest) {
+        let cause = rest
+            .rfind(": ")
+            .max(rest.rfind(". "))
+            .and_then(|pos| rest.get(pos + 2..))
+            .map_or_else(
+                || classify_poll_error_cause(rest),
+                classify_poll_error_cause,
+            );
+        return match cause {
             Some(c) => format!("{ep}: {c}"),
             None => ep.to_owned(),
         };

@@ -271,6 +271,17 @@ enum PaletteSelectionState {
     RemovedHost,
 }
 
+/// Resolution result for confirming the highlighted Command Palette entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteEnterOutcome {
+    /// Execute the resolved action and close the palette.
+    Execute(GuiAction),
+    /// The filtered palette list is empty; close the palette without action.
+    CloseEmpty,
+    /// The previously highlighted host was removed; keep the palette open with a notice.
+    RemovedHostBlocked,
+}
+
 #[derive(Debug)]
 struct PeerSlot {
     label: HostId,
@@ -1880,6 +1891,12 @@ impl GuiState {
         self.recompute_workloads(self.is_scrubbed());
     }
 
+    /// Active peer slot's stable [`PeerOrigin`], if available.
+    #[must_use]
+    pub fn active_peer_origin(&self) -> Option<&PeerOrigin> {
+        self.peers.get(self.active_host).map(|slot| &slot.origin)
+    }
+
     /// Selects a peer by stable [`PeerOrigin`], avoiding silent retargeting across live reorders
     /// or removals. Returns `false` and surfaces a notice if the host was removed.
     pub fn select_host_by_origin(&mut self, origin: &PeerOrigin) -> bool {
@@ -2218,27 +2235,37 @@ impl GuiState {
         self.filtered_palette_commands_for(&peers)
     }
 
-    /// Executes the highlighted Command Palette entry and closes the palette, returning its [`GuiAction`].
-    pub fn execute_selected_palette_command(&mut self) -> Option<GuiAction> {
+    /// Resolves the highlighted Command Palette entry without executing it, preserving the
+    /// removed-host safety guard for both keyboard `Enter` and programmatic execution.
+    pub fn resolve_selected_palette_action(&mut self) -> PaletteEnterOutcome {
         if self.palette_selection_state == PaletteSelectionState::RemovedHost {
             self.host_notice = Some(String::from(
                 "Highlighted host was removed; pick another host",
             ));
-            return None;
+            return PaletteEnterOutcome::RemovedHostBlocked;
         }
         let filtered = self.filtered_palette_commands();
-        if filtered.is_empty() {
-            self.close_palette();
-            return None;
-        }
         let idx = self.palette_selected.min(filtered.len().saturating_sub(1));
-        let Some(entry) = filtered.get(idx).cloned() else {
-            self.close_palette();
-            return None;
+        filtered
+            .get(idx)
+            .map_or(PaletteEnterOutcome::CloseEmpty, |entry| {
+                PaletteEnterOutcome::Execute(entry.action)
+            })
+    }
+
+    /// Executes the highlighted Command Palette entry and closes the palette, returning its [`GuiAction`].
+    pub fn execute_selected_palette_command(&mut self) -> Option<GuiAction> {
+        let action = match self.resolve_selected_palette_action() {
+            PaletteEnterOutcome::Execute(action) => action,
+            PaletteEnterOutcome::CloseEmpty => {
+                self.close_palette();
+                return None;
+            }
+            PaletteEnterOutcome::RemovedHostBlocked => return None,
         };
         self.close_palette();
         if !matches!(
-            entry.action,
+            action,
             GuiAction::OpenReportPreview
                 | GuiAction::CloseReportPreview
                 | GuiAction::CopyReportJson
@@ -2248,8 +2275,8 @@ impl GuiState {
         ) {
             self.close_report_preview();
         }
-        self.apply_action(entry.action);
-        Some(entry.action)
+        self.apply_action(action);
+        Some(action)
     }
 
     /// Dispatches a typed [`GuiAction`].

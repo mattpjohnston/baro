@@ -619,6 +619,14 @@ impl BaroGuiView {
         match manager.reconcile_registry(&session, registry) {
             Ok(Some(plan)) => {
                 self.state.reconcile_live_peers(&plan);
+                let live_keys: std::collections::HashSet<String> = self
+                    .state
+                    .peer_summaries()
+                    .iter()
+                    .map(|peer| peer.origin.preference_key())
+                    .collect();
+                self.workspace_scrolls
+                    .retain(|key, _| live_keys.contains(key));
                 self.sync_manager_prefer_host();
                 true
             }
@@ -770,6 +778,9 @@ impl BaroGuiView {
         lenses: std::io::Result<baro_core::profiles::LensBook>,
         hosts: std::io::Result<baro_core::hosts::HostRegistry>,
     ) -> bool {
+        if self.is_offline_report_mode() {
+            return false;
+        }
         if self.prefs_watch.busy_job == super::BusyJobKind::Load {
             self.stash_deferred_lenses(read_gen, lenses);
             self.stash_deferred_hosts(read_gen, hosts);
@@ -839,6 +850,9 @@ impl BaroGuiView {
 
     /// Reads `lenses.json` and `hosts.json` from disk immediately and applies any changes.
     pub fn reload_external_preferences_now(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_offline_report_mode() {
+            return false;
+        }
         let (read_gen, lenses, hosts) = self.prefs_watch.read_coordinator.read_all();
         let changed = self.apply_external_preferences_for_generation(read_gen, lenses, hosts);
         if changed {
@@ -3607,7 +3621,27 @@ mod tests {
                 gui.prefs_watch.pending_lenses = Some(LensBook::default());
                 assert!(!gui.apply_pending_lenses_if_ready());
 
-                gui.reload_external_preferences_now(cx);
+                let mut updated_cfg = LensBook::default().config().clone();
+                if let Some(compute) = updated_cfg
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.name == "Compute")
+                {
+                    compute.hidden = true;
+                }
+                let updated_lenses = LensBook::try_from(updated_cfg).unwrap_or_default();
+                let updated_reg =
+                    registry_with("offline-blocked", "tcp://10.0.0.9:47621").unwrap_or_default();
+                let read_gen = gui.begin_external_preferences_read();
+                assert!(!gui.apply_external_preferences_for_generation(
+                    read_gen,
+                    Ok(updated_lenses),
+                    Ok(updated_reg),
+                ));
+                assert!(gui.state.lenses.visible().any(|n| n == "Compute"));
+                assert_eq!(gui.state.host_registry().hosts.len(), 0);
+
+                assert!(!gui.reload_external_preferences_now(cx));
                 assert!(!gui.is_refreshing_external_preferences());
 
                 gui.cycle_host_flushing_deferred();
@@ -3615,6 +3649,265 @@ mod tests {
                 assert!(!gui.select_host_by_origin_flushing_deferred(&target_origin));
                 assert_eq!(gui.state.active_view().host_label, initial_host);
             });
+        });
+        Ok(())
+    }
+
+    fn open_alpha_beta_live_view(
+        cx: &mut TestAppContext,
+        active_idx: usize,
+        win_size: gpui::Size<gpui::Pixels>,
+    ) -> Result<(gpui::Entity<BaroGuiView>, VisualTestContext), Box<dyn std::error::Error>> {
+        use barod::client::{LiveSessionConfig, ManagerConfig, MultiHostManager};
+
+        let mut reg_both = registry_with("alpha", "tcp://10.0.0.1:47621")?;
+        reg_both.upsert(HostEntry {
+            label: HostId::new("beta")?,
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.2:47621")?],
+            icon: None,
+        });
+        let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+        let plan = session.build_initial_plan(&reg_both)?;
+        let manager = MultiHostManager::start_plan_with_config(
+            &plan,
+            ManagerConfig {
+                handshake_timeout: Duration::from_millis(50),
+                stream_read_timeout: Duration::from_millis(50),
+                ..ManagerConfig::default()
+            },
+        );
+        let state = GuiState::with_peers(
+            plan.initial_slots.clone(),
+            active_idx,
+            GuiThemeMode::Dark,
+            Density::Comfortable,
+            None,
+        )
+        .with_plan_endpoints(&plan)
+        .with_host_registry(reg_both.clone());
+        let window = cx.open_window(win_size, |window, cx| {
+            let mut gui = BaroGuiView::new(state, TelemetrySource::LiveMulti(manager), window, cx);
+            gui.set_live_session(session, reg_both);
+            gui
+        });
+        let view = window.root(cx)?;
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        Ok((view, vcx))
+    }
+
+    #[test]
+    fn palette_keyboard_enter_blocks_removed_host_without_retargeting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cx = TestAppContext::single();
+        let (view, mut vcx) = open_alpha_beta_live_view(&mut cx, 0, size(px(1000.0), px(640.0)))?;
+        let reg_beta_only = registry_with("beta", "tcp://10.0.0.2:47621")?;
+        vcx.refresh()?;
+
+        vcx.update(|window, cx| {
+            view.update(cx, |gui, cx| {
+                gui.focus_handle.focus(window, cx);
+                gui.toggle_palette_view();
+                let cmds = gui.state.filtered_palette_commands();
+                let alpha_idx = cmds
+                    .iter()
+                    .position(|cmd| cmd.action == crate::actions::GuiAction::SelectHost(1))
+                    .ok_or("missing alpha SelectHost(1) palette entry")?;
+                gui.state.palette_selected = alpha_idx;
+                let _ = gui.apply_external_preferences(Ok(LensBook::default()), Ok(reg_beta_only));
+                assert_eq!(gui.state.peer_summaries().len(), 2);
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+        })?;
+        vcx.refresh()?;
+        vcx.simulate_keystrokes("enter");
+        vcx.refresh()?;
+
+        vcx.update(|_, cx| {
+            let gui = view.read(cx);
+            assert!(
+                gui.state.palette_open,
+                "keyboard Enter on removed host must keep palette open"
+            );
+            assert_eq!(
+                gui.state.active_view().host_label,
+                "local",
+                "keyboard Enter on removed host must not silently retarget to beta"
+            );
+            assert_eq!(
+                gui.state.host_notice.as_deref(),
+                Some("Highlighted host was removed; pick another host")
+            );
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn live_host_removal_preserves_focus_and_scroll_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use baro_core::collector::Collector as _;
+
+        let mut cx = TestAppContext::single();
+        let (view, mut vcx) = open_alpha_beta_live_view(&mut cx, 2, size(px(1200.0), px(320.0)))?;
+        let reg_beta_only = registry_with("beta", "tcp://10.0.0.2:47621")?;
+        let mut sim = baro_core::sim::SimCollector::new(7);
+        let snap = sim.collect()?;
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.push_peer_snapshot(2, snap);
+                cx.notify();
+            });
+        });
+        vcx.refresh()?;
+
+        let beta_key = gpui::SharedString::from("rail-host-registry:beta");
+        let beta_offset = gpui::point(px(0.0), px(-42.0));
+        let beta_scroll_before = vcx.update(|window, cx| {
+            view.update(cx, |gui, cx| {
+                assert_eq!(gui.state.active_view().host_label, "beta");
+                assert_eq!(gui.state.active_host_index(), 2);
+                let handle = gui
+                    .workspace_focus
+                    .handles
+                    .get(&beta_key)
+                    .map(|(_, h)| h.clone())
+                    .ok_or("missing stable beta host focus handle")?;
+                handle.focus(window, cx);
+                assert!(handle.is_focused(window));
+                let scroll = gui.active_workspace_scroll_handle();
+                scroll.set_offset(beta_offset);
+                Ok::<gpui::ScrollHandle, Box<dyn std::error::Error>>(scroll)
+            })
+        })?;
+        vcx.refresh()?;
+
+        // Remove preceding host `alpha`: `beta` shifts from index 2 -> 1, yet keeps its focus
+        // handle and workspace scroll offset while `alpha`'s handle is retired.
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                let _ = gui.apply_external_preferences(Ok(LensBook::default()), Ok(reg_beta_only));
+                cx.notify();
+            });
+        });
+        vcx.refresh()?;
+        vcx.update(|window, cx| {
+            view.update(cx, |gui, _| {
+                assert_eq!(gui.state.active_view().host_label, "beta");
+                assert_eq!(gui.state.active_host_index(), 1);
+                assert!(
+                    !gui.workspace_focus
+                        .handles
+                        .contains_key(&gpui::SharedString::from("rail-host-registry:alpha"))
+                );
+                let beta_handle = gui
+                    .workspace_focus
+                    .handles
+                    .get(&beta_key)
+                    .map(|(_, h)| h.clone());
+                assert!(
+                    beta_handle.is_some_and(|h| h.is_focused(window)),
+                    "removing preceding host alpha must keep focus on beta"
+                );
+                let scroll_after = gui.active_workspace_scroll_handle();
+                assert_eq!(
+                    scroll_after.offset(),
+                    beta_offset,
+                    "beta must retain its own scroll offset after index shift"
+                );
+                let probe_offset = gpui::point(px(0.0), px(-64.0));
+                beta_scroll_before.set_offset(probe_offset);
+                assert_eq!(
+                    scroll_after.offset(),
+                    probe_offset,
+                    "beta must still reference the exact same underlying ScrollHandle"
+                );
+            });
+        });
+
+        // Remove the currently focused host `beta`: handle & scroll state retire cleanly.
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                let _ = gui.apply_external_preferences(
+                    Ok(LensBook::default()),
+                    Ok(HostRegistry::default()),
+                );
+                cx.notify();
+            });
+        });
+        vcx.refresh()?;
+        vcx.update(|window, cx| {
+            let gui = view.read(cx);
+            assert!(!gui.workspace_focus.handles.contains_key(&beta_key));
+            assert!(!gui.workspace_scrolls.contains_key("registry:beta"));
+            assert!(window.focused(cx).is_some());
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn live_lens_reorder_and_hide_preserve_and_recover_focus()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cx = TestAppContext::single();
+        let (view, mut vcx) = test_view(&mut cx)?;
+        vcx.refresh()?;
+
+        let compute_key = gpui::SharedString::from("rail-lens-compute");
+        vcx.update(|window, cx| {
+            view.update(cx, |gui, cx| {
+                let handle = gui
+                    .workspace_focus
+                    .handles
+                    .get(&compute_key)
+                    .map(|(_, h)| h.clone())
+                    .ok_or("missing stable Compute lens focus handle")?;
+                handle.focus(window, cx);
+                assert!(handle.is_focused(window));
+                let mut reordered_cfg = LensBook::default().config().clone();
+                if let Some(pos) = reordered_cfg
+                    .profiles
+                    .iter()
+                    .position(|p| p.name == "Compute")
+                {
+                    let profile = reordered_cfg.profiles.remove(pos);
+                    reordered_cfg.profiles.insert(0, profile);
+                }
+                let reordered = LensBook::try_from(reordered_cfg)?;
+                let _ = gui.apply_external_preferences(Ok(reordered), Ok(HostRegistry::default()));
+                cx.notify();
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+        })?;
+        vcx.refresh()?;
+        vcx.update(|window, cx| {
+            let gui = view.read(cx);
+            let compute_handle = gui
+                .workspace_focus
+                .handles
+                .get(&compute_key)
+                .map(|(_, h)| h.clone());
+            assert!(
+                compute_handle.is_some_and(|h| h.is_focused(window)),
+                "reordering lenses must keep focus on Compute instead of old slot index"
+            );
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                let mut hidden_cfg = LensBook::default().config().clone();
+                if let Some(compute) = hidden_cfg.profiles.iter_mut().find(|p| p.name == "Compute")
+                {
+                    compute.hidden = true;
+                }
+                let hidden = LensBook::try_from(hidden_cfg)?;
+                let _ = gui.apply_external_preferences(Ok(hidden), Ok(HostRegistry::default()));
+                cx.notify();
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+        })?;
+        vcx.refresh()?;
+        vcx.update(|window, cx| {
+            let gui = view.read(cx);
+            assert!(!gui.workspace_focus.handles.contains_key(&compute_key));
+            assert!(window.focused(cx).is_some());
         });
         Ok(())
     }

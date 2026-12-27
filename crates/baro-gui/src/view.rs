@@ -837,7 +837,7 @@ pub struct BaroGuiView {
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     rail_scroll: ScrollHandle,
     host_picker_scroll: ScrollHandle,
-    workspace_scrolls: HashMap<usize, ScrollHandle>,
+    workspace_scrolls: HashMap<String, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
     report_status_epoch: u64,
@@ -2295,21 +2295,15 @@ impl BaroGuiView {
                 self.palette_scroll
                     .scroll_to_item(self.state.palette_selected);
             }
-            "enter" if !event.is_held => {
-                let filtered = self.state.filtered_palette_commands();
-                let selected = filtered
-                    .get(
-                        self.state
-                            .palette_selected
-                            .min(filtered.len().saturating_sub(1)),
-                    )
-                    .map(|entry| entry.action);
-                if let Some(action) = selected {
+            "enter" if !event.is_held => match self.state.resolve_selected_palette_action() {
+                crate::state::PaletteEnterOutcome::Execute(action) => {
                     self.execute_palette_action(action, window, cx);
-                } else {
+                }
+                crate::state::PaletteEnterOutcome::CloseEmpty => {
                     self.close_palette_view();
                 }
-            }
+                crate::state::PaletteEnterOutcome::RemovedHostBlocked => {}
+            },
             "backspace" => {
                 let mut next = self.state.palette_query.clone();
                 let _ = next.pop();
@@ -2425,13 +2419,15 @@ impl BaroGuiView {
 }
 
 impl BaroGuiView {
-    /// Active host's workspace scroll handle, preserved across refreshes and host switches.
+    /// Active host's workspace scroll handle, preserved by stable [`PeerOrigin`] across
+    /// refreshes, peer reorderings, and host switches.
     #[must_use]
     pub fn active_workspace_scroll_handle(&mut self) -> ScrollHandle {
-        self.workspace_scrolls
-            .entry(self.state.active_host_index())
-            .or_default()
-            .clone()
+        let key = self.state.active_peer_origin().map_or_else(
+            || String::from("local"),
+            baro_core::hosts::PeerOrigin::preference_key,
+        );
+        self.workspace_scrolls.entry(key).or_default().clone()
     }
 
     fn render_workspace_shell(
@@ -2444,6 +2440,11 @@ impl BaroGuiView {
             return self.render_offline_shell(pal, window, cx);
         }
         let peers = self.state.peer_summaries();
+        self.workspace_scrolls.retain(|key, _| {
+            peers
+                .iter()
+                .any(|peer| peer.origin.preference_key() == *key)
+        });
         let style = self.frame_style(&peers, window);
         let viewport_w = window.viewport_size().width / px(1.0);
         let available = viewport_w - MONITOR_WIDTH_PX * self.text_scale(cx);
@@ -3461,7 +3462,7 @@ impl BaroGuiView {
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let focus_scroll = focus.rail_focus_scroll(
-                SharedString::from(format!("rail-lens-{idx}")),
+                SharedString::from(format!("rail-lens-{}", label.to_ascii_lowercase())),
                 tab_stop,
                 &self.rail_scroll,
                 cx,
@@ -3578,7 +3579,7 @@ impl BaroGuiView {
         let mut host_col = div().flex().flex_col().gap_0p5();
         for peer in peers {
             let focus_scroll = focus.rail_focus_scroll(
-                SharedString::from(format!("rail-host-{}", peer.host_idx)),
+                SharedString::from(format!("rail-host-{}", peer.origin.preference_key())),
                 tab_stop,
                 &self.rail_scroll,
                 cx,
@@ -3715,7 +3716,10 @@ impl BaroGuiView {
         let track = focus_scroll.focus_handle.clone();
 
         div()
-            .id(SharedString::from(format!("rail-host-{host_idx}")))
+            .id(SharedString::from(format!(
+                "rail-host-{}",
+                peer.origin.preference_key()
+            )))
             .debug_selector(move || format!("baro-rail-host-{host_idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(peer.label.as_str().to_owned())
@@ -3833,7 +3837,10 @@ impl BaroGuiView {
         let track = focus_scroll.focus_handle.clone();
 
         div()
-            .id(SharedString::from(format!("rail-lens-{idx}")))
+            .id(SharedString::from(format!(
+                "rail-lens-{}",
+                label.to_ascii_lowercase()
+            )))
             .debug_selector(move || format!("baro-rail-lens-{idx}"))
             .role(gpui::Role::RadioButton)
             .aria_label(label.to_string())
