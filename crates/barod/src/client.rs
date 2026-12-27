@@ -679,16 +679,121 @@ pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectE
     })
 }
 
-/// Fetches backfill snapshots and returns the latest full snapshot (`--host ... --once`).
+enum LatestRpcAttempt {
+    Snapshot(Box<SystemSnapshot>),
+    Empty,
+    FallbackNeeded(CollectError),
+    Failed(CollectError),
+}
+
+fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
+    if let Err(err) = write_frame(
+        stream,
+        &ClientRequest::RequestLatest {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    ) {
+        return LatestRpcAttempt::Failed(CollectError::Io(err.to_string()));
+    }
+
+    let first_msg = match read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None) {
+        Ok(Some(msg)) => msg,
+        Ok(None) => {
+            return LatestRpcAttempt::FallbackNeeded(CollectError::Io(String::from(
+                "peer closed during latest handshake",
+            )));
+        }
+        Err(ProtocolError::Io(msg)) => {
+            return LatestRpcAttempt::FallbackNeeded(CollectError::Io(msg));
+        }
+        Err(ProtocolError::TimedOut) => {
+            return LatestRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
+        }
+        Err(err) => return LatestRpcAttempt::Failed(CollectError::Parse(err.to_string())),
+    };
+
+    match first_msg {
+        ServerMessage::Hello {
+            protocol_version, ..
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                return LatestRpcAttempt::Failed(CollectError::Parse(format!(
+                    "protocol version {protocol_version} != {PROTOCOL_VERSION}"
+                )));
+            }
+            match read_backfill_frames(stream) {
+                Ok(frames) => frames
+                    .into_iter()
+                    .last()
+                    .map_or(LatestRpcAttempt::Empty, |snap| {
+                        LatestRpcAttempt::Snapshot(Box::new(snap))
+                    }),
+                Err(err) => LatestRpcAttempt::Failed(err),
+            }
+        }
+        ServerMessage::Error { message } => {
+            if message.contains("protocol version mismatch")
+                || message.contains("too many active subscribers")
+            {
+                LatestRpcAttempt::Failed(CollectError::Io(message))
+            } else {
+                LatestRpcAttempt::FallbackNeeded(CollectError::Io(message))
+            }
+        }
+        _ => LatestRpcAttempt::Failed(CollectError::Parse(String::from("expected server hello"))),
+    }
+}
+
+/// Fetches the latest full snapshot (`--host ... --once`), using `RequestLatest` when supported
+/// and falling back cleanly to `RequestBackfill` when speaking to an older daemon.
 ///
 /// # Errors
 /// Returns [`CollectError`] if no snapshot could be retrieved.
 pub fn fetch_latest_snapshot(endpoints: &[Endpoint]) -> Result<SystemSnapshot, CollectError> {
-    let frames = fetch_backfill_snapshots(endpoints, None)?;
-    frames
-        .into_iter()
-        .last()
-        .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
+    if endpoints.is_empty() {
+        return Err(CollectError::Io(String::from("no endpoints configured")));
+    }
+
+    let mut last_err = String::from("no endpoint succeeded");
+    for ep in endpoints {
+        match connect_single(ep, None, None) {
+            Err(err) => last_err = format!("{ep}: {err}"),
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+                match try_fetch_latest_on_stream(&mut stream) {
+                    LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
+                    LatestRpcAttempt::Empty => {
+                        return Err(CollectError::Parse(String::from(
+                            "peer buffered zero snapshots",
+                        )));
+                    }
+                    LatestRpcAttempt::Failed(err) => last_err = format!("{ep}: {err}"),
+                    LatestRpcAttempt::FallbackNeeded(latest_err) => {
+                        drop(stream);
+                        match connect_single(ep, None, None) {
+                            Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
+                            Ok((mut fallback_stream, _)) => {
+                                let _ = fallback_stream.set_read_timeout(Some(RPC_TIMEOUT));
+                                let _ = fallback_stream.set_write_timeout(Some(RPC_TIMEOUT));
+                                match fetch_backfill_on_stream(&mut fallback_stream, None) {
+                                    Ok(batch) => {
+                                        return batch.frames.into_iter().last().ok_or_else(|| {
+                                            CollectError::Parse(String::from(
+                                                "peer buffered zero snapshots",
+                                            ))
+                                        });
+                                    }
+                                    Err(err) => last_err = format!("{ep}: {err}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(CollectError::Io(last_err))
 }
 
 /// Retained backfill snapshots paired with the daemon's advertised capacity and cadence.
@@ -719,50 +824,62 @@ pub fn fetch_backfill_batch(
     since_ts_ms: Option<u64>,
 ) -> Result<BackfillBatch, CollectError> {
     try_endpoints_rpc(endpoints, |stream, _| {
-        write_frame(
-            stream,
-            &ClientRequest::RequestBackfill {
-                protocol_version: PROTOCOL_VERSION,
-                since_ts_ms,
-            },
-        )
-        .map_err(|e| CollectError::Io(e.to_string()))?;
+        fetch_backfill_on_stream(stream, since_ts_ms)
+    })
+}
 
-        let hello = read_hello_rpc(stream)?;
-        let mut decoder = DeltaDecoder::new();
-        let mut out = Vec::new();
-        loop {
-            let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
-                .map_err(|e| CollectError::Parse(e.to_string()))?
-            else {
-                return Err(CollectError::Parse(String::from(
-                    "closed before backfill finished",
-                )));
-            };
-            match msg {
-                ServerMessage::Backfill { frames, done } => {
-                    for frame in frames {
-                        let snap = decoder
-                            .decode(frame)
-                            .map_err(|e| CollectError::Parse(e.to_string()))?;
-                        out.push(snap);
-                    }
-                    if done {
-                        break;
-                    }
+fn fetch_backfill_on_stream(
+    stream: &mut BarodStream,
+    since_ts_ms: Option<u64>,
+) -> Result<BackfillBatch, CollectError> {
+    write_frame(
+        stream,
+        &ClientRequest::RequestBackfill {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms,
+        },
+    )
+    .map_err(|e| CollectError::Io(e.to_string()))?;
+
+    let hello = read_hello_rpc(stream)?;
+    let frames = read_backfill_frames(stream)?;
+    Ok(BackfillBatch {
+        frames,
+        history_capacity: hello.history_capacity,
+        tick_ms: hello.tick_ms,
+    })
+}
+
+fn read_backfill_frames(stream: &mut BarodStream) -> Result<Vec<SystemSnapshot>, CollectError> {
+    let mut decoder = DeltaDecoder::new();
+    let mut out = Vec::new();
+    loop {
+        let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
+            .map_err(|e| CollectError::Parse(e.to_string()))?
+        else {
+            return Err(CollectError::Parse(String::from(
+                "closed before backfill finished",
+            )));
+        };
+        match msg {
+            ServerMessage::Backfill { frames, done } => {
+                for frame in frames {
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|e| CollectError::Parse(e.to_string()))?;
+                    out.push(snap);
                 }
-                ServerMessage::Error { message } => return Err(CollectError::Io(message)),
-                _ => {
-                    return Err(CollectError::Parse(String::from("expected backfill batch")));
+                if done {
+                    break;
                 }
             }
+            ServerMessage::Error { message } => return Err(CollectError::Io(message)),
+            _ => {
+                return Err(CollectError::Parse(String::from("expected backfill batch")));
+            }
         }
-        Ok(BackfillBatch {
-            frames: out,
-            history_capacity: hello.history_capacity,
-            tick_ms: hello.tick_ms,
-        })
-    })
+    }
+    Ok(out)
 }
 
 struct HelloDetails {

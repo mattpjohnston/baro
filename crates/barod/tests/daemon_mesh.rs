@@ -1458,3 +1458,372 @@ fn multi_host_manager_compacts_aged_backfill_frames_and_keeps_recent_full() {
     server.shutdown();
     let _ = handle.join();
 }
+
+#[test]
+fn request_latest_transfers_only_one_frame_from_multi_frame_daemon() {
+    let (server, addr, accept_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 61, "latest-box", 50).expect("spawn");
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+
+    // Raw protocol verification: RequestLatest yields Hello(history_len >= 50) + single Full frame.
+    let (mut stream, _) = connect_ordered(std::slice::from_ref(&ep)).expect("connect");
+    write_frame(
+        &mut stream,
+        &ClientRequest::RequestLatest {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("write RequestLatest");
+    let hello = read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
+        .expect("read hello");
+    assert!(
+        matches!(
+            hello,
+            Some(ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                ref host_id,
+                history_len,
+                ..
+            }) if host_id.as_str() == "latest-box" && history_len >= 50
+        ),
+        "expected Hello for latest-box with >= 50 frames, got {hello:?}"
+    );
+
+    let batch = read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None)
+        .expect("read backfill");
+    let Some(ServerMessage::Backfill { frames, done }) = batch else {
+        assert!(
+            matches!(batch, Some(ServerMessage::Backfill { .. })),
+            "expected single Backfill message, got {batch:?}"
+        );
+        return;
+    };
+    assert!(done);
+    assert_eq!(
+        frames.len(),
+        1,
+        "RequestLatest must send strictly 1 frame, got {}",
+        frames.len()
+    );
+    let latest_ts = match frames.first() {
+        Some(StreamFrame::Full(snap)) => snap.timestamp_ms,
+        other => {
+            assert!(
+                matches!(other, Some(StreamFrame::Full(_))),
+                "expected single Full frame, got {other:?}"
+            );
+            return;
+        }
+    };
+
+    // High-level client API returns latest snapshot matching or newer than raw query.
+    let fetched = fetch_latest_snapshot(&[ep]).expect("fetch_latest_snapshot");
+    assert_eq!(fetched.host.id.as_str(), "latest-box");
+    assert!(fetched.timestamp_ms >= latest_ts);
+
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn fetch_latest_snapshot_empty_daemon_does_not_fall_back_to_full_backfill() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind empty peer");
+    let addr = listener.local_addr().expect("addr");
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let _ = conn_count_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+            let req =
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                    .expect("read req");
+            assert!(matches!(req, Some(ClientRequest::RequestLatest { .. })));
+            write_frame(
+                &mut sock,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: HostId::new("empty-host").expect("id"),
+                    history_len: 0,
+                    history_capacity: 64,
+                    tick_ms: 1000,
+                },
+            )
+            .expect("write hello");
+            write_frame(
+                &mut sock,
+                &ServerMessage::Backfill {
+                    frames: Vec::new(),
+                    done: true,
+                },
+            )
+            .expect("write empty backfill");
+        }
+    });
+
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+    let err = fetch_latest_snapshot(&[ep]).expect_err("empty daemon must return error");
+    assert!(
+        err.to_string().contains("zero snapshots"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(conn_count.load(Ordering::Acquire), 1);
+    srv.join().expect("empty server thread cleanly exited");
+}
+
+#[test]
+fn fetch_latest_snapshot_falls_back_cleanly_for_legacy_daemons_closing_or_erroring() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut sim = SimCollector::with_scenario(73, SimScenario::AgentsMemory);
+    let preseed = sim.preseed_history(5);
+    let expected_ts = preseed.last().expect("last").timestamp_ms;
+
+    // Test both legacy failure modes:
+    // 1. Old daemon fails postcard decode of RequestLatest and closes connection (EOF).
+    // 2. Old proxy/daemon rejects RequestLatest with ServerMessage::Error.
+    for send_error_before_close in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind legacy peer");
+        let addr = listener.local_addr().expect("addr");
+        let frames_for_server = preseed.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                let req =
+                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                        .expect("read req");
+                let n = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                match (n, req) {
+                    (0, Some(ClientRequest::RequestLatest { .. })) => {
+                        if send_error_before_close {
+                            let _ = write_frame(
+                                &mut sock,
+                                &ServerMessage::Error {
+                                    message: String::from("unsupported request"),
+                                },
+                            );
+                        }
+                        // Drop socket to mimic older daemon closing after decode failure or rejection.
+                    }
+                    (
+                        1,
+                        Some(ClientRequest::RequestBackfill {
+                            since_ts_ms: None, ..
+                        }),
+                    ) => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                host_id: HostId::new("legacy-host").expect("id"),
+                                history_len: frames_for_server.len(),
+                                history_capacity: 64,
+                                tick_ms: 1000,
+                            },
+                        );
+                        let wire_frames: Vec<StreamFrame> = frames_for_server
+                            .iter()
+                            .cloned()
+                            .map(|s| StreamFrame::Full(Box::new(s)))
+                            .collect();
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Backfill {
+                                frames: wire_frames,
+                                done: true,
+                            },
+                        );
+                    }
+                    other => {
+                        assert!(
+                            matches!(other, (0, Some(ClientRequest::RequestLatest { .. }))),
+                            "unexpected legacy interaction: {other:?}"
+                        );
+                    }
+                }
+            }
+        });
+
+        // Include a second dead endpoint to verify fallback stays on the preferred live legacy endpoint.
+        let eps = vec![
+            Endpoint::Tcp {
+                host: String::from("127.0.0.1"),
+                port: addr.port(),
+            },
+            Endpoint::Unix(PathBuf::from(
+                "/tmp/barod_should_not_be_reached_999999.sock",
+            )),
+        ];
+        let snap = fetch_latest_snapshot(&eps).expect("legacy fallback should return latest");
+        assert_eq!(snap.timestamp_ms, expected_ts);
+        assert_eq!(req_count.load(Ordering::Acquire), 2);
+        srv.join().expect("legacy server thread cleanly exited");
+    }
+}
+
+#[test]
+fn accept_loops_shut_down_promptly_and_race_free_across_listeners() {
+    for wait_until_parked in [false, true] {
+        let mut sim = SimCollector::with_scenario(83, SimScenario::MlDataloader);
+        let preseed = sim.preseed_history(2);
+        let server = DaemonServer::spawn(
+            sim,
+            DaemonConfig {
+                tick_ms: 60_000,
+                preseed,
+                ..DaemonConfig::default()
+            },
+        )
+        .expect("spawn server");
+
+        let (_tcp_addr, tcp_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+        let token_path = std::env::temp_dir().join(format!(
+            "barod_shutdown_tok_{}_{}.token",
+            std::process::id(),
+            TEST_SOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (_adm_tcp_addr, adm_tcp_h) = server
+            .serve_admin_tcp_authenticated(&token_path)
+            .expect("serve admin tcp");
+
+        #[cfg(unix)]
+        let (sock_path, admin_sock_path, unix_h, admin_unix_h) = {
+            let sock = unique_sock_path("sd_main");
+            let admin_sock = unique_sock_path("sd_admin");
+            let uh = server.serve_unix(&sock).expect("serve unix");
+            let ah = server
+                .serve_admin_unix(&admin_sock)
+                .expect("serve admin unix");
+            (sock, admin_sock, uh, ah)
+        };
+
+        if wait_until_parked {
+            // Allow accept threads to enter blocking poll(2)/accept() before signaling shutdown.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let t0 = Instant::now();
+        server.shutdown();
+        tcp_h.join().expect("tcp accept join");
+        adm_tcp_h.join().expect("admin tcp accept join");
+        #[cfg(unix)]
+        {
+            unix_h.join().expect("unix accept join");
+            admin_unix_h.join().expect("admin unix accept join");
+            assert!(!sock_path.exists());
+            assert!(!admin_sock_path.exists());
+            if let Some(p) = sock_path.parent() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+            if let Some(p) = admin_sock_path.parent() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "blocking accept loops (parked={wait_until_parked}) took too long to shut down: {elapsed:?}"
+        );
+        assert!(!token_path.exists());
+    }
+}
+
+#[test]
+fn request_latest_preserves_v3_client_request_discriminants() {
+    use std::io::Cursor;
+
+    use baro_core::protocol::{encode_message, read_frame};
+
+    // Existing ClientRequest variants keep their v3 postcard discriminants (0..=6);
+    // RequestLatest is appended as discriminant 7.
+    let ping_bytes = encode_message(&ClientRequest::Ping { nonce: 7 }).expect("encode ping");
+    assert_eq!(ping_bytes.first().copied(), Some(2));
+
+    let latest_req = ClientRequest::RequestLatest {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let latest_bytes = encode_message(&latest_req).expect("encode latest");
+    assert_eq!(latest_bytes.first().copied(), Some(7));
+
+    let mut framed = Vec::new();
+    write_frame(&mut framed, &latest_req).expect("write framed latest");
+    let mut cursor = Cursor::new(framed);
+    let decoded: Option<ClientRequest> = read_frame(&mut cursor).expect("read framed latest");
+    assert_eq!(decoded, Some(latest_req));
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-27): Integration test invokes compiled barod --stdio binary to verify RequestLatest proxy forwarding.
+#[allow(clippy::disallowed_types)]
+fn stdio_proxy_forwards_request_latest_single_frame() {
+    use std::process::{Command, Stdio};
+
+    let sock_path = unique_sock_path("sp_latest");
+    let (server, _tcp_addr, tcp_h) =
+        spawn_sim_tcp_server(SimScenario::MlDataloader, 19, "stdio-latest", 12).expect("spawn");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_barod"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn barod stdio");
+    let mut child_in = child.stdin.take().expect("stdin");
+    let mut child_out = child.stdout.take().expect("stdout");
+
+    write_frame(
+        &mut child_in,
+        &ClientRequest::RequestLatest {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("write RequestLatest");
+    let hello =
+        read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(3), None)
+            .expect("read hello");
+    assert!(matches!(
+        hello,
+        Some(ServerMessage::Hello { history_len, .. }) if history_len >= 12
+    ));
+    let batch =
+        read_frame_bounded::<_, ServerMessage>(&mut child_out, Duration::from_secs(3), None)
+            .expect("read batch");
+    assert!(matches!(
+        batch,
+        Some(ServerMessage::Backfill { ref frames, done: true }) if frames.len() == 1
+    ));
+
+    drop(child_in);
+    drop(child_out);
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = tcp_h.join();
+    let _ = child.wait();
+    if let Some(p) = sock_path.parent() {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}

@@ -5,11 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use baro_core::collector::{CollectError, Collector};
+use baro_core::network::InterfaceKind;
 use baro_core::types::{
     Bytes, Celsius, CpuMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, Millis,
     NetworkMetrics, NonNegF32, Percent, Pid, ProcessSample, PsiMetric, StorageMetrics,
@@ -35,6 +37,12 @@ struct DrmCardInfo {
     name: String,
 }
 
+const DRM_VRAM_GROWTH_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const DRM_VRAM_RESCAN_COOLDOWN_TICKS: u64 = 10;
+const IDLE_IO_STAGGER_TICKS: u64 = 12;
+const ACTIVE_CWD_REFRESH_TICKS: u64 = 15;
+const IDLE_CWD_REFRESH_TICKS: u64 = 30;
+
 #[derive(Debug, Clone)]
 struct CachedProcMeta {
     name: Arc<str>,
@@ -43,6 +51,8 @@ struct CachedProcMeta {
     cwd: Option<Arc<str>>,
     dri_fds: Vec<OsString>,
     io_denied: bool,
+    fd_denied: bool,
+    cwd_denied: bool,
     last_io_bps: u64,
     first_seen_tick: u64,
     last_refresh_tick: u64,
@@ -124,9 +134,11 @@ pub struct LinuxCollector {
     prev_proc_io: HashMap<(u32, u64), (u64, Instant)>,
     proc_meta: HashMap<(u32, u64), CachedProcMeta>,
     known_kthreads: HashSet<u32>,
-    physical_ifaces: HashMap<String, bool>,
+    physical_ifaces: HashMap<String, Option<InterfaceKind>>,
     tick_counter: u64,
-    prev_drm_vram_used: Option<u64>,
+    drm_vram_scan_baseline: Option<u64>,
+    last_drm_vram_scan_tick: Option<u64>,
+    has_dev_dri: bool,
     page_size_bytes: u64,
     cpu_temp_path: Option<PathBuf>,
     rapl_energy_path: Option<PathBuf>,
@@ -193,6 +205,7 @@ impl LinuxCollector {
     #[must_use]
     pub fn new() -> Self {
         let drm_cards = discover_drm_cards();
+        let has_dev_dri = !drm_cards.is_empty() || Path::new("/dev/dri").exists();
         let nvml = nvml_wrapper::Nvml::init().ok();
         let cpu_temp_path = discover_cpu_temp_path();
         let rapl_energy_path = discover_rapl_path();
@@ -211,7 +224,9 @@ impl LinuxCollector {
             known_kthreads: HashSet::with_capacity(384),
             physical_ifaces: HashMap::new(),
             tick_counter: 0,
-            prev_drm_vram_used: None,
+            drm_vram_scan_baseline: None,
+            last_drm_vram_scan_tick: None,
+            has_dev_dri,
             page_size_bytes,
             cpu_temp_path,
             rapl_energy_path,
@@ -338,6 +353,7 @@ impl Collector for LinuxCollector {
             page_size_bytes: self.page_size_bytes,
             tick_counter: self.tick_counter,
             drm_vram_grew,
+            can_have_dri: self.has_dev_dri,
             now: start,
         });
 
@@ -381,22 +397,53 @@ impl Collector for LinuxCollector {
 
 impl LinuxCollector {
     fn collect_gpus(&mut self) -> (Vec<GpuMetrics>, HashMap<u32, u64>, bool) {
-        const DRM_VRAM_GROWTH_THRESHOLD_BYTES: u64 = 1024 * 1024;
-
         let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
-        let drm_vram_used = gpus
-            .iter()
-            .fold(0_u64, |acc, g| acc.saturating_add(g.vram_used.as_u64()));
-        let drm_vram_grew = self.prev_drm_vram_used.is_some_and(|prev| {
-            drm_vram_used.saturating_sub(prev) >= DRM_VRAM_GROWTH_THRESHOLD_BYTES
-        });
-        self.prev_drm_vram_used = (!self.drm_cards.is_empty()).then_some(drm_vram_used);
+        let drm_vram_grew = if self.drm_cards.is_empty() {
+            self.drm_vram_scan_baseline = None;
+            false
+        } else {
+            let drm_vram_used = gpus
+                .iter()
+                .fold(0_u64, |acc, g| acc.saturating_add(g.vram_used.as_u64()));
+            evaluate_drm_vram_growth(
+                drm_vram_used,
+                self.tick_counter,
+                &mut self.drm_vram_scan_baseline,
+                &mut self.last_drm_vram_scan_tick,
+            )
+        };
 
         let nvml_proc_vram = self
             .nvml
             .as_ref()
             .map_or_else(HashMap::new, |nvml| append_nvml_gpus(nvml, &mut gpus));
         (gpus, nvml_proc_vram, drm_vram_grew)
+    }
+}
+
+fn evaluate_drm_vram_growth(
+    drm_vram_used: u64,
+    tick_counter: u64,
+    baseline: &mut Option<u64>,
+    last_scan_tick: &mut Option<u64>,
+) -> bool {
+    let Some(base) = *baseline else {
+        *baseline = Some(drm_vram_used);
+        return false;
+    };
+    if drm_vram_used < base {
+        *baseline = Some(drm_vram_used);
+        return false;
+    }
+    let grew_enough = drm_vram_used.saturating_sub(base) >= DRM_VRAM_GROWTH_THRESHOLD_BYTES;
+    let cooldown_ready = last_scan_tick
+        .is_none_or(|last| tick_counter.saturating_sub(last) >= DRM_VRAM_RESCAN_COOLDOWN_TICKS);
+    if grew_enough && cooldown_ready {
+        *baseline = Some(drm_vram_used);
+        *last_scan_tick = Some(tick_counter);
+        true
+    } else {
+        false
     }
 }
 
@@ -541,18 +588,25 @@ fn compute_disk_deltas(
     )
 }
 
-fn is_physical_iface(name: &str) -> bool {
-    !is_virtual_iface_name(name)
-        && Path::new("/sys/class/net")
-            .join(name)
-            .join("device")
-            .exists()
+fn classify_physical_iface(name: &str) -> Option<InterfaceKind> {
+    if is_virtual_iface_name(name) {
+        return None;
+    }
+    let iface_dir = Path::new("/sys/class/net").join(name);
+    if !iface_dir.join("device").exists() {
+        return None;
+    }
+    if iface_dir.join("wireless").exists() {
+        Some(InterfaceKind::Wireless)
+    } else {
+        Some(InterfaceKind::Physical)
+    }
 }
 
 fn compute_net_deltas(
     prev: Option<&(HashMap<String, NetIfaceRaw>, Instant)>,
     ifaces: &[NetIfaceRaw],
-    physical_cache: &mut HashMap<String, bool>,
+    physical_cache: &mut HashMap<String, Option<InterfaceKind>>,
     now: Instant,
 ) -> (NetworkMetrics, HashMap<String, NetIfaceRaw>) {
     let mut next_map = HashMap::with_capacity(ifaces.len());
@@ -560,20 +614,12 @@ fn compute_net_deltas(
         if is_virtual_iface_name(&iface.name) {
             continue;
         }
-        let is_phys = *physical_cache
+        let cached_kind = *physical_cache
             .entry(iface.name.clone())
-            .or_insert_with(|| is_physical_iface(&iface.name));
-        if is_phys {
+            .or_insert_with(|| classify_physical_iface(&iface.name));
+        if let Some(kind) = cached_kind {
             let mut iface = iface.clone();
-            iface.kind = if Path::new("/sys/class/net")
-                .join(&iface.name)
-                .join("wireless")
-                .exists()
-            {
-                baro_core::network::InterfaceKind::Wireless
-            } else {
-                baro_core::network::InterfaceKind::Physical
-            };
+            iface.kind = kind;
             next_map.insert(iface.name.clone(), iface);
         }
     }
@@ -990,6 +1036,7 @@ struct ProcessCollectCtx<'a> {
     page_size_bytes: u64,
     tick_counter: u64,
     drm_vram_grew: bool,
+    can_have_dri: bool,
     now: Instant,
 }
 
@@ -1103,6 +1150,7 @@ fn collect_single_process(
             tick_counter: ctx.tick_counter,
             is_active_or_new,
             drm_vram_grew: ctx.drm_vram_grew,
+            can_have_dri: ctx.can_have_dri,
         },
         ctx.scratch,
     );
@@ -1122,8 +1170,10 @@ fn collect_single_process(
     );
 
     let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
-    if stale_fds {
-        meta.dri_fds = scan_dri_fds(proc_dir, ctx.scratch);
+    if stale_fds && ctx.can_have_dri && !meta.fd_denied {
+        let (rescanned, denied) = scan_dri_fds(proc_dir, ctx.scratch);
+        meta.dri_fds = rescanned;
+        meta.fd_denied = denied;
         meta.last_fd_scan_tick = ctx.tick_counter;
         let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
         vram = refreshed_vram;
@@ -1164,7 +1214,7 @@ fn sample_proc_io(
     if meta.io_denied {
         return 0;
     }
-    let staggered = (io.tick_counter.saturating_add(u64::from(key.0))) % 4 == 0;
+    let staggered = (io.tick_counter.saturating_add(u64::from(key.0))) % IDLE_IO_STAGGER_TICKS == 0;
     if !is_active_or_new && meta.last_io_bps == 0 && stat_state != 'D' && !staggered {
         return 0;
     }
@@ -1217,24 +1267,42 @@ struct MetaRefreshCtx {
     tick_counter: u64,
     is_active_or_new: bool,
     drm_vram_grew: bool,
+    can_have_dri: bool,
 }
 
 fn should_rescan_dri_fds(entry: &CachedProcMeta, pid_raw: u32, refresh: MetaRefreshCtx) -> bool {
+    if !refresh.can_have_dri || entry.fd_denied {
+        return false;
+    }
     let fd_age = refresh.tick_counter.saturating_sub(entry.last_fd_scan_tick);
     let proc_age = refresh.tick_counter.saturating_sub(entry.first_seen_tick);
-    let early_startup_scan =
-        entry.dri_fds.is_empty() && refresh.is_active_or_new && proc_age <= 3 && fd_age >= 1;
+    let early_startup_scan = entry.dri_fds.is_empty()
+        && refresh.is_active_or_new
+        && ((proc_age == 1 && fd_age >= 1) || (proc_age == 3 && fd_age >= 2));
     let vram_growth_scan = refresh.drm_vram_grew
         && refresh.is_active_or_new
         && entry.dri_fds.is_empty()
-        && fd_age >= 1;
+        && fd_age >= 5;
     let fast_gpu_scan = entry.dri_fds.is_empty()
         && refresh.is_active_or_new
-        && fd_age >= 5
-        && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 10 == 0;
+        && fd_age >= 15
+        && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 30 == 0;
     let slow_fd_scan =
-        fd_age >= 10 && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 30 == 0;
+        fd_age >= 60 && (refresh.tick_counter.saturating_add(u64::from(pid_raw))) % 120 == 0;
     early_startup_scan || vram_growth_scan || fast_gpu_scan || slow_fd_scan
+}
+
+fn should_refresh_cwd(entry: &CachedProcMeta, pid_raw: u32, refresh: MetaRefreshCtx) -> bool {
+    if entry.cwd_denied {
+        return false;
+    }
+    let cwd_age = refresh.tick_counter.saturating_sub(entry.last_refresh_tick);
+    let phase = refresh.tick_counter.saturating_add(u64::from(pid_raw));
+    if refresh.is_active_or_new {
+        cwd_age >= 5 && phase % ACTIVE_CWD_REFRESH_TICKS == 0
+    } else {
+        cwd_age >= 15 && phase % IDLE_CWD_REFRESH_TICKS == 0
+    }
 }
 
 fn get_or_refresh_meta<'a>(
@@ -1250,20 +1318,32 @@ fn get_or_refresh_meta<'a>(
             let entry = occupied.into_mut();
             if let Some(name) = fresh_name {
                 // Process `execve()` or `PR_SET_NAME` mutated image/env in place under the same `(pid, starttime)`.
-                *entry = read_fresh_proc_meta(proc_dir, name, refresh.tick_counter, scratch);
+                *entry = read_fresh_proc_meta(
+                    proc_dir,
+                    name,
+                    refresh.tick_counter,
+                    refresh.can_have_dri,
+                    scratch,
+                );
                 return entry;
             }
             if should_rescan_dri_fds(entry, key.0, refresh) {
-                entry.dri_fds = scan_dri_fds(proc_dir, scratch);
+                let (dri_fds, fd_denied) = scan_dri_fds(proc_dir, scratch);
+                entry.dri_fds = dri_fds;
+                entry.fd_denied = fd_denied;
                 entry.last_fd_scan_tick = refresh.tick_counter;
             }
-            if refresh.tick_counter.saturating_sub(entry.last_refresh_tick) >= 2
-                && (refresh.tick_counter.saturating_add(u64::from(key.0))) % 5 == 0
-            {
+            if should_refresh_cwd(entry, key.0, refresh) {
                 proc_dir.push("cwd");
-                entry.cwd = fs::read_link(&*proc_dir)
-                    .ok()
-                    .map(|p| Arc::from(p.to_string_lossy().as_ref()));
+                match fs::read_link(&*proc_dir) {
+                    Ok(path) => entry.cwd = Some(Arc::from(path.to_string_lossy().as_ref())),
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            entry.cwd_denied = true;
+                        }
+                        entry.cwd = None;
+                    }
+                }
                 let _ = proc_dir.pop();
                 entry.last_refresh_tick = refresh.tick_counter;
             }
@@ -1275,6 +1355,7 @@ fn get_or_refresh_meta<'a>(
                 proc_dir,
                 name,
                 refresh.tick_counter,
+                refresh.can_have_dri,
                 scratch,
             ))
         }
@@ -1285,6 +1366,7 @@ fn read_fresh_proc_meta(
     proc_dir: &mut PathBuf,
     name: Arc<str>,
     tick_counter: u64,
+    can_have_dri: bool,
     scratch: &mut ScratchBuffers,
 ) -> CachedProcMeta {
     proc_dir.push("cmdline");
@@ -1307,9 +1389,10 @@ fn read_fresh_proc_meta(
     let _ = proc_dir.pop();
 
     proc_dir.push("cwd");
-    let cwd = fs::read_link(&*proc_dir)
-        .ok()
-        .map(|p| Arc::from(p.to_string_lossy().as_ref()));
+    let (cwd, cwd_denied) = match fs::read_link(&*proc_dir) {
+        Ok(path) => (Some(Arc::from(path.to_string_lossy().as_ref())), false),
+        Err(err) => (None, err.kind() == std::io::ErrorKind::PermissionDenied),
+    };
     let _ = proc_dir.pop();
 
     proc_dir.push("environ");
@@ -1320,7 +1403,11 @@ fn read_fresh_proc_meta(
         .map(Arc::from);
     let _ = proc_dir.pop();
 
-    let dri_fds = scan_dri_fds(proc_dir, scratch);
+    let (dri_fds, fd_denied) = if can_have_dri {
+        scan_dri_fds(proc_dir, scratch)
+    } else {
+        (Vec::new(), false)
+    };
 
     CachedProcMeta {
         name,
@@ -1329,6 +1416,8 @@ fn read_fresh_proc_meta(
         cwd,
         dri_fds,
         io_denied: false,
+        fd_denied,
+        cwd_denied,
         last_io_bps: 0,
         first_seen_tick: tick_counter,
         last_refresh_tick: tick_counter,
@@ -1336,12 +1425,17 @@ fn read_fresh_proc_meta(
     }
 }
 
-fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> Vec<OsString> {
+fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> (Vec<OsString>, bool) {
     proc_dir.push("fd");
-    let fd_iter = fs::read_dir(&*proc_dir).ok();
-    let Some(fd_dir) = fd_iter else {
-        let _ = proc_dir.pop();
-        return Vec::new();
+    let fd_dir = match fs::read_dir(&*proc_dir) {
+        Ok(iter) => iter,
+        Err(err) => {
+            let _ = proc_dir.pop();
+            return (
+                Vec::new(),
+                err.kind() == std::io::ErrorKind::PermissionDenied,
+            );
+        }
     };
 
     let mut candidates = Vec::new();
@@ -1353,13 +1447,13 @@ fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> Vec<OsS
         let Ok(target) = tgt_res else {
             continue;
         };
-        if target.to_string_lossy().starts_with("/dev/dri/") {
+        if target.as_os_str().as_bytes().starts_with(b"/dev/dri/") {
             candidates.push(fd_name);
         }
     }
     let _ = proc_dir.pop();
     if candidates.is_empty() {
-        return candidates;
+        return (candidates, false);
     }
 
     let mut supported = Vec::with_capacity(candidates.len());
@@ -1375,14 +1469,14 @@ fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> Vec<OsS
         }
     }
     let _ = proc_dir.pop();
-    supported
+    (supported, false)
 }
 
 fn fd_still_points_to_dri(proc_dir: &mut PathBuf, fd_name: &OsString) -> bool {
     proc_dir.push("fd");
     proc_dir.push(fd_name);
-    let still_dri =
-        fs::read_link(&*proc_dir).is_ok_and(|tgt| tgt.to_string_lossy().starts_with("/dev/dri/"));
+    let still_dri = fs::read_link(&*proc_dir)
+        .is_ok_and(|tgt| tgt.as_os_str().as_bytes().starts_with(b"/dev/dri/"));
     let _ = proc_dir.pop();
     let _ = proc_dir.pop();
     still_dri
@@ -1603,7 +1697,8 @@ mod tests {
         let mut scratch = ScratchBuffers::new();
 
         // scan_dri_fds filters out non-fdinfo fd 3 and keeps amdgpu fd 4.
-        let scanned = scan_dri_fds(&mut proc_dir, &mut scratch);
+        let (scanned, denied) = scan_dri_fds(&mut proc_dir, &mut scratch);
+        assert!(!denied);
         assert_eq!(scanned, vec![OsString::from("4")]);
 
         // Even if fd 3 is present in dri_fds while still pointing to /dev/dri/*,
@@ -1642,6 +1737,8 @@ mod tests {
             cwd: None,
             dri_fds: Vec::new(),
             io_denied: false,
+            fd_denied: false,
+            cwd_denied: false,
             last_io_bps: 0,
             first_seen_tick: 1,
             last_refresh_tick: 1,
@@ -1771,6 +1868,7 @@ mod tests {
             page_size_bytes: 4096,
             tick_counter: 1,
             drm_vram_grew: false,
+            can_have_dri: true,
             now: Instant::now(),
         };
         let zombie = collect_single_process(
@@ -1823,6 +1921,7 @@ mod tests {
                 tick_counter: 1,
                 is_active_or_new: true,
                 drm_vram_grew: false,
+                can_have_dri: true,
             },
             &mut scratch,
         );
@@ -1847,6 +1946,7 @@ mod tests {
                 tick_counter: 2,
                 is_active_or_new: true,
                 drm_vram_grew: false,
+                can_have_dri: true,
             },
             &mut scratch,
         );
@@ -1866,6 +1966,8 @@ mod tests {
                 cwd: None,
                 dri_fds: Vec::new(),
                 io_denied: false,
+                fd_denied: false,
+                cwd_denied: false,
                 last_io_bps: 0,
                 first_seen_tick: 1,
                 last_refresh_tick: 90,
@@ -1881,6 +1983,7 @@ mod tests {
                 tick_counter: 101,
                 is_active_or_new: true,
                 drm_vram_grew: false,
+                can_have_dri: true,
             },
             &mut scratch,
         );
@@ -1895,6 +1998,7 @@ mod tests {
                 tick_counter: 102,
                 is_active_or_new: true,
                 drm_vram_grew: true,
+                can_have_dri: true,
             },
             &mut scratch,
         );
@@ -1902,5 +2006,225 @@ mod tests {
         let (vram2, stale2) = read_proc_drm_vram(&mut proc_dir, &mut m4.dri_fds, &mut scratch);
         assert_eq!(vram2, 139_888 * 1024);
         assert!(!stale2);
+    }
+
+    #[test]
+    fn drm_vram_growth_is_thresholded_debounced_and_tracks_floor_drops() {
+        let mut baseline = None;
+        let mut last_scan = None;
+        let mib = 1024 * 1024;
+
+        // Tick 1 establishes initial baseline without triggering a rescan.
+        assert!(!evaluate_drm_vram_growth(
+            100 * mib,
+            1,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(baseline, Some(100 * mib));
+
+        // Small desktop compositor jitter (< 4 MiB) does not trigger rescan.
+        assert!(!evaluate_drm_vram_growth(
+            102 * mib,
+            2,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(last_scan, None);
+
+        // Cumulative growth reaching >= 4 MiB triggers immediately on first spike.
+        assert!(evaluate_drm_vram_growth(
+            104 * mib,
+            3,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(baseline, Some(104 * mib));
+        assert_eq!(last_scan, Some(3));
+
+        // Another large allocation inside the 10-tick cooldown is debounced.
+        assert!(!evaluate_drm_vram_growth(
+            140 * mib,
+            12,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(last_scan, Some(3));
+
+        // Once cooldown elapses (13 - 3 >= 10), growth above baseline triggers again.
+        assert!(evaluate_drm_vram_growth(
+            140 * mib,
+            13,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(baseline, Some(140 * mib));
+        assert_eq!(last_scan, Some(13));
+
+        // VRAM drop lowers baseline so future growth from the lower floor is detected after cooldown.
+        assert!(!evaluate_drm_vram_growth(
+            80 * mib,
+            14,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(baseline, Some(80 * mib));
+        assert!(evaluate_drm_vram_growth(
+            84 * mib,
+            23,
+            &mut baseline,
+            &mut last_scan
+        ));
+        assert_eq!(last_scan, Some(23));
+    }
+
+    fn sample_meta(first_seen_tick: u64) -> CachedProcMeta {
+        CachedProcMeta {
+            name: Arc::from("worker"),
+            cmdline: Arc::from("worker"),
+            session_tag: None,
+            cwd: None,
+            dri_fds: Vec::new(),
+            io_denied: false,
+            fd_denied: false,
+            cwd_denied: false,
+            last_io_bps: 0,
+            first_seen_tick,
+            last_refresh_tick: first_seen_tick,
+            last_fd_scan_tick: first_seen_tick,
+        }
+    }
+
+    #[test]
+    fn dri_fd_rescan_respects_tightened_gating_and_fd_denied_cache() {
+        let mut entry = sample_meta(10);
+        let ctx = |tick, active, grew, can_dri| MetaRefreshCtx {
+            tick_counter: tick,
+            is_active_or_new: active,
+            drm_vram_grew: grew,
+            can_have_dri: can_dri,
+        };
+
+        // Tick 11 (proc_age=1): early startup scan fires once.
+        assert!(should_rescan_dri_fds(&entry, 5, ctx(11, true, false, true)));
+        entry.last_fd_scan_tick = 11;
+
+        // Tick 12 (proc_age=2, fd_age=1): skipped even if VRAM grew (fd_age < 5).
+        assert!(!should_rescan_dri_fds(&entry, 5, ctx(12, true, true, true)));
+
+        // Tick 13 (proc_age=3, fd_age=2): second and final early startup probe fires.
+        assert!(should_rescan_dri_fds(&entry, 5, ctx(13, true, false, true)));
+        entry.last_fd_scan_tick = 13;
+
+        // Without /dev/dri or when fd_denied is cached, rescans stay disabled.
+        assert!(!should_rescan_dri_fds(
+            &entry,
+            5,
+            ctx(115, true, true, false)
+        ));
+        entry.fd_denied = true;
+        assert!(!should_rescan_dri_fds(
+            &entry,
+            5,
+            ctx(115, true, true, true)
+        ));
+        entry.fd_denied = false;
+
+        // Active fast_gpu_scan uses 30-tick cadence (not 10-tick); slow_fd_scan uses 120-tick cadence.
+        assert!(!should_rescan_dri_fds(
+            &entry,
+            5,
+            ctx(35, true, false, true)
+        ));
+        assert!(should_rescan_dri_fds(&entry, 5, ctx(55, true, false, true)));
+        assert!(!should_rescan_dri_fds(
+            &entry,
+            5,
+            ctx(55, false, false, true)
+        ));
+        assert!(should_rescan_dri_fds(
+            &entry,
+            5,
+            ctx(115, false, false, true)
+        ));
+    }
+
+    #[test]
+    fn cwd_refresh_respects_active_idle_cadences_and_cwd_denied_cache() {
+        let mut entry = sample_meta(10);
+        let ctx = |tick, active| MetaRefreshCtx {
+            tick_counter: tick,
+            is_active_or_new: active,
+            drm_vram_grew: false,
+            can_have_dri: true,
+        };
+
+        // Active requires % 15 == 0 and cwd_age >= 5; idle requires % 30 == 0 and cwd_age >= 15.
+        assert!(!should_refresh_cwd(&entry, 5, ctx(15, true)));
+        assert!(should_refresh_cwd(&entry, 5, ctx(40, true)));
+        assert!(!should_refresh_cwd(&entry, 5, ctx(40, false)));
+        assert!(should_refresh_cwd(&entry, 5, ctx(55, false)));
+
+        entry.cwd_denied = true;
+        assert!(!should_refresh_cwd(&entry, 5, ctx(55, true)));
+    }
+
+    #[test]
+    fn net_deltas_reuse_cached_wireless_and_physical_interface_kinds() {
+        let t0 = Instant::now();
+        let mut cache = HashMap::new();
+        let _ = cache.insert(String::from("wlan0"), Some(InterfaceKind::Wireless));
+        let _ = cache.insert(String::from("enp3s0"), Some(InterfaceKind::Physical));
+        let _ = cache.insert(String::from("dummy0"), None);
+
+        let ifaces = vec![
+            NetIfaceRaw {
+                name: String::from("wlan0"),
+                kind: InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
+                recv_bytes: 1_000,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 500,
+                send_errs: 0,
+                send_drops: 0,
+            },
+            NetIfaceRaw {
+                name: String::from("enp3s0"),
+                kind: InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
+                recv_bytes: 2_000,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 700,
+                send_errs: 0,
+                send_drops: 0,
+            },
+            NetIfaceRaw {
+                name: String::from("dummy0"),
+                kind: InterfaceKind::Unknown,
+                recv_packets: None,
+                send_packets: None,
+                recv_bytes: 500,
+                recv_errs: 0,
+                recv_drops: 0,
+                send_bytes: 500,
+                send_errs: 0,
+                send_drops: 0,
+            },
+        ];
+
+        let (_metrics, next_map) = compute_net_deltas(None, &ifaces, &mut cache, t0);
+        assert_eq!(
+            next_map.get("wlan0").map(|i| i.kind),
+            Some(InterfaceKind::Wireless)
+        );
+        assert_eq!(
+            next_map.get("enp3s0").map(|i| i.kind),
+            Some(InterfaceKind::Physical)
+        );
+        assert!(!next_map.contains_key("dummy0"));
     }
 }

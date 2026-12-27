@@ -141,6 +141,10 @@ pub enum ClientRequest {
         protocol_version: u32,
         command: RemoteConfigCommand,
     },
+    /// Fetches only the single latest buffered snapshot (appended to preserve v3 discriminants).
+    RequestLatest {
+        protocol_version: u32,
+    },
 }
 
 /// Command sent over the capability-gated `baro-admin` remote configuration channel.
