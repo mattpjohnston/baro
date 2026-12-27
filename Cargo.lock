@@ -652,6 +652,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "serde_json",
  "wayland-client",
  "windows 0.101.0",
  "x11rb 0.14.0",

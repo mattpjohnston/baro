@@ -1,3 +1,4 @@
+use baro_core::preferences::TerminalColors;
 use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use clap::ValueEnum;
 use ratatui::style::Color;
@@ -12,6 +13,26 @@ pub enum ThemeKind {
     Dark,
     /// Daylight truecolor palette (`#F5F6F8` canvas).
     Daylight,
+}
+
+impl From<TerminalColors> for ThemeKind {
+    fn from(colors: TerminalColors) -> Self {
+        match colors {
+            TerminalColors::Inherit => Self::Inherit,
+            TerminalColors::Dark => Self::Dark,
+            TerminalColors::Daylight => Self::Daylight,
+        }
+    }
+}
+
+impl From<ThemeKind> for TerminalColors {
+    fn from(kind: ThemeKind) -> Self {
+        match kind {
+            ThemeKind::Inherit => Self::Inherit,
+            ThemeKind::Dark => Self::Dark,
+            ThemeKind::Daylight => Self::Daylight,
+        }
+    }
 }
 
 /// Resolved Ratatui colors for rendering.

@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -27,6 +27,7 @@ use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
 use baro_core::lens::evaluate;
 use baro_core::markers::MarkerKind;
 use baro_core::pairing::AccessScope;
+use baro_core::preferences::ClientPreferences;
 use baro_core::presentation::{network_rate, power_label};
 use baro_core::profiles::LensBook;
 use baro_core::report::load_incident_report_file;
@@ -34,6 +35,7 @@ use baro_core::settings::DaemonSettings;
 use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
+use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
 use baro_tui::pair_cli::{
@@ -41,6 +43,7 @@ use baro_tui::pair_cli::{
     run_pair_confirm, run_pair_grants, run_pair_open, run_pair_reject, run_pair_revoke,
     run_pair_status,
 };
+use baro_tui::prefs_cli::{PrefsAction, PrefsCliError, run_prefs_action};
 use baro_tui::report_cli::{
     ReportExportArgs, ReportMarkerArgs, run_report_export, run_report_inspect, run_report_marker,
 };
@@ -56,7 +59,11 @@ use barod::client::{
     resolve_target_endpoints, stop_local_daemon,
 };
 use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
-use barod::preferences::{HostEdit, edit_hosts, save_host, save_lens};
+use barod::preferences::{
+    ClientPreferencesTarget, HostEdit, default_client_preferences_target, edit_hosts,
+    load_client_preferences, load_client_preferences_for, save_client_preferences_for, save_host,
+    save_lens,
+};
 use barod::remote_config::{
     RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, reset_remote,
     resolve_remote_target, restart_remote, save_remote,
@@ -265,6 +272,14 @@ enum Command {
     Server {
         #[command(subcommand)]
         action: ServerAction,
+    },
+    /// Inspect, change, or reset shared client presentation preferences (`preferences.json`).
+    #[command(
+        after_help = "Notes:\n  Window density (`--density`) applies to the desktop GUI and stays independent from terminal colors (`--terminal-colors`).\n  Explicit launch flags (`baro --theme`, `baro-gui --theme`, `baro-gui --density`) override one run without writing preferences.json.\n\nExit codes:\n  0  Command succeeded\n  1  Runtime failure, malformed preferences file, conflict, or I/O error\n  2  Invalid arguments or unsupported option combination"
+    )]
+    Prefs {
+        #[command(subcommand)]
+        action: PrefsAction,
     },
     /// Export or inspect reproducible redacted incident reports and task markers.
     Report {
@@ -597,6 +612,9 @@ fn main() -> ExitCode {
             if let Some(pair_err) = err.downcast_ref::<PairCliError>() {
                 return ExitCode::from(pair_err.exit_code);
             }
+            if let Some(prefs_err) = err.downcast_ref::<PrefsCliError>() {
+                return ExitCode::from(prefs_err.exit_code);
+            }
             if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
                 return ExitCode::from(cli_err.exit_code);
             }
@@ -606,7 +624,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cli = Cli::parse();
+    let matches = Cli::command()
+        .try_get_matches()
+        .unwrap_or_else(|err| err.exit());
+    let mut cli = Cli::from_arg_matches(&matches)?;
 
     if let Some(cmd) = cli.command.take() {
         reject_misplaced_top_level_flags(&cli)?;
@@ -616,6 +637,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Hosts { action } => return handle_hosts_cmd(&action),
             Command::Pair { action } => return handle_pair_cmd(&action),
             Command::Server { action } => return handle_server_cmd(&action),
+            Command::Prefs { action } => {
+                let mut out = io::stdout().lock();
+                return Ok(run_prefs_action(&action, &mut out)?);
+            }
             Command::Report { action } => return handle_report_cmd(&action),
         }
     }
@@ -632,7 +657,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cli::command().error(clap::error::ErrorKind::InvalidValue,
             "interactive mode needs a terminal on stdin and stdout with cursor support. Use `baro --once` or `baro --once --json` for noninteractive output.").exit();
     }
-    let palette = load_palette(&cli)?;
+    let cli_theme_override = cli.theme_file.is_some()
+        || matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
+    let initial_client_prefs = if cli.once {
+        Ok(ClientPreferences::default())
+    } else {
+        load_client_preferences().map_err(|err| err.to_string())
+    };
+    let palette = load_palette(&cli, cli_theme_override, &initial_client_prefs)?;
 
     if let Some(report_path) = &cli.open_report {
         let report = load_incident_report_file(report_path)?;
@@ -642,7 +674,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cli.demo_multi_host {
-        return handle_demo_multi(&cli, palette);
+        return handle_demo_multi(&cli, palette, initial_client_prefs, cli_theme_override);
     }
 
     if let Some(target) = &cli.host
@@ -666,7 +698,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let host_id = preseed
             .last()
             .map_or_else(HostId::localhost, |s| s.host.id.clone());
-        let mut state = AppState::with_history(preseed, palette).with_demo_mode(true);
+        let mut state = AppState::with_history(preseed, palette)
+            .with_demo_mode(true)
+            .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
         state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
         load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
         return run_tui(
@@ -674,6 +708,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             state,
             cli.tick_ms.max(100),
             false,
+            initial_client_prefs,
         );
     }
 
@@ -687,7 +722,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    run_live_multi(&cli, palette)
+    run_live_multi(&cli, palette, initial_client_prefs, cli_theme_override)
 }
 
 fn handle_pair_cmd(action: &PairAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -1421,7 +1456,12 @@ fn handle_server_restart_cmd(
     Ok(())
 }
 
-fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::error::Error>> {
+fn handle_demo_multi(
+    cli: &Cli,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tick_ms = cli.tick_ms.max(100);
     let active_idx = demo_host_index(cli.host.as_deref())?;
     let Some(&(scenario, seed)) = DEMO_HOSTS.get(active_idx) else {
@@ -1457,14 +1497,21 @@ fn handle_demo_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std
         });
     }
 
-    let mut state = AppState::with_peers(initial_slots, active_idx, palette).with_demo_mode(true);
+    let mut state = AppState::with_peers(initial_slots, active_idx, palette)
+        .with_demo_mode(true)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(peer_specs);
-    run_tui_multi(&manager, state)
+    run_tui_multi(&manager, state, initial_client_prefs)
 }
 
-fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::error::Error>> {
+fn run_live_multi(
+    cli: &Cli,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let registry = load_host_registry(&default_hosts_registry_path())?;
     let plan = build_live_peer_plan(
         cli.host.as_deref(),
@@ -1487,11 +1534,12 @@ fn run_live_multi(cli: &Cli, palette: ThemePalette) -> Result<(), Box<dyn std::e
         })
         .collect();
     let mut state = AppState::with_peers(plan.initial_slots, plan.active_idx, palette)
-        .with_peer_endpoints(peer_endpoints);
+        .with_peer_endpoints(peer_endpoints)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(source_kind);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
     let manager = MultiHostManager::start(plan.specs);
-    run_tui_multi(&manager, state)
+    run_tui_multi(&manager, state, initial_client_prefs)
 }
 
 fn load_optional_tui_markers(
@@ -1623,11 +1671,21 @@ fn run_tui_offline_report(mut state: AppState) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-fn load_palette(cli: &Cli) -> Result<ThemePalette, Box<dyn std::error::Error>> {
+fn load_palette(
+    cli: &Cli,
+    cli_theme_override: bool,
+    initial_prefs: &Result<ClientPreferences, String>,
+) -> Result<ThemePalette, Box<dyn std::error::Error>> {
     if let Some(path) = &cli.theme_file {
         return Ok(load_ghostty_theme_file(path)?);
     }
-    Ok(ThemePalette::from_kind(cli.theme))
+    if cli_theme_override {
+        return Ok(ThemePalette::from_kind(cli.theme));
+    }
+    let kind = initial_prefs
+        .as_ref()
+        .map_or(ThemeKind::Inherit, |prefs| prefs.terminal_colors.into());
+    Ok(ThemePalette::from_kind(kind))
 }
 
 fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -2318,11 +2376,205 @@ fn pump_prefs_worker(state: &mut AppState, worker: &PrefsWorker) -> bool {
     changed
 }
 
+struct ClientPrefsWorker {
+    cmd_tx: mpsc::Sender<ClientPrefsCommand>,
+    ev_rx: mpsc::Receiver<ClientPrefsEvent>,
+}
+
+const PREFS_QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+impl ClientPrefsWorker {
+    fn spawn(initial: Result<ClientPreferences, String>) -> io::Result<Self> {
+        Self::spawn_for(initial, default_client_preferences_target())
+    }
+
+    fn spawn_for(
+        initial: Result<ClientPreferences, String>,
+        target: ClientPreferencesTarget,
+    ) -> io::Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ClientPrefsCommand>();
+        let (ev_tx, ev_rx) = mpsc::channel::<ClientPrefsEvent>();
+        thread::Builder::new()
+            .name(String::from("baro-tui-client-prefs"))
+            .spawn(move || {
+                let mut last_ok = initial.as_ref().ok().copied();
+                let mut last_err = initial.as_ref().err().cloned();
+                loop {
+                    match cmd_rx.recv_timeout(Duration::from_millis(350)) {
+                        Ok(cmd) => {
+                            let ev = execute_client_prefs_command(
+                                cmd,
+                                &target,
+                                &mut last_ok,
+                                &mut last_err,
+                            );
+                            if ev_tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !poll_external_client_prefs(
+                                &target,
+                                &mut last_ok,
+                                &mut last_err,
+                                &ev_tx,
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        Ok(Self { cmd_tx, ev_rx })
+    }
+
+    fn flush_pending_saves(&self, state: &mut AppState, max_wait: Duration) -> PrefsFlushOutcome {
+        while let Some(cmd) = state.take_client_prefs_command() {
+            let _ = self.cmd_tx.send(cmd);
+        }
+        while let Ok(event) = self.ev_rx.try_recv() {
+            state.apply_client_prefs_event(event);
+        }
+        if !state.client_prefs.has_pending_save() {
+            return state
+                .client_prefs
+                .unresolved_save_outcome()
+                .unwrap_or(PrefsFlushOutcome::Clean);
+        }
+        let deadline = Instant::now() + max_wait;
+        while state.client_prefs.has_pending_save() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return PrefsFlushOutcome::TimedOut;
+            };
+            if remaining.is_zero() {
+                return PrefsFlushOutcome::TimedOut;
+            }
+            match self
+                .ev_rx
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(event) => {
+                    state.apply_client_prefs_event(event);
+                    while let Some(cmd) = state.take_client_prefs_command() {
+                        let _ = self.cmd_tx.send(cmd);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return PrefsFlushOutcome::Failed(String::from(
+                        "preferences worker exited before completing save",
+                    ));
+                }
+            }
+        }
+        state
+            .client_prefs
+            .unresolved_save_outcome()
+            .unwrap_or(PrefsFlushOutcome::Clean)
+    }
+}
+
+fn execute_client_prefs_command(
+    cmd: ClientPrefsCommand,
+    target: &ClientPreferencesTarget,
+    last_ok: &mut Option<ClientPreferences>,
+    last_err: &mut Option<String>,
+) -> ClientPrefsEvent {
+    match cmd {
+        ClientPrefsCommand::Reload { overwrite_draft } => match load_client_preferences_for(target)
+        {
+            Ok(prefs) => {
+                *last_ok = Some(prefs);
+                *last_err = None;
+                ClientPrefsEvent::Reloaded {
+                    result: Ok(prefs),
+                    overwrite_draft,
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                *last_err = Some(msg.clone());
+                ClientPrefsEvent::Reloaded {
+                    result: Err(msg),
+                    overwrite_draft,
+                }
+            }
+        },
+        ClientPrefsCommand::Save { expected, updated } => {
+            match save_client_preferences_for(target, &expected, &updated) {
+                Ok(saved) => {
+                    *last_ok = Some(saved);
+                    *last_err = None;
+                    ClientPrefsEvent::Saved(saved)
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let latest = load_client_preferences_for(target).map_err(|e| e.to_string());
+                    match &latest {
+                        Ok(prefs) => {
+                            *last_ok = Some(*prefs);
+                            *last_err = None;
+                        }
+                        Err(e) => *last_err = Some(e.clone()),
+                    }
+                    ClientPrefsEvent::SaveConflict {
+                        message: err.to_string(),
+                        latest,
+                    }
+                }
+                Err(err) => ClientPrefsEvent::SaveFailed(err.to_string()),
+            }
+        }
+    }
+}
+
+fn poll_external_client_prefs(
+    target: &ClientPreferencesTarget,
+    last_ok: &mut Option<ClientPreferences>,
+    last_err: &mut Option<String>,
+    ev_tx: &mpsc::Sender<ClientPrefsEvent>,
+) -> bool {
+    match load_client_preferences_for(target) {
+        Ok(prefs) => {
+            if *last_ok != Some(prefs) || last_err.is_some() {
+                *last_ok = Some(prefs);
+                *last_err = None;
+                return ev_tx
+                    .send(ClientPrefsEvent::ExternalUpdated(Ok(prefs)))
+                    .is_ok();
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if last_err.as_deref() != Some(msg.as_str()) {
+                *last_err = Some(msg.clone());
+                return ev_tx
+                    .send(ClientPrefsEvent::ExternalUpdated(Err(msg)))
+                    .is_ok();
+            }
+        }
+    }
+    true
+}
+
+fn pump_client_prefs_worker(state: &mut AppState, worker: &ClientPrefsWorker) -> bool {
+    while let Some(cmd) = state.take_client_prefs_command() {
+        let _ = worker.cmd_tx.send(cmd);
+    }
+    let mut changed = false;
+    while let Ok(event) = worker.ev_rx.try_recv() {
+        state.apply_client_prefs_event(event);
+        changed = true;
+    }
+    changed
+}
+
 fn run_tui(
     mut source: impl HostSource,
     mut state: AppState,
     tick_ms: u64,
     fast_first_delta: bool,
+    initial_client_prefs: Result<ClientPreferences, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let initial_lenses = load_lenses()?;
     let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
@@ -2335,7 +2587,8 @@ fn run_tui(
         Some(SettingsWorker::spawn()?)
     };
     let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
-    let _guard = TerminalGuard::enter()?;
+    let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let tick_rate = Duration::from_millis(tick_ms);
@@ -2352,6 +2605,9 @@ fn run_tui(
             needs_redraw = true;
         }
         if pump_prefs_worker(&mut state, &prefs_worker) {
+            needs_redraw = true;
+        }
+        if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
             needs_redraw = true;
         }
         if needs_redraw {
@@ -2372,6 +2628,7 @@ fn run_tui(
                     LoopAction::Redraw => {
                         let _ = pump_settings_worker(&mut state, worker.as_ref());
                         let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
                         needs_redraw = true;
                     }
                     LoopAction::Ignore => {}
@@ -2392,12 +2649,20 @@ fn run_tui(
         }
     }
 
+    let flush_outcome =
+        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    drop(terminal);
+    drop(guard);
+    if let Some(warning) = flush_outcome.warning_message() {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     Ok(())
 }
 
 fn run_tui_multi(
     manager: &MultiHostManager,
     mut state: AppState,
+    initial_client_prefs: Result<ClientPreferences, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let initial_lenses = load_lenses()?;
     let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
@@ -2410,7 +2675,8 @@ fn run_tui_multi(
         Some(SettingsWorker::spawn()?)
     };
     let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
-    let _guard = TerminalGuard::enter()?;
+    let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut needs_redraw = true;
@@ -2438,6 +2704,9 @@ fn run_tui_multi(
         if pump_prefs_worker(&mut state, &prefs_worker) {
             needs_redraw = true;
         }
+        if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
+            needs_redraw = true;
+        }
 
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
@@ -2451,6 +2720,7 @@ fn run_tui_multi(
                     LoopAction::Redraw => {
                         let _ = pump_settings_worker(&mut state, worker.as_ref());
                         let _ = pump_prefs_worker(&mut state, &prefs_worker);
+                        let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
                         needs_redraw = true;
                     }
                     LoopAction::Ignore => {}
@@ -2461,6 +2731,13 @@ fn run_tui_multi(
         }
     }
 
+    let flush_outcome =
+        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    drop(terminal);
+    drop(guard);
+    if let Some(warning) = flush_outcome.warning_message() {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     Ok(())
 }
 
@@ -2525,5 +2802,180 @@ mod tests {
                 port: 47699,
             }]
         ));
+    }
+
+    #[test]
+    fn client_prefs_worker_flush_pending_saves_completes_and_bounds_wait() -> io::Result<()> {
+        use baro_core::preferences::AppearanceChoice;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = std::env::temp_dir().join(format!("baro-tui-prefs-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let prefs_path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let target = ClientPreferencesTarget::canonical(prefs_path.clone(), None);
+        let initial = ClientPreferences::default();
+        save_client_preferences_for(&target, &initial, &initial)?;
+
+        let worker = ClientPrefsWorker::spawn_for(Ok(initial), target.clone())?;
+        let mut state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+        state.open_client_preferences();
+        let _ = state.take_client_prefs_command();
+
+        // Hold lock briefly on a background thread; flush_pending_saves waits and persists cleanly.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let lock_path_bg = lock_path.clone();
+        let holder = thread::spawn(move || {
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path_bg)
+                .expect("open lock");
+            file.lock().expect("lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lock acquired");
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(state.client_prefs.has_pending_save());
+
+        // Bounded timeout returns TimedOut cleanly while lock stays held.
+        let started = Instant::now();
+        let timed_out = worker.flush_pending_saves(&mut state, Duration::from_millis(100));
+        assert_eq!(
+            timed_out,
+            PrefsFlushOutcome::TimedOut,
+            "stalled writer lock must bound quit flush wait"
+        );
+        assert!(timed_out.warning_message().is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Release lock and flush again: pending save completes cleanly and persists to disk.
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        assert_eq!(
+            worker.flush_pending_saves(&mut state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
+            "pending save must flush cleanly once writer lock is released"
+        );
+        assert!(!state.client_prefs.has_pending_save());
+        assert_eq!(
+            load_client_preferences_for(&target)?.appearance,
+            AppearanceChoice::Light
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn client_prefs_worker_flush_reports_conflict_and_failure_outcomes() -> io::Result<()> {
+        use baro_core::preferences::MotionStyle;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir =
+            std::env::temp_dir().join(format!("baro-tui-prefs-flush-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let prefs_path = dir.join("preferences.json");
+        let lock_path = dir.join("preferences.json.lock");
+        let target = ClientPreferencesTarget::canonical(prefs_path.clone(), None);
+        let initial = ClientPreferences::default();
+        save_client_preferences_for(&target, &initial, &initial)?;
+
+        // Conflict outcome on quit flush reports PrefsFlushOutcome::Conflict and preserves disk.
+        let competing = ClientPreferences {
+            motion: MotionStyle::Off,
+            ..initial
+        };
+        save_client_preferences_for(&target, &initial, &competing)?;
+        let worker = ClientPrefsWorker::spawn_for(Ok(initial), target.clone())?;
+        let mut state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(initial), false);
+        state.open_client_preferences();
+        let _ = state.take_client_prefs_command();
+        state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let conflict = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        assert!(
+            matches!(conflict, PrefsFlushOutcome::Conflict(_)),
+            "expected Conflict outcome, got {conflict:?}"
+        );
+        assert!(conflict.warning_message().is_some());
+        assert_eq!(load_client_preferences_for(&target)?, competing);
+
+        // SaveFailed outcome (directory obstructing lock path) reports PrefsFlushOutcome::Failed.
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path)?;
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let failed = worker.flush_pending_saves(&mut state, Duration::from_millis(1_500));
+        assert!(
+            matches!(failed, PrefsFlushOutcome::Failed(_)),
+            "expected Failed outcome, got {failed:?}"
+        );
+        assert!(failed.warning_message().is_some());
+
+        // Clear the prior SaveFailed state cleanly and prove a fresh Clean editor records a
+        // brand-new SaveFailed delivered via normal dashboard pumping (after Esc closes Settings).
+        std::fs::remove_dir(&lock_path)?;
+        let mut clean_state =
+            AppState::new(ThemeKind::Inherit).with_client_preferences(Ok(competing), false);
+        assert_eq!(
+            worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
+            "fresh state must start Clean before testing dashboard-pumped failure"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path)?;
+        clean_state.open_client_preferences();
+        let _ = clean_state.take_client_prefs_command();
+        clean_state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        clean_state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        clean_state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clean_state.client_prefs.has_pending_save() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for dashboard pump to receive SaveFailed"
+            );
+            let _ = pump_client_prefs_worker(&mut clean_state, &worker);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let retained = worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500));
+        assert!(
+            matches!(retained, PrefsFlushOutcome::Failed(_)),
+            "dashboard-pumped SaveFailed must remain reported on quit flush, got {retained:?}"
+        );
+
+        // Removing lock obstruction and explicitly reloading clears the retained outcome.
+        std::fs::remove_dir(&lock_path)?;
+        clean_state.open_client_preferences();
+        clean_state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clean_state.client_prefs.pending {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for explicit reload"
+            );
+            let _ = pump_client_prefs_worker(&mut clean_state, &worker);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            worker.flush_pending_saves(&mut clean_state, Duration::from_millis(1_500)),
+            PrefsFlushOutcome::Clean,
+            "explicit clean reload must clear retained quit warning"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

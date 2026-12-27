@@ -21,7 +21,10 @@ use baro_gui::actions::{
     ToggleQuickGlance,
 };
 use baro_gui::hud::HudCorner;
-use baro_gui::personalize::{OpenPreferences, Personalization, system_reduce_motion};
+use baro_gui::personalize::{
+    CliPreferenceOverrides, ClientPreferencesInit, OpenPreferences, Personalization,
+    system_reduce_motion,
+};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode, main_window_titlebar_options};
 use baro_gui::tray::{
@@ -354,17 +357,44 @@ struct AppRuntime {
     tray_queue: Option<TrayEventQueue>,
     last_snapshot: Option<TraySnapshot>,
     quitting: bool,
+    prefs_flushed_for_quit: bool,
     open_in_flight: bool,
     view_obs: Option<Subscription>,
     #[cfg(target_os = "linux")]
     display: tray_display::TrayDisplay,
 }
 
+fn flush_view_preferences(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    timeout: std::time::Duration,
+    cx: &gpui::App,
+) {
+    let view_opt = {
+        let mut rt = runtime.borrow_mut();
+        if rt.prefs_flushed_for_quit {
+            return;
+        }
+        rt.prefs_flushed_for_quit = true;
+        rt.view.clone()
+    };
+    if let Some(view) = view_opt {
+        let outcome = view.read_with(cx, |gui, _| gui.flush_preferences_blocking(timeout));
+        if let Some(warning) = outcome.warning_message() {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
+        }
+    }
+}
+
+fn quit_app_with_flush(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+    runtime.borrow_mut().quitting = true;
+    flush_view_preferences(runtime, std::time::Duration::from_millis(1_500), cx);
+    cx.quit();
+}
+
 fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_quit = Rc::clone(runtime);
     cx.on_action::<QuitApp>(move |_, cx| {
-        rt_quit.borrow_mut().quitting = true;
-        cx.quit();
+        quit_app_with_flush(&rt_quit, cx);
     });
     cx.on_action::<CloseWindow>(|_, cx| {
         cx.defer(|cx| {
@@ -637,8 +667,7 @@ fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: 
             }
         }
         TrayEvent::MenuAction(TrayMenuCommand::Quit) => {
-            runtime.borrow_mut().quitting = true;
-            cx.quit();
+            quit_app_with_flush(runtime, cx);
         }
     }
 }
@@ -655,8 +684,7 @@ fn install_tray_and_callbacks(
     });
     let rt_quit = Rc::clone(runtime);
     let quit_cb = Rc::new(move |cx: &mut gpui::App| {
-        rt_quit.borrow_mut().quitting = true;
-        cx.quit();
+        quit_app_with_flush(&rt_quit, cx);
     });
     view.update(cx, |gui, _| {
         gui.set_app_callbacks(open_cb, quit_cb);
@@ -746,22 +774,39 @@ fn attach_tray(
 fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_exit = Rc::clone(runtime);
     cx.on_app_quit(move |cx| {
-        let (queue, view_opt, obs) = {
+        let (queue, view_opt, obs, already_flushed) = {
             let mut rt = rt_exit.borrow_mut();
+            let already = rt.prefs_flushed_for_quit;
             rt.quitting = true;
+            rt.prefs_flushed_for_quit = true;
             rt.tray = None;
-            (rt.tray_queue.take(), rt.view.clone(), rt.view_obs.take())
+            (
+                rt.tray_queue.take(),
+                rt.view.clone(),
+                rt.view_obs.take(),
+                already,
+            )
         };
         drop(obs);
         if let Some(q) = queue {
             q.close();
         }
         if let Some(view) = view_opt {
-            view.update(cx, |gui, cx| {
+            let outcome = view.update(cx, |gui, cx| {
                 gui.set_keep_alive_in_tray(false);
                 gui.close_hud_overlay(cx);
                 gui.close_quick_glance(cx);
+                if already_flushed {
+                    baro_gui::view::GuiPrefsFlushOutcome::Clean
+                } else {
+                    // Bounded within GPUI 0.3.0's 200ms on_app_quit budget for OS-initiated quits.
+                    gui.flush_preferences_blocking(std::time::Duration::from_millis(150))
+                }
             });
+            if let Some(warning) = outcome.warning_message() {
+                let _ =
+                    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
+            }
         }
         async {}
     })
@@ -786,7 +831,7 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             #[cfg(target_os = "linux")]
             tray_display::schedule_release(&rt_closed, cx);
         } else {
-            cx.quit();
+            quit_app_with_flush(&rt_closed, cx);
         }
     })
     .detach();
@@ -795,7 +840,7 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
 fn open_initial_main_window(
     runtime: &Rc<RefCell<AppRuntime>>,
     plan: LaunchPlan,
-    prefs: Personalization,
+    prefs: ClientPreferencesInit,
     open_hud: bool,
     no_tray: bool,
     startup_err_handle: &Arc<Mutex<Option<String>>>,
@@ -830,11 +875,7 @@ fn open_initial_main_window(
             });
             let view = cx.new(|cx| {
                 let mut gui = BaroGuiView::new(init_state, init_source, window, cx);
-                gui.set_personalization(
-                    prefs,
-                    Personalization::default_path(),
-                    system_reduce_motion(),
-                );
+                gui.set_client_preferences(prefs);
                 gui
             });
             if open_hud {
@@ -890,15 +931,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         error.exit()
     });
     let cli = Cli::from_arg_matches(&matches)?;
-    let mut prefs = Personalization::default_path()
-        .as_deref()
-        .map_or_default(Personalization::load);
-    if matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine) {
-        prefs.choose_theme(cli.theme);
+    let prefs_target = barod::preferences::default_client_preferences_target();
+    let (saved_client, load_error) =
+        match barod::preferences::load_client_preferences_for(&prefs_target) {
+            Ok(loaded) => (Some(loaded), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let mut active_prefs = Personalization::from(saved_client.unwrap_or_default());
+    let cli_theme_override =
+        matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
+    let cli_density_override =
+        matches.value_source("density") == Some(clap::parser::ValueSource::CommandLine);
+    let mut cli_overrides = if cli_theme_override {
+        active_prefs.choose_theme(cli.theme);
+        CliPreferenceOverrides::for_theme(cli.theme)
+    } else {
+        CliPreferenceOverrides::default()
+    };
+    if cli_density_override {
+        active_prefs.density = cli.density;
+        cli_overrides = cli_overrides.with_density(true);
     }
-    if matches.value_source("density") == Some(clap::parser::ValueSource::CommandLine) {
-        prefs.density = cli.density;
-    }
+    let startup_prefs = ClientPreferencesInit {
+        active: active_prefs,
+        saved: saved_client,
+        target: Some(prefs_target),
+        load_error,
+        cli_overrides,
+        reduce_motion: system_reduce_motion(),
+    };
     let custom_tokens = load_custom_tokens(&cli)?;
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
     let mut launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
@@ -939,7 +1000,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_initial_main_window(
                 &runtime,
                 plan,
-                prefs,
+                startup_prefs,
                 open_hud,
                 no_tray,
                 &startup_err_handle,

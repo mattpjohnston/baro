@@ -115,9 +115,9 @@ This development revision uses protocol v3 for network evidence. Install matchin
 
 The sampling interval and history capacity belong to the local `barod`, even while you view a remote host. All three interfaces use the same settings. Saving leaves the current daemon running. **Restarting clears its in-memory history** and applies the saved values.
 
-- **Desktop** — Press Ctrl+, (Cmd+, on macOS) or choose Local daemon settings in the command palette. Edit the fields, save, then choose Restart daemon and confirm.
-- **Terminal** — Press `,` to open Settings. Tab switches fields, Ctrl+U clears a field, Enter saves and Escape cancels. Press `r` to review the restart warning and Enter to confirm.
-- **Command line** — Start the daemon if needed with `baro server start`. Inspect the saved and active values before and after a restart.
+- **Desktop** — Press Ctrl+, (Cmd+, on macOS) or choose Local daemon settings in the command palette. Edit the fields, save, then choose Restart daemon and confirm. Open **Appearance and motion** from the toolbar, Settings menu or command palette for shared client presentation preferences and desktop window density.
+- **Terminal** — Press `,` to open Settings. Tab switches fields, Ctrl+U clears a field, Enter saves and Escape cancels. Press `r` to review the restart warning and Enter to confirm. Press `p` inside Settings (or `a` from the dashboard) to edit shared client preferences and independent terminal colors.
+- **Command line** — Start the daemon if needed with `baro server start`. Inspect the saved and active values before and after a restart. Inspect, edit or reset shared client preferences with `baro prefs show`, `baro prefs set` and `baro prefs reset` (supporting `--json`).
 
 ```sh
 baro server config show --json

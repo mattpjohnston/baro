@@ -5,6 +5,7 @@ pub mod hud;
 pub mod manage;
 mod overlay_sys;
 pub mod personalize;
+mod prefs_worker;
 pub mod quick_glance;
 mod report_modal;
 pub mod ribbon;
