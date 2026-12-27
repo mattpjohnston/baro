@@ -587,24 +587,31 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         "empty-filter inspector recovery hint clipped or wrong at 45x20:\n{insp_screen}"
     );
 
-    // VS16 emoji (`❤️`) renders as 2 terminal cells in Ratatui; verify full `[Esc] to clear`
-    // stays unclipped at 45x20 with Comparison open.
-    let mut vs16 = demo_ml_state(120);
-    vs16.handle_key(press(KeyCode::Char('c')));
-    vs16.handle_key(press(KeyCode::Char('/')));
-    for ch in "123456789012345678❤️".chars() {
-        vs16.handle_key(press(KeyCode::Char(ch)));
+    // VS16 emoji (`❤️`) and Arabic lam-alef (`لا`) render as 2 cells in Ratatui Paragraph;
+    // verify full `[Esc] to clear` stays unclipped at 45x20 with Comparison open.
+    for tricky_query in ["123456789012345678❤️", "123456789012345678لا"] {
+        let mut tricky = demo_ml_state(120);
+        tricky.handle_key(press(KeyCode::Char('c')));
+        tricky.handle_key(press(KeyCode::Char('/')));
+        for ch in tricky_query.chars() {
+            tricky.handle_key(press(KeyCode::Char(ch)));
+        }
+        tricky.handle_key(press(KeyCode::Enter));
+        let tricky_screen = render_to_string(&tricky, 45, 20);
+        assert_no_box_corners(&tricky_screen);
+        let body_without_footer: String = tricky_screen
+            .lines()
+            .take(tricky_screen.lines().count().saturating_sub(1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body_without_footer.contains("[Esc] to clear"),
+            "query {tricky_query:?} clipped `[Esc] to clear` at 45x20 with Comparison open:\n{tricky_screen}"
+        );
     }
-    vs16.handle_key(press(KeyCode::Enter));
-    let vs16_screen = render_to_string(&vs16, 45, 20);
-    assert_no_box_corners(&vs16_screen);
-    assert!(
-        vs16_screen.contains("[Esc] to clear"),
-        "VS16 emoji query clipped `[Esc] to clear` at 45x20 with Comparison open:\n{vs16_screen}"
-    );
 
     // A 50-char ASCII query truncates the inner query BEFORE wrapping in quotes so the closing
-    // quotation mark is never lost (both with and without Comparison open at 45x20).
+    // quotation mark is never lost in the workload body rows (both with and without Comparison).
     let long_ascii = "a".repeat(50);
     for with_comp in [false, true] {
         let mut long_state = demo_ml_state(120);
@@ -618,9 +625,14 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         long_state.handle_key(press(KeyCode::Enter));
         let long_screen = render_to_string(&long_state, 45, 20);
         assert_no_box_corners(&long_screen);
+        let body_without_footer: String = long_screen
+            .lines()
+            .take(long_screen.lines().count().saturating_sub(1))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            long_screen.contains("…\"") && long_screen.contains("[Esc] to clear"),
-            "50-char ASCII query lost closing quote or recovery hint (with_comp={with_comp}):\n{long_screen}"
+            body_without_footer.contains("…\"") && body_without_footer.contains("[Esc] to clear"),
+            "50-char ASCII query lost closing quote or recovery hint in body (with_comp={with_comp}):\n{long_screen}"
         );
     }
 }
@@ -704,7 +716,7 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 17] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 19] = [
     (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
         "unix endpoint",
@@ -730,10 +742,22 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 17] = [
         &["/tmp", "my private", "barod.sock"],
     ),
     (
+        "failed on \"/tmp/barod.sock\". Permission denied",
+        "failed on \"local endpoint\".",
+        "Permission denied",
+        &["/tmp", "barod.sock"],
+    ),
+    (
         "unix:///proc/self/foo[bar/barod.sock: Permission denied",
         "unix endpoint",
         "Permission denied",
         &["/proc", "foo[bar", "barod.sock"],
+    ),
+    (
+        "unix:///tmp/[Team: Alpha]/barod.sock: Permission denied",
+        "unix endpoint",
+        "Permission denied",
+        &["/tmp", "Team", "Alpha", "barod.sock"],
     ),
     (
         "unix:///tmp/foo(bar)/barod.sock: permission denied",
@@ -857,8 +881,9 @@ fn offline_peer_empty_state_sanitizes_uris_anchors_footer_and_preserves_peer_ind
                 header.contains("offline (3/3)") && header.contains("reconnecting"),
                 "expected peer index (3/3) and status in header at {w}x{h}: {header:?}"
             );
+            let normalized = screen.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                screen.contains(expected_label) && screen.contains(expected_cause),
+                normalized.contains(expected_label) && normalized.contains(expected_cause),
                 "expected sanitized error {expected_label:?} / {expected_cause:?} at {w}x{h}:\n{screen}"
             );
             for secret in forbidden {

@@ -3752,20 +3752,28 @@ fn sanitized_token_len(
 ) -> usize {
     let bytes = s.as_bytes();
     let allow_spaces_here = allow_spaces && (s.contains(": ") || outer_delim.is_some());
+    let mut remaining_closes = s.matches(']').count();
     let mut bracket_depth: usize = 0;
     let mut paren_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
         let next = bytes.get(i + 1).copied();
-        let next_is_sep =
-            next.is_none_or(|n| n.is_ascii_whitespace() || matches!(n, b':' | b',' | b';'));
+        let next_is_sep = next.is_none_or(|n| {
+            n.is_ascii_whitespace()
+                || matches!(n, b':' | b',' | b';' | b'.' | b'!' | b'?' | b')' | b']')
+        });
         let next_is_space_or_eol = next.is_none_or(|n| n == b' ');
 
         if !allow_spaces_here && b.is_ascii_whitespace() {
             return i;
         }
-        // IPv6 literals never contain spaces, so `": "` (or trailing `:`) always ends the token
-        // even if the path/URI contains an unmatched `[`.
-        if b == b':' && i >= min_colon_idx && next_is_space_or_eol {
+        // Terminate on `": "` / trailing `:` when outside brackets or when no matching `]`
+        // remains ahead, so balanced `[Team: Alpha]` stays intact while unmatched `[` does not
+        // swallow the OS error cause.
+        if b == b':'
+            && i >= min_colon_idx
+            && next_is_space_or_eol
+            && (bracket_depth == 0 || remaining_closes < bracket_depth)
+        {
             return i;
         }
         if bracket_depth == 0 && matches!(b, b',' | b';') && next_is_space_or_eol {
@@ -3776,6 +3784,7 @@ fn sanitized_token_len(
             continue;
         }
         if b == b']' {
+            remaining_closes = remaining_closes.saturating_sub(1);
             if bracket_depth > 0 {
                 bracket_depth -= 1;
                 continue;
@@ -5268,7 +5277,7 @@ fn push_report_wrapped_piece(
         *line_has_word = true;
     } else {
         for grapheme in Span::raw(piece).styled_graphemes(Style::default()) {
-            let gw = display_width(grapheme.symbol);
+            let gw = Span::raw(grapheme.symbol).width();
             if *current_w + gw > cap && *line_has_word {
                 out.push((std::mem::take(current), is_heading));
                 current.push_str(cont_indent);
@@ -5564,7 +5573,10 @@ fn recent_spark<V: Into<Option<f32>>>(
 }
 
 pub(crate) fn display_width(input: &str) -> usize {
-    Span::raw(input).width()
+    Span::raw(input)
+        .styled_graphemes(Style::default())
+        .map(|g| Span::raw(g.symbol).width())
+        .sum()
 }
 
 pub(crate) fn pad_right(input: &str, width: usize) -> String {
@@ -5588,7 +5600,7 @@ pub(crate) fn truncate(input: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0_usize;
     for grapheme in Span::raw(input).styled_graphemes(Style::default()) {
-        let w = display_width(grapheme.symbol);
+        let w = Span::raw(grapheme.symbol).width();
         if used + w > budget {
             break;
         }
@@ -5616,14 +5628,14 @@ pub(crate) fn truncate_left(input: &str, max_cols: usize) -> String {
     let mut kept = Vec::new();
     let mut used = 0_usize;
     for symbol in graphemes.into_iter().rev() {
-        let w = display_width(symbol);
+        let w = Span::raw(symbol).width();
         if used + w > budget {
             break;
         }
         kept.push(symbol);
         used += w;
     }
-    while kept.last().is_some_and(|sym| display_width(sym) == 0) {
+    while kept.last().is_some_and(|sym| Span::raw(*sym).width() == 0) {
         kept.pop();
     }
     kept.reverse();
