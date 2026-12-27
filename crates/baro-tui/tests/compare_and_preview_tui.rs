@@ -697,7 +697,7 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_COMPARE_PREVIEW_DRIVER: &str = r#"
-import atexit, codecs, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+import codecs, fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 master, slave = pty.openpty()
@@ -705,20 +705,40 @@ ROWS, COLS = 20, 58
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
-initial = termios.tcgetattr(slave)
-def attach_ctty():
-    os.setsid()
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-proc = subprocess.Popen(
-    cmd,
-    stdin=slave,
-    stdout=slave,
-    stderr=slave,
-    close_fds=True,
-    preexec_fn=attach_ctty,
-)
-atexit.register(proc.kill)
+# Fork a tiny session leader that holds the controlling PTY open until after baro exits
+# and verifies termios restoration before the session terminates (avoiding macOS vrevoke
+# invalidating the slave fd on session-leader exit).
+leader_pid = os.fork()
+if leader_pid == 0:
+    try:
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        initial = termios.tcgetattr(slave)
+        child = subprocess.Popen(
+            cmd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+        )
+        rc = child.wait()
+        after = termios.tcgetattr(slave)
+        os.close(slave)
+        if after != initial:
+            sys.stderr.write("terminal settings changed\n")
+            sys.stderr.flush()
+            os._exit(99)
+        os._exit(rc if rc >= 0 else 128 + (-rc))
+    except BaseException as exc:
+        sys.stderr.write(f"session leader failed: {exc}\n")
+        sys.stderr.flush()
+        os._exit(98)
+
+os.close(slave)
+slave = None
+leader_reaped = False
 
 buf = bytearray()
 grid = [[" "] * COLS for _ in range(ROWS)]
@@ -738,14 +758,35 @@ def feed(chunk):
             row = max(0, int(parts[0] or "1") - 1)
             col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
         elif command == "J":
-            for line in grid:
-                line[:] = [" "] * COLS
+            mode = int((args or "0").split(";")[0] or "0")
+            if mode == 0:
+                if row < ROWS:
+                    for c in range(min(col, COLS), COLS):
+                        grid[row][c] = " "
+                for r in range(row + 1, ROWS):
+                    grid[r][:] = [" "] * COLS
+            elif mode == 1:
+                for r in range(0, min(row, ROWS)):
+                    grid[r][:] = [" "] * COLS
+                if row < ROWS:
+                    for c in range(0, min(col + 1, COLS)):
+                        grid[row][c] = " "
+            elif mode in (2, 3):
+                for line in grid:
+                    line[:] = [" "] * COLS
         elif command == "K":
+            mode = int((args or "0").split(";")[0] or "0")
             if row < ROWS:
-                for c in range(col, COLS):
-                    grid[row][c] = " "
+                if mode == 0:
+                    for c in range(min(col, COLS), COLS):
+                        grid[row][c] = " "
+                elif mode == 1:
+                    for c in range(0, min(col + 1, COLS)):
+                        grid[row][c] = " "
+                elif mode == 2:
+                    grid[row][:] = [" "] * COLS
         elif command == "C":
-            col += int(args or "1")
+            col += int((args or "1").split(";")[0] or "1")
         elif char is not None:
             if row < ROWS and col < COLS and char.isprintable():
                 grid[row][col] = char
@@ -785,63 +826,96 @@ def resize(rows, cols):
     ROWS, COLS = rows, cols
     grid = [[" "] * COLS for _ in range(ROWS)]
     row = col = 0
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+def wait_leader_exit(timeout=10.0):
+    global leader_reaped
+    deadline = time.monotonic() + timeout
+    status = None
+    while status is None:
+        pump(0.05)
+        pid, st = os.waitpid(leader_pid, os.WNOHANG)
+        if pid == leader_pid:
+            leader_reaped = True
+            status = st
+            break
+        if time.monotonic() > deadline:
+            sys.exit("timed out waiting for baro session to exit")
+    while pump(0.05):
+        pass
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 128 + os.WTERMSIG(status)
 
 snapshots = []
 def capture():
     snapshots.append(screen())
 
-wait_for("Quit")
-wait_for("▶")
-capture()
+try:
+    wait_for("Quit")
+    wait_for("▶")
+    capture()
 
-# 1. Discoverable help at 58x20, then resize down to 38x10 and back
-send(b"?", "Pin baseline")
-wait_for("Compare spike")
-capture()
-resize(10, 38)
-wait_for("Keyboard contro…")
-send(b"G", "Version")
-capture()
-resize(20, 58)
-wait_for("Keyboard controls")
-send(b"G", "Version")
-capture()
-send(b"\x1b", "Keyboard controls", shown=False)
+    # 1. Discoverable help at 58x20, then resize down to 38x10 and back
+    send(b"?", "Pin baseline")
+    wait_for("Compare spike")
+    wait_for("Home/End Jump")
+    capture()
+    resize(10, 38)
+    wait_for("PgUp/PgDn Page…")
+    send(b"G", "Version")
+    capture()
+    resize(20, 58)
+    wait_for("Home/End Jump")
+    send(b"G", "Version")
+    capture()
+    send(b"\x1b", "Keyboard controls", shown=False)
 
-# 2. Spike vs preceding healthy comparison shortcut, then clear
-send(b"c", "Healthy ->")
-capture()
-send(b"P", "Healthy ->", shown=False)
+    # 2. Spike vs preceding healthy comparison shortcut, then clear
+    send(b"c", "Healthy ->")
+    capture()
+    send(b"P", "Healthy ->", shown=False)
 
-# 3. Auto lens displays shared Auto reason
-send(b"2", "Auto:")
-capture()
+    # 3. Auto lens displays shared Auto reason
+    send(b"2", "Auto:")
+    capture()
 
-# 4. Open lens switcher, preview custom lens live, undo, cancel, quit
-send(b"v", "Net Preview")
-wait_for("Lenses  Auto (active)")
-capture()
-send(b"j", "Previewing Net Preview")
-capture()
-send(b"u", "Lenses  Auto (active)")
-send(b"\x1b", "[j/k]Prev", shown=False)
-os.write(master, b"q")
+    # 4. Open lens switcher, preview custom lens live, undo, cancel, quit
+    send(b"v", "Net Preview")
+    wait_for("Lenses  Auto (active)")
+    capture()
+    send(b"j", "Previewing Net Preview")
+    capture()
+    send(b"u", "Lenses  Auto (active)")
+    send(b"\x1b", "[j/k]Prev", shown=False)
+    os.write(master, b"q")
 
-rc = proc.wait(timeout=10)
-restore_deadline = time.monotonic() + 2.0
-while (b"\x1b[?1049l" not in buf or b"\x1b[?25h" not in buf) and time.monotonic() < restore_deadline:
-    if not pump(0.05):
-        break
-while pump(0.0):
-    pass
-assert termios.tcgetattr(slave) == initial, "terminal settings changed"
-assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
-assert not re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf), "colour in NO_COLOR mode"
-os.close(slave)
-os.close(master)
-sys.stdout.write("\n".join(snapshots))
-sys.exit(rc)
+    rc = wait_leader_exit(timeout=10.0)
+    assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
+    assert not re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf), "colour in NO_COLOR mode"
+    full_stream = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
+    full_stream = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", full_stream)
+    assert b"baro lenses" not in full_stream, "unexpected CLI handoff in full PTY stream"
+    sys.stdout.write("\n".join(snapshots))
+    sys.exit(rc)
+finally:
+    if not leader_reaped:
+        try:
+            os.killpg(leader_pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(leader_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.waitpid(leader_pid, 0)
+        except OSError:
+            pass
+    if master is not None:
+        try:
+            os.close(master)
+        except OSError:
+            pass
 "#;
 
 #[cfg(unix)]
