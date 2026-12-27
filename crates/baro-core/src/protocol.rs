@@ -575,13 +575,24 @@ fn read_header_bounded<R: Read>(
                     *deadline = Some(Instant::now() + mid_frame_timeout);
                 }
                 filled += n;
-                if filled < header.len() && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(ProtocolError::Io(String::from(
                         "mid-frame header read timed out",
                     )));
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(ProtocolError::TimedOut);
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(if filled == 0 {
+                        ProtocolError::TimedOut
+                    } else {
+                        ProtocolError::Io(String::from("mid-frame header read timed out"))
+                    });
+                }
+            }
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if filled == 0 || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Err(ProtocolError::TimedOut);
@@ -607,6 +618,11 @@ fn read_exact_bounded<R: Read>(
     shutdown: Option<&AtomicBool>,
 ) -> Result<(), ProtocolError> {
     while !buf.is_empty() {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(ProtocolError::Io(String::from(
+                "mid-frame body read timed out",
+            )));
+        }
         match reader.read(buf) {
             Ok(0) => return Err(ProtocolError::UnexpectedEof),
             Ok(n) => {
@@ -617,13 +633,22 @@ fn read_exact_bounded<R: Read>(
                     return Err(ProtocolError::UnexpectedEof);
                 };
                 buf = rest;
-                if !buf.is_empty() && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(ProtocolError::Io(String::from(
                         "mid-frame body read timed out",
                     )));
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(ProtocolError::TimedOut);
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame body read timed out",
+                    )));
+                }
+            }
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Err(ProtocolError::TimedOut);
@@ -777,5 +802,89 @@ mod tests {
         .expect_err("trickling body must fail at deadline");
         assert!(body_err.to_string().contains("timed out"), "{body_err}");
         assert!(t1.elapsed() < Duration::from_millis(200));
+    }
+
+    struct FinalByteLateReader {
+        bytes: Vec<u8>,
+        pos: usize,
+        delay_on_last_byte: Duration,
+    }
+
+    impl Read for FinalByteLateReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let remaining = self.bytes.len() - self.pos;
+            if remaining == 1 {
+                std::thread::sleep(self.delay_on_last_byte);
+                if let (Some(&b), Some(dst)) = (self.bytes.get(self.pos), buf.first_mut()) {
+                    *dst = b;
+                }
+                self.pos += 1;
+                return Ok(1);
+            }
+            let take = buf.len().min(remaining - 1);
+            if let (Some(src), Some(dst)) = (
+                self.bytes.get(self.pos..self.pos + take),
+                buf.get_mut(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    struct InterruptedReader {
+        delay: Duration,
+    }
+
+    impl Read for InterruptedReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(self.delay);
+            Err(io::Error::new(ErrorKind::Interrupted, "simulated EINTR"))
+        }
+    }
+
+    #[test]
+    fn read_frame_until_rejects_final_byte_past_deadline_and_interrupted_loops() {
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &ServerMessage::Pong {
+                nonce: 42,
+                server_ts_ms: 99,
+            },
+        )
+        .expect("encode pong");
+
+        // Final body byte arrives past deadline -> must return timeout error, not Ok(Some(Pong)).
+        let mut late_body = FinalByteLateReader {
+            bytes: wire,
+            pos: 0,
+            delay_on_last_byte: Duration::from_millis(60),
+        };
+        let err = read_frame_until::<_, ServerMessage>(
+            &mut late_body,
+            Instant::now() + Duration::from_millis(25),
+            None,
+        )
+        .expect_err("final byte arriving past deadline must fail");
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        // Repeated EINTR must abort at deadline rather than looping forever.
+        let mut eintr = InterruptedReader {
+            delay: Duration::from_millis(10),
+        };
+        let t0 = Instant::now();
+        let eintr_err = read_frame_until::<_, ServerMessage>(
+            &mut eintr,
+            Instant::now() + Duration::from_millis(35),
+            None,
+        )
+        .expect_err("EINTR past deadline must fail");
+        assert!(eintr_err.to_string().contains("timed out"), "{eintr_err}");
+        assert!(t0.elapsed() < Duration::from_millis(180));
     }
 }

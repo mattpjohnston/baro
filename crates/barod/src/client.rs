@@ -278,36 +278,17 @@ fn connect_single(
     children: Option<&ChildRegistry>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
-    connect_single_with_deadline(endpoint, None, children, shutdown)
-}
-
-fn connect_single_with_deadline(
-    endpoint: &Endpoint,
-    deadline: Option<Instant>,
-    children: Option<&ChildRegistry>,
-    shutdown: Option<&AtomicBool>,
-) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
         Endpoint::Tcp { host, port } => {
-            let tcp_deadline = match deadline {
-                Some(dl) => dl.min(Instant::now() + CONNECT_TIMEOUT),
-                None => Instant::now() + CONNECT_TIMEOUT,
-            };
-            connect_tcp_with_deadline(host, *port, tcp_deadline)
+            connect_tcp_with_deadline(host, *port, Instant::now() + CONNECT_TIMEOUT)
         }
         Endpoint::Pair {
             endpoint_id,
             relay_url,
             host_id: _,
             direct_addrs,
-        } => connect_pair(
-            endpoint_id,
-            relay_url.as_deref(),
-            direct_addrs,
-            deadline,
-            shutdown,
-        ),
+        } => connect_pair(endpoint_id, relay_url.as_deref(), direct_addrs, shutdown),
         Endpoint::Ssh {
             target,
             port,
@@ -316,20 +297,43 @@ fn connect_single_with_deadline(
     }
 }
 
+fn connect_latest_endpoint(
+    endpoint: &Endpoint,
+    resolved_tcp_addrs: Option<&[SocketAddr]>,
+    deadline: Instant,
+) -> io::Result<(BarodStream, String)> {
+    match endpoint {
+        Endpoint::Unix(path) => connect_unix(path),
+        Endpoint::Tcp { host, port } => {
+            let tcp_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+            if let Some(addrs) = resolved_tcp_addrs {
+                connect_tcp_addrs_with_deadline(host, *port, addrs, tcp_deadline)
+            } else {
+                connect_tcp_with_deadline(host, *port, tcp_deadline)
+            }
+        }
+        Endpoint::Ssh {
+            target,
+            port,
+            remote_bin,
+        } => connect_ssh(target, *port, remote_bin.as_deref(), None, None),
+        Endpoint::Pair {
+            endpoint_id,
+            relay_url,
+            host_id: _,
+            direct_addrs,
+        } => connect_pair(endpoint_id, relay_url.as_deref(), direct_addrs, None),
+    }
+}
+
 fn connect_pair(
     endpoint_id: &str,
     relay_url: Option<&str>,
     direct_addrs: &[String],
-    deadline: Option<Instant>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
-    let stream = crate::pairing::connect_pair_endpoint_with_deadline(
-        endpoint_id,
-        relay_url,
-        direct_addrs,
-        deadline,
-        shutdown,
-    )?;
+    let stream =
+        crate::pairing::connect_pair_endpoint(endpoint_id, relay_url, direct_addrs, shutdown)?;
     let label = if relay_url.is_some() {
         String::from("pair-relay")
     } else {
@@ -338,12 +342,84 @@ fn connect_pair(
     Ok((BarodStream::Pair(stream), label))
 }
 
-fn connect_tcp_with_deadline(
+fn resolve_tcp_addrs_with_deadline(
     host: &str,
     port: u16,
     deadline: Instant,
+) -> io::Result<Vec<SocketAddr>> {
+    resolve_tcp_addrs_with_resolver(host, port, deadline, |target| {
+        target.to_socket_addrs().map(Iterator::collect)
+    })
+}
+
+fn resolve_tcp_addrs_with_resolver<F>(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    resolver: F,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out resolving {host}:{port}"),
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if let Some(unbracketed) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = unbracketed.parse::<std::net::IpAddr>()
+    {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let target = format!("{host}:{port}");
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name(String::from("barod-dns-resolve"))
+        .spawn(move || {
+            let _ = tx.send(resolver(target));
+        })?;
+    let rem_after_spawn = deadline.saturating_duration_since(Instant::now());
+    if rem_after_spawn.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out resolving {host}:{port}"),
+        ));
+    }
+    let addrs = match rx.recv_timeout(rem_after_spawn) {
+        Ok(res) => res?,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out resolving {host}:{port}"),
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(io::Error::other(format!(
+                "DNS resolver exited unexpectedly for {host}:{port}"
+            )));
+        }
+    };
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("could not resolve {host}:{port}"),
+        ));
+    }
+    Ok(addrs)
+}
+
+fn connect_tcp_addrs_with_deadline(
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    deadline: Instant,
 ) -> io::Result<(BarodStream, String)> {
-    let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(io::Error::new(
             ErrorKind::NotFound,
@@ -351,7 +427,7 @@ fn connect_tcp_with_deadline(
         ));
     }
     let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
-    for addr in addrs {
+    for &addr in addrs {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(io::Error::new(
@@ -365,6 +441,15 @@ fn connect_tcp_with_deadline(
         }
     }
     Err(last_err)
+}
+
+fn connect_tcp_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> io::Result<(BarodStream, String)> {
+    let addrs = resolve_tcp_addrs_with_deadline(host, port, deadline)?;
+    connect_tcp_addrs_with_deadline(host, port, &addrs, deadline)
 }
 
 fn connect_ssh(
@@ -734,11 +819,9 @@ fn remaining_deadline(deadline: Instant) -> Result<Duration, CollectError> {
 }
 
 fn is_legacy_unsupported_latest_error(message: &str) -> bool {
-    let lower = message.trim().to_ascii_lowercase();
-    lower == "unsupported request"
-        || lower == "unsupported local request"
-        || (lower.starts_with("invalid value: integer") && lower.contains("expected variant index"))
-        || lower.starts_with("unknown variant ")
+    let trimmed = message.trim();
+    trimmed.eq_ignore_ascii_case("unsupported request")
+        || trimmed.eq_ignore_ascii_case("unsupported local request")
 }
 
 struct StreamDeadlineReader<'a> {
@@ -876,12 +959,46 @@ fn fetch_latest_snapshot_with_timeout(
 
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
+        if matches!(ep, Endpoint::Pair { .. }) {
+            // Keep pair:// on the single-shot backfill path so helper locks and relay
+            // reconciliation never contend with tight RequestLatest fallback deadlines.
+            match connect_single(ep, None, None) {
+                Err(err) => last_err = format!("{ep}: {err}"),
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+                    match fetch_backfill_on_stream_with_deadline(&mut stream, None, None) {
+                        Ok(batch) => {
+                            return batch.frames.into_iter().last().ok_or_else(|| {
+                                CollectError::Parse(String::from("peer buffered zero snapshots"))
+                            });
+                        }
+                        Err(err) => last_err = format!("{ep}: {err}"),
+                    }
+                }
+            }
+            continue;
+        }
+
         let deadline = Instant::now() + timeout;
         if remaining_deadline(deadline).is_err() {
             last_err = format!("{ep}: {}", ProtocolError::TimedOut);
             continue;
         }
-        match connect_single_with_deadline(ep, Some(deadline), None, None) {
+        let resolved_tcp = match ep {
+            Endpoint::Tcp { host, port } => {
+                let dns_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+                match resolve_tcp_addrs_with_deadline(host, *port, dns_deadline) {
+                    Ok(addrs) => Some(addrs),
+                    Err(err) => {
+                        last_err = format!("{ep}: {err}");
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
             Err(err) => last_err = format!("{ep}: {err}"),
             Ok((mut stream, _)) => match try_fetch_latest_on_stream(&mut stream, deadline) {
                 LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
@@ -897,7 +1014,7 @@ fn fetch_latest_snapshot_with_timeout(
                         last_err = format!("{ep}: {err}");
                         continue;
                     }
-                    match connect_single_with_deadline(ep, Some(deadline), None, None) {
+                    match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
                         Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
                         Ok((mut fallback_stream, _)) => {
                             match fetch_backfill_on_stream_with_deadline(
@@ -3593,19 +3710,44 @@ mod tests {
         ));
     }
 
+    fn accept_tcp_with_stop(
+        listener: &std::net::TcpListener,
+        stop: &AtomicBool,
+        limit: Duration,
+    ) -> Option<TcpStream> {
+        let end = Instant::now() + limit;
+        while !stop.load(Ordering::Acquire) && Instant::now() < end {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                    return Some(sock);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     #[test]
     fn fetch_latest_never_retries_pre_pong_eof_or_mid_frame_stall() {
         use std::sync::atomic::AtomicUsize;
 
         // 1. Pre-Pong EOF (e.g. SSH auth failure) does NOT trigger a fallback reconnect.
         let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof");
+        eof_listener.set_nonblocking(true).expect("nonblocking");
         let eof_addr = eof_listener.local_addr().expect("addr");
         let eof_conns = Arc::new(AtomicUsize::new(0));
         let eof_conns_srv = Arc::clone(&eof_conns);
         let eof_done = Arc::new(AtomicBool::new(false));
         let eof_done_srv = Arc::clone(&eof_done);
         let eof_srv = thread::spawn(move || {
-            if let Ok((sock, _)) = eof_listener.accept() {
+            if let Some(sock) =
+                accept_tcp_with_stop(&eof_listener, &eof_done_srv, Duration::from_secs(2))
+            {
                 let _ = eof_conns_srv.fetch_add(1, Ordering::AcqRel);
                 let _ = sock.shutdown(std::net::Shutdown::Write);
                 while !eof_done_srv.load(Ordering::Acquire) {
@@ -3629,17 +3771,23 @@ mod tests {
 
         // 2. Mid-frame stall after Pong does NOT trigger fallback and obeys the single deadline.
         let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        stall_listener.set_nonblocking(true).expect("nonblocking");
         let stall_addr = stall_listener.local_addr().expect("addr");
         let stall_conns = Arc::new(AtomicUsize::new(0));
         let stall_conns_srv = Arc::clone(&stall_conns);
         let stop_stall = Arc::new(AtomicBool::new(false));
         let stop_stall_srv = Arc::clone(&stop_stall);
         let stall_srv = thread::spawn(move || {
-            if let Ok((mut sock, _)) = stall_listener.accept() {
+            if let Some(mut sock) =
+                accept_tcp_with_stop(&stall_listener, &stop_stall_srv, Duration::from_secs(2))
+            {
                 let _ = stall_conns_srv.fetch_add(1, Ordering::AcqRel);
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                 if let Ok(Some(ClientRequest::Ping { nonce })) =
-                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                    read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(1),
+                        Some(&stop_stall_srv),
+                    )
                 {
                     let _ = write_frame(
                         &mut sock,
@@ -3650,13 +3798,13 @@ mod tests {
                     );
                     let _ = read_frame_bounded::<_, ClientRequest>(
                         &mut sock,
-                        Duration::from_secs(2),
-                        None,
+                        Duration::from_secs(1),
+                        Some(&stop_stall_srv),
                     );
                     let _ = sock.write_all(&[0_u8, 1_u8]);
                     let _ = sock.flush();
                     while !stop_stall_srv.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                 }
             }
@@ -3689,44 +3837,36 @@ mod tests {
         let slow_addr = slow_listener.local_addr().expect("addr");
         let stop_slow = Arc::new(AtomicBool::new(false));
         let stop_slow_srv = Arc::clone(&stop_slow);
+        let fallback_connected = Arc::new(AtomicBool::new(false));
+        let fallback_connected_srv = Arc::clone(&fallback_connected);
         let slow_srv = thread::spawn(move || {
-            let accept_with_stop = |limit: Duration| -> Option<TcpStream> {
-                let end = Instant::now() + limit;
-                while !stop_slow_srv.load(Ordering::Acquire) && Instant::now() < end {
-                    match slow_listener.accept() {
-                        Ok((sock, _)) => {
-                            let _ = sock.set_nonblocking(false);
-                            return Some(sock);
-                        }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => return None,
-                    }
-                }
-                None
-            };
-            if let Some(mut sock) = accept_with_stop(Duration::from_secs(2)) {
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                if let Ok(Some(ClientRequest::Ping { nonce })) =
-                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
-                {
-                    thread::sleep(Duration::from_millis(140));
-                    let _ = write_frame(
+            if let Some(mut sock) =
+                accept_tcp_with_stop(&slow_listener, &stop_slow_srv, Duration::from_secs(2))
+                && let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(
                         &mut sock,
-                        &ServerMessage::Pong {
-                            nonce,
-                            server_ts_ms: 1,
-                        },
-                    );
-                    let _ = read_frame_bounded::<_, ClientRequest>(
-                        &mut sock,
-                        Duration::from_secs(2),
-                        None,
-                    );
-                }
+                        Duration::from_secs(1),
+                        Some(&stop_slow_srv),
+                    )
+            {
+                thread::sleep(Duration::from_millis(140));
+                let _ = write_frame(
+                    &mut sock,
+                    &ServerMessage::Pong {
+                        nonce,
+                        server_ts_ms: 1,
+                    },
+                );
+                let _ = read_frame_bounded::<_, ClientRequest>(
+                    &mut sock,
+                    Duration::from_secs(1),
+                    Some(&stop_slow_srv),
+                );
             }
-            if let Some(_sock2) = accept_with_stop(Duration::from_secs(2)) {
+            if let Some(_sock2) =
+                accept_tcp_with_stop(&slow_listener, &stop_slow_srv, Duration::from_secs(2))
+            {
+                fallback_connected_srv.store(true, Ordering::Release);
                 while !stop_slow_srv.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -3737,11 +3877,19 @@ mod tests {
             port: slow_addr.port(),
         };
         let t1 = Instant::now();
-        let _ = fetch_latest_snapshot_with_timeout(&[slow_ep], Duration::from_millis(260))
+        let err = fetch_latest_snapshot_with_timeout(&[slow_ep], Duration::from_millis(260))
             .expect_err("slow fallback must hit shared deadline");
         let total_elapsed = t1.elapsed();
         stop_slow.store(true, Ordering::Release);
         slow_srv.join().expect("slow server joined");
+        assert!(
+            fallback_connected.load(Ordering::Acquire),
+            "fallback reconnect must occur before shared deadline expires"
+        );
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error on shared fallback deadline, got {err}"
+        );
         assert!(
             total_elapsed < Duration::from_millis(320),
             "fallback exceeded shared single deadline: {total_elapsed:?}"
@@ -3751,38 +3899,42 @@ mod tests {
     #[test]
     fn fetch_latest_trickling_frame_respects_absolute_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind trickle");
+        listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
         let srv = thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                if let Ok(Some(ClientRequest::Ping { nonce })) =
-                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
-                {
-                    let _ = write_frame(
+            if let Some(mut sock) =
+                accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
+                && let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(
                         &mut sock,
-                        &ServerMessage::Pong {
-                            nonce,
-                            server_ts_ms: 1,
-                        },
-                    );
-                    let _ = read_frame_bounded::<_, ClientRequest>(
-                        &mut sock,
-                        Duration::from_secs(2),
-                        None,
-                    );
-                    // Send valid 4-byte length header (64 bytes) then trickle 1 byte every 25 ms.
-                    if sock.write_all(&64_u32.to_be_bytes()).is_ok() {
-                        let _ = sock.flush();
-                        for _ in 0..64 {
-                            if stop_srv.load(Ordering::Acquire) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(25));
-                            if sock.write_all(&[0_u8]).is_err() || sock.flush().is_err() {
-                                break;
-                            }
+                        Duration::from_secs(1),
+                        Some(&stop_srv),
+                    )
+            {
+                let _ = write_frame(
+                    &mut sock,
+                    &ServerMessage::Pong {
+                        nonce,
+                        server_ts_ms: 1,
+                    },
+                );
+                let _ = read_frame_bounded::<_, ClientRequest>(
+                    &mut sock,
+                    Duration::from_secs(1),
+                    Some(&stop_srv),
+                );
+                // Send valid 4-byte length header (64 bytes) then trickle 1 byte every 25 ms.
+                if sock.write_all(&64_u32.to_be_bytes()).is_ok() {
+                    let _ = sock.flush();
+                    for _ in 0..64 {
+                        if stop_srv.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                        if sock.write_all(&[0_u8]).is_err() || sock.flush().is_err() {
+                            break;
                         }
                     }
                 }
@@ -3809,34 +3961,50 @@ mod tests {
     }
 
     #[test]
-    fn connect_tcp_and_pair_with_expired_deadline_abort_immediately() {
+    fn resolve_tcp_addrs_enforces_deadline_and_skips_dns_for_ip_literals() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Expired deadline aborts immediately without invoking DNS resolver.
         let expired = Instant::now()
             .checked_sub(Duration::from_millis(10))
             .unwrap_or_else(Instant::now);
+        let calls_expired = Arc::clone(&calls);
+        let err = resolve_tcp_addrs_with_resolver("slow.invalid", 47621, expired, move |_| {
+            let _ = calls_expired.fetch_add(1, Ordering::AcqRel);
+            Ok(Vec::new())
+        })
+        .expect_err("expired deadline must abort before DNS");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
 
-        let tcp_ep = Endpoint::Tcp {
-            host: String::from("127.0.0.1"),
-            port: 1,
-        };
-        let t_tcp = Instant::now();
-        let tcp_err = connect_single_with_deadline(&tcp_ep, Some(expired), None, None)
-            .expect_err("expired tcp deadline must fail immediately");
-        assert_eq!(tcp_err.kind(), ErrorKind::TimedOut);
-        assert!(t_tcp.elapsed() < Duration::from_millis(200));
+        // 2. IPv4 and IPv6 literals resolve directly without invoking DNS resolver.
+        let dl = Instant::now() + Duration::from_secs(1);
+        for (host, expected_ip) in [("127.0.0.1", "127.0.0.1"), ("::1", "::1"), ("[::1]", "::1")] {
+            let calls_ip = Arc::clone(&calls);
+            let addrs = resolve_tcp_addrs_with_resolver(host, 47621, dl, move |_| {
+                let _ = calls_ip.fetch_add(1, Ordering::AcqRel);
+                Ok(Vec::new())
+            })
+            .expect("IP literal resolves directly");
+            let first = addrs.first().expect("resolved addr");
+            assert_eq!(addrs.len(), 1);
+            assert_eq!(first.ip().to_string(), expected_ip);
+            assert_eq!(first.port(), 47621);
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 0);
 
-        let pair_ep = Endpoint::Pair {
-            endpoint_id: "a".repeat(64),
-            relay_url: None,
-            host_id: None,
-            direct_addrs: Vec::new(),
-        };
-        let t_pair = Instant::now();
-        let pair_err = connect_single_with_deadline(&pair_ep, Some(expired), None, None)
-            .expect_err("expired pair deadline must fail immediately");
-        assert!(
-            pair_err.to_string().contains("timed out"),
-            "unexpected expired pair error: {pair_err}"
-        );
-        assert!(t_pair.elapsed() < Duration::from_millis(200));
+        // 3. Slow hostname resolution times out strictly at the remaining deadline.
+        let t0 = Instant::now();
+        let slow_dl = Instant::now() + Duration::from_millis(60);
+        let slow_err =
+            resolve_tcp_addrs_with_resolver("delayed.invalid", 47621, slow_dl, move |_| {
+                thread::sleep(Duration::from_millis(300));
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))])
+            })
+            .expect_err("slow DNS must time out at deadline");
+        assert_eq!(slow_err.kind(), ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }
