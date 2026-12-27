@@ -36,9 +36,65 @@ impl Default for DaemonSettings {
 
 impl DaemonSettings {
     pub const MIN_TICK_MS: u64 = 50;
+    /// Maximum sampling interval accepted for new configuration writes (60 seconds).
+    pub const MAX_TICK_MS: u64 = 60_000;
+    /// Maximum history capacity accepted for new configuration writes (2 hours at 1 Hz).
+    /// Ring compaction (`#7`) and latest-only RPC are tracked separately; existing legacy
+    /// `daemon.json` files and older peers with larger capacities remain readable via [`Self::new`].
+    pub const MAX_HISTORY_FRAMES: usize = 7_200;
 
     /// # Errors
-    /// Rejects faster sampling than the daemon supports, empty history or an
+    /// Rejects sampling intervals outside `MIN_TICK_MS..=MAX_TICK_MS` for config writes.
+    pub const fn validate_write_tick_ms(tick_ms: u64) -> Result<u64, &'static str> {
+        if tick_ms < Self::MIN_TICK_MS {
+            return Err("sampling interval must be at least 50 ms");
+        }
+        if tick_ms > Self::MAX_TICK_MS {
+            return Err("sampling interval must be at most 60000 ms");
+        }
+        Ok(tick_ms)
+    }
+
+    /// # Errors
+    /// Rejects history capacities outside `1..=MAX_HISTORY_FRAMES` for config writes.
+    pub const fn validate_write_history_frames(
+        history_frames: usize,
+    ) -> Result<NonZeroUsize, &'static str> {
+        let Some(non_zero) = NonZeroUsize::new(history_frames) else {
+            return Err("history capacity must be at least one frame");
+        };
+        if non_zero.get() > Self::MAX_HISTORY_FRAMES {
+            return Err("history capacity must be at most 7200 frames");
+        }
+        Ok(non_zero)
+    }
+
+    /// Constructs settings for new local or remote configuration writes, enforcing both
+    /// lower bounds and practical upper write ceilings (`MAX_TICK_MS`, `MAX_HISTORY_FRAMES`).
+    ///
+    /// # Errors
+    /// Rejects intervals outside `MIN_TICK_MS..=MAX_TICK_MS`, capacities outside
+    /// `1..=MAX_HISTORY_FRAMES`, or an estimated retention overflow.
+    pub fn new_validated(tick_ms: u64, history_frames: usize) -> Result<Self, &'static str> {
+        let tick_ms = Self::validate_write_tick_ms(tick_ms)?;
+        let history_frames = Self::validate_write_history_frames(history_frames)?;
+        Self::new(tick_ms, history_frames.get())
+    }
+
+    /// Validates an existing [`DaemonSettings`] value against the write ceilings.
+    ///
+    /// # Errors
+    /// Rejects intervals above `MAX_TICK_MS` or capacities above `MAX_HISTORY_FRAMES`.
+    pub fn validate_write(self) -> Result<Self, &'static str> {
+        Self::new_validated(self.tick_ms, self.history_frames.get())
+    }
+
+    /// Parses or constructs daemon settings without rejecting previously valid legacy
+    /// capacities or intervals so existing `daemon.json` files and older remote peers can
+    /// always be inspected, reset, or recovered.
+    ///
+    /// # Errors
+    /// Rejects faster sampling than the daemon supports, empty history, or an
     /// estimated retention interval that cannot be expressed in milliseconds.
     pub fn new(tick_ms: u64, history_frames: usize) -> Result<Self, &'static str> {
         if tick_ms < Self::MIN_TICK_MS {

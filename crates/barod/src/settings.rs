@@ -34,8 +34,12 @@ fn check_current(path: &Path, expected: DaemonSettings) -> io::Result<fs::File> 
 }
 
 /// # Errors
-/// Returns a conflict if another editor changed the file, or an I/O error.
+/// Returns an `InvalidInput` error if `updated` exceeds write limits, a conflict if another
+/// editor changed the file, or an I/O error.
 pub fn save(path: &Path, expected: DaemonSettings, updated: DaemonSettings) -> io::Result<()> {
+    updated
+        .validate_write()
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let _lock = check_current(path, expected)?;
     save_config(path, &updated)
 }

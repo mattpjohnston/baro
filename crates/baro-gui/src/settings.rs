@@ -505,10 +505,10 @@ impl SettingsEditor {
         self.confirm = None;
     }
 
-    /// Validated draft, or the first validation message.
+    /// Validated draft against canonical write bounds, or the first validation message.
     ///
     /// # Errors
-    /// Rejects empty, non-numeric or out-of-range values.
+    /// Rejects empty, non-numeric, or out-of-range values (`< 50 ms`, `> 60_000 ms`, `< 1`, or `> 7_200` frames).
     pub fn draft(&self) -> Result<DaemonSettings, String> {
         let tick = self
             .interval_draft
@@ -518,12 +518,18 @@ impl SettingsEditor {
             .history_draft
             .parse::<usize>()
             .map_err(|_| String::from("enter a history capacity in frames"))?;
-        DaemonSettings::new(tick, frames).map_err(String::from)
+        DaemonSettings::new_validated(tick, frames).map_err(String::from)
     }
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.saved.is_none_or(|saved| self.draft() != Ok(saved))
+        let raw_parsed = self
+            .interval_draft
+            .parse::<u64>()
+            .ok()
+            .zip(self.history_draft.parse::<usize>().ok())
+            .and_then(|(tick, frames)| DaemonSettings::new(tick, frames).ok());
+        self.saved.is_none_or(|saved| raw_parsed != Some(saved))
     }
 
     /// True when the running daemon differs from the saved file.
@@ -993,5 +999,70 @@ impl SettingsEditor {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_enforces_write_ceilings_while_legacy_saved_loads_and_resets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut editor = SettingsEditor::default();
+        assert!(editor.open_for_target(false, false, String::from("local"), None, None));
+        let initial = DaemonSettings::default();
+        editor.apply_loaded(Ok(SettingsReadout {
+            saved: initial,
+            active: Ok(initial),
+        }));
+
+        // Reject values above write ceilings before submission.
+        editor.interval_draft = String::from("60001");
+        editor.history_draft = String::from("900");
+        assert!(editor.draft().is_err());
+        assert!(editor.begin_save().is_none());
+        assert!(matches!(editor.notice, Some(SettingsNotice::Error(_))));
+
+        editor.interval_draft = String::from("1000");
+        editor.history_draft = String::from("7201");
+        assert!(editor.draft().is_err());
+        assert!(editor.begin_save().is_none());
+        assert!(matches!(editor.notice, Some(SettingsNotice::Error(_))));
+
+        // Boundary ceiling values are accepted.
+        editor.interval_draft = String::from("60000");
+        editor.history_draft = String::from("7200");
+        assert_eq!(
+            editor.draft(),
+            Ok(DaemonSettings::new_validated(60_000, 7_200)?)
+        );
+
+        // Previously valid legacy daemon.json values still load cleanly, reject re-saving as-is,
+        // and recover cleanly through Reset -> Save.
+        let legacy = DaemonSettings::new(120_000, 100_000)?;
+        let mut legacy_editor = SettingsEditor::default();
+        assert!(legacy_editor.open_for_target(false, false, String::from("local"), None, None));
+        legacy_editor.apply_loaded(Ok(SettingsReadout {
+            saved: legacy,
+            active: Ok(legacy),
+        }));
+        assert_eq!(legacy_editor.saved, Some(legacy));
+        assert!(!legacy_editor.is_dirty());
+        assert!(legacy_editor.draft().is_err());
+        assert!(legacy_editor.begin_save().is_none());
+        assert!(matches!(
+            legacy_editor.notice,
+            Some(SettingsNotice::Error(_))
+        ));
+
+        legacy_editor.reset_to_defaults();
+        assert!(legacy_editor.is_dirty());
+        assert_eq!(legacy_editor.draft(), Ok(DaemonSettings::default()));
+        assert_eq!(
+            legacy_editor.begin_save(),
+            Some((legacy, DaemonSettings::default()))
+        );
+        Ok(())
     }
 }

@@ -29,7 +29,7 @@ use baro_core::markers::MarkerKind;
 use baro_core::pairing::AccessScope;
 use baro_core::preferences::ClientPreferences;
 use baro_core::presentation::{network_rate, power_label};
-use baro_core::profiles::LensBook;
+use baro_core::profiles::{LensBook, Profile};
 use baro_core::report::load_incident_report_file;
 use baro_core::settings::DaemonSettings;
 use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
@@ -123,26 +123,6 @@ fn demo_history(scenario: CliScenario) -> (SimCollector, Vec<SystemSnapshot>) {
     (sim, history)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-enum CliLens {
-    #[default]
-    Auto,
-    Agents,
-    Ml,
-    Gaming,
-}
-
-impl From<CliLens> for Lens {
-    fn from(val: CliLens) -> Self {
-        match val {
-            CliLens::Auto => Self::Auto,
-            CliLens::Agents => Self::Agents,
-            CliLens::Ml => Self::MlCompute,
-            CliLens::Gaming => Self::Gaming,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliMarkerKind {
     Start,
@@ -198,7 +178,7 @@ struct Cli {
     host: Option<String>,
 
     /// Additional peer host to include (`label=uri1,uri2`, plain URI, or configured label).
-    #[arg(long = "peer")]
+    #[arg(long = "peer", conflicts_with = "once")]
     peers: Vec<String>,
 
     /// Disable automatic startup of the local `barod` daemon.
@@ -242,7 +222,7 @@ struct Cli {
     markers_file: Option<PathBuf>,
 
     /// Open a saved redacted incident report offline in the TUI without connecting to a host.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "once")]
     open_report: Option<PathBuf>,
 }
 
@@ -319,9 +299,9 @@ enum ReportAction {
         /// Optional explicitly pinned baseline timestamp in milliseconds.
         #[arg(long)]
         baseline_ms: Option<u64>,
-        /// Telemetry lens used for health and workload evaluation.
-        #[arg(long, value_enum, default_value_t = CliLens::Auto)]
-        lens: CliLens,
+        /// Telemetry lens name (`Default`, `Auto`, a saved lens from `baro lenses list`, or legacy `agents`/`ml`/`gaming`).
+        #[arg(long, default_value = "Default")]
+        lens: String,
         /// Optional privacy-safe host alias (defaults to `host-1`).
         #[arg(long)]
         alias: Option<String>,
@@ -562,10 +542,10 @@ enum ServerConfigAction {
         /// Target paired host label or `pair://` endpoint URI.
         #[arg(long)]
         host: Option<String>,
-        /// Sampling interval in milliseconds (minimum 50).
+        /// Sampling interval in milliseconds (50..=60000).
         #[arg(long)]
         tick_ms: Option<u64>,
-        /// Number of history frames buffered in memory (minimum 1).
+        /// Number of history frames buffered in memory (1..=7200).
         #[arg(long)]
         history_frames: Option<usize>,
         /// Print structured JSON output to stdout.
@@ -623,11 +603,125 @@ fn main() -> ExitCode {
     }
 }
 
+fn ensure_interactive_tty(for_offline_report: bool) {
+    if !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
+    {
+        let message = if for_offline_report {
+            "interactive report viewing needs a terminal on stdin and stdout with cursor support. Use `baro report inspect <path>` for noninteractive inspection."
+        } else {
+            "interactive mode needs a terminal on stdin and stdout with cursor support. Use `baro --once` or `baro --once --json` for noninteractive output."
+        };
+        Cli::command()
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit();
+    }
+}
+
+fn load_host_registry_sanitized(path: &Path) -> Result<HostRegistry, String> {
+    load_host_registry(path).map_err(|_| {
+        String::from(
+            "Cannot load host registry (`hosts.json`). Repair this file or move it aside to use defaults.",
+        )
+    })
+}
+
+fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => {
+            if err.kind() == clap::error::ErrorKind::ArgumentConflict {
+                let rendered = err.to_string();
+                if rendered.contains("--open-report") && rendered.contains("--once") {
+                    Cli::command()
+                        .error(
+                            clap::error::ErrorKind::ArgumentConflict,
+                            "cannot combine `--open-report` with `--once`. Use `baro report inspect <path>` for noninteractive inspection.",
+                        )
+                        .exit();
+                }
+                if rendered.contains("--peer") && rendered.contains("--once") {
+                    Cli::command()
+                        .error(
+                            clap::error::ErrorKind::ArgumentConflict,
+                            "cannot combine `--peer` with `--once`. Use `--host <target> --once` to inspect a single host.",
+                        )
+                        .exit();
+                }
+            }
+            err.exit();
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches)?;
+    let cli_theme_override = cli.theme_file.is_some()
+        || matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
+    Ok((cli, cli_theme_override))
+}
+
+const URI_SCHEME_PREFIXES: &[&str] =
+    &["unix:", "tcp:", "ssh:", "pair:", "http:", "https:", "file:"];
+
+pub(crate) fn is_uri_like_target(value: &str) -> bool {
+    if value.contains("://") || value.contains(['/', '\\', '@']) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    URI_SCHEME_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+pub(crate) fn resolve_host_endpoints_from_registry(
+    target: &str,
+    registry: &HostRegistry,
+    usage_context: &str,
+) -> Result<(Option<String>, Vec<Endpoint>), Box<dyn std::error::Error>> {
+    let safe_label = (!is_uri_like_target(target))
+        .then(|| {
+            registry
+                .get(target)
+                .map(|entry| entry.label.as_str())
+                .filter(|label| !is_uri_like_target(label))
+                .map(str::to_owned)
+        })
+        .flatten();
+    let (_, endpoints) = resolve_target_endpoints(target, registry).map_err(|_| {
+        if is_uri_like_target(target) {
+            format!(
+                "Invalid endpoint URI for `{usage_context}`. Use `unix://`, `tcp://`, `pair://`, or `ssh://`."
+            )
+        } else {
+            format!("unknown host `{target}` (add via `baro hosts add` or pass a URI)")
+        }
+    })?;
+    Ok((safe_label, endpoints))
+}
+
+pub(crate) fn resolve_cli_host_endpoints(
+    target: &str,
+    usage_context: &str,
+) -> Result<(Option<String>, Vec<Endpoint>), Box<dyn std::error::Error>> {
+    let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
+    resolve_host_endpoints_from_registry(target, &registry, usage_context)
+}
+
+fn run_host_once(target: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (safe_label, endpoints) = resolve_cli_host_endpoints(target, "--host")?;
+    let snap = fetch_latest_snapshot(&endpoints).map_err(|_| match safe_label.as_deref() {
+        Some(label) => format!(
+            "Cannot read snapshot for host {label}. Check connectivity and daemon version with 'baro hosts check'."
+        ),
+        None => String::from(
+            "Cannot read snapshot from requested endpoint. Check connectivity and daemon version with 'baro hosts check'.",
+        ),
+    })?;
+    emit_once(&snap, json)?;
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let matches = Cli::command()
-        .try_get_matches()
-        .unwrap_or_else(|err| err.exit());
-    let mut cli = Cli::from_arg_matches(&matches)?;
+    let (mut cli, cli_theme_override) = parse_cli()?;
 
     if let Some(cmd) = cli.command.take() {
         reject_misplaced_top_level_flags(&cli)?;
@@ -649,16 +743,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--demo-scenario requires --demo".into());
     }
 
-    if !cli.once
-        && (!io::stdin().is_terminal()
-            || !io::stdout().is_terminal()
-            || std::env::var_os("TERM").is_some_and(|term| term == "dumb"))
-    {
-        Cli::command().error(clap::error::ErrorKind::InvalidValue,
-            "interactive mode needs a terminal on stdin and stdout with cursor support. Use `baro --once` or `baro --once --json` for noninteractive output.").exit();
+    if !cli.once || cli.open_report.is_some() {
+        ensure_interactive_tty(cli.open_report.is_some());
     }
-    let cli_theme_override = cli.theme_file.is_some()
-        || matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
     let initial_client_prefs = if cli.once {
         Ok(ClientPreferences::default())
     } else {
@@ -680,11 +767,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(target) = &cli.host
         && cli.once
     {
-        let registry = load_host_registry(&default_hosts_registry_path())?;
-        let (_, endpoints) = resolve_target_endpoints(target, &registry)?;
-        let snap = fetch_latest_snapshot(&endpoints)?;
-        emit_once(&snap, cli.json)?;
-        return Ok(());
+        return run_host_once(target, cli.json);
     }
 
     if cli.demo {
@@ -832,7 +915,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
     let mut out = io::stdout().lock();
     let response = match action {
         HostsAction::List { json } => {
-            let registry = load_host_registry(&reg_path)?;
+            let registry = load_host_registry_sanitized(&reg_path)?;
             if *json {
                 let entries: Vec<_> = registry.list().iter().map(host_entry_json).collect();
                 serde_json::json!({"hosts": entries})
@@ -897,7 +980,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
         HostsAction::Check { target, json } => {
             return check_hosts(
                 target.as_deref(),
-                &load_host_registry(&reg_path)?,
+                &load_host_registry_sanitized(&reg_path)?,
                 *json,
                 &mut out,
             );
@@ -920,7 +1003,12 @@ fn check_hosts(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single;
     let entries = if let Some(raw) = target {
-        let (label, endpoints) = resolve_target_endpoints(raw, registry)?;
+        let (safe_label, endpoints) =
+            resolve_host_endpoints_from_registry(raw, registry, "baro hosts check")?;
+        let label = match safe_label {
+            Some(saved) => HostId::new(saved)?,
+            None => HostId::new("endpoint")?,
+        };
         single = [HostEntry {
             label,
             endpoints,
@@ -933,7 +1021,11 @@ fn check_hosts(
     let mut failed = 0;
     let mut results = Vec::new();
     for entry in entries {
-        let label = entry.label.as_str();
+        let label = if is_uri_like_target(entry.label.as_str()) {
+            "endpoint"
+        } else {
+            entry.label.as_str()
+        };
         match probe_endpoints(&entry.endpoints) {
             Ok(p) if json => results.push(serde_json::json!({
                 "ok":true, "label":label, "host_id":p.host_id, "transport":p.transport,
@@ -998,55 +1090,13 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             tcp,
             host,
             json,
-        } => {
-            if let Some(target_spec) = host {
-                let target = resolve_cli_remote_target(target_spec)?;
-                let client = PairHelperClient::from_env();
-                let inspected = inspect_remote(&client, &target)
-                    .map_err(|err| cli_runtime_err(err.to_string()))?;
-                return emit_remote_config_report(&mut out, &target, &inspected, *json);
-            }
-            let endpoint = if let Some(raw_tcp) = tcp {
-                let normalized = if raw_tcp.contains("://") {
-                    raw_tcp.clone()
-                } else {
-                    format!("tcp://{raw_tcp}")
-                };
-                Endpoint::parse(&normalized)?
-            } else if let Some(sock) = socket {
-                Endpoint::Unix(sock.clone())
-            } else if cfg!(unix) {
-                Endpoint::Unix(default_socket_path())
-            } else {
-                Endpoint::parse(&format!("tcp://{}", default_tcp_addr()))?
-            };
-            let probe = probe_endpoints(&[endpoint])?;
-            if *json {
-                let payload = serde_json::json!({
-                    "target": "local",
-                    "host_id": probe.host_id.as_str(),
-                    "transport": probe.transport,
-                    "rtt_ms": probe.rtt_ms,
-                    "tick_ms": probe.tick_ms,
-                    "history_len": probe.history_len,
-                    "history_capacity": probe.history_capacity,
-                    "daemon_running": true,
-                });
-                serde_json::to_writer_pretty(&mut out, &payload)?;
-                writeln!(out)?;
-            } else {
-                writeln!(
-                    out,
-                    "barod running: host={} transport={} rtt={}ms history={}/{}",
-                    probe.host_id.as_str(),
-                    probe.transport,
-                    probe.rtt_ms,
-                    probe.history_len,
-                    probe.history_capacity
-                )?;
-            }
-            Ok(())
-        }
+        } => handle_server_status_cmd(
+            socket.as_deref(),
+            tcp.as_deref(),
+            host.as_deref(),
+            *json,
+            &mut out,
+        ),
         ServerAction::Stop { socket } => {
             let sock = socket.clone().unwrap_or_else(default_socket_path);
             let pid = stop_local_daemon(&sock)
@@ -1061,6 +1111,72 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             json,
         } => handle_server_restart_cmd(host.as_deref(), *confirm_restart, *json, &mut out),
     }
+}
+
+fn handle_server_status_cmd(
+    socket: Option<&Path>,
+    tcp: Option<&str>,
+    host: Option<&str>,
+    json: bool,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(target_spec) = host {
+        let target = resolve_cli_remote_target(target_spec)?;
+        let client = PairHelperClient::from_env();
+        let inspected =
+            inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
+        return emit_remote_config_report(out, &target, &inspected, json);
+    }
+    let is_tcp_target = tcp.is_some();
+    let endpoint = if let Some(raw_tcp) = tcp {
+        let normalized = if raw_tcp.contains("://") {
+            raw_tcp.to_owned()
+        } else {
+            format!("tcp://{raw_tcp}")
+        };
+        Endpoint::parse(&normalized)
+            .map_err(|_| cli_usage_err("invalid `--tcp` endpoint address"))?
+    } else if let Some(sock) = socket {
+        Endpoint::Unix(sock.to_path_buf())
+    } else if cfg!(unix) {
+        Endpoint::Unix(default_socket_path())
+    } else {
+        Endpoint::parse(&format!("tcp://{}", default_tcp_addr()))?
+    };
+    let probe = probe_endpoints(&[endpoint]).map_err(|_| {
+        if is_tcp_target {
+            cli_runtime_err(
+                "Cannot reach requested TCP barod endpoint. Check connectivity and daemon status.",
+            )
+        } else {
+            cli_runtime_err("Cannot reach local barod daemon. Start it with `baro server start`.")
+        }
+    })?;
+    if json {
+        let payload = serde_json::json!({
+            "target": "local",
+            "host_id": probe.host_id.as_str(),
+            "transport": probe.transport,
+            "rtt_ms": probe.rtt_ms,
+            "tick_ms": probe.tick_ms,
+            "history_len": probe.history_len,
+            "history_capacity": probe.history_capacity,
+            "daemon_running": true,
+        });
+        serde_json::to_writer_pretty(&mut *out, &payload)?;
+        writeln!(out)?;
+    } else {
+        writeln!(
+            out,
+            "barod running: host={} transport={} rtt={}ms history={}/{}",
+            probe.host_id.as_str(),
+            probe.transport,
+            probe.rtt_ms,
+            probe.history_len,
+            probe.history_capacity
+        )?;
+    }
+    Ok(())
 }
 
 fn resolve_cli_remote_target(spec: &str) -> Result<RemoteTarget, Box<dyn std::error::Error>> {
@@ -1263,10 +1379,29 @@ fn emit_server_config_report(
     Ok(())
 }
 
-fn handle_server_config_cmd(
+fn validate_cli_server_config_updates(
+    tick_ms: Option<u64>,
+    history_frames: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(ms) = tick_ms {
+        let _ = DaemonSettings::validate_write_tick_ms(ms)
+            .map_err(|err| cli_usage_err(err.to_string()))?;
+    }
+    if let Some(frames) = history_frames {
+        let _ = DaemonSettings::validate_write_history_frames(frames)
+            .map_err(|err| cli_usage_err(err.to_string()))?;
+    }
+    if let (Some(ms), Some(frames)) = (tick_ms, history_frames) {
+        let _ = DaemonSettings::new_validated(ms, frames)
+            .map_err(|err| cli_usage_err(err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn handle_remote_server_config_cmd(
     action: &ServerConfigAction,
     out: &mut io::StdoutLock<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     match action {
         ServerConfigAction::Show {
             host: Some(target_spec),
@@ -1276,7 +1411,8 @@ fn handle_server_config_cmd(
             let client = PairHelperClient::from_env();
             let inspected =
                 inspect_remote(&client, &target).map_err(|err| cli_runtime_err(err.to_string()))?;
-            return emit_remote_config_report(out, &target, &inspected, *json);
+            emit_remote_config_report(out, &target, &inspected, *json)?;
+            Ok(true)
         }
         ServerConfigAction::Set {
             host: Some(target_spec),
@@ -1296,19 +1432,20 @@ fn handle_server_config_cmd(
                     ));
                 }
             };
-            let updated = DaemonSettings::new(
+            let updated = DaemonSettings::new_validated(
                 tick_ms.unwrap_or(state.saved.tick_ms()),
                 history_frames.unwrap_or(state.saved.history_frames()),
             )
             .map_err(|err| cli_usage_err(err.to_string()))?;
             let saved_state = save_remote(&client, &target, &state.host_id, state.saved, updated)
                 .map_err(|err| cli_runtime_err(err.to_string()))?;
-            return emit_remote_config_report(
+            emit_remote_config_report(
                 out,
                 &target,
                 &RemoteConfigInspect::Authorized(saved_state),
                 *json,
-            );
+            )?;
+            Ok(true)
         }
         ServerConfigAction::Reset {
             host: Some(target_spec),
@@ -1328,14 +1465,32 @@ fn handle_server_config_cmd(
             };
             let saved_state = reset_remote(&client, &target, &state.host_id, state.saved)
                 .map_err(|err| cli_runtime_err(err.to_string()))?;
-            return emit_remote_config_report(
+            emit_remote_config_report(
                 out,
                 &target,
                 &RemoteConfigInspect::Authorized(saved_state),
                 *json,
-            );
+            )?;
+            Ok(true)
         }
-        _ => {}
+        _ => Ok(false),
+    }
+}
+
+fn handle_server_config_cmd(
+    action: &ServerConfigAction,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let ServerConfigAction::Set {
+        tick_ms,
+        history_frames,
+        ..
+    } = action
+    {
+        validate_cli_server_config_updates(*tick_ms, *history_frames)?;
+    }
+    if handle_remote_server_config_cmd(action, out)? {
+        return Ok(());
     }
 
     let path = daemon_settings::default_path();
@@ -1351,7 +1506,7 @@ fn handle_server_config_cmd(
             json,
             ..
         } => {
-            let updated = DaemonSettings::new(
+            let updated = DaemonSettings::new_validated(
                 tick_ms.unwrap_or(expected.tick_ms()),
                 history_frames.unwrap_or(expected.history_frames()),
             )
@@ -1512,7 +1667,7 @@ fn run_live_multi(
     initial_client_prefs: Result<ClientPreferences, String>,
     cli_theme_override: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = load_host_registry(&default_hosts_registry_path())?;
+    let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
     let plan = build_live_peer_plan(
         cli.host.as_deref(),
         &cli.peers,
@@ -1572,6 +1727,67 @@ fn reject_misplaced_top_level_flags(cli: &Cli) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+fn profile_uses_custom_thresholds(profile: &Profile) -> bool {
+    let preset = Profile::preset(profile.base);
+    profile.memory_warning != preset.memory_warning
+        || profile.cpu_psi_warning != preset.cpu_psi_warning
+}
+
+fn resolve_report_lens(raw: &str) -> Result<(Lens, bool), Box<dyn std::error::Error>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(cli_usage_err(
+            "lens name cannot be empty (use `Default`, `Auto`, or a saved lens from `baro lenses list`)",
+        ));
+    }
+    let key = trimmed.to_lowercase();
+    if key == "default" {
+        return Ok((Lens::General, false));
+    }
+    let book = load_lenses()?;
+    if key == "auto" {
+        let custom = if book.config().hide_auto {
+            let mut unhidden = book.config().clone();
+            unhidden.hide_auto = false;
+            LensBook::try_from(unhidden).is_ok_and(|effective| effective.uses_custom_thresholds(1))
+        } else {
+            book.uses_custom_thresholds(1)
+        };
+        return Ok((Lens::Auto, custom));
+    }
+    if let Some(profile) = book
+        .config()
+        .profiles
+        .iter()
+        .find(|p| p.name.to_lowercase() == key)
+    {
+        let custom = book
+            .visible()
+            .position(|name| name.to_lowercase() == key)
+            .map_or_else(
+                || profile_uses_custom_thresholds(profile),
+                |idx| book.uses_custom_thresholds(idx),
+            );
+        return Ok((profile.base, custom));
+    }
+    let builtin = match key.as_str() {
+        "general" => Some(Lens::General),
+        "agents" | "development" => Some(Lens::Agents),
+        "ml" | "ml-compute" | "compute" => Some(Lens::MlCompute),
+        "gaming" => Some(Lens::Gaming),
+        "server" => Some(Lens::Server),
+        _ => None,
+    };
+    builtin.map_or_else(
+        || {
+            Err(cli_usage_err(format!(
+                "unknown lens `{trimmed}` (use `Default`, `Auto`, or a saved lens from `baro lenses list`)"
+            )))
+        },
+        |lens| Ok((lens, false)),
+    )
+}
+
 fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     match action {
@@ -1594,6 +1810,7 @@ fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Er
             if !*demo && (demo_scenario.is_some() || frames.is_some()) {
                 return Err("--demo-scenario and --frames require --demo".into());
             }
+            let (resolved_lens, custom_thresholds_active) = resolve_report_lens(lens)?;
             let args = ReportExportArgs {
                 demo: *demo,
                 demo_scenario: demo_scenario.unwrap_or(CliScenario::Ml).into(),
@@ -1604,7 +1821,8 @@ fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Er
                 to_ms: *to_ms,
                 at_ms: *at_ms,
                 baseline_ms: *baseline_ms,
-                lens: (*lens).into(),
+                lens: resolved_lens,
+                custom_thresholds_active,
                 alias: alias.clone(),
                 markers: markers.clone(),
                 output: output.clone(),
@@ -1646,6 +1864,7 @@ fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Er
 }
 
 fn run_tui_offline_report(mut state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_interactive_tty(true);
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;

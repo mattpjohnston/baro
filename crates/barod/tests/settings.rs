@@ -134,3 +134,53 @@ fn daemon_launch_flags_override_one_setting_for_one_run() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[test]
+fn local_settings_save_enforces_write_ceilings_and_recovers_legacy_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root =
+        Sandbox(std::env::temp_dir().join(format!("baro-settings-bounds-{}", std::process::id())));
+    let path = root.0.join("daemon.json");
+    let baseline = DaemonSettings::new_validated(500, 300)?;
+    save(&path, DaemonSettings::default(), baseline)?;
+    let baseline_bytes = fs::read(&path)?;
+
+    for oversized in [
+        DaemonSettings::new(DaemonSettings::MAX_TICK_MS + 1, 300)?,
+        DaemonSettings::new(500, DaemonSettings::MAX_HISTORY_FRAMES + 1)?,
+        DaemonSettings::new(120_000, 100_000)?,
+    ] {
+        let err = save(&path, baseline, oversized)
+            .err()
+            .ok_or("oversized save must fail")?;
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path)?, baseline_bytes);
+    }
+
+    // Legacy daemon.json files remain readable and recoverable back to valid bounds or defaults,
+    // while saving back oversized values is rejected at the persistence boundary.
+    let legacy_raw = r#"{"tick_ms":120000,"history_frames":100000}"#;
+    fs::write(&path, legacy_raw)?;
+    let legacy = load(&path)?;
+    assert_eq!(
+        (legacy.tick_ms(), legacy.history_frames()),
+        (120_000, 100_000)
+    );
+
+    let still_oversized = DaemonSettings::new(1_000, 100_000)?;
+    let err = save(&path, legacy, still_oversized)
+        .err()
+        .ok_or("saving oversized merged legacy settings must fail")?;
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read_to_string(&path)?, legacy_raw);
+
+    let recovered = DaemonSettings::new_validated(1_000, 900)?;
+    save(&path, legacy, recovered)?;
+    assert_eq!(load(&path)?, recovered);
+
+    fs::write(&path, legacy_raw)?;
+    let legacy = load(&path)?;
+    save(&path, legacy, DaemonSettings::default())?;
+    assert_eq!(load(&path)?, DaemonSettings::default());
+    Ok(())
+}

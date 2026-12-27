@@ -494,7 +494,7 @@ impl DaemonSettingsEditor {
         self.apply_event(response.event);
     }
 
-    /// Validates both text drafts against [`DaemonSettings::new`].
+    /// Validates both text drafts against [`DaemonSettings::new_validated`].
     #[must_use]
     pub fn validate(&self) -> DraftValidation {
         validate_draft(&self.tick_draft, &self.frames_draft)
@@ -506,7 +506,14 @@ impl DaemonSettingsEditor {
         let Some(saved) = self.saved else {
             return true;
         };
-        self.validate().parsed != Some(saved)
+        let raw_parsed = self
+            .tick_draft
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .zip(self.frames_draft.trim().parse::<usize>().ok())
+            .and_then(|(tick, frames)| DaemonSettings::new(tick, frames).ok());
+        raw_parsed != Some(saved)
     }
 
     /// Whether the running local daemon has different values than the saved settings.
@@ -1266,7 +1273,7 @@ impl DaemonSettingsEditor {
     }
 }
 
-/// Validates draft strings using the canonical [`DaemonSettings::new`] rules.
+/// Validates draft strings against canonical write bounds ([`DaemonSettings::new_validated`]).
 #[must_use]
 pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
     let tick_trimmed = tick_raw.trim();
@@ -1277,11 +1284,12 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
         tick_error = Some("Enter a sampling interval (at least 50 ms)");
         None
     } else if let Ok(v) = tick_trimmed.parse::<u64>() {
-        if v < DaemonSettings::MIN_TICK_MS {
-            tick_error = Some("sampling interval must be at least 50 ms");
-            None
-        } else {
-            Some(v)
+        match DaemonSettings::validate_write_tick_ms(v) {
+            Ok(valid) => Some(valid),
+            Err(err) => {
+                tick_error = Some(err);
+                None
+            }
         }
     } else {
         tick_error = Some("Sampling interval must be a whole number in ms");
@@ -1293,11 +1301,12 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
         frames_error = Some("Enter a history capacity (at least 1 frame)");
         None
     } else if let Ok(v) = frames_trimmed.parse::<usize>() {
-        if v == 0 {
-            frames_error = Some("history capacity must be at least one frame");
-            None
-        } else {
-            Some(v)
+        match DaemonSettings::validate_write_history_frames(v) {
+            Ok(valid) => Some(valid.get()),
+            Err(err) => {
+                frames_error = Some(err);
+                None
+            }
         }
     } else {
         frames_error = Some("History capacity must be a whole number of frames");
@@ -1305,7 +1314,7 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
     };
 
     let parsed = match (tick_val, frames_val) {
-        (Some(t), Some(f)) => match DaemonSettings::new(t, f) {
+        (Some(t), Some(f)) => match DaemonSettings::new_validated(t, f) {
             Ok(settings) => Some(settings),
             Err(err) => {
                 frames_error = Some(err);
@@ -1319,5 +1328,65 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
         tick_error,
         frames_error,
         parsed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+
+    #[test]
+    fn validate_draft_enforces_write_ceilings_and_legacy_modal_resets_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let too_slow = validate_draft("60001", "900");
+        assert!(too_slow.tick_error.is_some());
+        assert!(too_slow.frames_error.is_none());
+        assert!(too_slow.parsed.is_none());
+
+        let too_large = validate_draft("1000", "7201");
+        assert!(too_large.tick_error.is_none());
+        assert!(too_large.frames_error.is_some());
+        assert!(too_large.parsed.is_none());
+
+        let at_max = validate_draft("60000", "7200");
+        assert!(at_max.tick_error.is_none());
+        assert!(at_max.frames_error.is_none());
+        assert_eq!(
+            at_max.parsed,
+            Some(DaemonSettings::new_validated(60_000, 7_200)?)
+        );
+
+        let legacy = DaemonSettings::new(120_000, 100_000)?;
+        let mut modal = DaemonSettingsEditor::default();
+        modal.open_for_target(SettingsTarget::Local);
+        let _ = modal.take_command();
+        modal.apply_event(SettingsEvent::Refreshed {
+            saved: Ok(legacy),
+            active: ActiveDaemonState::Running(legacy),
+            overwrite_draft: true,
+        });
+        assert_eq!(modal.saved, Some(legacy));
+        assert!(!modal.is_dirty());
+        assert!(modal.validate().parsed.is_none());
+
+        // Attempting to save oversized legacy draft is rejected before queueing a write.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(modal.take_command().is_none());
+
+        // Loading defaults (`d`) and saving (`Enter`) queues recovery against legacy expected.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(modal.is_dirty());
+        assert_eq!(modal.validate().parsed, Some(DaemonSettings::default()));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            modal.take_command(),
+            Some(SettingsCommand::Save {
+                expected: legacy,
+                updated: DaemonSettings::default(),
+            })
+        );
+        Ok(())
     }
 }
