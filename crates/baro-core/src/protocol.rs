@@ -565,6 +565,13 @@ fn read_header_bounded<R: Read>(
         };
         match reader.read(slice) {
             Ok(0) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(if filled == 0 {
+                        ProtocolError::TimedOut
+                    } else {
+                        ProtocolError::Io(String::from("mid-frame header read timed out"))
+                    });
+                }
                 if filled == 0 {
                     return Ok(None);
                 }
@@ -624,7 +631,14 @@ fn read_exact_bounded<R: Read>(
             )));
         }
         match reader.read(buf) {
-            Ok(0) => return Err(ProtocolError::UnexpectedEof),
+            Ok(0) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame body read timed out",
+                    )));
+                }
+                return Err(ProtocolError::UnexpectedEof);
+            }
             Ok(n) => {
                 if deadline.is_none() {
                     *deadline = Some(Instant::now() + mid_frame_timeout);
@@ -886,5 +900,63 @@ mod tests {
         .expect_err("EINTR past deadline must fail");
         assert!(eintr_err.to_string().contains("timed out"), "{eintr_err}");
         assert!(t0.elapsed() < Duration::from_millis(180));
+    }
+
+    struct LateEofReader {
+        prefix: Vec<u8>,
+        pos: usize,
+        eof_delay: Duration,
+    }
+
+    impl Read for LateEofReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.prefix.len() {
+                let take = buf.len().min(self.prefix.len() - self.pos);
+                if let (Some(src), Some(dst)) = (
+                    self.prefix.get(self.pos..self.pos + take),
+                    buf.get_mut(..take),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                self.pos += take;
+                return Ok(take);
+            }
+            std::thread::sleep(self.eof_delay);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn read_frame_until_treats_late_eof_past_deadline_as_timeout() {
+        // 1. Late EOF at frame boundary (filled == 0) returns TimedOut, not Ok(None).
+        let mut boundary_eof = LateEofReader {
+            prefix: Vec::new(),
+            pos: 0,
+            eof_delay: Duration::from_millis(60),
+        };
+        let err = read_frame_until::<_, ServerMessage>(
+            &mut boundary_eof,
+            Instant::now() + Duration::from_millis(20),
+            None,
+        )
+        .expect_err("late boundary EOF past deadline must time out");
+        assert!(matches!(err, ProtocolError::TimedOut), "got {err:?}");
+
+        // 2. Late EOF mid-body returns timeout error, not UnexpectedEof.
+        let mut body_eof = LateEofReader {
+            prefix: 16_u32.to_be_bytes().to_vec(),
+            pos: 0,
+            eof_delay: Duration::from_millis(60),
+        };
+        let body_err = read_frame_until::<_, ServerMessage>(
+            &mut body_eof,
+            Instant::now() + Duration::from_millis(20),
+            None,
+        )
+        .expect_err("late body EOF past deadline must time out");
+        assert!(
+            body_err.to_string().contains("timed out"),
+            "expected timeout, got {body_err:?}"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -342,20 +342,53 @@ fn connect_pair(
     Ok((BarodStream::Pair(stream), label))
 }
 
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 8;
+static ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsLookupSlot {
+    counter: &'static AtomicUsize,
+}
+
+impl DnsLookupSlot {
+    fn try_acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        while cur < limit {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self { counter }),
+                Err(observed) => cur = observed,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DnsLookupSlot {
+    fn drop(&mut self) {
+        let _ = self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn resolve_tcp_addrs_with_deadline(
     host: &str,
     port: u16,
     deadline: Instant,
 ) -> io::Result<Vec<SocketAddr>> {
-    resolve_tcp_addrs_with_resolver(host, port, deadline, |target| {
-        target.to_socket_addrs().map(Iterator::collect)
-    })
+    resolve_tcp_addrs_with_limits(
+        host,
+        port,
+        deadline,
+        &ACTIVE_DNS_LOOKUPS,
+        MAX_CONCURRENT_DNS_LOOKUPS,
+        |target| target.to_socket_addrs().map(Iterator::collect),
+    )
 }
 
-fn resolve_tcp_addrs_with_resolver<F>(
+fn resolve_tcp_addrs_with_limits<F>(
     host: &str,
     port: u16,
     deadline: Instant,
+    slot_counter: &'static AtomicUsize,
+    slot_limit: usize,
     resolver: F,
 ) -> io::Result<Vec<SocketAddr>>
 where
@@ -377,11 +410,18 @@ where
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
+    let Some(slot) = DnsLookupSlot::try_acquire(slot_counter, slot_limit) else {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out resolving {host}:{port}: DNS lookup capacity reached"),
+        ));
+    };
     let target = format!("{host}:{port}");
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name(String::from("barod-dns-resolve"))
         .spawn(move || {
+            let _slot = slot;
             let _ = tx.send(resolver(target));
         })?;
     let rem_after_spawn = deadline.saturating_duration_since(Instant::now());
@@ -3734,8 +3774,6 @@ mod tests {
 
     #[test]
     fn fetch_latest_never_retries_pre_pong_eof_or_mid_frame_stall() {
-        use std::sync::atomic::AtomicUsize;
-
         // 1. Pre-Pong EOF (e.g. SSH auth failure) does NOT trigger a fallback reconnect.
         let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof");
         eof_listener.set_nonblocking(true).expect("nonblocking");
@@ -3750,7 +3788,8 @@ mod tests {
             {
                 let _ = eof_conns_srv.fetch_add(1, Ordering::AcqRel);
                 let _ = sock.shutdown(std::net::Shutdown::Write);
-                while !eof_done_srv.load(Ordering::Acquire) {
+                let hold_until = Instant::now() + Duration::from_secs(5);
+                while !eof_done_srv.load(Ordering::Acquire) && Instant::now() < hold_until {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -3803,7 +3842,8 @@ mod tests {
                     );
                     let _ = sock.write_all(&[0_u8, 1_u8]);
                     let _ = sock.flush();
-                    while !stop_stall_srv.load(Ordering::Acquire) {
+                    let hold_until = Instant::now() + Duration::from_secs(5);
+                    while !stop_stall_srv.load(Ordering::Acquire) && Instant::now() < hold_until {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
@@ -3867,7 +3907,8 @@ mod tests {
                 accept_tcp_with_stop(&slow_listener, &stop_slow_srv, Duration::from_secs(2))
             {
                 fallback_connected_srv.store(true, Ordering::Release);
-                while !stop_slow_srv.load(Ordering::Acquire) {
+                let hold_until = Instant::now() + Duration::from_secs(5);
+                while !stop_slow_srv.load(Ordering::Acquire) && Instant::now() < hold_until {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -3928,8 +3969,9 @@ mod tests {
                 // Send valid 4-byte length header (64 bytes) then trickle 1 byte every 25 ms.
                 if sock.write_all(&64_u32.to_be_bytes()).is_ok() {
                     let _ = sock.flush();
+                    let trickle_until = Instant::now() + Duration::from_secs(5);
                     for _ in 0..64 {
-                        if stop_srv.load(Ordering::Acquire) {
+                        if stop_srv.load(Ordering::Acquire) || Instant::now() >= trickle_until {
                             break;
                         }
                         thread::sleep(Duration::from_millis(25));
@@ -3962,8 +4004,7 @@ mod tests {
 
     #[test]
     fn resolve_tcp_addrs_enforces_deadline_and_skips_dns_for_ip_literals() {
-        use std::sync::atomic::AtomicUsize;
-
+        static TEST_DNS_SLOTS: AtomicUsize = AtomicUsize::new(0);
         let calls = Arc::new(AtomicUsize::new(0));
 
         // 1. Expired deadline aborts immediately without invoking DNS resolver.
@@ -3971,10 +4012,17 @@ mod tests {
             .checked_sub(Duration::from_millis(10))
             .unwrap_or_else(Instant::now);
         let calls_expired = Arc::clone(&calls);
-        let err = resolve_tcp_addrs_with_resolver("slow.invalid", 47621, expired, move |_| {
-            let _ = calls_expired.fetch_add(1, Ordering::AcqRel);
-            Ok(Vec::new())
-        })
+        let err = resolve_tcp_addrs_with_limits(
+            "slow.invalid",
+            47621,
+            expired,
+            &TEST_DNS_SLOTS,
+            4,
+            move |_| {
+                let _ = calls_expired.fetch_add(1, Ordering::AcqRel);
+                Ok(Vec::new())
+            },
+        )
         .expect_err("expired deadline must abort before DNS");
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert_eq!(calls.load(Ordering::Acquire), 0);
@@ -3983,11 +4031,12 @@ mod tests {
         let dl = Instant::now() + Duration::from_secs(1);
         for (host, expected_ip) in [("127.0.0.1", "127.0.0.1"), ("::1", "::1"), ("[::1]", "::1")] {
             let calls_ip = Arc::clone(&calls);
-            let addrs = resolve_tcp_addrs_with_resolver(host, 47621, dl, move |_| {
-                let _ = calls_ip.fetch_add(1, Ordering::AcqRel);
-                Ok(Vec::new())
-            })
-            .expect("IP literal resolves directly");
+            let addrs =
+                resolve_tcp_addrs_with_limits(host, 47621, dl, &TEST_DNS_SLOTS, 4, move |_| {
+                    let _ = calls_ip.fetch_add(1, Ordering::AcqRel);
+                    Ok(Vec::new())
+                })
+                .expect("IP literal resolves directly");
             let first = addrs.first().expect("resolved addr");
             assert_eq!(addrs.len(), 1);
             assert_eq!(first.ip().to_string(), expected_ip);
@@ -3998,13 +4047,109 @@ mod tests {
         // 3. Slow hostname resolution times out strictly at the remaining deadline.
         let t0 = Instant::now();
         let slow_dl = Instant::now() + Duration::from_millis(60);
-        let slow_err =
-            resolve_tcp_addrs_with_resolver("delayed.invalid", 47621, slow_dl, move |_| {
-                thread::sleep(Duration::from_millis(300));
+        let slow_err = resolve_tcp_addrs_with_limits(
+            "delayed.invalid",
+            47621,
+            slow_dl,
+            &TEST_DNS_SLOTS,
+            4,
+            move |_| {
+                thread::sleep(Duration::from_millis(200));
                 Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))])
-            })
-            .expect_err("slow DNS must time out at deadline");
+            },
+        )
+        .expect_err("slow DNS must time out at deadline");
         assert_eq!(slow_err.kind(), ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn resolve_tcp_addrs_caps_concurrent_resolver_threads_and_releases_slots() {
+        use std::sync::Condvar;
+
+        static CAP_SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Occupy both slots (limit = 2) with blocked lookups that time out on the caller side.
+        for _ in 0..2 {
+            let g = Arc::clone(&gate);
+            let err = resolve_tcp_addrs_with_limits(
+                "stalled.invalid",
+                47621,
+                Instant::now() + Duration::from_millis(25),
+                &CAP_SLOTS,
+                2,
+                move |_| {
+                    let (lock, cvar) = &*g;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let wait_until = Instant::now() + Duration::from_secs(5);
+                    while !*released && Instant::now() < wait_until {
+                        let rem = wait_until.saturating_duration_since(Instant::now());
+                        let (next, _) = cvar
+                            .wait_timeout(released, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        released = next;
+                    }
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))])
+                },
+            )
+            .expect_err("stalled lookup must time out");
+            assert_eq!(err.kind(), ErrorKind::TimedOut);
+        }
+        assert_eq!(CAP_SLOTS.load(Ordering::Acquire), 2);
+
+        // A 3rd lookup while cap is full fails immediately without spawning another thread.
+        let extra_calls = Arc::new(AtomicUsize::new(0));
+        let extra_calls_c = Arc::clone(&extra_calls);
+        let t_cap = Instant::now();
+        let cap_err = resolve_tcp_addrs_with_limits(
+            "overflow.invalid",
+            47621,
+            Instant::now() + Duration::from_secs(1),
+            &CAP_SLOTS,
+            2,
+            move |_| {
+                let _ = extra_calls_c.fetch_add(1, Ordering::AcqRel);
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))])
+            },
+        )
+        .expect_err("capped DNS pool must reject overflow immediately");
+        assert_eq!(cap_err.kind(), ErrorKind::TimedOut);
+        assert!(cap_err.to_string().contains("capacity"));
+        assert_eq!(extra_calls.load(Ordering::Acquire), 0);
+        assert!(t_cap.elapsed() < Duration::from_millis(100));
+
+        // Release parked resolver threads and verify slots drain back to 0 so new lookups succeed.
+        {
+            let (lock, cvar) = &*gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+        let drain_until = Instant::now() + Duration::from_secs(2);
+        while CAP_SLOTS.load(Ordering::Acquire) != 0 && Instant::now() < drain_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(CAP_SLOTS.load(Ordering::Acquire), 0);
+
+        let addrs = resolve_tcp_addrs_with_limits(
+            "recovered.invalid",
+            47621,
+            Instant::now() + Duration::from_secs(1),
+            &CAP_SLOTS,
+            2,
+            |_| Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))]),
+        )
+        .expect("lookup must succeed once slots release");
+        assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 1], 47621))]);
+        let drain_final = Instant::now() + Duration::from_secs(2);
+        while CAP_SLOTS.load(Ordering::Acquire) != 0 && Instant::now() < drain_final {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(CAP_SLOTS.load(Ordering::Acquire), 0);
     }
 }

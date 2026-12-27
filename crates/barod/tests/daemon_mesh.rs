@@ -1715,7 +1715,7 @@ fn fetch_latest_snapshot_falls_back_cleanly_for_legacy_daemons_closing_or_errori
 #[test]
 fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retrying() {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     for server_error in [
         "permission_denied: MonitoringReadOnly policy blocks access",
@@ -1727,13 +1727,31 @@ fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retry
         "internal collector failure",
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind denied peer");
+        listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
         let conn_count = Arc::new(AtomicUsize::new(0));
         let conn_count_srv = Arc::clone(&conn_count);
+        let client_done = Arc::new(AtomicBool::new(false));
+        let client_done_srv = Arc::clone(&client_done);
         let msg = String::from(server_error);
 
         let srv = std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
+            let accept_deadline = Instant::now() + Duration::from_secs(2);
+            let mut first_sock = None;
+            while Instant::now() < accept_deadline {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        first_sock = Some(sock);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(mut sock) = first_sock {
                 let _ = conn_count_srv.fetch_add(1, Ordering::AcqRel);
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
@@ -1754,6 +1772,24 @@ fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retry
                     );
                     let _ = write_frame(&mut sock, &ServerMessage::Error { message: msg });
                 }
+                drop(sock);
+            }
+            // Keep listener open for a bounded window to prove no fallback second connection arrives.
+            let min_observe_until = Instant::now() + Duration::from_millis(100);
+            let max_observe_until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < max_observe_until
+                && (!client_done_srv.load(Ordering::Acquire) || Instant::now() < min_observe_until)
+            {
+                match listener.accept() {
+                    Ok((_unexpected, _)) => {
+                        let _ = conn_count_srv.fetch_add(1, Ordering::AcqRel);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
         });
 
@@ -1762,6 +1798,8 @@ fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retry
             port: addr.port(),
         };
         let err = fetch_latest_snapshot(&[ep]).expect_err("auth/policy error must fail verbatim");
+        client_done.store(true, Ordering::Release);
+        srv.join().expect("server thread joined");
         assert!(
             err.to_string().contains(server_error),
             "expected verbatim error containing {server_error:?}, got {err}"
@@ -1771,7 +1809,6 @@ fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retry
             1,
             "must never retry RequestBackfill on {server_error:?}"
         );
-        srv.join().expect("server thread joined");
     }
 }
 
