@@ -559,7 +559,7 @@ fn zero_result_filter_recovery_hint_matches_active_esc_precedence() {
 }
 
 #[test]
-fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
+fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() -> TestResult {
     let mut state = demo_ml_state(120);
     state.handle_key(press(KeyCode::Char('c')));
     state.handle_key(press(KeyCode::Char('/')));
@@ -609,7 +609,7 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         let wl_hdr = lines
             .iter()
             .position(|l| l.contains("Workload"))
-            .unwrap_or(0);
+            .ok_or_else(|| format!("missing Workload header in:\n{tricky_screen}"))?;
         let workload_rows = lines
             .get(wl_hdr + 1..lines.len().saturating_sub(1))
             .unwrap_or(&[])
@@ -639,7 +639,7 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         let wl_hdr = lines
             .iter()
             .position(|l| l.contains("Workload"))
-            .unwrap_or(0);
+            .ok_or_else(|| format!("missing Workload header in:\n{long_screen}"))?;
         let workload_rows = lines
             .get(wl_hdr + 1..lines.len().saturating_sub(1))
             .unwrap_or(&[])
@@ -649,6 +649,7 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
             "50-char ASCII query lost closing quote or recovery hint in workload rows (with_comp={with_comp}):\n{long_screen}"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -730,101 +731,102 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 21] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
+    ("connection timed out", "connection timed out", &[]),
+    ("I/O error", "I/O error", &[]),
     (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
-        "unix endpoint",
-        "No such file or directory",
+        "unix endpoint: No such file or directory (os error 2)",
         &["nonexistent", "baro-audit-offline.sock"],
     ),
     (
         "unix:///tmp/my private dir/baro.sock: No such file or directory",
-        "unix endpoint",
-        "No such file or directory",
+        "unix endpoint: No such file or directory",
         &["my private dir", "baro.sock"],
     ),
     (
         "failed on \"unix:///tmp/my private/barod.sock\"",
-        "failed on \"unix endpoint\"",
         "unix endpoint",
         &["/tmp", "my private", "barod.sock"],
     ),
     (
         "failed on \"/tmp/my private/barod.sock\"",
-        "failed on \"local endpoint\"",
         "local endpoint",
         &["/tmp", "my private", "barod.sock"],
     ),
     (
+        "failed on (\"/tmp/barod.sock\"). Permission denied",
+        "local endpoint: Permission denied",
+        &["/tmp", "barod.sock"],
+    ),
+    (
         "failed on \"/tmp/barod.sock\". Permission denied",
-        "failed on \"local endpoint\".",
-        "Permission denied",
+        "local endpoint: Permission denied",
         &["/tmp", "barod.sock"],
     ),
     (
         "failed on '/tmp/James'.backup/barod.sock': Permission denied",
-        "failed on 'local endpoint':",
-        "Permission denied",
+        "local endpoint: Permission denied",
         &["/tmp", "James", "backup", "barod.sock"],
     ),
     (
         "unix:///proc/self/foo[bar/barod.sock: Permission denied",
-        "unix endpoint",
-        "Permission denied",
+        "unix endpoint: Permission denied",
         &["/proc", "foo[bar", "barod.sock"],
     ),
     (
+        "unix:///tmp/foo[bar, private/barod.sock: Permission denied",
+        "unix endpoint: Permission denied",
+        &["/tmp", "foo[bar", "private", "barod.sock"],
+    ),
+    (
         "unix:///tmp/foo[bar/barod.sock: [Errno 13] Permission denied",
-        "unix endpoint: [Errno 13]",
-        "Permission denied",
+        "unix endpoint: [Errno 13] Permission denied",
         &["/tmp", "foo[bar", "barod.sock"],
     ),
     (
         "unix:///tmp/[Team: Alpha]/barod.sock: Permission denied",
-        "unix endpoint",
-        "Permission denied",
+        "unix endpoint: Permission denied",
         &["/tmp", "Team", "Alpha", "barod.sock"],
     ),
     (
-        "unix:///tmp/foo(bar)/barod.sock: permission denied",
+        "unix:///tmp/[Team: Alpha]",
         "unix endpoint",
-        "permission denied",
+        &["/tmp", "Team", "Alpha"],
+    ),
+    (
+        "unix:///tmp/foo(bar)/barod.sock: permission denied",
+        "unix endpoint: permission denied",
         &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
     ),
     (
         "(unix:///tmp/foo(bar)/barod.sock): failed",
-        "(unix endpoint): failed",
-        "failed",
+        "unix endpoint: failed",
         &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
     ),
     (
         "tcp://10.0.0.5:47621: Connection refused (os error 111)",
-        "tcp endpoint",
-        "Connection refused",
+        "tcp endpoint: Connection refused (os error 111)",
         &["10.0.0.5", "47621"],
     ),
     (
         "ssh://alice@secret.internal:22?bin=/opt/barod: Permission denied",
-        "ssh endpoint",
-        "Permission denied",
+        "ssh endpoint: Permission denied",
         &["alice", "secret.internal", "/opt/barod"],
     ),
     (
         "ssh://alice@[::1]:22?bin=/private/barod: Permission denied",
-        "ssh endpoint",
-        "Permission denied",
+        "ssh endpoint: Permission denied",
         &["alice", "::1", "]:22", "/private/barod", "bin="],
     ),
     (
         "pair://0123456789abcdef?addr=10.0.0.9:443: handshake failed",
-        "pair endpoint",
-        "handshake failed",
+        "pair endpoint: handshake failed",
         &["0123456789abcdef", "10.0.0.9"],
     ),
     (
         "pair://0123456789abcdef?host_id=lab(old)&addr=[2001:db8::1]:47621&addr=[2001:db8::2]:47621: timed out",
-        "pair endpoint",
-        "timed out",
+        "pair endpoint: timed out",
         &[
             "0123456789abcdef",
             "lab",
@@ -836,8 +838,7 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 21] = [
     ),
     (
         "pair://0123456789abcdef?relay=https://relay.internal&addr=[2001:db8::1]:47621&addr=[fe80::2]:47621: dial timeout",
-        "pair endpoint",
-        "dial timeout",
+        "pair endpoint: dial timeout",
         &[
             "0123456789abcdef",
             "relay.internal",
@@ -847,34 +848,20 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 21] = [
         ],
     ),
     (
-        "pair://0123456789abcdef?addr=[2001:db8::1]:47621,[2001:db8::2]:47621: unreachable",
-        "pair endpoint",
-        "unreachable",
-        &["0123456789abcdef", "2001:db8::1", "2001:db8::2", "47621"],
-    ),
-    (
         "[tcp://[::1]:47621]: Connection refused",
-        "[tcp endpoint]",
-        "Connection refused",
+        "tcp endpoint: Connection refused",
         &["::1", "47621"],
     ),
     (
-        "/var/private/secret.sock: permission denied",
-        "local endpoint",
-        "permission denied",
-        &["/var/private", "secret.sock"],
-    ),
-    (
         "failed on /tmp/foo(bar)/baz.sock: permission denied",
-        "failed on local endpoint",
-        "permission denied",
+        "local endpoint: permission denied",
         &["/tmp", "foo(bar)", "(bar)", "baz.sock"],
     ),
 ];
 
 #[test]
 fn offline_peer_empty_state_sanitizes_uris_anchors_footer_and_preserves_peer_index() -> TestResult {
-    for (raw_err, expected_label, expected_cause, forbidden) in OFFLINE_SANITIZATION_CASES {
+    for (raw_err, expected_msg, forbidden) in OFFLINE_SANITIZATION_CASES {
         let mut state = AppState::with_peers(
             vec![
                 (HostId::new("local")?, PeerStatus::Local),
@@ -907,10 +894,21 @@ fn offline_peer_empty_state_sanitizes_uris_anchors_footer_and_preserves_peer_ind
                 header.contains("offline (3/3)") && header.contains("reconnecting"),
                 "expected peer index (3/3) and status in header at {w}x{h}: {header:?}"
             );
-            let normalized = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                normalized.contains(expected_label) && normalized.contains(expected_cause),
-                "expected sanitized error {expected_label:?} / {expected_cause:?} at {w}x{h}:\n{screen}"
+            let prompt_idx = lines
+                .iter()
+                .position(|l| l.contains("Press [h]"))
+                .ok_or_else(|| format!("missing recovery prompt at {w}x{h}:\n{screen}"))?;
+            let err_block = lines
+                .get(1..prompt_idx)
+                .unwrap_or(&[])
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.chars().all(|c| c == '─'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                err_block, expected_msg,
+                "unexpected fail-closed sanitized error at {w}x{h} for {raw_err:?}:\n{screen}"
             );
             for secret in forbidden {
                 assert!(

@@ -3735,114 +3735,6 @@ fn find_endpoint_scheme_prefix(s: &str) -> Option<(usize, &'static str)> {
     None
 }
 
-fn matching_outer_delim(out: &str) -> Option<u8> {
-    match out.as_bytes().last().copied() {
-        Some(b'[') => Some(b']'),
-        Some(b'(') => Some(b')'),
-        Some(q @ (b'"' | b'\'' | b'`')) => Some(q),
-        _ => None,
-    }
-}
-
-fn matched_bracket_mask(bytes: &[u8]) -> Vec<bool> {
-    let mut matched = vec![false; bytes.len()];
-    let mut open_stack = Vec::new();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'[' {
-            open_stack.push(idx);
-        } else if b == b']'
-            && let Some(open_idx) = open_stack.pop()
-        {
-            if let Some(slot) = matched.get_mut(open_idx) {
-                *slot = true;
-            }
-            if let Some(slot) = matched.get_mut(idx) {
-                *slot = true;
-            }
-        }
-    }
-    matched
-}
-
-fn sanitized_token_len(
-    s: &str,
-    allow_spaces: bool,
-    outer_delim: Option<u8>,
-    min_colon_idx: usize,
-) -> usize {
-    let bytes = s.as_bytes();
-    let allow_spaces_here = allow_spaces && (s.contains(": ") || outer_delim.is_some());
-    let matched_brackets = matched_bracket_mask(bytes);
-    let mut bracket_depth: usize = 0;
-    let mut paren_depth: usize = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let next = bytes.get(i + 1).copied();
-        let after_next = bytes.get(i + 2).copied();
-        let next_is_sep = next.is_none_or(|n| {
-            n.is_ascii_whitespace()
-                || matches!(n, b':' | b',' | b';')
-                || (matches!(n, b'.' | b'!' | b'?' | b')' | b']')
-                    && after_next.is_none_or(|a| a.is_ascii_whitespace()))
-        });
-        let next_is_space_or_eol = next.is_none_or(|n| n == b' ');
-
-        if !allow_spaces_here && b.is_ascii_whitespace() {
-            return i;
-        }
-        // Only matched `[...]` pairs raise `bracket_depth`, so balanced `[Team: Alpha]` stays
-        // intact while unmatched `[` before `: [Errno 13]` still terminates at `: `.
-        if bracket_depth == 0 && b == b':' && i >= min_colon_idx && next_is_space_or_eol {
-            return i;
-        }
-        if bracket_depth == 0 && matches!(b, b',' | b';') && next_is_space_or_eol {
-            return i;
-        }
-        if b == b'[' {
-            if matched_brackets.get(i).copied().unwrap_or(false) {
-                bracket_depth = bracket_depth.saturating_add(1);
-            }
-            continue;
-        }
-        if b == b']' {
-            if matched_brackets.get(i).copied().unwrap_or(false) && bracket_depth > 0 {
-                bracket_depth -= 1;
-                continue;
-            }
-            if outer_delim == Some(b']') && bracket_depth == 0 && next_is_sep {
-                return i;
-            }
-            continue;
-        }
-        if b == b'(' {
-            paren_depth = paren_depth.saturating_add(1);
-            continue;
-        }
-        if b == b')' {
-            if paren_depth > 0 {
-                paren_depth -= 1;
-                continue;
-            }
-            if outer_delim == Some(b')') && bracket_depth == 0 && next_is_sep {
-                return i;
-            }
-            continue;
-        }
-        if outer_delim == Some(b)
-            && matches!(b, b'"' | b'\'' | b'`')
-            && bracket_depth == 0
-            && paren_depth == 0
-            && next_is_sep
-        {
-            return i;
-        }
-    }
-    s.len()
-}
-
-fn endpoint_uri_len(after_scheme: &str, allow_spaces: bool, outer_delim: Option<u8>) -> usize {
-    sanitized_token_len(after_scheme, allow_spaces, outer_delim, 0)
-}
-
 fn starts_with_bare_path(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.first() == Some(&b'/') {
@@ -3856,46 +3748,71 @@ fn starts_with_bare_path(s: &str) -> bool {
     matches!(bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-fn bare_path_token_len(s: &str, outer_delim: Option<u8>) -> usize {
-    let allow_quoted_spaces = outer_delim.is_some_and(|d| matches!(d, b'"' | b'\'' | b'`'));
-    sanitized_token_len(s, allow_quoted_spaces, outer_delim, 2)
+fn find_earliest_endpoint_or_path(s: &str) -> Option<(usize, &'static str)> {
+    let mut prev_char: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        let rest = s.get(idx..).unwrap_or("");
+        if let Some((_, label)) = find_endpoint_scheme_prefix(rest) {
+            return Some((idx, label));
+        }
+        let at_boundary = prev_char.is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '\'' | '"' | '`' | '=' | ':')
+        });
+        if at_boundary && starts_with_bare_path(rest) {
+            return Some((idx, "local endpoint"));
+        }
+        prev_char = Some(ch);
+    }
+    None
+}
+
+fn is_safe_error_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() || suffix.contains(['/', '\\', ':', '@', '"', '\'', '`']) {
+        return false;
+    }
+    let mut brackets: usize = 0;
+    let mut parens: usize = 0;
+    for b in suffix.bytes() {
+        match b {
+            b'[' => brackets = brackets.saturating_add(1),
+            b']' => {
+                let Some(next) = brackets.checked_sub(1) else {
+                    return false;
+                };
+                brackets = next;
+            }
+            b'(' => parens = parens.saturating_add(1),
+            b')' => {
+                let Some(next) = parens.checked_sub(1) else {
+                    return false;
+                };
+                parens = next;
+            }
+            _ => {}
+        }
+    }
+    brackets == 0 && parens == 0
 }
 
 fn sanitize_poll_error_for_display(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let mut out = String::with_capacity(cleaned.len());
-    let mut rest = cleaned.as_str();
-    while !rest.is_empty() {
-        if let Some((scheme_end, label)) = find_endpoint_scheme_prefix(rest) {
-            let outer_delim = matching_outer_delim(&out);
-            out.push_str(label);
-            let after_scheme = rest.get(scheme_end..).unwrap_or("");
-            let consume = endpoint_uri_len(after_scheme, label == "unix endpoint", outer_delim);
-            rest = after_scheme.get(consume..).unwrap_or("");
-            continue;
-        }
-        let at_boundary = out.is_empty()
-            || out.ends_with(|c: char| {
-                c.is_whitespace() || matches!(c, '(' | '[' | '\'' | '"' | '`' | '=')
-            });
-        if at_boundary && starts_with_bare_path(rest) {
-            let outer_delim = matching_outer_delim(&out);
-            out.push_str("local endpoint");
-            let consume = bare_path_token_len(rest, outer_delim);
-            rest = rest.get(consume..).unwrap_or("");
-            continue;
-        }
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            rest = rest.get(ch.len_utf8()..).unwrap_or("");
-        } else {
-            break;
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let Some((start, label)) = find_earliest_endpoint_or_path(&cleaned) else {
+        return cleaned;
+    };
+    let tail = cleaned.get(start..).unwrap_or("");
+    let sep_pos = tail.rfind(": ").or_else(|| tail.rfind(". "));
+    if let Some(pos) = sep_pos {
+        let suffix = tail.get(pos + 2..).unwrap_or("").trim();
+        if is_safe_error_suffix(suffix) {
+            return format!("{label}: {suffix}");
         }
     }
-    out
+    label.to_owned()
 }
 
 fn empty_state_parts(
