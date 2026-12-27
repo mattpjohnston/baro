@@ -181,6 +181,7 @@ pub enum ActiveDaemonState {
     Loading,
     Running(DaemonSettings),
     Offline(String),
+    Unavailable(String),
 }
 
 /// In-flight background operation for the settings screen.
@@ -440,7 +441,7 @@ impl DaemonSettingsEditor {
         {
             self.tick_draft.clear();
             self.frames_draft.clear();
-            self.active = ActiveDaemonState::Offline(format!("{transport} (unsupported)"));
+            self.active = ActiveDaemonState::Unavailable(format!("unavailable over {transport}"));
             self.pending_op = None;
             self.queued_command = None;
             self.banner = Some(SettingsBanner::warning(reason.clone()));
