@@ -278,9 +278,18 @@ fn connect_single(
     children: Option<&ChildRegistry>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
+    connect_single_with_timeout(endpoint, CONNECT_TIMEOUT, children, shutdown)
+}
+
+fn connect_single_with_timeout(
+    endpoint: &Endpoint,
+    tcp_timeout: Duration,
+    children: Option<&ChildRegistry>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
-        Endpoint::Tcp { host, port } => connect_tcp(host, *port, CONNECT_TIMEOUT),
+        Endpoint::Tcp { host, port } => connect_tcp(host, *port, tcp_timeout),
         Endpoint::Pair {
             endpoint_id,
             relay_url,
@@ -686,7 +695,54 @@ enum LatestRpcAttempt {
     Failed(CollectError),
 }
 
-fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
+fn remaining_deadline(deadline: Instant) -> Result<Duration, CollectError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        Err(CollectError::Io(ProtocolError::TimedOut.to_string()))
+    } else {
+        Ok(rem)
+    }
+}
+
+fn is_legacy_unsupported_latest_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unsupported request")
+        || lower.contains("unsupported local request")
+        || lower.contains("unknown variant")
+        || lower.contains("invalid enum variant")
+}
+
+fn read_server_msg_with_deadline(
+    stream: &mut BarodStream,
+    deadline: Instant,
+) -> Result<Option<ServerMessage>, ProtocolError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(ProtocolError::TimedOut);
+    }
+    let _ = stream.set_read_timeout(Some(rem));
+    read_frame_bounded::<_, ServerMessage>(stream, rem, None)
+}
+
+fn try_fetch_latest_on_stream(stream: &mut BarodStream, deadline: Instant) -> LatestRpcAttempt {
+    const LATEST_PROBE_NONCE: u64 = 0x4C41_5445;
+
+    let Ok(rem) = remaining_deadline(deadline) else {
+        return LatestRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
+    };
+    let _ = stream.set_write_timeout(Some(rem));
+
+    // Pipeline Ping + RequestLatest in one round trip so a verified Pong distinguishes a live
+    // legacy barod (which closes cleanly at frame boundary on unknown RequestLatest) from SSH
+    // auth failures, unreachable sockets, or policy/auth rejections before RequestLatest.
+    if let Err(err) = write_frame(
+        stream,
+        &ClientRequest::Ping {
+            nonce: LATEST_PROBE_NONCE,
+        },
+    ) {
+        return LatestRpcAttempt::Failed(CollectError::Io(err.to_string()));
+    }
     if let Err(err) = write_frame(
         stream,
         &ClientRequest::RequestLatest {
@@ -696,20 +752,35 @@ fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
         return LatestRpcAttempt::Failed(CollectError::Io(err.to_string()));
     }
 
-    let first_msg = match read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None) {
+    match read_server_msg_with_deadline(stream, deadline) {
+        Ok(Some(ServerMessage::Pong {
+            nonce: LATEST_PROBE_NONCE,
+            ..
+        })) => {}
+        Ok(Some(ServerMessage::Error { message })) => {
+            return LatestRpcAttempt::Failed(CollectError::Io(message));
+        }
+        Ok(Some(_)) => {
+            return LatestRpcAttempt::Failed(CollectError::Parse(String::from(
+                "unexpected ping response",
+            )));
+        }
+        Ok(None) => {
+            return LatestRpcAttempt::Failed(CollectError::Io(String::from(
+                "peer closed before ping acknowledgement",
+            )));
+        }
+        Err(err) => return LatestRpcAttempt::Failed(CollectError::Io(err.to_string())),
+    }
+
+    let first_msg = match read_server_msg_with_deadline(stream, deadline) {
         Ok(Some(msg)) => msg,
         Ok(None) => {
             return LatestRpcAttempt::FallbackNeeded(CollectError::Io(String::from(
-                "peer closed during latest handshake",
+                "legacy daemon closed on RequestLatest",
             )));
         }
-        Err(ProtocolError::Io(msg)) => {
-            return LatestRpcAttempt::FallbackNeeded(CollectError::Io(msg));
-        }
-        Err(ProtocolError::TimedOut) => {
-            return LatestRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
-        }
-        Err(err) => return LatestRpcAttempt::Failed(CollectError::Parse(err.to_string())),
+        Err(err) => return LatestRpcAttempt::Failed(CollectError::Io(err.to_string())),
     };
 
     match first_msg {
@@ -721,7 +792,7 @@ fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
                 )));
             }
-            match read_backfill_frames(stream) {
+            match read_backfill_frames_with_deadline(stream, Some(deadline)) {
                 Ok(frames) => frames
                     .into_iter()
                     .last()
@@ -732,12 +803,10 @@ fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
             }
         }
         ServerMessage::Error { message } => {
-            if message.contains("protocol version mismatch")
-                || message.contains("too many active subscribers")
-            {
-                LatestRpcAttempt::Failed(CollectError::Io(message))
-            } else {
+            if is_legacy_unsupported_latest_error(&message) {
                 LatestRpcAttempt::FallbackNeeded(CollectError::Io(message))
+            } else {
+                LatestRpcAttempt::Failed(CollectError::Io(message))
             }
         }
         _ => LatestRpcAttempt::Failed(CollectError::Parse(String::from("expected server hello"))),
@@ -750,47 +819,64 @@ fn try_fetch_latest_on_stream(stream: &mut BarodStream) -> LatestRpcAttempt {
 /// # Errors
 /// Returns [`CollectError`] if no snapshot could be retrieved.
 pub fn fetch_latest_snapshot(endpoints: &[Endpoint]) -> Result<SystemSnapshot, CollectError> {
+    fetch_latest_snapshot_with_timeout(endpoints, RPC_TIMEOUT)
+}
+
+fn fetch_latest_snapshot_with_timeout(
+    endpoints: &[Endpoint],
+    timeout: Duration,
+) -> Result<SystemSnapshot, CollectError> {
     if endpoints.is_empty() {
         return Err(CollectError::Io(String::from("no endpoints configured")));
     }
 
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
-        match connect_single(ep, None, None) {
+        let deadline = Instant::now() + timeout;
+        let Ok(conn_budget) = remaining_deadline(deadline) else {
+            last_err = format!("{ep}: {}", ProtocolError::TimedOut);
+            continue;
+        };
+        match connect_single_with_timeout(ep, conn_budget.min(CONNECT_TIMEOUT), None, None) {
             Err(err) => last_err = format!("{ep}: {err}"),
-            Ok((mut stream, _)) => {
-                let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
-                match try_fetch_latest_on_stream(&mut stream) {
-                    LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
-                    LatestRpcAttempt::Empty => {
-                        return Err(CollectError::Parse(String::from(
-                            "peer buffered zero snapshots",
-                        )));
-                    }
-                    LatestRpcAttempt::Failed(err) => last_err = format!("{ep}: {err}"),
-                    LatestRpcAttempt::FallbackNeeded(latest_err) => {
-                        drop(stream);
-                        match connect_single(ep, None, None) {
-                            Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
-                            Ok((mut fallback_stream, _)) => {
-                                let _ = fallback_stream.set_read_timeout(Some(RPC_TIMEOUT));
-                                let _ = fallback_stream.set_write_timeout(Some(RPC_TIMEOUT));
-                                match fetch_backfill_on_stream(&mut fallback_stream, None) {
-                                    Ok(batch) => {
-                                        return batch.frames.into_iter().last().ok_or_else(|| {
-                                            CollectError::Parse(String::from(
-                                                "peer buffered zero snapshots",
-                                            ))
-                                        });
-                                    }
-                                    Err(err) => last_err = format!("{ep}: {err}"),
+            Ok((mut stream, _)) => match try_fetch_latest_on_stream(&mut stream, deadline) {
+                LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
+                LatestRpcAttempt::Empty => {
+                    return Err(CollectError::Parse(String::from(
+                        "peer buffered zero snapshots",
+                    )));
+                }
+                LatestRpcAttempt::Failed(err) => last_err = format!("{ep}: {err}"),
+                LatestRpcAttempt::FallbackNeeded(latest_err) => {
+                    drop(stream);
+                    let rem = match remaining_deadline(deadline) {
+                        Ok(rem) => rem,
+                        Err(err) => {
+                            last_err = format!("{ep}: {err}");
+                            continue;
+                        }
+                    };
+                    match connect_single_with_timeout(ep, rem.min(CONNECT_TIMEOUT), None, None) {
+                        Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
+                        Ok((mut fallback_stream, _)) => {
+                            match fetch_backfill_on_stream_with_deadline(
+                                &mut fallback_stream,
+                                None,
+                                Some(deadline),
+                            ) {
+                                Ok(batch) => {
+                                    return batch.frames.into_iter().last().ok_or_else(|| {
+                                        CollectError::Parse(String::from(
+                                            "peer buffered zero snapshots",
+                                        ))
+                                    });
                                 }
+                                Err(err) => last_err = format!("{ep}: {err}"),
                             }
                         }
                     }
                 }
-            }
+            },
         }
     }
     Err(CollectError::Io(last_err))
@@ -824,14 +910,20 @@ pub fn fetch_backfill_batch(
     since_ts_ms: Option<u64>,
 ) -> Result<BackfillBatch, CollectError> {
     try_endpoints_rpc(endpoints, |stream, _| {
-        fetch_backfill_on_stream(stream, since_ts_ms)
+        fetch_backfill_on_stream_with_deadline(stream, since_ts_ms, None)
     })
 }
 
-fn fetch_backfill_on_stream(
+fn fetch_backfill_on_stream_with_deadline(
     stream: &mut BarodStream,
     since_ts_ms: Option<u64>,
+    deadline: Option<Instant>,
 ) -> Result<BackfillBatch, CollectError> {
+    if let Some(dl) = deadline {
+        let rem = remaining_deadline(dl)?;
+        let _ = stream.set_write_timeout(Some(rem));
+        let _ = stream.set_read_timeout(Some(rem));
+    }
     write_frame(
         stream,
         &ClientRequest::RequestBackfill {
@@ -841,8 +933,8 @@ fn fetch_backfill_on_stream(
     )
     .map_err(|e| CollectError::Io(e.to_string()))?;
 
-    let hello = read_hello_rpc(stream)?;
-    let frames = read_backfill_frames(stream)?;
+    let hello = read_hello_rpc_with_deadline(stream, deadline)?;
+    let frames = read_backfill_frames_with_deadline(stream, deadline)?;
     Ok(BackfillBatch {
         frames,
         history_capacity: hello.history_capacity,
@@ -850,11 +942,22 @@ fn fetch_backfill_on_stream(
     })
 }
 
-fn read_backfill_frames(stream: &mut BarodStream) -> Result<Vec<SystemSnapshot>, CollectError> {
+fn read_backfill_frames_with_deadline(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+) -> Result<Vec<SystemSnapshot>, CollectError> {
     let mut decoder = DeltaDecoder::new();
     let mut out = Vec::new();
     loop {
-        let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
+        let mid_timeout = match deadline {
+            Some(dl) => {
+                let rem = remaining_deadline(dl)?;
+                let _ = stream.set_read_timeout(Some(rem));
+                rem
+            }
+            None => MID_FRAME_TIMEOUT,
+        };
+        let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, mid_timeout, None)
             .map_err(|e| CollectError::Parse(e.to_string()))?
         else {
             return Err(CollectError::Parse(String::from(
@@ -890,7 +993,22 @@ struct HelloDetails {
 }
 
 fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError> {
-    let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+    read_hello_rpc_with_deadline(stream, None)
+}
+
+fn read_hello_rpc_with_deadline(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+) -> Result<HelloDetails, CollectError> {
+    let timeout = match deadline {
+        Some(dl) => {
+            let rem = remaining_deadline(dl)?;
+            let _ = stream.set_read_timeout(Some(rem));
+            rem
+        }
+        None => RPC_TIMEOUT,
+    };
+    let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, timeout, None)
         .map_err(|e| CollectError::Io(e.to_string()))?
     else {
         return Err(CollectError::Io(String::from(
@@ -3424,5 +3542,151 @@ mod tests {
                         port: 47621,
                     }]
         ));
+    }
+
+    #[test]
+    fn fetch_latest_never_retries_pre_pong_eof_or_mid_frame_stall() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Pre-Pong EOF (e.g. SSH auth failure) does NOT trigger a fallback reconnect.
+        let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof");
+        let eof_addr = eof_listener.local_addr().expect("addr");
+        let eof_conns = Arc::new(AtomicUsize::new(0));
+        let eof_conns_srv = Arc::clone(&eof_conns);
+        let eof_done = Arc::new(AtomicBool::new(false));
+        let eof_done_srv = Arc::clone(&eof_done);
+        let eof_srv = thread::spawn(move || {
+            if let Ok((sock, _)) = eof_listener.accept() {
+                let _ = eof_conns_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+                while !eof_done_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let eof_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: eof_addr.port(),
+        };
+        let err = fetch_latest_snapshot_with_timeout(&[eof_ep], Duration::from_millis(500))
+            .expect_err("pre-pong EOF must fail");
+        eof_done.store(true, Ordering::Release);
+        assert!(
+            err.to_string().contains("ping") || err.to_string().contains("closed"),
+            "unexpected pre-pong EOF error: {err}"
+        );
+        assert_eq!(eof_conns.load(Ordering::Acquire), 1);
+        eof_srv.join().expect("eof server joined");
+
+        // 2. Mid-frame stall after Pong does NOT trigger fallback and obeys the single deadline.
+        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        let stall_addr = stall_listener.local_addr().expect("addr");
+        let stall_conns = Arc::new(AtomicUsize::new(0));
+        let stall_conns_srv = Arc::clone(&stall_conns);
+        let stop_stall = Arc::new(AtomicBool::new(false));
+        let stop_stall_srv = Arc::clone(&stop_stall);
+        let stall_srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = stall_listener.accept() {
+                let _ = stall_conns_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                if let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(2),
+                        None,
+                    );
+                    let _ = sock.write_all(&[0_u8, 1_u8]);
+                    let _ = sock.flush();
+                    while !stop_stall_srv.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+        let stall_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: stall_addr.port(),
+        };
+        let t0 = Instant::now();
+        let stall_err = fetch_latest_snapshot_with_timeout(&[stall_ep], Duration::from_millis(220))
+            .expect_err("mid-frame stall must time out");
+        let elapsed = t0.elapsed();
+        stop_stall.store(true, Ordering::Release);
+        stall_srv.join().expect("stall server joined");
+        assert!(
+            stall_err.to_string().contains("timed out"),
+            "expected timeout error, got {stall_err}"
+        );
+        assert_eq!(stall_conns.load(Ordering::Acquire), 1);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "mid-frame timeout must not double-spend deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_latest_legacy_fallback_shares_single_deadline() {
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow legacy");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let stop_slow = Arc::new(AtomicBool::new(false));
+        let stop_slow_srv = Arc::clone(&stop_slow);
+        let slow_srv = thread::spawn(move || {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = slow_listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                if idx == 0 {
+                    if let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        )
+                    {
+                        thread::sleep(Duration::from_millis(140));
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                        let _ = read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        );
+                    }
+                } else {
+                    while !stop_slow_srv.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+        let slow_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: slow_addr.port(),
+        };
+        let t1 = Instant::now();
+        let _ = fetch_latest_snapshot_with_timeout(&[slow_ep], Duration::from_millis(260))
+            .expect_err("slow fallback must hit shared deadline");
+        let total_elapsed = t1.elapsed();
+        stop_slow.store(true, Ordering::Release);
+        slow_srv.join().expect("slow server joined");
+        assert!(
+            total_elapsed < Duration::from_millis(450),
+            "fallback exceeded shared single deadline: {total_elapsed:?}"
+        );
     }
 }

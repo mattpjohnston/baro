@@ -1543,6 +1543,24 @@ fn fetch_latest_snapshot_empty_daemon_does_not_fall_back_to_full_backfill() {
             let _ = conn_count_srv.fetch_add(1, Ordering::AcqRel);
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+            let ping =
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                    .expect("read ping");
+            let Some(ClientRequest::Ping { nonce }) = ping else {
+                assert!(
+                    matches!(ping, Some(ClientRequest::Ping { .. })),
+                    "expected Ping before RequestLatest, got {ping:?}"
+                );
+                return;
+            };
+            write_frame(
+                &mut sock,
+                &ServerMessage::Pong {
+                    nonce,
+                    server_ts_ms: 1,
+                },
+            )
+            .expect("write pong");
             let req =
                 read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
                     .expect("read req");
@@ -1608,12 +1626,26 @@ fn fetch_latest_snapshot_falls_back_cleanly_for_legacy_daemons_closing_or_errori
                 };
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
-                let req =
+                let first_req =
                     read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
-                        .expect("read req");
+                        .expect("read first req");
                 let n = req_count_srv.fetch_add(1, Ordering::AcqRel);
-                match (n, req) {
-                    (0, Some(ClientRequest::RequestLatest { .. })) => {
+                match (n, first_req) {
+                    (0, Some(ClientRequest::Ping { nonce })) => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                        let req = read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        )
+                        .expect("read latest req");
+                        assert!(matches!(req, Some(ClientRequest::RequestLatest { .. })));
                         if send_error_before_close {
                             let _ = write_frame(
                                 &mut sock,
@@ -1655,7 +1687,7 @@ fn fetch_latest_snapshot_falls_back_cleanly_for_legacy_daemons_closing_or_errori
                     }
                     other => {
                         assert!(
-                            matches!(other, (0, Some(ClientRequest::RequestLatest { .. }))),
+                            matches!(other, (0, Some(ClientRequest::Ping { .. }))),
                             "unexpected legacy interaction: {other:?}"
                         );
                     }
@@ -1677,6 +1709,65 @@ fn fetch_latest_snapshot_falls_back_cleanly_for_legacy_daemons_closing_or_errori
         assert_eq!(snap.timestamp_ms, expected_ts);
         assert_eq!(req_count.load(Ordering::Acquire), 2);
         srv.join().expect("legacy server thread cleanly exited");
+    }
+}
+
+#[test]
+fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retrying() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    for server_error in [
+        "permission_denied: MonitoringReadOnly policy blocks access",
+        "device-policy.jsonc rejected peer grant",
+        "internal collector failure",
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind denied peer");
+        let addr = listener.local_addr().expect("addr");
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        let msg = String::from(server_error);
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = conn_count_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                if let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(2),
+                        None,
+                    );
+                    let _ = write_frame(&mut sock, &ServerMessage::Error { message: msg });
+                }
+            }
+        });
+
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: addr.port(),
+        };
+        let err = fetch_latest_snapshot(&[ep]).expect_err("auth/policy error must fail verbatim");
+        assert!(
+            err.to_string().contains(server_error),
+            "expected verbatim error containing {server_error:?}, got {err}"
+        );
+        assert_eq!(
+            conn_count.load(Ordering::Acquire),
+            1,
+            "must never retry RequestBackfill on {server_error:?}"
+        );
+        srv.join().expect("server thread joined");
     }
 }
 
