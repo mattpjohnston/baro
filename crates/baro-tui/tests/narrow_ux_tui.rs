@@ -586,6 +586,43 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
             && (insp_screen.contains("close inspector") || insp_screen.contains("close insp.")),
         "empty-filter inspector recovery hint clipped or wrong at 45x20:\n{insp_screen}"
     );
+
+    // VS16 emoji (`❤️`) renders as 2 terminal cells in Ratatui; verify full `[Esc] to clear`
+    // stays unclipped at 45x20 with Comparison open.
+    let mut vs16 = demo_ml_state(120);
+    vs16.handle_key(press(KeyCode::Char('c')));
+    vs16.handle_key(press(KeyCode::Char('/')));
+    for ch in "123456789012345678❤️".chars() {
+        vs16.handle_key(press(KeyCode::Char(ch)));
+    }
+    vs16.handle_key(press(KeyCode::Enter));
+    let vs16_screen = render_to_string(&vs16, 45, 20);
+    assert_no_box_corners(&vs16_screen);
+    assert!(
+        vs16_screen.contains("[Esc] to clear"),
+        "VS16 emoji query clipped `[Esc] to clear` at 45x20 with Comparison open:\n{vs16_screen}"
+    );
+
+    // A 50-char ASCII query truncates the inner query BEFORE wrapping in quotes so the closing
+    // quotation mark is never lost (both with and without Comparison open at 45x20).
+    let long_ascii = "a".repeat(50);
+    for with_comp in [false, true] {
+        let mut long_state = demo_ml_state(120);
+        if with_comp {
+            long_state.handle_key(press(KeyCode::Char('c')));
+        }
+        long_state.handle_key(press(KeyCode::Char('/')));
+        for ch in long_ascii.chars() {
+            long_state.handle_key(press(KeyCode::Char(ch)));
+        }
+        long_state.handle_key(press(KeyCode::Enter));
+        let long_screen = render_to_string(&long_state, 45, 20);
+        assert_no_box_corners(&long_screen);
+        assert!(
+            long_screen.contains("…\"") && long_screen.contains("[Esc] to clear"),
+            "50-char ASCII query lost closing quote or recovery hint (with_comp={with_comp}):\n{long_screen}"
+        );
+    }
 }
 
 #[test]
@@ -667,7 +704,7 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 14] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 17] = [
     (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
         "unix endpoint",
@@ -679,6 +716,24 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 14] = [
         "unix endpoint",
         "No such file or directory",
         &["my private dir", "baro.sock"],
+    ),
+    (
+        "failed on \"unix:///tmp/my private/barod.sock\"",
+        "failed on \"unix endpoint\"",
+        "unix endpoint",
+        &["/tmp", "my private", "barod.sock"],
+    ),
+    (
+        "failed on \"/tmp/my private/barod.sock\"",
+        "failed on \"local endpoint\"",
+        "local endpoint",
+        &["/tmp", "my private", "barod.sock"],
+    ),
+    (
+        "unix:///proc/self/foo[bar/barod.sock: Permission denied",
+        "unix endpoint",
+        "Permission denied",
+        &["/proc", "foo[bar", "barod.sock"],
     ),
     (
         "unix:///tmp/foo(bar)/barod.sock: permission denied",

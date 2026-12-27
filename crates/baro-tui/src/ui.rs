@@ -3,7 +3,6 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use unicode_width::UnicodeWidthChar;
 
 use baro_core::history::HistoryStore;
 use baro_core::hosts::{PeerStatus, PeerSummary};
@@ -2530,14 +2529,28 @@ fn fit_empty_filter_wrapped(
     width: usize,
     visible_rows: usize,
 ) -> Option<Vec<String>> {
+    let line_budget = width.saturating_sub(1).max(1);
+    let max_inner_w = line_budget.saturating_sub(2);
     let full = format!("{prefix}{query}{suffix}");
-    let full_lines = wrap_lines(" ", &full, width);
-    if full_lines.len() <= visible_rows {
-        return Some(full_lines);
+    if full
+        .split_whitespace()
+        .all(|w| display_width(w) <= line_budget)
+    {
+        let full_lines = wrap_lines(" ", &full, width);
+        if full_lines.len() <= visible_rows {
+            return Some(full_lines);
+        }
     }
-    let max_q = display_width(query).min(36);
+    let max_q = display_width(query).min(max_inner_w).min(36);
     for q_budget in (4..=max_q).rev() {
-        let candidate = format!("{prefix}{}{suffix}", truncate(query, q_budget));
+        let inner = truncate(query, q_budget);
+        let candidate = format!("{prefix}{inner}{suffix}");
+        if !candidate
+            .split_whitespace()
+            .all(|w| display_width(w) <= line_budget)
+        {
+            continue;
+        }
         let wrapped = wrap_lines(" ", &candidate, width);
         if wrapped.len() <= visible_rows {
             return Some(wrapped);
@@ -3738,7 +3751,7 @@ fn sanitized_token_len(
     min_colon_idx: usize,
 ) -> usize {
     let bytes = s.as_bytes();
-    let allow_spaces_here = allow_spaces && s.contains(": ");
+    let allow_spaces_here = allow_spaces && (s.contains(": ") || outer_delim.is_some());
     let mut bracket_depth: usize = 0;
     let mut paren_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -3750,7 +3763,9 @@ fn sanitized_token_len(
         if !allow_spaces_here && b.is_ascii_whitespace() {
             return i;
         }
-        if bracket_depth == 0 && b == b':' && i >= min_colon_idx && next_is_space_or_eol {
+        // IPv6 literals never contain spaces, so `": "` (or trailing `:`) always ends the token
+        // even if the path/URI contains an unmatched `[`.
+        if b == b':' && i >= min_colon_idx && next_is_space_or_eol {
             return i;
         }
         if bracket_depth == 0 && matches!(b, b',' | b';') && next_is_space_or_eol {
@@ -3814,7 +3829,8 @@ fn starts_with_bare_path(s: &str) -> bool {
 }
 
 fn bare_path_token_len(s: &str, outer_delim: Option<u8>) -> usize {
-    sanitized_token_len(s, false, outer_delim, 2)
+    let allow_quoted_spaces = outer_delim.is_some_and(|d| matches!(d, b'"' | b'\'' | b'`'));
+    sanitized_token_len(s, allow_quoted_spaces, outer_delim, 2)
 }
 
 fn sanitize_poll_error_for_display(raw: &str) -> String {
@@ -5251,15 +5267,15 @@ fn push_report_wrapped_piece(
         *current_w += piece_w;
         *line_has_word = true;
     } else {
-        for ch in piece.chars() {
-            let cw = ch.width().unwrap_or(1);
-            if *current_w + cw > cap && *line_has_word {
+        for grapheme in Span::raw(piece).styled_graphemes(Style::default()) {
+            let gw = display_width(grapheme.symbol);
+            if *current_w + gw > cap && *line_has_word {
                 out.push((std::mem::take(current), is_heading));
                 current.push_str(cont_indent);
                 *current_w = display_width(current);
             }
-            current.push(ch);
-            *current_w = current_w.saturating_add(cw);
+            current.push_str(grapheme.symbol);
+            *current_w = current_w.saturating_add(gw);
             *line_has_word = true;
         }
     }
@@ -5548,7 +5564,7 @@ fn recent_spark<V: Into<Option<f32>>>(
 }
 
 pub(crate) fn display_width(input: &str) -> usize {
-    input.chars().filter_map(UnicodeWidthChar::width).sum()
+    Span::raw(input).width()
 }
 
 pub(crate) fn pad_right(input: &str, width: usize) -> String {
@@ -5571,12 +5587,12 @@ pub(crate) fn truncate(input: &str, max_cols: usize) -> String {
     let budget = max_cols.saturating_sub(1);
     let mut out = String::new();
     let mut used = 0_usize;
-    for ch in input.chars() {
-        let w = ch.width().unwrap_or(0);
+    for grapheme in Span::raw(input).styled_graphemes(Style::default()) {
+        let w = display_width(grapheme.symbol);
         if used + w > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(grapheme.symbol);
         used += w;
     }
     out.push('…');
@@ -5592,24 +5608,29 @@ pub(crate) fn truncate_left(input: &str, max_cols: usize) -> String {
         return input.to_owned();
     }
     let budget = max_cols.saturating_sub(1);
+    let span = Span::raw(input);
+    let graphemes: Vec<&str> = span
+        .styled_graphemes(Style::default())
+        .map(|g| g.symbol)
+        .collect();
     let mut kept = Vec::new();
     let mut used = 0_usize;
-    for ch in input.chars().rev() {
-        let w = ch.width().unwrap_or(0);
+    for symbol in graphemes.into_iter().rev() {
+        let w = display_width(symbol);
         if used + w > budget {
             break;
         }
-        kept.push(ch);
+        kept.push(symbol);
         used += w;
     }
-    while kept.last().is_some_and(|ch| ch.width().unwrap_or(0) == 0) {
+    while kept.last().is_some_and(|sym| display_width(sym) == 0) {
         kept.pop();
     }
     kept.reverse();
-    let mut out = String::with_capacity(kept.len() + 3);
+    let mut out = String::with_capacity(kept.iter().map(|s| s.len()).sum::<usize>() + 3);
     out.push('…');
-    for ch in kept {
-        out.push(ch);
+    for sym in kept {
+        out.push_str(sym);
     }
     out
 }
