@@ -94,6 +94,12 @@ impl GuiState {
         }
     }
 
+    /// Commits a clicked host index from [`Panel::Hosts`] and closes the picker even if already active.
+    pub fn commit_host_picker(&mut self, idx: usize) {
+        self.panel = None;
+        self.select_host(idx);
+    }
+
     pub fn keep_preview(&mut self) {
         if let Some(Panel::Lenses { original, undo }) = self.panel.take() {
             self.undo_lens = if original == self.lens {

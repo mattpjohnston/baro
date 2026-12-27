@@ -560,6 +560,19 @@ fn gui_07_wayland_layer_shell_margins_honor_toolbar_and_avoidance() {
     .expect("linux wayland hud plan");
     assert!(hud_plan.target_bounds.origin.y >= toolbar_clearance);
     assert!(hud_plan.target_bounds.origin.y >= px(HUD_MARGIN_PX));
+    let hud_margin = match hud_plan.options.kind {
+        gpui::WindowKind::LayerShell(ref opts) => opts.margin,
+        _ => None,
+    };
+    let expected_hud_top = hud_plan.target_bounds.origin.y - display.origin.y;
+    let expected_hud_right = display.right() - hud_plan.target_bounds.right();
+    assert_eq!(
+        hud_margin,
+        Some((expected_hud_top, expected_hud_right, px(0.0), px(0.0))),
+        "HUD Wayland LayerShell margin must reflect toolbar clearance"
+    );
+    assert!(expected_hud_top >= toolbar_clearance);
+
     let chrome = PlatformChrome::for_mode(TargetOs::Linux, GuiThemeMode::Dark, false, false);
     let qg_plan = build_quick_glance_window_plan_avoiding(
         QuickGlanceTarget {
@@ -580,6 +593,18 @@ fn gui_07_wayland_layer_shell_margins_honor_toolbar_and_avoidance() {
             && qg_plan.target_bounds.origin.y
                 >= toolbar_clearance + px(HUD_HEIGHT_PX + QUICK_GLANCE_MARGIN_PX) - px(1.0)
     );
+    let qg_margin = match qg_plan.options.kind {
+        gpui::WindowKind::LayerShell(ref opts) => opts.margin,
+        _ => None,
+    };
+    let expected_qg_top = qg_plan.target_bounds.origin.y - display.origin.y;
+    let expected_qg_right = display.right() - qg_plan.target_bounds.right();
+    assert_eq!(
+        qg_margin,
+        Some((expected_qg_top, expected_qg_right, px(0.0), px(0.0))),
+        "Quick-Glance Wayland LayerShell margin must reflect HUD avoidance"
+    );
+    assert!(expected_qg_top >= hud_plan.target_bounds.bottom());
 }
 
 #[test]
@@ -859,6 +884,41 @@ fn gui_11_auto_collapsed_sidebar_renders_toolbar_host_switcher_and_picker() -> g
         vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
         "win-gaming"
     );
+
+    // Mixed input: open on `win-gaming` (2), press Up to highlight `linux-ml` (1), then click
+    // original `win-gaming` (2) -> picker must close and stay on `win-gaming` (NOT commit `linux-ml`).
+    let switcher_after = vcx
+        .debug_bounds("baro-toolbar-host-switcher")
+        .expect("toolbar host switcher after commit");
+    vcx.simulate_click(switcher_after.center(), Modifiers::none());
+    vcx.simulate_keystrokes("up");
+    let win_choice = vcx
+        .debug_bounds("baro-host-choice-2")
+        .expect("win-gaming choice");
+    vcx.simulate_click(win_choice.center(), Modifiers::none());
+    assert!(
+        vcx.debug_bounds("baro-host-choice-0").is_none(),
+        "clicking original host must dismiss Switch host picker"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
+        "win-gaming",
+        "clicking original host after keyboard move must keep original host"
+    );
+
+    // Pointer selection: open picker and click `mbp-m4` (0) -> switches cleanly.
+    let switcher_again = vcx
+        .debug_bounds("baro-toolbar-host-switcher")
+        .expect("toolbar host switcher for pointer click");
+    vcx.simulate_click(switcher_again.center(), Modifiers::none());
+    let mbp_choice = vcx
+        .debug_bounds("baro-host-choice-0")
+        .expect("mbp-m4 choice");
+    vcx.simulate_click(mbp_choice.center(), Modifiers::none());
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
+        "mbp-m4"
+    );
     close_gui(vcx);
 
     // 2. 2.0x text zoom at 1440x900 also auto-collapses sidebar and exposes toolbar host switcher.
@@ -874,6 +934,80 @@ fn gui_11_auto_collapsed_sidebar_renders_toolbar_host_switcher_and_picker() -> g
             .is_some()
     );
     close_gui(zoom_vcx);
+    Ok(())
+}
+
+#[test]
+fn gui_11_overflowing_host_picker_scrolls_keyboard_selection_into_view() -> gpui::Result<()> {
+    use baro_core::hosts::PeerStatus;
+    use baro_core::types::HostId;
+
+    let mut slots = Vec::new();
+    let mut sims = Vec::new();
+    for idx in 0..14_u32 {
+        slots.push((
+            HostId::new(format!("node-{idx:02}")).expect("host id"),
+            if idx == 0 {
+                PeerStatus::Local
+            } else {
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(idx + 2),
+                }
+            },
+        ));
+        sims.push(SimCollector::new(100 + u64::from(idx)));
+    }
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 10);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 60_000,
+        last_tick: Instant::now(),
+    };
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(size(px(760.0), px(360.0)), |window, cx| {
+        BaroGuiView::new(state, source, window, cx)
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    let switcher = vcx
+        .debug_bounds("baro-toolbar-host-switcher")
+        .expect("toolbar host switcher");
+    vcx.simulate_click(switcher.center(), Modifiers::none());
+    let picker_viewport = vcx
+        .debug_bounds("baro-host-picker-scroll")
+        .expect("scrollable host picker viewport");
+    let last_initial = vcx
+        .debug_bounds("baro-host-choice-13")
+        .expect("last host row");
+    assert!(
+        last_initial.bottom() > picker_viewport.bottom(),
+        "14 hosts in 360px window must overflow picker viewport initially"
+    );
+
+    for _ in 0..13 {
+        vcx.simulate_keystrokes("down");
+    }
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let last_scrolled = vcx
+        .debug_bounds("baro-host-choice-13")
+        .expect("scrolled last host row");
+    assert!(
+        last_scrolled.top() >= picker_viewport.top() - px(1.0)
+            && last_scrolled.bottom() <= picker_viewport.bottom() + px(1.0),
+        "keyboard navigation must scroll highlighted host into picker viewport: row={last_scrolled:?} vp={picker_viewport:?}"
+    );
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.state.active_view().host_label.to_owned()),
+        "node-13"
+    );
+    close_gui(vcx);
     Ok(())
 }
 
@@ -934,18 +1068,21 @@ fn gui_10_focus_recovers_when_focused_workspace_control_unmounts() -> gpui::Resu
     Ok(())
 }
 
-#[test]
-fn gui_01_10_tab_auto_scrolls_focused_sidebar_lenses_and_workloads_at_900x420() -> gpui::Result<()>
-{
-    let (view, mut vcx) = open_multi_host_gui(1, Density::Comfortable, size(px(900.0), px(420.0)))?;
-    // Seed 10 extra active processes so workload rows overflow the 420px workspace scroll viewport.
+fn seed_overflowing_workers(
+    view: &Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+    count: u32,
+) -> gpui::Result<()> {
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
             if let Some(mut snap) = gui.state.active_view().snapshot.cloned() {
                 snap.timestamp_ms += 1_000;
-                for extra in 0..10_u32 {
+                for extra in 0..count {
+                    let Some(pid) = Pid::new(5100 + extra) else {
+                        continue;
+                    };
                     snap.processes.push(ProcessSample {
-                        pid: Pid::new(5100 + extra).expect("pid"),
+                        pid,
                         ppid: 1,
                         name: Arc::from(format!("tab-worker-{extra}")),
                         cmdline: Arc::from(format!("tab-worker-{extra} --run")),
@@ -964,6 +1101,14 @@ fn gui_01_10_tab_auto_scrolls_focused_sidebar_lenses_and_workloads_at_900x420() 
     });
     vcx.refresh()?;
     vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn gui_01_10_tab_auto_scrolls_focused_sidebar_lenses_and_workloads_at_900x420() -> gpui::Result<()>
+{
+    let (view, mut vcx) = open_multi_host_gui(1, Density::Comfortable, size(px(900.0), px(420.0)))?;
+    seed_overflowing_workers(&view, &mut vcx, 10)?;
 
     let rail_viewport = vcx
         .debug_bounds("baro-rail-scroll")
@@ -989,6 +1134,39 @@ fn gui_01_10_tab_auto_scrolls_focused_sidebar_lenses_and_workloads_at_900x420() 
         preview_bounds.top() >= rail_viewport.top()
             && preview_bounds.bottom() <= rail_viewport.bottom() + px(1.0),
         "focused sidebar Preview lenses must auto-scroll into rail viewport: row={preview_bounds:?} rail={rail_viewport:?}"
+    );
+
+    // Tab forward into workspace, scroll sidebar back to top, then Shift+Tab back to Preview lenses:
+    // scroll cache invalidation must re-reveal Preview lenses cleanly!
+    vcx.simulate_keystrokes("tab");
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: rail_viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::default(),
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let preview_offscreen = vcx
+        .debug_bounds("rail-preview")
+        .expect("Preview lenses after scroll top");
+    assert!(
+        preview_offscreen.bottom() > rail_viewport.bottom(),
+        "scrolling sidebar to top must move Preview lenses below viewport: row={preview_offscreen:?} rail={rail_viewport:?}"
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let preview_rerevealed = vcx
+        .debug_bounds("rail-preview")
+        .expect("Preview lenses re-revealed on Shift+Tab");
+    assert!(
+        preview_rerevealed.top() >= rail_viewport.top()
+            && preview_rerevealed.bottom() <= rail_viewport.bottom() + px(1.0),
+        "Shift+Tab back to Preview lenses must re-reveal it after scrolling sidebar to top: row={preview_rerevealed:?} rail={rail_viewport:?}"
     );
 
     let ws_viewport = vcx

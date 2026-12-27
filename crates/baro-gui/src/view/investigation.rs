@@ -1,5 +1,6 @@
 use super::{
-    BaroGuiView, GuiAction, GuiPalette, MONO_FONT, dot_badge, format_peer_status, tabular_features,
+    BaroGuiView, GuiAction, GuiPalette, MONO_FONT, dot_badge, format_peer_status,
+    scroll_overflow_indicator, tabular_features,
 };
 use crate::state::Panel;
 use gpui::{
@@ -101,8 +102,18 @@ impl BaroGuiView {
             }
         } else if matches!(panel, Panel::Hosts { .. }) {
             match key {
-                "down" | "j" => self.state.step_host_picker(1),
-                "up" | "k" => self.state.step_host_picker(-1),
+                "down" | "j" => {
+                    self.state.step_host_picker(1);
+                    if let Some(Panel::Hosts { selected, .. }) = self.state.panel {
+                        self.host_picker_scroll.scroll_to_item(selected);
+                    }
+                }
+                "up" | "k" => {
+                    self.state.step_host_picker(-1);
+                    if let Some(Panel::Hosts { selected, .. }) = self.state.panel {
+                        self.host_picker_scroll.scroll_to_item(selected);
+                    }
+                }
                 "enter" => self.state.keep_host_picker(),
                 _ => {}
             }
@@ -376,21 +387,40 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (title, hint) = self.panel_header_copy(panel);
-        let body = div()
-            .id("investigation-content")
-            .overflow_y_scroll()
-            .min_h_0()
-            .child(match panel {
-                Panel::Guide => Self::guide(pal, cx),
-                Panel::Lenses { .. } => self.lens_choices(pal, cx),
-                Panel::Hosts { .. } => self.host_choices(pal, cx),
-                Panel::Changes(report) => Self::report(report, pal),
-                Panel::Example(report) => Self::report(report, pal).child(
-                    div().text_color(pal.text_secondary).text_xs()
-                        .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")) ,
-                Panel::About => about(cx),
-                Panel::Notice(message) => div().text_sm().py_2().child(*message),
-            });
+        let body: gpui::AnyElement = if matches!(panel, Panel::Hosts { .. }) {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(self.host_choices(pal, cx))
+                .child(scroll_overflow_indicator(
+                    self.host_picker_scroll.clone(),
+                    pal.bg_elevated,
+                    pal,
+                    "baro-host-picker-scroll-cue",
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .id("investigation-content")
+                .overflow_y_scroll()
+                .min_h_0()
+                .child(match panel {
+                    Panel::Guide => Self::guide(pal, cx),
+                    Panel::Lenses { .. } => self.lens_choices(pal, cx),
+                    Panel::Hosts { .. } => div(),
+                    Panel::Changes(report) => Self::report(report, pal),
+                    Panel::Example(report) => Self::report(report, pal).child(
+                        div().text_color(pal.text_secondary).text_xs()
+                            .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")),
+                    Panel::About => about(cx),
+                    Panel::Notice(message) => div().text_sm().py_2().child(*message),
+                })
+                .into_any_element()
+        };
         let footer = Self::investigation_footer(panel, pal, cx);
         div()
             .id("investigation")
@@ -613,8 +643,19 @@ impl BaroGuiView {
         }
         body
     }
-    fn host_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap_2().text_sm();
+    fn host_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let mut body = div()
+            .id("host-picker-scroll")
+            .debug_selector(|| String::from("baro-host-picker-scroll"))
+            .track_scroll(&self.host_picker_scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_sm();
         let selected_idx = match self.state.panel {
             Some(Panel::Hosts { selected, .. }) => selected,
             _ => self.state.active_host_index(),
@@ -687,8 +728,7 @@ impl BaroGuiView {
                             .child(watts_text),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.select_host(idx);
-                        this.state.keep_host_picker();
+                        this.state.commit_host_picker(idx);
                         cx.notify();
                     })),
             );

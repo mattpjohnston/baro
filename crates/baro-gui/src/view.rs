@@ -437,6 +437,11 @@ impl WorkspaceFocusState {
         self.mounted_keys.clear();
     }
 
+    fn clear_scroll_caches(&self) {
+        self.last_rail_scroll.set(None);
+        self.last_workspace_scroll.set(None);
+    }
+
     fn track_handle(
         &mut self,
         key: impl Into<SharedString>,
@@ -588,6 +593,7 @@ pub struct BaroGuiView {
     workspace_focus: WorkspaceFocusState,
     ribbon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     rail_scroll: ScrollHandle,
+    host_picker_scroll: ScrollHandle,
     workspace_scrolls: HashMap<usize, ScrollHandle>,
     palette_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
@@ -598,6 +604,8 @@ pub struct BaroGuiView {
     quick_glance_lifecycle: QuickGlanceLifecycle,
     quick_glance_generation: u64,
     active_quick_glance_bounds: Option<Bounds<Pixels>>,
+    last_quick_glance_anchor: Option<TrayAnchorPoint>,
+    last_overlay_text_scale: f32,
     last_quick_glance_blur: Option<Instant>,
     main_window_id: Option<WindowId>,
     keep_alive_in_tray: bool,
@@ -674,7 +682,10 @@ impl BaroGuiView {
         let poll_task = Self::spawn_poll_task(&source, &state, window, cx);
 
         let init_backend = settings_backend_for(&source);
-        let init_display = crate::overlay_sys::DisplayPreferences::default();
+        let init_display = crate::overlay_sys::display_preferences(
+            crate::overlay_sys::DisplayPreferences::default(),
+        );
+        let init_text_scale = init_display.text_scale.max(cx.text_scale_factor());
         let mut view = Self {
             state,
             settings: SettingsEditor::default(),
@@ -686,7 +697,7 @@ impl BaroGuiView {
             last_preferences_check: Instant::now(),
             refreshing_lenses: false,
             os_appearance: init_os_appearance,
-            display: crate::overlay_sys::display_preferences(init_display),
+            display: init_display,
             text_size_override: None,
             display_refresh: None,
             motion: MotionRuntime::default(),
@@ -695,6 +706,7 @@ impl BaroGuiView {
             workspace_focus: WorkspaceFocusState::default(),
             ribbon_bounds: Rc::new(Cell::new(None)),
             rail_scroll: ScrollHandle::new(),
+            host_picker_scroll: ScrollHandle::new(),
             workspace_scrolls: HashMap::new(),
             palette_scroll: ScrollHandle::new(),
             report_scroll: ScrollHandle::new(),
@@ -705,6 +717,8 @@ impl BaroGuiView {
             quick_glance_lifecycle: QuickGlanceLifecycle::Closed,
             quick_glance_generation: 0,
             active_quick_glance_bounds: None,
+            last_quick_glance_anchor: None,
+            last_overlay_text_scale: init_text_scale,
             last_quick_glance_blur: None,
             main_window_id: None,
             keep_alive_in_tray: false,
@@ -1043,12 +1057,36 @@ impl BaroGuiView {
         }
     }
 
-    fn overlay_toolbar_clearance(&self, window: Option<&Window>) -> Pixels {
-        let Some(win) = window else {
+    fn overlay_toolbar_clearance(&self, has_main_window: bool, cx: &gpui::App) -> Pixels {
+        if !has_main_window {
             return px(0.0);
-        };
-        let scale = (win.rem_size() / px(16.0)).max(1.0);
+        }
+        let scale = self.text_scale(cx).max(1.0);
         px(self.state.platform_chrome().toolbar_height_px * scale + 8.0)
+    }
+
+    fn reposition_overlays_for_text_scale(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.text_scale(cx);
+        if (current - self.last_overlay_text_scale).abs() <= 0.001 {
+            return;
+        }
+        self.last_overlay_text_scale = current;
+        let reopen_hud = self.is_hud_active() && !self.is_hud_in_window();
+        let reopen_qg = self.is_quick_glance_open();
+        if reopen_hud && reopen_qg {
+            self.active_quick_glance_bounds = None;
+        }
+        if reopen_hud {
+            self.open_hud_overlay_inner(window, cx);
+        }
+        if reopen_qg {
+            let anchor = self.last_quick_glance_anchor;
+            self.open_quick_glance(anchor, window, cx);
+        }
     }
 
     /// Whether this desktop window is running as a strictly offline reopened-report viewer.
@@ -1117,7 +1155,7 @@ impl BaroGuiView {
             wayland_layer_shell,
         };
         let top_clearance = if anchor.is_none() {
-            self.overlay_toolbar_clearance(window)
+            self.overlay_toolbar_clearance(self.main_window_id.is_some(), cx)
         } else {
             px(0.0)
         };
@@ -1125,6 +1163,7 @@ impl BaroGuiView {
             .then_some(self.active_hud_bounds)
             .flatten();
         let plan = build_quick_glance_window_plan_avoiding(target, top_clearance, avoid_hud);
+        self.last_quick_glance_anchor = anchor;
         self.active_quick_glance_bounds = Some(plan.target_bounds);
         let main_entity = cx.entity();
         self.quick_glance_lifecycle = QuickGlanceLifecycle::Opening { generation };
@@ -1254,7 +1293,7 @@ impl BaroGuiView {
             display_bounds
         };
         let corner = self.state.hud_corner;
-        let top_clearance = self.overlay_toolbar_clearance(window);
+        let top_clearance = self.overlay_toolbar_clearance(self.main_window_id.is_some(), cx);
         let avoid_qg = self
             .is_quick_glance_open()
             .then_some(self.active_quick_glance_bounds)
@@ -1857,6 +1896,27 @@ impl BaroGuiView {
         cx.notify();
     }
 
+    fn execute_palette_action(
+        &mut self,
+        action: GuiAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette_view();
+        if !matches!(
+            action,
+            GuiAction::OpenReportPreview
+                | GuiAction::CloseReportPreview
+                | GuiAction::CopyReportJson
+                | GuiAction::CopyReportSummary
+                | GuiAction::ExportReport
+                | GuiAction::ReopenReport
+        ) {
+            self.state.close_report_preview();
+        }
+        self.dispatch_gui_action(action, window, cx);
+    }
+
     fn handle_palette_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1877,32 +1937,18 @@ impl BaroGuiView {
                     .scroll_to_item(self.state.palette_selected);
             }
             "enter" if !event.is_held => {
-                let executed = self.state.execute_selected_palette_command();
-                self.reset_palette_scroll();
-                match executed {
-                    Some(GuiAction::ToggleHudOverlay) => self.toggle_hud_overlay(window, cx),
-                    Some(GuiAction::ToggleQuickGlance) => {
-                        self.toggle_quick_glance(Some(window), cx);
-                    }
-                    Some(GuiAction::CycleHudCorner) => {
-                        self.reanchor_hud_after_corner_change(window, cx);
-                    }
-                    Some(
-                        action @ (GuiAction::ToggleTheme
-                        | GuiAction::SetTheme(_)
-                        | GuiAction::ToggleDensity),
-                    ) => {
-                        self.remember_appearance(action, cx);
-                        self.sync_platform_appearance(window, cx);
-                    }
-                    Some(GuiAction::OpenSettings) => self.open_settings(cx),
-                    Some(GuiAction::OpenPreferences) => self.open_preferences(cx),
-                    Some(GuiAction::CopyReportJson) => self.copy_report_json(cx),
-                    Some(GuiAction::CopyReportSummary) => self.copy_report_summary(cx),
-                    Some(GuiAction::OpenReportPreview | GuiAction::ReopenReport) => {
-                        self.report_scroll = ScrollHandle::new();
-                    }
-                    _ => {}
+                let filtered = self.state.filtered_palette_commands();
+                let selected = filtered
+                    .get(
+                        self.state
+                            .palette_selected
+                            .min(filtered.len().saturating_sub(1)),
+                    )
+                    .map(|entry| entry.action);
+                if let Some(action) = selected {
+                    self.execute_palette_action(action, window, cx);
+                } else {
+                    self.close_palette_view();
                 }
             }
             "backspace" => {
@@ -2583,6 +2629,7 @@ impl Render for BaroGuiView {
             self.sync_platform_appearance(window, cx);
         }
         window.set_rem_size(px(16.0 * self.text_scale(cx)));
+        self.reposition_overlays_for_text_scale(Some(window), cx);
         let pal = self.palette();
         self.sync_modal_focus(window, cx);
         let content = self.render_workspace_shell(&pal, window, cx);
@@ -2721,6 +2768,7 @@ impl BaroGuiView {
                     (scale < system && *new >= system) || (scale > system && *new <= system);
                 !crossed && (*new - system).abs() > f32::EPSILON
             });
+            self.reposition_overlays_for_text_scale(Some(window), cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -2729,6 +2777,8 @@ impl BaroGuiView {
         if plain && (!self.modal_open() || self.prefs_ui.open) && key == "tab" {
             if self.prefs_ui.open {
                 self.prefs_ui.last_scrolled_focus.set(None);
+            } else {
+                self.workspace_focus.clear_scroll_caches();
             }
             if ev.keystroke.modifiers.shift {
                 window.focus_prev(cx);
@@ -2825,6 +2875,9 @@ impl BaroGuiView {
             .text_color(pal.text_primary)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.open_host_picker();
+                this.host_picker_scroll = ScrollHandle::new();
+                this.host_picker_scroll
+                    .scroll_to_item(this.state.active_host_index());
                 cx.notify();
             }))
             .child(dot_badge(pal.status_color(host_health)))
@@ -5052,19 +5105,7 @@ impl BaroGuiView {
             .justify_between()
             .gap_3()
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.close_palette_view();
-                if !matches!(
-                    action,
-                    GuiAction::OpenReportPreview
-                        | GuiAction::CloseReportPreview
-                        | GuiAction::CopyReportJson
-                        | GuiAction::CopyReportSummary
-                        | GuiAction::ExportReport
-                        | GuiAction::ReopenReport
-                ) {
-                    this.state.close_report_preview();
-                }
-                this.dispatch_gui_action(action, window, cx);
+                this.execute_palette_action(action, window, cx);
                 cx.notify();
             }))
             .child(div().text_xs().child(cmd.label.clone()))
@@ -10023,6 +10064,148 @@ mod prefs_view_tests {
         assert_eq!(persisted.light_theme, LightTheme::Daylight);
         assert_eq!(persisted.dark_theme, DarkTheme::Instrument);
         assert_eq!(persisted.motion, MotionStyle::Off);
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_toolbar_clearance_uses_view_text_scale_at_startup_and_from_quick_glance()
+    -> gpui::Result<()> {
+        let mut cx = gpui::TestAppContext::single();
+        let startup_clearance_slot = Rc::new(Cell::new(px(0.0)));
+        let startup_rem_slot = Rc::new(Cell::new(px(0.0)));
+        let slot_c = Rc::clone(&startup_clearance_slot);
+        let slot_r = Rc::clone(&startup_rem_slot);
+        let window = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
+            let mut gui = BaroGuiView::new(
+                GuiState::new(GuiThemeMode::Dark, Density::Comfortable),
+                TelemetrySource::DemoSingle {
+                    sim: SimCollector::new(7),
+                    tick_ms: 60_000,
+                    last_tick: Instant::now(),
+                },
+                window,
+                cx,
+            );
+            gui.display.text_scale = 2.0;
+            // Startup `--hud` path in `main.rs` runs inside the window build closure before first `render()`.
+            slot_r.set(window.rem_size());
+            slot_c.set(gui.overlay_toolbar_clearance(gui.main_window_id.is_some(), cx));
+            gui
+        });
+        let view = window.root(&mut cx)?;
+        let expected_2x = px(view
+            .read_with(&cx, |gui, _| gui.state.platform_chrome().toolbar_height_px)
+            * 2.0
+            + 8.0);
+        assert_eq!(startup_rem_slot.get(), px(16.0));
+        assert_eq!(startup_clearance_slot.get(), expected_2x);
+
+        // 2. Quick-Glance HUD-toggle path (passing a separate 1.0x-rem window while main view is at 2.0x):
+        let qg_window = cx.open_window(size(px(340.0), px(340.0)), |_, _| gpui::Empty);
+        let qg_clearance = qg_window.update(&mut cx, |_, qg_win, cx| {
+            assert_eq!(qg_win.rem_size(), px(16.0));
+            view.read_with(cx, |gui, cx| {
+                gui.overlay_toolbar_clearance(gui.main_window_id.is_some(), cx)
+            })
+        })?;
+        assert_eq!(qg_clearance, expected_2x);
+
+        // 3. Changing text scale repositions active detached HUD clearance cleanly.
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.refresh()?;
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |gui, cx| {
+                gui.display.text_scale = 1.0;
+                gui.text_size_override = Some(1.0);
+                gui.last_overlay_text_scale = 1.0;
+                gui.open_hud_overlay(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let bounds_1x = vcx
+            .read_entity(&view, |gui, _| gui.active_hud_bounds)
+            .expect("hud bounds at 1x");
+        vcx.update(|window, cx| {
+            view.update(cx, |gui, cx| {
+                gui.text_size_override = Some(2.0);
+                gui.reposition_overlays_for_text_scale(Some(window), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let bounds_2x = vcx
+            .read_entity(&view, |gui, _| gui.active_hud_bounds)
+            .expect("hud bounds at 2x");
+        assert!(
+            bounds_2x.origin.y >= expected_2x && bounds_2x.origin.y > bounds_1x.origin.y,
+            "HUD must reposition downward for 2x toolbar clearance: 1x={bounds_1x:?} 2x={bounds_2x:?}"
+        );
+
+        let _ = qg_window.update(&mut cx, |_, win, _| win.remove_window());
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_palette_export_and_reopen_advance_report_status_epoch_once() -> gpui::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("baro-gui-pal-report-epoch-{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let mut cx = gpui::TestAppContext::single();
+        let mut sim = SimCollector::new(7);
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        for snap in sim.preseed_history(30) {
+            state.push_local_snapshot(snap);
+        }
+        state.set_report_export_dir(dir.clone());
+        let window = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            BaroGuiView::new(
+                state,
+                TelemetrySource::DemoSingle {
+                    sim,
+                    tick_ms: 60_000,
+                    last_tick: Instant::now(),
+                },
+                window,
+                cx,
+            )
+        });
+        let view = window.root(&mut cx)?;
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.refresh()?;
+        vcx.run_until_parked();
+
+        let epoch_before = vcx.read_entity(&view, |gui, _| gui.report_status_epoch);
+        vcx.simulate_keystrokes("ctrl-k e x p o r t space r e p o r t enter");
+        let epoch_after_export = vcx.read_entity(&view, |gui, _| gui.report_status_epoch);
+        let exported_files: Vec<_> = std::fs::read_dir(&dir)?.filter_map(Result::ok).collect();
+        assert_eq!(
+            epoch_after_export,
+            epoch_before + 1,
+            "keyboard palette export must advance report_status_epoch exactly once"
+        );
+        assert_eq!(
+            exported_files.len(),
+            1,
+            "keyboard palette export must write exactly one report file (never double-export)"
+        );
+
+        vcx.simulate_keystrokes("escape ctrl-k r e o p e n space r e p o r t enter");
+        let epoch_after_reopen = vcx.read_entity(&view, |gui, _| gui.report_status_epoch);
+        assert_eq!(
+            epoch_after_reopen,
+            epoch_after_export + 1,
+            "keyboard palette reopen must advance report_status_epoch exactly once"
+        );
 
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
