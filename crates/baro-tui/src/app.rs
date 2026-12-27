@@ -182,6 +182,12 @@ enum SavedPreviewSelection {
     Saved(Option<String>),
 }
 
+#[derive(Debug, Clone)]
+struct SavedFilterEdit {
+    filter_text: String,
+    selected_workload_id: Option<String>,
+}
+
 /// Pure, testable TUI state machine supporting single-host and multi-host peer switching.
 #[derive(Debug)]
 pub struct AppState {
@@ -207,7 +213,7 @@ pub struct AppState {
     held_auto_lens: Option<usize>,
     pub input_mode: InputMode,
     pub filter_text: String,
-    saved_filter_text: Option<String>,
+    saved_filter_edit: Option<SavedFilterEdit>,
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
     pinned_baseline: Option<PinnedBaseline>,
@@ -263,7 +269,7 @@ impl AppState {
             held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
-            saved_filter_text: None,
+            saved_filter_edit: None,
             palette,
             last_poll_error: None,
             pinned_baseline: None,
@@ -333,7 +339,7 @@ impl AppState {
             held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
-            saved_filter_text: None,
+            saved_filter_edit: None,
             palette,
             last_poll_error: None,
             pinned_baseline: None,
@@ -824,7 +830,7 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
-        self.saved_filter_text = None;
+        self.saved_filter_edit = None;
         self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
         self.sync_auto_hold();
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
@@ -1718,7 +1724,10 @@ impl AppState {
                 return LoopAction::Redraw;
             }
             KeyCode::Char('/') if self.active_snapshot().is_some() => {
-                self.saved_filter_text = Some(self.filter_text.clone());
+                self.saved_filter_edit = Some(SavedFilterEdit {
+                    filter_text: self.filter_text.clone(),
+                    selected_workload_id: self.selected_workload_id.clone(),
+                });
                 self.input_mode = InputMode::Filtering;
                 return LoopAction::Redraw;
             }
@@ -2142,14 +2151,15 @@ impl AppState {
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         match key.code {
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                self.saved_filter_text = None;
+                self.saved_filter_edit = None;
                 self.input_mode = InputMode::Normal;
                 LoopAction::Redraw
             }
             KeyCode::Esc if key.kind == KeyEventKind::Press => {
-                if let Some(prev) = self.saved_filter_text.take() {
-                    self.filter_text = prev;
-                    self.reconcile_filter_selection();
+                if let Some(prev) = self.saved_filter_edit.take() {
+                    self.filter_text = prev.filter_text;
+                    self.selected_workload_id = prev.selected_workload_id;
+                    self.reconcile_selection();
                 }
                 self.input_mode = InputMode::Normal;
                 LoopAction::Redraw

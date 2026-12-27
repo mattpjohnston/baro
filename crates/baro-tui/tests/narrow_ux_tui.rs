@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
+use baro_core::pairing::{AccessScope, EndpointIdHex, PeerGrant};
 use baro_core::profiles::{LensBook, LensConfig, Profile};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, Lens, Percent};
@@ -114,6 +115,12 @@ fn inline_inspector_renders_two_pids_and_hairline_across_all_sizes_and_side_gutt
             ["1010", "1011"],
             &format!("with comparison {w}x{h}"),
         )?;
+        assert!(
+            screen_comp.contains("Baseline period")
+                || screen_comp.contains("Comparison")
+                || screen_comp.contains("->"),
+            "Comparison summary vanished while inline Inspector was open at {w}x{h}:\n{screen_comp}"
+        );
 
         // Verify no orphaned trailing `Active` bucket heading immediately above the divider.
         let lines: Vec<&str> = screen_comp.lines().collect();
@@ -128,7 +135,75 @@ fn inline_inspector_renders_two_pids_and_hairline_across_all_sizes_and_side_gutt
         }
     }
 
-    // 2. Side-by-side Inspector at 116x40 has clean horizontal gutter and unclipped State values.
+    Ok(())
+}
+
+#[test]
+fn auto_gaming_keeps_comparison_and_two_pids_visible_at_45x20_and_100x30() -> TestResult {
+    // Gaming + Auto (6 subsystem rows) with Comparison AND Inspector keeps BOTH visible at 45x20 & 100x30.
+    for (w, h) in [(45_u16, 20_u16), (58, 24), (100, 30)] {
+        let mut sim = SimCollector::with_scenario(7, SimScenario::GamingStutter);
+        let mut frames = sim.preseed_history(120);
+        let helper_pid = baro_core::types::Pid::new(9099).ok_or("helper pid")?;
+        for frame in &mut frames {
+            if let Some(parent) = frame
+                .processes
+                .iter()
+                .max_by(|a, b| a.cpu_pct.value().total_cmp(&b.cpu_pct.value()))
+                .cloned()
+            {
+                let mut child = parent.clone();
+                child.pid = helper_pid;
+                child.ppid = parent.pid.get();
+                frame.processes.push(child);
+            }
+        }
+        let mut gaming = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark))
+            .with_demo_mode(true);
+        assert_eq!(
+            gaming.handle_key(press(KeyCode::Char('2'))),
+            LoopAction::Redraw
+        );
+        assert_eq!(
+            gaming.handle_key(press(KeyCode::Char('c'))),
+            LoopAction::Redraw
+        );
+        let pids: Vec<String> = gaming
+            .selected_workload()
+            .ok_or("missing gaming workload")?
+            .group
+            .members
+            .iter()
+            .take(2)
+            .map(|m| m.pid.get().to_string())
+            .collect();
+        assert_eq!(pids.len(), 2, "expected gaming workload with >= 2 PIDs");
+        assert_eq!(gaming.handle_key(press(KeyCode::Enter)), LoopAction::Redraw);
+        let screen_gaming = render_to_string(&gaming, w, h);
+        assert_inline_inspector_has_two_pids_and_hairline(
+            &screen_gaming,
+            [
+                pids.first().map_or("", String::as_str),
+                pids.get(1).map_or("", String::as_str),
+            ],
+            &format!("Auto Gaming comparison+inspector {w}x{h}"),
+        )?;
+        assert!(
+            screen_gaming.contains("Baseline period")
+                || screen_gaming.contains("Comparison")
+                || screen_gaming.contains("->"),
+            "Auto Gaming comparison vanished alongside Inspector at {w}x{h}:\n{screen_gaming}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn side_inspector_at_116x40_keeps_gutter_and_vertical_stability_across_live_transitions()
+-> TestResult {
+    // Side-by-side Inspector at 116x40 has clean horizontal gutter, unclipped State values,
+    // and keeps Process tree + PID rows vertically stable across Active -> Pressured -> Active.
     let mut side = demo_ml_state(120);
     side.handle_key(press(KeyCode::Char('c')));
     side.handle_key(press(KeyCode::Enter));
@@ -158,6 +233,68 @@ fn inline_inspector_renders_two_pids_and_hairline_across_all_sizes_and_side_gutt
         leading_spaces >= 3,
         "expected clean >= 3-space gutter between left I/O and right Inspector at 116x40, got {leading_spaces} in {collision_row:?}"
     );
+
+    // Live transition Active -> Pressured -> Active at 116x40 and 148x40 must not shift Process tree rows.
+    for w in [116_u16, 148] {
+        let frames =
+            SimCollector::with_scenario(11, SimScenario::MlDataloader).preseed_history(120);
+        let active_frame = frames.first().ok_or("missing active frame")?.clone();
+        let mut live = AppState::with_history(
+            vec![active_frame.clone()],
+            ThemePalette::from_kind(ThemeKind::Dark),
+        );
+        live.handle_key(press(KeyCode::Enter));
+        let active_screen = render_to_string(&live, w, 40);
+        assert!(
+            active_screen.contains("State: Active"),
+            "expected Active inspector state at {w}x40:\n{active_screen}"
+        );
+        let active_tree_row = active_screen
+            .lines()
+            .position(|l| l.contains("Process tree"))
+            .ok_or("missing Process tree on active frame")?;
+
+        // Push enough consecutive stall frames to cross stabilizer hysteresis into Pressured.
+        for stall in frames.get(77..83).ok_or("missing stall frames")? {
+            live.push_snapshot(stall.clone());
+        }
+        let pressured_screen = render_to_string(&live, w, 40);
+        assert!(
+            pressured_screen.contains("State: Pressured"),
+            "expected Pressured inspector state at {w}x40:\n{pressured_screen}"
+        );
+        let pressured_tree_row = pressured_screen
+            .lines()
+            .position(|l| l.contains("Process tree"))
+            .ok_or("missing Process tree on pressured frame")?;
+
+        let last_ts = frames
+            .get(82)
+            .map_or(active_frame.timestamp_ms, |f| f.timestamp_ms);
+        for step in 1..=6_u64 {
+            let mut rec = active_frame.clone();
+            rec.timestamp_ms = last_ts.saturating_add(step * 1_000);
+            live.push_snapshot(rec);
+        }
+        let recovered_screen = render_to_string(&live, w, 40);
+        assert!(
+            recovered_screen.contains("State: Active"),
+            "expected recovered Active inspector state at {w}x40:\n{recovered_screen}"
+        );
+        let recovered_tree_row = recovered_screen
+            .lines()
+            .position(|l| l.contains("Process tree"))
+            .ok_or("missing Process tree on recovery frame")?;
+
+        assert_eq!(
+            active_tree_row, pressured_tree_row,
+            "Inspector Process tree shifted row during Active -> Pressured at {w}x40:\n--- active ---\n{active_screen}\n--- pressured ---\n{pressured_screen}"
+        );
+        assert_eq!(
+            pressured_tree_row, recovered_tree_row,
+            "Inspector Process tree shifted row during Pressured -> Active at {w}x40"
+        );
+    }
     Ok(())
 }
 
@@ -166,7 +303,18 @@ fn zero_result_filter_empty_hint_narrow_indicator_caret_scroll_and_esc_cancel() 
     let mut state = demo_ml_state(120);
     let long_unicode = "🚀🔥日本語_long_unicode_filter_🧪⚡_train";
 
-    // 1. Esc while typing cancels an edit back to empty filter.
+    // 1. Esc while typing cancels an edit back to empty filter AND restores original selected workload.
+    let first_id = state.selected_workload_id.clone();
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j'))),
+        LoopAction::Redraw
+    );
+    let second_id = state.selected_workload_id.clone();
+    assert!(
+        second_id.is_some() && second_id != first_id,
+        "expected distinct second workload selected before filter edit"
+    );
+
     assert_eq!(
         state.handle_key(press(KeyCode::Char('/'))),
         LoopAction::Redraw
@@ -195,11 +343,23 @@ fn zero_result_filter_empty_hint_narrow_indicator_caret_scroll_and_esc_cancel() 
         );
     }
 
-    // Esc cancels edit and restores prior empty filter and visible workloads.
+    // Esc cancels zero-result edit and restores prior empty filter AND exact 2nd workload selection.
     assert_eq!(state.handle_key(press(KeyCode::Esc)), LoopAction::Redraw);
     assert_eq!(state.input_mode, InputMode::Normal);
     assert_eq!(state.filter_text, "");
+    assert_eq!(state.selected_workload_id, second_id);
     assert!(state.display_workloads().len() >= 2);
+
+    // Esc also restores original selection when typing temporarily matched a different row (`train`).
+    state.handle_key(press(KeyCode::Char('/')));
+    for ch in "train".chars() {
+        state.handle_key(press(KeyCode::Char(ch)));
+    }
+    assert_eq!(state.selected_workload_id, first_id);
+    state.handle_key(press(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.filter_text, "");
+    assert_eq!(state.selected_workload_id, second_id);
 
     // 2. Esc while editing over an already committed filter restores that committed filter.
     state.handle_key(press(KeyCode::Char('/')));
@@ -248,6 +408,55 @@ fn zero_result_filter_empty_hint_narrow_indicator_caret_scroll_and_esc_cancel() 
     }
 
     // Pressing Esc in Normal mode clears the committed filter cleanly.
+    state.handle_key(press(KeyCode::Esc));
+    assert_eq!(state.filter_text, "");
+    assert!(state.display_workloads().len() >= 2);
+}
+
+#[test]
+fn zero_result_filter_recovery_hint_matches_active_esc_precedence() {
+    let mut state = demo_ml_state(120);
+    state.handle_key(press(KeyCode::Char('/')));
+    for ch in "no_match_for_mode_hint".chars() {
+        state.handle_key(press(KeyCode::Char(ch)));
+    }
+    state.handle_key(press(KeyCode::Enter));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_eq!(state.display_workloads().len(), 0);
+
+    // Filter recovery hint reflects active Esc precedence when Inspector or LensSwitcher is open.
+    state.inspector_open = true;
+    for (w, h) in [(58_u16, 24_u16), (110, 32)] {
+        let insp_zero = render_to_string(&state, w, h);
+        assert!(
+            !insp_zero.contains("[Esc] to clear") && !insp_zero.contains("[Esc] Clear"),
+            "hint falsely promised [Esc] clears filter while Inspector is open at {w}x{h}:\n{insp_zero}"
+        );
+        assert!(
+            insp_zero.contains("close inspector")
+                || insp_zero.contains("close insp.")
+                || insp_zero.contains("[Esc] Close"),
+            "expected Inspector-first Esc hint at {w}x{h}:\n{insp_zero}"
+        );
+    }
+    // Pressing Esc once closes Inspector without clearing the filter.
+    state.handle_key(press(KeyCode::Esc));
+    assert!(!state.inspector_open);
+    assert_ne!(state.filter_text, "");
+
+    // Opening LensSwitcher and previewing another lens must NOT claim `[Esc] to clear`.
+    state.handle_key(press(KeyCode::Char('v')));
+    state.handle_key(press(KeyCode::Char('j')));
+    let preview_zero = render_to_string(&state, 100, 30);
+    assert!(
+        !preview_zero.contains("[Esc] to clear") && preview_zero.contains("cancel preview"),
+        "expected lens-preview Esc hint instead of filter clear:\n{preview_zero}"
+    );
+    state.handle_key(press(KeyCode::Esc));
+    assert_eq!(state.input_mode, InputMode::Normal);
+    assert_ne!(state.filter_text, "");
+
+    // Pressing Esc in Normal mode (Inspector closed) clears the committed filter cleanly.
     state.handle_key(press(KeyCode::Esc));
     assert_eq!(state.filter_text, "");
     assert!(state.display_workloads().len() >= 2);
@@ -307,51 +516,103 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
             "narrow report footer dropped export/close at {w}x{h}: {footer:?}"
         );
     }
+
+    // 4. Scrolled ultra-narrow report at 20x8 breaks 29-char timestamp ranges at the range separator
+    // instead of splitting individual timestamps mid-number.
+    state.report_scroll = 0;
+    let mut seen_lines = Vec::new();
+    for _ in 0..80 {
+        let frame = render_to_string(&state, 20, 8);
+        assert_no_box_corners(&frame);
+        seen_lines.extend(frame.lines().map(str::to_owned));
+        let prev = state.report_scroll;
+        state.handle_key(press(KeyCode::Char('j')));
+        if state.report_scroll == prev {
+            break;
+        }
+    }
+    let joined = seen_lines.join("\n");
+    for ts in ["1765320000000", "1765320119000", &before_ts, &after_ts] {
+        assert!(
+            seen_lines.iter().any(|line| line.contains(ts)),
+            "timestamp {ts} split mid-token when scrolled at 20x8:\n{joined}"
+        );
+    }
     Ok(())
 }
 
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 10] = [
+    (
+        "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
+        "unix endpoint",
+        "No such file or directory",
+        &["nonexistent", "baro-audit-offline.sock"],
+    ),
+    (
+        "unix:///tmp/my private dir/baro.sock: No such file or directory",
+        "unix endpoint",
+        "No such file or directory",
+        &["my private dir", "baro.sock"],
+    ),
+    (
+        "tcp://10.0.0.5:47621: Connection refused (os error 111)",
+        "tcp endpoint",
+        "Connection refused",
+        &["10.0.0.5", "47621"],
+    ),
+    (
+        "ssh://alice@secret.internal:22?bin=/opt/barod: Permission denied",
+        "ssh endpoint",
+        "Permission denied",
+        &["alice", "secret.internal", "/opt/barod"],
+    ),
+    (
+        "ssh://alice@[::1]:22?bin=/private/barod: Permission denied",
+        "ssh endpoint",
+        "Permission denied",
+        &["alice", "::1", "]:22", "/private/barod", "bin="],
+    ),
+    (
+        "pair://0123456789abcdef?addr=10.0.0.9:443: handshake failed",
+        "pair endpoint",
+        "handshake failed",
+        &["0123456789abcdef", "10.0.0.9"],
+    ),
+    (
+        "pair://0123456789abcdef?relay=https://relay.internal&addr=[2001:db8::1]:47621&addr=[fe80::2]:47621: dial timeout",
+        "pair endpoint",
+        "dial timeout",
+        &[
+            "0123456789abcdef",
+            "relay.internal",
+            "2001:db8",
+            "fe80",
+            "47621",
+        ],
+    ),
+    (
+        "pair://0123456789abcdef?addr=[2001:db8::1]:47621,[2001:db8::2]:47621: unreachable",
+        "pair endpoint",
+        "unreachable",
+        &["0123456789abcdef", "2001:db8::1", "2001:db8::2", "47621"],
+    ),
+    (
+        "[tcp://[::1]:47621]: Connection refused",
+        "[tcp endpoint]",
+        "Connection refused",
+        &["::1", "47621"],
+    ),
+    (
+        "/var/private/secret.sock: permission denied",
+        "local endpoint",
+        "permission denied",
+        &["/var/private", "secret.sock"],
+    ),
+];
+
 #[test]
 fn offline_peer_empty_state_sanitizes_uris_anchors_footer_and_preserves_peer_index() -> TestResult {
-    let cases = [
-        (
-            "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
-            "unix endpoint",
-            "No such file or directory",
-            &["nonexistent", "baro-audit-offline.sock"][..],
-        ),
-        (
-            "unix:///tmp/my private dir/baro.sock: No such file or directory",
-            "unix endpoint",
-            "No such file or directory",
-            &["my private dir", "baro.sock"][..],
-        ),
-        (
-            "tcp://10.0.0.5:47621: Connection refused (os error 111)",
-            "tcp endpoint",
-            "Connection refused",
-            &["10.0.0.5", "47621"][..],
-        ),
-        (
-            "ssh://alice@secret.internal:22?bin=/opt/barod: Permission denied",
-            "ssh endpoint",
-            "Permission denied",
-            &["alice", "secret.internal", "/opt/barod"][..],
-        ),
-        (
-            "pair://0123456789abcdef?addr=10.0.0.9:443: handshake failed",
-            "pair endpoint",
-            "handshake failed",
-            &["0123456789abcdef", "10.0.0.9"][..],
-        ),
-        (
-            "/var/private/secret.sock: permission denied",
-            "local endpoint",
-            "permission denied",
-            &["/var/private", "secret.sock"][..],
-        ),
-    ];
-
-    for (raw_err, expected_label, expected_cause, forbidden) in cases {
+    for (raw_err, expected_label, expected_cause, forbidden) in OFFLINE_SANITIZATION_CASES {
         let mut state = AppState::with_peers(
             vec![
                 (HostId::new("local")?, PeerStatus::Local),
@@ -630,6 +891,16 @@ fn narrow_footers_keep_compare_lens_help_esc_and_pair_actions_discoverable() -> 
         );
     }
     state.handle_key(press(KeyCode::Esc));
+    Ok(())
+}
+
+#[test]
+fn pair_modal_hides_open_and_join_when_policy_disabled_even_with_grants() -> TestResult {
+    let mut state = tcp_peer_state()?;
+    state.host_manager.open();
+    let _ = state.take_host_command();
+    state.apply_host_event(HostEvent::Reloaded(Ok(HostRegistry::default())));
+    state.input_mode = InputMode::HostManager;
 
     // Pair & Access Grants modal respects policy-disabled vs enabled at 58x24.
     state.handle_key(press(KeyCode::Char('p')));
@@ -654,10 +925,54 @@ fn narrow_footers_keep_compare_lens_help_esc_and_pair_actions_discoverable() -> 
     assert!(
         disabled_ftr.contains("[g] Refresh")
             && disabled_ftr.contains("[Esc] Back")
-            && !disabled_ftr.contains("[o]Open")
+            && !disabled_ftr.contains("[o]")
+            && !disabled_ftr.contains("[i]")
             && !disabled_ftr.contains("[c]SAS"),
-        "policy-disabled Pair modal advertised disabled actions: {disabled_ftr:?}"
+        "policy-disabled empty Pair modal advertised disabled actions: {disabled_ftr:?}"
     );
+
+    // Policy-disabled with persisted grants still hides Open/Join while keeping Revoke/Refresh.
+    let peer_eid =
+        EndpointIdHex::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?;
+    state.apply_host_event(HostEvent::PairStatusLoaded(Ok(PairingStatus {
+        availability: PairAvailability::PolicyDisabled {
+            reason: String::from("disabled in policy"),
+        },
+        policy_enabled: false,
+        policy_path: String::from("/etc/baro/device-policy.jsonc"),
+        policy_error: None,
+        helper_available: true,
+        endpoint_online: false,
+        endpoint_id: None,
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        grants: vec![PeerGrant {
+            peer_id: peer_eid,
+            label: Some(String::from("mbp-gui")),
+            scope: AccessScope::MonitoringReadOnly,
+            created_at_unix: 1_700_000_000,
+            expires_at_unix: None,
+            verified_host_id: HostId::new("mbp-m4").ok(),
+            revoked: false,
+        }],
+        pending_sessions: Vec::new(),
+    })));
+    for (w, h) in [(110_u16, 32_u16), (58, 24), (45, 20)] {
+        let disabled_with_grants = render_to_string(&state, w, h);
+        let ftr = disabled_with_grants.lines().last().unwrap_or("");
+        assert!(
+            !ftr.contains("[o]")
+                && !ftr.contains("Open")
+                && !ftr.contains("[i]")
+                && !ftr.contains("Join")
+                && !ftr.contains("Accept"),
+            "policy-disabled Pair modal with persisted grants advertised Open/Join at {w}x{h}: {ftr:?}"
+        );
+        assert!(
+            ftr.contains("[r]") && ftr.contains("[g]") && ftr.contains("[Esc]"),
+            "policy-disabled Pair modal with persisted grants dropped Revoke/Refresh/Esc at {w}x{h}: {ftr:?}"
+        );
+    }
 
     state.apply_host_event(HostEvent::PairStatusLoaded(Ok(PairingStatus {
         availability: PairAvailability::Idle,
@@ -895,8 +1210,12 @@ try:
         )
         os.write(master, b"/no_such_match_xyz\r")
         snapshots["filter_zero"] = wait_for(
-            lambda s: "No workloads match filter" in s.text() and "Filter:" in s.lines()[-1],
-            "zero-result filter hint and indicator",
+            lambda s: (
+                "No workloads match filter" in s.text()
+                and "[Esc] to clear" in s.text()
+                and 'Filter: "no_such_match_xyz"' in s.lines()[-1]
+            ),
+            "committed zero-result filter hint and indicator",
         )
         os.write(master, b"\x1b")
         wait_for(lambda s: "train_eval.py" in s.text(), "Esc cleared committed filter")
@@ -923,8 +1242,17 @@ try:
         )
         os.write(master, b"h")
         snapshots["switcher_45"] = wait_for(
-            lambda s: "Host" in s.text() and "Transport" in s.text() and "%" in s.text(),
-            "45x20 host switcher with complete CPU%",
+            lambda s: (
+                "Host" in s.text()
+                and "Transport" in s.text()
+                and sum(
+                    1
+                    for line in s.lines()
+                    if "local" in line and line.rstrip().endswith("%")
+                )
+                >= 3
+            ),
+            "45x20 host switcher with all 3 complete CPU% readings",
         )
         os.write(master, b"\x1b")
         wait_for(lambda s: "Workload" in s.text(), "switcher closed")
@@ -932,8 +1260,13 @@ try:
         rc = wait_exit()
     elif mode == "offline-peer":
         snapshots["offline"] = wait_for(
-            lambda s: "reconnecting" in s.lines()[0] and "[q] Quit" in s.lines()[-1],
-            "offline peer empty state with bottom-anchored footer",
+            lambda s: (
+                "offline (2/2)" in s.lines()[0]
+                and "reconnecting" in s.lines()[0]
+                and "unix endpoint" in s.text()
+                and "[q] Quit" in s.lines()[-1]
+            ),
+            "offline peer empty state with sanitized error and bottom-anchored footer",
         )
         os.write(master, b"q")
         rc = wait_exit()
@@ -1015,6 +1348,13 @@ finally:
             ["1010", "1011"],
             "PTY 58x24",
         )?;
+        let filter_zero = snapshot_field(&ml, "filter_zero")?;
+        assert!(
+            filter_zero.contains("No workloads match filter")
+                && filter_zero.contains("[Esc] to clear")
+                && !filter_zero.contains("no_such_match_xyz_"),
+            "PTY filter_zero captured uncommitted typing state:\n{filter_zero}"
+        );
 
         let multi = run_pty("narrow-multi", &sandbox, 45, 20, &["--demo-multi-host"])?;
         assert_eq!(multi.get("rc").and_then(serde_json::Value::as_i64), Some(0));

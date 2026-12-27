@@ -241,7 +241,7 @@ fn render_full(
     let show_inline = show_inspector && area.width < 112;
     let avail = area.height.saturating_sub(base_reserved);
     let work_min = if show_inline {
-        if avail < 9 { 2 } else { 3 }
+        if avail <= 9 { 2 } else { 3 }
     } else {
         4
     };
@@ -346,7 +346,7 @@ fn render_compact(
     let show_inspector = should_show_inspector(state);
     let base_reserved = 1 + auto_h + 1 + anomaly_h + sub_rows + 1 + 1 + 1;
     let avail = area.height.saturating_sub(base_reserved);
-    let work_min = if show_inspector && avail < 9 { 2 } else { 3 };
+    let work_min = if show_inspector && avail <= 9 { 2 } else { 3 };
     let layout = compute_inline_body_layout(
         state,
         avail,
@@ -506,9 +506,18 @@ fn render_narrow(
         None
     };
     let primary_status_h = u16::from(area.height >= 12);
-    let secondary_status_h = u16::from(auto_reason.is_some() && area.height >= 18);
     let show_inspector = should_show_inspector(state);
     let sub_rows = narrow_subsystem_count(eval);
+    // Drop the secondary `Auto:` status row first when both Comparison and inline Inspector are
+    // open on a short terminal (e.g. 45x20 Gaming/Auto) so Comparison never starves to 0 rows.
+    let min_height_with_secondary = 14 + primary_status_h + sub_rows;
+    let secondary_status_h = u16::from(
+        auto_reason.is_some()
+            && area.height >= 18
+            && !(show_inspector
+                && state.has_comparison_state()
+                && area.height < min_height_with_secondary),
+    );
     let base_reserved = 1 + primary_status_h + secondary_status_h + 1 + sub_rows + 1 + 1;
     let avail = area.height.saturating_sub(base_reserved);
     let work_min = if show_inspector { 2 } else { 3 };
@@ -2454,6 +2463,21 @@ fn workload_header(
     Line::from(spans)
 }
 
+fn empty_filter_recovery_hint(state: &AppState) -> Option<(&'static str, &'static str)> {
+    match state.input_mode {
+        InputMode::Filtering => Some(("press [Esc] to cancel", "[Esc] cancel")),
+        InputMode::Normal if state.inspector_open => {
+            Some(("press [Esc] to close inspector", "[Esc] close insp."))
+        }
+        InputMode::Normal => Some(("press [Esc] to clear", "[Esc] clear")),
+        InputMode::LensSwitcher if state.is_previewing_lens() => {
+            Some(("press [Esc] to cancel preview", "[Esc] cancel"))
+        }
+        InputMode::LensSwitcher => Some(("press [Esc] to close lenses", "[Esc] close")),
+        _ => None,
+    }
+}
+
 fn empty_filter_body_lines(
     state: &AppState,
     width: usize,
@@ -2464,17 +2488,19 @@ fn empty_filter_body_lines(
     if query.is_empty() || visible_rows == 0 || width == 0 {
         return Vec::new();
     }
-    let action = if state.input_mode == InputMode::Filtering {
-        "cancel"
-    } else {
-        "clear"
+    let recovery = empty_filter_recovery_hint(state);
+    let full = match recovery {
+        Some((full_hint, _)) => format!("No workloads match filter \"{query}\" — {full_hint}"),
+        None => format!("No workloads match filter \"{query}\""),
     };
-    let full = format!("No workloads match filter \"{query}\" — press [Esc] to {action}");
     if visible_rows == 1 {
         let line = if display_width(&full) < width {
             format!(" {full}")
         } else {
-            let suffix = format!("\" — [Esc] {action}");
+            let suffix = match recovery {
+                Some((_, short_hint)) => format!("\" — {short_hint}"),
+                None => String::from("\""),
+            };
             let prefix = " No workloads match \"";
             let q_budget = width
                 .saturating_sub(display_width(prefix) + display_width(&suffix))
@@ -2494,7 +2520,12 @@ fn empty_filter_body_lines(
     let message = if display_width(&full) < width {
         full
     } else {
-        format!("No workloads match filter \"{capped_query}\" — press [Esc] to {action}")
+        match recovery {
+            Some((full_hint, _)) => {
+                format!("No workloads match filter \"{capped_query}\" — {full_hint}")
+            }
+            None => format!("No workloads match filter \"{capped_query}\""),
+        }
     };
     wrap_lines(" ", &message, width)
         .into_iter()
@@ -2755,6 +2786,7 @@ fn push_inspector_metadata(
     max_cols: usize,
     palette: &ThemePalette,
 ) {
+    const SPLIT_STATE_MAX_COLS: usize = 54;
     if meta_budget == 0 {
         return;
     }
@@ -2782,10 +2814,11 @@ fn push_inspector_metadata(
         wl.group.rss.format_compact(),
         format_rate(wl.group.io_bytes_per_sec)
     );
+    // Decide metadata row count purely from pane geometry so live state/metric changes
+    // (e.g. Active -> Pressured or 60% -> 680%) never shift `Process tree` rows vertically.
     let has_session = wl.group.session_tag.is_some();
-    let split_state = display_width(&full_state) > max_cols
-        && display_width(&compact_state) > max_cols
-        && meta_budget >= 3 + usize::from(has_session);
+    let split_state =
+        max_cols <= SPLIT_STATE_MAX_COLS && meta_budget >= 3 + usize::from(has_session);
     let state_rows = if split_state { 2 } else { 1 };
     let extra_meta = meta_budget.saturating_sub(state_rows);
     let show_session = has_session && extra_meta >= 1;
@@ -2854,10 +2887,9 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         return;
     };
 
-    // Always reserve room for `Inspector:`, `Process tree`, and at least 2 member PIDs when
-    // the workload has them and height >= 4, compacting optional metadata rows cleanly first.
-    let min_members = wl.group.members.len().min(2);
-    let meta_budget = height.saturating_sub(2 + min_members);
+    // Always reserve room for `Inspector:`, `Process tree`, and at least 2 member PID rows
+    // (fixed by geometry so member count changes never shift metadata/tree rows vertically).
+    let meta_budget = height.saturating_sub(4);
     let title_text = if meta_budget == 0 {
         format!(
             " Inspector: {} ({} · {:.0}% · {})",
@@ -2969,9 +3001,13 @@ fn normal_footer_line(
     let (hint, shown_filter) = if let Some(Some(matched)) = full_filter_hint {
         (matched, filter_suffix)
     } else if !state.filter_text.is_empty() && (err_w == 0 || width >= 40) {
-        let clear_hint = " [Esc] Clear  [q] Quit";
-        let base_hint = if clear_hint.len() + 14 + err_w <= width {
-            clear_hint
+        let esc_hint = if state.inspector_open {
+            " [Esc] Close  [q] Quit"
+        } else {
+            " [Esc] Clear  [q] Quit"
+        };
+        let base_hint = if esc_hint.len() + 14 + err_w <= width {
+            esc_hint
         } else {
             " [q] Quit"
         };
@@ -3590,21 +3626,25 @@ fn find_endpoint_scheme_prefix(s: &str) -> Option<(usize, &'static str)> {
 
 fn endpoint_uri_len(after_scheme: &str, allow_spaces: bool) -> usize {
     let bytes = after_scheme.as_bytes();
-    if allow_spaces {
-        for (i, &b) in bytes.iter().enumerate() {
-            let is_colon_sep = b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-            let is_comma_sep = b == b',' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-            if is_colon_sep || is_comma_sep || matches!(b, b')' | b']' | b';' | b'"' | b'\'') {
-                return i;
-            }
-        }
-    }
+    let mut bracket_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
         let is_colon_sep = b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-        if b.is_ascii_whitespace()
-            || is_colon_sep
-            || matches!(b, b',' | b')' | b']' | b';' | b'"' | b'\'')
-        {
+        let is_comma_sep = b == b',' && bytes.get(i + 1).is_none_or(|&n| n == b' ');
+        if is_colon_sep || (!allow_spaces && b.is_ascii_whitespace()) {
+            return i;
+        }
+        if b == b'[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+            continue;
+        }
+        if b == b']' {
+            if bracket_depth > 0 {
+                bracket_depth -= 1;
+                continue;
+            }
+            return i;
+        }
+        if bracket_depth == 0 && (is_comma_sep || matches!(b, b')' | b';' | b'"' | b'\'' | b'`')) {
             return i;
         }
     }
@@ -3626,12 +3666,24 @@ fn starts_with_bare_path(s: &str) -> bool {
 
 fn bare_path_token_len(s: &str) -> usize {
     let bytes = s.as_bytes();
+    let mut bracket_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
         let is_colon_sep = b == b':' && i > 1 && bytes.get(i + 1).is_none_or(|&n| n == b' ');
-        if b.is_ascii_whitespace()
-            || is_colon_sep
-            || matches!(b, b',' | b')' | b']' | b';' | b'"' | b'\'')
-        {
+        if b.is_ascii_whitespace() || is_colon_sep {
+            return i;
+        }
+        if b == b'[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+            continue;
+        }
+        if b == b']' {
+            if bracket_depth > 0 {
+                bracket_depth -= 1;
+                continue;
+            }
+            return i;
+        }
+        if bracket_depth == 0 && matches!(b, b',' | b')' | b';' | b'"' | b'\'' | b'`') {
             return i;
         }
     }
@@ -3655,7 +3707,7 @@ fn sanitize_poll_error_for_display(raw: &str) -> String {
         }
         let at_boundary = out.is_empty()
             || out.ends_with(|c: char| {
-                c.is_whitespace() || matches!(c, '(' | '[' | '\'' | '"' | '`')
+                c.is_whitespace() || matches!(c, '(' | '[' | '\'' | '"' | '`' | '=')
             });
         if at_boundary && starts_with_bare_path(rest) {
             out.push_str("local endpoint");
@@ -4979,6 +5031,111 @@ fn render_report_preview(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn find_range_separator(word: &str) -> Option<(usize, usize)> {
+    for sep in ["..=", "..", "->", "—", "–"] {
+        if let Some(idx) = word.find(sep)
+            && idx > 0
+            && idx + sep.len() < word.len()
+        {
+            return Some((idx, sep.len()));
+        }
+    }
+    let bytes = word.as_bytes();
+    let mut fallback = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'-' || idx == 0 || idx + 1 >= bytes.len() {
+            continue;
+        }
+        let prev_is_digit = bytes.get(idx - 1).is_some_and(u8::is_ascii_digit);
+        let next_is_digit = bytes.get(idx + 1).is_some_and(u8::is_ascii_digit);
+        if !prev_is_digit || !next_is_digit {
+            continue;
+        }
+        let left_digits = bytes
+            .get(..idx)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let right_digits = bytes
+            .get(idx + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if left_digits >= 4 && right_digits >= 4 {
+            return Some((idx, 1));
+        }
+        if fallback.is_none() {
+            fallback = Some((idx, 1));
+        }
+    }
+    fallback
+}
+
+fn split_oversized_range_token(word: &str, max_piece_w: usize) -> Option<Vec<&str>> {
+    let (idx, sep_len) = find_range_separator(word)?;
+    let left = word.get(..idx)?;
+    let sep = word.get(idx..idx + sep_len)?;
+    let right = word.get(idx + sep_len..)?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    if display_width(left) + display_width(sep) <= max_piece_w {
+        Some(vec![word.get(..idx + sep_len)?, right])
+    } else if display_width(left) <= max_piece_w
+        && display_width(sep) + display_width(right) <= max_piece_w
+    {
+        Some(vec![left, word.get(idx..)?])
+    } else {
+        Some(vec![left, sep, right])
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // REASON(2026-12-27): Helper avoids duplicating line-flush/char-fallback logic across normal words and split range pieces.
+fn push_report_wrapped_piece(
+    piece: &str,
+    cap: usize,
+    cont_indent: &str,
+    is_heading: bool,
+    out: &mut Vec<(String, bool)>,
+    current: &mut String,
+    current_w: &mut usize,
+    line_has_word: &mut bool,
+) {
+    let piece_w = display_width(piece);
+    if *line_has_word && *current_w + 1 + piece_w <= cap {
+        current.push(' ');
+        current.push_str(piece);
+        *current_w += 1 + piece_w;
+        return;
+    }
+    if *line_has_word {
+        out.push((std::mem::take(current), is_heading));
+        current.push_str(cont_indent);
+        *current_w = display_width(current);
+        *line_has_word = false;
+    }
+    if *current_w + piece_w <= cap {
+        current.push_str(piece);
+        *current_w += piece_w;
+        *line_has_word = true;
+    } else {
+        for ch in piece.chars() {
+            let cw = ch.width().unwrap_or(1);
+            if *current_w + cw > cap && *line_has_word {
+                out.push((std::mem::take(current), is_heading));
+                current.push_str(cont_indent);
+                *current_w = display_width(current);
+            }
+            current.push(ch);
+            *current_w = current_w.saturating_add(cw);
+            *line_has_word = true;
+        }
+    }
+}
+
 fn wrap_report_summary_lines(summary: &str, max_width: usize) -> Vec<(String, bool)> {
     let cap = max_width.max(1);
     let mut out = Vec::new();
@@ -5000,42 +5157,44 @@ fn wrap_report_summary_lines(summary: &str, max_width: usize) -> Vec<(String, bo
         } else {
             indent.clone()
         };
+        let cont_budget = cap.saturating_sub(display_width(&cont_indent)).max(1);
         let mut current = indent;
         let mut current_w = display_width(&current);
         let mut line_has_word = false;
 
         for word in content.split_whitespace() {
             let word_w = display_width(word);
-            if line_has_word && current_w + 1 + word_w <= cap {
-                current.push(' ');
-                current.push_str(word);
-                current_w += 1 + word_w;
-                continue;
-            }
-            if line_has_word {
-                out.push((current, is_heading));
-                current = String::new();
-                current.clone_from(&cont_indent);
-                current_w = display_width(&current);
-                line_has_word = false;
-            }
-            if current_w + word_w <= cap {
-                current.push_str(word);
-                current_w += word_w;
-                line_has_word = true;
+            let avail_line_w = if line_has_word {
+                cont_budget
             } else {
-                for ch in word.chars() {
-                    let cw = ch.width().unwrap_or(1);
-                    if current_w + cw > cap && line_has_word {
-                        out.push((current, is_heading));
-                        current = String::new();
-                        current.clone_from(&cont_indent);
-                        current_w = display_width(&current);
-                    }
-                    current.push(ch);
-                    current_w = current_w.saturating_add(cw);
-                    line_has_word = true;
+                cap.saturating_sub(current_w).max(1)
+            };
+            if word_w > avail_line_w
+                && let Some(pieces) = split_oversized_range_token(word, cont_budget)
+            {
+                for piece in pieces {
+                    push_report_wrapped_piece(
+                        piece,
+                        cap,
+                        &cont_indent,
+                        is_heading,
+                        &mut out,
+                        &mut current,
+                        &mut current_w,
+                        &mut line_has_word,
+                    );
                 }
+            } else {
+                push_report_wrapped_piece(
+                    word,
+                    cap,
+                    &cont_indent,
+                    is_heading,
+                    &mut out,
+                    &mut current,
+                    &mut current_w,
+                    &mut line_has_word,
+                );
             }
         }
         out.push((current, is_heading));

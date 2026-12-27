@@ -1524,8 +1524,20 @@ fn render_host_pair_overview(
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = chrome.ftr {
-        let hint = if !pair.actions_allowed() && items.is_empty() {
-            " [g] Refresh  [Esc] Back"
+        let hint = if !pair.actions_allowed() {
+            if items.is_empty() {
+                " [g] Refresh  [Esc] Back"
+            } else if items.iter().any(|it| matches!(it, PairRowItem::Pending(_))) {
+                if width >= 72 {
+                    " [j/k] Select  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
+                } else {
+                    " [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
+                }
+            } else if width >= 54 {
+                " [j/k] Select  [r] Revoke  [g] Refresh  [Esc] Back"
+            } else {
+                " [j/k] [r]Revoke [g]Ref [Esc]"
+            }
         } else if width >= 104 {
             " [o] Open  [t] Scope  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
         } else if width >= 57 {
