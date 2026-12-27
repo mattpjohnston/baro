@@ -744,7 +744,7 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_MANAGE_DRIVER: &str = r#"
-import atexit, fcntl, json, os, pty, re, select, struct, subprocess, sys, termios, time
+import atexit, codecs, fcntl, json, os, pty, re, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 tcp_addr = sys.argv[2]
@@ -752,69 +752,121 @@ lenses_path = sys.argv[3]
 hosts_path = sys.argv[4]
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
+ROWS, COLS = 20, 58
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+    preexec_fn=attach_ctty,
+)
 atexit.register(proc.kill)
 os.close(slave)
 
-buf = bytearray()
-def drain(duration):
-    end = time.monotonic() + duration
-    while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], 0.05)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-            except OSError:
-                break
+grid = [[" "] * COLS for _ in range(ROWS)]
+row = col = 0
+pending = ""
+decoder = codecs.getincrementaldecoder("utf-8")("replace")
+TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
 
-def send(data, pause=0.2):
-    os.write(master, data)
-    drain(pause)
+def feed(chunk):
+    global row, col, pending
+    text, pending = pending + decoder.decode(chunk), ""
+    for token in TOKEN.finditer(text):
+        args, command, char = token.groups()
+        if command == "H":
+            parts = (args or "1;1").split(";")
+            row = max(0, int(parts[0] or "1") - 1)
+            col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
+        elif command == "J":
+            for line in grid:
+                line[:] = [" "] * COLS
+        elif command == "K":
+            if row < ROWS:
+                for c in range(col, COLS):
+                    grid[row][c] = " "
+        elif command == "C":
+            col += int(args or "1")
+        elif char is not None:
+            if row < ROWS and col < COLS and char.isprintable():
+                grid[row][col] = char
+                col += 1
+        elif command is None and token.end() == len(text):
+            pending = token.group()
 
-def wait_for(needle, timeout=6.0):
+def screen():
+    return "\n".join("".join(line) for line in grid)
+
+def pump(timeout=0.05):
+    r, _, _ = select.select([master], [], [], timeout)
+    if not r:
+        return False
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    feed(chunk)
+    return True
+
+def wait_for(text, shown=True, timeout=15.0):
     deadline = time.monotonic() + timeout
-    while needle not in buf and time.monotonic() < deadline:
-        drain(0.1)
+    while (text in screen()) != shown:
+        if time.monotonic() > deadline:
+            sys.exit(f"timed out waiting for {text!r} shown={shown}:\n{screen()}")
+        pump(0.05)
 
-wait_for(b"Quit")
+def send(data, text, shown=True):
+    os.write(master, data)
+    wait_for(text, shown)
+
+snapshots = []
+def capture():
+    snapshots.append(screen())
+
+wait_for("Quit")
 
 # 1. Open Help (?) -> jump to Lenses (v) -> Manage lenses (m)
-send(b"?", 0.25)
-send(b"v", 0.25)
-send(b"m", 0.25)
+send(b"?", "Keyboard controls")
+send(b"v", "[m]Manage")
+send(b"m", "Manage lenses")
+wait_for("Default")
+capture()
 
 # 2. Create custom lens "LabView" from Default
-send(b"n", 0.2)
-send(b"LabView", 0.15)
-send(b"\r", 0.35)
+send(b"n", "New lens")
+send(b"LabView", "LabView")
+send(b"\r", "Created 'LabView'.")
 
 # 3. Edit "LabView": rename to "DbView", ribbon off, filter "train", memory warn 55, full preview Ctrl+P, save
-send(b"e", 0.25)
-send(b"\x15DbView", 0.15)
-send(b"\t\t\t\t\t\t\t", 0.15)
-send(b" ", 0.1)
-send(b"\t\t\t\t", 0.1)
-send(b"train", 0.15)
-send(b"\t\x1555", 0.15)
-send(b"\x10", 0.25)
-send(b"\x1b", 0.2)
-send(b"\r", 0.35)
+send(b"e", "Edit lens 'LabView'")
+send(b"\x15DbView", "DbView")
+os.write(master, b"\t\t\t\t\t\t\t ")
+send(b"\t\t\t\ttrain", "train")
+send(b"\t\x1555", "55")
+send(b"\x10", "Preview 'DbView'")
+capture()
+send(b"\x1b", "Preview 'DbView'", shown=False)
+send(b"\r", "Saved 'DbView'.")
 
 # 4. Reorder up (K), prefer for local (p), hide Auto, delete & restore Server
-send(b"K", 0.3)
-send(b"p", 0.3)
-send(b"kkkk", 0.15)
-send(b"h", 0.3)
-send(b"jjjjj", 0.15)
-send(b"d", 0.2)
-send(b"y", 0.35)
-send(b"r", 0.35)
+send(b"K", "Moved 'DbView'.")
+send(b"p", "Preferred lens for 'local' set to 'DbView'.")
+send(b"kkkk", "▸   2 Auto")
+send(b"h", "Hidden 'Auto'.")
+send(b"jjjjj", "▸   6 Server")
+send(b"d", "Delete lens 'Server'?")
+send(b"y", "Deleted 'Server'.")
+send(b"r", "Restored preset 'Server'.")
 
 # 5. External live refresh while Lens Manager is open
 with open(lenses_path, "r", encoding="utf-8") as f:
@@ -828,27 +880,29 @@ tmp = lenses_path + ".ext.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, lenses_path)
-wait_for(b"ExtLive", 3.0)
+wait_for("ExtLive")
+capture()
 
 # Close Lens Manager -> Normal
-send(b"\x1b", 0.25)
+send(b"\x1b", "Manage lenses", shown=False)
 
 # 6. Open Host Switcher (h) -> Manage hosts (m)
-send(b"h", 0.25)
-send(b"m", 0.35)
+send(b"h", "[m] Manage")
+send(b"m", "No saved hosts")
+wait_for("Hosts registry")
+capture()
 
 # 7. Add host "probe-node" -> probe draft (Ctrl+T) -> save -> probe saved (t) -> edit icon -> save
-send(b"a", 0.2)
-send(b"probe-node", 0.15)
-send(b"\t\t", 0.1)
-send(("tcp://" + tcp_addr).encode("utf-8"), 0.15)
-send(b"\x14", 0.5)
-wait_for(b"Probe OK:", 4.0)
-send(b"\r", 0.35)
-send(b"t", 0.4)
-wait_for(b"tcp ", 4.0)
-send(b"e", 0.2)
-send(b"\tL\r", 0.35)
+send(b"a", "Add host")
+send(b"probe-node", "probe-node")
+send(b"\t\t" + ("tcp://" + tcp_addr).encode("utf-8"), tcp_addr)
+send(b"\x14", "Probe OK:")
+capture()
+send(b"\r", "Added host 'probe-node'.")
+send(b"t", "tcp ")
+capture()
+send(b"e", "Edit host")
+send(b"\tL\r", "Saved host 'probe-node'.")
 
 # 8. External hosts.json live refresh while Host Manager is open
 with open(hosts_path, "r", encoding="utf-8") as f:
@@ -862,22 +916,21 @@ htmp = hosts_path + ".ext.tmp"
 with open(htmp, "w", encoding="utf-8") as f:
     json.dump(hdata, f, indent=2)
 os.replace(htmp, hosts_path)
-wait_for(b"ext-host", 3.0)
+wait_for("ext-host")
+capture()
 
 # 9. Remove ext-host via keyboard confirmation
-send(b"j", 0.15)
-send(b"d", 0.2)
-send(b"y", 0.35)
+send(b"j", "▸ ext-host")
+send(b"d", "Confirm remove")
+send(b"y", "Removed host 'ext-host'.")
 
 # Close Host Manager and quit cleanly
-send(b"\x1b", 0.25)
-send(b"q", 0.3)
+send(b"\x1b", "Hosts registry", shown=False)
+os.write(master, b"q")
 
-rc = proc.wait(timeout=5)
+rc = proc.wait(timeout=10)
 os.close(master)
-cleaned = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
-cleaned = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", cleaned)
-sys.stdout.buffer.write(cleaned)
+sys.stdout.write("\n".join(snapshots))
 sys.exit(rc)
 "#;
 
@@ -1002,16 +1055,27 @@ import atexit, codecs, fcntl, os, pty, re, select, struct, subprocess, sys, term
 
 baro_bin = sys.argv[1]
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
+ROWS, COLS = 20, 58
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 cmd = [baro_bin, "--demo-multi-host", "-S", "mac-studio"]
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+    preexec_fn=attach_ctty,
+)
 atexit.register(proc.kill)
 os.close(slave)
 
 # The app redraws only changed cells, so words can arrive in pieces. Keep a real 58x20 screen
 # and match against that instead of the raw output.
-ROWS, COLS = 20, 58
 grid = [[" "] * COLS for _ in range(ROWS)]
 row = col = 0
 pending = ""
@@ -1024,11 +1088,18 @@ def feed(chunk):
     for token in TOKEN.finditer(text):
         args, command, char = token.groups()
         if command == "H":
-            r, c = (args or "1;1").split(";")
-            row, col = int(r) - 1, int(c) - 1
+            parts = (args or "1;1").split(";")
+            row = max(0, int(parts[0] or "1") - 1)
+            col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
         elif command == "J":
             for line in grid:
-                line[:] = " " * COLS
+                line[:] = [" "] * COLS
+        elif command == "K":
+            if row < ROWS:
+                for c in range(col, COLS):
+                    grid[row][c] = " "
+        elif command == "C":
+            col += int(args or "1")
         elif char is not None:
             if row < ROWS and col < COLS and char.isprintable():
                 grid[row][col] = char
@@ -1039,25 +1110,25 @@ def feed(chunk):
 def screen():
     return "\n".join("".join(line) for line in grid)
 
-def drain(duration):
-    end = time.monotonic() + duration
-    while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], 0.05)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk:
-                    break
-                feed(chunk)
-            except OSError:
-                break
+def pump(timeout=0.05):
+    r, _, _ = select.select([master], [], [], timeout)
+    if not r:
+        return False
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    feed(chunk)
+    return True
 
-def wait_for(text, shown=True):
-    deadline = time.monotonic() + 20
+def wait_for(text, shown=True, timeout=20.0):
+    deadline = time.monotonic() + timeout
     while (text in screen()) != shown:
         if time.monotonic() > deadline:
             sys.exit(f"timed out waiting for {text!r} shown={shown}:\n{screen()}")
-        drain(0.05)
+        pump(0.05)
 
 # The app ignores keys while it loads or saves, and Esc merges with a key sent right after it,
 # so each step waits for the screen the last key leads to.
@@ -1076,14 +1147,13 @@ send(b"p", "Compute #2 [pref]")
 send(b"\x1b", "Manage lenses", shown=False)
 
 # 2. Open Host Manager, add a host, close, verify active host stayed mac-studio, then quit.
-os.write(master, b"h")
+send(b"h", "[m] Manage")
 send(b"m", "No saved hosts")
 print(screen())
 send(b"a", "Add host")
 send(b"gpu-rack\t\ttcp://10.20.30.40:47621\r", "Added host 'gpu-rack'.")
 send(b"\x1b", "Hosts registry", shown=False)
 os.write(master, b"q")
-drain(0.25)
 
 rc = proc.wait(timeout=20)
 os.close(master)

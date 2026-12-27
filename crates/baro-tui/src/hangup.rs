@@ -31,6 +31,10 @@ pub(crate) fn quit_when_terminal_closes() -> io::Result<()> {
     Ok(())
 }
 
+fn is_hangup_revent(revents: PollFlags) -> bool {
+    revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+}
+
 /// Blocks until the terminal closes. Returns `false` if the platform can't watch it.
 fn wait_for_hangup(tty: &OwnedFd) -> bool {
     // On macOS, a key press uses up the wait and a later hang-up goes unreported, so keep asking.
@@ -43,8 +47,34 @@ fn wait_for_hangup(tty: &OwnedFd) -> bool {
         let mut watched = PollFd::new(tty, PollFlags::HUP);
         match poll(std::slice::from_mut(&mut watched), Some(&recheck)) {
             Ok(0) | Err(Errno::INTR) => {}
-            Ok(_) => return watched.revents().contains(PollFlags::HUP),
+            Ok(_) => return is_hangup_revent(watched.revents()),
             Err(_) => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    #[test]
+    fn hangup_revent_matches_hup_err_and_nval_only() {
+        assert!(is_hangup_revent(PollFlags::HUP));
+        assert!(is_hangup_revent(PollFlags::ERR));
+        assert!(is_hangup_revent(PollFlags::NVAL));
+        assert!(is_hangup_revent(PollFlags::IN | PollFlags::ERR));
+        assert!(!is_hangup_revent(PollFlags::empty()));
+        assert!(!is_hangup_revent(PollFlags::IN));
+    }
+
+    #[test]
+    fn wait_for_hangup_returns_true_when_peer_closes() -> io::Result<()> {
+        let (local, peer) = UnixStream::pair()?;
+        let fd: OwnedFd = local.into();
+        drop(peer);
+        assert!(wait_for_hangup(&fd));
+        Ok(())
     }
 }
