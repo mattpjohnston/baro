@@ -378,14 +378,15 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_DRIVER: &str = r#"
-import atexit, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+import codecs, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 mode = sys.argv[2]
 peer_arg = sys.argv[3] if len(sys.argv) > 3 else ""
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 58, 0, 0))
+ROWS, COLS = 22, 58
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
 if mode == "live":
     cmd = [baro_bin, "--no-autostart", "--peer", peer_arg, "-S", "peer-node"]
@@ -394,60 +395,168 @@ elif mode == "bad-config":
 else:
     cmd = [baro_bin, "--demo-multi-host"]
 
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-atexit.register(proc.kill)
-os.close(slave)
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-buf = bytearray()
-def drain(duration):
-    end = time.monotonic() + duration
-    while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], 0.05)
-        if r:
+proc = None
+try:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        preexec_fn=attach_ctty,
+    )
+    os.close(slave)
+    slave = None
+
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    row = col = 0
+    pending = ""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
+
+    def feed(chunk):
+        global row, col, pending
+        text, pending = pending + decoder.decode(chunk), ""
+        for token in TOKEN.finditer(text):
+            args, command, char = token.groups()
+            if command == "H":
+                parts = (args or "1;1").split(";")
+                row = max(0, int(parts[0] or "1") - 1)
+                col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
+            elif command == "J":
+                mode_j = int((args or "0").split(";")[0] or "0")
+                if mode_j == 0:
+                    if row < ROWS:
+                        for c in range(min(col, COLS), COLS):
+                            grid[row][c] = " "
+                    for r in range(row + 1, ROWS):
+                        grid[r][:] = [" "] * COLS
+                elif mode_j == 1:
+                    for r in range(0, min(row, ROWS)):
+                        grid[r][:] = [" "] * COLS
+                    if row < ROWS:
+                        for c in range(0, min(col + 1, COLS)):
+                            grid[row][c] = " "
+                elif mode_j in (2, 3):
+                    for line in grid:
+                        line[:] = [" "] * COLS
+            elif command == "K":
+                mode_k = int((args or "0").split(";")[0] or "0")
+                if row < ROWS:
+                    if mode_k == 0:
+                        for c in range(min(col, COLS), COLS):
+                            grid[row][c] = " "
+                    elif mode_k == 1:
+                        for c in range(0, min(col + 1, COLS)):
+                            grid[row][c] = " "
+                    elif mode_k == 2:
+                        grid[row][:] = [" "] * COLS
+            elif command == "C":
+                col += int((args or "1").split(";")[0] or "1")
+            elif char is not None:
+                if row < ROWS and col < COLS and char.isprintable():
+                    grid[row][col] = char
+                    col += 1
+            elif command is None and token.end() == len(text):
+                pending = token.group()
+
+    def screen():
+        return "\n".join("".join(line) for line in grid)
+
+    def pump(timeout=0.05):
+        r, _, _ = select.select([master], [], [], timeout)
+        if not r:
+            return False
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            return False
+        if not chunk:
+            return False
+        feed(chunk)
+        return True
+
+    def wait_for(text, shown=True, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while (text in screen()) != shown:
+            if time.monotonic() > deadline:
+                sys.exit(f"timed out waiting for {text!r} shown={shown}:\n{screen()}")
+            pump(0.05)
+
+    def send(data, text, shown=True):
+        os.write(master, data)
+        wait_for(text, shown)
+
+    def wait_exit(timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            pump(0.05)
+            if time.monotonic() > deadline:
+                sys.exit("timed out waiting for baro to exit")
+        while pump(0.05):
+            pass
+        return proc.wait()
+
+    snapshots = []
+    def capture():
+        snapshots.append(screen())
+
+    wait_for("Quit")
+    if mode == "bad-config":
+        wait_for("daemon.json")
+        capture()
+        os.write(master, b"q")
+    elif mode == "live":
+        send(b",", "Unsupported")
+        capture()
+        os.write(master, b"\x15250")
+        send(b"\x1b", "Unsupported", shown=False)
+        before_tab = screen()
+        os.write(master, b"\t")
+        deadline = time.monotonic() + 15.0
+        while screen() == before_tab:
+            if time.monotonic() > deadline:
+                sys.exit(f"timed out waiting for host switch:\n{screen()}")
+            pump(0.05)
+        send(b",", "[s] Start")
+        wait_for("[x] Stop")
+        wait_for("Saved:  1000 ms")
+        capture()
+        send(b"\x15250", "250")
+        send(b"\x1b", "[s] Start", shown=False)
+        send(b",", "Saved:  1000 ms")
+        send(b"\x15500\r", "Saved.")
+        capture()
+        send(b"r", "Confirm local daemon restart")
+        wait_for("buffered in-memory history")
+        capture()
+        send(b"n", "Confirm local daemon restart", shown=False)
+        send(b"\x1b", "[s] Start", shown=False)
+        os.write(master, b"q")
+    else:
+        send(b",", "Demo mode")
+        capture()
+        os.write(master, b"\x15500\rry")
+        send(b"\x1b", "Demo mode", shown=False)
+        os.write(master, b"q")
+
+    rc = wait_exit(timeout=10.0)
+    sys.stdout.write("\n".join(snapshots))
+    sys.exit(rc)
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    for fd in (slave, master):
+        if fd is not None:
             try:
-                chunk = os.read(master, 4096)
-                if not chunk:
-                    break
-                buf.extend(chunk)
+                os.close(fd)
             except OSError:
-                break
-
-def send(data, pause=0.25):
-    os.write(master, data)
-    drain(pause)
-
-deadline = time.monotonic() + 6
-while b"Quit" not in buf and time.monotonic() < deadline:
-    drain(0.1)
-if mode == "bad-config":
-    while b"daemon.json" not in buf and time.monotonic() < deadline:
-        drain(0.1)
-    send(b"q")
-elif mode == "live":
-    send(b",", 0.35)
-    send(b"\x15250", 0.2)
-    send(b"\x1b", 0.25)
-    send(b"\t", 0.25)
-    send(b",", 0.35)
-    send(b"\x15250", 0.2)
-    send(b"\x1b", 0.25)
-    send(b",", 0.35)
-    send(b"\x15500\r", 0.4)
-    send(b"r", 0.25)
-    send(b"n", 0.2)
-    send(b"\x1b", 0.2)
-    send(b"q", 0.3)
-else:
-    send(b",", 0.3)
-    send(b"\x15500\r", 0.2)
-    send(b"ry", 0.2)
-    send(b"\x1b", 0.2)
-    send(b"q", 0.3)
-
-rc = proc.wait(timeout=5)
-os.close(master)
-sys.stdout.buffer.write(buf)
-sys.exit(rc)
+                pass
 "#;
 
 #[cfg(unix)]

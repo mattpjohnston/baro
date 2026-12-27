@@ -697,68 +697,276 @@ impl Drop for DirCleanup {
 
 #[cfg(unix)]
 const PTY_COMPARE_PREVIEW_DRIVER: &str = r#"
-import atexit, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+import codecs, fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
 baro_bin = sys.argv[1]
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
+ROWS, COLS = 20, 58
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
 cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
-initial = termios.tcgetattr(slave)
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-atexit.register(proc.kill)
+
+# Fork a tiny session leader that holds the controlling PTY open until after baro exits
+# and verifies termios restoration before the session terminates (avoiding macOS vrevoke
+# invalidating the slave fd on session-leader exit).
+leader_pid = os.fork()
+if leader_pid == 0:
+    child = None
+    stop_requested = False
+    def handle_term(_signum, _frame):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_term)
+    try:
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        initial = termios.tcgetattr(slave)
+        child = subprocess.Popen(
+            cmd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+        )
+        while True:
+            rc = child.poll()
+            if rc is not None:
+                break
+            if stop_requested:
+                child.kill()
+                child.wait(timeout=2)
+                os._exit(128 + signal.SIGTERM)
+            time.sleep(0.02)
+        after = termios.tcgetattr(slave)
+        os.close(slave)
+        if after != initial:
+            sys.stderr.write("terminal settings changed\n")
+            sys.stderr.flush()
+            os._exit(99)
+        os._exit(rc if rc >= 0 else 128 + (-rc))
+    except BaseException as exc:
+        if child is not None and child.poll() is None:
+            try:
+                child.kill()
+                child.wait(timeout=2)
+            except BaseException:
+                pass
+        sys.stderr.write(f"session leader failed: {exc}\n")
+        sys.stderr.flush()
+        os._exit(98)
+
+os.close(slave)
+slave = None
+leader_reaped = False
 
 buf = bytearray()
-def drain(duration):
-    end = time.monotonic() + duration
-    while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], 0.05)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-            except OSError:
-                break
+grid = [[" "] * COLS for _ in range(ROWS)]
+row = col = 0
+pending = ""
+decoder = codecs.getincrementaldecoder("utf-8")("replace")
+TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
 
-def send(data, pause=0.25):
+def screen():
+    return "\n".join("".join(line) for line in grid)
+
+def check_no_cli_handoff():
+    cur = screen()
+    if "baro lenses" in cur:
+        sys.exit(f"unexpected CLI handoff in rendered screen:\n{cur}")
+
+def feed(chunk):
+    global row, col, pending
+    buf.extend(chunk)
+    text, pending = pending + decoder.decode(chunk), ""
+    for token in TOKEN.finditer(text):
+        args, command, char = token.groups()
+        if command == "H":
+            parts = (args or "1;1").split(";")
+            row = max(0, int(parts[0] or "1") - 1)
+            col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
+        elif command == "J":
+            check_no_cli_handoff()
+            mode = int((args or "0").split(";")[0] or "0")
+            if mode == 0:
+                if row < ROWS:
+                    for c in range(min(col, COLS), COLS):
+                        grid[row][c] = " "
+                for r in range(row + 1, ROWS):
+                    grid[r][:] = [" "] * COLS
+            elif mode == 1:
+                for r in range(0, min(row, ROWS)):
+                    grid[r][:] = [" "] * COLS
+                if row < ROWS:
+                    for c in range(0, min(col + 1, COLS)):
+                        grid[row][c] = " "
+            elif mode in (2, 3):
+                for line in grid:
+                    line[:] = [" "] * COLS
+        elif command == "K":
+            mode = int((args or "0").split(";")[0] or "0")
+            if mode == 2:
+                check_no_cli_handoff()
+            if row < ROWS:
+                if mode == 0:
+                    for c in range(min(col, COLS), COLS):
+                        grid[row][c] = " "
+                elif mode == 1:
+                    for c in range(0, min(col + 1, COLS)):
+                        grid[row][c] = " "
+                elif mode == 2:
+                    grid[row][:] = [" "] * COLS
+        elif command == "C":
+            col += int((args or "1").split(";")[0] or "1")
+        elif command == "l" and args == "?25":
+            check_no_cli_handoff()
+        elif char is not None:
+            if row < ROWS and col < COLS and char.isprintable():
+                grid[row][col] = char
+                col += 1
+        elif command is None and token.end() == len(text):
+            pending = token.group()
+    check_no_cli_handoff()
+
+def pump(timeout=0.05):
+    r, _, _ = select.select([master], [], [], timeout)
+    if not r:
+        return False
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    feed(chunk)
+    return True
+
+def wait_for(text, shown=True, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while (text in screen()) != shown:
+        if time.monotonic() > deadline:
+            sys.exit(f"timed out waiting for {text!r} shown={shown}:\n{screen()}")
+        pump(0.05)
+
+def send(data, text, shown=True):
     os.write(master, data)
-    drain(pause)
+    wait_for(text, shown)
 
-deadline = time.monotonic() + 6
-while b"Quit" not in buf and time.monotonic() < deadline:
-    drain(0.1)
+def resize(rows, cols):
+    global ROWS, COLS, grid, row, col
+    ROWS, COLS = rows, cols
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    row = col = 0
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-# 1. Discoverable help at 58x20
-send(b"?", 0.25)
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 38, 0, 0))
-send(b"G")
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 58, 0, 0))
-send(b"G")
-send(b"\x1b", 0.2)
-# 2. Spike vs preceding healthy comparison shortcut, then clear
-send(b"c", 0.3)
-send(b"P", 0.2)
-# 3. Auto lens displays shared Auto reason
-send(b"2", 0.3)
-# 4. Open lens switcher, preview custom lens live, undo, cancel, quit
-send(b"v", 0.25)
-send(b"j", 0.25)
-send(b"u", 0.2)
-send(b"\x1b", 0.2)
-send(b"q", 0.25)
+def wait_leader_exit(timeout=10.0):
+    global leader_reaped
+    deadline = time.monotonic() + timeout
+    status = None
+    while status is None:
+        pump(0.05)
+        pid, st = os.waitpid(leader_pid, os.WNOHANG)
+        if pid == leader_pid:
+            leader_reaped = True
+            status = st
+            break
+        if time.monotonic() > deadline:
+            sys.exit("timed out waiting for baro session to exit")
+    while pump(0.05):
+        pass
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 128 + os.WTERMSIG(status)
 
-rc = proc.wait(timeout=5)
-drain(.1)
-assert termios.tcgetattr(slave) == initial, "terminal settings changed"
-assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
-assert not re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf), "colour in NO_COLOR mode"
-os.close(slave)
-os.close(master)
-# Ratatui can skip unchanged blank cells with a cursor move between words.
-sys.stdout.buffer.write(re.sub(rb"\x1b\[[0-9;]*H", b" ", buf))
-sys.exit(rc)
+snapshots = []
+def capture():
+    snapshots.append(screen())
+
+try:
+    wait_for("Quit")
+    wait_for("▶")
+    capture()
+
+    # 1. Discoverable help at 58x20, then resize down to 38x10 and back
+    send(b"?", "Pin baseline")
+    wait_for("Compare spike")
+    wait_for("Home/End Jump")
+    capture()
+    resize(10, 38)
+    wait_for("PgUp/PgDn Page…")
+    send(b"G", "Version")
+    capture()
+    resize(20, 58)
+    wait_for("Home/End Jump")
+    send(b"G", "Version")
+    capture()
+    send(b"\x1b", "Keyboard controls", shown=False)
+
+    # 2. Spike vs preceding healthy comparison shortcut, then clear
+    send(b"c", "Healthy ->")
+    capture()
+    send(b"P", "Healthy ->", shown=False)
+
+    # 3. Auto lens displays shared Auto reason
+    send(b"2", "Auto:")
+    capture()
+
+    # 4. Open lens switcher, preview custom lens live, undo, cancel, quit
+    send(b"v", "Net Preview")
+    wait_for("Lenses  Auto (active)")
+    capture()
+    send(b"j", "Previewing Net Preview")
+    capture()
+    send(b"u", "Lenses  Auto (active)")
+    send(b"\x1b", "[j/k]Prev", shown=False)
+    os.write(master, b"q")
+
+    rc = wait_leader_exit(timeout=10.0)
+    if b"\x1b[?1049l" not in buf or b"\x1b[?25h" not in buf:
+        sys.exit("terminal not restored")
+    if re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf):
+        sys.exit("colour in NO_COLOR mode")
+    full_stream = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
+    full_stream = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", full_stream)
+    if b"baro lenses" in full_stream:
+        sys.exit("unexpected CLI handoff in full PTY stream")
+    sys.stdout.write("\n".join(snapshots))
+    sys.exit(rc)
+finally:
+    if not leader_reaped:
+        try:
+            os.kill(leader_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline:
+            try:
+                pid, _ = os.waitpid(leader_pid, os.WNOHANG)
+                if pid == leader_pid:
+                    leader_reaped = True
+                    break
+            except OSError:
+                leader_reaped = True
+                break
+            time.sleep(0.02)
+    if not leader_reaped:
+        try:
+            os.killpg(leader_pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(leader_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.waitpid(leader_pid, 0)
+        except OSError:
+            pass
+    if master is not None:
+        try:
+            os.close(master)
+        except OSError:
+            pass
 "#;
 
 #[cfg(unix)]
