@@ -731,12 +731,34 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
-    ("connection timed out", "connection timed out", &[]),
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 35] = [
+    ("connection timed out", "Connection timed out", &[]),
     ("I/O error", "I/O error", &[]),
     (
+        "[2001:db8::1]:47621",
+        "Connection failed",
+        &["2001:db8", "47621"],
+    ),
+    (
+        "secret.internal:443",
+        "Connection failed",
+        &["secret.internal", "443"],
+    ),
+    (
+        "alice@secret.internal",
+        "Connection failed",
+        &["alice", "secret.internal"],
+    ),
+    (
+        "https://secret.internal/path",
+        "Connection failed",
+        &["https", "secret.internal", "/path"],
+    ),
+    ("([)]", "Connection failed", &["([)]"]),
+    ("foo: bar", "Connection failed", &["foo"]),
+    (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
-        "unix endpoint: No such file or directory (os error 2)",
+        "unix endpoint: No such file or directory",
         &["nonexistent", "baro-audit-offline.sock"],
     ),
     (
@@ -750,9 +772,29 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
         &["/tmp", "my private", "barod.sock"],
     ),
     (
+        "failed on \"unix:///tmp/Dr. Alice.sock",
+        "unix endpoint",
+        &["/tmp", "Dr.", "Alice"],
+    ),
+    (
+        "unix:///tmp/timeout.sock: Permission denied",
+        "unix endpoint: Permission denied",
+        &["/tmp", "timeout.sock"],
+    ),
+    (
+        "unix:///tmp/timeout.sock",
+        "unix endpoint",
+        &["/tmp", "timeout"],
+    ),
+    (
         "failed on \"/tmp/my private/barod.sock\"",
         "local endpoint",
         &["/tmp", "my private", "barod.sock"],
+    ),
+    (
+        "/private/barod.sock: Permission denied",
+        "local endpoint: Permission denied",
+        &["/private", "barod.sock"],
     ),
     (
         "failed on (\"/tmp/barod.sock\"). Permission denied",
@@ -781,7 +823,7 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
     ),
     (
         "unix:///tmp/foo[bar/barod.sock: [Errno 13] Permission denied",
-        "unix endpoint: [Errno 13] Permission denied",
+        "unix endpoint: Permission denied",
         &["/tmp", "foo[bar", "barod.sock"],
     ),
     (
@@ -796,17 +838,17 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
     ),
     (
         "unix:///tmp/foo(bar)/barod.sock: permission denied",
-        "unix endpoint: permission denied",
+        "unix endpoint: Permission denied",
         &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
     ),
     (
         "(unix:///tmp/foo(bar)/barod.sock): failed",
-        "unix endpoint: failed",
+        "unix endpoint",
         &["/tmp", "foo(bar)", "(bar)", "barod.sock"],
     ),
     (
         "tcp://10.0.0.5:47621: Connection refused (os error 111)",
-        "tcp endpoint: Connection refused (os error 111)",
+        "tcp endpoint: Connection refused",
         &["10.0.0.5", "47621"],
     ),
     (
@@ -821,12 +863,12 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
     ),
     (
         "pair://0123456789abcdef?addr=10.0.0.9:443: handshake failed",
-        "pair endpoint: handshake failed",
+        "pair endpoint: Handshake failed",
         &["0123456789abcdef", "10.0.0.9"],
     ),
     (
         "pair://0123456789abcdef?host_id=lab(old)&addr=[2001:db8::1]:47621&addr=[2001:db8::2]:47621: timed out",
-        "pair endpoint: timed out",
+        "pair endpoint: Connection timed out",
         &[
             "0123456789abcdef",
             "lab",
@@ -838,7 +880,7 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
     ),
     (
         "pair://0123456789abcdef?relay=https://relay.internal&addr=[2001:db8::1]:47621&addr=[fe80::2]:47621: dial timeout",
-        "pair endpoint: dial timeout",
+        "pair endpoint: Connection timed out",
         &[
             "0123456789abcdef",
             "relay.internal",
@@ -848,13 +890,18 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &[&str]); 24] = [
         ],
     ),
     (
+        "pair://0123456789abcdef?addr=[2001:db8::1]:47621,[2001:db8::2]:47621: network is unreachable",
+        "pair endpoint: Network is unreachable",
+        &["0123456789abcdef", "2001:db8::1", "2001:db8::2", "47621"],
+    ),
+    (
         "[tcp://[::1]:47621]: Connection refused",
         "tcp endpoint: Connection refused",
         &["::1", "47621"],
     ),
     (
         "failed on /tmp/foo(bar)/baz.sock: permission denied",
-        "local endpoint: permission denied",
+        "local endpoint: Permission denied",
         &["/tmp", "foo(bar)", "(bar)", "baz.sock"],
     ),
 ];

@@ -3766,53 +3766,68 @@ fn find_earliest_endpoint_or_path(s: &str) -> Option<(usize, &'static str)> {
     None
 }
 
-fn is_safe_error_suffix(suffix: &str) -> bool {
-    if suffix.is_empty() || suffix.contains(['/', '\\', ':', '@', '"', '\'', '`']) {
-        return false;
-    }
-    let mut brackets: usize = 0;
-    let mut parens: usize = 0;
-    for b in suffix.bytes() {
-        match b {
-            b'[' => brackets = brackets.saturating_add(1),
-            b']' => {
-                let Some(next) = brackets.checked_sub(1) else {
-                    return false;
-                };
-                brackets = next;
-            }
-            b'(' => parens = parens.saturating_add(1),
-            b')' => {
-                let Some(next) = parens.checked_sub(1) else {
-                    return false;
-                };
-                parens = next;
-            }
-            _ => {}
-        }
-    }
-    brackets == 0 && parens == 0
+fn classify_poll_error_cause(text: &str) -> Option<&'static str> {
+    const CAUSES: [(&str, &str); 24] = [
+        ("no such file or directory", "No such file or directory"),
+        ("permission denied", "Permission denied"),
+        ("access is denied", "Permission denied"),
+        ("connection refused", "Connection refused"),
+        ("connection reset", "Connection reset"),
+        ("timed out", "Connection timed out"),
+        ("timeout", "Connection timed out"),
+        ("network is unreachable", "Network is unreachable"),
+        ("host is unreachable", "Host is unreachable"),
+        ("address not available", "Address not available"),
+        ("broken pipe", "Broken pipe"),
+        ("unexpected eof", "Connection closed"),
+        ("eof", "Connection closed"),
+        ("i/o error", "I/O error"),
+        ("protocol version mismatch", "Protocol version mismatch"),
+        ("protocol", "Protocol error"),
+        ("authentication", "Authentication failed"),
+        ("handshake", "Handshake failed"),
+        ("unknown host", "Unknown host"),
+        ("failed to resolve", "Unknown host"),
+        ("name or service not known", "Unknown host"),
+        ("dns", "Unknown host"),
+        ("daemon stopped", "Daemon stopped"),
+        ("too many active subscribers", "Too many active subscribers"),
+    ];
+    let lower = text.to_ascii_lowercase();
+    CAUSES
+        .iter()
+        .find_map(|&(needle, label)| lower.contains(needle).then_some(label))
 }
 
 fn sanitize_poll_error_for_display(raw: &str) -> String {
+    // Pure static allowlist: zero bytes from `raw` are ever echoed into the UI.
     let cleaned: String = raw
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
         .trim()
         .to_owned();
-    let Some((start, label)) = find_earliest_endpoint_or_path(&cleaned) else {
-        return cleaned;
-    };
-    let tail = cleaned.get(start..).unwrap_or("");
-    let sep_pos = tail.rfind(": ").or_else(|| tail.rfind(". "));
-    if let Some(pos) = sep_pos {
-        let suffix = tail.get(pos + 2..).unwrap_or("").trim();
-        if is_safe_error_suffix(suffix) {
-            return format!("{label}: {suffix}");
-        }
+    if let Some((start, ep)) = find_earliest_endpoint_or_path(&cleaned) {
+        let tail = cleaned.get(start..).unwrap_or("");
+        let cause = tail
+            .rfind(": ")
+            .or_else(|| tail.rfind(". "))
+            .and_then(|pos| tail.get(pos + 2..))
+            .and_then(classify_poll_error_cause);
+        return match cause {
+            Some(c) => format!("{ep}: {c}"),
+            None => ep.to_owned(),
+        };
     }
-    label.to_owned()
+    if cleaned.eq_ignore_ascii_case("ssh permission denied") {
+        return String::from("ssh permission denied");
+    }
+    if cleaned.eq_ignore_ascii_case("collector startup timeout") {
+        return String::from("collector startup timeout");
+    }
+    classify_poll_error_cause(&cleaned)
+        .unwrap_or("Connection failed")
+        .to_owned()
 }
 
 fn empty_state_parts(
