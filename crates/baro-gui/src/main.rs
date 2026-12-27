@@ -391,70 +391,36 @@ fn quit_app_with_flush(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     cx.quit();
 }
 
-fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
-    let rt_quit = Rc::clone(runtime);
-    cx.on_action::<QuitApp>(move |_, cx| {
-        quit_app_with_flush(&rt_quit, cx);
-    });
-    cx.on_action::<CloseWindow>(|_, cx| {
-        cx.defer(|cx| {
-            if let Some(active) = cx.active_window() {
-                let _ = active.update(cx, |_, window, _| window.remove_window());
-            }
-        });
-    });
-    let rt_qg = Rc::clone(runtime);
-    cx.on_action::<ToggleQuickGlance>(move |_, cx| {
-        dispatch_tray_event(&rt_qg, TrayEvent::ToggleQuickGlance(None), cx);
-    });
-    let rt_hud = Rc::clone(runtime);
-    cx.on_action::<ToggleHudOverlay>(move |_, cx| {
-        dispatch_tray_event(
-            &rt_hud,
-            TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay),
-            cx,
-        );
-    });
-    let rt_corner = Rc::clone(runtime);
-    cx.on_action::<CycleHudCorner>(move |_, cx| {
-        let (quitting, main_win, view_opt) = {
-            let rt = rt_corner.borrow();
-            (rt.quitting, rt.main_window, rt.view.clone())
-        };
-        if quitting {
-            return;
+fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
+    let is_offline = cli.open_report.is_some();
+    (cli.hud && !is_offline, cli.no_tray || is_offline)
+}
+
+fn build_app_menus(is_offline_report: bool) -> Vec<Menu> {
+    let about = MenuItem::action("About Baro", baro_gui::actions::AboutBaro);
+    let close = MenuItem::action("Close window", CloseWindow);
+    let quit = MenuItem::action("Quit Baro", QuitApp);
+    let appearance = MenuItem::action("Appearance and motion…", OpenPreferences);
+
+    if is_offline_report {
+        let mut menus = Vec::new();
+        if cfg!(target_os = "macos") {
+            menus.push(Menu::new("Baro").items([
+                about,
+                MenuItem::separator(),
+                appearance,
+                MenuItem::separator(),
+                quit,
+            ]));
+            menus.push(Menu::new("File").items([close]));
+        } else {
+            menus.push(Menu::new("File").items([close, quit]));
+            menus.push(Menu::new("Settings").items([appearance]));
+            menus.push(Menu::new("Help").items([about]));
         }
-        if let Some(win) = main_win {
-            let _ = win.update(cx, |gui, window, cx| {
-                gui.cycle_hud_corner_from_app(Some(window), cx);
-            });
-        } else if let Some(view) = view_opt {
-            view.update(cx, |gui, cx| gui.cycle_hud_corner_from_app(None, cx));
-        }
-    });
-    let rt_readout = Rc::clone(runtime);
-    cx.on_action::<CycleTrayReadout>(move |_, cx| {
-        let (quitting, view_opt) = {
-            let rt = rt_readout.borrow();
-            (rt.quitting, rt.view.clone())
-        };
-        if !quitting && let Some(view) = view_opt {
-            view.update(cx, |gui, cx| {
-                gui.state.apply_action(GuiAction::CycleTrayReadout);
-                cx.notify();
-            });
-        }
-    });
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", QuitApp, None),
-        KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("ctrl-w", CloseWindow, None),
-        // Display-only context so macOS NSMenu shows shortcuts while `BaroGuiView::handle_key_down`
-        // stays the single repeat-guarded, propagation-stopping handler across all platforms.
-        KeyBinding::new("cmd-shift-o", ToggleHudOverlay, Some("MenuShortcutHint")),
-        KeyBinding::new("cmd-shift-g", ToggleQuickGlance, Some("MenuShortcutHint")),
-    ]);
+        return menus;
+    }
+
     let settings = || {
         [
             MenuItem::action(
@@ -465,9 +431,6 @@ fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mu
             MenuItem::action("Appearance and motion…", OpenPreferences),
         ]
     };
-    let about = MenuItem::action("About Baro", baro_gui::actions::AboutBaro);
-    let close = MenuItem::action("Close window", CloseWindow);
-    let quit = MenuItem::action("Quit Baro", QuitApp);
     let mut help = Menu::new("Help").items([MenuItem::action(
         "Getting started",
         baro_gui::actions::GettingStarted,
@@ -491,7 +454,93 @@ fn configure_global_actions_and_menus(runtime: &Rc<RefCell<AppRuntime>>, cx: &mu
         MenuItem::action("Change tray readout", CycleTrayReadout),
     ]));
     menus.push(help);
-    cx.set_menus(menus);
+    menus
+}
+
+fn configure_global_actions_and_menus(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    is_offline_report: bool,
+    cx: &mut gpui::App,
+) {
+    let rt_quit = Rc::clone(runtime);
+    cx.on_action::<QuitApp>(move |_, cx| {
+        quit_app_with_flush(&rt_quit, cx);
+    });
+    cx.on_action::<CloseWindow>(|_, cx| {
+        cx.defer(|cx| {
+            if let Some(active) = cx.active_window() {
+                let _ = active.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    });
+    if !is_offline_report {
+        let rt_qg = Rc::clone(runtime);
+        cx.on_action::<ToggleQuickGlance>(move |_, cx| {
+            dispatch_tray_event(&rt_qg, TrayEvent::ToggleQuickGlance(None), cx);
+        });
+        let rt_hud = Rc::clone(runtime);
+        cx.on_action::<ToggleHudOverlay>(move |_, cx| {
+            dispatch_tray_event(
+                &rt_hud,
+                TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay),
+                cx,
+            );
+        });
+        let rt_corner = Rc::clone(runtime);
+        cx.on_action::<CycleHudCorner>(move |_, cx| {
+            let (quitting, main_win, view_opt) = {
+                let rt = rt_corner.borrow();
+                (rt.quitting, rt.main_window, rt.view.clone())
+            };
+            if quitting {
+                return;
+            }
+            if let Some(win) = main_win {
+                let _ = win.update(cx, |gui, window, cx| {
+                    gui.cycle_hud_corner_from_app(Some(window), cx);
+                });
+            } else if let Some(view) = view_opt {
+                view.update(cx, |gui, cx| gui.cycle_hud_corner_from_app(None, cx));
+            }
+        });
+        let rt_readout = Rc::clone(runtime);
+        cx.on_action::<CycleTrayReadout>(move |_, cx| {
+            let (quitting, view_opt) = {
+                let rt = rt_readout.borrow();
+                (rt.quitting, rt.view.clone())
+            };
+            if !quitting && let Some(view) = view_opt {
+                view.update(cx, |gui, cx| {
+                    if !gui.is_offline_report_mode() {
+                        gui.state.apply_action(GuiAction::CycleTrayReadout);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    }
+    let mut keys = vec![
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+    ];
+    if !is_offline_report {
+        // Display-only context so macOS NSMenu shows shortcuts while `BaroGuiView::handle_key_down`
+        // stays the single repeat-guarded, propagation-stopping handler across all platforms.
+        keys.push(KeyBinding::new(
+            "cmd-shift-o",
+            ToggleHudOverlay,
+            Some("MenuShortcutHint"),
+        ));
+        keys.push(KeyBinding::new(
+            "cmd-shift-g",
+            ToggleQuickGlance,
+            Some("MenuShortcutHint"),
+        ));
+    }
+    cx.bind_keys(keys);
+    cx.set_menus(build_app_menus(is_offline_report));
 }
 
 fn open_or_focus_main_window(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
@@ -624,6 +673,17 @@ fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: 
         (rt.quitting, rt.main_window, rt.view.clone())
     };
     if quitting {
+        return;
+    }
+    let is_offline = view_opt
+        .as_ref()
+        .is_some_and(|view| view.read_with(cx, |gui, _| gui.is_offline_report_mode()));
+    if is_offline
+        && !matches!(
+            event,
+            TrayEvent::MenuAction(TrayMenuCommand::OpenMainWindow | TrayMenuCommand::Quit)
+        )
+    {
         return;
     }
 
@@ -961,16 +1021,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         reduce_motion: system_reduce_motion(),
     };
     let custom_tokens = load_custom_tokens(&cli)?;
+    let is_offline_report = cli.open_report.is_some();
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
     let mut launch_plan = build_launch_plan(&cli, &registry, custom_tokens)?;
-    launch_plan.state = launch_plan.state.with_lenses(load_lenses()?);
+    if !is_offline_report {
+        launch_plan.state = launch_plan.state.with_lenses(load_lenses()?);
+    }
     #[cfg(all(
         any(target_os = "linux", target_os = "freebsd"),
         not(target_env = "ohos")
     ))]
     ensure_graphical_display()?;
-    let open_hud = cli.hud;
-    let no_tray = cli.no_tray;
+    let (open_hud, no_tray) = startup_overlay_flags(&cli);
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
@@ -994,7 +1056,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.run(move |cx| {
         cx.on_text_scale_factor_change(gpui::App::refresh_windows)
             .detach();
-        configure_global_actions_and_menus(&runtime, cx);
+        configure_global_actions_and_menus(&runtime, is_offline_report, cx);
         install_app_lifecycle_hooks(&runtime, cx);
         if let Some(plan) = plan_opt.take() {
             open_initial_main_window(
@@ -1024,6 +1086,52 @@ mod tests {
     use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 
     use super::*;
+
+    #[test]
+    fn offline_report_disables_startup_hud_tray_and_live_menus() {
+        let offline_cli =
+            Cli::try_parse_from(["baro-gui", "--open-report", "/tmp/report.json", "--hud"])
+                .expect("offline cli");
+        assert_eq!(startup_overlay_flags(&offline_cli), (false, true));
+
+        let menus = build_app_menus(true);
+        assert!(
+            !menus.iter().any(|menu| menu.name == "View"),
+            "offline menus must omit View (HUD/Quick-Glance/Tray)"
+        );
+        let all_labels: Vec<String> = menus
+            .iter()
+            .flat_map(|menu| {
+                menu.items.iter().filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    _ => None,
+                })
+            })
+            .collect();
+        for forbidden in [
+            "Manage lenses and hosts…",
+            "Daemon settings…",
+            "Getting started",
+            "Toggle Quick-Glance",
+            "Toggle gaming HUD",
+        ] {
+            assert!(
+                !all_labels.iter().any(|label| label == forbidden),
+                "offline menus must omit live item {forbidden:?}; got {all_labels:?}"
+            );
+        }
+        for required in [
+            "Appearance and motion…",
+            "About Baro",
+            "Close window",
+            "Quit Baro",
+        ] {
+            assert!(
+                all_labels.iter().any(|label| label == required),
+                "offline menus must retain {required:?}; got {all_labels:?}"
+            );
+        }
+    }
 
     #[test]
     fn launch_plan_honors_host_flag_in_demo_and_no_autostart_keeps_registry_peers() {

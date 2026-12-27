@@ -17,6 +17,10 @@ pub enum Panel {
         original: usize,
         undo: Option<usize>,
     },
+    Hosts {
+        original: usize,
+        selected: usize,
+    },
     Changes(Box<Comparison>),
     Notice(&'static str),
 }
@@ -53,6 +57,47 @@ impl GuiState {
             let scrubbed = self.is_scrubbed();
             self.recompute_workloads(scrubbed);
         }
+    }
+
+    /// Opens the interactive host picker panel (for narrow/collapsed-rail viewports).
+    pub fn open_host_picker(&mut self) {
+        self.close_palette();
+        self.dismiss_panel();
+        self.panel = Some(Panel::Hosts {
+            original: self.active_host,
+            selected: self.active_host,
+        });
+    }
+
+    /// Moves the highlighted host inside [`Panel::Hosts`] without closing the picker.
+    pub fn step_host_picker(&mut self, delta: isize) {
+        let count = self.peers.len();
+        if count == 0 {
+            return;
+        }
+        if let Some(Panel::Hosts { selected, .. }) = &mut self.panel {
+            let next = if delta >= 0 {
+                selected
+                    .saturating_add(delta.unsigned_abs())
+                    .min(count.saturating_sub(1))
+            } else {
+                selected.saturating_sub(delta.unsigned_abs())
+            };
+            *selected = next;
+        }
+    }
+
+    /// Confirms the currently highlighted host inside [`Panel::Hosts`] and closes the picker.
+    pub fn keep_host_picker(&mut self) {
+        if let Some(Panel::Hosts { selected, .. }) = self.panel.take() {
+            self.select_host(selected);
+        }
+    }
+
+    /// Commits a clicked host index from [`Panel::Hosts`] and closes the picker even if already active.
+    pub fn commit_host_picker(&mut self, idx: usize) {
+        self.panel = None;
+        self.select_host(idx);
     }
 
     pub fn keep_preview(&mut self) {

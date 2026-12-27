@@ -9,9 +9,9 @@ use clap::ValueEnum;
 #[cfg(target_os = "linux")]
 use gpui::Task;
 use gpui::{
-    Bounds, Context, DisplayId, Div, Pixels, Render, Size, Subscription, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, size,
+    Bounds, Context, DisplayId, Div, Pixels, Render, Size, Stateful, Subscription, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 use raw_window_handle::RawWindowHandle;
 
@@ -418,6 +418,15 @@ fn base_overlay_window_options(
     }
 }
 
+/// Returns `true` when two axis-aligned screen rectangles overlap in area.
+#[must_use]
+pub fn bounds_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.origin.x < b.right()
+        && b.origin.x < a.right()
+        && a.origin.y < b.bottom()
+        && b.origin.y < a.bottom()
+}
+
 /// Computes detached [`WindowOptions`] for the HUD corner overlay, or `None` when in-window mode is required.
 #[must_use]
 pub fn build_overlay_window_plan(
@@ -426,11 +435,112 @@ pub fn build_overlay_window_plan(
     display_bounds: Bounds<Pixels>,
     display_id: Option<DisplayId>,
 ) -> Option<OverlayWindowPlan> {
-    let bounds = corner.window_bounds_for_display(
+    build_overlay_window_plan_avoiding(server, corner, display_bounds, display_id, px(0.0), None)
+}
+
+/// Computes detached [`WindowOptions`] for the HUD corner overlay while clearing top toolbar or side popover insets.
+#[must_use]
+pub fn build_overlay_window_plan_with_insets(
+    server: OverlayDisplayServer,
+    corner: HudCorner,
+    display_bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+    top_clearance: Pixels,
+    right_clearance: Pixels,
+) -> Option<OverlayWindowPlan> {
+    let avoid_rect = (right_clearance > px(0.0)).then(|| {
+        let avoid_x = (display_bounds.right() - right_clearance).max(display_bounds.origin.x);
+        let avoid_y = display_bounds.origin.y + top_clearance.max(px(0.0));
+        Bounds::new(
+            point(avoid_x, avoid_y),
+            size(right_clearance, px(HUD_HEIGHT_PX)),
+        )
+    });
+    build_overlay_window_plan_avoiding(
+        server,
+        corner,
         display_bounds,
-        size(px(HUD_WIDTH_PX), px(HUD_HEIGHT_PX)),
-        px(HUD_MARGIN_PX),
-    );
+        display_id,
+        top_clearance,
+        avoid_rect,
+    )
+}
+
+fn resolve_hud_bounds_avoiding(
+    corner: HudCorner,
+    display_bounds: Bounds<Pixels>,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let overlay_size = size(px(HUD_WIDTH_PX), px(HUD_HEIGHT_PX));
+    let margin = px(HUD_MARGIN_PX);
+    let mut bounds = corner.window_bounds_for_display(display_bounds, overlay_size, margin);
+    let min_x = display_bounds.origin.x;
+    let max_x = (display_bounds.right() - bounds.size.width).max(min_x);
+    let min_y = display_bounds.origin.y;
+    let max_y = (display_bounds.bottom() - bounds.size.height).max(min_y);
+    if matches!(corner, HudCorner::TopRight | HudCorner::TopLeft) && top_clearance > px(0.0) {
+        bounds.origin.y = bounds
+            .origin
+            .y
+            .max(display_bounds.origin.y + top_clearance)
+            .clamp(min_y, max_y);
+    }
+
+    let Some(avoid) = avoid_rect else {
+        return bounds;
+    };
+    if !bounds_overlap(bounds, avoid) {
+        return bounds;
+    }
+
+    let gap = px(8.0);
+    let horizontal_x = match corner {
+        HudCorner::TopRight | HudCorner::BottomRight => {
+            let cand_x = avoid.origin.x - bounds.size.width - gap;
+            (cand_x >= min_x + margin).then_some(cand_x.clamp(min_x, max_x))
+        }
+        HudCorner::TopLeft | HudCorner::BottomLeft => {
+            let cand_x = avoid.right() + gap;
+            (cand_x <= max_x).then_some(cand_x.clamp(min_x, max_x))
+        }
+    };
+    if let Some(next_x) = horizontal_x {
+        let candidate = Bounds::new(point(next_x, bounds.origin.y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+
+    // Horizontal shift did not fit (e.g., 800 px display): fall back vertically clear of `avoid`.
+    let below_y = avoid.bottom() + gap;
+    if below_y <= max_y {
+        let candidate = Bounds::new(point(bounds.origin.x, below_y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+    let above_y = avoid.origin.y - bounds.size.height - gap;
+    if above_y >= min_y {
+        let candidate = Bounds::new(point(bounds.origin.x, above_y), bounds.size);
+        if !bounds_overlap(candidate, avoid) {
+            return candidate;
+        }
+    }
+    bounds
+}
+
+/// Computes detached [`WindowOptions`] for the HUD overlay while clearing top toolbar and avoiding `avoid_rect`.
+#[must_use]
+pub fn build_overlay_window_plan_avoiding(
+    server: OverlayDisplayServer,
+    corner: HudCorner,
+    display_bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+    top_clearance: Pixels,
+    avoid_rect: Option<Bounds<Pixels>>,
+) -> Option<OverlayWindowPlan> {
+    let bounds = resolve_hud_bounds_avoiding(corner, display_bounds, top_clearance, avoid_rect);
     let popup_options = |kind| base_overlay_window_options(bounds, display_id, kind);
 
     match server {
@@ -610,6 +720,7 @@ impl HudOverlayView {
                 OverlayPlatformState::default(),
             )
         } else {
+            window.set_window_title("Baro Gaming HUD");
             let applied = apply_overlay_click_through(
                 window,
                 config.backend,
@@ -701,14 +812,14 @@ impl Render for HudOverlayView {
             || (self.backend.requires_native_click_through()
                 && self.click_through != OverlayClickThrough::Native)
         {
-            return div();
+            return div().id("hud-dismissed");
         }
         let Some(main_entity) = self.main_view.upgrade() else {
             let hud_handle = window.window_handle();
             cx.defer(move |cx| {
                 let _ = hud_handle.update(cx, |_, win, _| win.remove_window());
             });
-            return div();
+            return div().id("hud-closing");
         };
 
         let (pal, readout, theme_tag, hud_radius) = main_entity.read_with(cx, |main, _| {
@@ -735,6 +846,52 @@ impl Render for HudOverlayView {
     }
 }
 
+/// Builds the concise accessible AT-SPI / AccessKit summary label for a Gaming HUD readout.
+#[must_use]
+pub fn hud_a11y_label(readout: &HudReadout) -> String {
+    let status = match readout.peer_state {
+        HudPeerState::Connecting => "Connecting",
+        HudPeerState::Reconnecting => "Stale · Reconnecting",
+        HudPeerState::Live => readout.health.label(),
+    };
+    if readout.has_frame_stream {
+        format!(
+            "Gaming HUD · {} · {} · Frame {} · 1% low {} · GPU busy {} · CPU {} · GPU {}",
+            readout.host_label,
+            status,
+            readout.frametime_text,
+            readout.one_pct_low_text,
+            readout.gpu_busy_text,
+            readout.cpu_text,
+            readout.gpu_text,
+        )
+    } else {
+        format!(
+            "Gaming HUD · {} · {} · Waiting for active frame stream · GPU busy {} · CPU {} · GPU {}",
+            readout.host_label, status, readout.gpu_busy_text, readout.cpu_text, readout.gpu_text,
+        )
+    }
+}
+
+/// Builds secondary accessible context (anomaly diagnosis, target app, or frame limiter) for the HUD.
+#[must_use]
+pub fn hud_a11y_description(readout: &HudReadout) -> String {
+    let mut parts = Vec::new();
+    if let Some(target) = &readout.target_name {
+        parts.push(target.clone());
+    }
+    if let Some(anomaly) = &readout.anomaly {
+        parts.push(format!("{} · {}", anomaly.title, anomaly.detail));
+    }
+    if let Some(bound) = readout.frame_bound {
+        parts.push(bound.label().to_owned());
+    }
+    if readout.is_scrubbed {
+        parts.push(String::from("Paused"));
+    }
+    parts.join(" · ")
+}
+
 /// Renders the compact translucent Gaming HUD card (shared between detached window and in-window fallback).
 pub(crate) fn render_hud_card(
     readout: &HudReadout,
@@ -743,7 +900,7 @@ pub(crate) fn render_hud_card(
     theme_tag: &'static str,
     frame_radius: Option<Pixels>,
     in_window_badge: Option<&'static str>,
-) -> Div {
+) -> Stateful<Div> {
     let viewport_width = card_size.width;
     let compact_vertical = card_size.height < px(56.0);
     let metrics_only = card_size.height < px(44.0);
@@ -767,9 +924,15 @@ pub(crate) fn render_hud_card(
     });
     let host_selector = format!("baro-hud-host-{}", readout.host_label);
     let theme_selector = format!("baro-hud-theme-{theme_tag}");
+    let a11y_label = hud_a11y_label(readout);
+    let a11y_desc = hud_a11y_description(readout);
 
     // Detached macOS `NSPanel` HUDs rely on the OS window mask/rim so smaller GPUI borders are not clipped.
     let mut card = div()
+        .id("baro-hud-card")
+        .role(gpui::Role::Status)
+        .aria_label(a11y_label)
+        .when(!a11y_desc.is_empty(), |el| el.aria_description(a11y_desc))
         .relative()
         .debug_selector(|| String::from("baro-hud-root"))
         .size_full()

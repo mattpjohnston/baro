@@ -238,11 +238,15 @@ pub(crate) fn dismiss_stale_overlay_immediately(window: &Window, backend: Overla
     }
 }
 
-/// Resolves the physical monitor bounds containing `window` on X11 via `RandR` >= 1.5.
+/// Resolves the physical monitor bounds containing `window` plus all active `RandR` >= 1.5
+/// monitors on X11 in logical pixels.
 ///
 /// GPUI's X11 `Display::visible_bounds()` spans the entire virtual X screen across monitors,
-/// so corner placement uses the monitor containing the parent Baro window when available.
-pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixels>> {
+/// so corner placement uses the monitor containing the parent Baro window when available and
+/// validates preserved HUD monitor bounds against live `RandR` geometry.
+pub(crate) fn resolve_x11_monitor_layout(
+    window: &Window,
+) -> Option<(Bounds<Pixels>, Vec<Bounds<Pixels>>)> {
     #[cfg(target_os = "linux")]
     {
         use gpui::{point, px, size};
@@ -285,18 +289,30 @@ pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixel
                 )
             })
             .collect();
-        let (mx, my, mw, mh) = crate::hud::pick_containing_monitor(window_rect, &monitors)?;
         let scale = window.scale_factor().max(0.1);
-        Some(Bounds::new(
-            point(px(mx as f32 / scale), px(my as f32 / scale)),
-            size(px(mw as f32 / scale), px(mh as f32 / scale)),
-        ))
+        let to_bounds = |(mx, my, mw, mh): (i32, i32, i32, i32)| {
+            Bounds::new(
+                point(px(mx as f32 / scale), px(my as f32 / scale)),
+                size(px(mw as f32 / scale), px(mh as f32 / scale)),
+            )
+        };
+        let containing = to_bounds(crate::hud::pick_containing_monitor(window_rect, &monitors)?);
+        let all = monitors
+            .iter()
+            .map(|&(mx, my, mw, mh, _)| to_bounds((mx, my, mw, mh)))
+            .collect();
+        Some((containing, all))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = window;
         None
     }
+}
+
+/// Resolves the physical monitor bounds containing `window` on X11 via `RandR` >= 1.5.
+pub(crate) fn resolve_x11_monitor_bounds(window: &Window) -> Option<Bounds<Pixels>> {
+    resolve_x11_monitor_layout(window).map(|(containing, _)| containing)
 }
 
 #[cfg(target_os = "linux")]

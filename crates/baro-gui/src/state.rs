@@ -701,6 +701,12 @@ impl GuiState {
         self.report_modal.is_open()
     }
 
+    /// Whether this GUI session is a dedicated offline `--open-report` viewer with zero live telemetry.
+    #[must_use]
+    pub const fn is_offline_report_session(&self) -> bool {
+        matches!(self.session_mode, GuiSessionMode::OfflineReportOnly)
+    }
+
     /// Ensures the report modal is visible (preserving `ReopenedOffline` in offline sessions or when already viewing a file).
     pub fn ensure_report_modal_open(&mut self) {
         self.dismiss_panel();

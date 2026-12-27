@@ -1,17 +1,40 @@
-use super::{BaroGuiView, GuiAction, GuiPalette, MONO_FONT, tabular_features};
+use super::{
+    BaroGuiView, GuiAction, GuiPalette, MONO_FONT, dot_badge, format_peer_status,
+    scroll_overflow_indicator, tabular_features,
+};
 use crate::state::Panel;
 use gpui::{
-    Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, SharedString, div,
-    img, prelude::*, px, rems,
+    Context, DevicePixels, Div, FontWeight, KeyDownEvent, MouseButton, RenderImage, SharedString,
+    SvgSize, div, img, prelude::*, px, rems, size,
 };
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
-static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Svg,
-        include_bytes!("../../../../packaging/baro.svg").to_vec(),
-    ))
-});
+static MARK: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+
+pub(crate) fn about_mark_image(cx: &gpui::App) -> Option<Arc<RenderImage>> {
+    MARK.get_or_init(|| {
+        let renderer = cx.svg_renderer();
+        let parsed = renderer
+            .parse_svg(include_bytes!("../../../../packaging/baro.svg"))
+            .ok()?;
+        renderer
+            .render_parsed(
+                &parsed,
+                SvgSize::ExactSize(size(DevicePixels(234), DevicePixels(234))),
+            )
+            .ok()
+    })
+    .clone()
+}
+
+fn comparison_lens_context_label(lens_label: &str) -> String {
+    let trimmed = lens_label.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        String::from("Default lens")
+    } else {
+        format!("Active lens: {trimmed} · Comparison evaluated with Default thresholds")
+    }
+}
 
 fn time(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -27,6 +50,9 @@ fn time(ms: u64) -> String {
 impl BaroGuiView {
     pub(super) fn show_information(&mut self, action: GuiAction, cx: &mut Context<Self>) {
         if self.manager.open || self.settings.open {
+            return;
+        }
+        if self.is_offline_report_mode() && !matches!(action, GuiAction::About) {
             return;
         }
         self.close_palette_view();
@@ -74,6 +100,23 @@ impl BaroGuiView {
                 "enter" => self.state.keep_preview(),
                 _ => {}
             }
+        } else if matches!(panel, Panel::Hosts { .. }) {
+            match key {
+                "down" | "j" => {
+                    self.state.step_host_picker(1);
+                    if let Some(Panel::Hosts { selected, .. }) = self.state.panel {
+                        self.host_picker_scroll.scroll_to_item(selected);
+                    }
+                }
+                "up" | "k" => {
+                    self.state.step_host_picker(-1);
+                    if let Some(Panel::Hosts { selected, .. }) = self.state.panel {
+                        self.host_picker_scroll.scroll_to_item(selected);
+                    }
+                }
+                "enter" => self.state.keep_host_picker(),
+                _ => {}
+            }
         } else if key == "enter" {
             self.state.dismiss_panel();
         }
@@ -85,16 +128,18 @@ impl BaroGuiView {
     pub(super) fn investigation_controls(
         &self,
         snapshot: Option<&baro_core::types::SystemSnapshot>,
+        short_viewport: bool,
         pal: &GuiPalette,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut row = div()
             .flex()
             .flex_row()
+            .flex_shrink_0()
             .overflow_hidden()
-            .gap_2()
+            .when(short_viewport, |el| el.gap_1p5().h(rems(1.75)).py_0p5())
+            .when(!short_viewport, |el| el.gap_2().py_1())
             .items_center()
-            .py_1()
             .px_3()
             .text_xs()
             .text_color(pal.text_secondary);
@@ -110,30 +155,14 @@ impl BaroGuiView {
             ("preview", "Lenses", GuiAction::PreviewLenses),
             ("start", "Getting started", GuiAction::Guide),
         ] {
-            let hover = pal.bg_hover;
-            row = row.child(
-                div()
-                    .id(id)
-                    .debug_selector(move || format!("baro-action-{id}"))
-                    .role(gpui::Role::Button)
-                    .aria_label(label)
-                    .tab_index(0)
-                    .tab_stop(!self.modal_open())
-                    .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .when(id == "pin", |el| el.w(rems(3.25)).text_center())
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .rounded_md()
-                    .hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.apply_action(action);
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
+            row = row.child(self.investigation_action_button(
+                id,
+                label,
+                action,
+                short_viewport,
+                pal,
+                cx,
+            ));
         }
         let auto_reason = self.rendered_auto_reason(snapshot);
         let pin_label = pinned.map_or_else(
@@ -146,7 +175,35 @@ impl BaroGuiView {
                 }
             },
         );
-        div().flex().flex_col().child(row).child(
+        if short_viewport {
+            return row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .overflow_hidden()
+                    .text_color(pal.text_muted)
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .child(pin_label),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| String::from("baro-auto-reason"))
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(auto_reason),
+                    ),
+            );
+        }
+        div().flex_shrink_0().flex().flex_col().child(row).child(
             div()
                 .h(rems(1.125))
                 .flex()
@@ -238,67 +295,139 @@ impl BaroGuiView {
         })
     }
 
-    pub(super) fn investigation_panel(
+    fn investigation_action_button(
         &self,
-        panel: &Panel,
+        id: &'static str,
+        label: &'static str,
+        action: GuiAction,
+        short_viewport: bool,
         pal: &GuiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (title, hint) = match panel {
+    ) -> gpui::Stateful<Div> {
+        let hover = pal.bg_hover;
+        div()
+            .id(id)
+            .debug_selector(move || format!("baro-action-{id}"))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .tab_stop(!self.modal_open())
+            .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas))
+            .cursor_pointer()
+            .px_2()
+            .when(short_viewport, gpui::Styled::py_0p5)
+            .when(!short_viewport, gpui::Styled::py_1)
+            .when(id == "pin", |el| el.w(rems(3.25)).text_center())
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .rounded_md()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.apply_action(action);
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn panel_header_copy(&self, panel: &Panel) -> (&'static str, String) {
+        let active_lens = comparison_lens_context_label(&self.state.lens_label());
+        match panel {
             Panel::Guide => (
                 "Getting started",
-                "Right-click a trace to compare a moment, or choose a task below.",
+                String::from("Right-click a trace to compare a moment, or choose a task below."),
             ),
             Panel::Example(_) => (
                 "Example stall",
-                "Simulated training run · No changes to your history or pins",
+                String::from("Simulated training run · No changes to your history or pins"),
             ),
-            Panel::About => ("About Baro", "System and workload monitor"),
+            Panel::About => ("About Baro", String::from("System and workload monitor")),
             Panel::Lenses { .. } => (
                 "Preview lenses",
-                "Use ↑ and ↓ to preview. Enter keeps this view. Escape cancels.",
+                String::from("Use ↑ and ↓ to preview. Enter keeps this view. Escape cancels."),
+            ),
+            Panel::Hosts { .. } => (
+                "Switch host",
+                String::from("Use ↑ and ↓ to choose a host. Enter keeps it. Escape cancels."),
             ),
             Panel::Changes(report)
                 if self.state.history().exact_index(report.before_ms).is_none() =>
             {
                 (
                     "What changed?",
-                    "Comparison in memory · Pinned sample expired · Times in UTC",
+                    format!(
+                        "Comparison in memory · {active_lens} · Pinned sample expired · Times in UTC"
+                    ),
                 )
             }
             Panel::Changes(_) if self.state.waiting_for_reading() => (
                 "What changed?",
-                "Stale readings · Waiting for a fresh sample · Times in UTC",
+                format!(
+                    "Stale readings · {active_lens} · Waiting for a fresh sample · Times in UTC"
+                ),
             ),
-            Panel::Changes(_) if self.source.is_demo() => {
-                ("What changed?", "Sample data · Default lens · Times in UTC")
-            }
+            Panel::Changes(_) if self.source.is_demo() => (
+                "What changed?",
+                format!("Sample data · {active_lens} · Times in UTC"),
+            ),
             Panel::Changes(_) => (
                 "What changed?",
-                "Default lens · Percentage point changes · Times in UTC",
+                format!("{active_lens} · Percentage point changes · Times in UTC"),
             ),
-            Panel::Notice(_) => ("Compare samples", "Press Escape to return to history."),
+            Panel::Notice(_) => (
+                "Compare samples",
+                String::from("Press Escape to return to history."),
+            ),
+        }
+    }
+
+    pub(super) fn investigation_panel(
+        &self,
+        panel: &Panel,
+        pal: &GuiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (title, hint) = self.panel_header_copy(panel);
+        let body: gpui::AnyElement = if matches!(panel, Panel::Hosts { .. }) {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(self.host_choices(pal, cx))
+                .child(scroll_overflow_indicator(
+                    self.host_picker_scroll.clone(),
+                    pal.bg_elevated,
+                    pal,
+                    "baro-host-picker-scroll-cue",
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .id("investigation-content")
+                .overflow_y_scroll()
+                .min_h_0()
+                .child(match panel {
+                    Panel::Guide => Self::guide(pal, cx),
+                    Panel::Lenses { .. } => self.lens_choices(pal, cx),
+                    Panel::Hosts { .. } => div(),
+                    Panel::Changes(report) => Self::report(report, pal),
+                    Panel::Example(report) => Self::report(report, pal).child(
+                        div().text_color(pal.text_secondary).text_xs()
+                            .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")),
+                    Panel::About => about(cx),
+                    Panel::Notice(message) => div().text_sm().py_2().child(*message),
+                })
+                .into_any_element()
         };
-        let body = div()
-            .id("investigation-content")
-            .overflow_y_scroll()
-            .min_h_0()
-            .child(match panel {
-                Panel::Guide => Self::guide(pal, cx),
-                Panel::Lenses { .. } => self.lens_choices(pal, cx),
-                Panel::Changes(report) => Self::report(report, pal),
-                Panel::Example(report) => Self::report(report, pal).child(
-                    div().text_color(pal.text_secondary).text_xs()
-                        .child("Storage activity and wait time rose while GPU use fell. Check the busiest workload below the resource changes. Press Escape to return.")) ,
-                Panel::About => about(),
-                Panel::Notice(message) => div().text_sm().py_2().child(*message),
-            });
         let footer = Self::investigation_footer(panel, pal, cx);
         div()
             .id("investigation")
             .absolute()
             .inset_0()
             .occlude()
+            .bg(pal.backdrop_scrim)
             .flex()
             .items_center()
             .justify_center()
@@ -318,11 +447,11 @@ impl BaroGuiView {
                     .when(!matches!(panel, Panel::About), |el| {
                         el.aria_description(match panel {
                             Panel::Notice(message) => (*message).to_owned(),
-                            _ => hint.to_owned(),
+                            _ => hint.clone(),
                         })
                     })
                     .when(
-                        !matches!(panel, Panel::Lenses { .. }),
+                        !matches!(panel, Panel::Lenses { .. } | Panel::Hosts { .. }),
                         gpui::StatefulInteractiveElement::aria_active_descendant,
                     )
                     .w_full()
@@ -332,6 +461,8 @@ impl BaroGuiView {
                     .flex_col()
                     .gap_3()
                     .bg(pal.bg_elevated)
+                    .border_1()
+                    .border_color(pal.border_strong)
                     .shadow_lg()
                     .text_color(pal.text_primary)
                     .p_5()
@@ -346,7 +477,7 @@ impl BaroGuiView {
 
     fn investigation_footer(panel: &Panel, pal: &GuiPalette, cx: &mut Context<Self>) -> Div {
         let close_label = match panel {
-            Panel::Lenses { .. } => "Cancel",
+            Panel::Lenses { .. } | Panel::Hosts { .. } => "Cancel",
             Panel::Example(_) => "Back to guide",
             _ => "Done",
         };
@@ -379,6 +510,20 @@ impl BaroGuiView {
                     .child("Use lens")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.keep_preview();
+                        cx.notify();
+                    })),
+            );
+        } else if matches!(panel, Panel::Hosts { .. }) {
+            footer = footer.child(
+                div()
+                    .id("apply-host-choice")
+                    .role(gpui::Role::Button)
+                    .aria_label("Use host")
+                    .cursor_pointer()
+                    .text_color(pal.accent_text)
+                    .child("Use host")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.keep_host_picker();
                         cx.notify();
                     })),
             );
@@ -498,6 +643,99 @@ impl BaroGuiView {
         }
         body
     }
+    fn host_choices(&self, pal: &GuiPalette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let mut body = div()
+            .id("host-picker-scroll")
+            .debug_selector(|| String::from("baro-host-picker-scroll"))
+            .track_scroll(&self.host_picker_scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_sm();
+        let selected_idx = match self.state.panel {
+            Some(Panel::Hosts { selected, .. }) => selected,
+            _ => self.state.active_host_index(),
+        };
+        for peer in self.state.peer_summaries() {
+            let idx = peer.host_idx;
+            let selected = idx == selected_idx;
+            let hover = pal.bg_hover;
+            let status_text = format_peer_status(&peer.status);
+            let watts_text = if peer.power_label.is_empty() {
+                String::from("--")
+            } else {
+                peer.power_label.clone()
+            };
+            let desc = format!("{} · {status_text} · {watts_text}", peer.health.label());
+            body = body.child(
+                div()
+                    .id(("try-host", idx))
+                    .debug_selector(move || format!("baro-host-choice-{idx}"))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(peer.label.as_str().to_owned())
+                    .aria_toggled(selected.into())
+                    .aria_description(desc)
+                    .when(
+                        selected,
+                        gpui::StatefulInteractiveElement::aria_active_descendant,
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py_2()
+                    .px_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |s| {
+                        s.bg(pal.accent_soft).text_color(pal.accent_text)
+                    })
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .child(dot_badge(pal.status_color(peer.health)))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(SharedString::from(peer.label.as_str().to_owned())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .truncate()
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(MONO_FONT)
+                            .font_features(tabular_features())
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(watts_text),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.commit_host_picker(idx);
+                        cx.notify();
+                    })),
+            );
+        }
+        body
+    }
+
     fn report(report: &baro_core::comparison::Comparison, pal: &GuiPalette) -> Div {
         let changes = report.workloads.len().min(12);
         let lines = report.lines(changes);
@@ -567,7 +805,7 @@ impl BaroGuiView {
     }
 }
 
-fn about() -> Div {
+fn about(cx: &gpui::App) -> Div {
     let version = format!(
         "Version {} · {} · {}",
         env!("CARGO_PKG_VERSION"),
@@ -581,7 +819,13 @@ fn about() -> Div {
         .text_sm()
         .items_center()
         .py_4()
-        .child(img(Arc::clone(&MARK)).size(px(78.0)))
+        .when_some(about_mark_image(cx), |el, mark| {
+            el.child(
+                img(mark)
+                    .debug_selector(|| String::from("baro-about-mark"))
+                    .size(px(78.0)),
+            )
+        })
         .child(
             div()
                 .id("about-version")
