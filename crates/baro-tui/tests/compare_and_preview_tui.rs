@@ -712,14 +712,10 @@ cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
 leader_pid = os.fork()
 if leader_pid == 0:
     child = None
+    stop_requested = False
     def handle_term(_signum, _frame):
-        if child is not None and child.poll() is None:
-            try:
-                child.kill()
-                child.wait(timeout=2)
-            except BaseException:
-                pass
-        os._exit(128 + signal.SIGTERM)
+        global stop_requested
+        stop_requested = True
 
     signal.signal(signal.SIGTERM, handle_term)
     try:
@@ -734,7 +730,15 @@ if leader_pid == 0:
             stderr=slave,
             close_fds=True,
         )
-        rc = child.wait()
+        while True:
+            rc = child.poll()
+            if rc is not None:
+                break
+            if stop_requested:
+                child.kill()
+                child.wait(timeout=2)
+                os._exit(128 + signal.SIGTERM)
+            time.sleep(0.02)
         after = termios.tcgetattr(slave)
         os.close(slave)
         if after != initial:
@@ -764,6 +768,14 @@ pending = ""
 decoder = codecs.getincrementaldecoder("utf-8")("replace")
 TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
 
+def screen():
+    return "\n".join("".join(line) for line in grid)
+
+def check_no_cli_handoff():
+    cur = screen()
+    if "baro lenses" in cur:
+        sys.exit(f"unexpected CLI handoff in rendered screen:\n{cur}")
+
 def feed(chunk):
     global row, col, pending
     buf.extend(chunk)
@@ -775,6 +787,7 @@ def feed(chunk):
             row = max(0, int(parts[0] or "1") - 1)
             col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
         elif command == "J":
+            check_no_cli_handoff()
             mode = int((args or "0").split(";")[0] or "0")
             if mode == 0:
                 if row < ROWS:
@@ -793,6 +806,8 @@ def feed(chunk):
                     line[:] = [" "] * COLS
         elif command == "K":
             mode = int((args or "0").split(";")[0] or "0")
+            if mode == 2:
+                check_no_cli_handoff()
             if row < ROWS:
                 if mode == 0:
                     for c in range(min(col, COLS), COLS):
@@ -804,17 +819,15 @@ def feed(chunk):
                     grid[row][:] = [" "] * COLS
         elif command == "C":
             col += int((args or "1").split(";")[0] or "1")
+        elif command == "l" and args == "?25":
+            check_no_cli_handoff()
         elif char is not None:
             if row < ROWS and col < COLS and char.isprintable():
                 grid[row][col] = char
                 col += 1
         elif command is None and token.end() == len(text):
             pending = token.group()
-    if "baro lenses" in screen():
-        sys.exit(f"unexpected CLI handoff in rendered screen:\n{screen()}")
-
-def screen():
-    return "\n".join("".join(line) for line in grid)
+    check_no_cli_handoff()
 
 def pump(timeout=0.05):
     r, _, _ = select.select([master], [], [], timeout)
@@ -914,6 +927,10 @@ try:
         sys.exit("terminal not restored")
     if re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf):
         sys.exit("colour in NO_COLOR mode")
+    full_stream = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
+    full_stream = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", full_stream)
+    if b"baro lenses" in full_stream:
+        sys.exit("unexpected CLI handoff in full PTY stream")
     sys.stdout.write("\n".join(snapshots))
     sys.exit(rc)
 finally:

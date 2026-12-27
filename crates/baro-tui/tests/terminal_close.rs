@@ -129,12 +129,13 @@ try:
 
     grid = [[" "] * COLS for _ in range(ROWS)]
     row = col = 0
+    frame_count = 0
     pending = ""
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
 
     def feed(chunk):
-        global row, col, pending
+        global row, col, frame_count, pending
         text, pending = pending + decoder.decode(chunk), ""
         for token in TOKEN.finditer(text):
             args, command, char = token.groups()
@@ -172,6 +173,8 @@ try:
                         grid[row][:] = [" "] * COLS
             elif command == "C":
                 col += int((args or "1").split(";")[0] or "1")
+            elif command == "l" and args == "?25":
+                frame_count += 1
             elif char is not None:
                 if row < ROWS and col < COLS and char.isprintable():
                     grid[row][col] = char
@@ -192,33 +195,35 @@ try:
         feed(chunk)
         return True
 
-    def wait_for(text, timeout=10.0):
+    def drain_bounded(timeout=0.5):
         deadline = time.monotonic() + timeout
-        while text not in screen():
-            if time.monotonic() > deadline:
-                sys.exit(f"baro never showed {text!r}:\n{screen()}")
-            pump(0.05)
+        while time.monotonic() < deadline:
+            if not pump(min(0.05, max(0.0, deadline - time.monotonic()))):
+                return
 
-    wait_for("Redacted incident report")
-    while pump(0.05):
-        pass
+    deadline = time.monotonic() + 10.0
+    while ("Redacted incident report" not in screen()) or frame_count == 0:
+        if time.monotonic() > deadline:
+            sys.exit(f"baro never completed initial offline report frame:\n{screen()}")
+        pump(0.05)
+    drain_bounded(0.2)
     if "Replay provenance" in screen():
         sys.exit(f"expected Replay provenance below initial 58x22 fold:\n{screen()}")
 
-    # Send PageDown one step at a time, synchronizing on each completed redraw so no
-    # queued keys or pending draws remain when master closes.
+    # Send PageDown one step at a time, waiting for both a screen update and Ratatui's
+    # end-of-draw cursor-hide marker (`ESC[?25l`) so no pending draw remains before closing master.
     for _ in range(10):
         if "Replay provenance" in screen():
             break
-        before = screen()
+        before_screen = screen()
+        before_frames = frame_count
         os.write(master, b"\x1b[6~")
-        deadline = time.monotonic() + 5.0
-        while screen() == before:
-            if time.monotonic() > deadline:
-                sys.exit(f"PageDown did not redraw offline report:\n{screen()}")
+        step_deadline = time.monotonic() + 5.0
+        while frame_count <= before_frames or screen() == before_screen:
+            if time.monotonic() > step_deadline:
+                sys.exit(f"PageDown did not complete redraw of offline report:\n{screen()}")
             pump(0.05)
-        while pump(0.05):
-            pass
+        drain_bounded(0.2)
 
     if "Replay provenance" not in screen():
         sys.exit(f"Replay provenance never appeared after PageDown:\n{screen()}")
