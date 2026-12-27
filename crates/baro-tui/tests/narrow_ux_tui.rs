@@ -587,9 +587,15 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         "empty-filter inspector recovery hint clipped or wrong at 45x20:\n{insp_screen}"
     );
 
-    // VS16 emoji (`❤️`) and Arabic lam-alef (`لا`) render as 2 cells in Ratatui Paragraph;
-    // verify full `[Esc] to clear` stays unclipped at 45x20 with Comparison open.
-    for tricky_query in ["123456789012345678❤️", "123456789012345678لا"] {
+    // VS16 emoji (`❤️`), Arabic lam-alef (`لا`), and halfwidth katakana dakuten (`ｶﾞ`) all occupy
+    // 2 terminal cells in Ratatui; verify full `[Esc] to clear` stays unclipped at 45x20 with
+    // Comparison open.
+    for tricky_query in [
+        "123456789012345678❤️",
+        "123456789012345678لا",
+        "12345678901234567ｶﾞ",
+        "123456789012345678ｶﾞ",
+    ] {
         let mut tricky = demo_ml_state(120);
         tricky.handle_key(press(KeyCode::Char('c')));
         tricky.handle_key(press(KeyCode::Char('/')));
@@ -599,14 +605,18 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         tricky.handle_key(press(KeyCode::Enter));
         let tricky_screen = render_to_string(&tricky, 45, 20);
         assert_no_box_corners(&tricky_screen);
-        let body_without_footer: String = tricky_screen
-            .lines()
-            .take(tricky_screen.lines().count().saturating_sub(1))
-            .collect::<Vec<_>>()
+        let lines: Vec<&str> = tricky_screen.lines().collect();
+        let wl_hdr = lines
+            .iter()
+            .position(|l| l.contains("Workload"))
+            .unwrap_or(0);
+        let workload_rows = lines
+            .get(wl_hdr + 1..lines.len().saturating_sub(1))
+            .unwrap_or(&[])
             .join("\n");
         assert!(
-            body_without_footer.contains("[Esc] to clear"),
-            "query {tricky_query:?} clipped `[Esc] to clear` at 45x20 with Comparison open:\n{tricky_screen}"
+            workload_rows.contains("[Esc] to clear"),
+            "query {tricky_query:?} clipped `[Esc] to clear` in workload rows at 45x20:\n{tricky_screen}"
         );
     }
 
@@ -625,14 +635,18 @@ fn empty_filter_recovery_action_never_clips_at_45x20_with_comparison() {
         long_state.handle_key(press(KeyCode::Enter));
         let long_screen = render_to_string(&long_state, 45, 20);
         assert_no_box_corners(&long_screen);
-        let body_without_footer: String = long_screen
-            .lines()
-            .take(long_screen.lines().count().saturating_sub(1))
-            .collect::<Vec<_>>()
+        let lines: Vec<&str> = long_screen.lines().collect();
+        let wl_hdr = lines
+            .iter()
+            .position(|l| l.contains("Workload"))
+            .unwrap_or(0);
+        let workload_rows = lines
+            .get(wl_hdr + 1..lines.len().saturating_sub(1))
+            .unwrap_or(&[])
             .join("\n");
         assert!(
-            body_without_footer.contains("…\"") && body_without_footer.contains("[Esc] to clear"),
-            "50-char ASCII query lost closing quote or recovery hint in body (with_comp={with_comp}):\n{long_screen}"
+            workload_rows.contains("…\"") && workload_rows.contains("[Esc] to clear"),
+            "50-char ASCII query lost closing quote or recovery hint in workload rows (with_comp={with_comp}):\n{long_screen}"
         );
     }
 }
@@ -716,7 +730,7 @@ fn incident_report_discoverability_word_wrap_and_narrow_footer() -> TestResult {
     Ok(())
 }
 
-const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 19] = [
+const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 21] = [
     (
         "unix:///nonexistent/baro-audit-offline.sock: No such file or directory (os error 2)",
         "unix endpoint",
@@ -748,10 +762,22 @@ const OFFLINE_SANITIZATION_CASES: [(&str, &str, &str, &[&str]); 19] = [
         &["/tmp", "barod.sock"],
     ),
     (
+        "failed on '/tmp/James'.backup/barod.sock': Permission denied",
+        "failed on 'local endpoint':",
+        "Permission denied",
+        &["/tmp", "James", "backup", "barod.sock"],
+    ),
+    (
         "unix:///proc/self/foo[bar/barod.sock: Permission denied",
         "unix endpoint",
         "Permission denied",
         &["/proc", "foo[bar", "barod.sock"],
+    ),
+    (
+        "unix:///tmp/foo[bar/barod.sock: [Errno 13] Permission denied",
+        "unix endpoint: [Errno 13]",
+        "Permission denied",
+        &["/tmp", "foo[bar", "barod.sock"],
     ),
     (
         "unix:///tmp/[Team: Alpha]/barod.sock: Permission denied",

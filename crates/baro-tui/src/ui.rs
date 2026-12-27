@@ -3744,6 +3744,26 @@ fn matching_outer_delim(out: &str) -> Option<u8> {
     }
 }
 
+fn matched_bracket_mask(bytes: &[u8]) -> Vec<bool> {
+    let mut matched = vec![false; bytes.len()];
+    let mut open_stack = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'[' {
+            open_stack.push(idx);
+        } else if b == b']'
+            && let Some(open_idx) = open_stack.pop()
+        {
+            if let Some(slot) = matched.get_mut(open_idx) {
+                *slot = true;
+            }
+            if let Some(slot) = matched.get_mut(idx) {
+                *slot = true;
+            }
+        }
+    }
+    matched
+}
+
 fn sanitized_token_len(
     s: &str,
     allow_spaces: bool,
@@ -3752,44 +3772,43 @@ fn sanitized_token_len(
 ) -> usize {
     let bytes = s.as_bytes();
     let allow_spaces_here = allow_spaces && (s.contains(": ") || outer_delim.is_some());
-    let mut remaining_closes = s.matches(']').count();
+    let matched_brackets = matched_bracket_mask(bytes);
     let mut bracket_depth: usize = 0;
     let mut paren_depth: usize = 0;
     for (i, &b) in bytes.iter().enumerate() {
         let next = bytes.get(i + 1).copied();
+        let after_next = bytes.get(i + 2).copied();
         let next_is_sep = next.is_none_or(|n| {
             n.is_ascii_whitespace()
-                || matches!(n, b':' | b',' | b';' | b'.' | b'!' | b'?' | b')' | b']')
+                || matches!(n, b':' | b',' | b';')
+                || (matches!(n, b'.' | b'!' | b'?' | b')' | b']')
+                    && after_next.is_none_or(|a| a.is_ascii_whitespace()))
         });
         let next_is_space_or_eol = next.is_none_or(|n| n == b' ');
 
         if !allow_spaces_here && b.is_ascii_whitespace() {
             return i;
         }
-        // Terminate on `": "` / trailing `:` when outside brackets or when no matching `]`
-        // remains ahead, so balanced `[Team: Alpha]` stays intact while unmatched `[` does not
-        // swallow the OS error cause.
-        if b == b':'
-            && i >= min_colon_idx
-            && next_is_space_or_eol
-            && (bracket_depth == 0 || remaining_closes < bracket_depth)
-        {
+        // Only matched `[...]` pairs raise `bracket_depth`, so balanced `[Team: Alpha]` stays
+        // intact while unmatched `[` before `: [Errno 13]` still terminates at `: `.
+        if bracket_depth == 0 && b == b':' && i >= min_colon_idx && next_is_space_or_eol {
             return i;
         }
         if bracket_depth == 0 && matches!(b, b',' | b';') && next_is_space_or_eol {
             return i;
         }
         if b == b'[' {
-            bracket_depth = bracket_depth.saturating_add(1);
+            if matched_brackets.get(i).copied().unwrap_or(false) {
+                bracket_depth = bracket_depth.saturating_add(1);
+            }
             continue;
         }
         if b == b']' {
-            remaining_closes = remaining_closes.saturating_sub(1);
-            if bracket_depth > 0 {
+            if matched_brackets.get(i).copied().unwrap_or(false) && bracket_depth > 0 {
                 bracket_depth -= 1;
                 continue;
             }
-            if outer_delim == Some(b']') && next_is_sep {
+            if outer_delim == Some(b']') && bracket_depth == 0 && next_is_sep {
                 return i;
             }
             continue;
@@ -5277,7 +5296,7 @@ fn push_report_wrapped_piece(
         *line_has_word = true;
     } else {
         for grapheme in Span::raw(piece).styled_graphemes(Style::default()) {
-            let gw = Span::raw(grapheme.symbol).width();
+            let gw = grapheme_cell_width(grapheme.symbol);
             if *current_w + gw > cap && *line_has_word {
                 out.push((std::mem::take(current), is_heading));
                 current.push_str(cont_indent);
@@ -5572,10 +5591,20 @@ fn recent_spark<V: Into<Option<f32>>>(
     out
 }
 
+fn grapheme_cell_width(symbol: &str) -> usize {
+    // Match `ratatui-core::buffer::cell_width::CellWidth`: halfwidth katakana dakuten/handakuten
+    // (`U+FF9E`/`U+FF9F`) occupy one extra terminal cell each beyond `unicode-width`.
+    let sound_marks = symbol
+        .chars()
+        .filter(|&c| matches!(c, '\u{FF9E}' | '\u{FF9F}'))
+        .count();
+    Span::raw(symbol).width().saturating_add(sound_marks)
+}
+
 pub(crate) fn display_width(input: &str) -> usize {
     Span::raw(input)
         .styled_graphemes(Style::default())
-        .map(|g| Span::raw(g.symbol).width())
+        .map(|g| grapheme_cell_width(g.symbol))
         .sum()
 }
 
@@ -5600,7 +5629,7 @@ pub(crate) fn truncate(input: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0_usize;
     for grapheme in Span::raw(input).styled_graphemes(Style::default()) {
-        let w = Span::raw(grapheme.symbol).width();
+        let w = grapheme_cell_width(grapheme.symbol);
         if used + w > budget {
             break;
         }
@@ -5628,14 +5657,14 @@ pub(crate) fn truncate_left(input: &str, max_cols: usize) -> String {
     let mut kept = Vec::new();
     let mut used = 0_usize;
     for symbol in graphemes.into_iter().rev() {
-        let w = Span::raw(symbol).width();
+        let w = grapheme_cell_width(symbol);
         if used + w > budget {
             break;
         }
         kept.push(symbol);
         used += w;
     }
-    while kept.last().is_some_and(|sym| Span::raw(*sym).width() == 0) {
+    while kept.last().is_some_and(|sym| grapheme_cell_width(sym) == 0) {
         kept.pop();
     }
     kept.reverse();
