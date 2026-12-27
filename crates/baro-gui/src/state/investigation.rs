@@ -17,6 +17,9 @@ pub enum Panel {
         original: usize,
         undo: Option<usize>,
     },
+    Hosts {
+        original: usize,
+    },
     Changes(Box<Comparison>),
     Notice(&'static str),
 }
@@ -47,11 +50,33 @@ impl GuiState {
     }
 
     pub fn dismiss_panel(&mut self) {
-        if let Some(Panel::Lenses { original, undo }) = self.panel.take() {
-            self.lens = original;
-            self.undo_lens = undo;
-            let scrubbed = self.is_scrubbed();
-            self.recompute_workloads(scrubbed);
+        match self.panel.take() {
+            Some(Panel::Lenses { original, undo }) => {
+                self.lens = original;
+                self.undo_lens = undo;
+                let scrubbed = self.is_scrubbed();
+                self.recompute_workloads(scrubbed);
+            }
+            Some(Panel::Hosts { original }) => {
+                self.select_host(original);
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the interactive host picker panel (for narrow/collapsed-rail viewports).
+    pub fn open_host_picker(&mut self) {
+        self.close_palette();
+        self.dismiss_panel();
+        self.panel = Some(Panel::Hosts {
+            original: self.active_host,
+        });
+    }
+
+    /// Confirms the currently highlighted host inside [`Panel::Hosts`] and closes the picker.
+    pub fn keep_host_picker(&mut self) {
+        if matches!(self.panel, Some(Panel::Hosts { .. })) {
+            self.panel = None;
         }
     }
 

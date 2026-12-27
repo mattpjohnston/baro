@@ -204,6 +204,19 @@ pub fn quick_glance_window_bounds(
     peer_count: usize,
     target_os: TargetOs,
 ) -> Bounds<Pixels> {
+    quick_glance_window_bounds_with_insets(anchor, display_bounds, peer_count, target_os, px(0.0))
+}
+
+/// Estimates popover height from `peer_count` while honoring a minimum top inset when unanchored
+/// (for example to stay clear of the main window toolbar or a top-right Gaming HUD).
+#[must_use]
+pub fn quick_glance_window_bounds_with_insets(
+    anchor: Option<TrayAnchorPoint>,
+    display_bounds: Bounds<Pixels>,
+    peer_count: usize,
+    target_os: TargetOs,
+    top_clearance: Pixels,
+) -> Bounds<Pixels> {
     let margin = QUICK_GLANCE_MARGIN_PX;
     let disp_w = f32::from(display_bounds.size.width).max(0.0);
     let disp_h = f32::from(display_bounds.size.height).max(0.0);
@@ -224,20 +237,21 @@ pub fn quick_glance_window_bounds(
     let max_x = (right - width - inset_x).max(min_x);
     let min_y = top + inset_y;
     let max_y = (bottom - height - inset_y).max(min_y);
+    let clearance = f32::from(top_clearance).max(0.0);
 
-    let (x, y) = match anchor {
-        Some(pt) => {
-            let x = (pt.x - width * 0.5).clamp(min_x, max_x);
-            let vertical_mid = f32::midpoint(top, bottom);
-            let below = target_os == TargetOs::MacOs || pt.y < vertical_mid;
-            let raw_y = if below {
-                pt.y + 6.0
-            } else {
-                pt.y - height - 8.0
-            };
-            (x, raw_y.clamp(min_y, max_y))
-        }
-        None => ((right - width - margin).clamp(min_x, max_x), min_y),
+    let (x, y) = if let Some(pt) = anchor {
+        let x = (pt.x - width * 0.5).clamp(min_x, max_x);
+        let vertical_mid = f32::midpoint(top, bottom);
+        let below = target_os == TargetOs::MacOs || pt.y < vertical_mid;
+        let raw_y = if below {
+            pt.y + 6.0
+        } else {
+            pt.y - height - 8.0
+        };
+        (x, raw_y.clamp(min_y, max_y))
+    } else {
+        let unanchored_y = (top + clearance).max(min_y).clamp(min_y, max_y);
+        ((right - width - margin).clamp(min_x, max_x), unanchored_y)
     };
 
     Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
@@ -266,11 +280,21 @@ pub struct QuickGlanceTarget {
 /// Computes native [`WindowOptions`] matching the host OS/compositor for Quick-Glance.
 #[must_use]
 pub fn build_quick_glance_window_plan(spec: QuickGlanceTarget) -> QuickGlanceWindowPlan {
-    let bounds = quick_glance_window_bounds(
+    build_quick_glance_window_plan_with_insets(spec, px(0.0))
+}
+
+/// Computes native [`WindowOptions`] for Quick-Glance while avoiding `top_clearance` when unanchored.
+#[must_use]
+pub fn build_quick_glance_window_plan_with_insets(
+    spec: QuickGlanceTarget,
+    top_clearance: Pixels,
+) -> QuickGlanceWindowPlan {
+    let bounds = quick_glance_window_bounds_with_insets(
         spec.anchor,
         spec.display_bounds,
         spec.peer_count,
         spec.target_os,
+        top_clearance,
     );
 
     let (kind, window_background) = match spec.server {
@@ -369,6 +393,7 @@ impl QuickGlanceView {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::overlay_sys::configure_macos_metal_layer_memory(window);
+        window.set_window_title("Baro Quick-Glance");
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let has_been_active = window.is_window_active();

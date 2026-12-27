@@ -644,6 +644,27 @@ fn gui_live_preview_matches_accepted_attention_buckets_without_jumping() -> Test
     Ok(())
 }
 
+fn overflowing_scroll_snapshot(ts_ms: u64, host_id: &str) -> TestResult<SystemSnapshot> {
+    let mut snap = fixture_snapshot(ts_ms)?;
+    snap.host.id = HostId::new(host_id).map_err(|err| err.to_string())?;
+    for extra in 0..8_u32 {
+        let pid = 4100 + extra;
+        snap.processes.push(ProcessSample {
+            pid: Pid::new(pid).ok_or("extra pid")?,
+            ppid: 1,
+            name: Arc::from(format!("worker-{extra}")),
+            cmdline: Arc::from(format!("worker-{extra} --serve")),
+            cwd: Some(Arc::from(format!("/srv/worker-{extra}"))),
+            session_tag: None,
+            cpu_pct: NonNegF32::new(18.0),
+            rss: Bytes(256 * 1_048_576),
+            vram: Bytes(0),
+            io_bytes_per_sec: 1_048_576,
+        });
+    }
+    Ok(snap)
+}
+
 #[test]
 fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_height() -> TestResult {
     let mut state = GuiState::with_peers(
@@ -665,10 +686,8 @@ fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_heigh
         Density::Comfortable,
         None,
     );
-    let mut peer_snap = fixture_snapshot(200_000)?;
-    peer_snap.host.id = HostId::new("peer-node-02").map_err(|err| err.to_string())?;
-    state.push_peer_snapshot(0, fixture_snapshot(200_000)?);
-    state.push_peer_snapshot(1, peer_snap);
+    state.push_peer_snapshot(0, overflowing_scroll_snapshot(200_000, "desktop-node-01")?);
+    state.push_peer_snapshot(1, overflowing_scroll_snapshot(200_000, "peer-node-02")?);
 
     let (view, mut vcx) =
         mount_gui(state, size(px(1120.0), px(510.0))).map_err(|err| format!("{err:?}"))?;
@@ -696,7 +715,11 @@ fn per_host_workspace_scroll_survives_refreshes_and_host_switches_at_short_heigh
         "expected rendered workload row to move upward on scroll ({row0_scrolled:?} vs {row0_before:?})"
     );
 
-    push_frame(&view, &mut vcx, fixture_snapshot(204_000)?)?;
+    push_frame(
+        &view,
+        &mut vcx,
+        overflowing_scroll_snapshot(204_000, "desktop-node-01")?,
+    )?;
     let row0_after_refresh = vcx
         .debug_bounds("baro-workload-row-0")
         .ok_or("row 0 after refresh")?
