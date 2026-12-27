@@ -1250,6 +1250,7 @@ impl BaroGuiView {
         window: Option<&Window>,
         server: OverlayDisplayServer,
         preserved: Option<HudTargetAnchor>,
+        live_hud_scale_factor: Option<f32>,
         cx: &gpui::App,
     ) -> ResolvedHudTarget {
         let to_candidate = |d: Rc<dyn gpui::PlatformDisplay>| DisplayCandidate {
@@ -1257,11 +1258,23 @@ impl BaroGuiView {
             visible_bounds: d.visible_bounds(),
         };
         let window_display = window.and_then(|win| win.display(cx)).map(to_candidate);
-        let window_x11_monitor_bounds = if server == OverlayDisplayServer::X11 {
-            window.and_then(crate::overlay_sys::resolve_x11_monitor_bounds)
-        } else {
-            None
-        };
+        let (window_x11_monitor_bounds, x11_active_monitors) =
+            if server == OverlayDisplayServer::X11 {
+                if preserved.is_some() {
+                    window
+                        .and_then(crate::overlay_sys::resolve_x11_monitor_layout)
+                        .map_or((None, Vec::new()), |(containing, all)| {
+                            (Some(containing), all)
+                        })
+                } else {
+                    (
+                        window.and_then(crate::overlay_sys::resolve_x11_monitor_bounds),
+                        Vec::new(),
+                    )
+                }
+            } else {
+                (None, Vec::new())
+            };
         let window_scale_factor = window.map_or(1.0, |win| win.scale_factor().max(0.1));
         let displays: Vec<DisplayCandidate> = cx.displays().into_iter().map(to_candidate).collect();
         let primary_display = cx.primary_display().map(to_candidate);
@@ -1271,7 +1284,9 @@ impl BaroGuiView {
                 server,
                 window_display,
                 window_x11_monitor_bounds,
+                x11_active_monitors: &x11_active_monitors,
                 window_scale_factor,
+                live_hud_scale_factor,
                 displays: &displays,
                 primary_display,
             },
@@ -1287,11 +1302,22 @@ impl BaroGuiView {
         if self.is_offline_report_mode() {
             return;
         }
-        if let Some(old_win) = self.take_hud_for_shutdown() {
+        let live_hud_scale_factor = if let Some(old_win) = self.take_hud_for_shutdown() {
+            let live_scale = (preserved_target.is_some()
+                && window.is_none_or(|win| win.window_handle().window_id() != old_win.window_id()))
+            .then(|| {
+                old_win
+                    .update(cx, |_, win, _| win.scale_factor().max(0.1))
+                    .ok()
+            })
+            .flatten();
             cx.defer(move |cx| {
                 let _ = old_win.update(cx, |_, win, _| win.remove_window());
             });
-        }
+            live_scale
+        } else {
+            None
+        };
         let _ = self.poll_sources();
         let generation = self.hud_generation;
 
@@ -1323,7 +1349,8 @@ impl BaroGuiView {
             }
         }
 
-        let resolved = Self::resolve_hud_target(window, server, preserved_target, cx);
+        let resolved =
+            Self::resolve_hud_target(window, server, preserved_target, live_hud_scale_factor, cx);
         let corner = self.state.hud_corner;
         let top_clearance = self.current_overlay_toolbar_clearance(cx);
         let avoid_qg = self
@@ -6538,7 +6565,9 @@ struct HudTargetQuery<'a, Id = gpui::DisplayId> {
     server: OverlayDisplayServer,
     window_display: Option<DisplayCandidate<Id>>,
     window_x11_monitor_bounds: Option<Bounds<Pixels>>,
+    x11_active_monitors: &'a [Bounds<Pixels>],
     window_scale_factor: f32,
+    live_hud_scale_factor: Option<f32>,
     displays: &'a [DisplayCandidate<Id>],
     primary_display: Option<DisplayCandidate<Id>>,
 }
@@ -6568,15 +6597,31 @@ fn resolve_hud_placement_target<Id: Copy + Eq>(
             .window_display
             .is_some_and(|win_disp| win_disp.id == candidate.id);
         let saved_x11 = if query.server == OverlayDisplayServer::X11 {
-            anchor
-                .x11_monitor_bounds
-                .filter(|saved| candidate.visible_bounds.contains(&saved.center()))
+            anchor.x11_monitor_bounds.and_then(|saved| {
+                if query.x11_active_monitors.is_empty() {
+                    candidate
+                        .visible_bounds
+                        .contains(&saved.center())
+                        .then_some(saved)
+                } else {
+                    query
+                        .x11_active_monitors
+                        .iter()
+                        .copied()
+                        .find(|mon| mon.contains(&saved.center()))
+                }
+            })
         } else {
             None
         };
         let overlay_bounds = if query.server == OverlayDisplayServer::X11 {
             saved_x11
-                .or_else(|| same_display_as_window.then_some(query.window_x11_monitor_bounds)?)
+                .or_else(|| {
+                    same_display_as_window
+                        .then_some(query.window_x11_monitor_bounds)
+                        .flatten()
+                })
+                .or_else(|| query.x11_active_monitors.first().copied())
                 .unwrap_or(candidate.visible_bounds)
         } else {
             candidate.visible_bounds
@@ -6584,7 +6629,11 @@ fn resolve_hud_placement_target<Id: Copy + Eq>(
         let scale_factor = if query.server == OverlayDisplayServer::X11 && saved_x11.is_none() {
             query.window_scale_factor.max(0.1)
         } else {
-            anchor.scale_factor.max(0.1)
+            query
+                .live_hud_scale_factor
+                .or_else(|| same_display_as_window.then_some(query.window_scale_factor))
+                .unwrap_or(anchor.scale_factor)
+                .max(0.1)
         };
         return ResolvedHudTarget {
             display_id: Some(candidate.id),
@@ -6598,7 +6647,10 @@ fn resolve_hud_placement_target<Id: Copy + Eq>(
     let target = query.window_display.or(query.primary_display);
     let base_bounds = target.map_or(fallback_bounds, |d| d.visible_bounds);
     let overlay_bounds = if query.server == OverlayDisplayServer::X11 {
-        query.window_x11_monitor_bounds.unwrap_or(base_bounds)
+        query
+            .window_x11_monitor_bounds
+            .or_else(|| query.x11_active_monitors.first().copied())
+            .unwrap_or(base_bounds)
     } else {
         base_bounds
     };
@@ -10402,7 +10454,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Wayland,
                 window_display: Some(display_b),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.0,
+                live_hud_scale_factor: None,
                 displays: &[display_a, display_b],
                 primary_display: Some(display_a),
             },
@@ -10417,7 +10471,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Wayland,
                 window_display: Some(display_b),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.25,
+                live_hud_scale_factor: None,
                 displays: &[display_b],
                 primary_display: Some(display_b),
             },
@@ -10433,7 +10489,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Wayland,
                 window_display: None,
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.0,
+                live_hud_scale_factor: None,
                 displays: &[display_b],
                 primary_display: Some(display_b),
             },
@@ -10448,7 +10506,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Wayland,
                 window_display: Some(display_b),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.5,
+                live_hud_scale_factor: None,
                 displays: &[display_a, display_b],
                 primary_display: Some(display_a),
             },
@@ -10473,7 +10533,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::X11,
                 window_display: Some(x11_screen),
                 window_x11_monitor_bounds: Some(mon_a),
+                x11_active_monitors: &[mon_a, mon_b],
                 window_scale_factor: 1.0,
+                live_hud_scale_factor: None,
                 displays: &[x11_screen],
                 primary_display: Some(x11_screen),
             },
@@ -10493,7 +10555,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::X11,
                 window_display: Some(x11_screen),
                 window_x11_monitor_bounds: Some(mon_b),
+                x11_active_monitors: &[mon_a, mon_b],
                 window_scale_factor: 1.0,
+                live_hud_scale_factor: Some(1.0),
                 displays: &[x11_screen],
                 primary_display: Some(x11_screen),
             },
@@ -10504,28 +10568,31 @@ mod prefs_view_tests {
         );
         assert_eq!(repositioned.x11_monitor_bounds, Some(mon_a));
 
-        // If a right-side RandR monitor is unplugged and the X11 screen shrinks, fall back cleanly.
-        let shrunk_screen = DisplayCandidate {
-            id: 0u64,
-            visible_bounds: mon_a,
-        };
+        // Unplug right monitor B while GPUI's cached X11Display bounds still report 3840x1080:
+        // live RandR active monitors only contain left monitor A, so HUD falls back cleanly to A.
         let saved_right = HudTargetAnchor {
             display_id: Some(0u64),
             x11_monitor_bounds: Some(mon_b),
             scale_factor: 1.0,
         };
-        let after_unplug = resolve_hud_placement_target(
+        let after_unplug_stale_screen = resolve_hud_placement_target(
             Some(saved_right),
             HudTargetQuery {
                 server: OverlayDisplayServer::X11,
-                window_display: Some(shrunk_screen),
-                window_x11_monitor_bounds: Some(mon_a),
+                window_display: Some(x11_screen),
+                window_x11_monitor_bounds: None,
+                x11_active_monitors: &[mon_a],
                 window_scale_factor: 1.0,
-                displays: &[shrunk_screen],
-                primary_display: Some(shrunk_screen),
+                live_hud_scale_factor: None,
+                displays: &[x11_screen],
+                primary_display: Some(x11_screen),
             },
         );
-        assert_eq!(after_unplug.overlay_bounds, mon_a);
+        assert_eq!(
+            after_unplug_stale_screen.overlay_bounds, mon_a,
+            "live RandR unplug must fall back to surviving monitor even when cached X11Display still reports 3840x1080"
+        );
+        assert_eq!(after_unplug_stale_screen.x11_monitor_bounds, Some(mon_a));
     }
 
     #[test]
@@ -10546,7 +10613,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Windows,
                 window_display: Some(display_100),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.0,
+                live_hud_scale_factor: None,
                 displays: &[display_100, display_150],
                 primary_display: Some(display_100),
             },
@@ -10565,7 +10634,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Windows,
                 window_display: Some(display_150),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.5,
+                live_hud_scale_factor: None,
                 displays: &[display_100, display_150],
                 primary_display: Some(display_100),
             },
@@ -10578,6 +10649,33 @@ mod prefs_view_tests {
             repositioned.scale_factor
         );
 
+        // HUD opened at 150% on Display A, then Display A live DPI changes to 100% while
+        // workspace is on Display B (125%): live HUD scale (1.0) wins over stale 1.5 and 1.25.
+        let stale_150 = HudTargetAnchor {
+            display_id: Some(display_100.id),
+            x11_monitor_bounds: None,
+            scale_factor: 1.5,
+        };
+        let live_dpi_changed = resolve_hud_placement_target(
+            Some(stale_150),
+            HudTargetQuery {
+                server: OverlayDisplayServer::Windows,
+                window_display: Some(display_150),
+                window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
+                window_scale_factor: 1.25,
+                live_hud_scale_factor: Some(1.0),
+                displays: &[display_100, display_150],
+                primary_display: Some(display_100),
+            },
+        );
+        assert_eq!(live_dpi_changed.display_id, Some(display_100.id));
+        assert!(
+            (live_dpi_changed.scale_factor - 1.0).abs() < 0.001,
+            "live HUD window scale (1.0) must override stale anchor (1.5) and workspace (1.25), got {}",
+            live_dpi_changed.scale_factor
+        );
+
         // If the 100% monitor disconnects, fallback adopts the 150% workspace monitor scale.
         let disconnected = resolve_hud_placement_target(
             Some(preserved),
@@ -10585,7 +10683,9 @@ mod prefs_view_tests {
                 server: OverlayDisplayServer::Windows,
                 window_display: Some(display_150),
                 window_x11_monitor_bounds: None,
+                x11_active_monitors: &[],
                 window_scale_factor: 1.5,
+                live_hud_scale_factor: Some(1.0),
                 displays: &[display_150],
                 primary_display: Some(display_150),
             },
