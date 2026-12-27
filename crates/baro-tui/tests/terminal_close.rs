@@ -15,12 +15,22 @@ import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 58, 0, 0))
+# Detach from any inherited caller /dev/tty AFTER openpty() so neither this harness
+# nor baro inherits a controlling terminal, while baro runs in its own non-session-leader pgrp.
+if os.getpgid(0) != os.getpid():
+    os.setsid()
+
 proc = None
 try:
     # Not a session leader, so closing the terminal sends no SIGHUP.
     proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, preexec_fn=os.setpgrp)
     os.close(slave)
     slave = None
+
+    if os.getpgid(proc.pid) != proc.pid or os.getsid(proc.pid) == proc.pid:
+        sys.exit(
+            f"expected non-session-leader pgrp (pid={proc.pid}, pgid={os.getpgid(proc.pid)}, sid={os.getsid(proc.pid)})"
+        )
 
     def wait_for(text):
         screen = bytearray()
@@ -95,10 +105,16 @@ fn closing_the_terminal_quits_the_multi_host_view() -> std::io::Result<()> {
 }
 
 const OFFLINE_REPORT_PTY_DRIVER: &str = r#"
-import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+import codecs, fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
+ROWS, COLS = 22, 58
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 58, 0, 0))
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+# Detach from any inherited caller /dev/tty AFTER openpty() so crossterm queries stdout
+# (58x22) instead of the caller's terminal, while baro stays a non-session-leader.
+if os.getpgid(0) != os.getpid():
+    os.setsid()
+
 proc = None
 try:
     # Not a session leader, so closing the terminal sends no SIGHUP.
@@ -106,27 +122,106 @@ try:
     os.close(slave)
     slave = None
 
-    def wait_for(text):
-        screen = bytearray()
-        deadline = time.monotonic() + 10
-        while text not in screen:
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([master], [], [], left)[0]:
-                sys.exit(f"baro never showed {text!r}")
-            chunk = os.read(master, 4096)
-            if not chunk:
-                sys.exit("baro closed the terminal early")
-            screen.extend(chunk)
-        return screen
+    if os.getpgid(proc.pid) != proc.pid or os.getsid(proc.pid) == proc.pid:
+        sys.exit(
+            f"expected non-session-leader pgrp (pid={proc.pid}, pgid={os.getpgid(proc.pid)}, sid={os.getsid(proc.pid)})"
+        )
 
-    initial = wait_for(b"Redacted incident report")
-    if b"Replay provenance" in initial:
-        sys.exit("expected Replay provenance below initial fold")
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    row = col = 0
+    pending = ""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[^\[]|\x1b\[[0-9;?]*$|\x1b$|(.)", re.S)
 
-    # Scroll with PageDown to prove run_tui_offline_report is reading input and redrawing
-    # before closing the master fd.
-    os.write(master, b"\x1b[6~" * 6)
-    wait_for(b"Replay provenance")
+    def feed(chunk):
+        global row, col, pending
+        text, pending = pending + decoder.decode(chunk), ""
+        for token in TOKEN.finditer(text):
+            args, command, char = token.groups()
+            if command == "H":
+                parts = (args or "1;1").split(";")
+                row = max(0, int(parts[0] or "1") - 1)
+                col = max(0, int(parts[1] if len(parts) > 1 and parts[1] else "1") - 1)
+            elif command == "J":
+                mode_j = int((args or "0").split(";")[0] or "0")
+                if mode_j == 0:
+                    if row < ROWS:
+                        for c in range(min(col, COLS), COLS):
+                            grid[row][c] = " "
+                    for r in range(row + 1, ROWS):
+                        grid[r][:] = [" "] * COLS
+                elif mode_j == 1:
+                    for r in range(0, min(row, ROWS)):
+                        grid[r][:] = [" "] * COLS
+                    if row < ROWS:
+                        for c in range(0, min(col + 1, COLS)):
+                            grid[row][c] = " "
+                elif mode_j in (2, 3):
+                    for line in grid:
+                        line[:] = [" "] * COLS
+            elif command == "K":
+                mode_k = int((args or "0").split(";")[0] or "0")
+                if row < ROWS:
+                    if mode_k == 0:
+                        for c in range(min(col, COLS), COLS):
+                            grid[row][c] = " "
+                    elif mode_k == 1:
+                        for c in range(0, min(col + 1, COLS)):
+                            grid[row][c] = " "
+                    elif mode_k == 2:
+                        grid[row][:] = [" "] * COLS
+            elif command == "C":
+                col += int((args or "1").split(";")[0] or "1")
+            elif char is not None:
+                if row < ROWS and col < COLS and char.isprintable():
+                    grid[row][col] = char
+                    col += 1
+            elif command is None and token.end() == len(text):
+                pending = token.group()
+
+    def screen():
+        return "\n".join("".join(line) for line in grid)
+
+    def pump(timeout=0.05):
+        r, _, _ = select.select([master], [], [], timeout)
+        if not r:
+            return False
+        chunk = os.read(master, 4096)
+        if not chunk:
+            sys.exit("baro closed the terminal early")
+        feed(chunk)
+        return True
+
+    def wait_for(text, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while text not in screen():
+            if time.monotonic() > deadline:
+                sys.exit(f"baro never showed {text!r}:\n{screen()}")
+            pump(0.05)
+
+    wait_for("Redacted incident report")
+    while pump(0.05):
+        pass
+    if "Replay provenance" in screen():
+        sys.exit(f"expected Replay provenance below initial 58x22 fold:\n{screen()}")
+
+    # Send PageDown one step at a time, synchronizing on each completed redraw so no
+    # queued keys or pending draws remain when master closes.
+    for _ in range(10):
+        if "Replay provenance" in screen():
+            break
+        before = screen()
+        os.write(master, b"\x1b[6~")
+        deadline = time.monotonic() + 5.0
+        while screen() == before:
+            if time.monotonic() > deadline:
+                sys.exit(f"PageDown did not redraw offline report:\n{screen()}")
+            pump(0.05)
+        while pump(0.05):
+            pass
+
+    if "Replay provenance" not in screen():
+        sys.exit(f"Replay provenance never appeared after PageDown:\n{screen()}")
     if proc.poll() is not None:
         sys.exit(f"baro exited early with {proc.returncode}")
 

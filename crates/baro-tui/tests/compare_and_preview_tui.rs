@@ -711,6 +711,17 @@ cmd = [baro_bin, "--demo", "--demo-scenario", "ml"]
 # invalidating the slave fd on session-leader exit).
 leader_pid = os.fork()
 if leader_pid == 0:
+    child = None
+    def handle_term(_signum, _frame):
+        if child is not None and child.poll() is None:
+            try:
+                child.kill()
+                child.wait(timeout=2)
+            except BaseException:
+                pass
+        os._exit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, handle_term)
     try:
         os.close(master)
         os.setsid()
@@ -732,6 +743,12 @@ if leader_pid == 0:
             os._exit(99)
         os._exit(rc if rc >= 0 else 128 + (-rc))
     except BaseException as exc:
+        if child is not None and child.poll() is None:
+            try:
+                child.kill()
+                child.wait(timeout=2)
+            except BaseException:
+                pass
         sys.stderr.write(f"session leader failed: {exc}\n")
         sys.stderr.flush()
         os._exit(98)
@@ -793,6 +810,8 @@ def feed(chunk):
                 col += 1
         elif command is None and token.end() == len(text):
             pending = token.group()
+    if "baro lenses" in screen():
+        sys.exit(f"unexpected CLI handoff in rendered screen:\n{screen()}")
 
 def screen():
     return "\n".join("".join(line) for line in grid)
@@ -891,14 +910,29 @@ try:
     os.write(master, b"q")
 
     rc = wait_leader_exit(timeout=10.0)
-    assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
-    assert not re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf), "colour in NO_COLOR mode"
-    full_stream = re.sub(rb"\x1b\[[0-9;]*H", b" ", buf)
-    full_stream = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", full_stream)
-    assert b"baro lenses" not in full_stream, "unexpected CLI handoff in full PTY stream"
+    if b"\x1b[?1049l" not in buf or b"\x1b[?25h" not in buf:
+        sys.exit("terminal not restored")
+    if re.search(rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m", buf):
+        sys.exit("colour in NO_COLOR mode")
     sys.stdout.write("\n".join(snapshots))
     sys.exit(rc)
 finally:
+    if not leader_reaped:
+        try:
+            os.kill(leader_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline:
+            try:
+                pid, _ = os.waitpid(leader_pid, os.WNOHANG)
+                if pid == leader_pid:
+                    leader_reaped = True
+                    break
+            except OSError:
+                leader_reaped = True
+                break
+            time.sleep(0.02)
     if not leader_reaped:
         try:
             os.killpg(leader_pid, signal.SIGKILL)
