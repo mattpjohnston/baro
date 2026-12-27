@@ -3847,55 +3847,92 @@ mod tests {
     fn live_lens_reorder_and_hide_preserve_and_recover_focus()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut cx = TestAppContext::single();
-        let (view, mut vcx) = test_view(&mut cx)?;
+        // Short window so the left rail overflows vertically and needs scroll-into-view.
+        let mut init_cfg = LensBook::default().config().clone();
+        if let Some(dev) = init_cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "Development")
+        {
+            dev.name = String::from("Énergie");
+        }
+        let state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable)
+            .with_lenses(LensBook::try_from(init_cfg.clone())?);
+        let window = cx.open_window(size(px(1100.0), px(280.0)), |window, cx| {
+            BaroGuiView::new(state, test_demo_source(), window, cx)
+        });
+        let view = window.root(&mut cx)?;
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
         vcx.refresh()?;
 
-        let compute_key = gpui::SharedString::from("rail-lens-compute");
-        vcx.update(|window, cx| {
-            view.update(cx, |gui, cx| {
-                let handle = gui
+        // Tab to `"Énergie"` (first custom lens, visible near top of overflowing rail).
+        let energie_key = gpui::SharedString::from("rail-lens-énergie");
+        let mut focused_energie = false;
+        for _ in 0..24 {
+            vcx.simulate_keystrokes("tab");
+            vcx.refresh()?;
+            if vcx.update(|window, cx| {
+                view.read(cx)
                     .workspace_focus
                     .handles
-                    .get(&compute_key)
-                    .map(|(_, h)| h.clone())
-                    .ok_or("missing stable Compute lens focus handle")?;
-                handle.focus(window, cx);
-                assert!(handle.is_focused(window));
-                let mut reordered_cfg = LensBook::default().config().clone();
-                if let Some(pos) = reordered_cfg
-                    .profiles
-                    .iter()
-                    .position(|p| p.name == "Compute")
-                {
-                    let profile = reordered_cfg.profiles.remove(pos);
-                    reordered_cfg.profiles.insert(0, profile);
-                }
-                let reordered = LensBook::try_from(reordered_cfg)?;
+                    .get(&energie_key)
+                    .is_some_and(|(_, h)| h.is_focused(window))
+            }) {
+                focused_energie = true;
+                break;
+            }
+        }
+        assert!(focused_energie, "Tab should focus Unicode lens Énergie");
+
+        // Reorder `"Énergie"` to the bottom AND case-only rename to `"énergie"`: focus stays on
+        // the Unicode lens AND scroll-into-view reveals the moved row inside the rail viewport.
+        let mut reordered_cfg = init_cfg;
+        if let Some(pos) = reordered_cfg
+            .profiles
+            .iter()
+            .position(|p| p.name == "Énergie")
+        {
+            let mut profile = reordered_cfg.profiles.remove(pos);
+            profile.name = String::from("énergie");
+            reordered_cfg.profiles.push(profile);
+        }
+        let last_idx = reordered_cfg.profiles.len().saturating_add(1);
+        let reordered = LensBook::try_from(reordered_cfg)?;
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
                 let _ = gui.apply_external_preferences(Ok(reordered), Ok(HostRegistry::default()));
                 cx.notify();
-                Ok::<(), Box<dyn std::error::Error>>(())
-            })
-        })?;
+            });
+        });
         vcx.refresh()?;
+        vcx.refresh()?;
+
+        assert_eq!(last_idx, 5);
+        let row_bounds = vcx
+            .debug_bounds("baro-rail-lens-5")
+            .ok_or("missing reordered rail lens bounds")?;
         vcx.update(|window, cx| {
             let gui = view.read(cx);
-            let compute_handle = gui
-                .workspace_focus
-                .handles
-                .get(&compute_key)
-                .map(|(_, h)| h.clone());
+            let viewport = gui.rail_scroll.bounds();
             assert!(
-                compute_handle.is_some_and(|h| h.is_focused(window)),
-                "reordering lenses must keep focus on Compute instead of old slot index"
+                gui.workspace_focus
+                    .handles
+                    .get(&energie_key)
+                    .is_some_and(|(_, h)| h.is_focused(window)),
+                "Unicode case-only rename + reorder must preserve focus on énergie"
+            );
+            assert!(
+                row_bounds.top() >= viewport.top() && row_bounds.bottom() <= viewport.bottom(),
+                "reordered focused lens must scroll back into rail viewport (row={row_bounds:?}, viewport={viewport:?})"
             );
         });
 
+        // Hide the focused `"énergie"` lens externally: handle retires and focus recovers.
         vcx.update(|_, cx| {
             view.update(cx, |gui, cx| {
-                let mut hidden_cfg = LensBook::default().config().clone();
-                if let Some(compute) = hidden_cfg.profiles.iter_mut().find(|p| p.name == "Compute")
-                {
-                    compute.hidden = true;
+                let mut hidden_cfg = gui.state.lenses.config().clone();
+                if let Some(p) = hidden_cfg.profiles.iter_mut().find(|p| p.name == "énergie") {
+                    p.hidden = true;
                 }
                 let hidden = LensBook::try_from(hidden_cfg)?;
                 let _ = gui.apply_external_preferences(Ok(hidden), Ok(HostRegistry::default()));
@@ -3906,7 +3943,7 @@ mod tests {
         vcx.refresh()?;
         vcx.update(|window, cx| {
             let gui = view.read(cx);
-            assert!(!gui.workspace_focus.handles.contains_key(&compute_key));
+            assert!(!gui.workspace_focus.handles.contains_key(&energie_key));
             assert!(window.focused(cx).is_some());
         });
         Ok(())

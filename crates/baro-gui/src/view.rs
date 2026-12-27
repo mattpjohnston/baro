@@ -468,10 +468,12 @@ impl WorkspaceFocusState {
         scroll: &ScrollHandle,
         cx: &mut Context<BaroGuiView>,
     ) -> PrefsFocusScroll {
+        let item_slot = u32::try_from(self.mounted_keys.len()).unwrap_or(u32::MAX);
         let (focus_key, focus_handle) = self.track_handle(key, tab_stop, cx);
         PrefsFocusScroll {
             focus_key,
             banner_state: 0,
+            item_slot,
             focus_handle,
             scroll: scroll.clone(),
             last_scrolled: Rc::clone(&self.last_rail_scroll),
@@ -489,6 +491,7 @@ impl WorkspaceFocusState {
         PrefsFocusScroll {
             focus_key,
             banner_state: 1,
+            item_slot: 0,
             focus_handle,
             scroll: scroll.clone(),
             last_scrolled: Rc::clone(&self.last_workspace_scroll),
@@ -3462,7 +3465,7 @@ impl BaroGuiView {
         let mut lens_col = div().flex().flex_col().gap_0p5();
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let focus_scroll = focus.rail_focus_scroll(
-                SharedString::from(format!("rail-lens-{}", label.to_ascii_lowercase())),
+                SharedString::from(format!("rail-lens-{}", label.to_lowercase())),
                 tab_stop,
                 &self.rail_scroll,
                 cx,
@@ -3839,7 +3842,7 @@ impl BaroGuiView {
         div()
             .id(SharedString::from(format!(
                 "rail-lens-{}",
-                label.to_ascii_lowercase()
+                label.to_lowercase()
             )))
             .debug_selector(move || format!("baro-rail-lens-{idx}"))
             .role(gpui::Role::RadioButton)
@@ -6481,6 +6484,7 @@ pub(crate) fn toolbar_btn(
 struct PrefsFocusScrollKey {
     focus_key: u64,
     banner_state: u8,
+    item_slot: u32,
     viewport_h_tenths: i32,
     max_scroll_tenths: i32,
     rem_tenths: i32,
@@ -6489,6 +6493,7 @@ struct PrefsFocusScrollKey {
 struct PrefsFocusScroll {
     focus_key: u64,
     banner_state: u8,
+    item_slot: u32,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     last_scrolled: Rc<Cell<Option<PrefsFocusScrollKey>>>,
@@ -6513,6 +6518,7 @@ struct PrefsActionSpec {
 fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
     let focus_key = target.focus_key;
     let banner_state = target.banner_state;
+    let item_slot = target.item_slot;
     canvas(
         move |bounds, window, cx| {
             if !target.focus_handle.is_focused(window) || !window.last_input_was_keyboard() {
@@ -6526,6 +6532,7 @@ fn scroll_into_view_probe(target: PrefsFocusScroll) -> impl IntoElement {
             let cache_key = PrefsFocusScrollKey {
                 focus_key,
                 banner_state,
+                item_slot,
                 viewport_h_tenths: ((viewport.size.height / px(1.0)) * 10.0).round() as i32,
                 max_scroll_tenths: (max_scroll_y * 10.0).round() as i32,
                 rem_tenths: ((window.rem_size() / px(1.0)) * 10.0).round() as i32,
@@ -8954,6 +8961,7 @@ impl BaroGuiView {
         PrefsFocusScroll {
             focus_key,
             banner_state: self.prefs_ui.banner_state(),
+            item_slot: 0,
             focus_handle,
             scroll: self.prefs_ui.scroll.clone(),
             last_scrolled: Rc::clone(&self.prefs_ui.last_scrolled_focus),
