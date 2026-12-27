@@ -39,6 +39,7 @@ pub struct ReportExportArgs {
     pub at_ms: Option<u64>,
     pub baseline_ms: Option<u64>,
     pub lens: Lens,
+    pub custom_thresholds_active: bool,
     pub alias: Option<String>,
     pub markers: Option<PathBuf>,
     pub output: Option<PathBuf>,
@@ -106,7 +107,7 @@ pub fn run_report_export(
             source_history_capacity_frames: collected.source_capacity_hint,
             advertised_cadence_ms: collected.cadence_hint,
             replay_hint: None,
-            custom_thresholds_active: false,
+            custom_thresholds_active: args.custom_thresholds_active,
         },
     )?;
 

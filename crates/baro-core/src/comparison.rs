@@ -117,7 +117,22 @@ pub struct BaselineSelection {
 
 #[must_use]
 pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSelection> {
-    let target = history.get(at)?;
+    preceding_healthy_by(|index| history.get(index), at)
+}
+
+#[must_use]
+pub(crate) fn preceding_healthy_snapshots(
+    ordered: &[&SystemSnapshot],
+    at: usize,
+) -> Option<BaselineSelection> {
+    preceding_healthy_by(|index| ordered.get(index).copied(), at)
+}
+
+fn preceding_healthy_by<'a>(
+    get: impl Fn(usize) -> Option<&'a SystemSnapshot>,
+    at: usize,
+) -> Option<BaselineSelection> {
+    let target = get(at)?;
     let threshold = if evaluate_subsystems(target).worst() >= HealthState::Pressured {
         HealthState::Notice
     } else {
@@ -128,14 +143,14 @@ pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSe
     };
     let last = (0..at)
         .rev()
-        .find(|&index| history.get(index).is_some_and(eligible))?;
-    let last_ms = history.get(last)?.timestamp_ms;
+        .find(|&index| get(index).is_some_and(eligible))?;
+    let last_ms = get(last)?.timestamp_ms;
 
     // Use observed cadence to recognize gaps even when the sampling interval is configurable.
     let mut intervals: Vec<_> = (1.max(last.saturating_sub(29))..=last)
         .filter_map(|i| {
-            let a = history.get(i - 1)?;
-            let b = history.get(i)?;
+            let a = get(i - 1)?;
+            let b = get(i)?;
             (a.host.id == target.host.id && a.host.id == b.host.id)
                 .then_some(b.timestamp_ms.saturating_sub(a.timestamp_ms))
         })
@@ -148,7 +163,7 @@ pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSe
         .saturating_mul(3);
     let mut first = last;
     while first > 0 {
-        let Some((previous, next)) = history.get(first - 1).zip(history.get(first)) else {
+        let Some((previous, next)) = get(first - 1).zip(get(first)) else {
             break;
         };
         if !eligible(previous)
@@ -164,12 +179,12 @@ pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSe
     let index = if short_history {
         last
     } else {
-        representative_sample(history, first, last)?
+        representative_sample(&get, first, last)?
     };
     Some(BaselineSelection {
         index,
         period: BaselinePeriod {
-            first_ms: history.get(first)?.timestamp_ms,
+            first_ms: get(first)?.timestamp_ms,
             last_ms,
             sample_count,
             short_history,
@@ -196,13 +211,13 @@ fn baseline_readings(sample: &SystemSnapshot) -> [Option<f32>; 7] {
     ]
 }
 
-fn representative_sample(history: &HistoryStore, first: usize, last: usize) -> Option<usize> {
+fn representative_sample<'a>(
+    get: &impl Fn(usize) -> Option<&'a SystemSnapshot>,
+    first: usize,
+    last: usize,
+) -> Option<usize> {
     let observations: Vec<_> = (first..=last)
-        .filter_map(|index| {
-            history
-                .get(index)
-                .map(|sample| (index, baseline_readings(sample)))
-        })
+        .filter_map(|index| get(index).map(|sample| (index, baseline_readings(sample))))
         .collect();
     // Choose a real frame nearest to per-resource medians, so replay preserves coherent counters.
     let medians: [Option<f32>; 7] = std::array::from_fn(|metric| {

@@ -6,10 +6,7 @@ use baro_core::history::HistoryStore;
 use baro_core::hosts::Endpoint;
 use baro_core::lens::evaluate;
 use baro_core::types::{Lens, SystemSnapshot};
-use barod::client::{
-    default_hosts_registry_path, fetch_backfill_snapshots, load_host_registry,
-    resolve_target_endpoints,
-};
+use barod::client::fetch_backfill_snapshots;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{CliScenario, demo_history};
@@ -54,13 +51,16 @@ fn load_frames(source: &HistorySource) -> Result<Vec<SystemSnapshot>, Box<dyn st
         return Ok(demo_history(source.demo_scenario.unwrap_or_default()).1);
     }
     if let Some(target) = &source.host {
-        let registry = load_host_registry(&default_hosts_registry_path())?;
-        let (label, endpoints) = resolve_target_endpoints(target, &registry)?;
+        let (safe_label, endpoints) = crate::resolve_cli_host_endpoints(target, "--host")?;
         return fetch_backfill_snapshots(&endpoints, None).map_err(|_| {
-            format!(
-                "Cannot read history for host {}. Check connectivity and daemon version with 'baro hosts check'.",
-                label.as_str()
-            )
+            match safe_label.as_deref() {
+                Some(label) => format!(
+                    "Cannot read history for host {label}. Check connectivity and daemon version with 'baro hosts check'."
+                ),
+                None => String::from(
+                    "Cannot read history from requested endpoint. Check connectivity and daemon version with 'baro hosts check'.",
+                ),
+            }
             .into()
         });
     }

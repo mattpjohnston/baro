@@ -15,9 +15,9 @@ use crate::history::{HistoryStore, snapshot_pressure_score};
 use crate::lens::{EvaluatedView, SubsystemStates, evaluate};
 use crate::markers::{MarkerKind, TaskMarker, TaskMarkerStore};
 use crate::report_redact::{
-    apply_no_follow_nonblock_flags, contains_private_or_cmdline_token, is_safe_host_alias,
-    is_safe_identifier_label, is_safe_scope_label, open_regular_file_readonly, sanitize_json_error,
-    validate_complete_report,
+    apply_no_follow_nonblock_flags, contains_private_or_cmdline_token, has_sensitive_dot_suffix,
+    is_safe_host_alias, is_safe_identifier_label, is_safe_scope_label, open_regular_file_readonly,
+    sanitize_json_error, script_runtime_label, validate_complete_report,
 };
 use crate::sim::SIM_CADENCE_MS;
 use crate::types::{AttentionBucket, DomainError, HealthState, Lens, SystemSnapshot};
@@ -40,7 +40,6 @@ pub const MAX_REPORT_MARKERS: usize = 64;
 
 const MAX_HOST_ALIAS_CHARS: usize = 48;
 const MAX_APP_NAME_CHARS: usize = 64;
-const MAX_BASELINE_WINDOW_FRAMES: usize = 60;
 const SHORT_BASELINE_MIN_SAMPLES: usize = 5;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const BARO_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -579,7 +578,7 @@ impl Default for ReportBuildOptions {
     fn default() -> Self {
         Self {
             host_alias: HostAlias::default_alias(),
-            requested_lens: Lens::Auto,
+            requested_lens: Lens::General,
             from_ms: None,
             to_ms: None,
             target_ms: None,
@@ -902,7 +901,7 @@ impl IncidentReport {
         let _ = writeln!(
             out,
             "Baseline: {} ({} candidates) — {}",
-            self.baseline.strategy.label(),
+            baseline_summary_label(&self.baseline),
             self.baseline.candidate_sample_count,
             self.baseline.rationale
         );
@@ -1710,14 +1709,17 @@ fn select_target_index(
             let hb = ordered
                 .get(b)
                 .map_or(HealthState::Healthy, |s| evaluate(s, requested_lens).health);
-            let sa = ordered
-                .get(a)
-                .map_or(0.0_f32, |s| snapshot_pressure_score(s));
-            let sb = ordered
-                .get(b)
-                .map_or(0.0_f32, |s| snapshot_pressure_score(s));
+            let score = |idx: usize, health: HealthState| -> f32 {
+                ordered.get(idx).map_or(0.0_f32, |s| {
+                    if health == HealthState::Notice {
+                        s.network.peak_counter_rate() as f32
+                    } else {
+                        snapshot_pressure_score(s)
+                    }
+                })
+            };
             ha.cmp(&hb)
-                .then_with(|| sa.total_cmp(&sb))
+                .then_with(|| score(a, ha).total_cmp(&score(b, hb)))
                 .then_with(|| a.cmp(&b))
         });
     let chosen = peak_spike.unwrap_or_else(|| window_indices.last().copied().unwrap_or(0));
@@ -1751,9 +1753,7 @@ fn select_baseline(
         );
     }
 
-    if let Some(found) =
-        select_preceding_healthy_baseline(ordered, target_idx, requested_lens, cadence_ms)
-    {
+    if let Some(found) = select_preceding_healthy_baseline(ordered, target_idx, requested_lens) {
         return found;
     }
 
@@ -1873,145 +1873,94 @@ fn select_pinned_baseline(
     ))
 }
 
+fn baseline_summary_label(baseline: &BaselineSelection) -> &'static str {
+    if baseline.strategy == BaselineStrategy::PrecedingContiguousHealthy {
+        if baseline.rationale.starts_with("Short baseline:") {
+            return "Short preceding baseline";
+        }
+        if baseline.selected_health != Some(HealthState::Healthy)
+            || baseline.rationale.contains("unconstrained")
+        {
+            return "Preceding unconstrained period";
+        }
+    }
+    baseline.strategy.label()
+}
+
 fn select_preceding_healthy_baseline(
     ordered: &[&SystemSnapshot],
     target_idx: usize,
     requested_lens: Lens,
-    cadence_ms: Option<u64>,
 ) -> Option<(BaselineSelection, Option<usize>)> {
-    let gap_threshold = cadence_ms.unwrap_or(1_000).saturating_mul(3).max(5_000);
-    let mut cursor = target_idx.saturating_sub(1);
-    while cursor > 0 {
-        if ordered
-            .get(cursor)
-            .is_some_and(|s| evaluate(s, requested_lens).health == HealthState::Healthy)
-        {
-            break;
-        }
-        cursor = cursor.saturating_sub(1);
-    }
-    if ordered
-        .get(cursor)
-        .is_none_or(|s| evaluate(s, requested_lens).health != HealthState::Healthy)
+    let selection = crate::comparison::preceding_healthy_snapshots(ordered, target_idx)?;
+    let selected_snap = ordered.get(selection.index).copied();
+    let target_host = ordered.get(target_idx).map(|s| &s.host.id);
+    let selected_ts = selected_snap.map(|s| s.timestamp_ms);
+    let selected_health = selected_snap.map(|s| evaluate(s, requested_lens).health);
+    let all_period_healthy = ordered
+        .get(..target_idx)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            target_host.is_none_or(|host| &s.host.id == host)
+                && s.timestamp_ms >= selection.period.first_ms
+                && s.timestamp_ms <= selection.period.last_ms
+        })
+        .all(|s| evaluate(s, requested_lens).health == HealthState::Healthy);
+    let has_earlier_on_host = ordered.get(..target_idx).into_iter().flatten().any(|s| {
+        target_host.is_none_or(|host| &s.host.id == host)
+            && s.timestamp_ms < selection.period.first_ms
+    });
+    let strategy = if selection.period.short_history
+        && selection.period.sample_count == 1
+        && !has_earlier_on_host
     {
-        return None;
-    }
-
-    let healthy_end = cursor;
-    let mut healthy_start = healthy_end;
-    while healthy_start > 0 && healthy_end - healthy_start + 1 < MAX_BASELINE_WINDOW_FRAMES {
-        let prev = healthy_start - 1;
-        let (Some(p_snap), Some(c_snap)) = (ordered.get(prev), ordered.get(healthy_start)) else {
-            break;
-        };
-        let delta = c_snap.timestamp_ms.saturating_sub(p_snap.timestamp_ms);
-        if delta > gap_threshold || evaluate(p_snap, requested_lens).health != HealthState::Healthy
-        {
-            break;
-        }
-        healthy_start = prev;
-    }
-    let candidates: Vec<usize> = (healthy_start..=healthy_end).collect();
-    let chosen = pick_median_representative(ordered, &candidates);
-    let selected_ts = ordered.get(chosen).map(|s| s.timestamp_ms);
-    let strategy = if candidates.len() == 1 && target_idx <= 2 {
         BaselineStrategy::ShortHistoryEarliest
     } else {
         BaselineStrategy::PrecedingContiguousHealthy
     };
+    let qualifier = if all_period_healthy {
+        "healthy"
+    } else {
+        "unconstrained"
+    };
+    let ts = selected_ts.unwrap_or(0);
+    let count = selection.period.sample_count;
+    let rationale = if selection.period.short_history {
+        if count == 1 && has_earlier_on_host {
+            format!(
+                "Short baseline: selected the sole sample in the latest preceding {qualifier} period at {ts} ms (too short for a median representative)."
+            )
+        } else if count == 1 {
+            format!(
+                "Short baseline: selected the sole preceding {qualifier} sample at {ts} ms (too short for a median representative)."
+            )
+        } else {
+            format!(
+                "Short baseline: selected latest of {count} contiguous {qualifier} samples at {ts} ms (too short for a median representative)."
+            )
+        }
+    } else if all_period_healthy {
+        format!(
+            "Selected representative reading at {ts} ms from {count} contiguous healthy samples."
+        )
+    } else {
+        format!(
+            "Selected representative reading at {ts} ms from {count} contiguous unconstrained samples (includes Notice readings)."
+        )
+    };
     Some((
         BaselineSelection {
             strategy,
-            period_start_ms: ordered.get(healthy_start).map(|s| s.timestamp_ms),
-            period_end_ms: ordered.get(healthy_end).map(|s| s.timestamp_ms),
-            candidate_sample_count: candidates.len(),
+            period_start_ms: Some(selection.period.first_ms),
+            period_end_ms: Some(selection.period.last_ms),
+            candidate_sample_count: count,
             selected_timestamp_ms: selected_ts,
-            selected_health: Some(HealthState::Healthy),
-            rationale: format!(
-                "Selected representative reading at {} ms from {} contiguous healthy samples.",
-                selected_ts.unwrap_or(0),
-                candidates.len()
-            ),
+            selected_health,
+            rationale,
         },
-        Some(chosen),
+        Some(selection.index),
     ))
-}
-
-fn pick_median_representative(ordered: &[&SystemSnapshot], candidates: &[usize]) -> usize {
-    if candidates.len() <= 1 {
-        return candidates.first().copied().unwrap_or(0);
-    }
-    let vectors: Vec<(usize, [f64; 8])> = candidates
-        .iter()
-        .copied()
-        .map(|idx| {
-            let vec = ordered
-                .get(idx)
-                .map_or([0.0; 8], |s| baseline_feature_vec(s));
-            (idx, vec)
-        })
-        .collect();
-
-    let mut medians = [0.0_f64; 8];
-    for (dim, slot) in medians.iter_mut().enumerate() {
-        let mut vals: Vec<f64> = vectors
-            .iter()
-            .filter_map(|(_, v)| v.get(dim).copied())
-            .collect();
-        vals.sort_by(f64::total_cmp);
-        *slot = vals.get(vals.len() / 2).copied().unwrap_or(0.0);
-    }
-
-    let scales: [f64; 8] = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 20.0, 50.0];
-    let mid_pos = vectors.len() / 2;
-    vectors
-        .iter()
-        .enumerate()
-        .min_by(|(pos_a, (idx_a, va)), (pos_b, (idx_b, vb))| {
-            let da = normalized_l1_distance(va, &medians, &scales);
-            let db = normalized_l1_distance(vb, &medians, &scales);
-            da.total_cmp(&db)
-                .then_with(|| pos_a.abs_diff(mid_pos).cmp(&pos_b.abs_diff(mid_pos)))
-                .then_with(|| idx_a.cmp(idx_b))
-        })
-        .map_or_else(
-            || candidates.first().copied().unwrap_or(0),
-            |(_, &(idx, _))| idx,
-        )
-}
-
-fn baseline_feature_vec(s: &SystemSnapshot) -> [f64; 8] {
-    let gpu_busy = s
-        .gpus
-        .iter()
-        .map(|g| f64::from(g.busy_pct.value()))
-        .reduce(f64::max)
-        .unwrap_or(0.0);
-    let vram_used: u64 = s.gpus.iter().map(|g| g.vram_used.as_u64()).sum();
-    let vram_total: u64 = s.gpus.iter().map(|g| g.vram_total.as_u64()).sum();
-    let gpu_vram_pct = if vram_total > 0 {
-        (vram_used as f64 / vram_total as f64) * 100.0
-    } else {
-        0.0
-    };
-    [
-        f64::from(s.cpu.total_pct.value()),
-        f64::from(s.memory.used_pct.value()),
-        f64::from(s.memory.pressure_pct.value()),
-        gpu_busy,
-        gpu_vram_pct,
-        f64::from(s.storage.busy_pct.value()),
-        f64::from(s.storage.await_ms.value()),
-        f64::from(snapshot_pressure_score(s)),
-    ]
-}
-
-fn normalized_l1_distance(a: &[f64; 8], b: &[f64; 8], scales: &[f64; 8]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .zip(scales.iter())
-        .map(|((&x, &y), &scale)| (x - y).abs() / scale)
-        .sum()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2185,7 +2134,7 @@ fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> Incident
         memory_active_anon: mib_value(snap.memory.active_anon.as_u64()),
         memory_cache: mib_value(snap.memory.cache.as_u64()),
         memory_swap_used: mib_value(snap.memory.swap_used.as_u64()),
-        memory_pressure: MeasuredValue::new(f64::from(snap.memory.pressure_pct.value()), "%"),
+        memory_pressure: MeasuredValue::new(f64::from(snap.memory.pressure_pct.value()), "pts"),
         memory_psi_some10: psi_some_pct(snap.memory.psi),
         memory_psi_full10: psi_full_pct(snap.memory.psi),
         gpu_count: snap.gpus.len(),
@@ -2241,7 +2190,7 @@ fn compute_deltas(
         ),
         make_delta(
             "memory.pressure",
-            "%",
+            "pts",
             baseline.map(|b| b.memory_pressure.value),
             target.memory_pressure.value,
         ),
@@ -3305,6 +3254,27 @@ fn collect_uncertainties(
             ),
         });
     }
+    append_baseline_uncertainties(baseline, pinned_baseline_ms, retained_earliest_ms, &mut out);
+    if !coverage.unavailable_sensors.is_empty() {
+        out.push(UncertaintyNote {
+            code: String::from("unavailable_sensors"),
+            summary: String::from("Some hardware or OS pressure sensors were unavailable"),
+            detail: format!(
+                "Missing counters ({}) are reported as unavailable rather than healthy zeroes.",
+                coverage.unavailable_sensors.join(", ")
+            ),
+        });
+    }
+    append_marker_uncertainties(task_markers, &mut out);
+    out
+}
+
+fn append_baseline_uncertainties(
+    baseline: &BaselineSelection,
+    pinned_baseline_ms: Option<u64>,
+    retained_earliest_ms: u64,
+    out: &mut Vec<UncertaintyNote>,
+) {
     match baseline.strategy {
         BaselineStrategy::FallbackLowestPressure => {
             out.push(UncertaintyNote {
@@ -3325,11 +3295,18 @@ fn collect_uncertainties(
         BaselineStrategy::PrecedingContiguousHealthy
             if baseline.candidate_sample_count < SHORT_BASELINE_MIN_SAMPLES =>
         {
+            let unconstrained = baseline.selected_health != Some(HealthState::Healthy)
+                || baseline.rationale.contains("unconstrained");
+            let (summary, qualifier) = if unconstrained {
+                ("Short unconstrained baseline window", "unconstrained")
+            } else {
+                ("Short healthy baseline window", "healthy")
+            };
             out.push(UncertaintyNote {
                 code: String::from("short_baseline_window"),
-                summary: String::from("Short healthy baseline window"),
+                summary: String::from(summary),
                 detail: format!(
-                    "Baseline came from only {} healthy sample(s); variance may be underestimated.",
+                    "Baseline came from only {} {qualifier} sample(s); variance may be underestimated.",
                     baseline.candidate_sample_count
                 ),
             });
@@ -3347,18 +3324,6 @@ fn collect_uncertainties(
             ),
         });
     }
-    if !coverage.unavailable_sensors.is_empty() {
-        out.push(UncertaintyNote {
-            code: String::from("unavailable_sensors"),
-            summary: String::from("Some hardware or OS pressure sensors were unavailable"),
-            detail: format!(
-                "Missing counters ({}) are reported as unavailable rather than healthy zeroes.",
-                coverage.unavailable_sensors.join(", ")
-            ),
-        });
-    }
-    append_marker_uncertainties(task_markers, &mut out);
-    out
 }
 
 fn append_marker_uncertainties(task_markers: &TaskMarkersSection, out: &mut Vec<UncertaintyNote>) {
@@ -3729,21 +3694,59 @@ fn estimate_cadence_ms(ordered: &[&SystemSnapshot]) -> Option<u64> {
 
 fn sanitize_app_basename(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Strip any whitespace-separated command-line arguments if a label ever contained them.
-    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-    let base = first_tok
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return String::from("unknown-app");
+    }
+    // Inspect the full trimmed basename (after the last separator, stripped of control chars)
+    // before splitting on whitespace so filenames with spaces like `payroll (1).py` or
+    // `my secret.env` map safely instead of leaking the leading token.
+    let whole_base: String = trimmed
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
-        .take(MAX_APP_NAME_CHARS)
-        .collect::<String>();
-    if base.is_empty() || contains_private_or_cmdline_token(&base) {
-        String::from("unknown-app")
-    } else {
-        base
+        .collect();
+    if whole_base.is_empty() || whole_base.starts_with('.') {
+        return String::from("unknown-app");
     }
+    if let Some(runtime) = script_runtime_label(&whole_base) {
+        return String::from(runtime);
+    }
+    if has_sensitive_dot_suffix(&whole_base) {
+        return String::from("unknown-app");
+    }
+
+    // Strip any whitespace-separated command-line arguments if a label ever contained them.
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    let full_base: String = first_tok
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if full_base.is_empty() || full_base.starts_with('.') {
+        return String::from("unknown-app");
+    }
+    // Check script extensions and sensitive suffixes on the complete basename before truncation
+    // or punctuation splitting so `payroll(1).py`, Unicode `客户.py`, and >64-char names never leak.
+    if let Some(runtime) = script_runtime_label(&full_base) {
+        return String::from(runtime);
+    }
+    if has_sensitive_dot_suffix(&full_base) || contains_private_or_cmdline_token(&full_base) {
+        return String::from("unknown-app");
+    }
+    let truncated: String = full_base.chars().take(MAX_APP_NAME_CHARS).collect();
+    if truncated.is_empty()
+        || truncated.starts_with('.')
+        || script_runtime_label(&truncated).is_some()
+        || has_sensitive_dot_suffix(&truncated)
+        || contains_private_or_cmdline_token(&truncated)
+    {
+        return String::from("unknown-app");
+    }
+    truncated
 }
 
 fn sanitize_inline_text(raw: &str, max_chars: usize) -> String {

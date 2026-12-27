@@ -43,6 +43,8 @@ const CANONICAL_DELTAS: &[(&str, &str)] = &[
     ("cpu.total", "%"),
     ("cpu.irq_psi_full10", "%"),
     ("memory.used", "%"),
+    ("memory.pressure", "pts"),
+    // Accept legacy v1 "%" alongside canonical "pts" for backward-compatible offline reopen.
     ("memory.pressure", "%"),
     ("storage.busy", "%"),
     ("storage.await", "ms"),
@@ -773,41 +775,104 @@ fn has_cli_flag_or_id_pair(words: &[&str]) -> bool {
     false
 }
 
+/// Scans every `.` boundary in `raw` (skipping canonical Baro dotted identifiers like
+/// `memory.pressure` or `baro.incident_report.v1`) for an immediately following ASCII
+/// alphanumeric extension matching `SENSITIVE_DOT_SUFFIXES`.
+///
+/// Naturally catches emoji/symbol stems (`💰.env`, `$.env`), Unicode punctuation (`客户.py：失败`),
+/// parenthesized or colon-delimited tokens (`payroll(1).py(42): failed`), and >64-char filenames
+/// without brittle delimiter trimming.
+pub(crate) fn has_sensitive_dot_suffix(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let trimmed = raw
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_')
+        .trim_end_matches('.');
+    if !trimmed.is_empty() && is_canonical_dotted_identifier(&trimmed.to_ascii_lowercase()) {
+        return false;
+    }
+    for (dot_idx, _) in raw.match_indices('.') {
+        let Some(after_dot) = raw.get(dot_idx + 1..) else {
+            continue;
+        };
+        let ext_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        let Some(ext) = after_dot.get(..ext_len) else {
+            continue;
+        };
+        if !ext.is_empty() && SENSITIVE_DOT_SUFFIXES.contains(&ext.to_ascii_lowercase().as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps redacted script basenames (`.py`, `.sh`, `.ps1`, `.bat`, `.cmd`) to a static
+/// privacy-safe runtime label without leaking any characters from the filename stem.
+pub(crate) fn script_runtime_label(raw_basename: &str) -> Option<&'static str> {
+    if raw_basename.starts_with('-') || raw_basename.contains(':') {
+        return None;
+    }
+    let (stem, ext) = raw_basename.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "py" => Some("python-script"),
+        "sh" => Some("shell-script"),
+        "ps1" => Some("powershell-script"),
+        "bat" | "cmd" => Some("batch-script"),
+        _ => None,
+    }
+}
+
 fn has_sensitive_delimited_token(text: &str) -> bool {
     let mut seen: HashSet<&str> = HashSet::new();
-    for raw_tok in text.split(|c: char| {
-        c.is_whitespace()
-            || (!c.is_ascii_alphanumeric()
-                && !matches!(c, '.' | ':' | '/' | '\\' | '-' | '_' | '[' | ']'))
-    }) {
-        if raw_tok.is_empty() {
+    for raw_word in text.split_whitespace() {
+        // Allow literal `I/O` and `I/O-limited` strictly as standalone whitespace-bounded
+        // diagnostic tokens (never inside paths or compound tokens like `I/O-limited(1).py`).
+        if matches!(raw_word, "I/O" | "I/O-limited") {
             continue;
         }
-        // Check IP / IPv6 / host:port BEFORE stripping trailing colons so `fd12:3456:789a::` is never corrupted.
-        let bare = raw_tok.trim_matches('.');
-        if is_ip_or_hostport(bare) {
+        if has_sensitive_dot_suffix(raw_word) {
             return true;
         }
-        // Catch trailing-colon credential keys even when their value is separated by whitespace or quotes
-        // (e.g. `db:password: samplevalue`, `db:password:"samplevalue"`, `token: "abc"`).
-        if bare.ends_with(':')
-            && !bare.contains("::")
-            && let Some(last_seg) = bare.trim_end_matches(':').rsplit(':').next()
-            && !last_seg.is_empty()
-            && is_sensitive_keyword_or_id(last_seg)
-        {
-            return true;
-        }
-        let tok = if bare.contains("::") {
-            bare
-        } else {
-            bare.trim_matches(':')
-        };
-        if tok.is_empty() || !seen.insert(tok) {
-            continue;
-        }
-        if is_sensitive_token(tok) {
-            return true;
+        for raw_tok in raw_word.split(|c: char| {
+            !c.is_ascii_alphanumeric()
+                && !matches!(c, '.' | ':' | '/' | '\\' | '-' | '_' | '[' | ']')
+        }) {
+            if raw_tok.is_empty() {
+                continue;
+            }
+            // Check IP / IPv6 / host:port BEFORE stripping trailing colons so `fd12:3456:789a::` is never corrupted.
+            let bare = raw_tok.trim_matches('.');
+            if is_ip_or_hostport(bare) {
+                return true;
+            }
+            // Catch trailing-colon credential keys even when their value is separated by whitespace or quotes
+            // (e.g. `db:password: samplevalue`, `db:password:"samplevalue"`, `token: "abc"`).
+            if bare.ends_with(':')
+                && !bare.contains("::")
+                && let Some(last_seg) = bare.trim_end_matches(':').rsplit(':').next()
+                && !last_seg.is_empty()
+                && is_sensitive_keyword_or_id(last_seg)
+            {
+                return true;
+            }
+            let tok = if bare.contains("::") {
+                bare
+            } else {
+                bare.trim_matches(':')
+            };
+            if tok.is_empty() || !seen.insert(tok) {
+                continue;
+            }
+            if is_sensitive_token(tok) {
+                return true;
+            }
         }
     }
     false
@@ -982,7 +1047,7 @@ fn is_allowed_slash_token(tok: &str) -> bool {
     if tok == "/"
         || matches!(
             tok,
-            "I/O" | "B/s" | "KB/s" | "MB/s" | "GB/s" | "KiB/s" | "MiB/s" | "GiB/s" | "count/s"
+            "B/s" | "KB/s" | "MB/s" | "GB/s" | "KiB/s" | "MiB/s" | "GiB/s" | "count/s"
         )
     {
         return true;
@@ -1364,7 +1429,7 @@ fn validate_measurements(m: &IncidentMeasurements) -> Result<(), ReportError> {
     if let Some(detail) = &m.anomaly_detail {
         validate_safe_text(detail, 200, "measurements.anomaly_detail")?;
     }
-    let required: [(&MeasuredValue, &str); 17] = [
+    let required: [(&MeasuredValue, &str); 16] = [
         (&m.cpu_total, "%"),
         (&m.cpu_run_queue, "count"),
         (&m.memory_used, "%"),
@@ -1373,7 +1438,6 @@ fn validate_measurements(m: &IncidentMeasurements) -> Result<(), ReportError> {
         (&m.memory_active_anon, "MiB"),
         (&m.memory_cache, "MiB"),
         (&m.memory_swap_used, "MiB"),
-        (&m.memory_pressure, "%"),
         (&m.storage_read_rate, "MiB/s"),
         (&m.storage_write_rate, "MiB/s"),
         (&m.storage_busy, "%"),
@@ -1385,6 +1449,14 @@ fn validate_measurements(m: &IncidentMeasurements) -> Result<(), ReportError> {
     ];
     for (mv, expected_unit) in required {
         validate_measured_unit(mv, expected_unit)?;
+    }
+    // Accept both canonical "pts" and legacy v1 "%" for offline reopen compatibility.
+    if !m.memory_pressure.value.is_finite()
+        || !matches!(m.memory_pressure.unit.as_str(), "pts" | "%")
+    {
+        return Err(ReportError::InvalidData(String::from(
+            "invalid measurement value or mismatched unit",
+        )));
     }
 
     let optional: [(Option<&MeasuredValue>, &str); 19] = [
@@ -1439,8 +1511,11 @@ fn validate_workloads_and_markers(report: &IncidentReport) -> Result<(), ReportE
         }
         if wl.application.is_empty()
             || wl.application.chars().count() > 64
+            || wl.application.starts_with('.')
             || wl.application.contains(['/', '\\'])
             || wl.application.chars().any(char::is_whitespace)
+            || script_runtime_label(&wl.application).is_some()
+            || has_sensitive_dot_suffix(&wl.application)
             || contains_private_or_cmdline_token(&wl.application)
         {
             return Err(ReportError::InvalidData(String::from(
