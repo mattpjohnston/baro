@@ -207,6 +207,7 @@ pub struct AppState {
     held_auto_lens: Option<usize>,
     pub input_mode: InputMode,
     pub filter_text: String,
+    saved_filter_text: Option<String>,
     pub palette: ThemePalette,
     pub last_poll_error: Option<String>,
     pinned_baseline: Option<PinnedBaseline>,
@@ -262,6 +263,7 @@ impl AppState {
             held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
+            saved_filter_text: None,
             palette,
             last_poll_error: None,
             pinned_baseline: None,
@@ -331,6 +333,7 @@ impl AppState {
             held_auto_lens: None,
             input_mode: InputMode::Normal,
             filter_text: String::new(),
+            saved_filter_text: None,
             palette,
             last_poll_error: None,
             pinned_baseline: None,
@@ -821,6 +824,7 @@ impl AppState {
         }
         self.active_host = next_idx;
         self.host_picker_idx = next_idx;
+        self.saved_filter_text = None;
         self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
         self.sync_auto_hold();
         if self.input_mode == InputMode::ReportPreview && self.preview_marker_revision.is_some() {
@@ -1714,6 +1718,7 @@ impl AppState {
                 return LoopAction::Redraw;
             }
             KeyCode::Char('/') if self.active_snapshot().is_some() => {
+                self.saved_filter_text = Some(self.filter_text.clone());
                 self.input_mode = InputMode::Filtering;
                 return LoopAction::Redraw;
             }
@@ -2066,7 +2071,7 @@ impl AppState {
                 self.input_mode = InputMode::Normal;
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'q') if press => {
+            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'r' | 'q') if press => {
                 self.input_mode = InputMode::Normal;
                 return self.handle_normal_key(key.code);
             }
@@ -2136,7 +2141,16 @@ impl AppState {
     fn handle_filter_key(&mut self, key: KeyEvent) -> LoopAction {
         let plain_mod = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         match key.code {
-            KeyCode::Esc | KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                self.saved_filter_text = None;
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            KeyCode::Esc if key.kind == KeyEventKind::Press => {
+                if let Some(prev) = self.saved_filter_text.take() {
+                    self.filter_text = prev;
+                    self.reconcile_filter_selection();
+                }
                 self.input_mode = InputMode::Normal;
                 LoopAction::Redraw
             }

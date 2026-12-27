@@ -19,7 +19,7 @@ use crate::lens_manager::{
 use crate::theme::ThemePalette;
 use crate::ui::{
     display_width, health_color, pad_right, render_hairline, render_lens_preview_with_rows,
-    truncate, windowed_body_lines, wrap_lines,
+    truncate, truncate_left, windowed_body_lines, wrap_lines,
 };
 
 pub(crate) fn render_lens_manager(
@@ -1230,8 +1230,10 @@ fn render_host_edit(
             " [Tab] Field  [Ctrl+A] +Endpoint  [Ctrl+D] -Endpoint  [Ctrl+K/J] Reorder  [Ctrl+T] Probe  [Enter] Save  [Esc] Cancel"
         } else if width >= 74 {
             " [Tab] Field  [^A/^D] Ep  [^K/^J] Order  [^T] Probe  [Enter] Save  [Esc] Cancel"
+        } else if width >= 60 {
+            " [Tab]Fld [^A/^D]Ep [^K/^J]Ord [^T]Probe [Enter]Save [Esc]"
         } else if width >= 54 {
-            " [Tab]Fld [^A/^D]Ep [^K/^J]Ord [^T]Test [Enter]Save"
+            " [Tab] [^A/^D]Ep [^K/^J]Ord [^T]Test [Enter]Save [Esc]"
         } else {
             " [^A]Ep [^T]Probe [Enter]Save [Esc]"
         };
@@ -1522,12 +1524,14 @@ fn render_host_pair_overview(
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = chrome.ftr {
-        let hint = if width >= 104 {
+        let hint = if !pair.actions_allowed() && items.is_empty() {
+            " [g] Refresh  [Esc] Back"
+        } else if width >= 104 {
             " [o] Open  [t] Scope  [i] Accept  [c/Enter] Confirm SAS  [x] Reject  [r] Revoke  [g] Refresh  [Esc] Back"
-        } else if width >= 62 {
-            " [o]Open [t]Scope [i]Join [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
+        } else if width >= 57 {
+            " [o]Open [t]Scp [i]Join [c]SAS [x]Rej [r]Rev [g]Ref [Esc]"
         } else {
-            " [o]Open [t]Scope [c]SAS [r]Rev [Esc]"
+            " [o]Open [i]Join [c]SAS [r]Rev [g]Ref [Esc]"
         };
         render_modal_footer(frame, ftr, hint, palette);
     }
@@ -1915,34 +1919,6 @@ fn form_text_line(row: &FormFieldRow<'_>, width: usize, palette: &ThemePalette) 
                 }),
         ),
     ])
-}
-
-/// Tail-preserves active text inputs (such as long URIs) when they exceed narrow widths.
-fn truncate_left(input: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if display_width(input) <= max_cols {
-        return input.to_owned();
-    }
-    let budget = max_cols.saturating_sub(1);
-    let mut kept = Vec::new();
-    let mut used = 0_usize;
-    for ch in input.chars().rev() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        kept.push(ch);
-        used += w;
-    }
-    kept.reverse();
-    let mut out = String::with_capacity(kept.len() + 3);
-    out.push('…');
-    for ch in kept {
-        out.push(ch);
-    }
-    out
 }
 
 fn same_name(a: &str, b: &str) -> bool {
