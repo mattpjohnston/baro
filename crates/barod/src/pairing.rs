@@ -1195,11 +1195,12 @@ impl PairHelperClient {
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
     ) -> Result<PairTransportStream, PairHelperError> {
-        self.dial_named_service_stream(
+        self.dial_named_service_stream_with_deadline(
             BARO_PAIR_SERVICE_NAME,
             peer_id,
             relay_url,
             direct_addrs,
+            None,
             shutdown,
         )
     }
@@ -1212,9 +1213,44 @@ impl PairHelperClient {
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
     ) -> Result<PairTransportStream, PairHelperError> {
+        self.dial_named_service_stream_with_deadline(
+            service_name,
+            peer_id,
+            relay_url,
+            direct_addrs,
+            None,
+            shutdown,
+        )
+    }
+
+    fn dial_named_service_stream_with_deadline(
+        &self,
+        service_name: &str,
+        peer_id: &EndpointIdHex,
+        relay_url: Option<&str>,
+        direct_addrs: &[String],
+        deadline: Option<Instant>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<PairTransportStream, PairHelperError> {
+        let budget = |cap: Duration| -> Result<Duration, PairHelperError> {
+            match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(PairHelperError::Transport(String::from(
+                            "pair dial timed out",
+                        )))
+                    } else {
+                        Ok(rem.min(cap))
+                    }
+                }
+                None => Ok(cap),
+            }
+        };
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PairHelperError::Transport(String::from("dial cancelled")));
         }
+        let _ = budget(HELPER_RPC_TIMEOUT)?;
         let policy = self.enforce_policy_enabled()?;
         if let Some(relay) = relay_url {
             if !policy.allows_relay_url(relay) {
@@ -1230,28 +1266,31 @@ impl PairHelperClient {
                 )));
             }
         }
-        self.ensure_helper_running_locked(&policy, relay_url, shutdown)?;
-        if let Some(relay) = relay_url
-            && let Ok(mut check_conn) = connect_existing_control(&self.config.socket_path)
-            && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
-                &mut check_conn.stream,
-                check_conn.auth_token.as_deref(),
-                "status",
-                serde_json::json!({}),
-                Duration::from_secs(2),
-                shutdown,
-            )
-            && let Some(live_relay) = wire.relay_url.as_deref()
-            && canonical_relay_url(live_relay) != canonical_relay_url(relay)
-        {
-            return Err(PairHelperError::InvalidArgument(format!(
-                "endpoint relay `{relay}` conflicts with running baro-net-pair relay `{live_relay}`"
-            )));
+        self.ensure_helper_running_locked_with_deadline(&policy, relay_url, deadline, shutdown)?;
+        if let Some(relay) = relay_url {
+            let status_budget = budget(Duration::from_secs(2))?;
+            if let Ok(mut check_conn) = connect_existing_control(&self.config.socket_path)
+                && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
+                    &mut check_conn.stream,
+                    check_conn.auth_token.as_deref(),
+                    "status",
+                    serde_json::json!({}),
+                    status_budget,
+                    shutdown,
+                )
+                && let Some(live_relay) = wire.relay_url.as_deref()
+                && canonical_relay_url(live_relay) != canonical_relay_url(relay)
+            {
+                return Err(PairHelperError::InvalidArgument(format!(
+                    "endpoint relay `{relay}` conflicts with running baro-net-pair relay `{live_relay}`"
+                )));
+            }
         }
 
+        let rpc_budget = budget(HELPER_RPC_TIMEOUT)?;
         let mut conn = connect_existing_control(&self.config.socket_path)
             .map_err(|err| PairHelperError::Transport(format!("connect helper control: {err}")))?;
-        let _ = conn.stream.set_write_timeout(Some(HELPER_RPC_TIMEOUT));
+        let _ = conn.stream.set_write_timeout(Some(rpc_budget));
 
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
@@ -1268,8 +1307,9 @@ impl PairHelperClient {
             auth_token: conn.auth_token,
         };
         write_json_line(&mut conn.stream, &req)?;
+        let read_budget = budget(HELPER_RPC_TIMEOUT)?;
         let resp: UdsRpcResponse =
-            read_json_line_unbuffered(&mut conn.stream, HELPER_RPC_TIMEOUT, shutdown)?;
+            read_json_line_unbuffered(&mut conn.stream, read_budget, shutdown)?;
         if !resp.ok {
             let clean_err = resp.error.map_or_else(
                 || String::from("dial rejected by helper"),
@@ -1375,9 +1415,24 @@ impl PairHelperClient {
         relay_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), PairHelperError> {
+        self.ensure_helper_running_locked_with_deadline(policy, relay_override, None, shutdown)
+    }
+
+    fn ensure_helper_running_locked_with_deadline(
+        &self,
+        policy: &DevicePolicy,
+        relay_override: Option<&str>,
+        deadline: Option<Instant>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), PairHelperError> {
         if !policy.remote_pairing_enabled {
             return Err(PairHelperError::PolicyDisabled(String::from(
                 "remote pairing disabled by device-policy.jsonc",
+            )));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(PairHelperError::Transport(String::from(
+                "pair dial timed out",
             )));
         }
         let desired_target = self
@@ -1404,6 +1459,11 @@ impl PairHelperClient {
             return Ok(());
         }
         let _lock = self.acquire_helper_lock()?;
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(PairHelperError::Transport(String::from(
+                "pair dial timed out",
+            )));
+        }
         let mut preserved_relay: Option<String> = None;
         if connect_existing_control(&self.config.socket_path).is_ok() {
             let prev_runtime = self.load_helper_runtime();
@@ -1419,10 +1479,11 @@ impl PairHelperClient {
             }
         }
         let effective_relay = relay_override.or(preserved_relay.as_deref());
-        self.spawn_helper_under_lock(
+        self.spawn_helper_under_lock_with_deadline(
             effective_relay,
             desired_target.as_deref(),
             desired_admin.as_deref(),
+            deadline,
             shutdown,
         )
     }
@@ -1432,6 +1493,23 @@ impl PairHelperClient {
         relay_override: Option<&str>,
         target_override: Option<&str>,
         admin_override: Option<&str>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), PairHelperError> {
+        self.spawn_helper_under_lock_with_deadline(
+            relay_override,
+            target_override,
+            admin_override,
+            None,
+            shutdown,
+        )
+    }
+
+    fn spawn_helper_under_lock_with_deadline(
+        &self,
+        relay_override: Option<&str>,
+        target_override: Option<&str>,
+        admin_override: Option<&str>,
+        deadline: Option<Instant>,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), PairHelperError> {
         if connect_existing_control(&self.config.socket_path).is_ok() {
@@ -1485,7 +1563,9 @@ impl PairHelperClient {
                     "baro-net-pair exited during startup ({status})"
                 )));
             }
-            if started.elapsed() >= HELPER_START_TIMEOUT {
+            if started.elapsed() >= HELPER_START_TIMEOUT
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(PairHelperError::Transport(String::from(
@@ -1746,18 +1826,26 @@ impl PairHelperClient {
     }
 }
 
-/// Connects to a `pair://<endpoint_id>` endpoint via [`PairHelperClient::dial_baro_stream_cancellable`].
-pub(crate) fn connect_pair_endpoint(
+/// Connects to a `pair://<endpoint_id>` endpoint while honoring an optional absolute deadline.
+pub(crate) fn connect_pair_endpoint_with_deadline(
     endpoint_id: &str,
     relay_url: Option<&str>,
     direct_addrs: &[String],
+    deadline: Option<Instant>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<PairTransportStream> {
     let eid = EndpointIdHex::new(endpoint_id)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let client = PairHelperClient::from_env();
     client
-        .dial_baro_stream_cancellable(&eid, relay_url, direct_addrs, shutdown)
+        .dial_named_service_stream_with_deadline(
+            BARO_PAIR_SERVICE_NAME,
+            &eid,
+            relay_url,
+            direct_addrs,
+            deadline,
+            shutdown,
+        )
         .map_err(pair_error_to_io)
 }
 
@@ -2320,8 +2408,6 @@ fn read_json_line_unbuffered<T: serde::de::DeserializeOwned>(
     shutdown: Option<&AtomicBool>,
 ) -> Result<T, PairHelperError> {
     let deadline = Instant::now() + timeout;
-    let slice = timeout.min(HELPER_POLL_SLICE);
-    let _ = stream.set_read_timeout(Some(slice));
     let mut line = Vec::with_capacity(256);
     let mut byte = [0_u8; 1];
     loop {
@@ -2330,6 +2416,13 @@ fn read_json_line_unbuffered<T: serde::de::DeserializeOwned>(
                 "helper rpc cancelled",
             )));
         }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(PairHelperError::Transport(String::from(
+                "helper rpc timed out",
+            )));
+        }
+        let _ = stream.set_read_timeout(Some(rem.min(HELPER_POLL_SLICE)));
         match stream.read(&mut byte) {
             Ok(0) => {
                 if line.is_empty() {
@@ -2347,6 +2440,11 @@ fn read_json_line_unbuffered<T: serde::de::DeserializeOwned>(
                 if line.len() > MAX_HELPER_LINE_BYTES {
                     return Err(PairHelperError::Transport(String::from(
                         "helper response exceeded 64 KiB line limit",
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(PairHelperError::Transport(String::from(
+                        "helper rpc timed out",
                     )));
                 }
             }

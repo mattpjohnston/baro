@@ -30,7 +30,7 @@ use baro_core::pairing::{
 use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    read_frame_bounded, write_frame,
+    read_frame_bounded, read_frame_until, write_frame,
 };
 use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
@@ -278,24 +278,36 @@ fn connect_single(
     children: Option<&ChildRegistry>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
-    connect_single_with_timeout(endpoint, CONNECT_TIMEOUT, children, shutdown)
+    connect_single_with_deadline(endpoint, None, children, shutdown)
 }
 
-fn connect_single_with_timeout(
+fn connect_single_with_deadline(
     endpoint: &Endpoint,
-    tcp_timeout: Duration,
+    deadline: Option<Instant>,
     children: Option<&ChildRegistry>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
     match endpoint {
         Endpoint::Unix(path) => connect_unix(path),
-        Endpoint::Tcp { host, port } => connect_tcp(host, *port, tcp_timeout),
+        Endpoint::Tcp { host, port } => {
+            let tcp_deadline = match deadline {
+                Some(dl) => dl.min(Instant::now() + CONNECT_TIMEOUT),
+                None => Instant::now() + CONNECT_TIMEOUT,
+            };
+            connect_tcp_with_deadline(host, *port, tcp_deadline)
+        }
         Endpoint::Pair {
             endpoint_id,
             relay_url,
             host_id: _,
             direct_addrs,
-        } => connect_pair(endpoint_id, relay_url.as_deref(), direct_addrs, shutdown),
+        } => connect_pair(
+            endpoint_id,
+            relay_url.as_deref(),
+            direct_addrs,
+            deadline,
+            shutdown,
+        ),
         Endpoint::Ssh {
             target,
             port,
@@ -308,10 +320,16 @@ fn connect_pair(
     endpoint_id: &str,
     relay_url: Option<&str>,
     direct_addrs: &[String],
+    deadline: Option<Instant>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
-    let stream =
-        crate::pairing::connect_pair_endpoint(endpoint_id, relay_url, direct_addrs, shutdown)?;
+    let stream = crate::pairing::connect_pair_endpoint_with_deadline(
+        endpoint_id,
+        relay_url,
+        direct_addrs,
+        deadline,
+        shutdown,
+    )?;
     let label = if relay_url.is_some() {
         String::from("pair-relay")
     } else {
@@ -320,7 +338,11 @@ fn connect_pair(
     Ok((BarodStream::Pair(stream), label))
 }
 
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStream, String)> {
+fn connect_tcp_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> io::Result<(BarodStream, String)> {
     let addrs: Vec<SocketAddr> = format!("{host}:{port}").to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -330,7 +352,14 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<(BarodStr
     }
     let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to {host}:{port}"),
+            ));
+        }
+        match TcpStream::connect_timeout(&addr, rem) {
             Ok(stream) => return Ok((BarodStream::Tcp(stream), String::from("tcp"))),
             Err(err) => last_err = err,
         }
@@ -705,23 +734,38 @@ fn remaining_deadline(deadline: Instant) -> Result<Duration, CollectError> {
 }
 
 fn is_legacy_unsupported_latest_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("unsupported request")
-        || lower.contains("unsupported local request")
-        || lower.contains("unknown variant")
-        || lower.contains("invalid enum variant")
+    let lower = message.trim().to_ascii_lowercase();
+    lower == "unsupported request"
+        || lower == "unsupported local request"
+        || (lower.starts_with("invalid value: integer") && lower.contains("expected variant index"))
+        || lower.starts_with("unknown variant ")
+}
+
+struct StreamDeadlineReader<'a> {
+    stream: &'a mut BarodStream,
+    deadline: Instant,
+}
+
+impl Read for StreamDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "RPC deadline exceeded"));
+        }
+        let _ = self.stream.set_read_timeout(Some(rem));
+        self.stream.read(buf)
+    }
 }
 
 fn read_server_msg_with_deadline(
     stream: &mut BarodStream,
     deadline: Instant,
 ) -> Result<Option<ServerMessage>, ProtocolError> {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(ProtocolError::TimedOut);
     }
-    let _ = stream.set_read_timeout(Some(rem));
-    read_frame_bounded::<_, ServerMessage>(stream, rem, None)
+    let mut reader = StreamDeadlineReader { stream, deadline };
+    read_frame_until::<_, ServerMessage>(&mut reader, deadline, None)
 }
 
 fn try_fetch_latest_on_stream(stream: &mut BarodStream, deadline: Instant) -> LatestRpcAttempt {
@@ -833,11 +877,11 @@ fn fetch_latest_snapshot_with_timeout(
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
         let deadline = Instant::now() + timeout;
-        let Ok(conn_budget) = remaining_deadline(deadline) else {
+        if remaining_deadline(deadline).is_err() {
             last_err = format!("{ep}: {}", ProtocolError::TimedOut);
             continue;
-        };
-        match connect_single_with_timeout(ep, conn_budget.min(CONNECT_TIMEOUT), None, None) {
+        }
+        match connect_single_with_deadline(ep, Some(deadline), None, None) {
             Err(err) => last_err = format!("{ep}: {err}"),
             Ok((mut stream, _)) => match try_fetch_latest_on_stream(&mut stream, deadline) {
                 LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
@@ -849,14 +893,11 @@ fn fetch_latest_snapshot_with_timeout(
                 LatestRpcAttempt::Failed(err) => last_err = format!("{ep}: {err}"),
                 LatestRpcAttempt::FallbackNeeded(latest_err) => {
                     drop(stream);
-                    let rem = match remaining_deadline(deadline) {
-                        Ok(rem) => rem,
-                        Err(err) => {
-                            last_err = format!("{ep}: {err}");
-                            continue;
-                        }
-                    };
-                    match connect_single_with_timeout(ep, rem.min(CONNECT_TIMEOUT), None, None) {
+                    if let Err(err) = remaining_deadline(deadline) {
+                        last_err = format!("{ep}: {err}");
+                        continue;
+                    }
+                    match connect_single_with_deadline(ep, Some(deadline), None, None) {
                         Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
                         Ok((mut fallback_stream, _)) => {
                             match fetch_backfill_on_stream_with_deadline(
@@ -949,17 +990,20 @@ fn read_backfill_frames_with_deadline(
     let mut decoder = DeltaDecoder::new();
     let mut out = Vec::new();
     loop {
-        let mid_timeout = match deadline {
+        let msg_opt = match deadline {
             Some(dl) => {
-                let rem = remaining_deadline(dl)?;
-                let _ = stream.set_read_timeout(Some(rem));
-                rem
+                let _ = remaining_deadline(dl)?;
+                let mut reader = StreamDeadlineReader {
+                    stream,
+                    deadline: dl,
+                };
+                read_frame_until::<_, ServerMessage>(&mut reader, dl, None)
+                    .map_err(|e| CollectError::Parse(e.to_string()))?
             }
-            None => MID_FRAME_TIMEOUT,
+            None => read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
+                .map_err(|e| CollectError::Parse(e.to_string()))?,
         };
-        let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, mid_timeout, None)
-            .map_err(|e| CollectError::Parse(e.to_string()))?
-        else {
+        let Some(msg) = msg_opt else {
             return Err(CollectError::Parse(String::from(
                 "closed before backfill finished",
             )));
@@ -1000,17 +1044,20 @@ fn read_hello_rpc_with_deadline(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
 ) -> Result<HelloDetails, CollectError> {
-    let timeout = match deadline {
+    let msg_opt = match deadline {
         Some(dl) => {
-            let rem = remaining_deadline(dl)?;
-            let _ = stream.set_read_timeout(Some(rem));
-            rem
+            let _ = remaining_deadline(dl)?;
+            let mut reader = StreamDeadlineReader {
+                stream,
+                deadline: dl,
+            };
+            read_frame_until::<_, ServerMessage>(&mut reader, dl, None)
+                .map_err(|e| CollectError::Io(e.to_string()))?
         }
-        None => RPC_TIMEOUT,
+        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+            .map_err(|e| CollectError::Io(e.to_string()))?,
     };
-    let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, timeout, None)
-        .map_err(|e| CollectError::Io(e.to_string()))?
-    else {
+    let Some(msg) = msg_opt else {
         return Err(CollectError::Io(String::from(
             "peer closed during handshake",
         )));
@@ -2183,7 +2230,9 @@ impl UpgradeProbeSlot {
                         return;
                     }
                     let conn = match &ep {
-                        Endpoint::Tcp { host, port } => connect_tcp(host, *port, probe_timeout),
+                        Endpoint::Tcp { host, port } => {
+                            connect_tcp_with_deadline(host, *port, Instant::now() + probe_timeout)
+                        }
                         _ => connect_single(&ep, Some(&children), Some(&shutdown)),
                     };
                     let Ok((mut standby, transport)) = conn else {
@@ -2523,7 +2572,7 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
         let route = RouteKind::from_endpoint(ep);
         let connection = match ep {
             Endpoint::Tcp { host, port } if state.collector.is_some() => {
-                connect_tcp(host, *port, STREAM_READ_TIMEOUT)
+                connect_tcp_with_deadline(host, *port, Instant::now() + STREAM_READ_TIMEOUT)
             }
             _ => connect_single(ep, Some(ctx.children), Some(ctx.shutdown)),
         };
@@ -3636,41 +3685,50 @@ mod tests {
     #[test]
     fn fetch_latest_legacy_fallback_shares_single_deadline() {
         let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow legacy");
+        slow_listener.set_nonblocking(true).expect("nonblocking");
         let slow_addr = slow_listener.local_addr().expect("addr");
         let stop_slow = Arc::new(AtomicBool::new(false));
         let stop_slow_srv = Arc::clone(&stop_slow);
         let slow_srv = thread::spawn(move || {
-            for idx in 0..2 {
-                let Ok((mut sock, _)) = slow_listener.accept() else {
-                    break;
-                };
+            let accept_with_stop = |limit: Duration| -> Option<TcpStream> {
+                let end = Instant::now() + limit;
+                while !stop_slow_srv.load(Ordering::Acquire) && Instant::now() < end {
+                    match slow_listener.accept() {
+                        Ok((sock, _)) => {
+                            let _ = sock.set_nonblocking(false);
+                            return Some(sock);
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                None
+            };
+            if let Some(mut sock) = accept_with_stop(Duration::from_secs(2)) {
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                if idx == 0 {
-                    if let Ok(Some(ClientRequest::Ping { nonce })) =
-                        read_frame_bounded::<_, ClientRequest>(
-                            &mut sock,
-                            Duration::from_secs(2),
-                            None,
-                        )
-                    {
-                        thread::sleep(Duration::from_millis(140));
-                        let _ = write_frame(
-                            &mut sock,
-                            &ServerMessage::Pong {
-                                nonce,
-                                server_ts_ms: 1,
-                            },
-                        );
-                        let _ = read_frame_bounded::<_, ClientRequest>(
-                            &mut sock,
-                            Duration::from_secs(2),
-                            None,
-                        );
-                    }
-                } else {
-                    while !stop_slow_srv.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                if let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                {
+                    thread::sleep(Duration::from_millis(140));
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(2),
+                        None,
+                    );
+                }
+            }
+            if let Some(_sock2) = accept_with_stop(Duration::from_secs(2)) {
+                while !stop_slow_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
                 }
             }
         });
@@ -3685,8 +3743,100 @@ mod tests {
         stop_slow.store(true, Ordering::Release);
         slow_srv.join().expect("slow server joined");
         assert!(
-            total_elapsed < Duration::from_millis(450),
+            total_elapsed < Duration::from_millis(320),
             "fallback exceeded shared single deadline: {total_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn fetch_latest_trickling_frame_respects_absolute_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind trickle");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                if let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(2),
+                        None,
+                    );
+                    // Send valid 4-byte length header (64 bytes) then trickle 1 byte every 25 ms.
+                    if sock.write_all(&64_u32.to_be_bytes()).is_ok() {
+                        let _ = sock.flush();
+                        for _ in 0..64 {
+                            if stop_srv.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                            if sock.write_all(&[0_u8]).is_err() || sock.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: addr.port(),
+        };
+        let t0 = Instant::now();
+        let err = fetch_latest_snapshot_with_timeout(&[ep], Duration::from_millis(180))
+            .expect_err("trickling frame must time out at absolute deadline");
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Release);
+        srv.join().expect("trickle server joined");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("deadline"),
+            "expected timeout error, got {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "trickling frame bypassed absolute deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn connect_tcp_and_pair_with_expired_deadline_abort_immediately() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
+
+        let tcp_ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 1,
+        };
+        let t_tcp = Instant::now();
+        let tcp_err = connect_single_with_deadline(&tcp_ep, Some(expired), None, None)
+            .expect_err("expired tcp deadline must fail immediately");
+        assert_eq!(tcp_err.kind(), ErrorKind::TimedOut);
+        assert!(t_tcp.elapsed() < Duration::from_millis(200));
+
+        let pair_ep = Endpoint::Pair {
+            endpoint_id: "a".repeat(64),
+            relay_url: None,
+            host_id: None,
+            direct_addrs: Vec::new(),
+        };
+        let t_pair = Instant::now();
+        let pair_err = connect_single_with_deadline(&pair_ep, Some(expired), None, None)
+            .expect_err("expired pair deadline must fail immediately");
+        assert!(
+            pair_err.to_string().contains("timed out"),
+            "unexpected expired pair error: {pair_err}"
+        );
+        assert!(t_pair.elapsed() < Duration::from_millis(200));
     }
 }

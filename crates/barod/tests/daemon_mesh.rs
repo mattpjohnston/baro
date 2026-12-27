@@ -1719,6 +1719,8 @@ fn fetch_latest_snapshot_propagates_auth_policy_and_generic_errors_without_retry
 
     for server_error in [
         "permission_denied: MonitoringReadOnly policy blocks access",
+        "permission_denied: unsupported request for this scope",
+        "unsupported request protocol version",
         "device-policy.jsonc rejected peer grant",
         "internal collector failure",
     ] {

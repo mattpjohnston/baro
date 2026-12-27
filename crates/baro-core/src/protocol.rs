@@ -504,7 +504,31 @@ pub fn read_frame_bounded<R: Read, T: for<'de> Deserialize<'de>>(
     mid_frame_timeout: Duration,
     shutdown: Option<&AtomicBool>,
 ) -> Result<Option<T>, ProtocolError> {
-    let mut deadline: Option<Instant> = None;
+    read_frame_with_deadline_state(reader, None, mid_frame_timeout, shutdown)
+}
+
+/// Reads one length-prefixed frame bounded by an absolute wall-clock `deadline`.
+///
+/// Unlike [`read_frame_bounded`], which starts its mid-frame budget upon the first received
+/// byte (suitable for idle streaming subscriptions), this enforces `deadline` across both the
+/// initial wait and any partial or trickled header/payload reads.
+///
+/// # Errors
+/// Returns [`ProtocolError`] on timeout past `deadline`, EOF, size overflow, or decode failure.
+pub fn read_frame_until<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+    deadline: Instant,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<T>, ProtocolError> {
+    read_frame_with_deadline_state(reader, Some(deadline), Duration::ZERO, shutdown)
+}
+
+fn read_frame_with_deadline_state<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+    mut deadline: Option<Instant>,
+    mid_frame_timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<T>, ProtocolError> {
     let Some(header) = read_header_bounded(reader, &mut deadline, mid_frame_timeout, shutdown)?
     else {
         return Ok(None);
@@ -529,6 +553,13 @@ fn read_header_bounded<R: Read>(
     let mut header = [0_u8; 4];
     let mut filled = 0_usize;
     while filled < header.len() {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(if filled == 0 {
+                ProtocolError::TimedOut
+            } else {
+                ProtocolError::Io(String::from("mid-frame header read timed out"))
+            });
+        }
         let Some(slice) = header.get_mut(filled..) else {
             break;
         };
@@ -544,6 +575,11 @@ fn read_header_bounded<R: Read>(
                     *deadline = Some(Instant::now() + mid_frame_timeout);
                 }
                 filled += n;
+                if filled < header.len() && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame header read timed out",
+                    )));
+                }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -581,6 +617,11 @@ fn read_exact_bounded<R: Read>(
                     return Err(ProtocolError::UnexpectedEof);
                 };
                 buf = rest;
+                if !buf.is_empty() && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ProtocolError::Io(String::from(
+                        "mid-frame body read timed out",
+                    )));
+                }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -672,4 +713,69 @@ pub const fn check_protocol_version(peer_version: u32) -> Result<(), ProtocolErr
 #[must_use]
 pub fn io_err(err: &io::Error) -> ProtocolError {
     ProtocolError::Io(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TrickleReader {
+        bytes: Vec<u8>,
+        pos: usize,
+        delay_per_byte: Duration,
+    }
+
+    impl Read for TrickleReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.delay_per_byte);
+            let Some(&b) = self.bytes.get(self.pos) else {
+                return Ok(0);
+            };
+            if let Some(dst) = buf.first_mut() {
+                *dst = b;
+            }
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn read_frame_until_aborts_trickling_header_and_body_at_absolute_deadline() {
+        // 1. Trickling header bytes abort as soon as the absolute deadline passes.
+        let mut hdr_reader = TrickleReader {
+            bytes: vec![0, 0, 0, 16, 1, 2, 3, 4],
+            pos: 0,
+            delay_per_byte: Duration::from_millis(25),
+        };
+        let t0 = Instant::now();
+        let hdr_err = read_frame_until::<_, ServerMessage>(
+            &mut hdr_reader,
+            Instant::now() + Duration::from_millis(40),
+            None,
+        )
+        .expect_err("trickling header must fail at deadline");
+        assert!(hdr_err.to_string().contains("timed out"), "{hdr_err}");
+        assert!(t0.elapsed() < Duration::from_millis(160));
+
+        // 2. Trickling payload bytes abort at the same absolute deadline without resetting it.
+        let mut payload = 32_u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0_u8; 32]);
+        let mut body_reader = TrickleReader {
+            bytes: payload,
+            pos: 0,
+            delay_per_byte: Duration::from_millis(15),
+        };
+        let t1 = Instant::now();
+        let body_err = read_frame_until::<_, ServerMessage>(
+            &mut body_reader,
+            Instant::now() + Duration::from_millis(90),
+            None,
+        )
+        .expect_err("trickling body must fail at deadline");
+        assert!(body_err.to_string().contains("timed out"), "{body_err}");
+        assert!(t1.elapsed() < Duration::from_millis(200));
+    }
 }

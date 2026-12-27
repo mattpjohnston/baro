@@ -96,8 +96,6 @@ struct DaemonShared {
     shutdown_pipe_rx: io::PipeReader,
     #[cfg(unix)]
     shutdown_pipe_tx: Mutex<Option<io::PipeWriter>>,
-    #[cfg(not(unix))]
-    wakeup: WakeupRegistry,
     instance_id: u64,
     active_tcp_clients: AtomicUsize,
     active_unix_clients: AtomicUsize,
@@ -213,8 +211,6 @@ impl DaemonServer {
             shutdown_pipe_rx,
             #[cfg(unix)]
             shutdown_pipe_tx: Mutex::new(Some(shutdown_pipe_tx)),
-            #[cfg(not(unix))]
-            wakeup: WakeupRegistry::new(),
             instance_id,
             active_tcp_clients: AtomicUsize::new(0),
             active_unix_clients: AtomicUsize::new(0),
@@ -280,30 +276,11 @@ impl DaemonServer {
     pub fn serve_tcp(&self, addr: &str) -> io::Result<(SocketAddr, JoinHandle<()>)> {
         let listener = TcpListener::bind(addr)?;
         let bound = listener.local_addr()?;
-        #[cfg(unix)]
         listener.set_nonblocking(true)?;
-        #[cfg(not(unix))]
-        let wakeup_guard = if can_use_loopback_wakeup(bound) {
-            Some(WakeupAddrGuard::register(Arc::clone(&self.shared), bound))
-        } else {
-            listener.set_nonblocking(true)?;
-            None
-        };
         let shared = Arc::clone(&self.shared);
         let handle = thread::Builder::new()
             .name(String::from("barod-tcp-accept"))
-            .spawn(move || {
-                #[cfg(not(unix))]
-                let use_blocking_wakeup = wakeup_guard.is_some();
-                #[cfg(not(unix))]
-                let _wakeup = wakeup_guard;
-                accept_tcp_loop(
-                    &listener,
-                    &shared,
-                    #[cfg(not(unix))]
-                    use_blocking_wakeup,
-                );
-            })?;
+            .spawn(move || accept_tcp_loop(&listener, &shared))?;
         Ok((bound, handle))
     }
 
@@ -390,21 +367,16 @@ impl DaemonServer {
                 return Err(err);
             }
         };
-        #[cfg(unix)]
         if let Err(err) = listener.set_nonblocking(true) {
             let _ = fs::remove_file(token_path);
             return Err(err);
         }
-        #[cfg(not(unix))]
-        let wakeup_guard = WakeupAddrGuard::register(Arc::clone(&self.shared), bound);
 
         let shared = Arc::clone(&self.shared);
         let owned_token_path = token_path.to_path_buf();
         let handle = thread::Builder::new()
             .name(String::from("barod-admin-tcp-accept"))
             .spawn(move || {
-                #[cfg(not(unix))]
-                let _wakeup = wakeup_guard;
                 accept_admin_tcp_loop(&listener, &shared, secret);
                 let _ = fs::remove_file(&owned_token_path);
             })?;
@@ -618,134 +590,17 @@ fn run_accept_loop<Fd, Conn, Accept, OnConn>(
     }
 }
 
-#[cfg(any(test, not(unix)))]
-#[derive(Debug)]
-struct WakeupRegistry {
-    addrs: Mutex<Vec<(u64, SocketAddr)>>,
-    changed: Condvar,
-    next_id: AtomicU64,
-}
-
-#[cfg(any(test, not(unix)))]
-impl WakeupRegistry {
-    const fn new() -> Self {
-        Self {
-            addrs: Mutex::new(Vec::new()),
-            changed: Condvar::new(),
-            next_id: AtomicU64::new(1),
-        }
-    }
-
-    fn register(&self, shutdown: &AtomicBool, bound: SocketAddr) -> Option<u64> {
-        let addr = wakeup_addr_for(bound);
-        let mut guard = match self.addrs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if shutdown.load(Ordering::Acquire) {
-            None
-        } else {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            guard.push((id, addr));
-            Some(id)
-        }
-    }
-
-    fn unregister(&self, id: u64) {
-        let mut guard = match self.addrs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.retain(|(entry_id, _)| *entry_id != id);
-        drop(guard);
-        self.changed.notify_all();
-    }
-
-    /// Retains registered addresses until each accept loop exits and unregisters itself,
-    /// retrying self-connect wakeups within `total_budget` so transient failures cannot hang shutdown.
-    fn signal_all_with(
-        &self,
-        total_budget: Duration,
-        mut connect: impl FnMut(SocketAddr, Duration) -> io::Result<()>,
-    ) -> bool {
-        let deadline = Instant::now() + total_budget;
-        loop {
-            let snapshot: Vec<SocketAddr> = {
-                let guard = match self.addrs.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if guard.is_empty() {
-                    return true;
-                }
-                guard.iter().map(|(_, addr)| *addr).collect()
-            };
-
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return false;
-            }
-            let connect_cap = rem.min(Duration::from_millis(100));
-            for addr in snapshot {
-                let _ = connect(addr, connect_cap);
-            }
-
-            let wait_for = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(15));
-            let guard = match self.addrs.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if guard.is_empty() {
-                return true;
-            }
-            if wait_for.is_zero() {
-                return false;
-            }
-            let _ = self.changed.wait_timeout(guard, wait_for);
-        }
-    }
-}
-
 #[cfg(not(unix))]
-struct WakeupAddrGuard {
-    shared: Arc<DaemonShared>,
-    id: Option<u64>,
-}
-
-#[cfg(not(unix))]
-impl WakeupAddrGuard {
-    fn register(shared: Arc<DaemonShared>, bound: SocketAddr) -> Self {
-        let id = shared.wakeup.register(&shared.shutdown, bound);
-        Self { shared, id }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for WakeupAddrGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.shared.wakeup.unregister(id);
-        }
-    }
-}
+const NONBLOCKING_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[cfg(any(test, not(unix)))]
-const fn can_use_loopback_wakeup(bound: SocketAddr) -> bool {
-    bound.ip().is_loopback() || bound.ip().is_unspecified()
-}
-
-#[cfg(any(test, not(unix)))]
-const fn wakeup_addr_for(bound: SocketAddr) -> SocketAddr {
-    match bound {
-        SocketAddr::V4(v4) if v4.ip().is_unspecified() => SocketAddr::V4(
-            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, v4.port()),
-        ),
-        SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(
-            std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, v6.port(), 0, 0),
-        ),
-        other => other,
+fn wait_nonblocking_accept_backoff(shared: &DaemonShared, wait_for: Duration) {
+    let guard = match shared.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if !shared.shutdown.load(Ordering::Acquire) {
+        let _ = shared.changed.wait_timeout(guard, wait_for);
     }
 }
 
@@ -753,7 +608,6 @@ const fn wakeup_addr_for(bound: SocketAddr) -> SocketAddr {
 fn run_tcp_accept_loop<OnConn>(
     listener: &TcpListener,
     shared: &Arc<DaemonShared>,
-    use_blocking_wakeup: bool,
     mut on_conn: OnConn,
 ) where
     OnConn: FnMut((TcpStream, SocketAddr)),
@@ -766,16 +620,8 @@ fn run_tcp_accept_loop<OnConn>(
                 }
                 on_conn(conn);
             }
-            Err(err) if !use_blocking_wakeup && err.kind() == ErrorKind::WouldBlock => {
-                let guard = match shared.state.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if !shared.shutdown.load(Ordering::Acquire) {
-                    let _ = shared
-                        .changed
-                        .wait_timeout(guard, Duration::from_millis(50));
-                }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                wait_nonblocking_accept_backoff(shared, NONBLOCKING_ACCEPT_POLL_INTERVAL);
             }
             Err(err)
                 if matches!(
@@ -789,17 +635,13 @@ fn run_tcp_accept_loop<OnConn>(
     }
 }
 
-fn accept_tcp_loop(
-    listener: &TcpListener,
-    shared: &Arc<DaemonShared>,
-    #[cfg(not(unix))] use_blocking_wakeup: bool,
-) {
+fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
     #[cfg(unix)]
     run_accept_loop(listener, shared, TcpListener::accept, |(stream, _peer)| {
         spawn_tcp_client(stream, Arc::clone(shared));
     });
     #[cfg(not(unix))]
-    run_tcp_accept_loop(listener, shared, use_blocking_wakeup, |(stream, _peer)| {
+    run_tcp_accept_loop(listener, shared, |(stream, _peer)| {
         spawn_tcp_client(stream, Arc::clone(shared));
     });
 }
@@ -814,7 +656,7 @@ fn accept_admin_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>, sec
     #[cfg(unix)]
     run_accept_loop(listener, shared, TcpListener::accept, handle_conn);
     #[cfg(not(unix))]
-    run_tcp_accept_loop(listener, shared, true, handle_conn);
+    run_tcp_accept_loop(listener, shared, handle_conn);
 }
 
 fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secret: [u8; 32]) {
@@ -924,6 +766,7 @@ fn request_shutdown(shared: &Arc<DaemonShared>) {
     shared.shutdown.store(true, Ordering::Release);
     drop(guard);
     shared.changed.notify_all();
+    #[cfg(unix)]
     signal_accept_shutdown(shared);
 }
 
@@ -937,15 +780,6 @@ fn signal_accept_shutdown(shared: &DaemonShared) {
         let _ = tx.write_all(&[1_u8]);
         // Dropping `tx` closes the write end so every poll(2) accept loop wakes immediately.
     }
-}
-
-#[cfg(not(unix))]
-fn signal_accept_shutdown(shared: &DaemonShared) {
-    let _ = shared
-        .wakeup
-        .signal_all_with(Duration::from_millis(1500), |addr, timeout| {
-            TcpStream::connect_timeout(&addr, timeout).map(|_| ())
-        });
 }
 
 fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
@@ -1796,64 +1630,43 @@ mod tests {
     }
 
     #[test]
-    fn wakeup_registry_retains_addresses_retries_transient_errors_and_bounds_unreachable() {
-        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    fn nonblocking_accept_backoff_wakes_immediately_on_shutdown() {
+        use baro_core::sim::SimCollector;
 
-        let unspec_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 47621));
-        assert!(can_use_loopback_wakeup(unspec_v4));
-        assert_eq!(
-            wakeup_addr_for(unspec_v4),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 47621))
-        );
-        let unspec_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 47621, 0, 0));
-        assert!(can_use_loopback_wakeup(unspec_v6));
-        assert_eq!(
-            wakeup_addr_for(unspec_v6),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 47621, 0, 0))
-        );
-        let lan_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 47621));
-        assert!(!can_use_loopback_wakeup(lan_v4));
-        assert_eq!(wakeup_addr_for(lan_v4), lan_v4);
-
-        // 1. Transient connect failures retain the registered address and succeed on retry.
-        let reg = Arc::new(WakeupRegistry::new());
-        let shutdown = AtomicBool::new(false);
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55_123));
-        let id = reg.register(&shutdown, addr).expect("registered");
-        let reg_drop = Arc::clone(&reg);
-        let mut attempts = 0_u32;
-        let drained = reg.signal_all_with(Duration::from_millis(500), |seen, _cap| {
-            assert_eq!(seen, addr);
-            attempts += 1;
-            if attempts < 3 {
-                return Err(io::Error::new(ErrorKind::WouldBlock, "transient failure"));
-            }
-            reg_drop.unregister(id);
-            Ok(())
+        let mut sim = SimCollector::new(7);
+        let preseed = sim.preseed_history(1);
+        let srv = DaemonServer::spawn(
+            SimCollector::new(7),
+            DaemonConfig {
+                tick_ms: 500,
+                preseed,
+                ..DaemonConfig::default()
+            },
+        )
+        .expect("spawn server");
+        let shared = Arc::clone(&srv.shared);
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = Arc::clone(&entered);
+        let waiter = thread::spawn(move || {
+            entered_w.store(true, Ordering::Release);
+            let t0 = Instant::now();
+            wait_nonblocking_accept_backoff(&shared, Duration::from_secs(5));
+            t0.elapsed()
         });
-        assert!(drained, "retry loop must succeed once listener unregisters");
-        assert_eq!(attempts, 3);
+        while !entered.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(15));
+        srv.shutdown();
+        let elapsed = waiter.join().expect("waiter joined");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown must wake nonblocking accept condvar immediately: {elapsed:?}"
+        );
 
-        // 2. Unreachable listener terminates cleanly at total_budget without draining prematurely.
-        let reg2 = WakeupRegistry::new();
-        let id2 = reg2.register(&shutdown, addr).expect("registered 2");
-        let t0 = Instant::now();
-        let mut fail_attempts = 0_u32;
-        let drained2 = reg2.signal_all_with(Duration::from_millis(80), |_, _| {
-            fail_attempts += 1;
-            Err(io::Error::new(ErrorKind::ConnectionRefused, "blocked"))
-        });
-        assert!(!drained2);
-        assert!(fail_attempts >= 2);
-        assert!(t0.elapsed() < Duration::from_millis(400));
-        // Address remains retained for any subsequent shutdown signal until accept exits.
-        let still_present = reg2.addrs.lock().expect("lock").len();
-        assert_eq!(still_present, 1);
-        reg2.unregister(id2);
-        assert!(reg2.signal_all_with(Duration::from_millis(50), |_, _| Ok(())));
-
-        // 3. Registration after shutdown returns None immediately.
-        shutdown.store(true, Ordering::Release);
-        assert!(reg2.register(&shutdown, addr).is_none());
+        // Once shutdown is already set, backoff returns immediately without waiting.
+        let t_after = Instant::now();
+        wait_nonblocking_accept_backoff(&srv.shared, Duration::from_secs(5));
+        assert!(t_after.elapsed() < Duration::from_millis(100));
     }
 }

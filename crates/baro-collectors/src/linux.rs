@@ -111,6 +111,51 @@ impl DrmVramGrowthTracker {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ProcDeniedFlags(u8);
+
+impl ProcDeniedFlags {
+    const IO: u8 = 1 << 0;
+    const FD: u8 = 1 << 1;
+    const CWD: u8 = 1 << 2;
+
+    const fn is_io(self) -> bool {
+        (self.0 & Self::IO) != 0
+    }
+
+    const fn is_fd(self) -> bool {
+        (self.0 & Self::FD) != 0
+    }
+
+    const fn is_cwd(self) -> bool {
+        (self.0 & Self::CWD) != 0
+    }
+
+    const fn set_io(&mut self, denied: bool) {
+        if denied {
+            self.0 |= Self::IO;
+        } else {
+            self.0 &= !Self::IO;
+        }
+    }
+
+    const fn set_fd(&mut self, denied: bool) {
+        if denied {
+            self.0 |= Self::FD;
+        } else {
+            self.0 &= !Self::FD;
+        }
+    }
+
+    const fn set_cwd(&mut self, denied: bool) {
+        if denied {
+            self.0 |= Self::CWD;
+        } else {
+            self.0 &= !Self::CWD;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedProcMeta {
     name: Arc<str>,
@@ -118,14 +163,13 @@ struct CachedProcMeta {
     session_tag: Option<Arc<str>>,
     cwd: Option<Arc<str>>,
     dri_fds: Vec<OsString>,
-    io_denied: bool,
-    fd_denied: bool,
-    cwd_denied: bool,
+    denied: ProcDeniedFlags,
     last_io_bps: u64,
     first_seen_tick: u64,
     last_refresh_tick: u64,
     last_fd_scan_tick: u64,
     last_vram_growth_epoch: u64,
+    pending_vram_growth: bool,
 }
 
 struct ScratchBuffers {
@@ -481,16 +525,14 @@ struct GpuCollectResult {
 
 impl LinuxCollector {
     fn collect_gpus(&mut self) -> GpuCollectResult {
-        let was_dev_dri = self.has_dev_dri;
-        let can_have_dri = refresh_dev_dri_availability(
+        let can_have_dri = refresh_drm_discovery(
             &mut self.has_dev_dri,
+            &mut self.drm_cards,
             &mut self.last_dev_dri_check_tick,
             self.tick_counter,
             || Path::new("/dev/dri").exists(),
+            discover_drm_cards,
         );
-        if !was_dev_dri && can_have_dri && self.drm_cards.is_empty() {
-            self.drm_cards = discover_drm_cards();
-        }
 
         let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
         let (drm_vram_used, drm_vram_growth_epoch) = if self.drm_cards.is_empty() {
@@ -520,18 +562,28 @@ impl LinuxCollector {
     }
 }
 
-fn refresh_dev_dri_availability(
+fn refresh_drm_discovery<T>(
     has_dev_dri: &mut bool,
+    drm_cards: &mut Vec<T>,
     last_check_tick: &mut u64,
     tick_counter: u64,
-    probe: impl FnOnce() -> bool,
+    probe_dev_dri: impl FnOnce() -> bool,
+    discover_cards: impl FnOnce() -> Vec<T>,
 ) -> bool {
-    if *has_dev_dri {
+    if *has_dev_dri && !drm_cards.is_empty() {
         return true;
     }
     if tick_counter.saturating_sub(*last_check_tick) >= DEV_DRI_RECHECK_TICKS {
         *last_check_tick = tick_counter;
-        *has_dev_dri = probe();
+        if !*has_dev_dri {
+            *has_dev_dri = probe_dev_dri();
+        }
+        if drm_cards.is_empty() {
+            *drm_cards = discover_cards();
+            if !drm_cards.is_empty() {
+                *has_dev_dri = true;
+            }
+        }
     }
     *has_dev_dri
 }
@@ -1297,10 +1349,10 @@ fn collect_single_process(
     );
 
     let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
-    if stale_fds && ctx.can_have_dri && !meta.fd_denied {
+    if stale_fds && ctx.can_have_dri && !meta.denied.is_fd() {
         let (rescanned, denied) = scan_dri_fds(proc_dir, ctx.scratch);
         meta.dri_fds = rescanned;
-        meta.fd_denied = denied;
+        meta.denied.set_fd(denied);
         meta.last_fd_scan_tick = ctx.tick_counter;
         let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
         vram = refreshed_vram;
@@ -1338,7 +1390,7 @@ fn sample_proc_io(
     is_active_or_new: bool,
     stat_state: char,
 ) -> u64 {
-    if meta.io_denied {
+    if meta.denied.is_io() {
         return 0;
     }
     let staggered = (io.tick_counter.saturating_add(u64::from(key.0))) % IDLE_IO_STAGGER_TICKS == 0;
@@ -1352,7 +1404,7 @@ fn sample_proc_io(
         }
         Err(perm_denied) => {
             if perm_denied {
-                meta.io_denied = true;
+                meta.denied.set_io(true);
             }
             meta.last_io_bps = 0;
             0
@@ -1414,7 +1466,7 @@ fn decide_dri_fd_rescan(
     }
     let fd_age = refresh.tick_counter.saturating_sub(entry.last_fd_scan_tick);
     let phase = refresh.tick_counter.saturating_add(u64::from(pid_raw));
-    if entry.fd_denied {
+    if entry.denied.is_fd() {
         return if fd_age >= DENIED_RETRY_TICKS && phase % DENIED_RETRY_TICKS == 0 {
             DriScanDecision::Scan
         } else {
@@ -1425,11 +1477,12 @@ fn decide_dri_fd_rescan(
     let early_startup_scan = entry.dri_fds.is_empty()
         && refresh.is_active_or_new
         && ((proc_age == 1 && fd_age >= 1) || (proc_age == 3 && fd_age >= 2));
-    let pending_vram_epoch = refresh
-        .drm_vram_growth_epoch
-        .is_some_and(|epoch| entry.last_vram_growth_epoch < epoch)
-        && refresh.is_active_or_new
-        && entry.dri_fds.is_empty();
+    let pending_vram_epoch = entry.dri_fds.is_empty()
+        && (entry.pending_vram_growth
+            || (refresh
+                .drm_vram_growth_epoch
+                .is_some_and(|epoch| entry.last_vram_growth_epoch < epoch)
+                && refresh.is_active_or_new));
     let vram_growth_scan = pending_vram_epoch && fd_age >= 5;
     let fast_gpu_scan =
         entry.dri_fds.is_empty() && refresh.is_active_or_new && fd_age >= 15 && phase % 30 == 0;
@@ -1446,7 +1499,7 @@ fn decide_dri_fd_rescan(
 fn should_refresh_cwd(entry: &CachedProcMeta, pid_raw: u32, refresh: MetaRefreshCtx) -> bool {
     let cwd_age = refresh.tick_counter.saturating_sub(entry.last_refresh_tick);
     let phase = refresh.tick_counter.saturating_add(u64::from(pid_raw));
-    if entry.cwd_denied {
+    if entry.denied.is_cwd() {
         return cwd_age >= DENIED_RETRY_TICKS && phase % DENIED_RETRY_TICKS == 0;
     }
     if refresh.is_active_or_new {
@@ -1484,24 +1537,34 @@ fn get_or_refresh_meta<'a>(
                 DriScanDecision::Scan => {
                     let (dri_fds, fd_denied) = scan_dri_fds(proc_dir, scratch);
                     entry.dri_fds = dri_fds;
-                    entry.fd_denied = fd_denied;
+                    entry.denied.set_fd(fd_denied);
                     entry.last_fd_scan_tick = refresh.tick_counter;
+                    entry.pending_vram_growth = false;
                     if let Some(epoch) = refresh.drm_vram_growth_epoch {
                         entry.last_vram_growth_epoch = epoch;
                     }
                 }
-                DriScanDecision::DeferVramGrowth => deferred = true,
-                DriScanDecision::Skip => {}
+                DriScanDecision::DeferVramGrowth => {
+                    entry.pending_vram_growth = true;
+                    deferred = true;
+                }
+                DriScanDecision::Skip => {
+                    if !entry.dri_fds.is_empty() {
+                        entry.pending_vram_growth = false;
+                    }
+                }
             }
             if should_refresh_cwd(entry, key.0, refresh) {
                 proc_dir.push("cwd");
                 match fs::read_link(&*proc_dir) {
                     Ok(path) => {
                         entry.cwd = Some(Arc::from(path.to_string_lossy().as_ref()));
-                        entry.cwd_denied = false;
+                        entry.denied.set_cwd(false);
                     }
                     Err(err) => {
-                        entry.cwd_denied = err.kind() == std::io::ErrorKind::PermissionDenied;
+                        entry
+                            .denied
+                            .set_cwd(err.kind() == std::io::ErrorKind::PermissionDenied);
                         entry.cwd = None;
                     }
                 }
@@ -1575,20 +1638,22 @@ fn read_fresh_proc_meta(
         (Vec::new(), false)
     };
 
+    let mut denied = ProcDeniedFlags::default();
+    denied.set_fd(fd_denied);
+    denied.set_cwd(cwd_denied);
     CachedProcMeta {
         name,
         cmdline,
         session_tag,
         cwd,
         dri_fds,
-        io_denied: false,
-        fd_denied,
-        cwd_denied,
+        denied,
         last_io_bps: 0,
         first_seen_tick: tick_counter,
         last_refresh_tick: tick_counter,
         last_fd_scan_tick: tick_counter,
         last_vram_growth_epoch: vram_growth_epoch,
+        pending_vram_growth: false,
     }
 }
 
@@ -1903,14 +1968,13 @@ mod tests {
             session_tag: None,
             cwd: None,
             dri_fds: Vec::new(),
-            io_denied: false,
-            fd_denied: false,
-            cwd_denied: false,
+            denied: ProcDeniedFlags::default(),
             last_io_bps: 0,
             first_seen_tick: 1,
             last_refresh_tick: 1,
             last_fd_scan_tick: 1,
             last_vram_growth_epoch: 0,
+            pending_vram_growth: false,
         };
         let mut proc_dir = base.clone();
 
@@ -2136,14 +2200,13 @@ mod tests {
                 session_tag: None,
                 cwd: None,
                 dri_fds: Vec::new(),
-                io_denied: false,
-                fd_denied: false,
-                cwd_denied: false,
+                denied: ProcDeniedFlags::default(),
                 last_io_bps: 0,
                 first_seen_tick: 1,
                 last_refresh_tick: 90,
                 last_fd_scan_tick: 90,
                 last_vram_growth_epoch: 0,
+                pending_vram_growth: false,
             },
         );
         let (m3, def3) = get_or_refresh_meta(
@@ -2224,17 +2287,21 @@ mod tests {
             ),
             DriScanDecision::DeferVramGrowth
         );
-        // Deferred tick MUST keep epoch 1 pending without consuming baseline or starting cooldown.
         tracker.finish_tick(110 * mib, 4, true);
-        assert_eq!(tracker.begin_tick(110 * mib, 8), Some(1));
+        assert!(tracker.pending_rescan);
+        assert_eq!(tracker.baseline, Some(100 * mib));
+        assert_eq!(tracker.last_scan_tick, None);
+
+        // Next tick (tick 8, fd_age = 5 >= 5): same epoch retries, scans, and commits baseline.
+        assert_eq!(tracker.begin_tick(110 * mib, 8), epoch1);
         assert_eq!(
             decide_dri_fd_rescan(
                 &young_proc,
                 5,
                 MetaRefreshCtx {
-                    tick_counter: 8, // fd_age = 5 >= 5
+                    tick_counter: 8,
                     is_active_or_new: true,
-                    drm_vram_growth_epoch: Some(1),
+                    drm_vram_growth_epoch: epoch1,
                     can_have_dri: true,
                 }
             ),
@@ -2256,6 +2323,81 @@ mod tests {
         assert_eq!(tracker.begin_tick(84 * mib, 28), Some(3));
     }
 
+    #[test]
+    fn drm_vram_growth_deferred_active_proc_rescans_after_becoming_idle() {
+        let guard = make_unique_temp_dir("baro_vram_defer_idle");
+        let base = &guard.0;
+        fs::create_dir_all(base.join("fd")).expect("mkdir fd");
+        fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
+        symlink("/dev/dri/renderD128", base.join("fd/4")).expect("symlink renderD128");
+        fs::write(
+            base.join("fdinfo/4"),
+            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:28:00.0\ndrm-client-id:\t99\ndrm-resident-vram:\t64 MiB\n",
+        )
+        .expect("write fdinfo 4");
+        let mut proc_dir = base.clone();
+        let mut scratch = ScratchBuffers::new();
+        let mut cache = HashMap::new();
+        let proc_key = (77_u32, 1000_u64);
+        let mut seeded = sample_meta(1);
+        seeded.last_fd_scan_tick = 3;
+        let _ = cache.insert(proc_key, seeded);
+
+        // Tick 4 (active, fd_age = 1 < 5): deferred and marks pending_vram_growth = true.
+        let (e1, def1) = get_or_refresh_meta(
+            &mut cache,
+            proc_key,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 4,
+                is_active_or_new: true,
+                drm_vram_growth_epoch: Some(1),
+                can_have_dri: true,
+            },
+            &mut scratch,
+        );
+        assert!(def1);
+        assert!(e1.pending_vram_growth);
+        assert_eq!(e1.dri_fds, Vec::<OsString>::new());
+
+        // Tick 6 (now IDLE, fd_age = 3 < 5): stays deferred while pending_vram_growth holds.
+        let (e2, def2) = get_or_refresh_meta(
+            &mut cache,
+            proc_key,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 6,
+                is_active_or_new: false,
+                drm_vram_growth_epoch: Some(1),
+                can_have_dri: true,
+            },
+            &mut scratch,
+        );
+        assert!(def2);
+        assert!(e2.pending_vram_growth);
+
+        // Tick 8 (still IDLE, fd_age = 5 >= 5): rescans, discovers fd 4, and clears pending flag.
+        let (e3, def3) = get_or_refresh_meta(
+            &mut cache,
+            proc_key,
+            &mut proc_dir,
+            None,
+            MetaRefreshCtx {
+                tick_counter: 8,
+                is_active_or_new: false,
+                drm_vram_growth_epoch: Some(1),
+                can_have_dri: true,
+            },
+            &mut scratch,
+        );
+        assert!(!def3);
+        assert!(!e3.pending_vram_growth);
+        assert_eq!(e3.last_vram_growth_epoch, 1);
+        assert_eq!(e3.dri_fds, vec![OsString::from("4")]);
+    }
+
     fn sample_meta(first_seen_tick: u64) -> CachedProcMeta {
         CachedProcMeta {
             name: Arc::from("worker"),
@@ -2263,14 +2405,13 @@ mod tests {
             session_tag: None,
             cwd: None,
             dri_fds: Vec::new(),
-            io_denied: false,
-            fd_denied: false,
-            cwd_denied: false,
+            denied: ProcDeniedFlags::default(),
             last_io_bps: 0,
             first_seen_tick,
             last_refresh_tick: first_seen_tick,
             last_fd_scan_tick: first_seen_tick,
             last_vram_growth_epoch: 0,
+            pending_vram_growth: false,
         }
     }
 
@@ -2311,7 +2452,7 @@ mod tests {
         );
 
         // fd_denied skips before 60-tick staggered retry, then retries at (tick + 5) % 60 == 0.
-        entry.fd_denied = true;
+        entry.denied.set_fd(true);
         assert_eq!(
             decide_dri_fd_rescan(&entry, 5, ctx(55, true, Some(1), true)),
             DriScanDecision::Skip
@@ -2320,7 +2461,7 @@ mod tests {
             decide_dri_fd_rescan(&entry, 5, ctx(115, true, Some(1), true)),
             DriScanDecision::Scan
         );
-        entry.fd_denied = false;
+        entry.denied.set_fd(false);
 
         // Active fast_gpu_scan uses 30-tick cadence; slow_fd_scan uses 120-tick cadence.
         assert_eq!(
@@ -2358,65 +2499,106 @@ mod tests {
         assert!(should_refresh_cwd(&entry, 5, ctx(55, false)));
 
         // cwd_denied skips before 60-tick staggered retry, then retries cleanly to allow recovery.
-        entry.cwd_denied = true;
+        entry.denied.set_cwd(true);
         assert!(!should_refresh_cwd(&entry, 5, ctx(55, true)));
         assert!(should_refresh_cwd(&entry, 5, ctx(115, false)));
     }
 
     #[test]
-    fn dev_dri_availability_rechecks_periodically_for_hotplugged_gpus() {
+    fn drm_discovery_rechecks_periodically_for_hotplugged_dev_dri_and_late_sysfs_cards() {
         let mut has_dri = false;
+        let mut cards: Vec<u32> = Vec::new();
         let mut last_check = 0;
-        let mut probes = 0_u32;
+        let mut dri_probes = 0_u32;
+        let mut card_probes = 0_u32;
 
-        // Before DEV_DRI_RECHECK_TICKS (30), probe is not invoked.
-        assert!(!refresh_dev_dri_availability(
+        // Before DEV_DRI_RECHECK_TICKS (30), neither probe runs.
+        assert!(!refresh_drm_discovery(
             &mut has_dri,
+            &mut cards,
             &mut last_check,
             29,
             || {
-                probes += 1;
+                dri_probes += 1;
                 true
-            }
+            },
+            || {
+                card_probes += 1;
+                vec![0]
+            },
         ));
-        assert_eq!(probes, 0);
+        assert_eq!((dri_probes, card_probes), (0, 0));
 
-        // At tick 30, probe runs and sees no /dev/dri yet.
-        assert!(!refresh_dev_dri_availability(
+        // Tick 30: /dev/dri appears, but sysfs DRM cards are not ready yet.
+        assert!(refresh_drm_discovery(
             &mut has_dri,
+            &mut cards,
             &mut last_check,
             30,
             || {
-                probes += 1;
-                false
-            }
+                dri_probes += 1;
+                true
+            },
+            || {
+                card_probes += 1;
+                Vec::new()
+            },
         ));
-        assert_eq!(probes, 1);
-        assert_eq!(last_check, 30);
+        assert_eq!((dri_probes, card_probes), (1, 1));
+        assert!(has_dri);
+        assert_eq!(cards, Vec::<u32>::new());
 
-        // At tick 60, GPU driver loads and /dev/dri appears.
-        assert!(refresh_dev_dri_availability(
+        // Tick 59: still inside 30-tick interval; no recheck yet.
+        assert!(refresh_drm_discovery(
             &mut has_dri,
+            &mut cards,
+            &mut last_check,
+            59,
+            || {
+                dri_probes += 1;
+                true
+            },
+            || {
+                card_probes += 1;
+                vec![0]
+            },
+        ));
+        assert_eq!((dri_probes, card_probes), (1, 1));
+
+        // Tick 60: has_dev_dri is already true, yet empty cards still retries discover_cards().
+        assert!(refresh_drm_discovery(
+            &mut has_dri,
+            &mut cards,
             &mut last_check,
             60,
             || {
-                probes += 1;
+                dri_probes += 1;
                 true
-            }
+            },
+            || {
+                card_probes += 1;
+                vec![0]
+            },
         ));
-        assert_eq!(probes, 2);
+        assert_eq!((dri_probes, card_probes), (1, 2));
+        assert_eq!(cards, vec![0]);
 
-        // Once available, subsequent ticks return true without probing again.
-        assert!(refresh_dev_dri_availability(
+        // Tick 90: both has_dev_dri and cards are populated -> zero further probes.
+        assert!(refresh_drm_discovery(
             &mut has_dri,
+            &mut cards,
             &mut last_check,
             90,
             || {
-                probes += 1;
+                dri_probes += 1;
                 false
-            }
+            },
+            || {
+                card_probes += 1;
+                Vec::new()
+            },
         ));
-        assert_eq!(probes, 2);
+        assert_eq!((dri_probes, card_probes), (1, 2));
     }
 
     #[test]
