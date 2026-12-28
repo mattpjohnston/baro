@@ -39,6 +39,9 @@ pub const ALWAYS_EXCLUDED: &[&str] = &[
     "Telemetry and recorded history",
 ];
 
+/// [`ALWAYS_EXCLUDED`] as one short phrase for narrow layouts.
+pub const ALWAYS_EXCLUDED_SHORT: &str = "daemon settings, pairing keys and pair:// trust, access grants, tokens, unix:// sockets and telemetry";
+
 /// One allowlisted category of portable settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -912,6 +915,23 @@ pub struct ExportSelection {
     pub hosts: Option<BTreeSet<String>>,
 }
 
+/// Turns per-host checkbox choices into a host filter: `None` when every host is chosen.
+#[must_use]
+pub fn host_filter<'a>(
+    choices: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Option<BTreeSet<String>> {
+    let mut all = true;
+    let mut chosen = BTreeSet::new();
+    for (label, on) in choices {
+        if on {
+            chosen.insert(label.to_owned());
+        } else {
+            all = false;
+        }
+    }
+    (!all).then_some(chosen)
+}
+
 impl Default for ExportSelection {
     fn default() -> Self {
         Self {
@@ -1142,6 +1162,28 @@ pub struct DiffCounts {
 }
 
 impl DiffCounts {
+    /// Short summary naming only nonzero counts, such as `1 added · 2 conflicts`.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let parts: Vec<String> = [
+            (self.added, "added", "added"),
+            (self.updated, "updated", "updated"),
+            (self.unchanged, "unchanged", "unchanged"),
+            (self.conflicts, "conflict", "conflicts"),
+        ]
+        .into_iter()
+        .filter(|(n, _, _)| *n > 0)
+        .map(|(n, one, many)| plural(n, one, many))
+        .collect();
+        if parts.is_empty() {
+            String::from("nothing to compare")
+        } else {
+            parts.join(" · ")
+        }
+    }
+
     fn record(&mut self, status: EntryStatus) {
         match status {
             EntryStatus::Added => self.added += 1,
@@ -1244,6 +1286,19 @@ impl RestorePlan {
     #[must_use]
     pub const fn has_writes(&self) -> bool {
         self.preferences.is_some() || self.lenses.is_some() || self.hosts.is_some()
+    }
+
+    /// Settings files this plan would replace, in write order.
+    #[must_use]
+    pub fn target_files(&self) -> Vec<&'static str> {
+        [
+            (self.preferences.is_some(), "preferences.json"),
+            (self.lenses.is_some(), "lenses.json"),
+            (self.hosts.is_some(), "hosts.json"),
+        ]
+        .into_iter()
+        .filter_map(|(writes, name)| writes.then_some(name))
+        .collect()
     }
 }
 

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use baro_core::backup::{
-    BackupError, BackupMeta, CurrentSettings, MAX_BACKUP_BYTES, PortableBackupDiff, RestorePlan,
-    SettingsBackup,
+    BackupError, BackupMeta, ConflictPolicy, CurrentSettings, ExportReport, ExportSelection,
+    MAX_BACKUP_BYTES, PortableBackupDiff, RestorePlan, RestoreSelection, SettingsBackup,
+    build_backup, plan_restore,
 };
 
 use crate::client::{
@@ -56,6 +57,103 @@ pub fn load_current(paths: &SettingsPaths) -> io::Result<CurrentSettings> {
         lenses: load_lenses_from(&paths.lenses)?,
         hosts: load_host_registry(&paths.hosts)?,
     })
+}
+
+/// Suggested backup location shown by the interactive clients (`~/baro-settings-backup.json`).
+#[must_use]
+pub fn default_backup_path() -> PathBuf {
+    const NAME: &str = "baro-settings-backup.json";
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map_or_else(
+            || PathBuf::from(NAME),
+            |home| PathBuf::from(home).join(NAME),
+        )
+}
+
+/// Interprets a typed path, expanding a leading `~/` to the home directory.
+#[must_use]
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Why an export did not produce a file.
+#[derive(Debug)]
+pub enum ExportError {
+    /// The file exists; ask before replacing it.
+    Exists(PathBuf),
+    /// Local settings could not be read or the file could not be written.
+    Io(io::Error),
+    /// The selection was invalid.
+    Invalid(BackupError),
+}
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exists(path) => write!(f, "{}: file exists", path.display()),
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Invalid(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+/// Reads local settings, builds an allowlisted backup and writes it privately to `file`.
+///
+/// # Errors
+/// Returns [`ExportError::Exists`] when `file` exists and `replace` is false, otherwise the read,
+/// selection or write failure. A failed export never alters an existing file.
+pub fn export_to_file(
+    paths: &SettingsPaths,
+    selection: &ExportSelection,
+    file: &Path,
+    replace: bool,
+) -> Result<ExportReport, ExportError> {
+    let current = load_current(paths).map_err(ExportError::Io)?;
+    let (backup, report) =
+        build_backup(&current, selection, export_meta()).map_err(ExportError::Invalid)?;
+    write_backup_file(file, &backup, replace).map_err(|err| {
+        if err.kind() == ErrorKind::AlreadyExists {
+            ExportError::Exists(file.to_path_buf())
+        } else {
+            ExportError::Io(err)
+        }
+    })?;
+    Ok(report)
+}
+
+/// A restore preview together with the settings snapshot it was computed against, which
+/// [`restore`] rechecks before writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePreview {
+    pub current: CurrentSettings,
+    pub plan: RestorePlan,
+}
+
+/// Previews restoring `backup` into the local settings without writing anything.
+///
+/// # Errors
+/// Returns [`BackupFileError::Io`] when local settings cannot be read and
+/// [`BackupFileError::Invalid`] when the selection does not match the backup.
+pub fn preview_backup(
+    paths: &SettingsPaths,
+    backup: &SettingsBackup,
+    selection: &RestoreSelection,
+    policy: ConflictPolicy,
+) -> Result<RestorePreview, BackupFileError> {
+    let current = load_current(paths).map_err(BackupFileError::Io)?;
+    let plan =
+        plan_restore(backup, &current, selection, policy).map_err(BackupFileError::Invalid)?;
+    Ok(RestorePreview { current, plan })
 }
 
 /// Metadata stamped into a new export.
@@ -741,6 +839,13 @@ mod tests {
         ));
         assert_eq!(snapshot(&dir), before);
 
+        // A customized local value conflicts, so the default `fail` policy blocks.
+        fs::write(
+            dir.join("preferences.json"),
+            "{\n  \"motion\": \"off\"\n}\n",
+        )
+        .unwrap();
+        let before = snapshot(&dir);
         let (backup, _) = build_backup(
             &source_settings(),
             &ExportSelection::default(),
