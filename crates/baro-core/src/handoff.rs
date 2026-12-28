@@ -336,58 +336,25 @@ impl HandoffRequest {
         out
     }
 
-    /// Resolves `from`/`to`/`window` query parameters against retained history timestamps.
+    /// Resolves `from`/`to`/`window` query parameters into exact vs relative time targets.
     #[must_use]
-    pub fn resolve_time_target(
-        &self,
-        earliest_ts_ms: Option<u64>,
-        latest_ts_ms: Option<u64>,
-    ) -> ResolvedTimeTarget {
+    pub const fn resolve_time_target(&self) -> ResolvedTimeTarget {
         match (self.from_ms, self.to_ms, self.window_secs) {
-            (Some(from), Some(to), None) => ResolvedTimeTarget::Pair {
+            (Some(from), Some(to), None) => ResolvedTimeTarget::ExactPair {
                 baseline_ms: from,
                 target_ms: to,
             },
-            (Some(from), None, Some(win)) => {
-                let target_ms = from.saturating_add(win.saturating_mul(1_000));
-                if target_ms > from {
-                    ResolvedTimeTarget::Pair {
-                        baseline_ms: from,
-                        target_ms,
-                    }
-                } else {
-                    ResolvedTimeTarget::Single { target_ms: from }
-                }
-            }
-            (None, Some(to), Some(win)) => {
-                let baseline_ms = to.saturating_sub(win.saturating_mul(1_000));
-                if baseline_ms < to {
-                    ResolvedTimeTarget::Pair {
-                        baseline_ms,
-                        target_ms: to,
-                    }
-                } else {
-                    ResolvedTimeTarget::Single { target_ms: to }
-                }
-            }
-            (None, None, Some(win)) => match latest_ts_ms {
-                Some(latest) => {
-                    let raw_start = latest.saturating_sub(win.saturating_mul(1_000));
-                    let baseline_ms =
-                        earliest_ts_ms.map_or(raw_start, |first| raw_start.max(first));
-                    if baseline_ms < latest {
-                        ResolvedTimeTarget::Pair {
-                            baseline_ms,
-                            target_ms: latest,
-                        }
-                    } else {
-                        ResolvedTimeTarget::Single { target_ms: latest }
-                    }
-                }
-                None => ResolvedTimeTarget::Live,
+            (Some(from), None, Some(win)) => ResolvedTimeTarget::ExactFromWindow {
+                baseline_ms: from,
+                window_secs: win,
             },
-            (Some(from), None, None) => ResolvedTimeTarget::Single { target_ms: from },
-            (None, Some(to), None) => ResolvedTimeTarget::Single { target_ms: to },
+            (None, Some(to), Some(win)) => ResolvedTimeTarget::ExactToWindow {
+                target_ms: to,
+                window_secs: win,
+            },
+            (None, None, Some(win)) => ResolvedTimeTarget::RelativeWindow { window_secs: win },
+            (Some(from), None, None) => ResolvedTimeTarget::ExactSingle { target_ms: from },
+            (None, Some(to), None) => ResolvedTimeTarget::ExactSingle { target_ms: to },
             (None, None, None) | (Some(_), Some(_), Some(_)) => ResolvedTimeTarget::Live,
         }
     }
@@ -397,8 +364,11 @@ impl HandoffRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedTimeTarget {
     Live,
-    Single { target_ms: u64 },
-    Pair { baseline_ms: u64, target_ms: u64 },
+    ExactSingle { target_ms: u64 },
+    ExactPair { baseline_ms: u64, target_ms: u64 },
+    ExactFromWindow { baseline_ms: u64, window_secs: u64 },
+    ExactToWindow { target_ms: u64, window_secs: u64 },
+    RelativeWindow { window_secs: u64 },
 }
 
 /// Concrete frame indices resolved inside a [`HistoryStore`] for a [`ResolvedTimeTarget`].
@@ -406,6 +376,9 @@ pub enum ResolvedTimeTarget {
 pub enum HistoryCursorTarget {
     Live,
     EmptyHistory,
+    Unavailable {
+        missing_timestamp_ms: u64,
+    },
     Single {
         index: usize,
         timestamp_ms: u64,
@@ -418,79 +391,174 @@ pub enum HistoryCursorTarget {
     },
 }
 
-/// Maps a [`HandoffRequest`]'s time selection onto exact or nearest indices in `history`.
+/// Maps a [`HandoffRequest`]'s time selection onto concrete indices in `history`.
+///
+/// Explicit `from` and `to` timestamps require exact matches in retained history and report
+/// [`HistoryCursorTarget::Unavailable`] when absent instead of silently selecting different
+/// samples. Nearest-frame matching is reserved strictly for relative `window=<secs>` offsets.
 #[must_use]
 pub fn resolve_history_cursor(
     history: &HistoryStore,
     request: &HandoffRequest,
 ) -> HistoryCursorTarget {
-    let earliest_ts = history.get(0).map(|s| s.timestamp_ms);
-    let latest_ts = history.latest().map(|s| s.timestamp_ms);
-    let resolved = request.resolve_time_target(earliest_ts, latest_ts);
+    let resolved = request.resolve_time_target();
     if history.is_empty() {
         return match resolved {
             ResolvedTimeTarget::Live => HistoryCursorTarget::Live,
-            ResolvedTimeTarget::Single { .. } | ResolvedTimeTarget::Pair { .. } => {
-                HistoryCursorTarget::EmptyHistory
-            }
+            _ => HistoryCursorTarget::EmptyHistory,
         };
     }
 
     match resolved {
         ResolvedTimeTarget::Live => HistoryCursorTarget::Live,
-        ResolvedTimeTarget::Single { target_ms } => {
-            let Some((index, timestamp_ms)) = nearest_history_frame(history, target_ms) else {
-                return HistoryCursorTarget::EmptyHistory;
+        ResolvedTimeTarget::ExactSingle { target_ms } => {
+            let Some(index) = history.exact_index(target_ms) else {
+                return HistoryCursorTarget::Unavailable {
+                    missing_timestamp_ms: target_ms,
+                };
             };
             HistoryCursorTarget::Single {
                 index,
-                timestamp_ms,
+                timestamp_ms: target_ms,
             }
         }
-        ResolvedTimeTarget::Pair {
+        ResolvedTimeTarget::ExactPair {
             baseline_ms,
             target_ms,
         } => {
-            let Some((mut base_idx, mut base_ts)) = nearest_history_frame(history, baseline_ms)
-            else {
-                return HistoryCursorTarget::EmptyHistory;
+            let Some(baseline_index) = history.exact_index(baseline_ms) else {
+                return HistoryCursorTarget::Unavailable {
+                    missing_timestamp_ms: baseline_ms,
+                };
             };
-            let Some((mut target_idx, mut resolved_target_ts)) =
-                nearest_history_frame(history, target_ms)
-            else {
-                return HistoryCursorTarget::EmptyHistory;
+            let Some(target_index) = history.exact_index(target_ms) else {
+                return HistoryCursorTarget::Unavailable {
+                    missing_timestamp_ms: target_ms,
+                };
             };
-            if base_idx >= target_idx {
-                if target_idx > 0 {
-                    base_idx = target_idx.saturating_sub(1);
-                    if let Some(snap) = history.get(base_idx) {
-                        base_ts = snap.timestamp_ms;
-                    }
-                } else if history.len() > 1 {
-                    target_idx = 1;
-                    if let Some(snap) = history.get(target_idx) {
-                        resolved_target_ts = snap.timestamp_ms;
-                    }
-                } else {
-                    return HistoryCursorTarget::Single {
-                        index: target_idx,
-                        timestamp_ms: resolved_target_ts,
-                    };
-                }
+            if baseline_index >= target_index {
+                return HistoryCursorTarget::Unavailable {
+                    missing_timestamp_ms: target_ms,
+                };
             }
-            if base_ts < resolved_target_ts {
-                HistoryCursorTarget::Pair {
-                    baseline_index: base_idx,
-                    baseline_ms: base_ts,
-                    target_index: target_idx,
-                    target_ms: resolved_target_ts,
-                }
-            } else {
-                HistoryCursorTarget::Single {
-                    index: target_idx,
-                    timestamp_ms: resolved_target_ts,
-                }
+            HistoryCursorTarget::Pair {
+                baseline_index,
+                baseline_ms,
+                target_index,
+                target_ms,
             }
+        }
+        ResolvedTimeTarget::ExactFromWindow {
+            baseline_ms,
+            window_secs,
+        } => resolve_exact_from_window(history, baseline_ms, window_secs),
+        ResolvedTimeTarget::ExactToWindow {
+            target_ms,
+            window_secs,
+        } => resolve_exact_to_window(history, target_ms, window_secs),
+        ResolvedTimeTarget::RelativeWindow { window_secs } => {
+            resolve_relative_window_cursor(history, window_secs)
+        }
+    }
+}
+
+fn resolve_exact_from_window(
+    history: &HistoryStore,
+    baseline_ms: u64,
+    window_secs: u64,
+) -> HistoryCursorTarget {
+    let Some(baseline_index) = history.exact_index(baseline_ms) else {
+        return HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms: baseline_ms,
+        };
+    };
+    let desired_end = baseline_ms.saturating_add(window_secs.saturating_mul(1_000));
+    let Some((target_index, target_ms)) = nearest_history_frame(history, desired_end) else {
+        return HistoryCursorTarget::EmptyHistory;
+    };
+    if target_index > baseline_index && target_ms > baseline_ms {
+        HistoryCursorTarget::Pair {
+            baseline_index,
+            baseline_ms,
+            target_index,
+            target_ms,
+        }
+    } else {
+        HistoryCursorTarget::Single {
+            index: baseline_index,
+            timestamp_ms: baseline_ms,
+        }
+    }
+}
+
+fn resolve_exact_to_window(
+    history: &HistoryStore,
+    target_ms: u64,
+    window_secs: u64,
+) -> HistoryCursorTarget {
+    let Some(target_index) = history.exact_index(target_ms) else {
+        return HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms: target_ms,
+        };
+    };
+    let desired_start = target_ms.saturating_sub(window_secs.saturating_mul(1_000));
+    let Some((baseline_index, baseline_ms)) = nearest_history_frame(history, desired_start) else {
+        return HistoryCursorTarget::EmptyHistory;
+    };
+    if baseline_index < target_index && baseline_ms < target_ms {
+        HistoryCursorTarget::Pair {
+            baseline_index,
+            baseline_ms,
+            target_index,
+            target_ms,
+        }
+    } else {
+        HistoryCursorTarget::Single {
+            index: target_index,
+            timestamp_ms: target_ms,
+        }
+    }
+}
+
+fn resolve_relative_window_cursor(history: &HistoryStore, window_secs: u64) -> HistoryCursorTarget {
+    let Some(earliest_ts) = history.get(0).map(|s| s.timestamp_ms) else {
+        return HistoryCursorTarget::EmptyHistory;
+    };
+    let Some(latest_ts) = history.latest().map(|s| s.timestamp_ms) else {
+        return HistoryCursorTarget::EmptyHistory;
+    };
+    let target_index = history.len().saturating_sub(1);
+    let desired_start = latest_ts
+        .saturating_sub(window_secs.saturating_mul(1_000))
+        .max(earliest_ts);
+    let Some((mut baseline_index, mut baseline_ms)) = nearest_history_frame(history, desired_start)
+    else {
+        return HistoryCursorTarget::EmptyHistory;
+    };
+    if baseline_index >= target_index {
+        if target_index > 0 {
+            baseline_index = target_index.saturating_sub(1);
+            if let Some(snap) = history.get(baseline_index) {
+                baseline_ms = snap.timestamp_ms;
+            }
+        } else {
+            return HistoryCursorTarget::Single {
+                index: target_index,
+                timestamp_ms: latest_ts,
+            };
+        }
+    }
+    if baseline_ms < latest_ts {
+        HistoryCursorTarget::Pair {
+            baseline_index,
+            baseline_ms,
+            target_index,
+            target_ms: latest_ts,
+        }
+    } else {
+        HistoryCursorTarget::Single {
+            index: target_index,
+            timestamp_ms: latest_ts,
         }
     }
 }
@@ -967,15 +1035,25 @@ pub struct DebugHostEntry {
     pub frame_count: usize,
 }
 
-/// Sanitized workload selection and filter state in a [`DebugStateSnapshot`].
+// REASON(2026-12-28): Serde `skip_serializing_if` predicate requires a by-reference helper.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Sanitized workload selection and filter summary in a [`DebugStateSnapshot`].
+///
+/// Free-form filter queries are never serialized; only `filter_active` and `filter_len` are kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugSelectionState {
     pub workload_id: Option<String>,
     pub workload_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload_marker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filter_text: Option<String>,
+    #[serde(default)]
+    pub filter_active: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub filter_len: usize,
     pub inspector_open: bool,
 }
 
@@ -1090,19 +1168,19 @@ pub struct DebugHandoffState {
 }
 
 impl DebugHandoffState {
-    /// Initializes handoff state metadata from a validated [`HandoffRequest`].
+    /// Initializes allowlist-sanitized handoff metadata from a validated [`HandoffRequest`].
     #[must_use]
     pub fn from_request(req: &HandoffRequest, applied: bool, notice: Option<String>) -> Self {
         Self {
             route: req.route,
-            requested_host: req.host.clone(),
-            requested_lens: req.lens.clone(),
-            requested_workload: req.workload.clone(),
+            requested_host: req.host.as_deref().map(sanitize_debug_host_label),
+            requested_lens: req.lens.as_deref().map(sanitize_debug_lens_name),
+            requested_workload: req.workload.as_deref().map(sanitize_debug_workload_marker),
             from_ms: req.from_ms,
             to_ms: req.to_ms,
             window_secs: req.window_secs,
             applied,
-            notice: notice.map(|n| sanitize_debug_text(&n, 160)),
+            notice: notice.map(|n| sanitize_debug_notice(&n)),
         }
     }
 }
@@ -1209,10 +1287,11 @@ pub struct DebugStateSnapshot {
 }
 
 impl DebugStateSnapshot {
-    /// Validates schema invariants and verifies no secret, endpoint URI, or host path leaked.
+    /// Validates schema invariants and enforces strict field-specific allowlists across all
+    /// serialized strings so secrets, raw endpoints, paths, and free-form text never leak.
     ///
     /// # Errors
-    /// Returns [`HandoffError::InvalidDebugState`] if schema fields or leak checks fail.
+    /// Returns [`HandoffError::InvalidDebugState`] if schema fields or allowlist checks fail.
     pub fn validate(&self) -> Result<(), HandoffError> {
         if self.schema != DEBUG_STATE_SCHEMA_ID {
             return Err(HandoffError::InvalidDebugState(format!(
@@ -1227,37 +1306,72 @@ impl DebugStateSnapshot {
             )));
         }
         if let Some(host) = self.active_host.as_deref() {
-            reject_debug_leak("active_host", host)?;
+            require_allowlist("active_host", host, is_safe_debug_host_alias)?;
         }
         for entry in &self.hosts {
-            reject_debug_leak("hosts[].label", &entry.label)?;
+            require_allowlist("hosts[].label", &entry.label, is_safe_debug_host_alias)?;
+            require_allowlist("hosts[].status", &entry.status, is_safe_debug_status)?;
+            require_allowlist("hosts[].health", &entry.health, is_safe_debug_health)?;
             if let Some(transport) = entry.transport.as_deref() {
-                reject_debug_leak("hosts[].transport", transport)?;
+                require_allowlist("hosts[].transport", transport, is_safe_debug_transport)?;
             }
         }
-        reject_debug_leak("active_lens", &self.active_lens)?;
-        reject_debug_leak("requested_lens", &self.requested_lens)?;
+        require_allowlist_or_redacted("active_lens", &self.active_lens, is_safe_debug_lens_name)?;
+        require_allowlist_or_redacted(
+            "requested_lens",
+            &self.requested_lens,
+            is_safe_debug_lens_name,
+        )?;
         if let Some(id) = self.selection.workload_id.as_deref() {
-            reject_debug_leak("selection.workload_id", id)?;
+            require_allowlist_or_redacted("selection.workload_id", id, is_safe_debug_workload_id)?;
         }
         if let Some(label) = self.selection.workload_label.as_deref() {
-            reject_debug_leak("selection.workload_label", label)?;
+            require_allowlist_or_redacted(
+                "selection.workload_label",
+                label,
+                is_safe_debug_workload_label,
+            )?;
         }
         if let Some(marker) = self.selection.workload_marker.as_deref() {
-            reject_debug_leak("selection.workload_marker", marker)?;
+            require_allowlist_or_redacted(
+                "selection.workload_marker",
+                marker,
+                is_safe_debug_workload_marker,
+            )?;
         }
-        if let Some(filter) = self.selection.filter_text.as_deref() {
-            reject_debug_leak("selection.filter_text", filter)?;
+        if let Some(modal) = self.modal.as_deref() {
+            require_allowlist("modal", modal, is_safe_debug_modal)?;
         }
-        if let Some(handoff) = &self.handoff
-            && let Some(notice) = handoff.notice.as_deref()
-        {
-            reject_debug_leak("handoff.notice", notice)?;
+        if let Some(handoff) = &self.handoff {
+            if let Some(host) = handoff.requested_host.as_deref() {
+                require_allowlist_or_redacted(
+                    "handoff.requested_host",
+                    host,
+                    is_safe_debug_host_alias,
+                )?;
+            }
+            if let Some(lens) = handoff.requested_lens.as_deref() {
+                require_allowlist_or_redacted(
+                    "handoff.requested_lens",
+                    lens,
+                    is_safe_debug_lens_name,
+                )?;
+            }
+            if let Some(workload) = handoff.requested_workload.as_deref() {
+                require_allowlist_or_redacted(
+                    "handoff.requested_workload",
+                    workload,
+                    is_safe_debug_workload_marker,
+                )?;
+            }
+            if let Some(notice) = handoff.notice.as_deref() {
+                require_allowlist_or_redacted("handoff.notice", notice, is_safe_debug_notice)?;
+            }
         }
         if let Some(shutdown) = &self.shutdown
             && let Some(notice) = shutdown.notice.as_deref()
         {
-            reject_debug_leak("shutdown.notice", notice)?;
+            require_allowlist_or_redacted("shutdown.notice", notice, is_safe_debug_notice)?;
         }
         Ok(())
     }
@@ -1393,29 +1507,89 @@ fn sanitize_debug_transport(raw: &str) -> String {
     }
 }
 
-/// Sanitizes a host display label for `--debug-state` so raw URIs, credentials, or paths never leak.
+/// Redaction sentinel emitted when an untrusted field fails its strict debug allowlist.
+pub const DEBUG_REDACTED: &str = "[redacted]";
+
+/// Sanitizes a host display label using a strict host-alias allowlist (`"endpoint"` fallback).
 #[must_use]
 pub fn sanitize_debug_host_label(raw: &str) -> String {
     let clean = sanitize_untrusted_display_text(raw, MAX_HOST_ALIAS_LEN);
-    if clean.is_empty()
-        || contains_debug_leak_token(&clean)
-        || clean.contains(['/', '\\', '@', ':'])
-        || clean.parse::<IpAddr>().is_ok()
-    {
-        String::from("endpoint")
-    } else {
+    if is_safe_debug_host_alias(&clean) {
         clean
+    } else {
+        String::from("endpoint")
     }
 }
 
-/// Sanitizes an arbitrary display/selection string for `--debug-state`, redacting sensitive tokens.
+/// Sanitizes a lens name using a strict lens-label allowlist (`"[redacted]"` fallback).
+#[must_use]
+pub fn sanitize_debug_lens_name(raw: &str) -> String {
+    let clean = sanitize_untrusted_display_text(raw, MAX_LENS_NAME_LEN);
+    if is_safe_debug_lens_name(&clean) {
+        clean
+    } else {
+        String::from(DEBUG_REDACTED)
+    }
+}
+
+/// Sanitizes a `baro://` / `BARO_WORKLOAD` marker using a strict identifier allowlist.
+#[must_use]
+pub fn sanitize_debug_workload_marker(raw: &str) -> String {
+    let clean = sanitize_untrusted_display_text(raw, MAX_WORKLOAD_MARKER_LEN);
+    if is_safe_debug_workload_marker(&clean) {
+        clean
+    } else {
+        String::from(DEBUG_REDACTED)
+    }
+}
+
+/// Sanitizes a workload ID, redacting opaque session-derived IDs and arbitrary text.
+#[must_use]
+pub fn sanitize_debug_workload_id(raw: &str) -> String {
+    let clean = sanitize_untrusted_display_text(raw, 128);
+    if is_safe_debug_workload_id(&clean) {
+        clean
+    } else {
+        String::from(DEBUG_REDACTED)
+    }
+}
+
+/// Sanitizes a workload display label, always redacting labels derived from opaque sessions.
+#[must_use]
+pub fn sanitize_debug_workload_label(raw: &str, workload_id: Option<&str>) -> String {
+    if let Some(id) = workload_id
+        && id.starts_with("session:")
+        && !is_safe_debug_workload_id(id)
+    {
+        return String::from(DEBUG_REDACTED);
+    }
+    let clean = sanitize_untrusted_display_text(raw, 64);
+    if is_safe_debug_workload_label(&clean) {
+        clean
+    } else {
+        String::from(DEBUG_REDACTED)
+    }
+}
+
+/// Sanitizes a status/handoff notice using a strict allowlist (`"[redacted]"` fallback).
+#[must_use]
+pub fn sanitize_debug_notice(raw: &str) -> String {
+    let clean = sanitize_untrusted_display_text(raw, 160);
+    if is_safe_debug_notice(&clean) {
+        clean
+    } else {
+        String::from(DEBUG_REDACTED)
+    }
+}
+
+/// Sanitizes an arbitrary short display string for debug output via the strict notice allowlist.
 #[must_use]
 pub fn sanitize_debug_text(raw: &str, max_chars: usize) -> String {
-    let clean = sanitize_untrusted_display_text(raw, max_chars);
-    if contains_debug_leak_token(&clean) {
-        String::from("[redacted]")
-    } else {
+    let clean = sanitize_untrusted_display_text(raw, max_chars.min(160));
+    if is_safe_debug_notice(&clean) {
         clean
+    } else {
+        String::from(DEBUG_REDACTED)
     }
 }
 
@@ -1495,34 +1669,232 @@ pub fn summarize_debug_streams<'a>(
     summary
 }
 
-const FORBIDDEN_DEBUG_LEAK_SUBSTRINGS: &[&str] = &[
-    "tcp://",
-    "unix://",
-    "ssh://",
-    "pair://",
-    "pair-invite/",
-    "tcp-auth:",
+const SENSITIVE_DEBUG_KEYWORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "bearer",
+    "apikey",
+    "api_key",
     "auth_token",
-    "/home/",
-    "/users/",
-    "/tmp/",
-    "/var/",
-    "/run/",
-    "/etc/",
-    "c:\\",
+    "authorization",
+    "private_key",
+    "credential",
+    "cookie",
+    "pair-invite",
+    "tcp-auth",
 ];
 
-fn contains_debug_leak_token(value: &str) -> bool {
+fn contains_sensitive_keyword(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    FORBIDDEN_DEBUG_LEAK_SUBSTRINGS
+    SENSITIVE_DEBUG_KEYWORDS
         .iter()
         .any(|needle| lower.contains(needle))
 }
 
-fn reject_debug_leak(field: &'static str, value: &str) -> Result<(), HandoffError> {
-    if contains_debug_leak_token(value) {
+fn is_safe_debug_host_alias(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_HOST_ALIAS_LEN
+        || value.contains("..")
+        || value.ends_with('.')
+        || contains_sensitive_keyword(value)
+    {
+        return false;
+    }
+    let Some(first) = value.bytes().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && value.parse::<IpAddr>().is_err()
+}
+
+fn is_safe_debug_lens_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed != value
+        || value.len() > MAX_LENS_NAME_LEN
+        || value.contains("..")
+        || contains_sensitive_keyword(value)
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.' | b'+' | b'&'))
+}
+
+fn is_safe_debug_workload_marker(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 64
+        || value.contains("..")
+        || value.contains("::")
+        || value.starts_with(':')
+        || value.ends_with(':')
+        || value
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("session:"))
+        || contains_sensitive_keyword(value)
+    {
+        return false;
+    }
+    let Some(first) = value.bytes().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn is_safe_debug_identifier_token(value: &str, max_len: usize) -> bool {
+    if value.is_empty()
+        || value.len() > max_len
+        || value.contains("..")
+        || contains_sensitive_keyword(value)
+    {
+        return false;
+    }
+    let Some(first) = value.bytes().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_debug_workload_id(value: &str) -> bool {
+    if matches!(value, "other" | "system" | "kernel") {
+        return true;
+    }
+    if let Some(rest) = value.strip_prefix("tree:") {
+        let Some((pid_str, proc_name)) = rest.split_once(':') else {
+            return false;
+        };
+        return !pid_str.is_empty()
+            && pid_str.len() <= 10
+            && pid_str.bytes().all(|b| b.is_ascii_digit())
+            && is_safe_debug_identifier_token(proc_name, 48);
+    }
+    if let Some(marker) = value.strip_prefix("session:baro:") {
+        return is_safe_debug_workload_marker(marker);
+    }
+    for prefix in ["app:", "service:", "agent:"] {
+        if let Some(tok) = value.strip_prefix(prefix) {
+            return is_safe_debug_identifier_token(tok, 48);
+        }
+    }
+    false
+}
+
+fn is_safe_debug_workload_label(value: &str) -> bool {
+    if value.is_empty() || value.chars().count() > 64 || contains_sensitive_keyword(value) {
+        return false;
+    }
+    let mut parts = value.split(" \u{00B7} ");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let segment_ok = |seg: &str| -> bool {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed != seg || seg.contains("..") {
+            return false;
+        }
+        let Some(b0) = seg.bytes().next() else {
+            return false;
+        };
+        b0.is_ascii_alphanumeric()
+            && seg.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.' | b'+' | b'&')
+            })
+    };
+    segment_ok(first) && second.is_none_or(segment_ok)
+}
+
+fn is_safe_debug_transport(value: &str) -> bool {
+    matches!(
+        value,
+        "unix" | "tcp" | "pair" | "pair-relay" | "ssh" | "ts" | "local" | "demo" | "remote"
+    )
+}
+
+fn is_safe_debug_status(value: &str) -> bool {
+    matches!(
+        value,
+        "local" | "local_fallback" | "connecting" | "connected" | "reconnecting" | "offline"
+    )
+}
+
+fn is_safe_debug_health(value: &str) -> bool {
+    matches!(value, "Healthy" | "Notice" | "Pressured" | "Stalled")
+}
+
+fn is_safe_debug_modal(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn is_safe_debug_notice(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 160
+        || value.contains("..")
+        || value.contains("://")
+        || contains_sensitive_keyword(value)
+    {
+        return false;
+    }
+    value.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b','
+                    | b':'
+                    | b';'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'`'
+                    | b'\''
+            )
+    })
+}
+
+fn require_allowlist(
+    field: &'static str,
+    value: &str,
+    predicate: fn(&str) -> bool,
+) -> Result<(), HandoffError> {
+    if !predicate(value) {
         return Err(HandoffError::InvalidDebugState(format!(
-            "field `{field}` contains forbidden endpoint, secret, or path token"
+            "field `{field}` violates strict debug allowlist"
+        )));
+    }
+    Ok(())
+}
+
+fn require_allowlist_or_redacted(
+    field: &'static str,
+    value: &str,
+    predicate: fn(&str) -> bool,
+) -> Result<(), HandoffError> {
+    if value != DEBUG_REDACTED && !predicate(value) {
+        return Err(HandoffError::InvalidDebugState(format!(
+            "field `{field}` violates strict debug allowlist"
         )));
     }
     Ok(())

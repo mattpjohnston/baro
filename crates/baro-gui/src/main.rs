@@ -441,6 +441,13 @@ fn load_registry_for_cli(
 const DEFAULT_MAIN_WINDOW_WIDTH_PX: f32 = 1120.0;
 const DEFAULT_MAIN_WINDOW_HEIGHT_PX: f32 = 700.0;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum RuntimeSessionKind {
+    #[default]
+    Live,
+    OfflineReport,
+}
+
 #[derive(Default)]
 struct AppRuntime {
     main_window: Option<WindowHandle<BaroGuiView>>,
@@ -450,6 +457,7 @@ struct AppRuntime {
     url_queue: Option<HandoffUrlQueue>,
     pending_handoff_urls: Vec<String>,
     last_snapshot: Option<TraySnapshot>,
+    session_kind: RuntimeSessionKind,
     quitting: bool,
     prefs_flushed_for_quit: bool,
     open_in_flight: bool,
@@ -523,11 +531,15 @@ fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
     )
 }
 
-fn debug_state_config_for_cli(cli: &Cli) -> Option<GuiDebugStateConfig> {
+fn debug_state_config_for_cli(
+    cli: &Cli,
+    exit_error_slot: Option<Arc<Mutex<Option<String>>>>,
+) -> Option<GuiDebugStateConfig> {
     if cli.debug_state || cli.debug_state_out.is_some() {
         Some(GuiDebugStateConfig {
             one_shot: cli.debug_state,
             out_path: cli.debug_state_out.clone(),
+            exit_error_slot,
         })
     } else {
         None
@@ -537,7 +549,7 @@ fn debug_state_config_for_cli(cli: &Cli) -> Option<GuiDebugStateConfig> {
 fn dispatch_handoff_url(runtime: &Rc<RefCell<AppRuntime>>, raw_url: &str, cx: &mut gpui::App) {
     let view_opt = {
         let mut rt = runtime.borrow_mut();
-        if rt.quitting {
+        if rt.quitting || rt.session_kind == RuntimeSessionKind::OfflineReport {
             return;
         }
         if rt.view.is_none() {
@@ -551,25 +563,21 @@ fn dispatch_handoff_url(runtime: &Rc<RefCell<AppRuntime>>, raw_url: &str, cx: &m
     let Some(view) = view_opt else {
         return;
     };
-    let is_offline = view.read_with(cx, |gui, _| gui.is_offline_report_mode());
+    if view.read_with(cx, |gui, _| gui.is_offline_report_mode()) {
+        return;
+    }
     match parse_handoff_uri(raw_url) {
         Ok(request) => {
             view.update(cx, |gui, cx| {
                 let _ = gui.apply_handoff_request(&request, cx);
             });
-            if !is_offline {
-                open_or_focus_main_window(runtime, cx);
-            }
+            open_or_focus_main_window(runtime, cx);
         }
-        Err(err) => {
-            if !is_offline {
-                let sanitized = baro_core::handoff::sanitize_debug_text(&err.to_string(), 140);
-                view.update(cx, |gui, cx| {
-                    gui.state.host_notice =
-                        Some(format!("Ignored invalid baro:// link: {sanitized}"));
-                    cx.notify();
-                });
-            }
+        Err(_) => {
+            view.update(cx, |gui, cx| {
+                gui.state.host_notice = Some(String::from("Ignored invalid handoff link"));
+                cx.notify();
+            });
         }
     }
 }
@@ -1268,16 +1276,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ))]
     ensure_graphical_display()?;
     let (open_hud, no_tray) = startup_overlay_flags(&cli);
-    let debug_state_cfg = debug_state_config_for_cli(&cli);
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
+    let debug_state_cfg = debug_state_config_for_cli(&cli, Some(Arc::clone(&startup_error)));
 
     baro_gui::init_overlay_platform_env();
     let url_queue = HandoffUrlQueue::new();
     let url_tx = url_queue.clone();
     let runtime = Rc::new(RefCell::new(AppRuntime {
         url_queue: Some(url_queue.clone()),
+        session_kind: if is_offline_report {
+            RuntimeSessionKind::OfflineReport
+        } else {
+            RuntimeSessionKind::Live
+        },
         ..AppRuntime::default()
     }));
     let rt_reopen = Rc::clone(&runtime);
@@ -1617,7 +1630,7 @@ mod tests {
         .expect("uri cli");
         assert!(uri_cli.debug_state);
         assert_eq!(startup_overlay_flags(&uri_cli), (false, true));
-        let cfg = debug_state_config_for_cli(&uri_cli).expect("debug cfg");
+        let cfg = debug_state_config_for_cli(&uri_cli, None).expect("debug cfg");
         assert!(cfg.one_shot);
         let plan = build_launch_plan(&uri_cli, &registry, None).expect("uri plan");
         assert_eq!(plan.state.active_host_index(), 1);

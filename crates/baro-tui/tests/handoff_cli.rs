@@ -2,20 +2,22 @@
 
 use std::fs;
 use std::io;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use baro_core::handoff::{
-    DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugInterface,
-    DebugStateSnapshot, HandoffRouteKind, ShutdownPhase, ShutdownReason, parse_handoff_uri,
-    summarize_debug_streams,
+    DEBUG_REDACTED, DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode,
+    DebugInterface, DebugStateSnapshot, HandoffRouteKind, ShutdownPhase, ShutdownReason,
+    parse_handoff_uri, summarize_debug_streams,
 };
 use baro_core::hosts::{Endpoint, PeerStatus};
 use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::HostId;
+use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample};
 use baro_tui::app::AppState;
 use baro_tui::handoff_cli::{TuiSessionGuard, apply_handoff_to_tui_state, build_tui_debug_state};
 use baro_tui::theme::ThemeKind;
@@ -343,5 +345,182 @@ fn tui_session_guard_detaches_live_remote_stream_cleanly_within_budget()
 
     server.shutdown();
     let _ = listener.join();
+    Ok(())
+}
+
+#[test]
+fn debug_state_allowlist_redacts_filters_paths_credentials_and_opaque_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut frames = sim.preseed_history(5);
+    if let Some(last) = frames.last_mut() {
+        last.processes.push(ProcessSample {
+            pid: Pid::new(9099).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from("secret-worker"),
+            cmdline: Arc::from("worker --token=abc123 /custom/secret/path"),
+            cwd: Some(Arc::from("/custom/secret/path")),
+            session_tag: Some(Arc::from("alice@secret.internal")),
+            cpu_pct: NonNegF32::new(75.0),
+            rss: Bytes(256 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 1024,
+        });
+    }
+    let mut state = AppState::with_history(
+        frames,
+        baro_tui::theme::ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.filter_text = String::from("/custom/secret/path token=abc123 alice@secret.internal");
+    state.selected_workload_id = Some(String::from("session:alice@secret.internal"));
+
+    let snap = build_tui_debug_state(&state, DebugInterface::Tui, None, false);
+    let json = snap.to_json_pretty()?;
+    assert!(snap.selection.filter_active);
+    assert_eq!(snap.selection.filter_len, state.filter_text.chars().count());
+    assert_eq!(snap.selection.workload_id.as_deref(), Some(DEBUG_REDACTED));
+    assert!(!json.contains("/custom/secret/path"));
+    assert!(!json.contains("token=abc123"));
+    assert!(!json.contains("alice@secret.internal"));
+    assert!(!json.contains("filter_text"));
+    Ok(())
+}
+
+#[test]
+fn expired_explicit_timestamps_report_unavailable_and_unwritable_output_fails_nonzero()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cli = CliSandbox::new("expired-and-io")?;
+    let out = cli.run(&[
+        "open",
+        "baro://host/linux-ml?from=1000&to=2000",
+        "--demo",
+        "--once",
+        "--debug-state",
+    ])?;
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snap = DebugStateSnapshot::from_json_str(&String::from_utf8(out.stdout)?)?;
+    assert_eq!(snap.cursor.mode, DebugCursorMode::Live);
+    assert_eq!(snap.cursor.pinned_pair, None);
+    let handoff = snap.handoff.ok_or("missing handoff metadata")?;
+    assert!(!handoff.applied);
+    assert!(
+        handoff
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("unavailable"))
+    );
+
+    // Writing `--debug-state-out` to an existing directory must exit non-zero and report error.
+    let dir_str = cli.0.to_str().ok_or("utf8 dir")?;
+    let fail_out = cli.run(&[
+        "--demo",
+        "--once",
+        "--debug-state",
+        "--debug-state-out",
+        dir_str,
+    ])?;
+    assert!(!fail_out.status.success());
+    assert_ne!(fail_out.stderr, b"");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn local_cli_handoff_resolves_window_against_retained_daemon_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cli = CliSandbox::new("local-backfill")?;
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(120);
+    let from_ts = preseed.get(30).ok_or("frame 30")?.timestamp_ms;
+    let to_ts = preseed.get(90).ok_or("frame 90")?.timestamp_ms;
+
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 60_000,
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )?;
+    let listener = server.serve_unix(&cli.0.join("baro/barod.sock"))?;
+
+    let win_out = cli.run(&["open", "baro://open?window=30", "--debug-state"])?;
+    assert!(
+        win_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&win_out.stderr)
+    );
+    let win_snap = DebugStateSnapshot::from_json_str(&String::from_utf8(win_out.stdout)?)?;
+    assert_eq!(win_snap.cursor.history_len, 120);
+    assert_eq!(win_snap.cursor.mode, DebugCursorMode::Scrubbed);
+    assert!(
+        win_snap
+            .cursor
+            .pinned_pair
+            .is_some_and(|pair| pair.comparison_ready)
+    );
+
+    let exact_uri = format!("baro://open?from={from_ts}&to={to_ts}");
+    let exact_out = cli.run(&["open", &exact_uri, "--debug-state"])?;
+    assert!(
+        exact_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exact_out.stderr)
+    );
+    let exact_snap = DebugStateSnapshot::from_json_str(&String::from_utf8(exact_out.stdout)?)?;
+    let pair = exact_snap
+        .cursor
+        .pinned_pair
+        .ok_or("expected exact pinned pair from local daemon history")?;
+    assert_eq!(pair.baseline_ms, from_ts);
+    assert_eq!(pair.target_ms, Some(to_ts));
+    assert!(pair.comparison_ready);
+
+    server.shutdown();
+    let _ = listener.join();
+    Ok(())
+}
+
+#[test]
+fn tui_session_guard_detaches_promptly_when_remote_endpoint_is_stalled()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Blackhole listener accepts TCP connections and never replies, stalling the 3s handshake.
+    let blackhole = TcpListener::bind("127.0.0.1:0")?;
+    let addr = blackhole.local_addr()?;
+    let endpoint = Endpoint::parse(&format!("tcp://{addr}"))?;
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("stalled")?,
+            endpoints: vec![endpoint],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(3),
+            stream_read_timeout: Duration::from_secs(3),
+            ..ManagerConfig::default()
+        },
+    );
+    let streams = summarize_debug_streams([&PeerStatus::Connecting], false, false, false);
+    let mut guard =
+        TuiSessionGuard::new(manager, streams).with_detach_budget(Duration::from_millis(120));
+
+    // Give the worker thread a moment to enter the stalled TCP handshake.
+    std::thread::sleep(Duration::from_millis(60));
+    let started = Instant::now();
+    let report = guard.detach(ShutdownReason::TuiQuit);
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "stalled peer must not block TUI teardown for the 3s handshake timeout (elapsed: {:?})",
+        started.elapsed()
+    );
+    assert_eq!(report.phase, ShutdownPhase::Detached);
+    assert_eq!(report.remaining_streams, 0);
+    assert!(guard.is_detached());
+
+    drop(blackhole);
     Ok(())
 }

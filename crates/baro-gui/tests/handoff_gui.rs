@@ -2,10 +2,11 @@
 
 use std::fs;
 use std::future::Future as _;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -202,6 +203,9 @@ fn offline_report_mode_refuses_handoff_and_q_triggers_clean_offline_shutdown()
     let (view, mut vcx) =
         mount_handoff_window(state, TelemetrySource::OfflineReport, 1024.0, 640.0, None)?;
 
+    let before_handoff = vcx.read_entity(&view, |gui, _| gui.handoff_state().cloned());
+    assert_eq!(before_handoff, None);
+
     let req = parse_handoff_uri("baro://host/linux-ml?lens=Compute")?;
     let outcome = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&req, cx));
     assert!(!outcome.applied);
@@ -212,10 +216,17 @@ fn offline_report_mode_refuses_handoff_and_q_triggers_clean_offline_shutdown()
             .is_some_and(|msg| msg.contains("offline"))
     );
 
+    // Offline URL delivery must not mutate stored handoff metadata or session state.
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| gui.handoff_state().cloned()),
+        before_handoff
+    );
+
     let snap = vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot());
     assert!(snap.offline_mode);
     assert_eq!(snap.modal.as_deref(), Some("report_offline"));
     assert_eq!(snap.active_streams.total, 0);
+    assert_eq!(snap.handoff, None);
 
     // Close the modal with Esc, then press `q` in offline mode to trigger OfflineQuit shutdown.
     vcx.update_entity(&view, |gui, cx| {
@@ -364,6 +375,7 @@ fn one_shot_debug_state_writes_file_and_url_queue_delivers_fifo()
         gui.configure_debug_state(GuiDebugStateConfig {
             one_shot: true,
             out_path: Some(out_file.clone()),
+            exit_error_slot: None,
         });
         cx.notify();
     });
@@ -400,6 +412,188 @@ fn one_shot_debug_state_writes_file_and_url_queue_delivers_fifo()
     );
     let mut closed_recv = pin!(queue.recv());
     assert_eq!(closed_recv.as_mut().poll(&mut task_cx), Poll::Ready(None));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn runtime_handoff_retains_pending_investigation_until_backfill_arrives()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = GuiState::with_peers(
+        vec![
+            (HostId::new("local")?, PeerStatus::Local),
+            (
+                HostId::new("lab")?,
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(1),
+                },
+            ),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let (view, mut vcx) =
+        mount_handoff_window(state, TelemetrySource::Detached, 1120.0, 700.0, None)?;
+
+    // Deliver a runtime `baro://` URL while `lab` still has zero retained frames.
+    let req = parse_handoff_uri("baro://host/lab?window=30&lens=Compute&workload=oap:late-1")?;
+    let initial = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&req, cx));
+    assert!(initial.applied);
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| gui.state.active_host_index()),
+        1
+    );
+
+    // Backfill arrives for `lab` with a matching `BARO_WORKLOAD=oap:late-1` process.
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut frames = sim.preseed_history(120);
+    if let Some(last) = frames.last_mut() {
+        last.processes.push(ProcessSample {
+            pid: Pid::new(9173).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from("late-worker"),
+            cmdline: Arc::from("late-worker"),
+            cwd: Some(Arc::from("~/work/late")),
+            session_tag: Some(Arc::from("baro:oap:late-1")),
+            cpu_pct: NonNegF32::new(60.0),
+            rss: Bytes(128 * 1024 * 1024),
+            vram: Bytes(0),
+            io_bytes_per_sec: 512,
+        });
+    }
+    let applied = vcx.update_entity(&view, |gui, cx| {
+        gui.state.apply_peer_update(PeerUpdate::Backfill {
+            host_idx: 1,
+            frames,
+            status: PeerStatus::Connected {
+                transport: String::from("tcp"),
+                rtt_ms: Some(1),
+            },
+        });
+        let changed = gui.apply_pending_handoff_if_ready();
+        cx.notify();
+        changed
+    });
+    assert!(applied, "pending runtime handoff must apply on backfill");
+
+    let snap = vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot());
+    assert_eq!(snap.active_host.as_deref(), Some("lab"));
+    assert_eq!(snap.active_lens, "Compute");
+    assert_eq!(
+        snap.selection.workload_id.as_deref(),
+        Some("session:baro:oap:late-1")
+    );
+    assert_eq!(snap.cursor.mode, DebugCursorMode::Scrubbed);
+    assert!(
+        snap.cursor
+            .pinned_pair
+            .is_some_and(|pair| pair.comparison_ready)
+    );
+    Ok(())
+}
+
+#[test]
+fn gui_shutdown_does_not_block_ui_thread_on_stalled_remote_endpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let blackhole = TcpListener::bind("127.0.0.1:0")?;
+    let addr = blackhole.local_addr()?;
+    let endpoint = Endpoint::parse(&format!("tcp://{addr}"))?;
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("stalled")?,
+            endpoints: vec![endpoint],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(3),
+            stream_read_timeout: Duration::from_secs(3),
+            ..ManagerConfig::default()
+        },
+    );
+    let state = GuiState::with_peers(
+        vec![(HostId::new("stalled")?, PeerStatus::Connecting)],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let (view, mut vcx) = mount_handoff_window(
+        state,
+        TelemetrySource::LiveMulti(manager),
+        1120.0,
+        700.0,
+        None,
+    )?;
+
+    std::thread::sleep(Duration::from_millis(60));
+    let started = Instant::now();
+    vcx.dispatch_action(CloseWindow);
+    vcx.run_until_parked();
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "UI close must never block behind a 3s stalled connect (elapsed: {:?})",
+        started.elapsed()
+    );
+    assert!(vcx.read_entity(&view, |gui, _| gui.is_source_detached()));
+
+    drop(blackhole);
+    Ok(())
+}
+
+#[test]
+fn gui_debug_state_output_errors_propagate_for_oneshot_and_surface_for_continuous()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = fresh_gui_test_dir("unwritable")?;
+
+    // One-shot write to an existing directory must record an exit error in the slot.
+    let exit_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (view_one, mut vcx_one) = open_demo_multi_window(1080.0, 680.0)?;
+    vcx_one.update_entity(&view_one, |gui, cx| {
+        gui.configure_debug_state(GuiDebugStateConfig {
+            one_shot: true,
+            out_path: Some(dir.clone()),
+            exit_error_slot: Some(Arc::clone(&exit_slot)),
+        });
+        cx.notify();
+    });
+    vcx_one.refresh()?;
+    vcx_one.run_until_parked();
+
+    let recorded = exit_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        recorded.is_some(),
+        "one-shot debug-state failure must populate exit error slot"
+    );
+    assert!(vcx_one.read_entity(&view_one, |gui, _| gui.last_debug_state_error().is_some()));
+
+    // Continuous write to an existing directory must surface error + user notice cleanly.
+    let (view_cont, mut vcx_cont) = open_demo_multi_window(1080.0, 680.0)?;
+    vcx_cont.update_entity(&view_cont, |gui, cx| {
+        gui.configure_debug_state(GuiDebugStateConfig {
+            one_shot: false,
+            out_path: Some(dir.clone()),
+            exit_error_slot: None,
+        });
+        cx.notify();
+    });
+    vcx_cont.refresh()?;
+    vcx_cont.run_until_parked();
+
+    let (err_msg, notice) = vcx_cont.read_entity(&view_cont, |gui, _| {
+        (
+            gui.last_debug_state_error().map(str::to_owned),
+            gui.state.host_notice.clone(),
+        )
+    });
+    assert!(err_msg.is_some());
+    assert!(notice.is_some());
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

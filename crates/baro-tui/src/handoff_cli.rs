@@ -2,6 +2,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 
@@ -12,7 +15,8 @@ use baro_core::handoff::{
     HandoffRequest, HistoryCursorTarget, ShutdownReason, ShutdownReport, debug_transport_tag,
     evaluate_window_close_shutdown, find_matching_workload_id, offline_report_debug_host,
     peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
-    sanitize_debug_text, summarize_debug_streams, write_debug_state_file,
+    sanitize_debug_lens_name, sanitize_debug_workload_id, sanitize_debug_workload_label,
+    sanitize_debug_workload_marker, summarize_debug_streams, write_debug_state_file,
 };
 use baro_core::hosts::PeerStatus;
 use baro_core::sim::SimScenario;
@@ -154,11 +158,20 @@ pub fn apply_handoff_to_tui_state(
     }
 
     let mut notices: Vec<String> = Vec::new();
+    let mut time_unavailable = false;
     match resolve_history_cursor(&state.history, request) {
         HistoryCursorTarget::Live => {}
         HistoryCursorTarget::EmptyHistory => {
             notices.push(String::from(
                 "Requested time window pending telemetry samples",
+            ));
+        }
+        HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms,
+        } => {
+            time_unavailable = true;
+            notices.push(format!(
+                "Requested sample at {missing_timestamp_ms} ms is unavailable in retained history"
             ));
         }
         HistoryCursorTarget::Single { index, .. } => {
@@ -181,14 +194,15 @@ pub fn apply_handoff_to_tui_state(
         if let Some(id) = matched {
             state.selected_workload_id = Some(id);
         } else {
+            let safe_marker = sanitize_debug_workload_marker(marker);
             notices.push(format!(
-                "Workload marker `{marker}` not active in current sample"
+                "Workload marker `{safe_marker}` not active in current sample"
             ));
         }
     }
 
     let notice = (!notices.is_empty()).then(|| notices.join("; "));
-    let handoff = DebugHandoffState::from_request(request, true, notice);
+    let handoff = DebugHandoffState::from_request(request, !time_unavailable, notice);
     state.set_handoff_state(handoff.clone());
     Ok(handoff)
 }
@@ -251,25 +265,25 @@ pub fn build_tui_debug_state(
         (active_label, hosts)
     };
 
-    let requested_lens = sanitize_debug_text(state.lenses.label(state.active_lens_index()), 64);
+    let requested_lens = sanitize_debug_lens_name(state.lenses.label(state.active_lens_index()));
     let active_lens = state.evaluated().map_or_else(
         || requested_lens.clone(),
-        |ev| sanitize_debug_text(&ev.label, 64),
+        |ev| sanitize_debug_lens_name(&ev.label),
     );
 
+    let trimmed_filter = state.filter_text.trim();
+    let raw_workload_id = state.selected_workload_id.as_deref();
     let selection = DebugSelectionState {
-        workload_id: state
-            .selected_workload_id
-            .as_deref()
-            .map(|id| sanitize_debug_text(id, 128)),
+        workload_id: raw_workload_id.map(sanitize_debug_workload_id),
         workload_label: state
             .selected_workload()
-            .map(|row| sanitize_debug_text(&row.group.display_name(), 96)),
+            .map(|row| sanitize_debug_workload_label(&row.group.display_name(), raw_workload_id)),
         workload_marker: state
             .handoff_state()
-            .and_then(|handoff| handoff.requested_workload.clone()),
-        filter_text: (!state.filter_text.trim().is_empty())
-            .then(|| sanitize_debug_text(state.filter_text.trim(), 96)),
+            .and_then(|handoff| handoff.requested_workload.as_deref())
+            .map(sanitize_debug_workload_marker),
+        filter_active: !trimmed_filter.is_empty(),
+        filter_len: trimmed_filter.chars().count(),
         inspector_open: state.inspector_open,
     };
 
@@ -345,13 +359,18 @@ pub fn emit_debug_state(
         .map_err(|err| HandoffError::Io(err.to_string()))
 }
 
+/// Default maximum time [`TuiSessionGuard::detach`] waits for background peer joins before
+/// returning control to terminal teardown (stalled connect/startup workers finish on the reaper).
+pub const DEFAULT_TUI_DETACH_BUDGET: Duration = Duration::from_millis(250);
+
 /// RAII shutdown guard ensuring TUI `MultiHostManager` streams and SSH helpers detach cleanly
-/// on normal quit, early error return, or drop, leaving zero orphaned worker threads.
+/// on normal quit, early error return, or drop without blocking terminal teardown on stalled peers.
 #[derive(Debug)]
 pub struct TuiSessionGuard {
     manager: Option<MultiHostManager>,
     streams_snapshot: DebugStreamSummary,
     report: Option<ShutdownReport>,
+    detach_budget: Duration,
 }
 
 impl TuiSessionGuard {
@@ -362,7 +381,15 @@ impl TuiSessionGuard {
             manager: Some(manager),
             streams_snapshot: streams,
             report: None,
+            detach_budget: DEFAULT_TUI_DETACH_BUDGET,
         }
+    }
+
+    /// Configures the bounded wait budget for joining peer workers on detach.
+    #[must_use]
+    pub const fn with_detach_budget(mut self, budget: Duration) -> Self {
+        self.detach_budget = budget;
+        self
     }
 
     /// Updates the tracked stream summary as live peers connect or disconnect.
@@ -387,22 +414,36 @@ impl TuiSessionGuard {
         }
     }
 
-    /// Whether all managed sessions have already been detached and joined.
+    /// Whether all managed sessions have already been detached from this guard.
     #[must_use]
     pub const fn is_detached(&self) -> bool {
         self.manager.is_none()
     }
 
-    /// Idempotently detaches and drops the [`MultiHostManager`], joining all peer worker threads
-    /// and terminating any child SSH tunnels cleanly.
+    /// Idempotently detaches and retires the [`MultiHostManager`] on a short-lived background
+    /// reaper thread with a bounded wait so stalled TCP connects never block TUI teardown.
     pub fn detach(&mut self, reason: ShutdownReason) -> ShutdownReport {
         if let Some(existing) = &self.report {
             return existing.clone();
         }
-        let report = evaluate_window_close_shutdown(false, &self.streams_snapshot, reason);
+        let mut report = evaluate_window_close_shutdown(false, &self.streams_snapshot, reason);
         if let Some(manager) = self.manager.take() {
             manager.set_consumer_active(false);
-            drop(manager);
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let spawned = thread::Builder::new()
+                .name(String::from("baro-tui-reap"))
+                .spawn(move || {
+                    drop(manager);
+                    let _ = tx.send(());
+                });
+            if spawned.is_ok()
+                && rx.recv_timeout(self.detach_budget).is_err()
+                && report.notice.is_none()
+            {
+                report.notice = Some(String::from(
+                    "Detached active streams cleanly (background teardown continuing)",
+                ));
+            }
         }
         self.streams_snapshot.detached = true;
         self.report = Some(report.clone());

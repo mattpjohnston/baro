@@ -2181,13 +2181,18 @@ fn run_handoff_open_live(
             st.push_peer_backfill(0, frames);
             st
         } else {
-            let mut native = NativeCollector::new();
-            let _ = native.collect()?;
-            std::thread::sleep(Duration::from_millis(80));
-            let snap = native.collect()?;
-            let mut st = AppState::with_palette(palette).with_lenses(lenses);
-            st.push_snapshot(snap);
-            st
+            let local_frames = load_local_daemon_backfill_for_handoff();
+            if local_frames.is_empty() {
+                let mut native = NativeCollector::new();
+                let _ = native.collect()?;
+                std::thread::sleep(Duration::from_millis(80));
+                let snap = native.collect()?;
+                let mut st = AppState::with_palette(palette).with_lenses(lenses);
+                st.push_snapshot(snap);
+                st
+            } else {
+                AppState::with_history(local_frames, palette).with_lenses(lenses)
+            }
         };
         load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
         let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
@@ -2219,6 +2224,16 @@ fn run_handoff_open_live(
         args.debug_state_out.as_deref(),
         Some(request.clone()),
     )
+}
+
+fn load_local_daemon_backfill_for_handoff() -> Vec<SystemSnapshot> {
+    #[cfg(unix)]
+    let endpoint = Some(Endpoint::Unix(default_socket_path()));
+    #[cfg(not(unix))]
+    let endpoint = Endpoint::parse(&format!("tcp://{}", default_tcp_addr())).ok();
+    endpoint
+        .and_then(|ep| fetch_backfill_snapshots(&[ep], None).ok())
+        .unwrap_or_default()
 }
 
 fn finish_handoff_noninteractive(
@@ -2385,21 +2400,60 @@ fn tui_window_state(terminal: &Terminal<CrosstermBackend<io::Stdout>>) -> Option
 }
 
 fn write_optional_tui_debug_state(
-    state: &AppState,
+    state: &mut AppState,
     terminal: &Terminal<CrosstermBackend<io::Stdout>>,
     out_path: Option<&Path>,
     detached: bool,
+    last_write_error: &mut Option<String>,
 ) {
-    if let Some(path) = out_path {
-        let snap = build_tui_debug_state(
-            state,
-            DebugInterface::Tui,
-            tui_window_state(terminal),
-            detached,
-        );
-        let mut sink = io::sink();
-        let _ = emit_debug_state(&snap, Some(path), &mut sink);
+    let Some(path) = out_path else {
+        return;
+    };
+    let snap = build_tui_debug_state(
+        state,
+        DebugInterface::Tui,
+        tui_window_state(terminal),
+        detached,
+    );
+    let mut sink = io::sink();
+    match emit_debug_state(&snap, Some(path), &mut sink) {
+        Ok(()) => *last_write_error = None,
+        Err(err) => {
+            let msg = err.to_string();
+            if last_write_error.as_deref() != Some(msg.as_str()) {
+                *last_write_error = Some(msg);
+                state.host_notice = Some(String::from("Could not write debug state output file"));
+            }
+        }
     }
+}
+
+fn finish_tui_terminal(
+    state: &mut AppState,
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    guard: TerminalGuard,
+    debug_state_out: Option<&Path>,
+    flush_warning: Option<String>,
+    debug_state_write_error: &mut Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_optional_tui_debug_state(
+        state,
+        &terminal,
+        debug_state_out,
+        true,
+        debug_state_write_error,
+    );
+    drop(terminal);
+    drop(guard);
+    if let Some(warning) = flush_warning {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
+    if let Some(err) = debug_state_write_error.take() {
+        return Err(cli_runtime_err(format!(
+            "failed to write debug state output: {err}"
+        )));
+    }
+    Ok(())
 }
 
 fn run_tui_offline_report(
@@ -2407,15 +2461,22 @@ fn run_tui_offline_report(
     debug_state_out: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_interactive_tty(true);
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut needs_redraw = true;
+    let mut debug_state_write_error: Option<String> = None;
 
     loop {
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
+            write_optional_tui_debug_state(
+                &mut state,
+                &terminal,
+                debug_state_out,
+                true,
+                &mut debug_state_write_error,
+            );
             needs_redraw = false;
         }
         if event::poll(Duration::from_millis(100))? {
@@ -2430,7 +2491,14 @@ fn run_tui_offline_report(
             }
         }
     }
-    Ok(())
+    finish_tui_terminal(
+        &mut state,
+        terminal,
+        guard,
+        debug_state_out,
+        None,
+        &mut debug_state_write_error,
+    )
 }
 
 fn load_palette(
@@ -3462,6 +3530,7 @@ fn run_tui(
             tick_rate
         };
     let mut needs_redraw = true;
+    let mut debug_state_write_error: Option<String> = None;
 
     loop {
         if pump_settings_worker(&mut state, worker.as_ref()) {
@@ -3475,7 +3544,13 @@ fn run_tui(
         }
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(&state, &terminal, debug_state_out, false);
+            write_optional_tui_debug_state(
+                &mut state,
+                &terminal,
+                debug_state_out,
+                false,
+                &mut debug_state_write_error,
+            );
             needs_redraw = false;
         }
 
@@ -3515,13 +3590,14 @@ fn run_tui(
 
     let flush_outcome =
         client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
-    write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
-    drop(terminal);
-    drop(guard);
-    if let Some(warning) = flush_outcome.warning_message() {
-        let _ = writeln!(io::stderr(), "{warning}");
-    }
-    Ok(())
+    finish_tui_terminal(
+        &mut state,
+        terminal,
+        guard,
+        debug_state_out,
+        flush_outcome.warning_message(),
+        &mut debug_state_write_error,
+    )
 }
 
 fn current_tui_stream_summary(state: &AppState) -> baro_core::handoff::DebugStreamSummary {
@@ -3532,6 +3608,38 @@ fn current_tui_stream_summary(state: &AppState) -> baro_core::handoff::DebugStre
         state.is_offline_only(),
         false,
     )
+}
+
+fn drain_tui_multi_updates(
+    session_guard: &mut TuiSessionGuard,
+    state: &mut AppState,
+    pending_handoff: &mut Option<HandoffRequest>,
+    marker_poll_interval: Duration,
+    next_marker_poll: &mut Instant,
+) -> bool {
+    let Some(mgr) = session_guard.manager_mut() else {
+        return false;
+    };
+    let _ = mgr.retry_dead_workers();
+    let updates = mgr.drain_updates();
+    if !updates.is_empty() {
+        for upd in updates {
+            state.apply_peer_update(upd);
+        }
+        if !state.history.is_empty()
+            && let Some(req) = pending_handoff.take()
+        {
+            let _ = apply_handoff_to_tui_state(state, &req);
+        }
+        let _ = state.refresh_markers_file();
+        *next_marker_poll = Instant::now() + marker_poll_interval;
+        return true;
+    }
+    if Instant::now() >= *next_marker_poll {
+        *next_marker_poll = Instant::now() + marker_poll_interval;
+        return state.refresh_markers_file();
+    }
+    false
 }
 
 fn run_tui_multi(
@@ -3567,31 +3675,19 @@ fn run_tui_multi(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut needs_redraw = true;
+    let mut debug_state_write_error: Option<String> = None;
     let marker_poll_interval = Duration::from_millis(250);
     let mut next_marker_poll = Instant::now() + marker_poll_interval;
 
     loop {
-        if let Some(mgr) = session_guard.manager_mut() {
-            let _ = mgr.retry_dead_workers();
-            let updates = mgr.drain_updates();
-            if !updates.is_empty() {
-                for upd in updates {
-                    state.apply_peer_update(upd);
-                }
-                if !state.history.is_empty()
-                    && let Some(req) = pending_handoff.take()
-                {
-                    let _ = apply_handoff_to_tui_state(&mut state, &req);
-                }
-                let _ = state.refresh_markers_file();
-                next_marker_poll = Instant::now() + marker_poll_interval;
-                needs_redraw = true;
-            } else if Instant::now() >= next_marker_poll {
-                if state.refresh_markers_file() {
-                    needs_redraw = true;
-                }
-                next_marker_poll = Instant::now() + marker_poll_interval;
-            }
+        if drain_tui_multi_updates(
+            &mut session_guard,
+            &mut state,
+            &mut pending_handoff,
+            marker_poll_interval,
+            &mut next_marker_poll,
+        ) {
+            needs_redraw = true;
         }
         session_guard.update_streams(current_tui_stream_summary(&state));
         if pump_settings_worker(&mut state, worker.as_ref()) {
@@ -3608,7 +3704,13 @@ fn run_tui_multi(
 
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(&state, &terminal, debug_state_out, false);
+            write_optional_tui_debug_state(
+                &mut state,
+                &terminal,
+                debug_state_out,
+                false,
+                &mut debug_state_write_error,
+            );
             needs_redraw = false;
         }
 
@@ -3640,13 +3742,14 @@ fn run_tui_multi(
     state.record_shutdown(shutdown_report);
     let flush_outcome =
         client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
-    write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
-    drop(terminal);
-    drop(guard);
-    if let Some(warning) = flush_outcome.warning_message() {
-        let _ = writeln!(io::stderr(), "{warning}");
-    }
-    Ok(())
+    finish_tui_terminal(
+        &mut state,
+        terminal,
+        guard,
+        debug_state_out,
+        flush_outcome.warning_message(),
+        &mut debug_state_write_error,
+    )
 }
 
 #[cfg(test)]

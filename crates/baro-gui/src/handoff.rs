@@ -15,7 +15,8 @@ use baro_core::handoff::{
     DebugSelectionState, DebugStateSnapshot, DebugWindowState, HandoffError, HandoffRequest,
     HistoryCursorTarget, debug_transport_tag, find_matching_workload_id, offline_report_debug_host,
     peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
-    sanitize_debug_text, write_debug_state_file,
+    sanitize_debug_lens_name, sanitize_debug_workload_id, sanitize_debug_workload_label,
+    sanitize_debug_workload_marker, write_debug_state_file,
 };
 use baro_core::hosts::PeerStatus;
 
@@ -36,12 +37,15 @@ pub struct DebugWindowMetrics {
 }
 
 /// Configuration for desktop `--debug-state` and `--debug-state-out` emission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GuiDebugStateConfig {
     /// When `true`, emit one rendered snapshot and request a clean app quit.
     pub one_shot: bool,
     /// Optional atomic output file path (when `None`, writes JSON to stdout).
     pub out_path: Option<PathBuf>,
+    /// Optional error slot populated when one-shot `--debug-state` emission fails so `main`
+    /// exits non-zero instead of silently returning `0`.
+    pub exit_error_slot: Option<Arc<Mutex<Option<String>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -151,7 +155,8 @@ pub fn apply_handoff_to_gui_state(
     let mut notices: Vec<String> = Vec::new();
     if let Some(target_host) = request.host.as_deref() {
         let Some(idx) = find_gui_host_index(state, target_host) else {
-            let msg = format!("Handoff host `{target_host}` is not configured in this session");
+            let safe_host = sanitize_debug_host_label(target_host);
+            let msg = format!("Handoff host `{safe_host}` is not configured in this session");
             state.host_notice = Some(msg.clone());
             return DebugHandoffState::from_request(request, false, Some(msg));
         };
@@ -162,15 +167,25 @@ pub fn apply_handoff_to_gui_state(
         if let Some(idx) = resolve_handoff_lens_index(&state.lenses, raw_lens) {
             state.set_lens(idx);
         } else {
-            notices.push(format!("Unknown or hidden handoff lens `{raw_lens}`"));
+            let safe_lens = sanitize_debug_lens_name(raw_lens);
+            notices.push(format!("Unknown or hidden handoff lens `{safe_lens}`"));
         }
     }
 
+    let mut time_unavailable = false;
     match resolve_history_cursor(state.history(), request) {
         HistoryCursorTarget::Live => {}
         HistoryCursorTarget::EmptyHistory => {
             notices.push(String::from(
                 "Requested time window pending telemetry samples",
+            ));
+        }
+        HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms,
+        } => {
+            time_unavailable = true;
+            notices.push(format!(
+                "Requested sample at {missing_timestamp_ms} ms is unavailable in retained history"
             ));
         }
         HistoryCursorTarget::Single { index, .. } => {
@@ -193,14 +208,24 @@ pub fn apply_handoff_to_gui_state(
         if let Some(id) = matched {
             state.select_workload(id, false);
         } else {
+            let safe_marker = sanitize_debug_workload_marker(marker);
             notices.push(format!(
-                "Workload marker `{marker}` not active in current sample"
+                "Workload marker `{safe_marker}` not active in current sample"
             ));
         }
     }
 
     let notice = (!notices.is_empty()).then(|| notices.join("; "));
-    DebugHandoffState::from_request(request, true, notice)
+    DebugHandoffState::from_request(request, !time_unavailable, notice)
+}
+
+/// Returns `true` when `state`'s active host matches `alias` (or `alias` is `None`).
+#[must_use]
+pub fn gui_active_host_matches_handoff(state: &GuiState, alias: Option<&str>) -> bool {
+    let Some(alias) = alias else {
+        return true;
+    };
+    find_gui_host_index(state, alias) == Some(state.active_host_index())
 }
 
 fn find_gui_host_index(state: &GuiState, alias: &str) -> Option<usize> {
@@ -279,21 +304,21 @@ pub fn build_gui_debug_state(
         (active_label, hosts)
     };
 
-    let requested_lens = sanitize_debug_text(state.lenses.label(state.lens), 64);
-    let active_lens = sanitize_debug_text(&state.lens_label(), 64);
+    let requested_lens = sanitize_debug_lens_name(state.lenses.label(state.lens));
+    let active_lens = sanitize_debug_lens_name(&state.lens_label());
 
+    let raw_workload_id = state.selected_workload_id.as_deref();
     let selection = DebugSelectionState {
-        workload_id: state
-            .selected_workload_id
-            .as_deref()
-            .map(|id| sanitize_debug_text(id, 128)),
+        workload_id: raw_workload_id.map(sanitize_debug_workload_id),
         workload_label: active_view
             .selected_workload
-            .map(|row| sanitize_debug_text(&row.group.display_name(), 96)),
+            .map(|row| sanitize_debug_workload_label(&row.group.display_name(), raw_workload_id)),
         workload_marker: view
             .handoff_state()
-            .and_then(|handoff| handoff.requested_workload.clone()),
-        filter_text: None,
+            .and_then(|handoff| handoff.requested_workload.as_deref())
+            .map(sanitize_debug_workload_marker),
+        filter_active: false,
+        filter_len: 0,
         inspector_open: state.inspector_open,
     };
 

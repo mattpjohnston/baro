@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use baro_core::handoff::{
-    DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugCursorState,
-    DebugGapState, DebugHandoffState, DebugHostEntry, DebugInterface, DebugSelectionState,
-    DebugStateSnapshot, DebugWindowState, HandoffError, HandoffRequest, HandoffRouteKind,
-    HistoryCursorTarget, MAX_HANDOFF_URI_BYTES, MAX_WINDOW_SECS, ShutdownPhase, ShutdownReason,
-    evaluate_window_close_shutdown, find_matching_workload_id, is_baro_uri_candidate,
-    parse_handoff_uri, resolve_handoff_lens_index, resolve_history_cursor,
-    sanitize_debug_host_label, sanitize_debug_text, summarize_debug_streams,
-    write_debug_state_file,
+    DEBUG_REDACTED, DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode,
+    DebugCursorState, DebugGapState, DebugHandoffState, DebugHostEntry, DebugInterface,
+    DebugSelectionState, DebugStateSnapshot, DebugWindowState, HandoffError, HandoffRequest,
+    HandoffRouteKind, HistoryCursorTarget, MAX_HANDOFF_URI_BYTES, MAX_WINDOW_SECS, ShutdownPhase,
+    ShutdownReason, evaluate_window_close_shutdown, find_matching_workload_id,
+    is_baro_uri_candidate, parse_handoff_uri, resolve_handoff_lens_index, resolve_history_cursor,
+    sanitize_debug_host_label, sanitize_debug_lens_name, sanitize_debug_text,
+    sanitize_debug_workload_id, sanitize_debug_workload_label, sanitize_debug_workload_marker,
+    summarize_debug_streams, write_debug_state_file,
 };
 use baro_core::history::HistoryStore;
 use baro_core::hosts::PeerStatus;
@@ -216,6 +217,31 @@ fn resolves_history_cursor_lenses_and_workload_markers() -> Result<(), Box<dyn s
         }
     ));
 
+    // Expired explicit `from`/`to` timestamps must never silently snap to unrelated retained frames.
+    let expired_pair = parse_handoff_uri("baro://host/linux-ml?from=1000&to=2000")?;
+    assert_eq!(
+        resolve_history_cursor(&history, &expired_pair),
+        HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms: 1_000,
+        }
+    );
+    let missing_to = parse_handoff_uri(&format!(
+        "baro://host/linux-ml?from={first_ts}&to=9999999999999"
+    ))?;
+    assert_eq!(
+        resolve_history_cursor(&history, &missing_to),
+        HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms: 9_999_999_999_999,
+        }
+    );
+    let expired_single = parse_handoff_uri("baro://host/linux-ml?from=1000")?;
+    assert_eq!(
+        resolve_history_cursor(&history, &expired_single),
+        HistoryCursorTarget::Unavailable {
+            missing_timestamp_ms: 1_000,
+        }
+    );
+
     let book = LensBook::default();
     assert!(resolve_handoff_lens_index(&book, "Compute").is_some());
     assert!(resolve_handoff_lens_index(&book, "ml").is_some());
@@ -338,7 +364,8 @@ fn debug_state_validates_redaction_and_writes_atomically() -> Result<(), Box<dyn
             workload_id: Some(String::from("session:baro:oap:demo-1")),
             workload_label: Some(String::from("train_eval.py")),
             workload_marker: Some(String::from("oap:demo-1")),
-            filter_text: None,
+            filter_active: false,
+            filter_len: 0,
             inspector_open: false,
         },
         cursor: DebugCursorState {
@@ -378,6 +405,125 @@ fn debug_state_validates_redaction_and_writes_atomically() -> Result<(), Box<dyn
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+fn minimal_debug_snapshot() -> DebugStateSnapshot {
+    DebugStateSnapshot {
+        schema: String::from(DEBUG_STATE_SCHEMA_ID),
+        schema_version: DEBUG_STATE_SCHEMA_VERSION,
+        interface: DebugInterface::Gui,
+        window: None,
+        active_host: Some(String::from("linux-ml")),
+        hosts: vec![],
+        active_lens: String::from("Compute"),
+        requested_lens: String::from("Compute"),
+        selection: DebugSelectionState::default(),
+        cursor: DebugCursorState::default(),
+        gaps: DebugGapState::default(),
+        offline_mode: false,
+        modal: None,
+        active_streams: summarize_debug_streams([], false, false, false),
+        handoff: None,
+        shutdown: None,
+    }
+}
+
+#[test]
+fn debug_state_allowlist_redacts_paths_credentials_and_userinfo() {
+    let base = minimal_debug_snapshot();
+    for sensitive in [
+        "/custom/secret/path",
+        "token=abc123",
+        "alice@secret.internal",
+    ] {
+        assert_eq!(sanitize_debug_host_label(sensitive), "endpoint");
+        assert_eq!(sanitize_debug_lens_name(sensitive), DEBUG_REDACTED);
+        assert_eq!(sanitize_debug_workload_marker(sensitive), DEBUG_REDACTED);
+        assert_eq!(sanitize_debug_workload_id(sensitive), DEBUG_REDACTED);
+        assert_eq!(
+            sanitize_debug_workload_label(sensitive, Some("session:opaque-private-tag")),
+            DEBUG_REDACTED
+        );
+        assert_eq!(sanitize_debug_text(sensitive, 128), DEBUG_REDACTED);
+
+        let mut bad_lens = base.clone();
+        bad_lens.active_lens = sensitive.to_owned();
+        assert!(bad_lens.validate().is_err(), "active_lens: {sensitive}");
+
+        let mut bad_wid = base.clone();
+        bad_wid.selection.workload_id = Some(sensitive.to_owned());
+        assert!(bad_wid.validate().is_err(), "workload_id: {sensitive}");
+
+        let mut bad_handoff = base.clone();
+        bad_handoff.handoff = Some(DebugHandoffState {
+            route: HandoffRouteKind::Host,
+            requested_host: Some(sensitive.to_owned()),
+            requested_lens: None,
+            requested_workload: None,
+            from_ms: None,
+            to_ms: None,
+            window_secs: None,
+            applied: false,
+            notice: None,
+        });
+        assert!(bad_handoff.validate().is_err(), "handoff: {sensitive}");
+    }
+}
+
+#[test]
+fn debug_state_allowlist_redacts_opaque_sessions_and_raw_handoff_fields() {
+    let opaque_session = "session:opaque-private-tag";
+    assert_eq!(sanitize_debug_host_label(opaque_session), "endpoint");
+    assert_eq!(sanitize_debug_lens_name(opaque_session), DEBUG_REDACTED);
+    assert_eq!(
+        sanitize_debug_workload_marker(opaque_session),
+        DEBUG_REDACTED
+    );
+    assert_eq!(sanitize_debug_workload_id(opaque_session), DEBUG_REDACTED);
+
+    let mut bad_session = minimal_debug_snapshot();
+    bad_session.selection.workload_id = Some(opaque_session.to_owned());
+    assert!(bad_session.validate().is_err());
+
+    assert_eq!(
+        sanitize_debug_workload_label("plain-looking-name", Some("session:opaque-123")),
+        DEBUG_REDACTED
+    );
+    assert_eq!(
+        sanitize_debug_workload_label(
+            "train_eval.py \u{00B7} Vision-ft",
+            Some("tree:1010:train_eval.py")
+        ),
+        "train_eval.py \u{00B7} Vision-ft"
+    );
+
+    let raw_req = HandoffRequest {
+        route: HandoffRouteKind::Host,
+        host: Some(String::from("alice@secret.internal")),
+        from_ms: None,
+        to_ms: None,
+        window_secs: None,
+        lens: Some(String::from("token=abc123")),
+        workload: Some(String::from("custom/secret/path")),
+    };
+    let sanitized_handoff = DebugHandoffState::from_request(
+        &raw_req,
+        false,
+        Some(String::from("failed at /custom/secret/path")),
+    );
+    assert_eq!(
+        sanitized_handoff.requested_host.as_deref(),
+        Some("endpoint")
+    );
+    assert_eq!(
+        sanitized_handoff.requested_lens.as_deref(),
+        Some(DEBUG_REDACTED)
+    );
+    assert_eq!(
+        sanitized_handoff.requested_workload.as_deref(),
+        Some(DEBUG_REDACTED)
+    );
+    assert_eq!(sanitized_handoff.notice.as_deref(), Some(DEBUG_REDACTED));
 }
 
 proptest! {
