@@ -11,18 +11,24 @@ use std::time::{Duration, Instant};
 
 use baro_core::handoff::{
     DEBUG_REDACTED, DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode,
-    DebugInterface, DebugStateSnapshot, HandoffRouteKind, ShutdownPhase, ShutdownReason,
-    parse_handoff_uri, summarize_debug_streams,
+    DebugInterface, DebugStateSnapshot, HandoffError, HandoffRouteKind, ShutdownPhase,
+    ShutdownReason, parse_handoff_uri, summarize_debug_streams,
 };
 use baro_core::hosts::{Endpoint, PeerStatus};
 use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample};
 use baro_tui::app::AppState;
-use baro_tui::handoff_cli::{TuiSessionGuard, apply_handoff_to_tui_state, build_tui_debug_state};
-use baro_tui::theme::ThemeKind;
+use baro_tui::handoff_cli::{
+    TuiSessionGuard, apply_handoff_to_tui_state, build_tui_debug_state,
+    sync_tui_debug_state_write_result,
+};
+use baro_tui::theme::{ThemeKind, ThemePalette};
+use baro_tui::ui;
 use barod::client::{ManagerConfig, MultiHostManager, PeerSpec};
 use barod::server::{DaemonConfig, DaemonServer};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 static TUI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -522,5 +528,220 @@ fn tui_session_guard_detaches_promptly_when_remote_endpoint_is_stalled()
     assert!(guard.is_detached());
 
     drop(blackhole);
+    Ok(())
+}
+
+#[test]
+fn cli_redacts_opaque_and_ip_port_workload_markers_and_rejects_unavailable_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cli = CliSandbox::new("marker-and-once")?;
+
+    for blocked in ["rex:block:1234", "10.1.2.3:47621"] {
+        let uri = format!("baro://host/linux-ml?lens=Compute&workload={blocked}");
+        let out = cli.run(&["open", &uri, "--demo", "--once", "--debug-state"])?;
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout)?;
+        let snap = DebugStateSnapshot::from_json_str(&text)?;
+        assert!(!text.contains(blocked), "JSON leaked {blocked}: {text}");
+        assert_eq!(
+            snap.selection.workload_marker.as_deref(),
+            Some(DEBUG_REDACTED)
+        );
+        let handoff = snap.handoff.ok_or("missing handoff")?;
+        assert_eq!(handoff.requested_workload.as_deref(), Some(DEBUG_REDACTED));
+        assert!(
+            handoff
+                .notice
+                .as_deref()
+                .is_some_and(|n| !n.contains(blocked) && n.contains(DEBUG_REDACTED))
+        );
+    }
+
+    for valid in ["baro:build-1", "oap:run-42", "cargo"] {
+        let uri = format!("baro://host/linux-ml?lens=Compute&workload={valid}");
+        let out = cli.run(&["open", &uri, "--demo", "--once", "--debug-state"])?;
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let snap = DebugStateSnapshot::from_json_str(&String::from_utf8(out.stdout)?)?;
+        assert_eq!(snap.selection.workload_marker.as_deref(), Some(valid));
+    }
+
+    // Ordinary `--once --json` must exit non-zero without printing latest sample when exact `from` is missing.
+    let miss = cli.run(&[
+        "open",
+        "baro://open?from=1765320118999",
+        "--demo",
+        "--once",
+        "--json",
+    ])?;
+    assert!(!miss.status.success());
+    assert_eq!(miss.stdout, b"");
+    let err = String::from_utf8(miss.stderr)?;
+    assert!(
+        err.contains("1765320118999") && err.contains("unavailable"),
+        "{err}"
+    );
+
+    // Interactive TUI state also surfaces unavailable timestamp visibly in `host_notice`.
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let mut tui_state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    let req = parse_handoff_uri("baro://open?from=1765320118999")?;
+    let outcome = apply_handoff_to_tui_state(&mut tui_state, &req)?;
+    assert!(!outcome.applied);
+    assert!(
+        tui_state
+            .active_notice()
+            .is_some_and(|n| n.contains("1765320118999") && n.contains("unavailable"))
+    );
+    Ok(())
+}
+
+#[test]
+fn with_history_preserves_full_900_frame_backfill_and_detach_without_joining_is_nonblocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(900);
+    let oldest_ts = frames.first().ok_or("frame 0")?.timestamp_ms;
+    let latest_ts = frames.last().ok_or("frame 899")?.timestamp_ms;
+
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    assert_eq!(state.history.len(), 900);
+    let uri = format!("baro://open?from={oldest_ts}&to={latest_ts}");
+    let req = parse_handoff_uri(&uri)?;
+    let outcome = apply_handoff_to_tui_state(&mut state, &req)?;
+    assert!(outcome.applied);
+    assert_eq!(
+        state.pinned_baseline().map(|p| p.timestamp_ms),
+        Some(oldest_ts)
+    );
+
+    // `detach_without_joining()` returns immediately (<50ms) even on a 3s stalled TCP listener.
+    let blackhole = TcpListener::bind("127.0.0.1:0")?;
+    let addr = blackhole.local_addr()?;
+    let stalled_mgr = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("stalled-fallback")?,
+            endpoints: vec![Endpoint::parse(&format!("tcp://{addr}"))?],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(3),
+            stream_read_timeout: Duration::from_secs(3),
+            ..ManagerConfig::default()
+        },
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    let started = Instant::now();
+    stalled_mgr.detach_without_joining();
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "detach_without_joining must not block on stalled worker (elapsed: {:?})",
+        started.elapsed()
+    );
+    drop(blackhole);
+
+    // `signal_shutdown()` flips worker stop flag so a responsive remote worker closes cleanly.
+    let server = DaemonServer::spawn(
+        SimCollector::with_scenario(7, SimScenario::MlDataloader),
+        DaemonConfig::default(),
+    )?;
+    let (live_addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let live_mgr = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("live-signal")?,
+            endpoints: vec![Endpoint::parse(&format!("tcp://{live_addr}"))?],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_millis(500),
+            stream_read_timeout: Duration::from_millis(50),
+            ..ManagerConfig::default()
+        },
+    );
+    let stop_started = Instant::now();
+    live_mgr.signal_shutdown();
+    drop(live_mgr);
+    assert!(stop_started.elapsed() < Duration::from_secs(1));
+    server.shutdown();
+    let _ = listener.join();
+    Ok(())
+}
+
+fn render_tui_text(state: &AppState, cols: u16, rows: u16) -> String {
+    let backend = TestBackend::new(cols, rows);
+    let Ok(mut terminal) = Terminal::new(backend);
+    let Ok(_) = terminal.draw(|frame| ui::render(frame, state));
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn tui_debug_state_notice_surfaces_in_live_and_offline_views_and_clears_on_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut live = AppState::with_history(
+        sim.preseed_history(5),
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    let mut last_err: Option<String> = None;
+
+    assert!(sync_tui_debug_state_write_result(
+        &mut live,
+        Err(HandoffError::Io(String::from("permission denied"))),
+        &mut last_err
+    ));
+    assert!(!sync_tui_debug_state_write_result(
+        &mut live,
+        Err(HandoffError::Io(String::from("permission denied"))),
+        &mut last_err
+    ));
+    let live_err_screen = render_tui_text(&live, 100, 30);
+    assert!(
+        live_err_screen.contains("Could not write debug state output file"),
+        "live screen missing error notice:\n{live_err_screen}"
+    );
+    assert!(sync_tui_debug_state_write_result(
+        &mut live,
+        Ok(()),
+        &mut last_err
+    ));
+    assert_eq!(last_err, None);
+    let live_ok_screen = render_tui_text(&live, 100, 30);
+    assert!(!live_ok_screen.contains("Could not write debug state output file"));
+
+    // Offline report viewer also visibly renders `debug_state_notice` and clears it on recovery.
+    let mut offline = AppState::new(ThemeKind::Dark);
+    let doc = IncidentReport::from_snapshots(&[], None, ReportBuildOptions::default())?;
+    offline.open_offline_viewer(doc, None);
+    assert!(sync_tui_debug_state_write_result(
+        &mut offline,
+        Err(HandoffError::Io(String::from("read-only fs"))),
+        &mut last_err
+    ));
+    let offline_err_screen = render_tui_text(&offline, 100, 30);
+    assert!(
+        offline_err_screen.contains("Could not write debug state output file"),
+        "offline report screen missing error notice:\n{offline_err_screen}"
+    );
+    assert!(sync_tui_debug_state_write_result(
+        &mut offline,
+        Ok(()),
+        &mut last_err
+    ));
+    let offline_ok_screen = render_tui_text(&offline, 100, 30);
+    assert!(!offline_ok_screen.contains("Could not write debug state output file"));
     Ok(())
 }

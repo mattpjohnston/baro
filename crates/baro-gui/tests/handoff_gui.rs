@@ -598,3 +598,106 @@ fn gui_debug_state_output_errors_propagate_for_oneshot_and_surface_for_continuou
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn hostless_pending_handoff_stays_bound_to_original_peer_origin_and_unavailable_surfaces_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim_a = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames_a = sim_a.preseed_history(120);
+    let mut sim_b = SimCollector::with_scenario(11, SimScenario::AgentsMemory);
+    let frames_b = sim_b.preseed_history(120);
+
+    // Host A ("alpha") starts empty; Host B ("beta") is already populated.
+    let mut state = GuiState::with_peers(
+        vec![
+            (
+                HostId::new("alpha")?,
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(1),
+                },
+            ),
+            (
+                HostId::new("beta")?,
+                PeerStatus::Connected {
+                    transport: String::from("tcp"),
+                    rtt_ms: Some(2),
+                },
+            ),
+        ],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    state.apply_peer_update(PeerUpdate::Backfill {
+        host_idx: 1,
+        frames: frames_b,
+        status: PeerStatus::Connected {
+            transport: String::from("tcp"),
+            rtt_ms: Some(2),
+        },
+    });
+
+    let (view, mut vcx) =
+        mount_handoff_window(state, TelemetrySource::Detached, 1120.0, 700.0, None)?;
+
+    // Queue a hostless investigation on empty host A ("alpha").
+    let hostless_req = parse_handoff_uri("baro://open?window=30&lens=Compute")?;
+    let outcome = vcx.update_entity(&view, |gui, cx| {
+        gui.apply_handoff_request(&hostless_req, cx)
+    });
+    assert!(outcome.applied);
+
+    // Switch to already-populated host B ("beta") before A gets backfill: B must NOT consume A's request.
+    let beta_consumed = vcx.update_entity(&view, |gui, cx| {
+        gui.state.select_host(1);
+        let applied = gui.apply_pending_handoff_if_ready();
+        cx.notify();
+        applied
+    });
+    assert!(
+        !beta_consumed,
+        "host B must not consume a hostless investigation bound to host A"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot().cursor.mode),
+        DebugCursorMode::Live
+    );
+
+    // Backfill arrives for A; switch back to A -> A consumes and applies the pending investigation.
+    let alpha_consumed = vcx.update_entity(&view, |gui, cx| {
+        gui.state.apply_peer_update(PeerUpdate::Backfill {
+            host_idx: 0,
+            frames: frames_a,
+            status: PeerStatus::Connected {
+                transport: String::from("tcp"),
+                rtt_ms: Some(1),
+            },
+        });
+        gui.state.select_host(0);
+        let applied = gui.apply_pending_handoff_if_ready();
+        cx.notify();
+        applied
+    });
+    assert!(
+        alpha_consumed,
+        "host A must consume its bound pending investigation"
+    );
+    let snap = vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot());
+    assert_eq!(snap.active_host.as_deref(), Some("alpha"));
+    assert_eq!(snap.cursor.mode, DebugCursorMode::Scrubbed);
+    assert!(snap.cursor.pinned_pair.is_some_and(|p| p.comparison_ready));
+
+    // Unavailable explicit timestamp in GUI visibly populates `state.host_notice`.
+    let miss_req = parse_handoff_uri("baro://open?from=1765320118999")?;
+    let miss = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&miss_req, cx));
+    assert!(!miss.applied);
+    let notice = vcx.read_entity(&view, |gui, _| gui.state.host_notice.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|n| n.contains("1765320118999") && n.contains("unavailable"))
+    );
+    Ok(())
+}

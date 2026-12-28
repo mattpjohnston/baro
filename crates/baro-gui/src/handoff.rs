@@ -13,10 +13,12 @@ use baro_core::handoff::{
     DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugCursorState,
     DebugGapState, DebugHandoffState, DebugHostEntry, DebugInterface, DebugPinnedPair,
     DebugSelectionState, DebugStateSnapshot, DebugWindowState, HandoffError, HandoffRequest,
-    HistoryCursorTarget, debug_transport_tag, find_matching_workload_id, offline_report_debug_host,
-    peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
-    sanitize_debug_lens_name, sanitize_debug_workload_id, sanitize_debug_workload_label,
-    sanitize_debug_workload_marker, write_debug_state_file,
+    HistoryCursorTarget, debug_transport_tag, find_matching_workload_id,
+    format_handoff_missing_workload_notice, format_handoff_unavailable_sample_notice,
+    format_handoff_unknown_host_notice, format_handoff_unknown_lens_notice,
+    offline_report_debug_host, peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor,
+    sanitize_debug_host_label, sanitize_debug_lens_name, sanitize_debug_workload_id,
+    sanitize_debug_workload_label, sanitize_debug_workload_marker, write_debug_state_file,
 };
 use baro_core::hosts::PeerStatus;
 
@@ -155,8 +157,7 @@ pub fn apply_handoff_to_gui_state(
     let mut notices: Vec<String> = Vec::new();
     if let Some(target_host) = request.host.as_deref() {
         let Some(idx) = find_gui_host_index(state, target_host) else {
-            let safe_host = sanitize_debug_host_label(target_host);
-            let msg = format!("Handoff host `{safe_host}` is not configured in this session");
+            let msg = format_handoff_unknown_host_notice(target_host);
             state.host_notice = Some(msg.clone());
             return DebugHandoffState::from_request(request, false, Some(msg));
         };
@@ -167,8 +168,7 @@ pub fn apply_handoff_to_gui_state(
         if let Some(idx) = resolve_handoff_lens_index(&state.lenses, raw_lens) {
             state.set_lens(idx);
         } else {
-            let safe_lens = sanitize_debug_lens_name(raw_lens);
-            notices.push(format!("Unknown or hidden handoff lens `{safe_lens}`"));
+            notices.push(format_handoff_unknown_lens_notice(raw_lens));
         }
     }
 
@@ -184,9 +184,9 @@ pub fn apply_handoff_to_gui_state(
             missing_timestamp_ms,
         } => {
             time_unavailable = true;
-            notices.push(format!(
-                "Requested sample at {missing_timestamp_ms} ms is unavailable in retained history"
-            ));
+            let msg = format_handoff_unavailable_sample_notice(missing_timestamp_ms);
+            state.host_notice = Some(msg.clone());
+            notices.push(msg);
         }
         HistoryCursorTarget::Single { index, .. } => {
             scrub_gui_to_index(state, index);
@@ -208,10 +208,7 @@ pub fn apply_handoff_to_gui_state(
         if let Some(id) = matched {
             state.select_workload(id, false);
         } else {
-            let safe_marker = sanitize_debug_workload_marker(marker);
-            notices.push(format!(
-                "Workload marker `{safe_marker}` not active in current sample"
-            ));
+            notices.push(format_handoff_missing_workload_notice(marker));
         }
     }
 

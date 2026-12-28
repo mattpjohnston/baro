@@ -3985,20 +3985,34 @@ impl MultiHostManager {
     }
 }
 
+impl MultiHostManager {
+    /// Signals all active and retired peer workers to stop and terminates helper children.
+    pub fn signal_shutdown(&self) {
+        for worker in &self.workers {
+            worker.stop.store(true, Ordering::Release);
+        }
+        for worker in &self.retired {
+            worker.stop.store(true, Ordering::Release);
+        }
+        for worker in &self.workers {
+            kill_registry_children(&worker.children);
+        }
+        for worker in &self.retired {
+            kill_registry_children(&worker.children);
+        }
+    }
+
+    /// Signals shutdown and drops worker join handles without blocking on `.join()`.
+    pub fn detach_without_joining(mut self) {
+        self.signal_shutdown();
+        self.workers.clear();
+        self.retired.clear();
+    }
+}
+
 impl Drop for MultiHostManager {
     fn drop(&mut self) {
-        for worker in &self.workers {
-            worker.stop.store(true, Ordering::Release);
-        }
-        for worker in &self.retired {
-            worker.stop.store(true, Ordering::Release);
-        }
-        for worker in &self.workers {
-            kill_registry_children(&worker.children);
-        }
-        for worker in &self.retired {
-            kill_registry_children(&worker.children);
-        }
+        self.signal_shutdown();
         for mut worker in self.workers.drain(..) {
             if let Some(handle) = worker.handle.take() {
                 let _ = handle.join();

@@ -828,6 +828,12 @@ impl ExternalPrefsWatch {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingHandoff {
+    request: HandoffRequest,
+    target_origin: Option<baro_core::hosts::PeerOrigin>,
+}
+
 #[derive(Debug, Default)]
 struct HandoffDebugRuntime {
     last_window_metrics: Option<DebugWindowMetrics>,
@@ -835,7 +841,7 @@ struct HandoffDebugRuntime {
     last_debug_state_json: Option<String>,
     last_debug_state_error: Option<String>,
     handoff_state: Option<DebugHandoffState>,
-    pending_handoff: Option<HandoffRequest>,
+    pending_handoff: Option<PendingHandoff>,
     shutdown_report: Option<ShutdownReport>,
 }
 
@@ -1235,8 +1241,12 @@ impl BaroGuiView {
                 || request.to_ms.is_some()
                 || request.window_secs.is_some()
                 || request.workload.is_some());
+        let target_origin = self.state.active_peer_origin().cloned();
         self.handoff_rt.handoff_state = Some(outcome.clone());
-        self.handoff_rt.pending_handoff = needs_backfill.then_some(request);
+        self.handoff_rt.pending_handoff = needs_backfill.then_some(PendingHandoff {
+            request,
+            target_origin,
+        });
         outcome
     }
 
@@ -1269,21 +1279,33 @@ impl BaroGuiView {
         outcome
     }
 
-    /// Re-applies a queued `baro://` investigation once the target host receives telemetry history.
+    /// Re-applies a queued `baro://` investigation once the bound target host receives telemetry.
     pub fn apply_pending_handoff_if_ready(&mut self) -> bool {
         if self.is_offline_report_mode() || self.state.history().is_empty() {
             return false;
         }
-        let ready = self.handoff_rt.pending_handoff.as_ref().is_some_and(|req| {
-            crate::handoff::gui_active_host_matches_handoff(&self.state, req.host.as_deref())
-        });
+        let ready = self
+            .handoff_rt
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| {
+                let host_ok = crate::handoff::gui_active_host_matches_handoff(
+                    &self.state,
+                    pending.request.host.as_deref(),
+                );
+                let origin_ok = pending
+                    .target_origin
+                    .as_ref()
+                    .is_none_or(|origin| self.state.active_peer_origin() == Some(origin));
+                host_ok && origin_ok
+            });
         if !ready {
             return false;
         }
-        let Some(req) = self.handoff_rt.pending_handoff.take() else {
+        let Some(pending) = self.handoff_rt.pending_handoff.take() else {
             return false;
         };
-        let outcome = apply_handoff_to_gui_state(&mut self.state, &req, false);
+        let outcome = apply_handoff_to_gui_state(&mut self.state, &pending.request, false);
         self.handoff_rt.handoff_state = Some(outcome);
         true
     }
@@ -1297,8 +1319,9 @@ impl BaroGuiView {
     /// Cleanly detaches active telemetry streams on close/quit while preserving tray keep-alive
     /// semantics on window close when `keep_alive_in_tray` is active.
     ///
-    /// Live `MultiHostManager` teardown is retired onto a short-lived background reaper thread so
-    /// the UI thread never blocks behind a stalled connect or daemon startup timeout.
+    /// Live `MultiHostManager` teardown is retired onto a short-lived background reaper thread
+    /// (falling back to non-blocking `detach_without_joining` if spawning fails) so the UI thread
+    /// never blocks behind a stalled connect or daemon startup timeout.
     pub fn detach_sessions_for_shutdown(&mut self, reason: ShutdownReason) -> ShutdownReport {
         if let Some(existing) = &self.handoff_rt.shutdown_report
             && existing.phase == ShutdownPhase::Detached
@@ -1316,9 +1339,26 @@ impl BaroGuiView {
         let previous = std::mem::replace(&mut self.source, TelemetrySource::Detached);
         if let TelemetrySource::LiveMulti(manager) = previous {
             manager.set_consumer_active(false);
-            let _ = std::thread::Builder::new()
+            manager.signal_shutdown();
+            let slot = Arc::new(Mutex::new(Some(manager)));
+            let worker_slot = Arc::clone(&slot);
+            let spawned = std::thread::Builder::new()
                 .name(String::from("baro-gui-reap"))
-                .spawn(move || drop(manager));
+                .spawn(move || {
+                    let mgr = worker_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    drop(mgr);
+                });
+            if spawned.is_err()
+                && let Some(mgr) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                mgr.detach_without_joining();
+            }
         }
         self.open_main_window_cb = None;
         self.quit_app_cb = None;
@@ -1352,10 +1392,10 @@ impl BaroGuiView {
                     {
                         *guard = Some(msg.clone());
                     }
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!("baro-gui: {msg}\n"),
-                    );
+                    let mut stderr = std::io::stderr();
+                    let _ =
+                        std::io::Write::write_fmt(&mut stderr, format_args!("baro-gui: {msg}\n"));
+                    let _ = std::io::Write::flush(&mut stderr);
                 }
             }
             self.request_quit_app(cx);

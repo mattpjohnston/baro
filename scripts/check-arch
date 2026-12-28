@@ -508,17 +508,26 @@ if safety_violations:
         print(f"  {v}", file=sys.stderr)
     sys.exit(1)
 
-def check_forbidden_pattern(banner: str, dirs: list[str], pattern: str, err_fmt: str) -> None:
+def check_forbidden_pattern(
+    banner: str,
+    dirs: list[str],
+    pattern: str,
+    err_fmt: str,
+    allow_paths: dict[str, str] | None = None,
+) -> None:
     print(f"check-arch: {banner}", flush=True)
     regex = re.compile(pattern)
+    allowed_by_path = {p: re.compile(pat) for p, pat in (allow_paths or {}).items()}
     for d in dirs:
         if not os.path.isdir(d):
             continue
         hits = []
         for path in sorted(glob.glob(f"{d}/**/*.rs", recursive=True)):
+            rel = path.replace(os.sep, "/")
+            allow_re = allowed_by_path.get(rel)
             with open(path, 'r', encoding='utf-8') as f:
                 for lineno, line_text in enumerate(f, 1):
-                    if regex.search(line_text):
+                    if regex.search(line_text) and not (allow_re and allow_re.search(line_text)):
                         hits.append(f"{path}:{lineno}:{line_text.rstrip()}")
         if hits:
             for hit in hits:
@@ -537,6 +546,10 @@ check_forbidden_pattern(
     ["crates/baro-core/src", "crates/baro-collectors/src", "crates/baro-gui/src"],
     r'std::process::|\bCommand::new\b',
     "forbidden Command usage detected in {dir}",
+    allow_paths={
+        # macOS GPUI `cx.quit()` terminates with exit 0; binary entrypoint propagates fatal status.
+        "crates/baro-gui/src/main.rs": r'^\s*std::process::exit\(1\);\s*$',
+    },
 )
 check_forbidden_pattern(
     "verifying borderless TUI constraint in baro-tui...",

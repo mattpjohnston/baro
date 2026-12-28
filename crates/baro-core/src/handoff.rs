@@ -1582,6 +1582,33 @@ pub fn sanitize_debug_notice(raw: &str) -> String {
     }
 }
 
+/// Formats a sanitized notice for an unknown or unconfigured handoff host alias.
+#[must_use]
+pub fn format_handoff_unknown_host_notice(raw_host: &str) -> String {
+    let safe_host = sanitize_debug_host_label(raw_host);
+    format!("Handoff host `{safe_host}` is not configured in this session")
+}
+
+/// Formats a sanitized notice for an unknown or hidden handoff lens name.
+#[must_use]
+pub fn format_handoff_unknown_lens_notice(raw_lens: &str) -> String {
+    let safe_lens = sanitize_debug_lens_name(raw_lens);
+    format!("Unknown or hidden handoff lens `{safe_lens}`")
+}
+
+/// Formats a sanitized notice for a handoff workload marker not found in the active sample.
+#[must_use]
+pub fn format_handoff_missing_workload_notice(raw_marker: &str) -> String {
+    let safe_marker = sanitize_debug_workload_marker(raw_marker);
+    format!("Workload marker `{safe_marker}` not active in current sample")
+}
+
+/// Formats a structured notice for an explicit handoff timestamp absent from retained history.
+#[must_use]
+pub fn format_handoff_unavailable_sample_notice(missing_timestamp_ms: u64) -> String {
+    format!("Requested sample at {missing_timestamp_ms} ms is unavailable in retained history")
+}
+
 /// Sanitizes an arbitrary short display string for debug output via the strict notice allowlist.
 #[must_use]
 pub fn sanitize_debug_text(raw: &str, max_chars: usize) -> String {
@@ -1728,26 +1755,18 @@ fn is_safe_debug_lens_name(value: &str) -> bool {
 }
 
 fn is_safe_debug_workload_marker(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 64
-        || value.contains("..")
-        || value.contains("::")
-        || value.starts_with(':')
-        || value.ends_with(':')
-        || value
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("session:"))
-        || contains_sensitive_keyword(value)
-    {
+    if value.is_empty() || value.len() > 64 || contains_sensitive_keyword(value) {
         return false;
     }
-    let Some(first) = value.bytes().next() else {
-        return false;
-    };
-    first.is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    if let Some((prefix, token)) = value.split_once(':') {
+        if token.contains(':') {
+            return false;
+        }
+        return (prefix.eq_ignore_ascii_case("baro") || prefix.eq_ignore_ascii_case("oap"))
+            && is_safe_debug_identifier_token(token, 56)
+            && token.parse::<IpAddr>().is_err();
+    }
+    is_safe_debug_identifier_token(value, 64) && value.parse::<IpAddr>().is_err()
 }
 
 fn is_safe_debug_identifier_token(value: &str, max_len: usize) -> bool {
@@ -1854,7 +1873,7 @@ fn is_safe_debug_notice(value: &str) -> bool {
     {
         return false;
     }
-    value.bytes().all(|b| {
+    if !value.bytes().all(|b| {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
@@ -1871,7 +1890,28 @@ fn is_safe_debug_notice(value: &str) -> bool {
                     | b'`'
                     | b'\''
             )
-    })
+    }) {
+        return false;
+    }
+    for raw_token in value.split_whitespace() {
+        let token =
+            raw_token.trim_matches(|c: char| matches!(c, '`' | '\'' | ',' | ';' | '(' | ')' | '.'));
+        if token.is_empty() {
+            continue;
+        }
+        if token.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        if token.contains(':') {
+            let prose_colon = token
+                .strip_suffix(':')
+                .is_some_and(|head| !head.contains(':'));
+            if !prose_colon && !is_safe_debug_workload_marker(token) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn require_allowlist(

@@ -250,6 +250,7 @@ pub struct AppState {
     pub host_manager: HostManagerState,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
+    pub debug_state_notice: Option<String>,
     last_lenses_err: Option<String>,
     last_hosts_err: Option<String>,
     reconnecting_notice_origin: Option<PeerOrigin>,
@@ -317,6 +318,7 @@ impl AppState {
             host_manager: HostManagerState::default(),
             lens_notice: None,
             host_notice: None,
+            debug_state_notice: None,
             last_lenses_err: None,
             last_hosts_err: None,
             reconnecting_notice_origin: None,
@@ -406,6 +408,7 @@ impl AppState {
             host_manager: HostManagerState::default(),
             lens_notice: None,
             host_notice: None,
+            debug_state_notice: None,
             last_lenses_err: None,
             last_hosts_err: None,
             reconnecting_notice_origin: None,
@@ -415,10 +418,17 @@ impl AppState {
         }
     }
 
-    /// Initializes TUI state with pre-seeded historical frames (e.g., `--demo`).
+    /// Initializes TUI state with pre-seeded historical frames (e.g., `--demo` or local backfill),
+    /// expanding the history ring capacity when `frames` exceeds the default 5-minute capacity.
     #[must_use]
     pub fn with_history(frames: Vec<SystemSnapshot>, palette: ThemePalette) -> Self {
         let mut state = Self::with_palette(palette);
+        let desired_cap = frames.len().max(state.history.capacity());
+        if desired_cap > state.history.capacity()
+            && let Some(cap) = NonZeroUsize::new(desired_cap)
+        {
+            state.history = HistoryStore::new(cap);
+        }
         for frame in frames {
             state.push_snapshot(frame);
         }
@@ -932,10 +942,13 @@ impl AppState {
         self.apply_external_prefs_batch(Some(event), None, live_sync);
     }
 
-    /// Active workspace notice (host removal/error notices take priority over lens fallback notices).
+    /// Active workspace notice (`debug_state_notice` and host notices take priority over lens notices).
     #[must_use]
     pub fn active_notice(&self) -> Option<&str> {
-        self.host_notice.as_deref().or(self.lens_notice.as_deref())
+        self.debug_state_notice
+            .as_deref()
+            .or(self.host_notice.as_deref())
+            .or(self.lens_notice.as_deref())
     }
 
     /// Configured primary transport label (`unix`, `tcp`, `pair`, `ssh`) for peer slot `idx`, if known.

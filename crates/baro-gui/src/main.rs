@@ -448,6 +448,31 @@ enum RuntimeSessionKind {
     OfflineReport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppExitDirective {
+    QuitNormally,
+    TerminateNonZeroOnMacos,
+}
+
+const fn exit_directive_for_error(has_fatal_error: bool, is_macos: bool) -> AppExitDirective {
+    if has_fatal_error && is_macos {
+        AppExitDirective::TerminateNonZeroOnMacos
+    } else {
+        AppExitDirective::QuitNormally
+    }
+}
+
+fn finish_app_exit(has_fatal_error: bool, cx: &mut gpui::App) {
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    if exit_directive_for_error(has_fatal_error, cfg!(target_os = "macos"))
+        == AppExitDirective::TerminateNonZeroOnMacos
+    {
+        #[cfg(target_os = "macos")]
+        std::process::exit(1);
+    }
+    cx.quit();
+}
+
 #[derive(Default)]
 struct AppRuntime {
     main_window: Option<WindowHandle<BaroGuiView>>,
@@ -455,6 +480,7 @@ struct AppRuntime {
     tray: Option<NativeTrayHandle>,
     tray_queue: Option<TrayEventQueue>,
     url_queue: Option<HandoffUrlQueue>,
+    fatal_error_slot: Option<Arc<Mutex<Option<String>>>>,
     pending_handoff_urls: Vec<String>,
     last_snapshot: Option<TraySnapshot>,
     session_kind: RuntimeSessionKind,
@@ -464,6 +490,34 @@ struct AppRuntime {
     view_obs: Option<Subscription>,
     #[cfg(target_os = "linux")]
     display: tray_display::TrayDisplay,
+}
+
+fn build_app_runtime(
+    is_offline_report: bool,
+    fatal_error_slot: Arc<Mutex<Option<String>>>,
+) -> (Rc<RefCell<AppRuntime>>, Option<HandoffUrlQueue>) {
+    if is_offline_report {
+        (
+            Rc::new(RefCell::new(AppRuntime {
+                url_queue: None,
+                fatal_error_slot: Some(fatal_error_slot),
+                session_kind: RuntimeSessionKind::OfflineReport,
+                ..AppRuntime::default()
+            })),
+            None,
+        )
+    } else {
+        let queue = HandoffUrlQueue::new();
+        (
+            Rc::new(RefCell::new(AppRuntime {
+                url_queue: Some(queue.clone()),
+                fatal_error_slot: Some(fatal_error_slot),
+                session_kind: RuntimeSessionKind::Live,
+                ..AppRuntime::default()
+            })),
+            Some(queue),
+        )
+    }
 }
 
 fn flush_view_preferences(
@@ -494,7 +548,7 @@ fn quit_app_with_flush(
 ) {
     runtime.borrow_mut().quitting = true;
     flush_view_preferences(runtime, std::time::Duration::from_millis(1_500), cx);
-    let (tray_queue, url_queue, view_opt, obs) = {
+    let (tray_queue, url_queue, view_opt, obs, fatal_error_slot) = {
         let mut rt = runtime.borrow_mut();
         rt.tray = None;
         rt.main_window = None;
@@ -503,6 +557,7 @@ fn quit_app_with_flush(
             rt.url_queue.take(),
             rt.view.take(),
             rt.view_obs.take(),
+            rt.fatal_error_slot.clone(),
         )
     };
     drop(obs);
@@ -520,7 +575,9 @@ fn quit_app_with_flush(
             let _ = gui.detach_sessions_for_shutdown(reason);
         });
     }
-    cx.quit();
+    let has_fatal_error =
+        fatal_error_slot.is_some_and(|slot| slot.lock().is_ok_and(|guard| guard.is_some()));
+    finish_app_exit(has_fatal_error, cx);
 }
 
 fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
@@ -1200,10 +1257,16 @@ fn open_initial_main_window(
             });
         }
         Err(err) => {
-            if let Ok(mut guard) = err_slot.lock() {
-                *guard = Some(err.to_string());
+            let msg = err.to_string();
+            if let Ok(mut guard) = err_slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(msg.clone());
             }
-            cx.update(|cx| cx.quit());
+            let mut stderr = std::io::stderr();
+            let _ = std::io::Write::write_fmt(&mut stderr, format_args!("baro-gui: {msg}\n"));
+            let _ = std::io::Write::flush(&mut stderr);
+            cx.update(|cx| quit_app_with_flush(&rt_open, ShutdownReason::AppQuit, cx));
         }
     })
     .detach();
@@ -1282,26 +1345,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let debug_state_cfg = debug_state_config_for_cli(&cli, Some(Arc::clone(&startup_error)));
 
     baro_gui::init_overlay_platform_env();
-    let url_queue = HandoffUrlQueue::new();
-    let url_tx = url_queue.clone();
-    let runtime = Rc::new(RefCell::new(AppRuntime {
-        url_queue: Some(url_queue.clone()),
-        session_kind: if is_offline_report {
-            RuntimeSessionKind::OfflineReport
-        } else {
-            RuntimeSessionKind::Live
-        },
-        ..AppRuntime::default()
-    }));
+    let (runtime, url_queue) = build_app_runtime(is_offline_report, Arc::clone(&startup_error));
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
     app.text_system().add_fonts(vec![
         Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Medium.ttf")),
     ])?;
-    app.on_open_urls(move |urls| {
-        url_tx.push_all(urls);
-    });
+    if let Some(url_tx) = url_queue.clone() {
+        app.on_open_urls(move |urls| {
+            url_tx.push_all(urls);
+        });
+    }
     app.on_reopen(move |cx| {
         #[cfg(target_os = "linux")]
         if let Some(queue) = &rt_reopen.borrow().tray_queue {
@@ -1315,20 +1370,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .detach();
         configure_global_actions_and_menus(&runtime, is_offline_report, cx);
         install_app_lifecycle_hooks(&runtime, cx);
-        let rt_urls = Rc::clone(&runtime);
-        let url_rx = url_queue;
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            while let Some(raw_url) = url_rx.recv().await {
-                let keep = cx.update(|cx| {
-                    dispatch_handoff_url(&rt_urls, &raw_url, cx);
-                    !rt_urls.borrow().quitting
-                });
-                if !keep {
-                    break;
+        if let Some(url_rx) = url_queue {
+            let rt_urls = Rc::clone(&runtime);
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                while let Some(raw_url) = url_rx.recv().await {
+                    let keep = cx.update(|cx| {
+                        dispatch_handoff_url(&rt_urls, &raw_url, cx);
+                        !rt_urls.borrow().quitting
+                    });
+                    if !keep {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         if let Some(plan) = plan_opt.take() {
             open_initial_main_window(
                 &runtime,
@@ -1654,6 +1710,34 @@ mod tests {
             ])
             .is_err(),
             "--open-report must conflict with handoff URI"
+        );
+    }
+
+    #[test]
+    fn offline_runtime_skips_url_queue_and_macos_exit_directive_propagates_fatal_errors() {
+        let err_slot = Arc::new(Mutex::new(None));
+        let (offline_rt, offline_queue) = build_app_runtime(true, Arc::clone(&err_slot));
+        assert!(offline_queue.is_none());
+        assert!(offline_rt.borrow().url_queue.is_none());
+        assert_eq!(offline_rt.borrow().pending_handoff_urls.len(), 0);
+        assert!(offline_rt.borrow().session_kind == RuntimeSessionKind::OfflineReport);
+
+        let (live_rt, live_queue) = build_app_runtime(false, err_slot);
+        assert!(live_queue.is_some());
+        assert!(live_rt.borrow().url_queue.is_some());
+        assert!(live_rt.borrow().session_kind == RuntimeSessionKind::Live);
+
+        assert_eq!(
+            exit_directive_for_error(false, true),
+            AppExitDirective::QuitNormally
+        );
+        assert_eq!(
+            exit_directive_for_error(true, false),
+            AppExitDirective::QuitNormally
+        );
+        assert_eq!(
+            exit_directive_for_error(true, true),
+            AppExitDirective::TerminateNonZeroOnMacos
         );
     }
 }

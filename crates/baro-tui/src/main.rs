@@ -24,8 +24,8 @@ use ratatui::backend::CrosstermBackend;
 use baro_collectors::NativeCollector;
 use baro_core::collector::{Collector, HostSource, LocalHostSource};
 use baro_core::handoff::{
-    DebugInterface, DebugWindowState, HandoffRequest, ShutdownReason, parse_handoff_uri,
-    summarize_debug_streams,
+    DebugHandoffState, DebugInterface, DebugWindowState, HandoffRequest, ShutdownReason,
+    parse_handoff_uri, summarize_debug_streams,
 };
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
 use baro_core::lens::evaluate;
@@ -42,7 +42,7 @@ use baro_tui::app::{AppState, LoopAction};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
-    build_tui_debug_state, emit_debug_state,
+    build_tui_debug_state, emit_debug_state, sync_tui_debug_state_write_result,
 };
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
@@ -2050,8 +2050,9 @@ fn run_handoff_open_demo_multi(
     if args.once || args.debug_state {
         let mut state = build_preseeded_demo_multi_state(active_idx, label, palette)?;
         load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
-        let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
-        return finish_handoff_noninteractive(args, &state);
+        let outcome =
+            apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+        return finish_handoff_noninteractive(args, &state, &outcome);
     }
 
     let tick_ms = args.tick_ms.max(100);
@@ -2113,10 +2114,10 @@ fn run_handoff_open_demo_single(
         .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
     load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
-    let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+    let outcome = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
 
     if args.once || args.debug_state {
-        return finish_handoff_noninteractive(args, &state);
+        return finish_handoff_noninteractive(args, &state, &outcome);
     }
 
     run_tui(
@@ -2195,8 +2196,9 @@ fn run_handoff_open_live(
             }
         };
         load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
-        let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
-        return finish_handoff_noninteractive(args, &state);
+        let outcome =
+            apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+        return finish_handoff_noninteractive(args, &state, &outcome);
     }
 
     let host_target = target_remote.map(|entry| entry.label.as_str().to_owned());
@@ -2239,12 +2241,20 @@ fn load_local_daemon_backfill_for_handoff() -> Vec<SystemSnapshot> {
 fn finish_handoff_noninteractive(
     args: &OpenArgs,
     state: &AppState,
+    outcome: &DebugHandoffState,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if args.debug_state {
         let debug_snap = build_tui_debug_state(state, DebugInterface::Cli, None, false);
         let mut out = io::stdout().lock();
         emit_debug_state(&debug_snap, args.debug_state_out.as_deref(), &mut out)?;
         return Ok(());
+    }
+    if !outcome.applied {
+        let msg = outcome
+            .notice
+            .clone()
+            .unwrap_or_else(|| String::from("requested handoff target is unavailable"));
+        return Err(cli_runtime_err(msg));
     }
     if let Some(snap) = state.active_snapshot() {
         emit_once(snap, args.json)?;
@@ -2405,9 +2415,9 @@ fn write_optional_tui_debug_state(
     out_path: Option<&Path>,
     detached: bool,
     last_write_error: &mut Option<String>,
-) {
+) -> bool {
     let Some(path) = out_path else {
-        return;
+        return false;
     };
     let snap = build_tui_debug_state(
         state,
@@ -2416,16 +2426,8 @@ fn write_optional_tui_debug_state(
         detached,
     );
     let mut sink = io::sink();
-    match emit_debug_state(&snap, Some(path), &mut sink) {
-        Ok(()) => *last_write_error = None,
-        Err(err) => {
-            let msg = err.to_string();
-            if last_write_error.as_deref() != Some(msg.as_str()) {
-                *last_write_error = Some(msg);
-                state.host_notice = Some(String::from("Could not write debug state output file"));
-            }
-        }
-    }
+    let result = emit_debug_state(&snap, Some(path), &mut sink);
+    sync_tui_debug_state_write_result(state, result, last_write_error)
 }
 
 fn finish_tui_terminal(
@@ -2436,7 +2438,7 @@ fn finish_tui_terminal(
     flush_warning: Option<String>,
     debug_state_write_error: &mut Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write_optional_tui_debug_state(
+    let _ = write_optional_tui_debug_state(
         state,
         &terminal,
         debug_state_out,
@@ -2470,14 +2472,13 @@ fn run_tui_offline_report(
     loop {
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(
+            needs_redraw = write_optional_tui_debug_state(
                 &mut state,
                 &terminal,
                 debug_state_out,
                 true,
                 &mut debug_state_write_error,
             );
-            needs_redraw = false;
         }
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
@@ -3544,14 +3545,13 @@ fn run_tui(
         }
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(
+            needs_redraw = write_optional_tui_debug_state(
                 &mut state,
                 &terminal,
                 debug_state_out,
                 false,
                 &mut debug_state_write_error,
             );
-            needs_redraw = false;
         }
 
         let mut timeout = next_tick
@@ -3704,14 +3704,13 @@ fn run_tui_multi(
 
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
-            write_optional_tui_debug_state(
+            needs_redraw = write_optional_tui_debug_state(
                 &mut state,
                 &terminal,
                 debug_state_out,
                 false,
                 &mut debug_state_write_error,
             );
-            needs_redraw = false;
         }
 
         if event::poll(Duration::from_millis(50))? {

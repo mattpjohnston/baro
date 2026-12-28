@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -13,10 +13,12 @@ use baro_core::handoff::{
     DebugGapState, DebugHandoffState, DebugHostEntry, DebugInterface, DebugPinnedPair,
     DebugSelectionState, DebugStateSnapshot, DebugStreamSummary, DebugWindowState, HandoffError,
     HandoffRequest, HistoryCursorTarget, ShutdownReason, ShutdownReport, debug_transport_tag,
-    evaluate_window_close_shutdown, find_matching_workload_id, offline_report_debug_host,
-    peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
-    sanitize_debug_lens_name, sanitize_debug_workload_id, sanitize_debug_workload_label,
-    sanitize_debug_workload_marker, summarize_debug_streams, write_debug_state_file,
+    evaluate_window_close_shutdown, find_matching_workload_id,
+    format_handoff_missing_workload_notice, format_handoff_unavailable_sample_notice,
+    offline_report_debug_host, peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor,
+    sanitize_debug_host_label, sanitize_debug_lens_name, sanitize_debug_workload_id,
+    sanitize_debug_workload_label, sanitize_debug_workload_marker, summarize_debug_streams,
+    write_debug_state_file,
 };
 use baro_core::hosts::PeerStatus;
 use baro_core::sim::SimScenario;
@@ -170,9 +172,9 @@ pub fn apply_handoff_to_tui_state(
             missing_timestamp_ms,
         } => {
             time_unavailable = true;
-            notices.push(format!(
-                "Requested sample at {missing_timestamp_ms} ms is unavailable in retained history"
-            ));
+            let msg = format_handoff_unavailable_sample_notice(missing_timestamp_ms);
+            state.host_notice = Some(msg.clone());
+            notices.push(msg);
         }
         HistoryCursorTarget::Single { index, .. } => {
             state.set_scrub_index(Some(index));
@@ -194,10 +196,7 @@ pub fn apply_handoff_to_tui_state(
         if let Some(id) = matched {
             state.selected_workload_id = Some(id);
         } else {
-            let safe_marker = sanitize_debug_workload_marker(marker);
-            notices.push(format!(
-                "Workload marker `{safe_marker}` not active in current sample"
-            ));
+            notices.push(format_handoff_missing_workload_notice(marker));
         }
     }
 
@@ -359,6 +358,33 @@ pub fn emit_debug_state(
         .map_err(|err| HandoffError::Io(err.to_string()))
 }
 
+/// Applies the result of a continuous TUI `--debug-state-out` write to [`AppState::debug_state_notice`].
+///
+/// Returns `true` when the visible notice changed so the caller schedules an immediate redraw
+/// (both when surfacing an error and when clearing it after write recovery).
+pub fn sync_tui_debug_state_write_result(
+    state: &mut AppState,
+    result: Result<(), HandoffError>,
+    last_write_error: &mut Option<String>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            *last_write_error = None;
+            state.debug_state_notice.take().is_some()
+        }
+        Err(err) => {
+            *last_write_error = Some(err.to_string());
+            if state.debug_state_notice.is_none() {
+                state.debug_state_notice =
+                    Some(String::from("Could not write debug state output file"));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// Default maximum time [`TuiSessionGuard::detach`] waits for background peer joins before
 /// returning control to terminal teardown (stalled connect/startup workers finish on the reaper).
 pub const DEFAULT_TUI_DETACH_BUDGET: Duration = Duration::from_millis(250);
@@ -429,20 +455,32 @@ impl TuiSessionGuard {
         let mut report = evaluate_window_close_shutdown(false, &self.streams_snapshot, reason);
         if let Some(manager) = self.manager.take() {
             manager.set_consumer_active(false);
+            manager.signal_shutdown();
+            let slot = Arc::new(Mutex::new(Some(manager)));
+            let worker_slot = Arc::clone(&slot);
             let (tx, rx) = mpsc::sync_channel::<()>(1);
             let spawned = thread::Builder::new()
                 .name(String::from("baro-tui-reap"))
                 .spawn(move || {
-                    drop(manager);
+                    let mgr = worker_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    drop(mgr);
                     let _ = tx.send(());
                 });
-            if spawned.is_ok()
-                && rx.recv_timeout(self.detach_budget).is_err()
-                && report.notice.is_none()
+            if spawned.is_ok() {
+                if rx.recv_timeout(self.detach_budget).is_err() && report.notice.is_none() {
+                    report.notice = Some(String::from(
+                        "Detached active streams cleanly (background teardown continuing)",
+                    ));
+                }
+            } else if let Some(mgr) = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
             {
-                report.notice = Some(String::from(
-                    "Detached active streams cleanly (background teardown continuing)",
-                ));
+                mgr.detach_without_joining();
             }
         }
         self.streams_snapshot.detached = true;

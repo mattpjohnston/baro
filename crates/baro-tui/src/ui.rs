@@ -5177,10 +5177,12 @@ fn render_report_preview(
         return;
     }
     let status_note = state
-        .report_status
+        .debug_state_notice
         .as_deref()
+        .or(state.report_status.as_deref())
         .unwrap_or("local only · zero upload");
-    let status_is_error = status_note.starts_with("Export failed")
+    let status_is_error = state.debug_state_notice.is_some()
+        || status_note.starts_with("Export failed")
         || status_note.starts_with("Reopen failed")
         || status_note.starts_with("Unable to");
     let status_style = if status_is_error {

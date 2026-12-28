@@ -12,10 +12,11 @@ use baro_core::handoff::{
     DebugSelectionState, DebugStateSnapshot, DebugWindowState, HandoffError, HandoffRequest,
     HandoffRouteKind, HistoryCursorTarget, MAX_HANDOFF_URI_BYTES, MAX_WINDOW_SECS, ShutdownPhase,
     ShutdownReason, evaluate_window_close_shutdown, find_matching_workload_id,
-    is_baro_uri_candidate, parse_handoff_uri, resolve_handoff_lens_index, resolve_history_cursor,
-    sanitize_debug_host_label, sanitize_debug_lens_name, sanitize_debug_text,
-    sanitize_debug_workload_id, sanitize_debug_workload_label, sanitize_debug_workload_marker,
-    summarize_debug_streams, write_debug_state_file,
+    format_handoff_missing_workload_notice, is_baro_uri_candidate, parse_handoff_uri,
+    resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
+    sanitize_debug_lens_name, sanitize_debug_text, sanitize_debug_workload_id,
+    sanitize_debug_workload_label, sanitize_debug_workload_marker, summarize_debug_streams,
+    write_debug_state_file,
 };
 use baro_core::history::HistoryStore;
 use baro_core::hosts::PeerStatus;
@@ -524,6 +525,53 @@ fn debug_state_allowlist_redacts_opaque_sessions_and_raw_handoff_fields() {
         Some(DEBUG_REDACTED)
     );
     assert_eq!(sanitized_handoff.notice.as_deref(), Some(DEBUG_REDACTED));
+}
+
+#[test]
+fn debug_state_redacts_multi_colon_opaque_tags_and_ip_port_markers() {
+    for blocked in [
+        "rex:block:1234",
+        "10.1.2.3:47621",
+        "10.1.2.3",
+        "oap:10.1.2.3",
+    ] {
+        assert_eq!(sanitize_debug_workload_marker(blocked), DEBUG_REDACTED);
+        let notice = format_handoff_missing_workload_notice(blocked);
+        assert!(
+            !notice.contains(blocked),
+            "notice leaked {blocked}: {notice}"
+        );
+        assert!(notice.contains(DEBUG_REDACTED));
+
+        let mut bad_marker = minimal_debug_snapshot();
+        bad_marker.selection.workload_marker = Some(blocked.to_owned());
+        assert!(
+            bad_marker.validate().is_err(),
+            "marker must reject {blocked}"
+        );
+
+        let mut bad_notice = minimal_debug_snapshot();
+        bad_notice.handoff = Some(DebugHandoffState {
+            route: HandoffRouteKind::Host,
+            requested_host: Some(String::from("linux-ml")),
+            requested_lens: None,
+            requested_workload: None,
+            from_ms: None,
+            to_ms: None,
+            window_secs: None,
+            applied: true,
+            notice: Some(format!("Workload marker `{blocked}` not active")),
+        });
+        assert!(
+            bad_notice.validate().is_err(),
+            "notice must reject {blocked}"
+        );
+    }
+    for allowed in ["baro:build-1", "oap:run-42", "cargo"] {
+        assert_eq!(sanitize_debug_workload_marker(allowed), allowed);
+        let notice = format_handoff_missing_workload_notice(allowed);
+        assert!(notice.contains(allowed), "valid marker missing: {notice}");
+    }
 }
 
 proptest! {
