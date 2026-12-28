@@ -3,6 +3,9 @@ use super::{
     scroll_overflow_indicator, tabular_features,
 };
 use crate::state::Panel;
+use baro_core::automation::attribute_workload;
+use baro_core::types::SystemSnapshot;
+use baro_core::workloads::StabilizedWorkload;
 use gpui::{
     Context, DevicePixels, Div, FontWeight, KeyDownEvent, MouseButton, RenderImage, SharedString,
     SvgSize, div, img, prelude::*, px, rems, size,
@@ -44,6 +47,19 @@ fn time(ms: u64) -> String {
         seconds / 60 % 60,
         seconds % 60,
         ms % 1000
+    )
+}
+
+/// Inspector session line from the shared attribution summary, so a workload without session
+/// metadata reads as standalone rather than falling back to `"Process tree"`.
+pub(super) fn inspector_attribution_text(
+    selected: &StabilizedWorkload,
+    snapshot: Option<&SystemSnapshot>,
+) -> String {
+    let processes = snapshot.map_or(&[][..], |snap| snap.processes.as_slice());
+    format!(
+        "Session · {}",
+        attribute_workload(&selected.group, processes).summary()
     )
 }
 

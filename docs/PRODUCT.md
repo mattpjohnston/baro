@@ -1,6 +1,6 @@
 # Baro product principles
 
-Baro is a local-first system monitor for people and software agents. It shows what changed on a machine and which workloads were involved across Linux, macOS, and Windows through three equal interfaces: the native GPUI desktop app (`baro-gui`), the Ratatui terminal UI (`baro`), and the scriptable CLI (`baro --once --json`, `baro history`, `baro server`, `baro hosts`, `baro lenses`).
+Baro is a local-first system monitor for people and software agents. It shows what changed on a machine and which workloads were involved across Linux, macOS, and Windows through three equal interfaces: the native GPUI desktop app (`baro-gui`), the Ratatui terminal UI (`baro`), and the scriptable CLI (`baro --once --json`, `baro history`, `baro query`, `baro events`, `baro capabilities`, `baro server`, `baro hosts`, `baro lenses`).
 
 ## Core promise
 

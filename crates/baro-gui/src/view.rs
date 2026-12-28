@@ -5473,6 +5473,7 @@ impl BaroGuiView {
                 .opacity(style.opacity)
                 .child(self.render_inspector_header(
                     selected,
+                    view.snapshot,
                     pal,
                     style.chrome.control_radius_px,
                     &close_focus,
@@ -5527,6 +5528,7 @@ impl BaroGuiView {
     fn render_inspector_header(
         &self,
         selected: &StabilizedWorkload,
+        snapshot: Option<&SystemSnapshot>,
         pal: &GuiPalette,
         control_radius_px: f32,
         close_focus: &FocusHandle,
@@ -5534,10 +5536,7 @@ impl BaroGuiView {
     ) -> Div {
         let heading = selected.group.display_name();
         let directory = selected.group.directory.clone();
-        let session = selected.group.session_tag.as_ref().map_or_else(
-            || String::from("Process tree"),
-            |tag| format!("Session {tag}"),
-        );
+        let session = investigation::inspector_attribution_text(selected, snapshot);
         div()
             .pb_2()
             .border_b_1()

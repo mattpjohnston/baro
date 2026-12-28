@@ -88,6 +88,10 @@ The peak comparison chooses a recorded sample representative of up to 30 seconds
 
 For real data, run `baro history` to list samples retained by the local daemon. For a saved host, run `baro history --host lab --json`. A failed remote query never falls back to this machine. Use exact Unix millisecond timestamps from the listing. An unavailable timestamp, an empty history or a failed connection returns exit 1. Invalid option combinations return exit 2. Errors go to stderr. The comparison uses Default for a consistent baseline. A positive CPU delta means an increase in percentage points. A workload can span multiple cores. Changes show what coincided with the stall and cannot establish its cause. When process history is incomplete, only groups with matching retained members are compared.
 
+### Automate with scripts and agents
+
+`baro capabilities --json` describes the versioned automation contract: schemas, units, scopes, error codes and exit codes. `baro query --window 300 --json` returns `baro.query.v1` for a bounded range on one host, and `baro events` streams `baro.events.v1` NDJSON with resumable cursors, explicit gaps and a bounded buffer for slow readers. Both are read-only, accept `--host` and `--demo`, and include standalone workloads by default. `--session <tag>` or `--session self` narrows the scope and reports how each session was attributed (declared, inherited, inferred, standalone or unknown) and with what confidence. A filter that cannot be resolved explains why and exits 3 instead of widening. `baro --once --json` and `baro history --json` are unchanged.
+
 Open **Getting started** in the desktop window and press `E` to explore an example stall without changing your history or pins. Press `?` in the terminal for keys or run `baro --help` for examples. **Appearance** controls light and dark palettes, density, glass and cursor feedback. Choose **Off** for instant transitions or launch with `BARO_REDUCE_MOTION=1`. Quick-Glance shows up to 60 readings ending at the selected sample.
 
 ## Reading the dashboard

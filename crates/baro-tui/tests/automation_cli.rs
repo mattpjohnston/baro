@@ -1,0 +1,346 @@
+use std::fs;
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use baro_core::sim::{SimCollector, SimScenario};
+use barod::server::{DaemonConfig, DaemonServer};
+use serde_json::Value;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Cli(PathBuf);
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Cli {
+    fn new(tag: &str) -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("ba44-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root)?;
+        Ok(Self(root))
+    }
+
+    // REASON(2026-12-28): Exercise the built command with isolated settings, socket and session env.
+    #[expect(clippy::disallowed_types)]
+    fn run(&self, args: &[&str]) -> io::Result<Output> {
+        Command::new(env!("CARGO_BIN_EXE_baro"))
+            .env("XDG_RUNTIME_DIR", &self.0)
+            .env("XDG_CONFIG_HOME", &self.0)
+            .env("BARO_HOSTS_PATH", self.0.join("hosts.json"))
+            .env("BARO_LENSES_PATH", self.0.join("lenses.json"))
+            .env("NO_COLOR", "1")
+            .env_remove("BARO_WORKLOAD")
+            .env_remove("TMUX_PANE")
+            .env_remove("ZELLIJ_SESSION_NAME")
+            .env_remove("ZELLIJ_PANE_ID")
+            .env_remove("REX_BLOCK")
+            .args(args)
+            .output()
+    }
+
+    fn json(&self, args: &[&str]) -> TestResult<Value> {
+        let out = self.run(args)?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// Runs a command expected to fail with `code`, returning its stdout JSON and stderr.
+    fn failing_json(&self, args: &[&str], code: i32) -> TestResult<(Value, String)> {
+        let out = self.run(args)?;
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(stderr.starts_with("baro: "), "{args:?}: {stderr}");
+        Ok((serde_json::from_slice(&out.stdout)?, stderr))
+    }
+
+    fn ndjson(&self, args: &[&str], code: i32) -> TestResult<Vec<Value>> {
+        let out = self.run(args)?;
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        Ok(String::from_utf8(out.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+fn s<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer).and_then(Value::as_str)
+}
+
+#[test]
+fn capabilities_describe_the_contract_in_json_and_text() -> TestResult {
+    let cli = Cli::new("caps")?;
+    let doc = cli.json(&["capabilities", "--json"])?;
+    assert_eq!(s(&doc, "/schema"), Some("baro.capabilities.v1"));
+    let schemas: Vec<&str> = doc
+        .pointer("/schemas")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |a| {
+            a.iter().filter_map(|x| s(x, "/name")).collect()
+        });
+    assert!(schemas.contains(&"baro.query.v1") && schemas.contains(&"baro.events.v1"));
+    let out = cli.run(&["capabilities"])?;
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("Exit codes") && text.contains("never_broaden"));
+    Ok(())
+}
+
+#[test]
+fn demo_query_includes_standalone_workloads_in_every_scenario() -> TestResult {
+    let cli = Cli::new("query")?;
+    for (scenario, host, standalone) in [
+        ("ml", "linux-ml", Some("tree:1010:train_eval.py")),
+        ("agents", "mbp-m4", None),
+        ("gaming", "win-gaming", Some("tree:18420:Cyberpunk2077.exe")),
+    ] {
+        let doc = cli.json(&["query", "--demo", "--demo-scenario", scenario, "--json"])?;
+        assert_eq!(s(&doc, "/schema"), Some("baro.query.v1"));
+        assert_eq!(s(&doc, "/status"), Some("ok"));
+        assert_eq!(s(&doc, "/host"), Some(host));
+        assert_eq!(s(&doc, "/source"), Some("demo"));
+        assert_eq!(doc.pointer("/session"), Some(&Value::Null));
+        let workloads = doc
+            .pointer("/workloads")
+            .and_then(Value::as_array)
+            .expect("workloads");
+        assert_ne!(workloads.len(), 0);
+        if let Some(id) = standalone {
+            let wl = workloads
+                .iter()
+                .find(|w| s(w, "/id") == Some(id))
+                .expect("standalone workload listed");
+            assert_eq!(s(wl, "/attribution/kind"), Some("confirmed_absent"));
+            assert_eq!(wl.pointer("/session_tag"), Some(&Value::Null));
+        }
+    }
+    let out = cli.run(&["query", "--demo", "--window", "10"])?;
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("Host linux-ml  11 samples"), "{text}");
+    assert!(text.contains("Scope all workloads, standalone included"));
+    assert!(text.contains("Standalone · no session"));
+    Ok(())
+}
+
+#[test]
+fn unresolved_sessions_exit_3_with_reasons_and_never_broaden() -> TestResult {
+    let cli = Cli::new("unresolved")?;
+    let (doc, stderr) =
+        cli.failing_json(&["query", "--demo", "--session", "baro:nope", "--json"], 3)?;
+    assert_eq!(s(&doc, "/status"), Some("unresolved"));
+    assert_eq!(s(&doc, "/session/reason"), Some("no_matching_session"));
+    assert_eq!(
+        doc.pointer("/workloads")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        doc.pointer("/samples")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+    assert!(stderr.contains("nothing was widened"), "{stderr}");
+    assert!(s(&doc, "/session/explanation").is_some_and(|e| e.contains("Nothing was widened")));
+
+    let (doc, _) = cli.failing_json(&["query", "--demo", "--session", "self", "--json"], 3)?;
+    assert_eq!(s(&doc, "/session/reason"), Some("caller_not_on_host"));
+
+    let resolved = cli.json(&[
+        "query",
+        "--demo",
+        "--demo-scenario",
+        "agents",
+        "--session",
+        "agents/web",
+        "--json",
+    ])?;
+    assert_eq!(s(&resolved, "/session/status"), Some("resolved"));
+    assert_eq!(s(&resolved, "/session/kind"), Some("declared"));
+    assert_eq!(s(&resolved, "/session/confidence"), Some("low"));
+    let tags: Vec<&str> = resolved
+        .pointer("/workloads")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |a| {
+            a.iter().filter_map(|w| s(w, "/session_tag")).collect()
+        });
+    assert_eq!(tags, vec!["agents/web"]);
+    Ok(())
+}
+
+#[test]
+fn invalid_arguments_and_policy_refusals_emit_error_documents() -> TestResult {
+    let cli = Cli::new("errors")?;
+    let (doc, _) = cli.failing_json(
+        &["query", "--demo", "--from", "5", "--to", "1", "--json"],
+        2,
+    )?;
+    assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+    assert_eq!(s(&doc, "/code"), Some("invalid_time_range"));
+    assert_eq!(doc.pointer("/exit_code").and_then(Value::as_u64), Some(2));
+
+    let (doc, _) = cli.failing_json(&["query", "--demo", "--window", "0", "--json"], 2)?;
+    assert_eq!(s(&doc, "/code"), Some("invalid_time_range"));
+
+    fs::write(
+        cli.0.join("hosts.json"),
+        r#"{"hosts":[{"label":"lab","endpoints":[{"Tcp":{"host":"192.0.2.1","port":7878}}],"icon":null}],"inactive_hosts":["lab"]}"#,
+    )?;
+    let (doc, stderr) = cli.failing_json(&["query", "--host", "lab", "--json"], 4)?;
+    assert_eq!(s(&doc, "/code"), Some("host_inactive"));
+    assert!(stderr.contains("inactive"));
+    let lines = cli.ndjson(&["events", "--host", "lab"], 4)?;
+    assert_eq!(
+        lines.first().and_then(|l| s(l, "/code")),
+        Some("host_inactive")
+    );
+
+    let (doc, _) = cli.failing_json(&["query", "--host", "ghost", "--json"], 2)?;
+    assert_eq!(s(&doc, "/code"), Some("unknown_host"));
+
+    // No daemon runs in this isolated runtime dir; there is no silent local fallback.
+    let (doc, _) = cli.failing_json(&["query", "--json"], 1)?;
+    assert_eq!(s(&doc, "/code"), Some("transport_unavailable"));
+    Ok(())
+}
+
+#[test]
+fn events_stream_ndjson_with_cursor_replay_and_scoped_failures() -> TestResult {
+    let cli = Cli::new("events")?;
+    let lines = cli.ndjson(&["events", "--demo", "--max-events", "3"], 0)?;
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.first().and_then(|l| s(l, "/kind")), Some("hello"));
+    assert_eq!(lines.get(1).and_then(|l| s(l, "/kind")), Some("snapshot"));
+    let seqs: Vec<u64> = lines
+        .iter()
+        .filter_map(|l| l.pointer("/seq").and_then(Value::as_u64))
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+
+    let lines = cli.ndjson(
+        &[
+            "events",
+            "--demo",
+            "--demo-scenario",
+            "agents",
+            "--cursor",
+            "v1:1:mbp-m4",
+            "--max-events",
+            "3",
+        ],
+        0,
+    )?;
+    assert_eq!(
+        s(lines.first().expect("hello"), "/data/replay_cursor"),
+        Some("v1:1:mbp-m4")
+    );
+    assert_eq!(lines.get(1).and_then(|l| s(l, "/kind")), Some("gap"));
+    assert_eq!(
+        lines.get(1).and_then(|l| s(l, "/data/cause")),
+        Some("cursor_expired")
+    );
+
+    let lines = cli.ndjson(&["events", "--demo", "--session", "nope"], 3)?;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        s(lines.first().expect("hello"), "/data/session/status"),
+        Some("unresolved")
+    );
+
+    let lines = cli.ndjson(&["events", "--demo", "--cursor", "bogus"], 2)?;
+    assert_eq!(
+        lines.first().and_then(|l| s(l, "/code")),
+        Some("invalid_cursor")
+    );
+    let lines = cli.ndjson(
+        &[
+            "events",
+            "--demo",
+            "--cursor",
+            "v1:1:linux-ml",
+            "--demo-scenario",
+            "gaming",
+        ],
+        2,
+    )?;
+    assert_eq!(
+        lines.first().and_then(|l| s(l, "/code")),
+        Some("cursor_host_mismatch")
+    );
+    let lines = cli.ndjson(&["events", "--demo", "--max-buffer", "0"], 2)?;
+    assert_eq!(
+        lines.first().and_then(|l| s(l, "/code")),
+        Some("invalid_arguments")
+    );
+
+    let lines = cli.ndjson(&["events", "--demo", "--timeout-ms", "300"], 0)?;
+    assert_eq!(lines.first().and_then(|l| s(l, "/kind")), Some("hello"));
+    Ok(())
+}
+
+#[test]
+fn live_daemon_query_and_events_over_tcp() -> TestResult {
+    let cli = Cli::new("live")?;
+    let mut sim = SimCollector::with_scenario(7, SimScenario::GamingStutter);
+    let preseed = sim.preseed_history(30);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 100,
+            history_capacity: NonZeroUsize::MIN.saturating_add(127),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
+    let (addr, _handle) = server.serve_tcp("127.0.0.1:0")?;
+    let uri = format!("tcp://{addr}");
+    let doc = cli.json(&["query", "--host", &uri, "--window", "5", "--json"])?;
+    assert_eq!(s(&doc, "/source"), Some("remote_daemon"));
+    assert_eq!(s(&doc, "/host"), Some("win-gaming"));
+    let lines = cli.ndjson(
+        &[
+            "events",
+            "--host",
+            &uri,
+            "--max-events",
+            "4",
+            "--timeout-ms",
+            "10000",
+        ],
+        0,
+    )?;
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        s(lines.first().expect("hello"), "/data/source"),
+        Some("remote_daemon")
+    );
+    assert!(
+        lines
+            .iter()
+            .skip(1)
+            .any(|l| s(l, "/kind") == Some("snapshot"))
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[test]
+fn existing_snapshot_and_history_json_stay_unversioned() -> TestResult {
+    let cli = Cli::new("compat")?;
+    let once = cli.json(&["--once", "--json", "--demo"])?;
+    assert!(once.pointer("/schema").is_none());
+    assert!(once.pointer("/processes").is_some());
+    let history = cli.json(&["history", "--demo", "--json"])?;
+    assert!(history.pointer("/schema").is_none());
+    assert_eq!(s(&history, "/source"), Some("demo"));
+    Ok(())
+}
