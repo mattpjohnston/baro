@@ -1294,7 +1294,7 @@ fn check_hosts(
         for label in &skipped {
             writeln!(
                 out,
-                "SKIP {label}  Inactive. Run `baro hosts enable` to include it."
+                "SKIP {label}  Inactive. Run `baro hosts enable {label}` to include it."
             )?;
         }
     }

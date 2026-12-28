@@ -258,6 +258,7 @@ fn dispatch(
                         BackupCliError::usage(format!("{err}. Pass --force to replace it"))
                     }
                     ExportError::Io(err) => BackupCliError::runtime(err),
+                    ExportError::Write(err) => BackupCliError::runtime(err),
                     ExportError::Invalid(err) => err.into(),
                 })?;
             if *json {

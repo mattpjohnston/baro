@@ -89,8 +89,10 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
 pub enum ExportError {
     /// The file exists; ask before replacing it.
     Exists(PathBuf),
-    /// Local settings could not be read or the file could not be written.
+    /// Local settings could not be read.
     Io(io::Error),
+    /// The backup file could not be written.
+    Write(BackupExportError),
     /// The selection was invalid.
     Invalid(BackupError),
 }
@@ -100,12 +102,39 @@ impl std::fmt::Display for ExportError {
         match self {
             Self::Exists(path) => write!(f, "{}: file exists", path.display()),
             Self::Io(err) => write!(f, "{err}"),
+            Self::Write(err) => write!(f, "{err}"),
             Self::Invalid(err) => write!(f, "{err}"),
         }
     }
 }
 
 impl std::error::Error for ExportError {}
+
+/// Why writing a backup file failed.
+#[derive(Debug)]
+pub enum BackupExportError {
+    /// The filesystem cannot create a hard link, so a new file cannot be published without
+    /// risking an overwrite. The only failure clients may offer to retry with `replace`.
+    ExclusiveUnsupported(io::Error),
+    /// Any other failure, whatever its [`ErrorKind`].
+    Io(io::Error),
+}
+
+impl From<io::Error> for BackupExportError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl std::fmt::Display for BackupExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExclusiveUnsupported(err) | Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for BackupExportError {}
 
 /// Reads local settings, builds an allowlisted backup and writes it privately to `file`.
 ///
@@ -121,12 +150,11 @@ pub fn export_to_file(
     let current = load_current(paths).map_err(ExportError::Io)?;
     let (backup, report) =
         build_backup(&current, selection, export_meta()).map_err(ExportError::Invalid)?;
-    write_backup_file(file, &backup, replace).map_err(|err| {
-        if err.kind() == ErrorKind::AlreadyExists {
+    write_backup_file(file, &backup, replace).map_err(|err| match err {
+        BackupExportError::Io(io) if !replace && io.kind() == ErrorKind::AlreadyExists => {
             ExportError::Exists(file.to_path_buf())
-        } else {
-            ExportError::Io(err)
         }
+        err => ExportError::Write(err),
     })?;
     Ok(report)
 }
@@ -253,11 +281,15 @@ fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
     reject_symlink(path).and_then(|_| fs::rename(tmp, path))
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = match path.parent() {
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
-    };
+    }
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = parent_dir(path);
     #[cfg(unix)]
     {
         fs::File::open(parent)?.sync_all()
@@ -292,24 +324,23 @@ const PUBLISH_OPS: PublishOps = PublishOps {
 
 /// Atomically publishes `tmp` at `path` only if `path` does not exist, preventing concurrent
 /// writers without `--force` from clobbering each other. The caller removes `tmp` on failure.
-fn publish_exclusive(tmp: &Path, path: &Path, ops: &PublishOps) -> io::Result<()> {
+fn publish_exclusive(tmp: &Path, path: &Path, ops: &PublishOps) -> Result<(), BackupExportError> {
     match (ops.hard_link)(tmp, path) {
         Ok(()) => {
             let _ = fs::remove_file(tmp);
             Ok(())
         }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(already_exists_err(path)),
-        Err(err) if err.kind() == ErrorKind::Unsupported => Err(io::Error::new(
-            ErrorKind::Unsupported,
-            format!(
-                "{}: atomic exclusive export without --force is unsupported on this filesystem; re-run with --force to replace safely",
-                path.display()
-            ),
-        )),
-        Err(err) => Err(io::Error::new(
-            err.kind(),
-            format!("{}: {err}", path.display()),
-        )),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(already_exists_err(path).into()),
+        Err(err) if err.kind() == ErrorKind::Unsupported => {
+            Err(BackupExportError::ExclusiveUnsupported(io::Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{}: atomic exclusive export without --force is unsupported on this filesystem; re-run with --force to replace safely",
+                    path.display()
+                ),
+            )))
+        }
+        Err(err) => Err(io::Error::new(err.kind(), format!("{}: {err}", path.display())).into()),
     }
 }
 
@@ -335,13 +366,18 @@ fn existing_regular_mode(path: &Path) -> io::Result<Option<u32>> {
 
 /// Writes a backup with private permissions (`0600` on Unix) via temp file, sync and atomic
 /// rename. Refuses symlinks and non-regular targets, and refuses to replace an existing file
-/// unless `replace` is set.
+/// unless `replace` is set. Replacing writers take turns on a sibling `.lock` file.
 ///
 /// # Errors
-/// Returns `AlreadyExists` for an existing file without `replace`, `InvalidData` for symlinks or
-/// non-regular targets, `Unsupported` when the filesystem cannot publish a new file exclusively, or
-/// the underlying I/O error. A failed write leaves any previous file intact.
-pub fn write_backup_file(path: &Path, backup: &SettingsBackup, replace: bool) -> io::Result<()> {
+/// Returns [`BackupExportError::ExclusiveUnsupported`] when the filesystem cannot publish a new
+/// file exclusively. Otherwise returns [`BackupExportError::Io`] with `AlreadyExists` for an
+/// existing file without `replace`, `InvalidData` for symlinks or non-regular targets, or the
+/// underlying I/O error. A failed write leaves any previous file intact.
+pub fn write_backup_file(
+    path: &Path,
+    backup: &SettingsBackup,
+    replace: bool,
+) -> Result<(), BackupExportError> {
     write_backup_file_with(path, backup, replace, &PUBLISH_OPS)
 }
 
@@ -350,16 +386,26 @@ fn write_backup_file_with(
     backup: &SettingsBackup,
     replace: bool,
     ops: &PublishOps,
-) -> io::Result<()> {
+) -> Result<(), BackupExportError> {
     let with_path =
         |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
     let bytes = backup
         .to_validated_json_bytes()
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
-    let existing_mode = existing_regular_mode(path)?;
+    let mut existing_mode = existing_regular_mode(path)?;
     if existing_mode.is_some() && !replace {
-        return Err(already_exists_err(path));
+        return Err(already_exists_err(path).into());
     }
+    // Held until return, so a failing export cannot roll back over a newer successful one.
+    let _lock = if replace {
+        // Taking the lock would otherwise create a missing (possibly mistyped) directory.
+        fs::metadata(parent_dir(path)).map_err(with_path)?;
+        let lock = lock_client_preferences(path).map_err(with_path)?;
+        existing_mode = existing_regular_mode(path)?;
+        Some(lock)
+    } else {
+        None
+    };
     let rollback = existing_mode
         .map(|mode| fs::File::open(path).and_then(|old| write_temp_sibling(path, old, mode)))
         .transpose()
@@ -373,7 +419,7 @@ fn write_backup_file_with(
         .map_err(with_path)
         .inspect_err(|_| discard_rollback())?;
     let publish = if replace {
-        commit_temp(&tmp, path)
+        commit_temp(&tmp, path).map_err(BackupExportError::from)
     } else {
         publish_exclusive(&tmp, path, ops)
     };
@@ -396,7 +442,7 @@ fn write_backup_file_with(
             })?;
             let _ = (ops.sync_parent)(path);
         }
-        return Err(with_path(err));
+        return Err(with_path(err).into());
     }
     discard_rollback();
     Ok(())
@@ -806,7 +852,7 @@ mod tests {
         assert_eq!(read_backup_file(&file).unwrap(), backup);
 
         let err = write_backup_file(&file, &backup, false).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(matches!(err, BackupExportError::Io(io) if io.kind() == ErrorKind::AlreadyExists));
         write_backup_file(&file, &backup, true).unwrap();
 
         #[cfg(unix)]
@@ -816,7 +862,9 @@ mod tests {
             let link = dir.join("link.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             let err = write_backup_file(&link, &backup, true).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(
+                matches!(err, BackupExportError::Io(io) if io.kind() == ErrorKind::InvalidData)
+            );
             assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
         }
         assert!(
@@ -1010,9 +1058,8 @@ mod tests {
             match res {
                 Ok(()) => winners.push((idx, backup)),
                 Err(err) => {
-                    assert_eq!(
-                        err.kind(),
-                        ErrorKind::AlreadyExists,
+                    assert!(
+                        matches!(&err, BackupExportError::Io(io) if io.kind() == ErrorKind::AlreadyExists),
                         "unexpected write error on worker {idx}: {err}"
                     );
                     exists_errs += 1;
@@ -1117,6 +1164,90 @@ mod tests {
     }
 
     #[test]
+    fn failing_replacement_never_rolls_back_over_a_newer_export() {
+        use std::sync::Mutex;
+        use std::thread::{self, JoinHandle};
+        use std::time::Duration;
+
+        static NEWER: Mutex<Option<JoinHandle<bool>>> = Mutex::new(None);
+
+        let dir = temp_dir("replace-race");
+        let file = dir.join("backup.json");
+        fs::write(&file, "previous backup").unwrap();
+        let mut settings = source_settings();
+        let selection = ExportSelection::default();
+        let (failing, _) = build_backup(&settings, &selection, export_meta()).unwrap();
+        settings.hosts = HostRegistry::default();
+        let (newer, _) = build_backup(&settings, &selection, export_meta()).unwrap();
+        assert_ne!(failing, newer);
+        write_backup_file(&dir.join("newer.json"), &newer, false).unwrap();
+
+        // The failing export starts the newer one between its publish and its rollback, giving it
+        // time to finish early if nothing serializes them.
+        let ops = PublishOps {
+            sync_parent: |path| {
+                let mut slot = NEWER.lock().unwrap();
+                if slot.is_none() {
+                    let path = path.to_path_buf();
+                    let (done, finished) = std::sync::mpsc::channel();
+                    *slot = Some(thread::spawn(move || {
+                        let newer = read_backup_file(&path.with_file_name("newer.json")).unwrap();
+                        let ok = write_backup_file(&path, &newer, true).is_ok();
+                        let _ = done.send(());
+                        ok
+                    }));
+                    let _ = finished.recv_timeout(Duration::from_millis(300));
+                }
+                Err(io::Error::other("sync failed"))
+            },
+            ..PUBLISH_OPS
+        };
+        write_backup_file_with(&file, &failing, true, &ops).unwrap_err();
+        let handle = NEWER.lock().unwrap().take().unwrap();
+        assert!(handle.join().unwrap(), "newer export succeeds");
+        assert_eq!(read_backup_file(&file).unwrap(), newer);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replacing_into_a_missing_directory_does_not_create_it() {
+        let dir = temp_dir("missing-parent");
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        write_backup_file(&dir.join("typo/backup.json"), &backup, true).unwrap_err();
+        assert!(!dir.join("typo").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsupported_parent_sync_is_not_reported_as_exclusive_unsupported() {
+        let dir = temp_dir("sync-unsupported");
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let ops = PublishOps {
+            sync_parent: |_| Err(ErrorKind::Unsupported.into()),
+            ..PUBLISH_OPS
+        };
+        for replace in [false, true] {
+            let err = write_backup_file_with(&dir.join("backup.json"), &backup, replace, &ops)
+                .unwrap_err();
+            assert!(
+                matches!(&err, BackupExportError::Io(io) if io.kind() == ErrorKind::Unsupported),
+                "{err:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn exclusive_export_without_hard_links_writes_nothing_and_names_force() {
         let dir = temp_dir("no-hard-link");
         let file = dir.join("backup.json");
@@ -1131,7 +1262,7 @@ mod tests {
             ..PUBLISH_OPS
         };
         let err = write_backup_file_with(&file, &backup, false, &ops).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(matches!(err, BackupExportError::ExclusiveUnsupported(_)));
         assert!(err.to_string().contains("re-run with --force"), "{err}");
         assert!(snapshot(&dir).is_empty(), "no partial or temporary file");
 

@@ -2,6 +2,7 @@
 //! path, review the restore preview and conflicts, then confirm or cancel.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -11,12 +12,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use baro_core::backup::{
-    ALWAYS_EXCLUDED_SHORT, BackupSection, ConflictPolicy, EntryAction, EntryStatus,
+    ALWAYS_EXCLUDED_SHORT, BackupSection, ConflictPolicy, EntryAction, EntryStatus, ExportReport,
     ExportSelection, HostDetail, RestoreSelection, SectionSet, SettingsBackup, host_filter,
 };
 use barod::backup::{
-    ExportError, RestorePreview, SettingsPaths, default_backup_path, expand_user_path,
-    export_to_file, load_current, preview_backup, read_backup_file, restore,
+    BackupExportError, ExportError, RestorePreview, SettingsPaths, default_backup_path,
+    expand_user_path, export_to_file, load_current, preview_backup, read_backup_file, restore,
 };
 
 use crate::theme::ThemePalette;
@@ -309,7 +310,12 @@ impl BackupUiState {
             sections: self.sections,
             hosts: self.selected_hosts(),
         };
-        match export_to_file(&self.paths, &selection, &path, self.confirm_replace) {
+        let result = export_to_file(&self.paths, &selection, &path, self.confirm_replace);
+        self.finish_export(&path, result);
+    }
+
+    fn finish_export(&mut self, path: &Path, result: Result<ExportReport, ExportError>) {
+        match result {
             Ok(report) => {
                 self.confirm_replace = false;
                 let section_count = report.sections.iter().count();
@@ -338,16 +344,17 @@ impl BackupUiState {
                     "File exists. Press Enter again to replace it",
                 );
             }
-            Err(ExportError::Io(err))
-                if err.kind() == std::io::ErrorKind::Unsupported && !self.confirm_replace =>
-            {
+            Err(ExportError::Write(BackupExportError::ExclusiveUnsupported(_))) => {
                 self.confirm_replace = true;
                 self.set_banner(
                     BackupBannerKind::Info,
                     "This drive cannot guard against overwriting. Press Enter again to write anyway",
                 );
             }
-            Err(err) => self.set_banner(BackupBannerKind::Error, err.to_string()),
+            Err(err) => {
+                self.confirm_replace = false;
+                self.set_banner(BackupBannerKind::Error, err.to_string());
+            }
         }
     }
 
@@ -784,5 +791,36 @@ fn push_host_details(
         width,
     ) {
         lines.push(Line::styled(line, muted));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn only_exclusive_unsupported_arms_overwrite_confirmation() {
+        let unsupported = || Error::from(ErrorKind::Unsupported);
+        let file = Path::new("backup.json");
+        let mut state = BackupUiState::default();
+
+        for err in [
+            ExportError::Io(unsupported()),
+            ExportError::Write(BackupExportError::Io(unsupported())),
+        ] {
+            state.confirm_replace = false;
+            state.finish_export(file, Err(err));
+            assert!(!state.confirm_replace, "other failures must not arm");
+        }
+
+        let exclusive = BackupExportError::ExclusiveUnsupported(unsupported());
+        state.finish_export(file, Err(ExportError::Write(exclusive)));
+        assert!(state.confirm_replace);
+
+        let failed = BackupExportError::Io(Error::other("disk full"));
+        state.finish_export(file, Err(ExportError::Write(failed)));
+        assert!(!state.confirm_replace, "a failed replacement disarms");
     }
 }

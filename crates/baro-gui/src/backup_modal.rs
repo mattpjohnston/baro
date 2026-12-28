@@ -2,14 +2,15 @@
 //! file, review the restore preview and conflicts, then confirm or cancel.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use baro_core::backup::{
-    ALWAYS_EXCLUDED_SHORT, BackupSection, ConflictPolicy, EntryAction, EntryStatus,
+    ALWAYS_EXCLUDED_SHORT, BackupSection, ConflictPolicy, EntryAction, EntryStatus, ExportReport,
     ExportSelection, PortableBackupDiff, RestoreSelection, SectionSet, SettingsBackup, host_filter,
 };
 use barod::backup::{
-    ExportError, RestorePreview, SettingsPaths, default_backup_path, expand_user_path,
-    export_to_file, load_current, preview_backup, read_backup_file, restore,
+    BackupExportError, ExportError, RestorePreview, SettingsPaths, default_backup_path,
+    expand_user_path, export_to_file, load_current, preview_backup, read_backup_file, restore,
 };
 use gpui::{
     Context, Div, Hsla, MouseButton, ScrollHandle, SharedString, Stateful, div, point, prelude::*,
@@ -502,7 +503,12 @@ impl BackupModal {
             sections: self.sections,
             hosts: host_filter(self.hosts.iter().map(|(label, on)| (label.as_str(), *on))),
         };
-        match export_to_file(&self.paths, &selection, &file, self.confirm_replace) {
+        let result = export_to_file(&self.paths, &selection, &file, self.confirm_replace);
+        self.finish_export(&file, result);
+    }
+
+    fn finish_export(&mut self, file: &Path, result: Result<ExportReport, ExportError>) {
+        match result {
             Ok(report) => {
                 self.confirm_replace = false;
                 let mut text = format!(
@@ -526,9 +532,7 @@ impl BackupModal {
                     "That file exists. Press Enter or Replace file again to overwrite it",
                 );
             }
-            Err(ExportError::Io(err))
-                if err.kind() == std::io::ErrorKind::Unsupported && !self.confirm_replace =>
-            {
+            Err(ExportError::Write(BackupExportError::ExclusiveUnsupported(_))) => {
                 self.confirm_replace = true;
                 self.announce(
                     BackupTone::Info,
@@ -1330,4 +1334,35 @@ fn preview_verdict(preview: &RestorePreview, pal: &GuiPalette) -> (String, Hsla)
         },
         |reason| (format!("Blocked: {reason}"), pal.pressure),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn only_exclusive_unsupported_arms_overwrite_confirmation() {
+        let unsupported = || Error::from(ErrorKind::Unsupported);
+        let file = Path::new("backup.json");
+        let mut state = BackupModal::new(SettingsPaths::from_env());
+
+        for err in [
+            ExportError::Io(unsupported()),
+            ExportError::Write(BackupExportError::Io(unsupported())),
+        ] {
+            state.confirm_replace = false;
+            state.finish_export(file, Err(err));
+            assert!(!state.confirm_replace, "other failures must not arm");
+        }
+
+        let exclusive = BackupExportError::ExclusiveUnsupported(unsupported());
+        state.finish_export(file, Err(ExportError::Write(exclusive)));
+        assert!(state.confirm_replace);
+
+        let failed = BackupExportError::Io(Error::other("disk full"));
+        state.finish_export(file, Err(ExportError::Write(failed)));
+        assert!(!state.confirm_replace, "a failed replacement disarms");
+    }
 }

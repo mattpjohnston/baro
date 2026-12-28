@@ -1112,13 +1112,19 @@ impl HostRegistry {
     /// inactive ones named by `-S`/`--host` or `--peer`.
     ///
     /// `-S local` always means built-in localhost and a `-S` URI is always ad hoc, so neither
-    /// admits an inactive saved host that happens to carry the same label.
+    /// admits an inactive saved host that happens to carry the same label. Likewise a `--peer`
+    /// `name=uri` or bare URI is ad hoc, never a saved label.
     #[must_use]
     pub fn launch_registry(&self, host: Option<&str>, peers: &[String]) -> Self {
         let explicit: Vec<&str> = host
             .filter(|target| *target != "local" && !target.contains("://"))
             .into_iter()
-            .chain(peers.iter().map(String::as_str))
+            .chain(
+                peers
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|peer| !peer.contains('=') && !peer.contains("://")),
+            )
             .collect();
         self.active_registry_with(&explicit)
     }
@@ -1450,6 +1456,29 @@ mod tests {
             );
         }
         assert_eq!(Endpoint::primary_transport(&[]), None);
+    }
+
+    #[test]
+    fn launch_registry_ignores_ad_hoc_peers_when_admitting_inactive_hosts() {
+        let endpoint = Endpoint::parse("tcp://127.0.0.1:47621").expect("tcp");
+        let labels = [
+            "lab",
+            "gpu=tcp://10.0.0.5:47621",
+            "a=b",
+            "tcp://10.0.0.5:47621",
+        ];
+        let mut registry = HostRegistry::default();
+        for label in labels {
+            registry.upsert(HostEntry {
+                label: HostId::new(label).expect("label"),
+                endpoints: vec![endpoint.clone()],
+                icon: None,
+            });
+            registry.mark_inactive(label);
+        }
+        let launch = registry.launch_registry(None, &labels.map(String::from));
+        let admitted: Vec<&str> = launch.list().iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(admitted, ["lab"], "only a plain label names a saved host");
     }
 
     #[test]
