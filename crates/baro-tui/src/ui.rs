@@ -52,6 +52,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         crate::ui_manage::render_host_manager(frame, area, state, palette);
         return;
     }
+    if state.input_mode == InputMode::FleetOverview {
+        crate::fleet_ui::render_fleet_overview(frame, area, state, palette);
+        return;
+    }
     if state.input_mode == InputMode::Settings {
         render_settings(frame, area, state, palette);
         return;
@@ -5067,6 +5071,7 @@ fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
         ("d / h -> d", "Diagnose this host or the highlighted host"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
+        ("F", "Compare all hosts in fleet overview"),
         ("h / Tab", "Choose a host or cycle through hosts"),
         ("h -> m", "Add, edit, probe, remove saved hosts"),
         ("Space / [/]", "Pause or resume, step through history"),

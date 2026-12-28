@@ -45,6 +45,7 @@ use crate::backup_modal::{BackupModal, render_backup_modal};
 use crate::diagnostics_modal::{
     DiagnosticsModal, render_diagnostics_modal, unavailable_metric_for_reading,
 };
+use crate::fleet_view::{FleetGuiOutcome, FleetOverviewModal, render_fleet_modal};
 use crate::handoff::{
     DebugWindowMetrics, GuiDebugStateConfig, apply_handoff_to_gui_state, build_gui_debug_state,
     emit_gui_debug_state,
@@ -858,6 +859,8 @@ pub struct BaroGuiView {
     pub backup: BackupModal,
     /// Read-only host diagnostics drawer.
     pub(crate) diagnostics: DiagnosticsModal,
+    /// Multi-host fleet overview overlay.
+    pub fleet: FleetOverviewModal,
     settings_backend: SettingsBackend,
     active_settings_backend: SettingsBackend,
     source: TelemetrySource,
@@ -978,6 +981,7 @@ impl BaroGuiView {
             settings: SettingsEditor::default(),
             backup: BackupModal::new(barod::backup::SettingsPaths::from_env()),
             diagnostics: DiagnosticsModal::new(),
+            fleet: FleetOverviewModal::default(),
             active_settings_backend: init_backend.clone(),
             settings_backend: init_backend,
             source,
@@ -1212,6 +1216,9 @@ impl BaroGuiView {
         }
         if self.diagnostics.open {
             return Some("diagnostics");
+        }
+        if self.fleet.open {
+            return Some("fleet_overview");
         }
         if self.state.is_report_modal_open() {
             return Some(if self.state.is_report_reopened() {
@@ -2169,15 +2176,21 @@ impl BaroGuiView {
                 cx.notify();
             }
             GuiAction::OpenManageLenses => {
+                self.fleet.close();
                 self.open_manager_tab(crate::manage::ManageTab::Lenses, cx);
                 cx.notify();
             }
             GuiAction::OpenManageHosts => {
+                self.fleet.close();
                 self.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 cx.notify();
             }
-            GuiAction::OpenSettingsBackup => self.open_settings_backup(cx),
+            GuiAction::OpenSettingsBackup => {
+                self.fleet.close();
+                self.open_settings_backup(cx);
+            }
             GuiAction::DiagnoseHost => self.open_active_diagnostics(None, cx),
+            GuiAction::ToggleFleetOverview => self.toggle_fleet_overview(cx),
             GuiAction::OpenReportPreview => {
                 self.open_report_modal();
                 cx.notify();
@@ -2215,6 +2228,7 @@ impl BaroGuiView {
         }
         self.backup.close();
         self.diagnostics.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -2629,11 +2643,156 @@ impl BaroGuiView {
         } else if self.state.is_scrubbed() {
             self.state.return_to_live();
             true
+        } else if self.state.handoff_notice.take().is_some()
+            || self.state.host_notice.take().is_some()
+            || self.state.lens_notice.take().is_some()
+        {
+            true
+        } else if self.fleet.view.return_on_escape {
+            self.fleet.view.return_on_escape = false;
+            self.open_fleet_overview_inner();
+            true
         } else {
-            self.state.handoff_notice.take().is_some()
-                || self.state.host_notice.take().is_some()
-                || self.state.lens_notice.take().is_some()
+            false
         }
+    }
+
+    fn current_fleet_snapshot(&self) -> baro_core::fleet::FleetSnapshot {
+        self.state
+            .fleet_snapshot(self.fleet.view.sort, "", self.is_demo_source())
+    }
+
+    fn open_fleet_overview_inner(&mut self) {
+        if self.is_offline_report_mode() || self.settings.open || self.manager.open {
+            return;
+        }
+        self.close_palette_view();
+        self.close_report_modal();
+        self.backup.close();
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
+        let active_key = self
+            .state
+            .active_peer_origin()
+            .map(baro_core::hosts::PeerOrigin::preference_key);
+        let snapshot = self.current_fleet_snapshot();
+        self.fleet.open(active_key, &snapshot);
+    }
+
+    /// Opens the native all-hosts Fleet Overview while preserving saved sort, filter, selection, and scroll.
+    pub fn open_fleet_overview(&mut self, cx: &mut Context<Self>) {
+        self.open_fleet_overview_inner();
+        cx.notify();
+    }
+
+    /// Closes Fleet Overview without discarding selected host, sort, filter, or scroll.
+    pub fn close_fleet_overview(&mut self, cx: &mut Context<Self>) {
+        self.fleet.close();
+        cx.notify();
+    }
+
+    /// Toggles Fleet Overview open or closed.
+    pub fn toggle_fleet_overview(&mut self, cx: &mut Context<Self>) {
+        if self.fleet.open {
+            self.close_fleet_overview(cx);
+        } else {
+            self.open_fleet_overview(cx);
+        }
+    }
+
+    pub(crate) fn set_fleet_sort(
+        &mut self,
+        sort: baro_core::fleet::FleetSort,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.current_fleet_snapshot();
+        self.fleet.set_sort(sort, &snapshot);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_fleet_filter(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.current_fleet_snapshot();
+        self.fleet.clear_filter(&snapshot);
+        cx.notify();
+    }
+
+    pub(crate) fn click_fleet_row(
+        &mut self,
+        origin_key: &str,
+        label: &str,
+        open_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.current_fleet_snapshot();
+        self.fleet.select_row(origin_key, label, &snapshot);
+        if open_now {
+            let outcome = self.fleet.open_selected(&snapshot);
+            self.finish_fleet_outcome(outcome, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_fleet_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.current_fleet_snapshot();
+        let outcome = self.fleet.toggle_diagnostics(&snapshot);
+        self.finish_fleet_outcome(outcome, cx);
+    }
+
+    pub(crate) fn open_selected_fleet_host(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.current_fleet_snapshot();
+        let outcome = self.fleet.open_selected(&snapshot);
+        self.finish_fleet_outcome(outcome, cx);
+    }
+
+    fn fleet_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        if ev.is_held && matches!(key, "enter" | "escape" | "f" | "F" | "s" | "d") {
+            return;
+        }
+        let command = ks.modifiers.control || ks.modifiers.platform;
+        if command && key.eq_ignore_ascii_case("v") && self.fleet.view.filter_editing {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let snapshot = self.current_fleet_snapshot();
+                self.fleet.paste_filter(&text, &snapshot);
+                cx.notify();
+            }
+            return;
+        }
+        let typed = ks
+            .key_char
+            .as_deref()
+            .or_else(|| (key.chars().count() == 1).then_some(key));
+        let non_typing_mod = command || (ks.modifiers.alt && !ev.prefer_character_input);
+        let snapshot = self.current_fleet_snapshot();
+        let outcome = self.fleet.handle_key(
+            &snapshot,
+            key,
+            ks.modifiers.shift,
+            command,
+            non_typing_mod,
+            typed,
+        );
+        self.finish_fleet_outcome(outcome, cx);
+    }
+
+    fn finish_fleet_outcome(&mut self, outcome: FleetGuiOutcome, cx: &mut Context<Self>) {
+        match outcome {
+            FleetGuiOutcome::Ignored => return,
+            FleetGuiOutcome::Changed | FleetGuiOutcome::Close => {}
+            FleetGuiOutcome::OpenHost { origin_key, .. } => {
+                if let Some(origin) = self.state.peer_origin_by_key(&origin_key) {
+                    let _ = self.select_host_by_origin_flushing_deferred(&origin);
+                } else {
+                    self.fleet.view.notice = Some(String::from(
+                        "Selected host is no longer connected; select another host",
+                    ));
+                    self.fleet.open = true;
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn handle_palette_key(
@@ -3216,6 +3375,11 @@ impl BaroGuiView {
         if self.diagnostics.open && !self.state.palette_open {
             content = content.child(render_diagnostics_modal(&self.diagnostics, pal, chrome, cx));
         }
+        if self.fleet.open && !self.state.palette_open {
+            let snapshot = self.current_fleet_snapshot();
+            self.fleet.reconcile(&snapshot);
+            content = content.child(render_fleet_modal(&self.fleet, &snapshot, pal, chrome, cx));
+        }
         if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 ReportModalInput {
@@ -3550,6 +3714,11 @@ impl BaroGuiView {
             cx.stop_propagation();
             return;
         }
+        if self.fleet.open {
+            self.fleet_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.manager.open {
             self.manage_key(ev, cx);
             cx.stop_propagation();
@@ -3565,6 +3734,7 @@ impl BaroGuiView {
         self.manager.open
             || self.backup.open
             || self.diagnostics.open
+            || self.fleet.open
             || self.settings.open
             || self.prefs_ui.open
             || self.state.palette_open
@@ -3787,7 +3957,10 @@ impl BaroGuiView {
                 "Manage",
                 pal,
                 control_radius_px,
-                cx.listener(|this, _, _, cx| this.open_manager(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.fleet.close();
+                    this.open_manager(cx);
+                }),
             ))
             .child(self.workspace_button(
                 "open-palette-btn",
@@ -3825,6 +3998,20 @@ impl BaroGuiView {
                         cx.notify();
                     }),
                 )
+                .tab_index(0)
+                .tab_stop(!self.modal_open())
+                .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas)),
+            )
+            .child(
+                toolbar_btn(
+                    "open-fleet-btn",
+                    "Fleet",
+                    self.fleet.open,
+                    pal,
+                    control_radius_px,
+                    cx.listener(|this, _, _, cx| this.toggle_fleet_overview(cx)),
+                )
+                .aria_label("Fleet overview")
                 .tab_index(0)
                 .tab_stop(!self.modal_open())
                 .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas)),
@@ -3986,21 +4173,38 @@ impl BaroGuiView {
                 cx,
             ));
         }
-        host_col.child(self.render_rail_action_button(
-            (
-                "rail-manage-hosts",
-                "Manage hosts",
-                "Manage hosts…",
-                pal.text_secondary,
-            ),
-            tab_stop,
-            pal,
-            focus,
-            cx.listener(|this, _, _, cx| {
-                this.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
-            }),
-            cx,
-        ))
+        host_col
+            .child(self.render_rail_action_button(
+                (
+                    "rail-fleet-overview",
+                    "Fleet overview",
+                    "Fleet overview…",
+                    pal.accent_text,
+                ),
+                tab_stop,
+                pal,
+                focus,
+                cx.listener(|this, _, _, cx| {
+                    this.open_fleet_overview(cx);
+                }),
+                cx,
+            ))
+            .child(self.render_rail_action_button(
+                (
+                    "rail-manage-hosts",
+                    "Manage hosts",
+                    "Manage hosts…",
+                    pal.text_secondary,
+                ),
+                tab_stop,
+                pal,
+                focus,
+                cx.listener(|this, _, _, cx| {
+                    this.fleet.close();
+                    this.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
+                }),
+                cx,
+            ))
     }
 
     fn render_left_rail(
@@ -7691,6 +7895,7 @@ impl BaroGuiView {
         self.close_report_modal();
         self.backup.close();
         self.diagnostics.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -8777,6 +8982,7 @@ impl BaroGuiView {
         self.close_report_modal();
         self.backup.close();
         self.diagnostics.close();
+        self.fleet.close();
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();

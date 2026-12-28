@@ -47,6 +47,7 @@ use baro_tui::diagnostics_cli::{
     sanitize_clap_diagnose_error, write_diagnose_json_error,
 };
 use baro_tui::diagnostics_ui::DiagnosticsWorker;
+use baro_tui::fleet_cli::{FleetArgs, FleetCliError, run_fleet_action};
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
     build_tui_debug_state, emit_debug_state, sync_tui_debug_state_write_result,
@@ -308,6 +309,9 @@ enum Command {
     /// Diagnose a local or remote daemon and missing metrics (read-only).
     #[command(after_help = baro_tui::diagnostics_cli::DIAGNOSE_AFTER_HELP)]
     Diagnose(DiagnoseArgs),
+    /// Compare health, pressure, and connection state across local and saved hosts.
+    #[command(after_help = baro_tui::fleet_cli::FLEET_AFTER_HELP)]
+    Fleet(FleetArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -650,6 +654,9 @@ fn main() -> ExitCode {
             if let Some(diag_err) = err.downcast_ref::<DiagnoseCliError>() {
                 return ExitCode::from(diag_err.exit_code);
             }
+            if let Some(fleet_err) = err.downcast_ref::<FleetCliError>() {
+                return ExitCode::from(fleet_err.exit_code);
+            }
             if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
                 return ExitCode::from(cli_err.exit_code);
             }
@@ -798,6 +805,14 @@ fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
                     message,
                 }));
             }
+            let mut stdout = io::stdout().lock();
+            if let Some(fleet_err) =
+                baro_tui::fleet_cli::maybe_emit_fleet_clap_error(&raw_args, &err, &mut stdout)
+            {
+                let _ = stdout.flush();
+                return Err(Box::new(fleet_err));
+            }
+            drop(stdout);
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
                 let rendered = err.to_string();
                 if rendered.contains("--open-report") && rendered.contains("--once") {
@@ -1028,6 +1043,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
                 return Ok(run_diagnose(&args, &registry, &mut out)?);
+            }
+            Command::Fleet(args) => {
+                let mut out = io::stdout().lock();
+                return Ok(run_fleet_action(&args, &mut out)?);
             }
         }
     }

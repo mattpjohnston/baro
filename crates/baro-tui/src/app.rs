@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
+use baro_core::fleet::{
+    FleetSnapshot, FleetViewState, LivePeerFleetInput, build_live_fleet_snapshot,
+};
 use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, PeerSummary};
@@ -35,6 +38,7 @@ use crate::client_prefs::{
 use crate::diagnostics_ui::{
     DiagnosticsFocus, DiagnosticsKeyOutcome, DiagnosticsOrigin, DiagnosticsUiState,
 };
+use crate::fleet_ui::{FleetKeyOutcome, handle_fleet_key};
 use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerState};
 use crate::lens_manager::{
     LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
@@ -68,6 +72,7 @@ pub enum InputMode {
     Normal,
     Filtering,
     HostSwitcher,
+    FleetOverview,
     HostManager,
     LensSwitcher,
     LensManager,
@@ -261,6 +266,8 @@ pub struct AppState {
     pub host_manager: HostManagerState,
     pub backup_ui: BackupUiState,
     pub diagnostics: DiagnosticsUiState,
+    pub fleet: FleetViewState,
+    fleet_viewport_rows: Cell<usize>,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
     pub debug_state_notice: Option<String>,
@@ -331,6 +338,8 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            fleet: FleetViewState::default(),
+            fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -423,6 +432,8 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            fleet: FleetViewState::default(),
+            fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -673,6 +684,7 @@ impl AppState {
             InputMode::Normal => None,
             InputMode::Filtering => Some("filtering"),
             InputMode::HostSwitcher => Some("host_switcher"),
+            InputMode::FleetOverview => Some("fleet_overview"),
             InputMode::HostManager => Some("manage_hosts"),
             InputMode::LensSwitcher => Some("lens_switcher"),
             InputMode::LensManager => Some("manage_lenses"),
@@ -1062,6 +1074,7 @@ impl AppState {
         self.sync_lens_manager_target_host();
         self.reconcile_host_picker_selection(next_active_idx, prev_picker_origin);
         self.swap_active_with_slot(next_active_idx);
+        self.reconcile_fleet_selection();
         if active_changed {
             self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
             self.lens_picker_idx = self.lens;
@@ -1901,6 +1914,84 @@ impl AppState {
             .collect()
     }
 
+    /// Builds a deterministic `baro.fleet.v1` snapshot at explicit epoch milliseconds `now_ms`.
+    #[must_use]
+    pub fn fleet_snapshot_at(&self, now_ms: u64) -> FleetSnapshot {
+        let inputs: Vec<LivePeerFleetInput<'_>> = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let hist = if idx == self.active_host {
+                    &self.history
+                } else {
+                    &slot.history
+                };
+                LivePeerFleetInput {
+                    origin: &slot.origin,
+                    label: &slot.label,
+                    status: &slot.status,
+                    primary_transport: Endpoint::primary_transport(&slot.endpoints),
+                    latest_snapshot: hist.latest(),
+                    history_frames: hist.len(),
+                    reported_tick_ms: slot.reported_tick_ms,
+                }
+            })
+            .collect();
+        let inactive_reg = (!self.settings.demo_mode).then_some(&self.host_manager.registry);
+        build_live_fleet_snapshot(&inputs, inactive_reg, now_ms, self.fleet.sort, "")
+    }
+
+    /// Builds a live `baro.fleet.v1` snapshot using the current wall-clock UTC timestamp.
+    #[must_use]
+    pub fn fleet_snapshot(&self) -> FleetSnapshot {
+        self.fleet_snapshot_at(baro_core::fleet::epoch_ms_now())
+    }
+
+    /// Updates the rendered viewport row count used by Fleet Overview scrolling.
+    pub fn set_fleet_viewport_rows(&self, rows: usize) {
+        self.fleet_viewport_rows.set(rows.max(1));
+    }
+
+    /// Switches focused host by stable `PeerOrigin::preference_key`, returning whether found.
+    pub fn switch_host_by_origin_key(&mut self, origin_key: &str) -> bool {
+        if let Some(idx) = self
+            .peers
+            .iter()
+            .position(|slot| slot.origin.preference_key() == origin_key)
+        {
+            self.switch_host(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens the Fleet Overview without disturbing previously saved selection, sort, filter, or scroll.
+    pub fn open_fleet_overview(&mut self) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        if self.fleet.selected_origin.is_none()
+            && let Some(slot) = self.peers.get(self.active_host)
+        {
+            self.fleet.selected_origin = Some(slot.origin.preference_key());
+        }
+        self.reconcile_fleet_selection();
+        self.input_mode = InputMode::FleetOverview;
+        true
+    }
+
+    fn reconcile_fleet_selection(&mut self) {
+        if self.fleet.selected_origin.is_none() && self.input_mode != InputMode::FleetOverview {
+            return;
+        }
+        let snapshot = self.fleet_snapshot();
+        let visible = self.fleet.project(&snapshot.hosts);
+        self.fleet
+            .reconcile(&snapshot.hosts, &visible, self.fleet_viewport_rows.get());
+    }
+
     /// Highest non-healthy severity across inactive background peers (`None` when all healthy).
     #[must_use]
     pub fn any_background_peer_alert(&self) -> Option<HealthState> {
@@ -2309,6 +2400,7 @@ impl AppState {
         match self.input_mode {
             InputMode::Filtering => return self.handle_filter_key(key),
             InputMode::HostSwitcher => return self.handle_host_switcher_key(key),
+            InputMode::FleetOverview => return self.handle_fleet_overview_key(key),
             InputMode::HostManager => return self.handle_host_manager_key(key),
             InputMode::LensSwitcher => return self.handle_lens_switcher_key(key),
             InputMode::LensManager => return self.handle_lens_manager_key(key),
@@ -2337,6 +2429,9 @@ impl AppState {
                 DiagnosticsFocus::MissingMetric,
             )
         {
+            return LoopAction::Redraw;
+        }
+        if key.code == KeyCode::Char('F') && self.open_fleet_overview() {
             return LoopAction::Redraw;
         }
         self.handle_normal_key(key.code)
@@ -2460,6 +2555,10 @@ impl AppState {
             || self.lens_notice.take().is_some()
         {
             self.reconnecting_notice_origin = None;
+            LoopAction::Redraw
+        } else if self.fleet.return_on_escape {
+            self.fleet.return_on_escape = false;
+            let _ = self.open_fleet_overview();
             LoopAction::Redraw
         } else {
             LoopAction::Ignore
@@ -2621,6 +2720,9 @@ impl AppState {
                 );
                 LoopAction::Redraw
             }
+            KeyCode::Char('F') if plain_mod && is_press && self.open_fleet_overview() => {
+                LoopAction::Redraw
+            }
             _ => LoopAction::Ignore,
         }
     }
@@ -2751,6 +2853,30 @@ impl AppState {
                     DiagnosticsOrigin::Dashboard => InputMode::Normal,
                     DiagnosticsOrigin::HostSwitcher => InputMode::HostSwitcher,
                 };
+                LoopAction::Redraw
+            }
+        }
+    }
+
+    fn handle_fleet_overview_key(&mut self, key: KeyEvent) -> LoopAction {
+        let snapshot = self.fleet_snapshot();
+        let rows = self.fleet_viewport_rows.get();
+        match handle_fleet_key(&mut self.fleet, &snapshot, rows, key) {
+            FleetKeyOutcome::Ignore => LoopAction::Ignore,
+            FleetKeyOutcome::Redraw => LoopAction::Redraw,
+            FleetKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            FleetKeyOutcome::Quit => LoopAction::Quit,
+            FleetKeyOutcome::OpenHost { origin_key, .. } => {
+                if self.switch_host_by_origin_key(&origin_key) {
+                    self.input_mode = InputMode::Normal;
+                } else {
+                    self.fleet.notice = Some(String::from(
+                        "Selected host is no longer connected; select another host",
+                    ));
+                }
                 LoopAction::Redraw
             }
         }
@@ -3015,7 +3141,7 @@ impl AppState {
                 self.input_mode = InputMode::Normal;
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'r' | 'q') if press => {
+            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'F' | 'r' | 'q') if press => {
                 self.input_mode = InputMode::Normal;
                 return self.handle_normal_key(key.code);
             }
