@@ -2006,6 +2006,100 @@ fn legacy_window_fallback_uses_bounded_rolling_decode_for_max_frames() {
     );
 }
 
+#[test]
+fn legacy_window_fallback_bounds_decoder_state_for_out_of_window_frames() {
+    const CMDLINE_BYTES: usize = 3_500_000;
+    // 40 x 3.5 MB of live process metadata exceeds the 128 MiB client budget.
+    const FRAMES: u32 = 40;
+
+    let mut base = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+        .collect()
+        .expect("base snap");
+    let start_ts = base.timestamp_ms;
+    let template = base.processes.first().cloned().expect("sim process");
+    base.processes.clear();
+    let cmdline: Arc<str> = "x".repeat(CMDLINE_BYTES).into();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy flood");
+    let addr = listener.local_addr().expect("addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        let rd = Duration::from_secs(2);
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut sock, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(rd));
+            let _ = sock.set_write_timeout(Some(rd));
+            match read_frame_bounded::<_, ClientRequest>(&mut sock, rd, None) {
+                Ok(Some(ClientRequest::Ping { nonce })) => {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(&mut sock, rd, None);
+                }
+                Ok(Some(ClientRequest::RequestBackfill { .. })) => {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            host_id: base.host.id.clone(),
+                            history_len: 40,
+                            history_capacity: 60,
+                            tick_ms: 1_000,
+                        },
+                    );
+                    let mut enc = DeltaEncoder::new();
+                    let mut next = base.clone();
+                    for step in 1..=FRAMES {
+                        // Each delta adds one process, so only the decoder's state accumulates.
+                        next.timestamp_ms = start_ts + u64::from(step) * 1_000;
+                        let mut worker = template.clone();
+                        worker.pid = Pid::new(step).expect("pid");
+                        worker.cmdline = Arc::clone(&cmdline);
+                        next.processes.push(worker);
+                        let msg = ServerMessage::Backfill {
+                            frames: vec![enc.encode(&next)],
+                            done: step == FRAMES,
+                        };
+                        if write_frame(&mut sock, &msg).is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let zero_frames = fetch_backfill_window(&[tcp_ep(addr)], None, None, Some(0));
+    let after_window =
+        fetch_backfill_window(&[tcp_ep(addr)], Some(start_ts + 3_600_000), None, None);
+    let before_window = fetch_backfill_window(&[tcp_ep(addr)], None, Some(start_ts), None);
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    for (case, result) in [
+        ("max_frames=0", zero_frames),
+        ("from_ms after stream", after_window),
+        ("to_ms before stream", before_window),
+    ] {
+        let err = result.expect_err(case);
+        assert!(
+            err.to_string().contains("client memory limit"),
+            "{case}: {err}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_retry_dial_after_pre_hello_eof_does_not_leak_legacy_subscribe() {

@@ -2204,13 +2204,22 @@ fn fetch_legacy_window_on_stream_with_deadline(
                     let snap = decoder.decode(frame).map_err(|e| {
                         RpcStreamError::Retryable(CollectError::Parse(e.to_string()))
                     })?;
+                    // The decoder holds this frame's full process state even when the frame falls
+                    // outside the window, so enforce the budget before filtering.
+                    let snap_bytes = estimate_snapshot_bytes(&snap);
+                    if retained_bytes.saturating_add(snap_bytes)
+                        > MAX_CLIENT_BACKFILL_ESTIMATED_BYTES
+                    {
+                        return Err(RpcStreamError::Retryable(CollectError::Parse(
+                            String::from("backfill decoded payload exceeds client memory limit"),
+                        )));
+                    }
                     if retained_cap == 0
                         || from_ms.is_some_and(|f| snap.timestamp_ms < f)
                         || to_ms.is_some_and(|t| snap.timestamp_ms > t)
                     {
                         continue;
                     }
-                    let snap_bytes = estimate_snapshot_bytes(&snap);
                     if ring.len() >= retained_cap
                         && let Some(evicted) = ring.pop_front()
                     {
@@ -2218,11 +2227,6 @@ fn fetch_legacy_window_on_stream_with_deadline(
                             retained_bytes.saturating_sub(estimate_snapshot_bytes(&evicted));
                     }
                     retained_bytes = retained_bytes.saturating_add(snap_bytes);
-                    if retained_bytes > MAX_CLIENT_BACKFILL_ESTIMATED_BYTES {
-                        return Err(RpcStreamError::Retryable(CollectError::Parse(
-                            String::from("backfill decoded payload exceeds client memory limit"),
-                        )));
-                    }
                     ring.push_back(snap);
                 }
                 if done {
@@ -2649,6 +2653,54 @@ pub fn save_host_registry(path: &Path, registry: &HostRegistry) -> io::Result<()
     save_config(path, registry)
 }
 
+fn open_lock_file(path: &Path, extension: &str) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension(extension))
+}
+
+/// Acquires the lock by polling, so a contended wait ends at `deadline` ([`ErrorKind::TimedOut`])
+/// or when `shutdown` is set ([`ErrorKind::Interrupted`]).
+pub(crate) fn lock_config_with_deadline(
+    path: &Path,
+    extension: &str,
+    deadline: Option<Instant>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<fs::File> {
+    const LOCK_POLL: Duration = Duration::from_millis(25);
+    let lock = open_lock_file(path, extension)?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "lock wait cancelled",
+            ));
+        }
+        let wait = match deadline {
+            Some(dl) => dl.saturating_duration_since(Instant::now()).min(LOCK_POLL),
+            None => LOCK_POLL,
+        };
+        if wait.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for lock",
+            ));
+        }
+        thread::sleep(wait);
+    }
+}
+
 pub(crate) fn lock_config(path: &Path, extension: &str) -> io::Result<fs::File> {
     lock_config_with_contention_hook(path, extension, || {})
 }
@@ -2658,15 +2710,7 @@ pub(crate) fn lock_config_with_contention_hook(
     extension: &str,
     on_contended: impl FnOnce(),
 ) -> io::Result<fs::File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension(extension))?;
+    let lock = open_lock_file(path, extension)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -2680,15 +2724,7 @@ pub(crate) fn lock_config_with_contention_hook(
 
 #[cfg(test)]
 pub(crate) fn try_lock_config(path: &Path, extension: &str) -> io::Result<Option<fs::File>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension(extension))?;
+    let lock = open_lock_file(path, extension)?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
