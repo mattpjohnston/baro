@@ -1,13 +1,6 @@
 [advisories]
 yanked = "deny"
-ignore = [
-    # REASON(2026-12-28): baro-gui depends directly on zbus 6.9.0 (patched). zbus 5.19.0 remains
-    # only as a transitive pin of gpui_platform_linux 0.3.0 (accesskit_unix ^0.22 -> atspi, and
-    # ashpd ^0.13) with no 5.x patch release on crates.io. That copy talks only to the local user
-    # session bus (out of scope per docs/SECURITY.md). Remove once gpui_platform_linux migrates
-    # to zbus >= 6.9.0 or a patched 5.x release ships.
-    { id = "RUSTSEC-2026-0724", reason = "Transitive-only zbus 5.19.0 pin via gpui_platform_linux 0.3.0 on the local session bus; baro-gui itself uses zbus 6.9.0" },
-]
+ignore = []
 
 [licenses]
 allow = [
