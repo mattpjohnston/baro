@@ -468,7 +468,11 @@ fn finish_app_exit(has_fatal_error: bool, cx: &mut gpui::App) {
         == AppExitDirective::TerminateNonZeroOnMacos
     {
         #[cfg(target_os = "macos")]
-        std::process::exit(1);
+        {
+            // REASON(2026-12-28): GPUI 0.3 on macOS exits 0 via NSApplication.terminate: without returning from app.run().
+            #[allow(clippy::exit)]
+            std::process::exit(1);
+        }
     }
     cx.quit();
 }
