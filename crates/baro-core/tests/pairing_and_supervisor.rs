@@ -255,6 +255,45 @@ fn host_registry_upsert_paired_label_preserves_host_id_and_merges_addrs() {
 }
 
 #[test]
+fn pairing_keeps_an_inactive_host_with_imported_routes_inactive() {
+    let id = |label: &str| HostId::new(label).expect("id");
+    let pair = || Endpoint::parse(&format!("pair://{EID_A}")).expect("pair");
+    let imported = |uris: &[&str]| {
+        let mut reg = HostRegistry::default();
+        reg.upsert(HostEntry {
+            label: id("lab"),
+            endpoints: uris
+                .iter()
+                .map(|uri| Endpoint::parse(uri).expect("uri"))
+                .collect(),
+            icon: None,
+        });
+        reg.mark_inactive("lab");
+        reg
+    };
+
+    let mut by_label = imported(&["tcp://10.0.0.5:47621"]);
+    by_label.upsert_paired_label(id("lab"), pair());
+    assert!(by_label.is_inactive("lab"));
+    assert_eq!(by_label.active_registry().list(), []);
+    assert!(by_label.validate().is_ok());
+
+    // Matching by endpoint id renames the entry, and inactivity follows the new label.
+    by_label.upsert_paired_label(id("bench"), pair());
+    assert!(by_label.is_inactive("bench") && !by_label.is_inactive("lab"));
+    assert!(by_label.validate().is_ok());
+
+    let mut by_host_id = imported(&["ssh://me@lab"]);
+    by_host_id.upsert_by_host_id(&id("lab"), id("lab"), vec![pair()], None);
+    assert!(by_host_id.is_inactive("lab"));
+
+    // With only paired routes left there is nothing unreviewed, so pairing enables the host.
+    let mut paired_only = imported(&[&format!("pair://{EID_B}")]);
+    paired_only.upsert_paired_label(id("lab"), pair());
+    assert!(!paired_only.is_inactive("lab"));
+}
+
+#[test]
 fn host_registry_upsert_paired_label_rekeys_and_resolves_collisions() {
     let mut reg = HostRegistry::default();
     reg.upsert_paired_label(

@@ -17,13 +17,13 @@ use crate::pairing::{AcceptInviteOutcome, PairHelperClient, sanitize_direct_addr
 
 static CLIENT_PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
+pub(crate) fn reject_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -45,7 +45,7 @@ fn reject_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-fn lock_client_preferences(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn lock_client_preferences(path: &Path) -> io::Result<fs::File> {
     let _ = reject_symlink(path)?;
     let lock_path = append_path_suffix(path, ".lock");
     let _ = reject_symlink(&lock_path)?;
@@ -516,6 +516,8 @@ pub enum HostEdit {
         icon: Option<String>,
     },
     Remove(String),
+    /// Enables an imported-inactive host so live clients may connect to it.
+    Activate(String),
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -877,7 +879,12 @@ impl HostEdit {
                         .iter_mut()
                         .find(|h| h.label.as_str() == original)
                         .ok_or_else(|| missing_host(&original))?;
+                    let label = entry.label.as_str().to_owned();
                     *current = entry;
+                    // Only `Activate` enables a host, so an edit or rename keeps it inactive.
+                    if registry.activate(&original) {
+                        registry.mark_inactive(&label);
+                    }
                 } else {
                     registry.hosts.push(entry);
                 }
@@ -886,6 +893,12 @@ impl HostEdit {
                 if !registry.remove(&label) {
                     return Err(missing_host(&label));
                 }
+            }
+            Self::Activate(label) => {
+                if registry.get(&label).is_none() {
+                    return Err(missing_host(&label));
+                }
+                registry.activate(&label);
             }
         }
         Ok(())

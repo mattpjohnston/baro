@@ -109,6 +109,19 @@ Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses
 
 All views consume the same normalized telemetry schema on Linux, macOS and Windows. Available metrics depend on OS APIs, hardware, drivers and process permissions. The Gaming HUD can operate with CPU and GPU telemetry while waiting for game frame timing.
 
+## Back up and move settings
+
+A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only and marks newly restored hosts inactive until you enable them (`baro hosts enable <label>`, `c` in TUI Manage hosts, or **Connect** in GUI Manage hosts). Editing, renaming or pairing over an imported route keeps the host inactive. Importing never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.
+
+- **Desktop** — Choose **Back up or restore settings** in the command palette or the **Manage** window. Pick sections and hosts, enter a file path, preview changes and conflicts, then confirm or cancel.
+- **Terminal** — Press `b`. Tab moves between rows, Space toggles the mode, sections and hosts, Ctrl+U clears the file path, Enter exports or loads and previews, `p` changes the conflict policy, `y` restores and Escape cancels.
+- **Command line** —
+  - `baro backup export --file <path> [--include <sections>] [--hosts <labels>] [--force] [--json]`
+  - `baro backup validate --file <path> [--json]`
+  - `baro backup preview --file <path> [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]`
+  - `baro backup restore --file <path> --yes [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]`
+  Exit 3 means conflicts or missing lenses block the restore and nothing changed.
+
 ## Daemon settings
 
 This development revision uses protocol v3 for network evidence. Install matching clients and daemon on each peer. If upgrading from v2, stop the old daemon with the old client when ready to lose its in-memory history.
@@ -132,7 +145,7 @@ Direct `barod --tick-ms` and `--history-frames` arguments override the saved val
 
 **Remote hosts.** Use `baro -S lab --once --json` for a snapshot from a configured host named `lab`. Monitoring options such as `-S` and `--peer` cannot precede `server`, `hosts` or `lenses`. Use `baro hosts add lab tcp://lab:47621` to save an endpoint. To change an existing label, repeat the command with `--replace` and the full ordered list of endpoints. Use `baro hosts list` to inspect the registry and `baro hosts remove lab` to forget a connection.
 
-All four host commands accept `--json`. The registry listing and add response include the configured endpoints. Treat them as private. Run `baro hosts check lab --json` to see the responding host ID, transport, round-trip time and retained sample count. Omit the label to check all saved hosts. If a probe fails, the command still prints the results and returns exit 1. Invalid arguments return exit 2.
+The host commands accept `--json`. The registry listing and add response include the configured endpoints. Treat them as private. Run `baro hosts check lab --json` to see the responding host ID, transport, round-trip time and retained sample count. Omit the label to check every enabled host. Restored hosts that are still inactive are listed as skipped. If a probe fails, the command still prints the results and returns exit 1. Invalid arguments return exit 2.
 
 Post-quantum peer pairing (`baro pair`) and remote daemon configuration (`#31`) work across Linux, macOS, and Windows using the bundled `baro-net-pair` helper managed automatically by `barod` (zero outbound connections when idle). Grants default to read-only monitoring; opt into `remote-config` explicitly when pairing to manage a remote daemon:
 

@@ -333,6 +333,7 @@ pub fn run_pair_accept(
     })?;
 
     let mut saved_host: Option<String> = None;
+    let mut saved_inactive = false;
     let mut save_error: Option<String> = None;
     if let Some(ref save_label) = args.save_host
         && outcome.approved != Some(false)
@@ -341,7 +342,10 @@ pub fn run_pair_accept(
             HostId::new(save_label).map_err(|err| PairCliError::invalid_args(err.to_string()))?;
         let ep = build_paired_host_endpoint(client, &outcome, &validated_addrs);
         match save_accepted_pair_host(&label, ep) {
-            Ok(_) => saved_host = Some(label.as_str().to_owned()),
+            Ok(registry) => {
+                saved_inactive = registry.is_inactive(label.as_str());
+                saved_host = Some(label.as_str().to_owned());
+            }
             Err(err) => save_error = Some(err.to_string()),
         }
     }
@@ -358,6 +362,7 @@ pub fn run_pair_accept(
             "reason": outcome.reason,
             "direct_addrs": outcome.direct_addrs,
             "saved_host": saved_host,
+            "saved_host_inactive": saved_inactive,
             "save_error": save_error,
         });
         write_json(out, &payload)?;
@@ -394,6 +399,12 @@ pub fn run_pair_accept(
         }
         if let Some(ref lbl) = saved_host {
             write_io(writeln!(out, "Saved paired host `{lbl}` in hosts.json."))?;
+            if saved_inactive {
+                write_io(writeln!(
+                    out,
+                    "Still inactive because it has imported routes. Run `baro hosts enable {lbl}` to connect."
+                ))?;
+            }
         }
         if let Some(ref err) = save_error {
             write_io(writeln!(out, "Warning: could not save hosts.json: {err}"))?;

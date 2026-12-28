@@ -1768,6 +1768,33 @@ impl ManageEditor {
         Some(job)
     }
 
+    /// Enables an imported-inactive host so live clients may connect to it.
+    pub fn activate_host(&mut self) -> Option<ManageJob> {
+        if self.busy
+            || self.tab != ManageTab::Hosts
+            || self.editing()
+            || self.staged.is_some()
+            || !self.check_conflict()
+        {
+            return None;
+        }
+        let label = self
+            .hosts
+            .list()
+            .get(self.selected)
+            .map(|h| h.label.as_str().to_owned())?;
+        if !self.hosts.is_inactive(&label) {
+            return None;
+        }
+        self.busy = true;
+        self.notice = Some(format!("Enabling host {label}..."));
+        self.clear_action_error();
+        Some(ManageJob::SaveHost {
+            expected: self.hosts.clone(),
+            edit: HostEdit::Activate(label),
+        })
+    }
+
     /// A probe for the host draft or selection; it never changes the live target.
     pub fn probe(&mut self) -> Option<ManageJob> {
         if self.busy || self.tab != ManageTab::Hosts || !self.check_conflict() {

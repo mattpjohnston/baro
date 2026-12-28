@@ -39,6 +39,7 @@ use baro_core::settings::DaemonSettings;
 use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
+use baro_tui::backup_cli::{BackupAction, BackupCliError, run_backup_action};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
@@ -64,7 +65,7 @@ use baro_tui::ui;
 #[cfg(test)]
 use barod::client::build_live_peer_plan;
 use barod::client::{
-    LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
+    LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
     ensure_local_daemon, fetch_backfill_snapshots, fetch_latest_snapshot, load_host_registry,
     load_lenses, probe_endpoints, resolve_target_endpoints, stop_local_daemon,
 };
@@ -286,6 +287,12 @@ enum Command {
     },
     /// Open a validated `baro://` handoff URI targeting a host, window, lens, or workload.
     Open(OpenArgs),
+    /// Export, validate, preview and restore portable settings backups.
+    #[command(after_help = baro_tui::backup_cli::BACKUP_AFTER_HELP)]
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -487,6 +494,13 @@ enum HostsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Enable an imported-inactive host so live clients may connect to it.
+    Enable {
+        label: String,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe reachability, transport, RTT, and buffered history depth.
     Check {
         target: Option<String>,
@@ -614,6 +628,9 @@ fn main() -> ExitCode {
             }
             if let Some(prefs_err) = err.downcast_ref::<PrefsCliError>() {
                 return ExitCode::from(prefs_err.exit_code);
+            }
+            if let Some(backup_err) = err.downcast_ref::<BackupCliError>() {
+                return ExitCode::from(backup_err.exit_code);
             }
             if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
                 return ExitCode::from(cli_err.exit_code);
@@ -904,6 +921,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Command::Report { action } => return handle_report_cmd(&action),
             Command::Open(args) => return handle_open_cmd(&args),
+            Command::Backup { action } => {
+                let mut out = io::stdout().lock();
+                return Ok(run_backup_action(&action, &mut out)?);
+            }
         }
     }
 
@@ -1068,22 +1089,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
     let reg_path = default_hosts_registry_path();
     let mut out = io::stdout().lock();
     let response = match action {
-        HostsAction::List { json } => {
-            let registry = load_host_registry_sanitized(&reg_path)?;
-            if *json {
-                let entries: Vec<_> = registry.list().iter().map(host_entry_json).collect();
-                serde_json::json!({"hosts": entries})
-            } else {
-                if registry.list().is_empty() {
-                    writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
-                }
-                for entry in registry.list() {
-                    let uris: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
-                    writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
-                }
-                return Ok(());
-            }
-        }
+        HostsAction::List { json } => return list_hosts_cmd(&reg_path, *json, &mut out),
         HostsAction::Add {
             label,
             endpoints,
@@ -1109,6 +1115,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                     icon: icon.clone(),
                 })
             })?;
+            let inactive = updated.is_inactive(host_id.as_str());
             if !json {
                 writeln!(
                     out,
@@ -1116,12 +1123,19 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                     host_id.as_str(),
                     reg_path.display()
                 )?;
+                if inactive {
+                    writeln!(
+                        out,
+                        "Still inactive. Run `baro hosts enable {}` to connect.",
+                        host_id.as_str()
+                    )?;
+                }
                 return Ok(());
             }
             let entry = updated
                 .get(host_id.as_str())
                 .ok_or("Saved host missing from registry")?;
-            serde_json::json!({"host":host_entry_json(entry), "replaced":replaced})
+            serde_json::json!({"host":host_entry_json(entry, inactive), "replaced":replaced})
         }
         HostsAction::Remove { label, json } => {
             edit_hosts(|_| Ok(HostEdit::Remove(label.clone())))?;
@@ -1130,6 +1144,17 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                 return Ok(());
             }
             serde_json::json!({"removed":true, "label":label})
+        }
+        HostsAction::Enable { label, json } => {
+            let updated = edit_hosts(|_| Ok(HostEdit::Activate(label.clone())))?;
+            if !json {
+                writeln!(out, "Enabled host {label}")?;
+                return Ok(());
+            }
+            let entry = updated
+                .get(label)
+                .ok_or("Enabled host missing from registry")?;
+            serde_json::json!({"enabled":true, "host":host_entry_json(entry, false)})
         }
         HostsAction::Check { target, json } => {
             return check_hosts(
@@ -1144,9 +1169,56 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-fn host_entry_json(entry: &HostEntry) -> serde_json::Value {
+fn list_hosts_cmd(
+    reg_path: &Path,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = load_host_registry_sanitized(reg_path)?;
+    if json {
+        let entries: Vec<_> = registry
+            .list()
+            .iter()
+            .map(|entry| host_entry_json(entry, registry.is_inactive(entry.label.as_str())))
+            .collect();
+        writeln!(out, "{}", serde_json::json!({"hosts": entries}))?;
+        return Ok(());
+    }
+    if registry.list().is_empty() {
+        writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
+    }
+    for entry in registry.list() {
+        let uris: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
+        if registry.is_inactive(entry.label.as_str()) {
+            writeln!(
+                out,
+                "{}\t{}\t[inactive]",
+                entry.label.as_str(),
+                uris.join(",")
+            )?;
+        } else {
+            writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
+        }
+    }
+    Ok(())
+}
+
+fn host_entry_json(entry: &HostEntry, inactive: bool) -> serde_json::Value {
     let endpoints: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
-    serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon})
+    if inactive {
+        serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon, "inactive":true})
+    } else {
+        serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon})
+    }
+}
+
+/// Hides saved labels that are themselves endpoint URIs.
+fn printable_host_label(label: &str) -> &str {
+    if is_uri_like_target(label) {
+        "endpoint"
+    } else {
+        label
+    }
 }
 
 fn check_hosts(
@@ -1156,6 +1228,8 @@ fn check_hosts(
     out: &mut io::StdoutLock<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single;
+    let active;
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let entries = if let Some(raw) = target {
         let (safe_label, endpoints) =
             resolve_host_endpoints_from_registry(raw, registry, "baro hosts check")?;
@@ -1170,16 +1244,22 @@ fn check_hosts(
         }];
         &single[..]
     } else {
-        registry.list()
+        // Restored hosts stay offline until enabled, so a bulk check reports them undialed.
+        skipped.extend(
+            registry
+                .list()
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .filter(|label| registry.is_inactive(label))
+                .map(|raw| (raw.to_owned(), printable_host_label(raw).to_owned())),
+        );
+        active = registry.active_registry();
+        active.list()
     };
     let mut failed = 0;
     let mut results = Vec::new();
     for entry in entries {
-        let label = if is_uri_like_target(entry.label.as_str()) {
-            "endpoint"
-        } else {
-            entry.label.as_str()
-        };
+        let label = printable_host_label(entry.label.as_str());
         match probe_endpoints(&entry.endpoints) {
             Ok(p) if json => results.push(serde_json::json!({
                 "ok":true, "label":label, "host_id":p.host_id, "transport":p.transport,
@@ -1204,15 +1284,36 @@ fn check_hosts(
         }
     }
     if json {
-        let report = serde_json::json!({"checked":entries.len(),"failed":failed,"results":results});
+        let skipped_display: Vec<&str> = skipped.iter().map(|(_, disp)| disp.as_str()).collect();
+        let report = serde_json::json!({
+            "checked":entries.len(), "failed":failed, "results":results, "skipped_inactive":skipped_display,
+        });
         writeln!(out, "{report}")?;
-    } else if entries.is_empty() {
+    } else if entries.is_empty() && skipped.is_empty() {
         writeln!(out, "No remote hosts configured.")?;
+    } else {
+        for (raw, disp) in &skipped {
+            let cmd = inactive_enable_command(raw, disp);
+            writeln!(out, "SKIP {disp}  Inactive. Run `{cmd}` to include it.")?;
+        }
     }
     if failed > 0 {
         return Err(format!("{failed} host probe(s) failed").into());
     }
     Ok(())
+}
+
+fn inactive_enable_command(raw_label: &str, display_label: &str) -> String {
+    if raw_label == display_label
+        && !display_label.is_empty()
+        && display_label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        format!("baro hosts enable {display_label}")
+    } else {
+        String::from("baro hosts enable <label>")
+    }
 }
 
 fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -1898,6 +1999,21 @@ fn build_preseeded_demo_multi_state(
     Ok(state)
 }
 
+fn build_live_launch_plan(
+    cli: &Cli,
+    registry: &HostRegistry,
+) -> Result<(LiveSessionConfig, LivePeerPlan), String> {
+    let session = LiveSessionConfig::new(
+        cli.host.clone(),
+        cli.peers.clone(),
+        !cli.no_autostart,
+        cli.tick_ms,
+    );
+    let launch = registry.launch_registry(cli.host.as_deref(), &cli.peers);
+    let plan = session.build_initial_plan(&launch)?;
+    Ok((session, plan))
+}
+
 fn run_live_multi(
     cli: &Cli,
     palette: ThemePalette,
@@ -1905,13 +2021,7 @@ fn run_live_multi(
     cli_theme_override: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
-    let session = LiveSessionConfig::new(
-        cli.host.clone(),
-        cli.peers.clone(),
-        !cli.no_autostart,
-        cli.tick_ms,
-    );
-    let plan = session.build_initial_plan(&registry)?;
+    let (session, plan) = build_live_launch_plan(cli, &registry)?;
     let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
@@ -2148,6 +2258,13 @@ fn run_handoff_open_live(
                     "unknown host `{alias}` (add via `baro hosts add` before opening via `baro://`)"
                 )));
             };
+            if registry.is_inactive(entry.label.as_str()) {
+                let disp = printable_host_label(entry.label.as_str());
+                let cmd = inactive_enable_command(entry.label.as_str(), disp);
+                return Err(cli_runtime_err(format!(
+                    "host `{disp}` is inactive (run `{cmd}` before opening via `baro://`)"
+                )));
+            }
             Some(entry.clone())
         }
     };
@@ -2203,7 +2320,7 @@ fn run_handoff_open_live(
 
     let host_target = target_remote.map(|entry| entry.label.as_str().to_owned());
     let session = LiveSessionConfig::new(host_target, Vec::new(), !args.no_autostart, args.tick_ms);
-    let plan = session.build_initial_plan(&registry)?;
+    let plan = session.build_initial_plan(&registry.active_registry())?;
     let source_kind = if args.no_autostart && request.host.is_none() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
@@ -3068,6 +3185,7 @@ fn execute_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEv
                     ..
                 } => format!("Saved host '{label}'."),
                 HostEdit::Remove(label) => format!("Removed host '{label}'."),
+                HostEdit::Activate(label) => format!("Enabled host '{label}'."),
             };
             match save_host(&expected, edit) {
                 Ok(registry) => {
@@ -3758,6 +3876,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_plan_for_builtin_local_never_dials_an_inactive_host_named_local() {
+        let saved = |label: &str, uri: &str| HostEntry {
+            label: HostId::new(label).expect("id"),
+            endpoints: vec![Endpoint::parse(uri).expect("uri")],
+            icon: None,
+        };
+        let mut registry = HostRegistry::default();
+        registry.upsert(saved("local", "tcp://10.0.0.66:47621"));
+        registry.upsert(saved("lab", "tcp://10.0.0.5:47621"));
+        let remotes = |registry: &HostRegistry, args: &[&str]| -> Vec<String> {
+            let cli = Cli::try_parse_from([&["baro"], args].concat()).expect("cli");
+            let (_, plan) = build_live_launch_plan(&cli, registry).expect("plan");
+            plan.peer_endpoints()
+                .iter()
+                .flatten()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(remotes(&registry, &["-S", "local"]).len(), 2);
+
+        registry.mark_inactive("local");
+        registry.mark_inactive("lab");
+        assert_eq!(remotes(&registry, &[]), Vec::<String>::new());
+        assert_eq!(remotes(&registry, &["-S", "local"]), Vec::<String>::new());
+        let lab = ["tcp://10.0.0.5:47621"];
+        assert_eq!(remotes(&registry, &["-S", "lab"]), lab);
+        assert_eq!(remotes(&registry, &["-S", "local", "--peer", "lab"]), lab);
+    }
+
+    #[test]
     fn parse_peer_spec_preserves_ssh_bin_query_and_explicit_host_uri_overrides_collision() {
         let mut registry = HostRegistry::default();
         registry.upsert(HostEntry {
@@ -4151,6 +4299,22 @@ mod tests {
                 "--once"
             ])),
             to_os(&["baro", "-S", "baro://host/linux-ml", "--once"])
+        );
+    }
+
+    #[test]
+    fn inactive_enable_command_uses_placeholder_for_unsafe_or_redacted_labels() {
+        assert_eq!(
+            inactive_enable_command("lab", "lab"),
+            "baro hosts enable lab"
+        );
+        assert_eq!(
+            inactive_enable_command("office pc", "office pc"),
+            "baro hosts enable <label>"
+        );
+        assert_eq!(
+            inactive_enable_command("tcp://secret:47621", "endpoint"),
+            "baro hosts enable <label>"
         );
     }
 }

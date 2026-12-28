@@ -3,7 +3,9 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use baro_core::profiles::Trigger;
-use barod::client::{default_hosts_registry_path, load_host_registry, load_lenses};
+use barod::client::{
+    default_hosts_registry_path, load_host_registry, load_lenses, save_host_registry,
+};
 use barod::preferences::{HostEdit, LensEdit, preview_lens, save_host, save_lens};
 
 struct Sandbox(PathBuf);
@@ -168,7 +170,29 @@ fn check_hosts(path: &Path) -> io::Result<()> {
             .collect::<Vec<_>>(),
         [ssh, tcp]
     );
-    let remaining = save_host(&updated, HostEdit::Remove("studio".into()))?;
+
+    // Edits and renames never enable an imported host; only Activate does.
+    let mut imported = updated;
+    imported.mark_inactive("studio");
+    save_host_registry(path, &imported)?;
+    let icon_edit = HostEdit::Save {
+        original: Some("studio".into()),
+        label: "studio".into(),
+        endpoints: vec![ssh.into(), tcp.into()],
+        icon: Some("laptop".into()),
+    };
+    let edited = save_host(&imported, icon_edit)?;
+    assert!(edited.is_inactive("studio"), "icon edit");
+    let rerouted = save_host(&edited, host(Some("studio"), "studio", &[tcp]))?;
+    assert!(rerouted.is_inactive("studio"), "endpoint edit");
+    let renamed = save_host(&rerouted, host(Some("studio"), "den", &[tcp]))?;
+    assert!(renamed.is_inactive("den"), "rename");
+    assert!(!renamed.is_inactive("studio") && !renamed.is_inactive("other"));
+    assert_eq!(load_host_registry(path)?, renamed);
+    let updated = save_host(&renamed, HostEdit::Activate("den".into()))?;
+    assert!(!updated.is_inactive("den"));
+
+    let remaining = save_host(&updated, HostEdit::Remove("den".into()))?;
     assert_eq!(remaining.list().len(), 1);
     assert_eq!(remaining.get("other"), both.get("other"));
     assert_eq!(load_host_registry(path)?, remaining);

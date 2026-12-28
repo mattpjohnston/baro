@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod backup_cli;
+pub mod backup_ui;
 pub mod client_prefs;
 pub mod handoff_cli;
 pub mod host_manager;

@@ -597,6 +597,7 @@ fn host_refresh_invalidates_removal_and_probes_for_changed_endpoints()
                 endpoints: vec![Endpoint::parse(uri)?],
                 icon: None,
             }],
+            ..HostRegistry::default()
         })
     };
     let mut state = multi_peer_host_state()?;

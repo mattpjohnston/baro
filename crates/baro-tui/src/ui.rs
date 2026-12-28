@@ -59,6 +59,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         render_help(frame, area, state, palette);
         return;
     }
+    if state.input_mode == InputMode::Backup {
+        crate::backup_ui::render_backup(frame, area, &state.backup_ui, palette);
+        return;
+    }
 
     let Some(snap) = state.active_snapshot() else {
         if state.is_scrubbed()
@@ -5034,8 +5038,9 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 16] = [
+    let control_entries: [(&str, &str); 17] = [
         (", / a", "Local daemon settings; [a] client prefs"),
+        ("b", "Back up or restore portable settings"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
         ("h / Tab", "Choose a host or cycle through hosts"),
