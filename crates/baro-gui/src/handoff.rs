@@ -146,6 +146,7 @@ pub fn apply_handoff_to_gui_state(
     request: &HandoffRequest,
     offline_mode: bool,
 ) -> DebugHandoffState {
+    state.handoff_notice = None;
     if offline_mode || state.is_offline_report_session() {
         return DebugHandoffState::from_request(
             request,
@@ -158,7 +159,7 @@ pub fn apply_handoff_to_gui_state(
     if let Some(target_host) = request.host.as_deref() {
         let Some(idx) = find_gui_host_index(state, target_host) else {
             let msg = format_handoff_unknown_host_notice(target_host);
-            state.host_notice = Some(msg.clone());
+            state.handoff_notice = Some(msg.clone());
             return DebugHandoffState::from_request(request, false, Some(msg));
         };
         state.select_host(idx);
@@ -185,7 +186,7 @@ pub fn apply_handoff_to_gui_state(
         } => {
             time_unavailable = true;
             let msg = format_handoff_unavailable_sample_notice(missing_timestamp_ms);
-            state.host_notice = Some(msg.clone());
+            state.handoff_notice = Some(msg.clone());
             notices.push(msg);
         }
         HistoryCursorTarget::Single { index, .. } => {

@@ -20,7 +20,7 @@ use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_inci
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample};
 use baro_gui::actions::CloseWindow;
-use baro_gui::handoff::{GuiDebugStateConfig, HandoffUrlQueue};
+use baro_gui::handoff::{GuiDebugStateConfig, HandoffUrlQueue, apply_handoff_to_gui_state};
 use baro_gui::state::GuiState;
 use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
@@ -689,15 +689,55 @@ fn hostless_pending_handoff_stays_bound_to_original_peer_origin_and_unavailable_
     assert_eq!(snap.cursor.mode, DebugCursorMode::Scrubbed);
     assert!(snap.cursor.pinned_pair.is_some_and(|p| p.comparison_ready));
 
-    // Unavailable explicit timestamp in GUI visibly populates `state.host_notice`.
+    // Unavailable explicit timestamp in GUI visibly populates `state.handoff_notice`.
     let miss_req = parse_handoff_uri("baro://open?from=1765320118999")?;
     let miss = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&miss_req, cx));
     assert!(!miss.applied);
-    let notice = vcx.read_entity(&view, |gui, _| gui.state.host_notice.clone());
+    let notice = vcx.read_entity(&view, |gui, _| gui.state.handoff_notice.clone());
     assert!(
         notice
             .as_deref()
             .is_some_and(|n| n.contains("1765320118999") && n.contains("unavailable"))
     );
+    Ok(())
+}
+
+#[test]
+fn next_valid_handoff_clears_only_the_previous_handoff_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+    for frame in sim.preseed_history(120) {
+        state.push_local_snapshot(frame);
+    }
+    let valid_ts = state.history().get(30).ok_or("frame 30")?.timestamp_ms;
+    let host_before = state.active_host_index();
+    let host_notice = "Could not write debug state output file";
+    state.host_notice = Some(String::from(host_notice));
+    let valid = parse_handoff_uri(&format!("baro://open?from={valid_ts}"))?;
+
+    for (uri, expected) in [
+        (
+            "baro://open?from=1765320118999",
+            "Sample unavailable at 1765320118999 ms",
+        ),
+        ("baro://host/not-configured", "not-configured"),
+    ] {
+        let failed = apply_handoff_to_gui_state(&mut state, &parse_handoff_uri(uri)?, false);
+        assert!(!failed.applied, "{uri}");
+        let handoff_notice = state.handoff_notice.clone().ok_or("handoff notice")?;
+        assert!(handoff_notice.contains(expected), "{handoff_notice}");
+        assert_eq!(state.host_notice.as_deref(), Some(host_notice));
+        let rendered = state.active_notice().ok_or("active notice")?.into_owned();
+        assert!(
+            rendered.contains(&handoff_notice) && rendered.contains(host_notice),
+            "{rendered}"
+        );
+
+        assert!(apply_handoff_to_gui_state(&mut state, &valid, false).applied);
+        assert_eq!(state.active_host_index(), host_before);
+        assert_eq!(state.handoff_notice, None);
+        assert_eq!(state.host_notice.as_deref(), Some(host_notice));
+    }
     Ok(())
 }

@@ -2609,7 +2609,9 @@ impl BaroGuiView {
             self.state.return_to_live();
             true
         } else {
-            self.state.host_notice.take().is_some() || self.state.lens_notice.take().is_some()
+            self.state.handoff_notice.take().is_some()
+                || self.state.host_notice.take().is_some()
+                || self.state.lens_notice.take().is_some()
         }
     }
 

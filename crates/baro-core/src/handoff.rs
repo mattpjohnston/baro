@@ -1606,7 +1606,7 @@ pub fn format_handoff_missing_workload_notice(raw_marker: &str) -> String {
 /// Formats a structured notice for an explicit handoff timestamp absent from retained history.
 #[must_use]
 pub fn format_handoff_unavailable_sample_notice(missing_timestamp_ms: u64) -> String {
-    format!("Requested sample at {missing_timestamp_ms} ms is unavailable in retained history")
+    format!("Sample unavailable at {missing_timestamp_ms} ms in retained history")
 }
 
 /// Sanitizes an arbitrary short display string for debug output via the strict notice allowlist.

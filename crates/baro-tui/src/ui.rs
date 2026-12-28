@@ -472,13 +472,14 @@ fn render_narrow_status_rows(
     secondary_h: u16,
     auto_reason: Option<&str>,
     notice: Option<&str>,
+    notice_first: bool,
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
     let active_pressured = eval
         .anomaly
         .as_ref()
-        .filter(|a| a.state >= HealthState::Pressured);
+        .filter(|a| a.state >= HealthState::Pressured && !notice_first);
     if let Some(anomaly) = active_pressured {
         render_anomaly(
             frame,
@@ -559,13 +560,18 @@ fn render_narrow(
     // Drop the secondary `Auto:` status row first when both Comparison and inline Inspector are
     // open on a short terminal (e.g. 45x20 Gaming/Auto) so Comparison never starves to 0 rows.
     let min_height_with_secondary = 14 + primary_status_h + sub_rows;
+    let secondary_fits = area.height >= 18
+        && !(show_inspector
+            && state.has_comparison_state()
+            && area.height < min_height_with_secondary);
+    // A failed debug-state write must stay visible beside an active anomaly, so it keeps its own
+    // row where one fits and otherwise takes the primary row.
+    let has_debug_notice = state.debug_state_notice.is_some();
     let secondary_status_h = u16::from(
-        (auto_reason.is_some() || notice.is_some())
-            && area.height >= 18
-            && !(show_inspector
-                && state.has_comparison_state()
-                && area.height < min_height_with_secondary),
+        (has_debug_notice && area.height >= 15)
+            || ((auto_reason.is_some() || notice.is_some()) && secondary_fits),
     );
+    let debug_notice_first = has_debug_notice && secondary_status_h == 0;
     let base_reserved = 1 + primary_status_h + secondary_status_h + 1 + sub_rows + 1 + 1;
     let avail = area.height.saturating_sub(base_reserved);
     let work_min = if show_inspector { 2 } else { 3 };
@@ -608,6 +614,7 @@ fn render_narrow(
         secondary_status_h,
         auto_reason.as_deref(),
         notice,
+        debug_notice_first,
         eval,
         palette,
     );
@@ -5165,6 +5172,45 @@ pub(crate) fn wrap_lines(prefix: &str, text: &str, max_cols: usize) -> Vec<Strin
     out
 }
 
+/// Status rows below the report title: the report's own status, then any debug-state warning on a
+/// separate row. The two share one row only when a single row is available.
+fn report_status_lines(
+    state: &AppState,
+    visible: usize,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    if visible < 2 {
+        return Vec::new();
+    }
+    let error_style = Style::default().fg(palette.pressure);
+    let row =
+        |text: &str, style| Line::from(Span::styled(format!(" {}", truncate(text, width)), style));
+    let debug_notice = state.debug_state_notice.as_deref();
+    let report_status = state.report_status.as_deref();
+    if visible == 2
+        && let Some(warning) = debug_notice
+    {
+        let combined = report_status.map_or_else(
+            || warning.to_owned(),
+            |status| format!("{warning} · {status}"),
+        );
+        return vec![row(&combined, error_style)];
+    }
+    let status = report_status.unwrap_or("local only · zero upload");
+    let status_is_error = ["Export failed", "Reopen failed", "Unable to"]
+        .iter()
+        .any(|prefix| status.starts_with(prefix));
+    let status_style = if status_is_error {
+        error_style
+    } else {
+        Style::default().fg(palette.text_secondary)
+    };
+    let mut lines = vec![row(status, status_style)];
+    lines.extend(debug_notice.map(|warning| row(warning, error_style)));
+    lines
+}
+
 fn render_report_preview(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -5176,20 +5222,7 @@ fn render_report_preview(
     if visible == 0 {
         return;
     }
-    let status_note = state
-        .debug_state_notice
-        .as_deref()
-        .or(state.report_status.as_deref())
-        .unwrap_or("local only · zero upload");
-    let status_is_error = state.debug_state_notice.is_some()
-        || status_note.starts_with("Export failed")
-        || status_note.starts_with("Reopen failed")
-        || status_note.starts_with("Unable to");
-    let status_style = if status_is_error {
-        Style::default().fg(palette.pressure)
-    } else {
-        Style::default().fg(palette.text_secondary)
-    };
+    let status_lines = report_status_lines(state, visible, width, palette);
 
     let Some(report) = &state.report_preview else {
         state.set_report_max_scroll(0);
@@ -5197,19 +5230,14 @@ fn render_report_preview(
             truncate(" No incident report available.", width.saturating_add(1)),
             Style::default().fg(palette.text_secondary),
         ))];
-        if visible >= 2 {
-            empty_lines.push(Line::from(Span::styled(
-                format!(" {}", truncate(status_note, width)),
-                status_style,
-            )));
-        }
+        empty_lines.extend(status_lines);
         frame.render_widget(Paragraph::new(empty_lines), area);
         return;
     };
 
     let summary = report.render_text_summary();
     let wrapped: Vec<(String, bool)> = wrap_report_summary_lines(&summary, width);
-    let header_rows = usize::from(visible >= 2).saturating_add(1);
+    let header_rows = status_lines.len().saturating_add(1);
     let body_rows = visible.saturating_sub(header_rows);
     let max_start = wrapped.len().saturating_sub(body_rows);
     state.set_report_max_scroll(max_start);
@@ -5223,12 +5251,7 @@ fn render_report_preview(
             .fg(palette.accent)
             .add_modifier(Modifier::BOLD),
     )));
-    if visible >= 2 {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(status_note, width)),
-            status_style,
-        )));
-    }
+    lines.extend(status_lines);
     for (text_line, is_heading) in wrapped.into_iter().skip(start).take(body_rows) {
         let style = if is_heading {
             Style::default()

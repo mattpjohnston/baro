@@ -17,7 +17,7 @@ use baro_core::handoff::{
 use baro_core::hosts::{Endpoint, PeerStatus};
 use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample};
+use baro_core::types::{Bytes, HealthState, HostId, NonNegF32, Pid, ProcessSample};
 use baro_tui::app::AppState;
 use baro_tui::handoff_cli::{
     TuiSessionGuard, apply_handoff_to_tui_state, build_tui_debug_state,
@@ -743,5 +743,72 @@ fn tui_debug_state_notice_surfaces_in_live_and_offline_views_and_clears_on_recov
     ));
     let offline_ok_screen = render_tui_text(&offline, 100, 30);
     assert!(!offline_ok_screen.contains("Could not write debug state output file"));
+    Ok(())
+}
+
+#[test]
+fn narrow_tui_shows_debug_state_notice_beside_active_anomaly()
+-> Result<(), Box<dyn std::error::Error>> {
+    const NOTICE: &str = "Could not write debug state output file";
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    // The simulated stall comes and goes, so end the history on a frame where it is active.
+    let mut frames = sim.preseed_history(120);
+    let (mut state, anomaly) = loop {
+        let state =
+            AppState::with_history(frames.clone(), ThemePalette::from_kind(ThemeKind::Dark));
+        let active = state
+            .evaluated()
+            .and_then(|eval| eval.anomaly.clone())
+            .filter(|anomaly| anomaly.state >= HealthState::Pressured);
+        if let Some(anomaly) = active {
+            break (state, anomaly);
+        }
+        frames.pop().ok_or("scenario must raise an anomaly")?;
+    };
+    let baseline = render_tui_text(&state, 58, 16);
+    assert!(baseline.contains(&anomaly.title), "{baseline}");
+
+    state.debug_state_notice = Some(String::from(NOTICE));
+    for rows in [15, 16, 17, 18, 24] {
+        let screen = render_tui_text(&state, 58, rows);
+        assert!(screen.contains(NOTICE), "58x{rows}:\n{screen}");
+        assert!(screen.contains(&anomaly.title), "58x{rows}:\n{screen}");
+    }
+    // Too short for a second status row, so the write failure takes the only one.
+    for rows in 12..15 {
+        let screen = render_tui_text(&state, 58, rows);
+        assert!(screen.contains(NOTICE), "58x{rows}:\n{screen}");
+    }
+
+    // An open comparison and inspector must not reclaim the notice row.
+    let latest = state.history.len() - 1;
+    state.set_scrub_index(Some(0));
+    assert!(state.pin_baseline());
+    state.set_scrub_index(Some(latest));
+    state.inspector_open = true;
+    assert!(state.has_comparison_state());
+    let screen = render_tui_text(&state, 58, 16);
+    assert!(screen.contains(NOTICE), "comparison + inspector:\n{screen}");
+    Ok(())
+}
+
+#[test]
+fn report_preview_shows_report_status_and_debug_state_notice_together()
+-> Result<(), Box<dyn std::error::Error>> {
+    const NOTICE: &str = "Could not write debug state output file";
+    const STATUS: &str = "Reopen failed: invalid report";
+    let mut state = AppState::new(ThemeKind::Dark);
+    let doc = IncidentReport::from_snapshots(&[], None, ReportBuildOptions::default())?;
+    state.open_offline_viewer(doc, None);
+    state.report_status = Some(String::from(STATUS));
+    state.debug_state_notice = Some(String::from(NOTICE));
+
+    for (cols, rows) in [(100, 30), (58, 16)] {
+        let screen = render_tui_text(&state, cols, rows);
+        let row_of = |needle: &str| screen.lines().position(|line| line.contains(needle));
+        let status_row = row_of(STATUS).ok_or_else(|| format!("missing status:\n{screen}"))?;
+        let notice_row = row_of(NOTICE).ok_or_else(|| format!("missing notice:\n{screen}"))?;
+        assert_eq!(notice_row, status_row + 1, "{cols}x{rows}:\n{screen}");
+    }
     Ok(())
 }

@@ -1,6 +1,7 @@
 mod investigation;
 pub use investigation::Panel;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
@@ -379,6 +380,8 @@ pub struct GuiState {
     pub lens: usize,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
+    /// Warning from the most recent `baro://` handoff, cleared when the next one is applied.
+    pub handoff_notice: Option<String>,
     reconnecting_notice_origin: Option<PeerOrigin>,
     pub playback: PlaybackMode,
     pub selected_workload_id: Option<String>,
@@ -486,6 +489,7 @@ impl GuiState {
             lens: 0,
             lens_notice: None,
             host_notice: None,
+            handoff_notice: None,
             reconnecting_notice_origin: None,
             playback: PlaybackMode::Live,
             selected_workload_id: None,
@@ -546,10 +550,15 @@ impl GuiState {
         self
     }
 
-    /// Active workspace notice (host removal/error notices take priority over lens fallback notices).
+    /// Active workspace notice. A handoff warning is shown alongside any host or lens notice, and
+    /// host removal/error notices take priority over lens fallback notices.
     #[must_use]
-    pub fn active_notice(&self) -> Option<&str> {
-        self.host_notice.as_deref().or(self.lens_notice.as_deref())
+    pub fn active_notice(&self) -> Option<Cow<'_, str>> {
+        let workspace = self.host_notice.as_deref().or(self.lens_notice.as_deref());
+        match (self.handoff_notice.as_deref(), workspace) {
+            (Some(handoff), Some(other)) => Some(Cow::Owned(format!("{handoff} · {other}"))),
+            (handoff, other) => handoff.or(other).map(Cow::Borrowed),
+        }
     }
 
     /// Configured primary transport label (`unix`, `tcp`, `pair`, `ssh`) for the active peer, if known.
@@ -1865,6 +1874,7 @@ impl GuiState {
         {
             self.host_notice = None;
         }
+        self.handoff_notice = None;
         self.reconnecting_notice_origin = None;
         self.dismiss_panel();
         self.undo_lens = None;

@@ -250,7 +250,7 @@ impl BaroGuiView {
     ) -> (String, gpui::Hsla) {
         if let Some(notice) = self.state.active_notice() {
             return (
-                notice.to_owned(),
+                notice.into_owned(),
                 pal.status_color(baro_core::types::HealthState::Pressured),
             );
         }
