@@ -51,6 +51,7 @@ const MAX_REASON_CHARS: usize = 160;
 const HELPER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_JOIN_TIMEOUT: Duration = Duration::from_secs(310);
 const HELPER_START_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const HELPER_POLL_SLICE: Duration = Duration::from_millis(200);
 static PAIR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1594,21 +1595,30 @@ impl PairHelperClient {
         deadline: Option<Instant>,
         shutdown: Option<&AtomicBool>,
     ) -> bool {
-        let Ok(rpc_timeout) = bounded_pair_timeout(deadline, Duration::from_secs(2)) else {
+        let Some(connect_timeout) = live_pair_budget(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)
+        else {
             return false;
         };
-        let shutdown_sent =
-            connect_existing_control(&self.config.socket_path).is_ok_and(|mut conn| {
-                send_rpc_on_stream::<Value>(
-                    &mut conn.stream,
-                    conn.auth_token.as_deref(),
-                    "helper.shutdown",
-                    serde_json::json!({}),
-                    rpc_timeout,
-                    shutdown,
-                )
-                .is_ok()
-            });
+        let shutdown_sent = connect_existing_control_within(
+            &self.config.socket_path,
+            connect_timeout,
+        )
+        .is_ok_and(|mut conn| {
+            // Connecting may have used up the budget or outlasted the caller.
+            let Some(rpc_timeout) = live_pair_budget(deadline, shutdown, Duration::from_secs(2))
+            else {
+                return false;
+            };
+            send_rpc_on_stream::<Value>(
+                &mut conn.stream,
+                conn.auth_token.as_deref(),
+                "helper.shutdown",
+                serde_json::json!({}),
+                rpc_timeout,
+                shutdown,
+            )
+            .is_ok()
+        });
         // `pair-net-helper` removes its own socket/descriptor only after shutting down its endpoint.
         if shutdown_sent && poll_teardown(deadline, shutdown, || !self.config.socket_path.exists())
         {
@@ -1617,18 +1627,16 @@ impl PairHelperClient {
         }
         #[cfg(unix)]
         {
-            if bounded_pair_timeout(deadline, HELPER_START_TIMEOUT).is_err()
-                || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
+            if live_pair_budget(deadline, shutdown, HELPER_START_TIMEOUT).is_none() {
                 return false;
             }
             let Some(runtime) = self.load_helper_runtime() else {
                 return false;
             };
-            if !pid_matches_helper_socket(runtime.pid, &self.config.socket_path) {
+            if !interrupt_verified_helper(runtime.pid, &self.config.socket_path, deadline, shutdown)
+            {
                 return false;
             }
-            send_sigint_to_pid(runtime.pid);
             let stopped = poll_teardown(deadline, shutdown, || {
                 !pid_matches_helper_socket(runtime.pid, &self.config.socket_path)
                     && connect_existing_control(&self.config.socket_path).is_err()
@@ -1840,6 +1848,18 @@ fn bounded_pair_timeout(
     }
 }
 
+/// Remaining budget capped at `cap`, or `None` once `deadline` has passed or `shutdown` is set.
+fn live_pair_budget(
+    deadline: Option<Instant>,
+    shutdown: Option<&AtomicBool>,
+    cap: Duration,
+) -> Option<Duration> {
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return None;
+    }
+    bounded_pair_timeout(deadline, cap).ok()
+}
+
 /// Polls `done` until it holds, bounded by [`HELPER_START_TIMEOUT`], `deadline`, and `shutdown`.
 fn poll_teardown(
     deadline: Option<Instant>,
@@ -1993,8 +2013,16 @@ fn probe_existing_control(path: &Path) -> Result<Option<LocalControlConn>, PairH
     }
 }
 
-#[cfg(unix)]
 fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
+    connect_existing_control_within(path, CONTROL_CONNECT_TIMEOUT)
+}
+
+/// `_timeout` applies only to the loopback TCP transport; a Unix socket connect takes no timeout.
+#[cfg(unix)]
+fn connect_existing_control_within(
+    path: &Path,
+    _timeout: Duration,
+) -> io::Result<LocalControlConn> {
     Ok(LocalControlConn {
         stream: connect_existing_uds(path)?,
         auth_token: None,
@@ -2011,7 +2039,7 @@ struct ControlDescriptorWire {
 }
 
 #[cfg(not(unix))]
-fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
+fn connect_existing_control_within(path: &Path, timeout: Duration) -> io::Result<LocalControlConn> {
     let _ = fs::symlink_metadata(path)?;
     let raw = read_verified_regular_file(path, true, 4_096)
         .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
@@ -2048,7 +2076,7 @@ fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
             "helper control descriptor token must be 64 hex characters",
         ));
     }
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
+    let stream = TcpStream::connect_timeout(&addr, timeout)?;
     Ok(LocalControlConn {
         stream,
         auth_token: Some(desc.token),
@@ -2311,6 +2339,24 @@ fn pid_matches_helper_socket(pid: u32, socket_path: &Path) -> bool {
     cmdline.contains("--uds-path")
         && cmdline.contains(sock_str.as_ref())
         && (cmdline.contains("baro-net-pair") || cmdline.contains("pair-net-helper"))
+}
+
+/// Sends SIGINT to `pid` if it is our helper and the caller is still live, returning whether it did.
+#[cfg(unix)]
+fn interrupt_verified_helper(
+    pid: u32,
+    socket_path: &Path,
+    deadline: Option<Instant>,
+    shutdown: Option<&AtomicBool>,
+) -> bool {
+    // The `ps` lookup can block, so liveness is checked after it, right before signalling.
+    if !pid_matches_helper_socket(pid, socket_path)
+        || live_pair_budget(deadline, shutdown, HELPER_START_TIMEOUT).is_none()
+    {
+        return false;
+    }
+    send_sigint_to_pid(pid);
+    true
 }
 
 #[cfg(unix)]
@@ -2965,6 +3011,104 @@ mod tests {
             elapsed < Duration::from_millis(1_500),
             "teardown ignored deadline: {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_lock_wait_neither_acquires_nor_stops_helper() {
+        let (dir, base) = test_client("pair_cancel");
+        let mut cfg = base.config.clone();
+        cfg.baro_tcp_target = Some(String::from("127.0.0.1:7002"));
+        let client = PairHelperClient::new(cfg);
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid: 0,
+                target: Some(String::from("127.0.0.1:7001")),
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let srv = spawn_fake_helper(
+            &client.config.socket_path,
+            std::sync::Arc::clone(&stop),
+            |_| r#"{"ok":true,"status":200}"#,
+        );
+        let held = client
+            .acquire_helper_lock_with_deadline(None, None)
+            .expect("uncontended lock");
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let cancelled = AtomicBool::new(false);
+        let deadline = Some(Instant::now() + Duration::from_secs(5));
+        let result = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                client.dial_baro_stream_cancellable_with_deadline(
+                    &peer,
+                    None,
+                    &[],
+                    Some(&cancelled),
+                    deadline,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            // Cancel before releasing, so the waiter can wake to a free lock.
+            cancelled.store(true, Ordering::Release);
+            drop(held);
+            waiter.join().expect("join waiter")
+        });
+        // Let the fake helper record any request the waiter left queued.
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        let methods = srv.join().expect("join helper");
+        let _ = result.expect_err("cancelled wait must fail the dial");
+        assert!(
+            !methods.iter().any(|method| method == "helper.shutdown"),
+            "cancelled waiter stopped the helper: {methods:?}"
+        );
+
+        // A free lock must still be refused to a cancelled or expired caller.
+        let _ = client
+            .acquire_helper_lock_with_deadline(deadline, Some(&cancelled))
+            .expect_err("cancelled caller must not acquire");
+        let err = client
+            .acquire_helper_lock_with_deadline(Some(Instant::now()), None)
+            .expect_err("expired caller must not acquire");
+        assert_eq!(pair_error_to_io(err).kind(), io::ErrorKind::TimedOut);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-28): Needs a live process whose argv passes the helper PID check to observe real signals.
+    #[allow(clippy::disallowed_types)]
+    fn expired_or_cancelled_teardown_never_signals_helper() {
+        let sock = std::env::temp_dir().join(format!("b_sigint_{}.sock", std::process::id()));
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap 'exit 0' INT; while :; do sleep 0.05; done"])
+            .args(["baro-net-pair", "--uds-path"])
+            .arg(&sock)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn fake helper");
+        let pid = child.id();
+        let matched = pid_matches_helper_socket(pid, &sock);
+        let cancelled = AtomicBool::new(true);
+        let expired = interrupt_verified_helper(pid, &sock, Some(Instant::now()), None);
+        let stopped = interrupt_verified_helper(pid, &sock, None, Some(&cancelled));
+        std::thread::sleep(Duration::from_millis(300));
+        let survived = matches!(child.try_wait(), Ok(None));
+        // Control: the same process does exit once a live caller signals it.
+        let signalled = interrupt_verified_helper(pid, &sock, None, None);
+        let exited = poll_teardown(None, None, || !pid_matches_helper_socket(pid, &sock));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(matched, "fake helper must pass the PID check");
+        assert!(!expired && !stopped, "signalled after deadline or shutdown");
+        assert!(
+            survived,
+            "helper received SIGINT after deadline or shutdown"
+        );
+        assert!(signalled && exited, "live teardown must stop the helper");
     }
 
     #[cfg(unix)]

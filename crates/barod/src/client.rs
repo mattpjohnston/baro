@@ -2666,7 +2666,8 @@ fn open_lock_file(path: &Path, extension: &str) -> io::Result<fs::File> {
 }
 
 /// Acquires the lock by polling, so a contended wait ends at `deadline` ([`ErrorKind::TimedOut`])
-/// or when `shutdown` is set ([`ErrorKind::Interrupted`]).
+/// or when `shutdown` is set ([`ErrorKind::Interrupted`]). Both are checked before every attempt,
+/// so a caller cancelled while waiting does not take a lock released in the meantime.
 pub(crate) fn lock_config_with_deadline(
     path: &Path,
     extension: &str,
@@ -2676,11 +2677,6 @@ pub(crate) fn lock_config_with_deadline(
     const LOCK_POLL: Duration = Duration::from_millis(25);
     let lock = open_lock_file(path, extension)?;
     loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(err)) => return Err(err),
-        }
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(io::Error::new(
                 ErrorKind::Interrupted,
@@ -2696,6 +2692,11 @@ pub(crate) fn lock_config_with_deadline(
                 ErrorKind::TimedOut,
                 "timed out waiting for lock",
             ));
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
         }
         thread::sleep(wait);
     }
