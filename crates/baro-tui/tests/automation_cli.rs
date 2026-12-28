@@ -3,6 +3,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use baro_core::sim::{SimCollector, SimScenario};
 use barod::server::{DaemonConfig, DaemonServer};
@@ -116,7 +117,8 @@ fn demo_query_includes_standalone_workloads_in_every_scenario() -> TestResult {
                 .iter()
                 .find(|w| s(w, "/id") == Some(id))
                 .expect("standalone workload listed");
-            assert_eq!(s(wl, "/attribution/kind"), Some("confirmed_absent"));
+            assert_eq!(s(wl, "/attribution/kind"), Some("unknown"));
+            assert_eq!(s(wl, "/attribution/source"), Some("environment_unverified"));
             assert_eq!(wl.pointer("/session_tag"), Some(&Value::Null));
         }
     }
@@ -125,7 +127,7 @@ fn demo_query_includes_standalone_workloads_in_every_scenario() -> TestResult {
     let text = String::from_utf8(out.stdout)?;
     assert!(text.contains("Host linux-ml  11 samples"), "{text}");
     assert!(text.contains("Scope all workloads, standalone included"));
-    assert!(text.contains("Standalone · no session"));
+    assert!(text.contains("No session tag · env unverified"));
     Ok(())
 }
 
@@ -177,7 +179,7 @@ fn unresolved_sessions_exit_3_with_reasons_and_never_broaden() -> TestResult {
 }
 
 #[test]
-fn invalid_arguments_and_policy_refusals_emit_error_documents() -> TestResult {
+fn invalid_arguments_malformed_hosts_and_policy_refusals_emit_error_documents() -> TestResult {
     let cli = Cli::new("errors")?;
     let (doc, _) = cli.failing_json(
         &["query", "--demo", "--from", "5", "--to", "1", "--json"],
@@ -189,6 +191,42 @@ fn invalid_arguments_and_policy_refusals_emit_error_documents() -> TestResult {
 
     let (doc, _) = cli.failing_json(&["query", "--demo", "--window", "0", "--json"], 2)?;
     assert_eq!(s(&doc, "/code"), Some("invalid_time_range"));
+
+    // Syntax errors when --json (or `events`) is used still emit baro.error.v1 on stdout.
+    let (doc, _) = cli.failing_json(&["query", "--demo", "--window", "oops", "--json"], 2)?;
+    assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+    assert_eq!(s(&doc, "/command"), Some("query"));
+    assert_eq!(s(&doc, "/code"), Some("invalid_arguments"));
+    assert_eq!(doc.pointer("/exit_code").and_then(Value::as_u64), Some(2));
+
+    let (doc, _) = cli.failing_json(&["events", "--demo", "--max-events", "oops", "--json"], 2)?;
+    assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+    assert_eq!(s(&doc, "/command"), Some("events"));
+    assert_eq!(s(&doc, "/code"), Some("invalid_arguments"));
+    assert_eq!(doc.pointer("/exit_code").and_then(Value::as_u64), Some(2));
+
+    let (doc, _) = cli.failing_json(&["capabilities", "--unknown-flag", "--json"], 2)?;
+    assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+    assert_eq!(s(&doc, "/command"), Some("capabilities"));
+    assert_eq!(s(&doc, "/code"), Some("invalid_arguments"));
+
+    // `--help` still prints help and exits 0.
+    let help = cli.run(&["query", "--help"])?;
+    assert!(help.status.success());
+
+    // Malformed credential-bearing hosts must never echo credentials in JSON or stderr.
+    let (doc, stderr) =
+        cli.failing_json(&["query", "--host", "ssh:user:dummy@host", "--json"], 2)?;
+    assert_eq!(s(&doc, "/code"), Some("unknown_host"));
+    let json_text = doc.to_string();
+    assert!(!json_text.contains("dummy") && !json_text.contains("ssh:user"));
+    assert!(!stderr.contains("dummy") && !stderr.contains("ssh:user"));
+
+    let out = cli.run(&["events", "--host", "ssh:user:dummy@host"])?;
+    assert_eq!(out.status.code(), Some(2));
+    let out_str = String::from_utf8(out.stdout)?;
+    let err_str = String::from_utf8(out.stderr)?;
+    assert!(!out_str.contains("dummy") && !err_str.contains("dummy"));
 
     fs::write(
         cli.0.join("hosts.json"),
@@ -213,7 +251,7 @@ fn invalid_arguments_and_policy_refusals_emit_error_documents() -> TestResult {
 }
 
 #[test]
-fn events_stream_ndjson_with_cursor_replay_and_scoped_failures() -> TestResult {
+fn events_stream_ndjson_with_cursor_replay_transitions_and_prompt_timeout() -> TestResult {
     let cli = Cli::new("events")?;
     let lines = cli.ndjson(&["events", "--demo", "--max-events", "3"], 0)?;
     assert_eq!(lines.len(), 3);
@@ -281,8 +319,42 @@ fn events_stream_ndjson_with_cursor_replay_and_scoped_failures() -> TestResult {
         Some("invalid_arguments")
     );
 
-    let lines = cli.ndjson(&["events", "--demo", "--timeout-ms", "300"], 0)?;
+    // 10ms timeout exits promptly without waiting out the 250ms demo interval.
+    Ok(())
+}
+
+#[test]
+fn events_timeout_cancels_promptly_and_ml_cursor_preserves_transition() -> TestResult {
+    let cli = Cli::new("events-timing")?;
+    let ml_resume = cli.ndjson(
+        &[
+            "events",
+            "--demo",
+            "--demo-scenario",
+            "ml",
+            "--cursor",
+            "v1:1765320077000:linux-ml",
+            "--max-events",
+            "4",
+        ],
+        0,
+    )?;
+    assert!(
+        ml_resume.iter().any(|l| {
+            s(l, "/kind") == Some("pressure_change")
+                && l.pointer("/timestamp_ms").and_then(Value::as_u64) == Some(1_765_320_078_000)
+        }),
+        "expected pressure_change at 1765320078000 in {ml_resume:?}"
+    );
+
+    let started = Instant::now();
+    let lines = cli.ndjson(&["events", "--demo", "--timeout-ms", "10"], 0)?;
+    let elapsed = started.elapsed();
     assert_eq!(lines.first().and_then(|l| s(l, "/kind")), Some("hello"));
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "10ms timeout took {elapsed:?}"
+    );
     Ok(())
 }
 

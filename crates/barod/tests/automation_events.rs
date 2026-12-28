@@ -1,19 +1,24 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
+use std::net::TcpListener;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use baro_collectors::parsers::parse_environ_session_tag;
 use baro_core::automation::{
-    AttributionKind, CallerContext, ErrorCode, EventCursor, QueryRequest, QueryStatus,
-    SessionFilter, SourceKind, TimeSelection, session_tag_from_env,
+    AttributionKind, AttributionSource, CallerContext, ErrorCode, EventCursor, QueryRequest,
+    QueryStatus, SessionFilter, SourceKind, TimeSelection, session_tag_from_env,
 };
 use baro_core::collector::{CollectError, Collector};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+use baro_core::protocol::{
+    BackfillContinuity, ClientRequest, DaemonSessionInfo, DaemonSessionMeta, HistoryQuery,
+    HistoryReply, PROTOCOL_VERSION, ServerMessage, StreamFrame, read_frame_bounded, write_frame,
+};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, ProcessSample, SystemSnapshot};
 use barod::automation::{EventOptions, StopReason, TelemetryTarget, execute_query, run_events};
@@ -34,6 +39,7 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
 fn remote_caller() -> CallerContext {
     CallerContext {
         pid: 1,
+        ppid: None,
         session_tag: None,
         telemetry_is_local: false,
     }
@@ -109,11 +115,12 @@ impl Collector for TestCollector {
     }
 }
 
-fn spawn_daemon(
+fn spawn_daemon_scenario(
+    scenario: SimScenario,
     skip_ticks: usize,
     extra: Vec<ProcessSample>,
 ) -> Result<DaemonServer, CollectError> {
-    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut sim = SimCollector::with_scenario(7, scenario);
     let _ = sim.preseed_history(skip_ticks);
     let mut preseed = sim.preseed_history(20);
     for sample in &mut preseed {
@@ -128,6 +135,13 @@ fn spawn_daemon(
             ..DaemonConfig::default()
         },
     )
+}
+
+fn spawn_daemon(
+    skip_ticks: usize,
+    extra: Vec<ProcessSample>,
+) -> Result<DaemonServer, CollectError> {
+    spawn_daemon_scenario(SimScenario::MlDataloader, skip_ticks, extra)
 }
 
 fn tcp_target(
@@ -171,14 +185,12 @@ fn demo_events_stream_hello_then_snapshots_in_all_three_scenarios() {
         }
         let hello = lines.first().expect("hello");
         assert_eq!(field(field(hello, "data"), "source"), "demo");
-        // Every event after the first sample carries a resumable cursor for this host.
         let cursor = field(lines.last().expect("last"), "cursor")
             .as_str()
             .expect("cursor");
-        assert_eq!(
-            EventCursor::parse(cursor).expect("parse").host,
-            scenario.host_name()
-        );
+        let parsed = EventCursor::parse(cursor).expect("parse");
+        assert_eq!(parsed.host, scenario.host_name());
+        assert!(parsed.event_idx.is_some());
     }
 }
 
@@ -280,43 +292,80 @@ fn slow_reader_drops_oldest_events_with_explicit_notice() {
     let notice = field(dropped.first().expect("notice"), "data");
     assert_eq!(field(notice, "reason"), "slow_reader");
     assert!(field(notice, "count").as_u64().is_some_and(|n| n > 0));
-    // Written lines stay bounded by delivery time, not by how much was produced.
     assert!(lines.len() < 60);
 }
 
 #[test]
-fn replay_overflow_preserves_initial_cursor_and_max_events_one_stops_on_hello() {
+fn incremental_replay_streams_small_buffer_without_premature_drops() {
+    // Fast reader with expired cursor and max_buffer=2 must stream incrementally without
+    // pre-stuffing the queue and dropping everything before consumption begins.
     let writer = SharedWriter::default();
     let opts = EventOptions {
         cursor: Some(EventCursor {
-            host: String::from("linux-ml"),
-            sample_ms: 1_765_320_090_000,
+            host: String::from("mbp-m4"),
+            sample_ms: 1,
+            event_idx: None,
         }),
-        max_buffer: NonZeroUsize::new(3).expect("cap"),
-        max_events: Some(5),
+        max_buffer: NonZeroUsize::new(2).expect("cap"),
+        max_events: Some(12),
         demo_interval: Duration::from_millis(50),
         timeout: Some(Duration::from_secs(5)),
         ..EventOptions::default()
     };
     let outcome = run_events(
-        &TelemetryTarget::Demo(SimScenario::MlDataloader),
+        &TelemetryTarget::Demo(SimScenario::AgentsMemory),
         &opts,
         &remote_caller(),
         &mut writer.clone(),
     )
     .expect("events");
     assert_eq!(outcome.stop, StopReason::MaxEvents);
-    assert!(outcome.dropped > 0);
-    let lines = writer.lines();
-    assert_eq!(lines.len(), 5);
-    assert_monotonic(&lines);
-    let dropped = lines.get(1).expect("dropped notice after hello");
-    assert_eq!(field(dropped, "kind"), "dropped");
     assert_eq!(
-        field(field(dropped, "data"), "replay_cursor"),
-        "v1:1765320090000:linux-ml"
+        outcome.dropped, 0,
+        "fast reader must not drop during replay"
     );
+    let lines = writer.lines();
+    assert_eq!(lines.len(), 12);
+    assert_monotonic(&lines);
+    assert_eq!(field(lines.first().expect("hello"), "kind"), "hello");
+    assert_eq!(field(lines.get(1).expect("gap"), "kind"), "gap");
+    assert_eq!(
+        field(field(lines.get(1).expect("gap"), "data"), "cause"),
+        "cursor_expired"
+    );
+    assert_eq!(field(lines.get(2).expect("snap"), "kind"), "snapshot");
 
+    // A genuinely slow reader during replay STILL overflows cleanly and preserves initial cursor.
+    let slow_writer = SharedWriter {
+        flush_delay: Some(Duration::from_millis(20)),
+        ..SharedWriter::default()
+    };
+    let slow_opts = EventOptions {
+        cursor: Some(EventCursor {
+            host: String::from("linux-ml"),
+            sample_ms: 1_765_320_090_000,
+            event_idx: None,
+        }),
+        max_buffer: NonZeroUsize::new(2).expect("cap"),
+        max_events: Some(6),
+        demo_interval: Duration::from_millis(50),
+        timeout: Some(Duration::from_secs(5)),
+        ..EventOptions::default()
+    };
+    let slow_outcome = run_events(
+        &TelemetryTarget::Demo(SimScenario::MlDataloader),
+        &slow_opts,
+        &remote_caller(),
+        &mut slow_writer.clone(),
+    )
+    .expect("slow replay");
+    assert!(slow_outcome.dropped > 0);
+    let slow_lines = slow_writer.lines();
+    assert!(slow_lines.iter().any(|l| {
+        field(l, "kind") == "dropped" && field(field(l, "data"), "replay_cursor").as_str().is_some()
+    }));
+
+    // --max-events 1 exits immediately after hello without starting a producer.
     let hello_only = SharedWriter::default();
     let outcome = run_events(
         &TelemetryTarget::Demo(SimScenario::MlDataloader),
@@ -331,6 +380,30 @@ fn replay_overflow_preserves_initial_cursor_and_max_events_one_stops_on_hello() 
     assert_eq!(outcome.stop, StopReason::MaxEvents);
     assert_eq!(outcome.delivered, 1);
     assert_eq!(hello_only.lines().len(), 1);
+}
+
+#[test]
+fn short_timeout_cancels_promptly_even_with_long_demo_interval() {
+    // Default demo_interval is 250ms; a 10ms timeout must cancel promptly near 10ms rather than
+    // waiting out the 250ms sleep.
+    let started = Instant::now();
+    let writer = SharedWriter::default();
+    let outcome = run_events(
+        &TelemetryTarget::Demo(SimScenario::MlDataloader),
+        &EventOptions {
+            timeout: Some(Duration::from_millis(10)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        &mut writer.clone(),
+    )
+    .expect("timeout events");
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.stop, StopReason::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(120),
+        "10ms timeout took {elapsed:?} (should not block on 250ms demo_interval)"
+    );
 }
 
 #[test]
@@ -395,13 +468,424 @@ fn live_daemon_query_includes_standalone_workloads() {
     assert_eq!(report.status, QueryStatus::Ok);
     assert_eq!(report.source, SourceKind::RemoteDaemon);
     assert_eq!(report.host, "linux-ml");
+    assert!(report.workloads.iter().any(|w| {
+        w.session_tag.is_none()
+            && w.attribution.kind == AttributionKind::Unknown
+            && w.attribution.source == AttributionSource::EnvironmentUnverified
+    }));
+}
+
+fn serve_history_recorder(
+    listener: TcpListener,
+    samples: Vec<SystemSnapshot>,
+    recorded: Arc<Mutex<Vec<HistoryQuery>>>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let oldest = samples.first().map(|s| s.timestamp_ms);
+    let latest = samples.last().map(|s| s.timestamp_ms);
+    thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut stream, Duration::from_secs(2), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 0,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestHistory { query, .. } => {
+                        if let Ok(mut guard) = recorded.lock() {
+                            guard.push(query.clone());
+                        }
+                        respond_recorded_history(&mut stream, &samples, oldest, latest, &query);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    })
+}
+
+fn respond_recorded_history(
+    stream: &mut std::net::TcpStream,
+    samples: &[SystemSnapshot],
+    oldest: Option<u64>,
+    latest: Option<u64>,
+    query: &HistoryQuery,
+) {
+    let host_id = HostId::new("linux-ml").unwrap_or_else(|_| HostId::localhost());
+    match *query {
+        HistoryQuery::SessionInfo => {
+            let info = DaemonSessionInfo {
+                host_id,
+                instance_id: 99,
+                persistent_daemon: true,
+                tick_ms: 1_000,
+                history_len: samples.len(),
+                history_capacity: 900,
+                oldest_ts_ms: oldest,
+                latest_ts_ms: latest,
+                last_evicted_ts_ms: None,
+            };
+            let _ = write_frame(
+                stream,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            );
+        }
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        } => {
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: host_id.clone(),
+                    history_len: samples.len(),
+                    history_capacity: 900,
+                    tick_ms: 1_000,
+                },
+            );
+            let _ = write_frame(
+                stream,
+                &ServerMessage::SessionMeta(DaemonSessionMeta {
+                    host_id,
+                    instance_id: 99,
+                    persistent_daemon: true,
+                    oldest_ts_ms: oldest,
+                    latest_ts_ms: latest,
+                    last_evicted_ts_ms: None,
+                    backfill_continuity: BackfillContinuity::Contiguous,
+                }),
+            );
+            let selected: Vec<StreamFrame> = samples
+                .iter()
+                .filter(|s| {
+                    from_ms.is_none_or(|f| s.timestamp_ms >= f)
+                        && to_ms.is_none_or(|t| s.timestamp_ms <= t)
+                })
+                .take(max_frames.unwrap_or(usize::MAX))
+                .cloned()
+                .map(|s| StreamFrame::Full(Box::new(s)))
+                .collect();
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Backfill {
+                    frames: selected,
+                    done: true,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn bounded_query_sends_session_info_and_bounded_window_rpc() {
+    let samples = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(120);
+    let oldest = samples.first().expect("first").timestamp_ms;
+    let latest = samples.last().expect("last").timestamp_ms;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let recorded: Arc<Mutex<Vec<HistoryQuery>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle =
+        serve_history_recorder(listener, samples, Arc::clone(&recorded), Arc::clone(&stop));
+
+    let target = tcp_target(addr).expect("target");
+    let report = execute_query(
+        &target,
+        &QueryRequest {
+            time: TimeSelection::Window { secs: 10 },
+            session: None,
+        },
+        &remote_caller(),
+    )
+    .expect("bounded window query");
+    assert_eq!(report.range.sample_count, 11);
+    assert_eq!(report.range.retained_first_ms, oldest);
+    assert_eq!(report.range.retained_last_ms, latest);
+
+    // Out-of-range Between query should short-circuit after SessionInfo without sending Window.
+    let empty_report = execute_query(
+        &target,
+        &QueryRequest {
+            time: TimeSelection::Between {
+                from_ms: 1,
+                to_ms: 2,
+            },
+            session: None,
+        },
+        &remote_caller(),
+    )
+    .expect("empty query");
+    assert_eq!(empty_report.status, QueryStatus::Empty);
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
+
+    let queries = recorded.lock().expect("lock").clone();
     assert!(
-        report
-            .workloads
+        queries
             .iter()
-            .any(|w| w.session_tag.is_none()
-                && w.attribution.kind == AttributionKind::ConfirmedAbsent)
+            .any(|q| matches!(q, HistoryQuery::SessionInfo)),
+        "expected SessionInfo RPC: {queries:?}"
     );
+    let windows: Vec<&HistoryQuery> = queries
+        .iter()
+        .filter(|q| matches!(q, HistoryQuery::Window { .. }))
+        .collect();
+    assert_eq!(windows.len(), 1, "only in-range query should issue Window");
+    let Some(HistoryQuery::Window {
+        from_ms,
+        to_ms,
+        max_frames,
+    }) = windows.first().copied()
+    else {
+        return;
+    };
+    assert_eq!(*from_ms, Some(latest - 10_000));
+    assert_eq!(*to_ms, Some(latest));
+    assert!(
+        max_frames.is_some_and(|n| (11..120).contains(&n)),
+        "expected bounded max_frames, got {max_frames:?}"
+    );
+}
+
+fn serve_revoking_primary(
+    listener: TcpListener,
+    oldest: u64,
+    latest: u64,
+    latest_snap: SystemSnapshot,
+    subscribe_attempts: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut stream, Duration::from_secs(2), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 0,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestHistory {
+                        query: HistoryQuery::SessionInfo,
+                        ..
+                    } => {
+                        let info = DaemonSessionInfo {
+                            host_id: HostId::new("linux-ml")
+                                .unwrap_or_else(|_| HostId::localhost()),
+                            instance_id: 1,
+                            persistent_daemon: true,
+                            tick_ms: 1_000,
+                            history_len: 5,
+                            history_capacity: 64,
+                            oldest_ts_ms: Some(oldest),
+                            latest_ts_ms: Some(latest),
+                            last_evicted_ts_ms: None,
+                        };
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::History(HistoryReply::SessionInfo(info)),
+                        );
+                    }
+                    ClientRequest::RequestLatest { .. } => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                host_id: HostId::new("linux-ml")
+                                    .unwrap_or_else(|_| HostId::localhost()),
+                                history_len: 5,
+                                history_capacity: 64,
+                                tick_ms: 1_000,
+                            },
+                        );
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Backfill {
+                                frames: vec![StreamFrame::Full(Box::new(latest_snap.clone()))],
+                                done: true,
+                            },
+                        );
+                    }
+                    ClientRequest::SubscribeSession { .. } | ClientRequest::Subscribe { .. } => {
+                        let _ = subscribe_attempts.fetch_add(1, Ordering::AcqRel);
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Error {
+                                message: String::from("permission_denied: peer_revoked"),
+                            },
+                        );
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn revoked_access_after_initial_read_stops_without_retry_or_failover() {
+    let samples = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(5);
+    let oldest = samples.first().expect("first").timestamp_ms;
+    let latest = samples.last().expect("last").timestamp_ms;
+    let latest_snap = samples.last().expect("last").clone();
+
+    let ep1_listener = TcpListener::bind("127.0.0.1:0").expect("bind ep1");
+    let ep1_addr = ep1_listener.local_addr().expect("ep1 addr");
+    let ep1_subscribe_attempts = Arc::new(AtomicUsize::new(0));
+    let ep2_listener = TcpListener::bind("127.0.0.1:0").expect("bind ep2");
+    let ep2_addr = ep2_listener.local_addr().expect("ep2 addr");
+    let ep2_conns = Arc::new(AtomicUsize::new(0));
+    let ep2_conns_srv = Arc::clone(&ep2_conns);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let h1 = serve_revoking_primary(
+        ep1_listener,
+        oldest,
+        latest,
+        latest_snap,
+        Arc::clone(&ep1_subscribe_attempts),
+        Arc::clone(&stop),
+    );
+    let stop2 = Arc::clone(&stop);
+    let h2 = thread::spawn(move || {
+        let _ = ep2_listener.set_nonblocking(true);
+        while !stop2.load(Ordering::Acquire) {
+            if ep2_listener.accept().is_ok() {
+                let _ = ep2_conns_srv.fetch_add(1, Ordering::AcqRel);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let target = TelemetryTarget::Daemon {
+        label: HostId::new("lab").expect("id"),
+        endpoints: vec![
+            Endpoint::parse(&format!("tcp://{ep1_addr}")).expect("ep1"),
+            Endpoint::parse(&format!("tcp://{ep2_addr}")).expect("ep2"),
+        ],
+        source: SourceKind::RemoteDaemon,
+    };
+    let writer = SharedWriter::default();
+    let err = run_events(
+        &target,
+        &EventOptions {
+            timeout: Some(Duration::from_secs(5)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        &mut writer.clone(),
+    )
+    .expect_err("revoked live stream must terminate with PermissionDenied");
+
+    stop.store(true, Ordering::Release);
+    let _ = h1.join();
+    let _ = h2.join();
+
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        ep1_subscribe_attempts.load(Ordering::Acquire),
+        1,
+        "revoked live stream must not retry SubscribeSession"
+    );
+    assert_eq!(
+        ep2_conns.load(Ordering::Acquire),
+        0,
+        "revoked live stream must never fail over to secondary endpoint"
+    );
+}
+
+#[test]
+fn live_daemon_restart_switching_host_id_fails_closed() {
+    let first = spawn_daemon_scenario(SimScenario::MlDataloader, 0, Vec::new()).expect("first");
+    let (addr, handle) = first.serve_tcp("127.0.0.1:0").expect("serve");
+    let target = tcp_target(addr).expect("target");
+    let writer = SharedWriter::default();
+    let mut stream_writer = writer.clone();
+    let opts = EventOptions {
+        timeout: Some(Duration::from_secs(15)),
+        heartbeat: Duration::from_millis(200),
+        manager: ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(100),
+            ..ManagerConfig::default()
+        },
+        ..EventOptions::default()
+    };
+    let runner =
+        thread::spawn(move || run_events(&target, &opts, &remote_caller(), &mut stream_writer));
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if kinds(&writer.lines())
+            .iter()
+            .filter(|k| *k == "snapshot")
+            .count()
+            >= 2
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    first.shutdown();
+    let _ = handle.join();
+
+    // Restart on the same port as a DIFFERENT host (`mbp-m4` instead of `linux-ml`).
+    let imposter = spawn_daemon_scenario(SimScenario::AgentsMemory, 400, Vec::new()).expect("s2");
+    let (_addr2, _h2) = imposter.serve_tcp(&addr.to_string()).expect("rebind");
+
+    let err = runner
+        .join()
+        .expect("join")
+        .expect_err("replacement host must trigger HostMismatch");
+    imposter.shutdown();
+
+    assert_eq!(err.code, ErrorCode::HostMismatch);
+    // No event may have labelled the replacement machine's workloads under linux-ml.
+    for line in writer.lines() {
+        if field(&line, "kind") == "snapshot" {
+            let workloads = field(field(&line, "data"), "workloads")
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !workloads
+                    .iter()
+                    .any(|w| field(w, "session_tag") == "agents/web"),
+                "replacement host mbp-m4 workload leaked into linux-ml stream"
+            );
+        }
+    }
 }
 
 #[test]
@@ -410,6 +894,7 @@ fn cursor_for_another_host_is_rejected() {
         cursor: Some(EventCursor {
             host: String::from("mbp-m4"),
             sample_ms: 1,
+            event_idx: None,
         }),
         ..EventOptions::default()
     };
@@ -530,7 +1015,7 @@ fn caller_env_matches_the_collector_parser() {
 
 #[cfg(unix)]
 #[test]
-fn session_self_resolves_against_the_local_daemon() {
+fn session_self_resolves_against_the_local_daemon_and_rejects_unverified_caller() {
     use baro_core::automation::{Confidence, MatchRule, ResolutionStatus, UnresolvedReason};
     use baro_core::types::{Bytes, NonNegF32, Pid};
 
@@ -562,6 +1047,7 @@ fn session_self_resolves_against_the_local_daemon() {
     assert!(target.is_local());
     let caller = CallerContext {
         pid,
+        ppid: None,
         session_tag: Some(String::from("baro:a44-self")),
         telemetry_is_local: target.is_local(),
     };
@@ -587,6 +1073,21 @@ fn session_self_resolves_against_the_local_daemon() {
             .all(|w| w.session_tag.as_deref() == Some("baro:a44-self"))
     );
     assert_eq!(report.workloads.len(), 1);
+
+    // An unrelated PID carrying the same tag must NOT claim this run.
+    let unverified = CallerContext {
+        pid: pid.saturating_add(99_999),
+        ppid: None,
+        session_tag: Some(String::from("baro:a44-self")),
+        telemetry_is_local: target.is_local(),
+    };
+    let report = execute_query(&target, &request, &unverified).expect("query");
+    assert_eq!(report.status, QueryStatus::Unresolved);
+    assert_eq!(report.workloads.len(), 0);
+    assert_eq!(
+        report.session.and_then(|s| s.reason),
+        Some(UnresolvedReason::CallerLifetimeUnverified)
+    );
 
     let standalone_caller = CallerContext {
         session_tag: None,

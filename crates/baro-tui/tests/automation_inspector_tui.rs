@@ -30,11 +30,11 @@ fn row_index(rendered: &str, needle: &str) -> TestResult<usize> {
 }
 
 #[test]
-fn standalone_workload_reads_standalone_at_wide_and_narrow_widths() -> TestResult {
+fn standalone_workload_reads_honest_attribution_at_wide_and_narrow_widths() -> TestResult {
     let state = ml_demo_inspecting("train_eval.py")?;
     for (width, height) in [(120, 34), (66, 34)] {
         let rendered = render_to_string(&state, width, height);
-        row_index(&rendered, "Session: Standalone · no session")?;
+        row_index(&rendered, "Session: No session tag · env unverified")?;
         assert_no_box_corners(&rendered);
     }
     Ok(())

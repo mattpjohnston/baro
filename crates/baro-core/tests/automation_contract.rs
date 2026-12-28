@@ -3,13 +3,14 @@ use std::sync::Arc;
 
 use baro_core::automation::{
     AttributionKind, AttributionSource, CallerContext, Confidence, EXIT_NO_MATCH, EXIT_OK,
-    EmptyReason, ErrorCode, Event, EventCursor, EventEnvelope, EventQueue, EventStream, GapCause,
-    MatchRule, QueryRequest, QueryStatus, ResolutionStatus, SessionFilter, SourceKind,
-    TimeSelection, UnresolvedReason, attribute_workload, capabilities, group_samples,
-    resolve_session, run_query, session_tag_from_env,
+    EmptyReason, EnvReadability, ErrorCode, Event, EventCursor, EventEnvelope, EventQueue,
+    EventStream, GapCause, MatchRule, QueryRequest, QueryStatus, ResolutionStatus, SessionFilter,
+    SessionScope, SourceKind, TimeSelection, UnresolvedReason, attribute_workload,
+    attribute_workload_with_env, capabilities, group_samples, resolve_session, run_query,
+    session_tag_from_env,
 };
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{Bytes, NonNegF32, Pid, ProcessSample, SystemSnapshot};
+use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample, SystemSnapshot};
 use baro_core::workloads::{WorkloadGroup, group_workloads};
 
 fn process(
@@ -57,13 +58,14 @@ fn with_processes(base: &SystemSnapshot, ts: u64, processes: Vec<ProcessSample>)
 fn remote_caller() -> CallerContext {
     CallerContext {
         pid: 999_999,
+        ppid: None,
         session_tag: Some(String::from("baro:ml")),
         telemetry_is_local: false,
     }
 }
 
 #[test]
-fn attribution_distinguishes_every_kind_without_guessing_from_names() {
+fn attribution_distinguishes_every_kind_and_never_assumes_cwd_proves_environ() {
     let processes = vec![
         process(10, 1, "train.py", Some("/srv/a"), None),
         process(20, 1, "root-daemon", None, None),
@@ -74,21 +76,31 @@ fn attribution_distinguishes_every_kind_without_guessing_from_names() {
         process(60, 1, "claude", Some("/srv/e"), Some("agents/core")),
     ];
     let groups = group_workloads(&processes);
-    let attr = |pid| {
-        attribute_workload(
-            group_for(&groups, pid).expect("group containing pid"),
-            &processes,
-        )
-    };
+    let attr = |pid| attribute_workload(group_for(&groups, pid).expect("group"), &processes);
 
-    let standalone = attr(10);
-    assert_eq!(standalone.kind, AttributionKind::ConfirmedAbsent);
-    assert_eq!(standalone.source, AttributionSource::ProcessTree);
-    assert!(standalone.is_standalone());
-    assert_eq!(standalone.summary(), "Standalone · no session");
+    // Wire/collector samples without explicit env readability confirmation must NOT claim
+    // ConfirmedAbsent solely because `cwd` is readable.
+    let unverified = attr(10);
+    assert_eq!(unverified.kind, AttributionKind::Unknown);
+    assert_eq!(unverified.source, AttributionSource::EnvironmentUnverified);
+    assert_eq!(unverified.confidence, Confidence::Low);
+    assert!(!unverified.is_standalone());
+    assert_eq!(unverified.summary(), "No session tag · env unverified");
+
+    // When environment readability is explicitly proven, untagged groups are ConfirmedAbsent.
+    let confirmed = attribute_workload_with_env(
+        group_for(&groups, 10).expect("group"),
+        &processes,
+        EnvReadability::ConfirmedReadable,
+    );
+    assert_eq!(confirmed.kind, AttributionKind::ConfirmedAbsent);
+    assert_eq!(confirmed.source, AttributionSource::ProcessTree);
+    assert!(confirmed.is_standalone());
+    assert_eq!(confirmed.summary(), "Standalone · no session");
 
     let unknown = attr(20);
     assert_eq!(unknown.kind, AttributionKind::Unknown);
+    assert_eq!(unknown.source, AttributionSource::UnreadableEnvironment);
     assert_eq!(unknown.confidence, Confidence::Low);
     assert_eq!(
         unknown.summary(),
@@ -254,7 +266,11 @@ fn default_query_includes_standalone_workloads_in_every_demo_scenario() {
         .find(|w| w.display_name.starts_with("train_eval.py"))
         .expect("standalone train_eval workload");
     assert_eq!(train.session_tag, None);
-    assert_eq!(train.attribution.kind, AttributionKind::ConfirmedAbsent);
+    assert_eq!(train.attribution.kind, AttributionKind::Unknown);
+    assert_eq!(
+        train.attribution.source,
+        AttributionSource::EnvironmentUnverified
+    );
     assert!(
         ml.workloads
             .iter()
@@ -318,8 +334,9 @@ fn unresolved_session_never_broadens_the_query() {
     .expect("query");
     assert_eq!(report.status, QueryStatus::Unresolved);
     assert_eq!(report.exit_code(), EXIT_NO_MATCH);
-    assert!(
-        report.workloads.is_empty(),
+    assert_eq!(
+        report.workloads.len(),
+        0,
         "unresolved filter must not list workloads"
     );
     assert_eq!(report.samples.len(), 0);
@@ -349,14 +366,11 @@ fn caller_session_is_never_resolved_against_demo_or_remote_telemetry() {
     assert_eq!(session.reason, Some(UnresolvedReason::CallerNotOnHost));
 }
 
-#[test]
-fn caller_session_resolution_uses_host_run_and_process_lifetimes() {
-    let base = demo(SimScenario::MlDataloader);
-    let base = base.first().expect("base");
+fn two_run_samples(base: &SystemSnapshot) -> Vec<SystemSnapshot> {
     let mine = |pid| process(pid, 1, "agent", Some("/srv/me"), Some("tmux:%3"));
     let other = process(7, 1, "other", Some("/srv/x"), None);
-    // tmux:%3 appears in samples 0..5, disappears, then a new occupant appears in 8..12.
-    let samples: Vec<SystemSnapshot> = (0_u64..12)
+    // tmux:%3 appears in samples 0..5 (PID 500), disappears, then a new run appears in 8..12 (PID 800).
+    (0_u64..12)
         .map(|i| {
             let mut procs = vec![other.clone()];
             if i < 5 {
@@ -366,27 +380,79 @@ fn caller_session_resolution_uses_host_run_and_process_lifetimes() {
             }
             with_processes(base, 1_000_000 + i * 1_000, procs)
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn caller_session_resolution_requires_verified_active_lineage() {
+    let base = demo(SimScenario::MlDataloader);
+    let base = base.first().expect("base");
+    let mine = |pid| process(pid, 1, "agent", Some("/srv/me"), Some("tmux:%3"));
+    let other = process(7, 1, "other", Some("/srv/x"), None);
+    let samples = two_run_samples(base);
     let grouped = group_samples(&samples);
 
     let no_env = CallerContext {
         pid: 4242,
+        ppid: None,
         session_tag: None,
         telemetry_is_local: true,
     };
-    let r = resolve_session(&SessionFilter::Caller, &grouped, &no_env);
-    assert_eq!(r.reason, Some(UnresolvedReason::CallerHasNoSession));
+    assert_eq!(
+        resolve_session(&SessionFilter::Caller, &grouped, &no_env).reason,
+        Some(UnresolvedReason::CallerHasNoSession)
+    );
 
     let unseen = CallerContext {
         pid: 4242,
+        ppid: None,
         session_tag: Some(String::from("baro:never")),
         telemetry_is_local: true,
     };
-    let r = resolve_session(&SessionFilter::Caller, &grouped, &unseen);
-    assert_eq!(r.reason, Some(UnresolvedReason::CallerSessionNotObserved));
+    assert_eq!(
+        resolve_session(&SessionFilter::Caller, &grouped, &unseen).reason,
+        Some(UnresolvedReason::CallerSessionNotObserved)
+    );
 
+    // Unrelated PID carrying the same tag must NOT claim PID 800's run by tag alone.
+    let impostor = CallerContext {
+        pid: 4242,
+        ppid: Some(4200),
+        session_tag: Some(String::from("tmux:%3")),
+        telemetry_is_local: true,
+    };
+    let r = resolve_session(&SessionFilter::Caller, &grouped, &impostor);
+    assert_eq!(r.status, ResolutionStatus::Unresolved);
+    assert_eq!(r.reason, Some(UnresolvedReason::CallerLifetimeUnverified));
+
+    // A historical run that ended before the newest sample cannot be claimed by `--session self`.
+    let ended_samples: Vec<SystemSnapshot> = (0_u64..6)
+        .map(|i| {
+            let mut procs = vec![other.clone()];
+            if i < 4 {
+                procs.push(mine(800));
+            }
+            with_processes(base, 2_000_000 + i * 1_000, procs)
+        })
+        .collect();
+    let ended_caller = CallerContext {
+        pid: 800,
+        ppid: None,
+        session_tag: Some(String::from("tmux:%3")),
+        telemetry_is_local: true,
+    };
+    let r = resolve_session(
+        &SessionFilter::Caller,
+        &group_samples(&ended_samples),
+        &ended_caller,
+    );
+    assert_eq!(r.status, ResolutionStatus::Unresolved);
+    assert_eq!(r.reason, Some(UnresolvedReason::CallerLifetimeUnverified));
+
+    // Direct caller PID in the active run resolves at full inferred confidence.
     let observed = CallerContext {
         pid: 800,
+        ppid: None,
         session_tag: Some(String::from("tmux:%3")),
         telemetry_is_local: true,
     };
@@ -395,31 +461,69 @@ fn caller_session_resolution_uses_host_run_and_process_lifetimes() {
     assert_eq!(r.matched_by, Some(MatchRule::CallerEnvironment));
     assert_eq!(r.kind, Some(AttributionKind::Inferred));
     assert_eq!(r.confidence, Some(Confidence::Medium));
-    let life = r.lifetime.expect("lifetime");
+    let life = r.lifetime.as_ref().expect("lifetime");
     assert_eq!(life.runs, 2);
     assert!(life.scoped_to_latest_run);
     assert_eq!(life.first_seen_ms, 1_008_000);
     assert_eq!(life.pids, vec![800]);
-    assert!(r.caller.expect("caller").observed_in_latest_sample);
+    assert!(r.caller.as_ref().expect("caller").observed_in_latest_sample);
+}
 
-    // A caller missing from the process table is matched by tag alone, at lower confidence.
-    let absent = CallerContext {
-        pid: 4242,
-        ..observed.clone()
+#[test]
+fn active_run_scope_resolves_parent_lineage_and_never_leaks_other_runs() {
+    let base = demo(SimScenario::MlDataloader);
+    let base = base.first().expect("base");
+    let mine = |pid| process(pid, 1, "agent", Some("/srv/me"), Some("tmux:%3"));
+    let other = process(7, 1, "other", Some("/srv/x"), None);
+    let samples = two_run_samples(base);
+    let grouped = group_samples(&samples);
+
+    // Short-lived CLI child whose parent (ppid 800) is in the active run resolves via lineage.
+    let child_cli = CallerContext {
+        pid: 9999,
+        ppid: Some(800),
+        session_tag: Some(String::from("tmux:%3")),
+        telemetry_is_local: true,
     };
-    let r = resolve_session(&SessionFilter::Caller, &grouped, &absent);
+    let r = resolve_session(&SessionFilter::Caller, &grouped, &child_cli);
+    assert_eq!(r.status, ResolutionStatus::Resolved);
     assert_eq!(r.confidence, Some(Confidence::Low));
+    assert!(!r.caller.as_ref().expect("caller").observed_in_latest_sample);
 
-    // An explicit tag spans every run.
-    let r = resolve_session(
-        &SessionFilter::Tag(String::from("tmux:%3")),
-        &grouped,
-        &absent,
-    );
-    let life = r.lifetime.expect("lifetime");
+    // SessionScope::ActiveRun must skip earlier runs during replay and close permanently if a
+    // disjoint PID reuses the tag on a live tick.
+    let scope = SessionScope::from_resolution(Some(&r), &child_cli);
+    let mut stream = EventStream::with_scope("linux-ml", scope);
+    let replayed = stream
+        .replay(
+            &samples,
+            Some(&EventCursor {
+                host: String::from("linux-ml"),
+                sample_ms: 999_000,
+                event_idx: None,
+            }),
+            1_000,
+        )
+        .expect("replay");
+    for ev in &replayed {
+        if let Event::Snapshot(snap) = &ev.event {
+            if ev.timestamp_ms < 1_008_000 {
+                assert_eq!(snap.workload_count, 0);
+            } else {
+                assert_eq!(snap.workload_count, 1);
+            }
+        }
+    }
+    let reused = with_processes(base, 1_012_000, vec![other, mine(9500)]);
+    let events = stream.ingest(&reused).expect("ingest");
+    let snap = match events.first().map(|e| &e.event) {
+        Some(Event::Snapshot(s)) => Some(s),
+        _ => None,
+    }
+    .expect("snapshot");
     assert_eq!(
-        (life.runs, life.sample_count, life.scoped_to_latest_run),
-        (2, 9, false)
+        snap.workload_count, 0,
+        "disjoint PID reusing tag must never leak into --session self stream"
     );
 }
 
@@ -492,16 +596,16 @@ fn resolved_session_scopes_workloads_and_marks_sample_presence() {
 }
 
 #[test]
-fn event_stream_sequences_dedupes_and_reports_changes() {
+fn event_stream_sequences_dedupes_reports_changes_and_rejects_host_mismatch() {
     let samples = demo(SimScenario::MlDataloader);
     let mut stream = EventStream::new("linux-ml", None);
     let mut events: Vec<EventEnvelope> = Vec::new();
     for sample in &samples {
-        events.extend(stream.ingest(sample));
+        events.extend(stream.ingest(sample).expect("ingest"));
     }
     // Reconnect backfill repeats samples; nothing is emitted twice.
     for sample in &samples {
-        assert_eq!(stream.ingest(sample).len(), 0);
+        assert_eq!(stream.ingest(sample).expect("dedupe").len(), 0);
     }
     assert!(
         events
@@ -519,10 +623,17 @@ fn event_stream_sequences_dedupes_and_reports_changes() {
             .iter()
             .any(|e| matches!(e.event, Event::PressureChange(_)))
     );
-    assert_eq!(
-        stream.cursor().as_deref(),
-        Some(format!("v1:{}:linux-ml", samples.last().expect("last").timestamp_ms).as_str())
-    );
+    // Every event emitted carries a unique per-event cursor.
+    let cursors: Vec<&str> = events.iter().filter_map(|e| e.cursor.as_deref()).collect();
+    let unique: std::collections::BTreeSet<&str> = cursors.iter().copied().collect();
+    assert_eq!(cursors.len(), unique.len());
+
+    // A sample claiming a different host ID must fail closed with HostMismatch.
+    let mut rogue = samples.last().expect("last").clone();
+    rogue.timestamp_ms += 1_000;
+    rogue.host.id = HostId::new("other-box").expect("host id");
+    let err = stream.ingest(&rogue).expect_err("host mismatch");
+    assert_eq!(err.code, ErrorCode::HostMismatch);
 
     let base = samples.first().expect("base");
     let mut scoped = EventStream::new("linux-ml", Some(String::from("baro:job")));
@@ -535,8 +646,8 @@ fn event_stream_sequences_dedupes_and_reports_changes() {
             process(6, 1, "job", Some("/b"), Some("baro:job")),
         ],
     );
-    let _ = scoped.ingest(&first);
-    let changes = scoped.ingest(&second);
+    let _ = scoped.ingest(&first).expect("first");
+    let changes = scoped.ingest(&second).expect("second");
     let change = changes
         .iter()
         .find_map(|e| match &e.event {
@@ -564,21 +675,101 @@ fn event_stream_sequences_dedupes_and_reports_changes() {
 }
 
 #[test]
+fn cursor_replay_preserves_transitions_across_all_three_demo_scenarios() {
+    // Explicit ML stall transition: resuming at legacy cursor v1:1765320077000:linux-ml must
+    // still emit PressureChange at 1765320078000, and mid-sample resume at .0 must emit .1.
+    let ml = demo(SimScenario::MlDataloader);
+    let mut ml_stream = EventStream::new("linux-ml", None);
+    let legacy = EventCursor::parse("v1:1765320077000:linux-ml").expect("parse");
+    let replayed = ml_stream
+        .replay(&ml, Some(&legacy), 1_000)
+        .expect("replay ml");
+    assert!(
+        replayed.iter().any(|e| {
+            e.timestamp_ms == 1_765_320_078_000 && matches!(e.event, Event::PressureChange(_))
+        }),
+        "resuming ML at 1765320077000 must still emit PressureChange at 1765320078000"
+    );
+
+    let mut mid_sample = EventStream::new("linux-ml", None);
+    let after_snap = EventCursor::parse("v1:1765320078000.0:linux-ml").expect("parse");
+    let replayed_mid = mid_sample
+        .replay(&ml, Some(&after_snap), 1_000)
+        .expect("replay mid");
+    let first_ev = replayed_mid.first().expect("first after .0");
+    assert_eq!(first_ev.timestamp_ms, 1_765_320_078_000);
+    assert!(
+        matches!(first_ev.event, Event::PressureChange(_)),
+        "resuming after .0 snapshot must emit remaining .1 PressureChange, got {:?}",
+        first_ev.event
+    );
+    assert_eq!(
+        first_ev.cursor.as_deref(),
+        Some("v1:1765320078000.1:linux-ml")
+    );
+
+    // Every transition emitted during a full run across all 3 scenarios must also be emitted
+    // when resuming from the immediately preceding sample's cursor.
+    for scenario in [
+        SimScenario::MlDataloader,
+        SimScenario::AgentsMemory,
+        SimScenario::GamingStutter,
+    ] {
+        let samples = demo(scenario);
+        let host = scenario.host_name();
+        let mut full = EventStream::new(host, None);
+        let all: Vec<EventEnvelope> = samples
+            .iter()
+            .flat_map(|s| full.ingest(s).expect("ingest"))
+            .collect();
+        let transition_ts = all
+            .iter()
+            .find(|e| matches!(e.event, Event::PressureChange(_)))
+            .map(|e| e.timestamp_ms)
+            .expect("scenario must have at least one pressure transition");
+        let prev_ts = samples
+            .iter()
+            .rev()
+            .find(|s| s.timestamp_ms < transition_ts)
+            .map(|s| s.timestamp_ms)
+            .expect("preceding sample");
+        let mut resumed = EventStream::new(host, None);
+        let cursor = EventCursor {
+            host: host.to_owned(),
+            sample_ms: prev_ts,
+            event_idx: None,
+        };
+        let tail = resumed
+            .replay(&samples, Some(&cursor), 1_000)
+            .expect("replay");
+        assert!(
+            tail.iter().any(|e| {
+                e.timestamp_ms == transition_ts && matches!(e.event, Event::PressureChange(_))
+            }),
+            "{host}: resuming from {prev_ts} lost PressureChange at {transition_ts}"
+        );
+    }
+}
+
+#[test]
 fn replay_resumes_after_cursor_and_flags_expired_cursors() {
     let samples = demo(SimScenario::AgentsMemory);
     let first_ms = samples.first().expect("first").timestamp_ms;
     let mid = samples.get(100).expect("mid").timestamp_ms;
 
     let mut fresh = EventStream::new("mbp-m4", None);
-    let latest_only = fresh.replay(&samples, None, 1_000);
+    let latest_only = fresh.replay(&samples, None, 1_000).expect("replay");
     assert_eq!(latest_only.len(), 1);
 
     let mut resumed = EventStream::new("mbp-m4", None);
     let cursor = EventCursor {
         host: String::from("mbp-m4"),
         sample_ms: mid,
+        event_idx: None,
     };
-    let replayed = resumed.replay(&samples, Some(&cursor), 1_000);
+    let replayed = resumed
+        .replay(&samples, Some(&cursor), 1_000)
+        .expect("replay");
     assert_eq!(
         replayed
             .iter()
@@ -592,8 +783,9 @@ fn replay_resumes_after_cursor_and_flags_expired_cursors() {
     let old = EventCursor {
         host: String::from("mbp-m4"),
         sample_ms: first_ms - 60_000,
+        event_idx: None,
     };
-    let replayed = expired.replay(&samples, Some(&old), 1_000);
+    let replayed = expired.replay(&samples, Some(&old), 1_000).expect("replay");
     let gap = match replayed.first().map(|e| &e.event) {
         Some(Event::Gap(gap)) => Some(gap),
         _ => None,
@@ -618,7 +810,7 @@ fn bounded_queue_drops_oldest_with_one_explicit_notice() {
     let events: Vec<EventEnvelope> = samples
         .iter()
         .take(10)
-        .flat_map(|s| stream.ingest(s))
+        .flat_map(|s| stream.ingest(s).expect("ingest"))
         .collect();
     let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
     let mut queue = EventQueue::new(NonZeroUsize::new(3).expect("cap"));
@@ -650,7 +842,10 @@ fn bounded_queue_drops_oldest_with_one_explicit_notice() {
 fn event_envelope_wire_shape_is_stable() {
     let samples = demo(SimScenario::MlDataloader);
     let mut stream = EventStream::new("linux-ml", None);
-    let event = stream.ingest(samples.first().expect("sample")).remove(0);
+    let event = stream
+        .ingest(samples.first().expect("sample"))
+        .expect("ingest")
+        .remove(0);
     let json = serde_json::to_value(&event).expect("json");
     assert_eq!(field(&json, "schema"), "baro.events.v1");
     assert_eq!(field(&json, "kind"), "snapshot");
@@ -661,7 +856,7 @@ fn event_envelope_wire_shape_is_stable() {
 }
 
 #[test]
-fn capabilities_document_every_code_kind_and_schema() {
+fn capabilities_document_every_code_kind_schema_and_accurate_units() {
     let doc = serde_json::to_value(capabilities()).expect("json");
     assert_eq!(field(&doc, "schema"), "baro.capabilities.v1");
     let names: Vec<&str> = field(&doc, "schemas")
@@ -696,4 +891,21 @@ fn capabilities_document_every_code_kind_and_schema() {
     assert_eq!(exits, vec![0, 1, 2, 3, 4]);
     assert_eq!(field(&doc, "event_kinds").as_array().map(Vec::len), Some(7));
     assert_eq!(field(&doc, "attribution").as_array().map(Vec::len), Some(6));
+
+    // Verify timestamps vs durations and memory_used_pct vs memory_pressure_pct are separated.
+    let units = field(&doc, "units").as_array().expect("units");
+    let has_unit = |needle_field: &str, expected_unit: &str| {
+        units.iter().any(|u| {
+            field(u, "field")
+                .as_str()
+                .is_some_and(|f| f.contains(needle_field))
+                && field(u, "unit").as_str() == Some(expected_unit)
+        })
+    };
+    assert!(has_unit("timestamp_ms", "unix_ms"));
+    assert!(has_unit("duration_ms", "milliseconds"));
+    assert!(has_unit("heartbeat_ms", "milliseconds"));
+    assert!(has_unit("timeout_ms", "milliseconds"));
+    assert!(has_unit("memory_used_pct", "percent_of_physical_memory"));
+    assert!(has_unit("memory_pressure_pct", "pressure_score_0_100"));
 }

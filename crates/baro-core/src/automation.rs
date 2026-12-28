@@ -72,6 +72,7 @@ pub enum ErrorCode {
     InvalidTimeRange,
     InvalidCursor,
     CursorHostMismatch,
+    HostMismatch,
     UnknownHost,
     HostInactive,
     PermissionDenied,
@@ -82,11 +83,12 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::InvalidArguments,
         Self::InvalidTimeRange,
         Self::InvalidCursor,
         Self::CursorHostMismatch,
+        Self::HostMismatch,
         Self::UnknownHost,
         Self::HostInactive,
         Self::PermissionDenied,
@@ -106,7 +108,10 @@ impl ErrorCode {
             | Self::UnknownHost => EXIT_USAGE,
             Self::HostInactive | Self::PermissionDenied => EXIT_UNAVAILABLE,
             Self::NoRetainedHistory => EXIT_NO_MATCH,
-            Self::TransportUnavailable | Self::InconsistentHistory | Self::Io => EXIT_RUNTIME,
+            Self::HostMismatch
+            | Self::TransportUnavailable
+            | Self::InconsistentHistory
+            | Self::Io => EXIT_RUNTIME,
         }
     }
 
@@ -117,6 +122,7 @@ impl ErrorCode {
             Self::InvalidTimeRange => "invalid_time_range",
             Self::InvalidCursor => "invalid_cursor",
             Self::CursorHostMismatch => "cursor_host_mismatch",
+            Self::HostMismatch => "host_mismatch",
             Self::UnknownHost => "unknown_host",
             Self::HostInactive => "host_inactive",
             Self::PermissionDenied => "permission_denied",
@@ -136,6 +142,9 @@ impl ErrorCode {
             }
             Self::InvalidCursor => "The --cursor value is not a baro.events.v1 cursor.",
             Self::CursorHostMismatch => "The --cursor was issued for a different host.",
+            Self::HostMismatch => {
+                "A live stream received telemetry from a different host than the one it opened on."
+            }
             Self::UnknownHost => "The --host label is not saved and is not an endpoint URI.",
             Self::HostInactive => {
                 "The saved host is inactive (imported from a backup); enable it before querying."
@@ -268,13 +277,22 @@ impl AttributionKind {
                 "Tag is a terminal pane identity (TMUX_PANE, ZELLIJ_*, REX_BLOCK); panes are reused."
             }
             Self::ConfirmedAbsent => {
-                "Standalone: environments were readable and carry no session variable."
+                "Standalone: process environments were confirmed readable and carry no session variable."
             }
             Self::Unknown => {
-                "At least one member environment was unreadable, so absence is not proven."
+                "Process environment readability was not confirmed or was unreadable, so absence of a session tag is not proven."
             }
         }
     }
+}
+
+/// Whether the collector explicitly confirmed that member process environments were readable.
+/// Wire `ProcessSample` frames do not carry per-process environment readability confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvReadability {
+    #[default]
+    Unverified,
+    ConfirmedReadable,
 }
 
 /// Evidence behind an attribution.
@@ -287,6 +305,7 @@ pub enum AttributionSource {
     RexBlock,
     UnprefixedTag,
     ProcessTree,
+    EnvironmentUnverified,
     UnreadableEnvironment,
 }
 
@@ -312,6 +331,7 @@ impl AttributionSource {
             Self::RexBlock => "REX_BLOCK",
             Self::UnprefixedTag => "unprefixed tag",
             Self::ProcessTree => "process tree",
+            Self::EnvironmentUnverified => "environment unverified",
             Self::UnreadableEnvironment => "unreadable environment",
         }
     }
@@ -321,19 +341,19 @@ impl AttributionSource {
             Self::BaroWorkload | Self::UnprefixedTag => AttributionKind::Declared,
             Self::TmuxPane | Self::Zellij | Self::RexBlock => AttributionKind::Inferred,
             Self::ProcessTree => AttributionKind::ConfirmedAbsent,
-            Self::UnreadableEnvironment => AttributionKind::Unknown,
+            Self::EnvironmentUnverified | Self::UnreadableEnvironment => AttributionKind::Unknown,
         }
     }
 
     const fn direct_confidence(self) -> Confidence {
         match self {
             Self::BaroWorkload => Confidence::High,
-            // Environment readability is inferred from the readable working directory, which the
-            // OS guards with the same access check as the environment.
             Self::TmuxPane | Self::Zellij | Self::RexBlock | Self::ProcessTree => {
                 Confidence::Medium
             }
-            Self::UnprefixedTag | Self::UnreadableEnvironment => Confidence::Low,
+            Self::UnprefixedTag | Self::EnvironmentUnverified | Self::UnreadableEnvironment => {
+                Confidence::Low
+            }
         }
     }
 }
@@ -376,7 +396,7 @@ pub struct SessionAttribution {
     pub direct_members: usize,
     /// Sampled members grouped under the tag without carrying it.
     pub inherited_members: usize,
-    /// Members whose working directory (and therefore environment) was unreadable.
+    /// Members whose working directory was unavailable or redacted.
     pub unreadable_members: usize,
 }
 
@@ -385,6 +405,11 @@ impl SessionAttribution {
     #[must_use]
     pub fn summary(&self) -> String {
         match (self.kind, self.session_tag.as_deref()) {
+            (AttributionKind::Unknown, None)
+                if self.source == AttributionSource::EnvironmentUnverified =>
+            {
+                String::from("No session tag · env unverified")
+            }
             (AttributionKind::Unknown, None) => {
                 String::from("Unknown · session environment unreadable")
             }
@@ -399,12 +424,24 @@ impl SessionAttribution {
     }
 }
 
-/// Attributes a workload group using its members and, when available, the raw process samples
-/// of the same snapshot (needed to tell declared from inherited tags).
+/// Attributes a workload group using wire/collector process samples where per-process environment
+/// readability is not confirmed. Untagged groups report [`AttributionKind::Unknown`] with
+/// [`AttributionSource::EnvironmentUnverified`] (or [`AttributionSource::UnreadableEnvironment`])
+/// rather than falsely claiming [`AttributionKind::ConfirmedAbsent`].
 #[must_use]
 pub fn attribute_workload(
     group: &WorkloadGroup,
     processes: &[ProcessSample],
+) -> SessionAttribution {
+    attribute_workload_with_env(group, processes, EnvReadability::Unverified)
+}
+
+/// Attributes a workload group with explicit environment readability evidence.
+#[must_use]
+pub fn attribute_workload_with_env(
+    group: &WorkloadGroup,
+    processes: &[ProcessSample],
+    env_readability: EnvReadability,
 ) -> SessionAttribution {
     let unreadable = group
         .members
@@ -414,8 +451,10 @@ pub fn attribute_workload(
     let Some(tag) = group.session_tag.as_deref() else {
         let source = if unreadable > 0 {
             AttributionSource::UnreadableEnvironment
-        } else {
+        } else if env_readability == EnvReadability::ConfirmedReadable {
             AttributionSource::ProcessTree
+        } else {
+            AttributionSource::EnvironmentUnverified
         };
         return SessionAttribution {
             kind: source.direct_kind(),
@@ -500,6 +539,9 @@ pub fn session_tag_from_env(lookup: impl Fn(&str) -> Option<String>) -> Option<S
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerContext {
     pub pid: u32,
+    /// Parent PID of the calling process, used to verify lineage when the short-lived CLI process
+    /// itself has not yet appeared in the daemon's latest sample.
+    pub ppid: Option<u32>,
     pub session_tag: Option<String>,
     /// Whether the telemetry source is this machine's own daemon (never true for demo or remote).
     pub telemetry_is_local: bool,
@@ -562,6 +604,9 @@ pub enum UnresolvedReason {
     CallerHasNoSession,
     /// The caller declares a tag that no sampled workload carries in range.
     CallerSessionNotObserved,
+    /// The caller's tag appeared in history, but neither the caller PID nor its parent lineage
+    /// was observed in an active run at the newest sample.
+    CallerLifetimeUnverified,
     /// No sampled workload in range carries the requested tag.
     NoMatchingSession,
     /// The requested tag matches several sampled tags by suffix.
@@ -571,10 +616,11 @@ pub enum UnresolvedReason {
 }
 
 impl UnresolvedReason {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CallerNotOnHost,
         Self::CallerHasNoSession,
         Self::CallerSessionNotObserved,
+        Self::CallerLifetimeUnverified,
         Self::NoMatchingSession,
         Self::AmbiguousSuffix,
         Self::NoSamplesInRange,
@@ -586,6 +632,7 @@ impl UnresolvedReason {
             Self::CallerNotOnHost => "caller_not_on_host",
             Self::CallerHasNoSession => "caller_has_no_session",
             Self::CallerSessionNotObserved => "caller_session_not_observed",
+            Self::CallerLifetimeUnverified => "caller_lifetime_unverified",
             Self::NoMatchingSession => "no_matching_session",
             Self::AmbiguousSuffix => "ambiguous_suffix",
             Self::NoSamplesInRange => "no_samples_in_range",
@@ -815,6 +862,50 @@ pub fn resolve_session(
     }
 }
 
+fn caller_lineage_pids(caller: &CallerContext) -> BTreeSet<u32> {
+    let mut pids = BTreeSet::new();
+    pids.insert(caller.pid);
+    if let Some(ppid) = caller.ppid.filter(|p| *p > 1) {
+        pids.insert(ppid);
+    }
+    pids
+}
+
+/// Checks whether a group in `sample` contains the caller PID, its parent PID, or an ancestor
+/// reachable through `sample.processes`'s `ppid` links.
+fn group_contains_caller_lineage(
+    sample: &SystemSnapshot,
+    group: &WorkloadGroup,
+    lineage: &BTreeSet<u32>,
+) -> bool {
+    let member_pids: BTreeSet<u32> = group.members.iter().map(|m| m.pid.get()).collect();
+    if member_pids.iter().any(|pid| lineage.contains(pid)) {
+        return true;
+    }
+    let by_pid: HashMap<u32, u32> = sample
+        .processes
+        .iter()
+        .map(|p| (p.pid.get(), p.ppid))
+        .collect();
+    for &start in lineage {
+        let mut cur = start;
+        let mut visited = BTreeSet::new();
+        while visited.insert(cur) {
+            let Some(&parent) = by_pid.get(&cur) else {
+                break;
+            };
+            if parent <= 1 {
+                break;
+            }
+            if member_pids.contains(&parent) {
+                return true;
+            }
+            cur = parent;
+        }
+    }
+    false
+}
+
 fn resolve_caller(
     grouped: &[GroupedSample<'_>],
     caller: &CallerContext,
@@ -841,7 +932,7 @@ fn resolve_caller(
         out.caller = Some(observation(false));
         return out;
     }
-    let observed = grouped
+    let observed_direct = grouped
         .last()
         .is_some_and(|g| g.sample.processes.iter().any(|p| p.pid.get() == caller.pid));
     let Some(tag) = caller.session_tag.as_deref() else {
@@ -853,10 +944,11 @@ fn resolve_caller(
                 "The calling process has no BARO_WORKLOAD, TMUX_PANE, ZELLIJ_SESSION_NAME/ZELLIJ_PANE_ID or REX_BLOCK, so it is standalone. Nothing was widened to other workloads.",
             ),
         );
-        out.caller = Some(observation(observed));
+        out.caller = Some(observation(observed_direct));
         return out;
     };
-    if !grouped.iter().any(|g| has_tag(&g.groups, tag)) {
+    let (scope, _runs) = tag_scope(grouped, tag, true);
+    if scope.is_empty() {
         let mut out = SessionResolution::unresolved(
             requested,
             ResolutionStatus::Unresolved,
@@ -866,7 +958,35 @@ fn resolve_caller(
                 AttributionSource::from_tag(tag).label()
             ),
         );
-        out.caller = Some(observation(observed));
+        out.caller = Some(observation(observed_direct));
+        return out;
+    }
+    let active_at_latest = scope.last().copied() == grouped.len().checked_sub(1);
+    let lineage = caller_lineage_pids(caller);
+    let lineage_in_latest_run = scope.iter().filter_map(|i| grouped.get(*i)).any(|g| {
+        g.groups
+            .iter()
+            .filter(|w| w.session_tag.as_deref() == Some(tag))
+            .any(|w| group_contains_caller_lineage(g.sample, w, &lineage))
+    });
+    if !active_at_latest || !lineage_in_latest_run {
+        let detail = if active_at_latest {
+            format!(
+                "Workloads carrying {tag} exist, but neither caller PID {} nor its parent lineage was observed in that active run. Refusing a tag-only match to avoid claiming another run; pass --session {tag} explicitly.",
+                caller.pid
+            )
+        } else {
+            format!(
+                "The last run carrying {tag} ended before the newest sample, so `--session self` cannot claim that historical run. Pass --session {tag} explicitly to inspect past runs."
+            )
+        };
+        let mut out = SessionResolution::unresolved(
+            requested,
+            ResolutionStatus::Unresolved,
+            UnresolvedReason::CallerLifetimeUnverified,
+            detail,
+        );
+        out.caller = Some(observation(observed_direct));
         return out;
     }
     let mut out = resolved(
@@ -876,15 +996,14 @@ fn resolve_caller(
         MatchRule::CallerEnvironment,
         true,
         format!(
-            "Resolved from the caller's own environment ({}); matching is limited to the latest contiguous run of {tag} on this host.",
+            "Resolved from the caller's verified process lineage and environment ({}); matching is limited to this active run of {tag} on this host.",
             AttributionSource::from_tag(tag).label()
         ),
     );
-    // A caller that is not in the sampled process table is matched by tag alone.
-    if !observed {
+    if !observed_direct {
         out.confidence = out.confidence.map(Confidence::lower);
     }
-    out.caller = Some(observation(observed));
+    out.caller = Some(observation(observed_direct));
     out
 }
 
@@ -1168,14 +1287,18 @@ pub fn run_query(
             "No samples retained by the selected daemon yet.",
         ));
     };
-    let (lo, hi) = request.time.bounds(last.timestamp_ms);
-    let in_range: Vec<SystemSnapshot> = samples
-        .iter()
-        .filter(|s| (lo..=hi).contains(&s.timestamp_ms))
-        .cloned()
-        .collect();
-    let grouped = group_samples(&in_range);
-    let requested = match request.time {
+    run_query_with_retention(
+        first.host.id.as_str(),
+        (first.timestamp_ms, last.timestamp_ms),
+        samples,
+        source,
+        request,
+        caller,
+    )
+}
+
+const fn requested_range(time: TimeSelection, lo: u64, hi: u64) -> RequestedRange {
+    match time {
         TimeSelection::Retained => RequestedRange {
             from_ms: None,
             to_ms: None,
@@ -1191,11 +1314,50 @@ pub fn run_query(
             to_ms: Some(hi),
             window_secs: Some(secs),
         },
-    };
+    }
+}
+
+/// Runs a bounded query over a pre-bounded slice of samples together with the daemon's
+/// authoritative retention range `(retained_first_ms, retained_last_ms)`.
+///
+/// # Errors
+/// Returns an error when non-empty samples violate single-host or strictly increasing timestamps.
+pub fn run_query_with_retention(
+    host: &str,
+    retained: (u64, u64),
+    samples: &[SystemSnapshot],
+    source: SourceKind,
+    request: &QueryRequest,
+    caller: &CallerContext,
+) -> Result<QueryReport, AutomationError> {
+    if !samples.is_empty() {
+        validate_samples(samples)?;
+        if let Some(first) = samples.first()
+            && first.host.id.as_str() != host
+        {
+            return Err(AutomationError::new(
+                ErrorCode::InconsistentHistory,
+                "Retained samples come from different hosts",
+            ));
+        }
+    }
+    let retained_first_ms = samples
+        .first()
+        .map_or(retained.0, |s| retained.0.min(s.timestamp_ms));
+    let retained_last_ms = samples
+        .last()
+        .map_or(retained.1, |s| retained.1.max(s.timestamp_ms));
+    let (lo, hi) = request.time.bounds(retained_last_ms);
+    let in_range: Vec<SystemSnapshot> = samples
+        .iter()
+        .filter(|s| (lo..=hi).contains(&s.timestamp_ms))
+        .cloned()
+        .collect();
+    let grouped = group_samples(&in_range);
     let range = RangeReport {
-        requested,
-        retained_first_ms: first.timestamp_ms,
-        retained_last_ms: last.timestamp_ms,
+        requested: requested_range(request.time, lo, hi),
+        retained_first_ms,
+        retained_last_ms,
         first_ms: in_range.first().map(|s| s.timestamp_ms),
         last_ms: in_range.last().map(|s| s.timestamp_ms),
         sample_count: in_range.len(),
@@ -1204,7 +1366,7 @@ pub fn run_query(
     let mut report = QueryReport {
         schema: QuerySchema::V1,
         status: QueryStatus::Ok,
-        host: first.host.id.as_str().to_owned(),
+        host: host.to_owned(),
         source,
         range,
         session: None,
@@ -1218,9 +1380,9 @@ pub fn run_query(
         .map(|filter| resolve_session(filter, &grouped, caller));
     if in_range.is_empty() {
         report.status = QueryStatus::Empty;
-        report.empty_reason = Some(if hi < first.timestamp_ms {
+        report.empty_reason = Some(if hi < retained_first_ms {
             EmptyReason::RangePrecedesRetention
-        } else if lo > last.timestamp_ms {
+        } else if lo > retained_last_ms {
             EmptyReason::RangeFollowsLatest
         } else {
             EmptyReason::NoSamplesInRange
@@ -1328,20 +1490,26 @@ fn aggregate_workloads(
 // Events
 // ---------------------------------------------------------------------------------------------
 
-/// Resume position in a `baro.events.v1` stream: the newest delivered sample on one host.
+/// Resume position in a `baro.events.v1` stream: the newest delivered event on one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventCursor {
     pub host: String,
     pub sample_ms: u64,
+    /// 0-based sub-event index within `sample_ms` (`None` for legacy `v1:<sample_ms>:<host>`
+    /// cursors, which mean "after all events of `sample_ms`").
+    pub event_idx: Option<u32>,
 }
 
 impl EventCursor {
     #[must_use]
     pub fn encode(&self) -> String {
-        format!("v1:{}:{}", self.sample_ms, self.host)
+        match self.event_idx {
+            Some(idx) => format!("v1:{}.{idx}:{}", self.sample_ms, self.host),
+            None => format!("v1:{}:{}", self.sample_ms, self.host),
+        }
     }
 
-    /// Parses `v1:<sample_ms>:<host>`.
+    /// Parses `v1:<sample_ms>.<event_idx>:<host>` or legacy `v1:<sample_ms>:<host>`.
     ///
     /// # Errors
     /// Returns [`ErrorCode::InvalidCursor`] for anything else.
@@ -1349,17 +1517,22 @@ impl EventCursor {
         let invalid = || {
             AutomationError::new(
                 ErrorCode::InvalidCursor,
-                "--cursor must be a cursor printed by `baro events` (v1:<sample_ms>:<host>)",
+                "--cursor must be a cursor printed by `baro events` (v1:<sample_ms>[.<event_idx>]:<host>)",
             )
         };
         let mut parts = raw.trim().splitn(3, ':');
         if parts.next() != Some("v1") {
             return Err(invalid());
         }
-        let sample_ms = parts
-            .next()
-            .and_then(|ms| ms.parse::<u64>().ok())
-            .ok_or_else(invalid)?;
+        let ts_part = parts.next().ok_or_else(invalid)?;
+        let (sample_ms, event_idx) = if let Some((ms_raw, idx_raw)) = ts_part.split_once('.') {
+            let ms = ms_raw.parse::<u64>().map_err(|_| invalid())?;
+            let idx = idx_raw.parse::<u32>().map_err(|_| invalid())?;
+            (ms, Some(idx))
+        } else {
+            let ms = ts_part.parse::<u64>().map_err(|_| invalid())?;
+            (ms, None)
+        };
         let host = parts
             .next()
             .filter(|h| !h.is_empty() && !h.chars().any(char::is_control))
@@ -1367,6 +1540,7 @@ impl EventCursor {
         Ok(Self {
             host: host.to_owned(),
             sample_ms,
+            event_idx,
         })
     }
 
@@ -1569,28 +1743,145 @@ fn brief(group: &WorkloadGroup, processes: &[ProcessSample]) -> WorkloadBrief {
     }
 }
 
+/// Workload scope enforced by [`EventStream`] across replay and live ingestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionScope {
+    /// Include every workload, standalone ones too.
+    All,
+    /// Include workloads carrying `tag`.
+    Tag(String),
+    /// Include only one verified active run (used for `--session self`). Once the run ends or a
+    /// disjoint process tree reuses the tag, the scope closes so another run never leaks in.
+    ActiveRun {
+        tag: String,
+        first_seen_ms: u64,
+        lineage_pids: BTreeSet<u32>,
+        active_pids: BTreeSet<u32>,
+        ended: bool,
+    },
+}
+
+impl SessionScope {
+    /// Derives the stream scope from a resolved [`SessionResolution`].
+    #[must_use]
+    pub fn from_resolution(resolution: Option<&SessionResolution>, caller: &CallerContext) -> Self {
+        let Some(res) = resolution else {
+            return Self::All;
+        };
+        let Some(tag) = res.session_tag.clone() else {
+            return Self::All;
+        };
+        if res.matched_by == Some(MatchRule::CallerEnvironment)
+            && let Some(life) = &res.lifetime
+        {
+            return Self::ActiveRun {
+                tag,
+                first_seen_ms: life.first_seen_ms,
+                lineage_pids: caller_lineage_pids(caller),
+                active_pids: life.pids.iter().copied().collect(),
+                ended: false,
+            };
+        }
+        Self::Tag(tag)
+    }
+
+    fn filter_groups<'a>(
+        &mut self,
+        sample: &SystemSnapshot,
+        groups: &'a [WorkloadGroup],
+    ) -> Vec<&'a WorkloadGroup> {
+        match self {
+            Self::All => groups.iter().collect(),
+            Self::Tag(tag) => groups
+                .iter()
+                .filter(|g| g.session_tag.as_deref() == Some(tag.as_str()))
+                .collect(),
+            Self::ActiveRun {
+                tag,
+                first_seen_ms,
+                lineage_pids,
+                active_pids,
+                ended,
+            } => {
+                if sample.timestamp_ms < *first_seen_ms || *ended {
+                    return Vec::new();
+                }
+                let matching: Vec<&WorkloadGroup> = groups
+                    .iter()
+                    .filter(|g| g.session_tag.as_deref() == Some(tag.as_str()))
+                    .collect();
+                if matching.is_empty() {
+                    *ended = true;
+                    return Vec::new();
+                }
+                let current_pids: BTreeSet<u32> = matching
+                    .iter()
+                    .flat_map(|g| g.members.iter().map(|m| m.pid.get()))
+                    .collect();
+                let by_pid: HashMap<u32, u32> = sample
+                    .processes
+                    .iter()
+                    .map(|p| (p.pid.get(), p.ppid))
+                    .collect();
+                let continuous = current_pids.iter().any(|pid| {
+                    active_pids.contains(pid)
+                        || lineage_pids.contains(pid)
+                        || by_pid
+                            .get(pid)
+                            .is_some_and(|pp| active_pids.contains(pp) || lineage_pids.contains(pp))
+                });
+                if !continuous {
+                    *ended = true;
+                    return Vec::new();
+                }
+                *active_pids = current_pids;
+                matching
+            }
+        }
+    }
+}
+
+/// Initial state returned by [`EventStream::begin_replay`] for incremental streaming.
+#[derive(Debug)]
+pub struct ReplayPlan {
+    /// Immediate events to deliver before streaming `samples[next_index..]` (an optional
+    /// `cursor_expired` gap and/or remaining sub-events of the exact cursor sample).
+    pub initial_events: Vec<EventEnvelope>,
+    /// Index in `samples` of the first sample to ingest incrementally.
+    pub next_index: usize,
+}
+
 /// Stateful translator from samples and gaps into sequenced, scoped events.
 #[derive(Debug)]
 pub struct EventStream {
     host: String,
     next_seq: u64,
     last_sample_ms: Option<u64>,
+    last_event_idx: Option<u32>,
     last_health: Option<HealthState>,
     last_ids: Option<BTreeSet<String>>,
-    session_tag: Option<String>,
+    scope: SessionScope,
 }
 
 impl EventStream {
     /// Starts a stream on `host`, optionally scoped to a resolved session tag.
     #[must_use]
     pub fn new(host: impl Into<String>, session_tag: Option<String>) -> Self {
+        let scope = session_tag.map_or(SessionScope::All, SessionScope::Tag);
+        Self::with_scope(host, scope)
+    }
+
+    /// Starts a stream on `host` enforcing `scope` across replay and live ticks.
+    #[must_use]
+    pub fn with_scope(host: impl Into<String>, scope: SessionScope) -> Self {
         Self {
             host: host.into(),
             next_seq: 1,
             last_sample_ms: None,
+            last_event_idx: None,
             last_health: None,
             last_ids: None,
-            session_tag,
+            scope,
         }
     }
 
@@ -1610,6 +1901,7 @@ impl EventStream {
             EventCursor {
                 host: self.host.clone(),
                 sample_ms,
+                event_idx: self.last_event_idx,
             }
             .encode()
         })
@@ -1655,28 +1947,28 @@ impl EventStream {
         )
     }
 
-    /// Converts one sample into events. Samples at or before the last delivered one are skipped,
-    /// so reconnect backfill never repeats events.
-    pub fn ingest(&mut self, sample: &SystemSnapshot) -> Vec<EventEnvelope> {
-        if self
-            .last_sample_ms
-            .is_some_and(|last| sample.timestamp_ms <= last)
-        {
-            return Vec::new();
+    fn verify_host(&self, sample: &SystemSnapshot) -> Result<(), AutomationError> {
+        if sample.host.id.as_str() == self.host {
+            Ok(())
+        } else {
+            Err(AutomationError::new(
+                ErrorCode::HostMismatch,
+                format!(
+                    "Stream opened for host {}, but received sample from {}. Refusing to mix machines.",
+                    self.host,
+                    sample.host.id.as_str()
+                ),
+            ))
         }
-        self.last_sample_ms = Some(sample.timestamp_ms);
+    }
+
+    /// Evaluates one sample, advancing baseline state (`last_health`, `last_ids`, `scope`) and
+    /// returning the raw per-sample events in deterministic sub-index order `(0, 1, 2)`.
+    fn build_sample_events(&mut self, sample: &SystemSnapshot) -> Vec<(u32, Event)> {
         let groups = group_workloads(&sample.processes);
-        let scoped: Vec<&WorkloadGroup> = groups
-            .iter()
-            .filter(|g| {
-                self.session_tag
-                    .as_deref()
-                    .is_none_or(|tag| g.session_tag.as_deref() == Some(tag))
-            })
-            .collect();
+        let scoped = self.scope.filter_groups(sample, &groups);
         let health = evaluate(sample, Lens::General).health;
-        let ts = sample.timestamp_ms;
-        let mut out = Vec::with_capacity(3);
+        let mut raw = Vec::with_capacity(3);
         let snapshot = SnapshotData {
             health,
             cpu_total_pct: sample.cpu.total_pct.value(),
@@ -1691,18 +1983,20 @@ impl EventStream {
                 .map(|g| brief(g, &sample.processes))
                 .collect(),
         };
-        out.push(self.envelope(ts, Event::Snapshot(snapshot)));
+        raw.push((0, Event::Snapshot(snapshot)));
+        let mut next_idx = 1_u32;
         if let Some(prev) = self.last_health
             && prev != health
         {
-            out.push(self.envelope(
-                ts,
+            raw.push((
+                next_idx,
                 Event::PressureChange(PressureChangeData {
                     scope: PressureScope::Host,
                     from: prev,
                     to: health,
                 }),
             ));
+            next_idx += 1;
         }
         self.last_health = Some(health);
         let ids: BTreeSet<String> = scoped.iter().map(|g| g.id.clone()).collect();
@@ -1714,49 +2008,147 @@ impl EventStream {
                 .collect();
             let departed: Vec<String> = prev.difference(&ids).cloned().collect();
             if !appeared.is_empty() || !departed.is_empty() {
-                out.push(self.envelope(
-                    ts,
+                raw.push((
+                    next_idx,
                     Event::WorkloadChange(WorkloadChangeData { appeared, departed }),
                 ));
             }
         }
         self.last_ids = Some(ids);
-        out
+        raw
     }
 
-    /// Replays retained samples after `cursor` (or only the newest sample without a cursor),
-    /// emitting a `cursor_expired` gap when the cursor predates retention by more than
-    /// `interval_ms * 3 / 2`.
-    pub fn replay(
+    /// Seeds transition baselines (`last_health`, `last_ids`, `scope`) from `sample` without
+    /// emitting events or advancing `next_seq`.
+    fn absorb_baseline(&mut self, sample: &SystemSnapshot) {
+        let _ = self.build_sample_events(sample);
+    }
+
+    /// Converts one sample into sequenced events, validating host identity on every sample.
+    /// Samples at or before the last delivered one are skipped so reconnect backfill never
+    /// repeats events.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::HostMismatch`] if `sample.host.id` differs from the stream's host.
+    pub fn ingest(
+        &mut self,
+        sample: &SystemSnapshot,
+    ) -> Result<Vec<EventEnvelope>, AutomationError> {
+        self.verify_host(sample)?;
+        if self
+            .last_sample_ms
+            .is_some_and(|last| sample.timestamp_ms <= last)
+        {
+            return Ok(Vec::new());
+        }
+        let ts = sample.timestamp_ms;
+        let raw = self.build_sample_events(sample);
+        self.last_sample_ms = Some(ts);
+        let mut out = Vec::with_capacity(raw.len());
+        for (idx, event) in raw {
+            self.last_event_idx = Some(idx);
+            out.push(self.envelope(ts, event));
+        }
+        Ok(out)
+    }
+
+    /// Restores pre-cursor transition baselines and returns an incremental [`ReplayPlan`]
+    /// without materializing the remaining replayed samples.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::HostMismatch`] if any sample belongs to a different host.
+    pub fn begin_replay(
         &mut self,
         samples: &[SystemSnapshot],
         cursor: Option<&EventCursor>,
         interval_ms: u64,
-    ) -> Vec<EventEnvelope> {
-        let mut out = Vec::new();
+    ) -> Result<ReplayPlan, AutomationError> {
+        for sample in samples {
+            self.verify_host(sample)?;
+        }
         let Some(cursor) = cursor else {
-            if let Some(latest) = samples.last() {
-                out.extend(self.ingest(latest));
-            }
-            return out;
+            return Ok(ReplayPlan {
+                initial_events: Vec::new(),
+                next_index: samples.len().saturating_sub(1),
+            });
         };
-        self.last_sample_ms = Some(cursor.sample_ms);
+        let mut initial_events = Vec::new();
         if let Some(first) = samples.first() {
             let tolerance = interval_ms.saturating_add(interval_ms / 2).max(1);
             if first.timestamp_ms > cursor.sample_ms
                 && first.timestamp_ms - cursor.sample_ms > tolerance
             {
-                out.push(self.gap(
+                self.last_sample_ms = Some(cursor.sample_ms);
+                self.last_event_idx = cursor.event_idx;
+                initial_events.push(self.gap(
                     cursor.sample_ms,
                     first.timestamp_ms,
                     GapCause::CursorExpired,
                 ));
+                return Ok(ReplayPlan {
+                    initial_events,
+                    next_index: 0,
+                });
             }
         }
-        for sample in samples {
-            out.extend(self.ingest(sample));
+        let pos = samples.partition_point(|s| s.timestamp_ms <= cursor.sample_ms);
+        if pos > 0
+            && let Some(anchor) = samples.get(pos - 1)
+        {
+            if anchor.timestamp_ms == cursor.sample_ms
+                && let Some(resume_idx) = cursor.event_idx
+            {
+                if pos >= 2
+                    && let Some(prev) = samples.get(pos - 2)
+                {
+                    self.absorb_baseline(prev);
+                }
+                let raw = self.build_sample_events(anchor);
+                self.last_sample_ms = Some(anchor.timestamp_ms);
+                let mut highest_idx = resume_idx;
+                for (idx, event) in raw {
+                    if idx > resume_idx {
+                        self.last_event_idx = Some(idx);
+                        highest_idx = idx;
+                        initial_events.push(self.envelope(anchor.timestamp_ms, event));
+                    }
+                }
+                self.last_event_idx = Some(highest_idx);
+            } else {
+                self.absorb_baseline(anchor);
+                self.last_sample_ms = Some(cursor.sample_ms);
+                self.last_event_idx = cursor.event_idx;
+            }
+        } else {
+            self.last_sample_ms = Some(cursor.sample_ms);
+            self.last_event_idx = cursor.event_idx;
         }
-        out
+        Ok(ReplayPlan {
+            initial_events,
+            next_index: pos,
+        })
+    }
+
+    /// Replays retained samples after `cursor` (or only the newest sample without a cursor),
+    /// restoring pre-cursor transition baselines so pressure and workload transitions are never
+    /// dropped on resume.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::HostMismatch`] if any sample belongs to a different host.
+    pub fn replay(
+        &mut self,
+        samples: &[SystemSnapshot],
+        cursor: Option<&EventCursor>,
+        interval_ms: u64,
+    ) -> Result<Vec<EventEnvelope>, AutomationError> {
+        let plan = self.begin_replay(samples, cursor, interval_ms)?;
+        let mut out = plan.initial_events;
+        if let Some(tail) = samples.get(plan.next_index..) {
+            for sample in tail {
+                out.extend(self.ingest(sample)?);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1800,6 +2192,11 @@ impl EventQueue {
     #[must_use]
     pub fn len(&self) -> usize {
         self.buf.len()
+    }
+
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.buf.len() >= self.capacity.get()
     }
 
     #[must_use]
@@ -1967,7 +2364,7 @@ pub fn capabilities() -> Capabilities {
         session_filters: vec![
             NamedRule { name: "default", rule: "Without --session every workload is included, standalone ones too; no session, terminal, agent or task metadata is required." },
             NamedRule { name: "tag", rule: "--session <tag> matches a session tag exactly, or a single tag by its value after the baro:/tmux:/zellij:/rex: prefix." },
-            NamedRule { name: "self", rule: "--session self resolves the caller's environment on the local host and is limited to the latest contiguous run of that tag." },
+            NamedRule { name: "self", rule: "--session self resolves the caller's verified process lineage and environment on the local host and stays bound to that active run." },
             NamedRule { name: "never_broaden", rule: "An unresolved or ambiguous filter returns status=unresolved|ambiguous with a reason and exit code 3; it never widens to all workloads." },
         ],
         event_kinds: Event::KINDS
@@ -2038,9 +2435,14 @@ fn schema_list() -> Vec<SchemaInfo> {
 fn unit_list() -> Vec<UnitInfo> {
     vec![
         UnitInfo {
-            field: "*_ms, timestamp_ms",
+            field: "timestamp_ms, from_ms, to_ms, retained_first_ms, retained_last_ms, first_ms, last_ms, first_seen_ms, last_seen_ms, last_sample_ms",
             unit: "unix_ms",
-            meaning: "Unix time in milliseconds on the collecting host.",
+            meaning: "Unix epoch timestamp in milliseconds on the collecting host (reader clock for hello and heartbeat).",
+        },
+        UnitInfo {
+            field: "duration_ms, heartbeat_ms, timeout_ms",
+            unit: "milliseconds",
+            meaning: "Elapsed duration or interval in milliseconds (not a Unix epoch timestamp).",
         },
         UnitInfo {
             field: "window_secs, max_window_secs",
@@ -2058,9 +2460,14 @@ fn unit_list() -> Vec<UnitInfo> {
             meaning: "100 = one logical core; sums across processes and can exceed 100.",
         },
         UnitInfo {
-            field: "memory_used_pct, memory_pressure_pct",
-            unit: "percent",
-            meaning: "0-100 of physical memory.",
+            field: "memory_used_pct",
+            unit: "percent_of_physical_memory",
+            meaning: "0-100 share of physical RAM currently in use.",
+        },
+        UnitInfo {
+            field: "memory_pressure_pct",
+            unit: "pressure_score_0_100",
+            meaning: "0-100 collector-derived memory pressure score (not physical RAM occupancy).",
         },
         UnitInfo {
             field: "rss_bytes, peak_rss_bytes",
@@ -2086,13 +2493,23 @@ mod tests {
 
     #[test]
     fn cursor_roundtrips_hosts_with_colons() {
-        let cursor = EventCursor {
+        let legacy = EventCursor {
             host: String::from("lab:west"),
             sample_ms: 42,
+            event_idx: None,
         };
-        assert_eq!(EventCursor::parse(&cursor.encode()), Ok(cursor));
+        assert_eq!(EventCursor::parse(&legacy.encode()), Ok(legacy));
+        let indexed = EventCursor {
+            host: String::from("lab:west"),
+            sample_ms: 42,
+            event_idx: Some(1),
+        };
+        assert_eq!(indexed.encode(), "v1:42.1:lab:west");
+        assert_eq!(EventCursor::parse(&indexed.encode()), Ok(indexed));
         assert!(EventCursor::parse("v2:1:x").is_err());
         assert!(EventCursor::parse("v1:abc:x").is_err());
+        assert!(EventCursor::parse("v1:1.:x").is_err());
+        assert!(EventCursor::parse("v1:1.abc:x").is_err());
         assert!(EventCursor::parse("v1:1:").is_err());
     }
 }

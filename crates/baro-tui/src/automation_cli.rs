@@ -105,6 +105,97 @@ fn fail(
     exit_error(err.exit_code(), err.message.clone())
 }
 
+/// If `raw_args` targets an automation subcommand in JSON/NDJSON mode (`events` always, or
+/// `capabilities`/`query` with `--json`), returns that subcommand name so Clap syntax errors
+/// still emit `baro.error.v1` JSON on stdout with exit code `2`.
+pub(super) fn detect_json_automation_command(
+    raw_args: &[std::ffi::OsString],
+) -> Option<&'static str> {
+    let mut subcommand: Option<&'static str> = None;
+    let mut saw_json = false;
+    let mut expect_value = false;
+    for arg in raw_args.iter().skip(1) {
+        let Some(text) = arg.to_str() else {
+            expect_value = false;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
+        if text == "--json" {
+            saw_json = true;
+            continue;
+        }
+        if subcommand.is_none() {
+            if matches!(
+                text,
+                "-S" | "--host"
+                    | "--peer"
+                    | "--demo-scenario"
+                    | "--debug-state-out"
+                    | "--theme"
+                    | "--theme-file"
+                    | "--tick-ms"
+                    | "--markers-file"
+                    | "--open-report"
+            ) {
+                expect_value = true;
+                continue;
+            }
+            if text.starts_with('-') {
+                continue;
+            }
+            subcommand = match text {
+                "capabilities" => Some("capabilities"),
+                "query" => Some("query"),
+                "events" => Some("events"),
+                _ => return None,
+            };
+        } else if matches!(
+            text,
+            "--host"
+                | "--demo-scenario"
+                | "--session"
+                | "--from"
+                | "--to"
+                | "--window"
+                | "--cursor"
+                | "--max-events"
+                | "--max-buffer"
+                | "--timeout-ms"
+        ) {
+            expect_value = true;
+        }
+    }
+    match subcommand {
+        Some("events") => Some("events"),
+        Some(cmd) if saw_json => Some(cmd),
+        _ => None,
+    }
+}
+
+/// Emits a `baro.error.v1` JSON document for a Clap syntax error and returns an exit-2 error.
+pub(super) fn emit_parse_error_json(
+    command: &str,
+    err: &clap::Error,
+) -> Box<dyn std::error::Error> {
+    let rendered = err.to_string();
+    let first_line = rendered
+        .lines()
+        .next()
+        .map_or("invalid arguments", str::trim);
+    let message = first_line
+        .strip_prefix("error:")
+        .map_or(first_line, str::trim);
+    let auto_err = AutomationError::new(ErrorCode::InvalidArguments, message);
+    let mut out = io::stdout().lock();
+    fail(&mut out, command, true, &auto_err)
+}
+
 fn resolve_target(source: &SourceArgs) -> Result<TelemetryTarget, AutomationError> {
     if source.demo && source.host.is_some() {
         return Err(AutomationError::new(

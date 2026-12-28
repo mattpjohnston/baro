@@ -107,10 +107,10 @@ fn inspect_member_labels(
 }
 
 #[test]
-fn standalone_workload_inspector_reads_standalone_instead_of_process_tree() -> TestResult {
+fn standalone_workload_inspector_reads_honest_attribution_instead_of_process_tree() -> TestResult {
     let (view, mut vcx) = mount_ml_demo()?;
     let labels = inspect_member_labels(&view, &mut vcx, "train_eval.py")?;
-    let expected = "Session · Standalone · no session";
+    let expected = "Session · No session tag · env unverified";
     assert!(
         labels
             .iter()

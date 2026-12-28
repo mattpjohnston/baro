@@ -726,9 +726,16 @@ fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::
 
 fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
     let raw_args = normalize_positional_handoff_args(std::env::args_os().collect());
-    let matches = match Cli::command().try_get_matches_from(raw_args) {
+    let matches = match Cli::command().try_get_matches_from(&raw_args) {
         Ok(matches) => matches,
         Err(err) => {
+            if !matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) && let Some(command) = automation_cli::detect_json_automation_command(&raw_args)
+            {
+                return Err(automation_cli::emit_parse_error_json(command, &err));
+            }
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
                 let rendered = err.to_string();
                 if rendered.contains("--open-report") && rendered.contains("--once") {
