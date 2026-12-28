@@ -1,12 +1,15 @@
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 
-use baro_core::comparison::{compare, partial_processes, peak_pair};
+use baro_core::comparison::{BaselinePeriod, compare, partial_processes, peak_pair};
 use baro_core::history::HistoryStore;
 use baro_core::hosts::Endpoint;
 use baro_core::lens::evaluate;
 use baro_core::types::{Lens, SystemSnapshot};
-use barod::client::fetch_backfill_snapshots;
+use barod::client::{
+    HistoryFetchError, HistorySummaryResult, fetch_backfill_window, fetch_history_exact_pair,
+    fetch_history_peak_pair, fetch_history_summary,
+};
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{CliScenario, demo_history};
@@ -46,30 +49,53 @@ struct HistorySource {
     demo_scenario: Option<CliScenario>,
 }
 
-fn load_frames(source: &HistorySource) -> Result<Vec<SystemSnapshot>, Box<dyn std::error::Error>> {
-    if source.demo {
-        return Ok(demo_history(source.demo_scenario.unwrap_or_default()).1);
-    }
+struct LiveTarget {
+    safe_label: Option<String>,
+    endpoints: Vec<Endpoint>,
+    is_local: bool,
+}
+
+fn resolve_live_target(source: &HistorySource) -> Result<LiveTarget, Box<dyn std::error::Error>> {
     if let Some(target) = &source.host {
         let (safe_label, endpoints) = crate::resolve_cli_host_endpoints(target, "--host")?;
-        return fetch_backfill_snapshots(&endpoints, None).map_err(|_| {
-            match safe_label.as_deref() {
-                Some(label) => format!(
-                    "Cannot read history for host {label}. Check connectivity and daemon version with 'baro hosts check'."
-                ),
-                None => String::from(
-                    "Cannot read history from requested endpoint. Check connectivity and daemon version with 'baro hosts check'.",
-                ),
-            }
-            .into()
+        return Ok(LiveTarget {
+            safe_label,
+            endpoints,
+            is_local: false,
         });
     }
     #[cfg(unix)]
     let endpoint = Endpoint::Unix(barod::server::default_socket_path());
     #[cfg(not(unix))]
     let endpoint = Endpoint::parse(&format!("tcp://{}", barod::server::default_tcp_addr()))?;
-    fetch_backfill_snapshots(&[endpoint], None)
-        .map_err(|e| format!("Cannot read local history. Check 'baro server status'. {e}").into())
+    Ok(LiveTarget {
+        safe_label: None,
+        endpoints: vec![endpoint],
+        is_local: true,
+    })
+}
+
+fn format_transport_error(target: &LiveTarget, err: &baro_core::collector::CollectError) -> String {
+    if target.is_local {
+        return format!("Cannot read local history. Check 'baro server status'. {err}");
+    }
+    match target.safe_label.as_deref() {
+        Some(label) => format!(
+            "Cannot read history for host {label}. Check connectivity and daemon version with 'baro hosts check'."
+        ),
+        None => String::from(
+            "Cannot read history from requested endpoint. Check connectivity and daemon version with 'baro hosts check'.",
+        ),
+    }
+}
+
+fn format_fetch_error(target: &LiveTarget, err: HistoryFetchError) -> Box<dyn std::error::Error> {
+    match err {
+        HistoryFetchError::Transport(ref collect_err) => {
+            format_transport_error(target, collect_err).into()
+        }
+        other => other.to_string().into(),
+    }
 }
 
 pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -82,7 +108,48 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
             )
             .exit();
     }
-    let frames = load_frames(&args.source)?;
+
+    let mut out = io::stdout().lock();
+    if !args.source.demo {
+        let target = resolve_live_target(&args.source)?;
+        if let Some((from, to)) = exact {
+            let pair = fetch_history_exact_pair(&target.endpoints, from, to)
+                .map_err(|err| format_fetch_error(&target, err))?;
+            return emit_comparison(&mut out, &pair.before, &pair.after, None, args);
+        }
+        if args.peak {
+            let pair = fetch_history_peak_pair(&target.endpoints)
+                .map_err(|err| format_fetch_error(&target, err))?;
+            return emit_comparison(
+                &mut out,
+                &pair.before,
+                &pair.after,
+                pair.baseline_period,
+                args,
+            );
+        }
+        if !args.explain_auto {
+            let summary = fetch_history_summary(&target.endpoints, None, None)
+                .map_err(|err| format_fetch_error(&target, err))?;
+            emit_summary_list(&mut out, &summary, args)?;
+            return Ok(());
+        }
+        let frames = fetch_backfill_window(&target.endpoints, None, None, None)
+            .map(|batch| batch.frames)
+            .map_err(|err| format_transport_error(&target, &err))?;
+        return run_on_frames(&mut out, frames, exact, args);
+    }
+
+    let frames = demo_history(args.source.demo_scenario.unwrap_or_default()).1;
+    run_on_frames(&mut out, frames, exact, args)
+}
+
+fn run_on_frames(
+    out: &mut impl Write,
+    frames: Vec<SystemSnapshot>,
+    exact: Option<(u64, u64)>,
+    args: &HistoryArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
     let capacity =
         NonZeroUsize::new(frames.len()).ok_or("No samples retained by the selected daemon")?;
     let mut history = HistoryStore::new(capacity);
@@ -100,7 +167,6 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
     }
     let first = history.get(0).ok_or("No retained history")?;
     let last = history.latest().ok_or("No retained history")?;
-    let mut out = io::stdout().lock();
     let (before, after, period) = if let Some((from, to)) = exact {
         let sample = |ms| {
             let reason = if ms < first.timestamp_ms {
@@ -131,14 +197,24 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
             Some(before.period),
         )
     } else {
-        return Ok(list(&mut out, &history, first, last, args)?);
+        return Ok(list(out, &history, first, last, args)?);
     };
 
+    emit_comparison(out, before, after, period, args)
+}
+
+fn emit_comparison(
+    out: &mut impl Write,
+    before: &SystemSnapshot,
+    after: &SystemSnapshot,
+    period: Option<BaselinePeriod>,
+    args: &HistoryArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
     let comparison = compare(before, after)
         .ok_or("Expected increasing timestamps on one host")?
         .with_baseline_period(period);
     if args.json {
-        write_json(&mut out, &comparison, args.source.demo)?;
+        write_json(out, &comparison, args.source.demo)?;
     } else {
         if args.source.demo {
             writeln!(out, "Sample data")?;
@@ -175,6 +251,55 @@ fn write_json(out: &mut impl Write, data: &impl serde::Serialize, demo: bool) ->
         },
     )?;
     writeln!(out)
+}
+
+fn emit_summary_list(
+    out: &mut impl Write,
+    summary: &HistorySummaryResult,
+    args: &HistoryArgs,
+) -> io::Result<()> {
+    if args.json {
+        let samples: Vec<_> = summary
+            .samples
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "timestamp_ms": row.timestamp_ms,
+                    "health": row.health,
+                    "partial": row.partial,
+                })
+            })
+            .collect();
+        let listing = serde_json::json!({
+            "host": summary.host_id,
+            "first_ms": summary.first_ms,
+            "last_ms": summary.last_ms,
+            "sample_count": summary.sample_count,
+            "samples": samples
+        });
+        write_json(out, &listing, args.source.demo)
+    } else {
+        writeln!(
+            out,
+            "Host {}  {} samples",
+            summary.host_id.as_str(),
+            summary.sample_count
+        )?;
+        writeln!(
+            out,
+            "Retained {} to {} ms",
+            summary.first_ms, summary.last_ms
+        )?;
+        for row in &summary.samples {
+            let warning = if row.partial {
+                "  Partial process data"
+            } else {
+                ""
+            };
+            writeln!(out, "{}  {}{warning}", row.timestamp_ms, row.health.label())?;
+        }
+        Ok(())
+    }
 }
 
 fn list(

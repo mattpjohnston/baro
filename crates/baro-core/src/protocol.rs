@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::comparison::BaselinePeriod;
 use crate::pairing::AccessScope;
 use crate::settings::DaemonSettings;
 use crate::types::{
-    Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, NetworkMetrics,
-    NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
+    Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HealthState, HostId, HostInfo, MemoryMetrics,
+    NetworkMetrics, NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
 };
 
 /// Wire protocol version exchanged between `barod` servers and clients.
@@ -23,6 +24,9 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Target serialized size ceiling per chunked `Backfill` batch (512 KiB, well under `MAX_FRAME_BYTES`).
 pub const MAX_BACKFILL_BATCH_BYTES: usize = 512 * 1024;
+
+/// Maximum sample rows emitted per [`HistoryReply::SummaryChunk`] frame (~32 KiB wire payload).
+pub const MAX_HISTORY_SUMMARY_CHUNK_SAMPLES: usize = 4_096;
 
 const DEFAULT_MID_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -111,6 +115,194 @@ pub struct SnapshotDelta {
 pub enum StreamFrame {
     Full(Box<SystemSnapshot>),
     Delta(Box<SnapshotDelta>),
+    /// Full snapshot preserving daemon-side omitted process count (appended for v3 compatibility).
+    CompactedFull {
+        snapshot: Box<SystemSnapshot>,
+        compacted_omitted_procs: u32,
+    },
+    /// Delta snapshot preserving daemon-side omitted process count (appended for v3 compatibility).
+    CompactedDelta {
+        delta: Box<SnapshotDelta>,
+        compacted_omitted_procs: u32,
+    },
+}
+
+/// Bounded/streaming history query issued via [`ClientRequest::RequestHistory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryQuery {
+    /// Lightweight daemon session and ring-retention metadata without transferring snapshots.
+    SessionInfo,
+    /// Lightweight chronological sample listing (`timestamp_ms`, default health, `partial`).
+    Summary {
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    },
+    /// Server-side peak incident and preceding unconstrained baseline pair (`baro history --peak`).
+    PeakPair,
+    /// Exact two-sample lookup (`baro history --from <MS> --to <MS>`).
+    ExactPair { from_ms: u64, to_ms: u64 },
+    /// Time-windowed, optionally capped snapshot backfill (`[from_ms, to_ms]` inclusive),
+    /// streamed via `Hello` + `SessionMeta` + chunked `Backfill` batches.
+    Window {
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+        max_frames: Option<usize>,
+    },
+}
+
+/// Lightweight per-sample summary row returned by [`HistoryQuery::Summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySampleSummary {
+    pub timestamp_ms: u64,
+    pub health: HealthState,
+    pub partial: bool,
+}
+
+/// Wire representation of [`BaselinePeriod`] for [`HistoryReply::Pair`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireBaselinePeriod {
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub sample_count: usize,
+    pub short_history: bool,
+}
+
+impl From<BaselinePeriod> for WireBaselinePeriod {
+    fn from(value: BaselinePeriod) -> Self {
+        Self {
+            first_ms: value.first_ms,
+            last_ms: value.last_ms,
+            sample_count: value.sample_count,
+            short_history: value.short_history,
+        }
+    }
+}
+
+impl From<WireBaselinePeriod> for BaselinePeriod {
+    fn from(value: WireBaselinePeriod) -> Self {
+        Self {
+            first_ms: value.first_ms,
+            last_ms: value.last_ms,
+            sample_count: value.sample_count,
+            short_history: value.short_history,
+        }
+    }
+}
+
+/// Full snapshot paired with its daemon-side `compacted_omitted_procs` count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactedSnapshot {
+    pub snapshot: Box<SystemSnapshot>,
+    pub compacted_omitted_procs: u32,
+}
+
+impl CompactedSnapshot {
+    /// Captures a snapshot and its `compacted_omitted_procs` count for wire transport.
+    #[must_use]
+    pub fn from_snapshot(snapshot: SystemSnapshot) -> Self {
+        let compacted_omitted_procs = snapshot.compacted_omitted_procs;
+        Self {
+            snapshot: Box::new(snapshot),
+            compacted_omitted_procs,
+        }
+    }
+
+    /// Restores the [`SystemSnapshot`] with its `compacted_omitted_procs` count intact.
+    #[must_use]
+    pub fn into_snapshot(self) -> SystemSnapshot {
+        let mut snap = *self.snapshot;
+        snap.compacted_omitted_procs = self.compacted_omitted_procs;
+        snap
+    }
+}
+
+/// Explicit continuity classification reported by `barod` on reconnect/windowed backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackfillContinuity {
+    /// Requested history range is retained continuously with zero missing samples.
+    Contiguous,
+    /// Requested `since_ts_ms` predates samples already evicted by daemon ring overflow.
+    RingOverflow {
+        requested_since_ms: u64,
+        daemon_oldest_ms: Option<u64>,
+        last_evicted_ms: u64,
+    },
+    /// Responding daemon has a new monotonic `instance_id` after restart (prior history discarded).
+    DaemonRestarted {
+        previous_instance_id: u64,
+        current_instance_id: u64,
+    },
+    /// Client `since_ts_ms` is ahead of the daemon's latest frame (clock step-back or reset).
+    TimestampDiscontinuity {
+        requested_since_ms: u64,
+        daemon_oldest_ms: Option<u64>,
+        daemon_latest_ms: Option<u64>,
+    },
+}
+
+/// Daemon session identity, persistence mode, and backfill continuity metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSessionMeta {
+    pub host_id: HostId,
+    pub instance_id: u64,
+    pub persistent_daemon: bool,
+    pub oldest_ts_ms: Option<u64>,
+    pub latest_ts_ms: Option<u64>,
+    pub last_evicted_ts_ms: Option<u64>,
+    pub backfill_continuity: BackfillContinuity,
+}
+
+/// Lightweight daemon probe metadata returned by [`HistoryQuery::SessionInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSessionInfo {
+    pub host_id: HostId,
+    pub instance_id: u64,
+    pub persistent_daemon: bool,
+    pub tick_ms: u64,
+    pub history_len: usize,
+    pub history_capacity: usize,
+    pub oldest_ts_ms: Option<u64>,
+    pub latest_ts_ms: Option<u64>,
+    pub last_evicted_ts_ms: Option<u64>,
+}
+
+/// Domain-level rejection returned by [`HistoryReply::Rejected`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryQueryRejection {
+    Empty,
+    MixedHosts,
+    NoPressureSpike,
+    NoBaselineBeforePeak,
+    SampleNotFound {
+        host_id: HostId,
+        first_ms: u64,
+        last_ms: u64,
+        missing_ms: u64,
+    },
+    InvalidRange {
+        from_ms: u64,
+        to_ms: u64,
+    },
+}
+
+/// Structured reply to [`ClientRequest::RequestHistory`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HistoryReply {
+    SessionInfo(DaemonSessionInfo),
+    SummaryChunk {
+        host_id: HostId,
+        first_ms: u64,
+        last_ms: u64,
+        total_count: usize,
+        samples: Vec<HistorySampleSummary>,
+        done: bool,
+    },
+    Pair {
+        before: CompactedSnapshot,
+        after: CompactedSnapshot,
+        baseline_period: Option<WireBaselinePeriod>,
+    },
+    Rejected(HistoryQueryRejection),
 }
 
 /// Client-to-server RPC request message.
@@ -144,6 +336,18 @@ pub enum ClientRequest {
     /// Fetches only the single latest buffered snapshot (appended to preserve v3 discriminants).
     RequestLatest {
         protocol_version: u32,
+    },
+    /// Bounded/streaming history query RPC (appended to preserve v3 discriminants).
+    RequestHistory {
+        protocol_version: u32,
+        query: HistoryQuery,
+    },
+    /// Subscribes to live ticks with explicit daemon session identity and continuity metadata
+    /// (appended to preserve v3 discriminants).
+    SubscribeSession {
+        protocol_version: u32,
+        since_ts_ms: Option<u64>,
+        expected_instance_id: Option<u64>,
     },
 }
 
@@ -226,6 +430,12 @@ pub enum ServerMessage {
     },
     /// Reply to [`ClientRequest::RemoteConfig`] (appended to preserve v3 discriminants).
     RemoteConfig(RemoteConfigReply),
+    /// Reply to [`ClientRequest::RequestHistory`] (appended to preserve v3 discriminants).
+    History(HistoryReply),
+    /// Session identity, persistence mode, and backfill continuity sent after `Hello` for
+    /// [`ClientRequest::SubscribeSession`] and windowed [`ClientRequest::RequestHistory`]
+    /// (appended to preserve v3 discriminants).
+    SessionMeta(DaemonSessionMeta),
 }
 
 /// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.
@@ -233,16 +443,30 @@ pub enum ServerMessage {
 pub struct DeltaEncoder {
     last_host_identity: Option<(HostId, String, String, u32)>,
     procs: HashMap<u32, ProcessSample>,
+    emit_compacted_metadata: bool,
 }
 
 impl DeltaEncoder {
-    /// Creates an encoder with no baseline frame yet.
+    /// Creates an encoder restricted to legacy v3 [`StreamFrame::Full`] and [`StreamFrame::Delta`]
+    /// tags (0 and 1) so pre-compaction v3 clients can always decode every frame.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Encodes a snapshot as either an initial [`StreamFrame::Full`] or a [`StreamFrame::Delta`].
+    /// Creates an encoder for capability-negotiated streams (`SubscribeSession`,
+    /// `HistoryQuery::Window`) that also emits [`StreamFrame::CompactedFull`] and
+    /// [`StreamFrame::CompactedDelta`] when aged frames omit compacted processes.
+    #[must_use]
+    pub fn with_compacted_metadata() -> Self {
+        Self {
+            emit_compacted_metadata: true,
+            ..Self::default()
+        }
+    }
+
+    /// Encodes a snapshot as a [`StreamFrame`], emitting compacted metadata variants only when
+    /// negotiated via [`Self::with_compacted_metadata`].
     pub fn encode(&mut self, snap: &SystemSnapshot) -> StreamFrame {
         let same_host = self
             .last_host_identity
@@ -256,7 +480,14 @@ impl DeltaEncoder {
 
         if !same_host {
             self.reset_from_snapshot(snap);
-            return StreamFrame::Full(Box::new(snap.clone()));
+            return if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
+                StreamFrame::CompactedFull {
+                    snapshot: Box::new(snap.clone()),
+                    compacted_omitted_procs: snap.compacted_omitted_procs,
+                }
+            } else {
+                StreamFrame::Full(Box::new(snap.clone()))
+            };
         }
 
         let mut seen = HashSet::with_capacity(snap.processes.len());
@@ -293,7 +524,7 @@ impl DeltaEncoder {
             let _ = self.procs.remove(pid);
         }
 
-        StreamFrame::Delta(Box::new(SnapshotDelta {
+        let delta = Box::new(SnapshotDelta {
             timestamp_ms: snap.timestamp_ms,
             uptime_secs: snap.host.uptime_secs,
             cpu: snap.cpu.clone(),
@@ -306,7 +537,15 @@ impl DeltaEncoder {
             meta_upserts,
             removed_pids,
             metric_updates,
-        }))
+        });
+        if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
+            StreamFrame::CompactedDelta {
+                delta,
+                compacted_omitted_procs: snap.compacted_omitted_procs,
+            }
+        } else {
+            StreamFrame::Delta(delta)
+        }
     }
 
     fn reset_from_snapshot(&mut self, snap: &SystemSnapshot) {
@@ -346,79 +585,100 @@ impl DeltaDecoder {
     /// Returns [`ProtocolError::DeltaWithoutBaseline`] or [`ProtocolError::UnknownDeltaPid`] if deltas arrive out of order.
     pub fn decode(&mut self, frame: StreamFrame) -> Result<SystemSnapshot, ProtocolError> {
         match frame {
-            StreamFrame::Full(snap) => {
-                self.host = Some(snap.host.clone());
-                self.procs.clear();
-                self.procs.reserve(snap.processes.len());
-                for proc_sample in &snap.processes {
-                    let _ = self
-                        .procs
-                        .insert(proc_sample.pid.get(), proc_sample.clone());
-                }
-                Ok(*snap)
-            }
-            StreamFrame::Delta(delta) => {
-                let Some(mut host) = self.host.clone() else {
-                    return Err(ProtocolError::DeltaWithoutBaseline);
-                };
-                host.uptime_secs = delta.uptime_secs;
-                self.host = Some(host.clone());
-
-                for pid in delta.removed_pids {
-                    let _ = self.procs.remove(&pid);
-                }
-
-                for meta in delta.meta_upserts {
-                    let entry = self
-                        .procs
-                        .entry(meta.pid.get())
-                        .or_insert_with(|| ProcessSample {
-                            pid: meta.pid,
-                            ppid: meta.ppid,
-                            name: Arc::clone(&meta.name),
-                            cmdline: Arc::clone(&meta.cmdline),
-                            cwd: meta.cwd.clone(),
-                            session_tag: meta.session_tag.clone(),
-                            cpu_pct: NonNegF32::ZERO,
-                            rss: Bytes(0),
-                            vram: Bytes(0),
-                            io_bytes_per_sec: 0,
-                        });
-                    entry.ppid = meta.ppid;
-                    entry.name = meta.name;
-                    entry.cmdline = meta.cmdline;
-                    entry.cwd = meta.cwd;
-                    entry.session_tag = meta.session_tag;
-                }
-
-                for upd in delta.metric_updates {
-                    let Some(entry) = self.procs.get_mut(&upd.pid.get()) else {
-                        return Err(ProtocolError::UnknownDeltaPid(upd.pid.get()));
-                    };
-                    entry.cpu_pct = upd.cpu_pct;
-                    entry.rss = upd.rss;
-                    entry.vram = upd.vram;
-                    entry.io_bytes_per_sec = upd.io_bytes_per_sec;
-                }
-
-                let mut processes: Vec<ProcessSample> = self.procs.values().cloned().collect();
-                processes.sort_by_key(|p| p.pid.get());
-
-                Ok(SystemSnapshot {
-                    timestamp_ms: delta.timestamp_ms,
-                    host,
-                    cpu: delta.cpu,
-                    memory: delta.memory,
-                    gpus: delta.gpus,
-                    storage: delta.storage,
-                    network: delta.network,
-                    frame: delta.frame,
-                    processes,
-                    collector_duration_us: delta.collector_duration_us,
-                    compacted_omitted_procs: 0,
-                })
-            }
+            StreamFrame::Full(snap) => Ok(self.apply_full(*snap, 0)),
+            StreamFrame::CompactedFull {
+                snapshot,
+                compacted_omitted_procs,
+            } => Ok(self.apply_full(*snapshot, compacted_omitted_procs)),
+            StreamFrame::Delta(delta) => self.apply_delta(*delta, 0),
+            StreamFrame::CompactedDelta {
+                delta,
+                compacted_omitted_procs,
+            } => self.apply_delta(*delta, compacted_omitted_procs),
         }
+    }
+
+    fn apply_full(
+        &mut self,
+        mut snap: SystemSnapshot,
+        compacted_omitted_procs: u32,
+    ) -> SystemSnapshot {
+        snap.compacted_omitted_procs = compacted_omitted_procs;
+        self.host = Some(snap.host.clone());
+        self.procs.clear();
+        self.procs.reserve(snap.processes.len());
+        for proc_sample in &snap.processes {
+            let _ = self
+                .procs
+                .insert(proc_sample.pid.get(), proc_sample.clone());
+        }
+        snap
+    }
+
+    fn apply_delta(
+        &mut self,
+        delta: SnapshotDelta,
+        compacted_omitted_procs: u32,
+    ) -> Result<SystemSnapshot, ProtocolError> {
+        let Some(mut host) = self.host.clone() else {
+            return Err(ProtocolError::DeltaWithoutBaseline);
+        };
+        host.uptime_secs = delta.uptime_secs;
+        self.host = Some(host.clone());
+
+        for pid in delta.removed_pids {
+            let _ = self.procs.remove(&pid);
+        }
+
+        for meta in delta.meta_upserts {
+            let entry = self
+                .procs
+                .entry(meta.pid.get())
+                .or_insert_with(|| ProcessSample {
+                    pid: meta.pid,
+                    ppid: meta.ppid,
+                    name: Arc::clone(&meta.name),
+                    cmdline: Arc::clone(&meta.cmdline),
+                    cwd: meta.cwd.clone(),
+                    session_tag: meta.session_tag.clone(),
+                    cpu_pct: NonNegF32::ZERO,
+                    rss: Bytes(0),
+                    vram: Bytes(0),
+                    io_bytes_per_sec: 0,
+                });
+            entry.ppid = meta.ppid;
+            entry.name = meta.name;
+            entry.cmdline = meta.cmdline;
+            entry.cwd = meta.cwd;
+            entry.session_tag = meta.session_tag;
+        }
+
+        for upd in delta.metric_updates {
+            let Some(entry) = self.procs.get_mut(&upd.pid.get()) else {
+                return Err(ProtocolError::UnknownDeltaPid(upd.pid.get()));
+            };
+            entry.cpu_pct = upd.cpu_pct;
+            entry.rss = upd.rss;
+            entry.vram = upd.vram;
+            entry.io_bytes_per_sec = upd.io_bytes_per_sec;
+        }
+
+        let mut processes: Vec<ProcessSample> = self.procs.values().cloned().collect();
+        processes.sort_by_key(|p| p.pid.get());
+
+        Ok(SystemSnapshot {
+            timestamp_ms: delta.timestamp_ms,
+            host,
+            cpu: delta.cpu,
+            memory: delta.memory,
+            gpus: delta.gpus,
+            storage: delta.storage,
+            network: delta.network,
+            frame: delta.frame,
+            processes,
+            collector_duration_us: delta.collector_duration_us,
+            compacted_omitted_procs,
+        })
     }
 }
 

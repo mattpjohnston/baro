@@ -172,7 +172,7 @@ fn build_daemon_server(cli: &Cli) -> Result<DaemonServer, Box<dyn std::error::Er
         cli.tick_ms.unwrap_or(saved.tick_ms()),
         cli.history_frames.unwrap_or(saved.history_frames()),
     )?;
-    let mut config = DaemonConfig {
+    let config = DaemonConfig {
         tick_ms: effective.tick_ms(),
         history_capacity: effective.capacity(),
         remote_config: (!cli.stdio && !cli.demo).then(|| barod::server::RemoteConfigRuntime {
@@ -184,9 +184,12 @@ fn build_daemon_server(cli: &Cli) -> Result<DaemonServer, Box<dyn std::error::Er
         ..DaemonConfig::default()
     };
     if cli.demo {
-        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
-        config.preseed = sim.preseed_history(effective.history_frames().min(120));
-        Ok(DaemonServer::spawn(sim, config)?)
+        let sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
+        Ok(DaemonServer::spawn_seeded(
+            sim,
+            config,
+            effective.history_frames().min(120),
+        )?)
     } else {
         Ok(DaemonServer::spawn(NativeCollector::new(), config)?)
     }

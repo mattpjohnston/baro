@@ -805,7 +805,9 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
             if matches!(
                 read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
-                Ok(Some(ClientRequest::Subscribe { .. }))
+                Ok(Some(
+                    ClientRequest::Subscribe { .. } | ClientRequest::SubscribeSession { .. }
+                ))
             ) {
                 let delay_start = Instant::now();
                 while !stop_thread.load(AtomicOrdering::Acquire)
@@ -900,7 +902,9 @@ fn multi_host_manager_rejects_slow_trickle_hello_past_handshake_deadline() {
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
             if matches!(
                 read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
-                Ok(Some(ClientRequest::Subscribe { .. }))
+                Ok(Some(
+                    ClientRequest::Subscribe { .. } | ClientRequest::SubscribeSession { .. }
+                ))
             ) {
                 let mut wire = Vec::new();
                 let _ = write_frame(
