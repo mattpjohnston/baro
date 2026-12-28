@@ -1,0 +1,765 @@
+//! File I/O for portable settings backups (`baro.settings_backup.v1`): private export writes and
+//! an all-or-nothing restore across `preferences.json`, `lenses.json` and `hosts.json`.
+//!
+//! Restore only reads and writes local files. It never opens a socket, starts a peer or contacts
+//! a remote daemon, so an imported host stays inert until the user connects to it.
+
+use std::fs;
+use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use baro_core::backup::{
+    BackupError, BackupMeta, CurrentSettings, MAX_BACKUP_BYTES, PortableBackupDiff, RestorePlan,
+    SettingsBackup,
+};
+
+use crate::client::{
+    default_hosts_registry_path, lenses_path, load_host_registry, load_lenses_from, lock_config,
+};
+use crate::preferences::{
+    ClientPreferencesTarget, append_path_suffix, default_client_preferences_target,
+    load_client_preferences_for, lock_client_preferences, reject_symlink,
+};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The three local files a backup can restore into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsPaths {
+    pub preferences: ClientPreferencesTarget,
+    pub lenses: PathBuf,
+    pub hosts: PathBuf,
+}
+
+impl SettingsPaths {
+    /// Resolves the same paths every client uses (honoring `BARO_PREFS_PATH`,
+    /// `BARO_LENSES_PATH`, `BARO_HOSTS_PATH` and `XDG_CONFIG_HOME`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            preferences: default_client_preferences_target(),
+            lenses: lenses_path(),
+            hosts: default_hosts_registry_path(),
+        }
+    }
+}
+
+/// Loads the local settings a backup is exported from or compared against.
+///
+/// # Errors
+/// Reports unreadable or malformed settings files without substituting defaults.
+pub fn load_current(paths: &SettingsPaths) -> io::Result<CurrentSettings> {
+    Ok(CurrentSettings {
+        preferences: load_client_preferences_for(&paths.preferences)?,
+        lenses: load_lenses_from(&paths.lenses)?,
+        hosts: load_host_registry(&paths.hosts)?,
+    })
+}
+
+/// Metadata stamped into a new export.
+#[must_use]
+pub fn export_meta() -> BackupMeta {
+    let created_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    BackupMeta {
+        created_at_ms,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        source_os: std::env::consts::OS.to_owned(),
+    }
+}
+
+/// Failure reading a backup file: either I/O or an invalid document.
+#[derive(Debug)]
+pub enum BackupFileError {
+    Io(io::Error),
+    Invalid(BackupError),
+}
+
+impl std::fmt::Display for BackupFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Invalid(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for BackupFileError {}
+
+/// Reads and validates a backup file (at most [`MAX_BACKUP_BYTES`]).
+///
+/// # Errors
+/// Returns [`BackupFileError::Io`] when the file is missing, not a regular file or unreadable, and
+/// [`BackupFileError::Invalid`] for oversized, malformed or incompatible contents.
+pub fn read_backup_file(path: &Path) -> Result<SettingsBackup, BackupFileError> {
+    let with_path =
+        |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
+    let meta = fs::metadata(path).map_err(|err| BackupFileError::Io(with_path(err)))?;
+    if !meta.is_file() {
+        return Err(BackupFileError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{}: backup path must be a regular file", path.display()),
+        )));
+    }
+    let limit = u64::try_from(MAX_BACKUP_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|err| BackupFileError::Io(with_path(err)))?;
+    if bytes.len() > MAX_BACKUP_BYTES {
+        return Err(BackupFileError::Invalid(BackupError::TooLarge {
+            bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+        }));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        BackupFileError::Invalid(BackupError::Malformed(String::from(
+            "file is not UTF-8 text",
+        )))
+    })?;
+    SettingsBackup::from_json_str(&text).map_err(BackupFileError::Invalid)
+}
+
+/// Writes `bytes` to a new private temporary sibling of `path` and syncs it.
+fn write_temp_sibling(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = append_path_suffix(path, &format!(".{}.{seq}.restore.tmp", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(&tmp)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    #[cfg(unix)]
+    let result = result.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    });
+    drop(file);
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(tmp)
+}
+
+/// Renames `tmp` over `path`, refusing a symlink that appeared in the meantime.
+fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
+    reject_symlink(path).and_then(|_| fs::rename(tmp, path))
+}
+
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Checks that `path` is absent or a regular file, returning its current permission bits.
+fn existing_regular_mode(path: &Path) -> io::Result<Option<u32>> {
+    let Some(meta) = reject_symlink(path)? else {
+        return Ok(None);
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: refusing to replace a non-regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        Ok(Some(meta.permissions().mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    Ok(Some(0o600))
+}
+
+/// Writes a backup with private permissions (`0600` on Unix) via temp file, sync and atomic
+/// rename. Refuses symlinks and non-regular targets, and refuses to replace an existing file
+/// unless `replace` is set.
+///
+/// # Errors
+/// Returns `AlreadyExists` for an existing file without `replace`, `InvalidData` for symlinks or
+/// non-regular targets, or the underlying I/O error. A failed write leaves any previous file intact.
+pub fn write_backup_file(path: &Path, backup: &SettingsBackup, replace: bool) -> io::Result<()> {
+    if existing_regular_mode(path)?.is_some() && !replace {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "{}: file exists; choose another path or replace it",
+                path.display()
+            ),
+        ));
+    }
+    let mut json = backup
+        .to_json_pretty()
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    json.push('\n');
+    let tmp = write_temp_sibling(path, json.as_bytes(), 0o600)
+        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+    if let Err(err) = commit_temp(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    sync_parent(path);
+    Ok(())
+}
+
+/// One settings file touched by restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsFile {
+    Preferences,
+    Lenses,
+    Hosts,
+}
+
+impl SettingsFile {
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Preferences => "preferences.json",
+            Self::Lenses => "lenses.json",
+            Self::Hosts => "hosts.json",
+        }
+    }
+}
+
+/// Points in a restore where a hook may observe progress or abort (tests inject failures here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStep {
+    /// About to stage the new contents of a file in a temporary sibling.
+    Stage(SettingsFile),
+    /// About to atomically replace a file with its staged contents.
+    Commit(SettingsFile),
+}
+
+/// Outcome of a successful restore.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RestoreReport {
+    pub written: Vec<SettingsFile>,
+    pub diff: PortableBackupDiff,
+}
+
+/// Why a restore did not complete. In every case the prior files are left byte-for-byte intact,
+/// except when [`RestoreError::Failed`] reports `rolled_back: false`.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// Conflicts or missing lens references block the restore under the chosen policy.
+    Blocked(String),
+    /// Local settings changed after the preview; preview again before restoring.
+    Stale,
+    /// Reading, staging or committing failed.
+    Failed {
+        source: io::Error,
+        rolled_back: bool,
+        rollback_error: Option<String>,
+    },
+}
+
+impl RestoreError {
+    fn untouched(source: io::Error) -> Self {
+        Self::Failed {
+            source,
+            rolled_back: true,
+            rollback_error: None,
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked(reason) => write!(f, "restore blocked: {reason}"),
+            Self::Stale => f.write_str(
+                "settings changed in another client since the preview; preview again before restoring",
+            ),
+            Self::Failed {
+                source,
+                rolled_back: true,
+                ..
+            } => write!(f, "restore failed; previous settings are unchanged: {source}"),
+            Self::Failed {
+                source,
+                rollback_error,
+                ..
+            } => write!(
+                f,
+                "restore failed and rollback was incomplete: {source}; rollback: {}",
+                rollback_error.as_deref().unwrap_or("unknown error")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
+
+/// Applies a restore plan atomically. See [`restore_with_hook`].
+///
+/// # Errors
+/// See [`restore_with_hook`].
+pub fn restore(
+    paths: &SettingsPaths,
+    expected: &CurrentSettings,
+    plan: &RestorePlan,
+) -> Result<RestoreReport, RestoreError> {
+    restore_with_hook(paths, expected, plan, &mut |_| Ok(()))
+}
+
+struct PendingWrite {
+    file: SettingsFile,
+    path: PathBuf,
+    contents: Vec<u8>,
+    original: Option<(Vec<u8>, u32)>,
+    staged: Option<PathBuf>,
+}
+
+fn pretty_line(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    json.push('\n');
+    Ok(json.into_bytes())
+}
+
+/// Applies `plan` to the local settings files as one transaction.
+///
+/// Holds the `hosts`, `lenses` and `preferences` writer locks (in that order), rechecks that the
+/// files still match `expected`, stages every new file beside its target, then renames them into
+/// place. If staging fails nothing is replaced; if a later rename fails or `hook` aborts, every
+/// file already replaced is restored from its in-memory original. Never opens a network connection.
+///
+/// # Errors
+/// Returns [`RestoreError::Blocked`] for a blocked plan, [`RestoreError::Stale`] when settings
+/// changed after the preview, or [`RestoreError::Failed`] for I/O failures or hook aborts.
+pub fn restore_with_hook(
+    paths: &SettingsPaths,
+    expected: &CurrentSettings,
+    plan: &RestorePlan,
+    hook: &mut dyn FnMut(RestoreStep) -> io::Result<()>,
+) -> Result<RestoreReport, RestoreError> {
+    if let Some(reason) = plan.diff.blocked_reason() {
+        return Err(RestoreError::Blocked(reason));
+    }
+    let report = |written| RestoreReport {
+        written,
+        diff: plan.diff.clone(),
+    };
+    if !plan.has_writes() {
+        return Ok(report(Vec::new()));
+    }
+    let _hosts_lock = lock_config(&paths.hosts, "hosts.lock").map_err(RestoreError::untouched)?;
+    let _lenses_lock =
+        lock_config(&paths.lenses, "lenses.lock").map_err(RestoreError::untouched)?;
+    let _prefs_lock =
+        lock_client_preferences(&paths.preferences.path).map_err(RestoreError::untouched)?;
+    let fresh = load_current(paths).map_err(RestoreError::untouched)?;
+    if fresh != *expected {
+        return Err(RestoreError::Stale);
+    }
+
+    let mut pending = Vec::with_capacity(3);
+    if let Some(prefs) = &plan.preferences {
+        let mut json = prefs.to_json_pretty().map_err(|err| {
+            RestoreError::untouched(io::Error::new(ErrorKind::InvalidData, err.to_string()))
+        })?;
+        json.push('\n');
+        pending.push((
+            SettingsFile::Preferences,
+            paths.preferences.path.clone(),
+            json.into_bytes(),
+        ));
+    }
+    if let Some(book) = &plan.lenses {
+        let bytes = pretty_line(book).map_err(RestoreError::untouched)?;
+        pending.push((SettingsFile::Lenses, paths.lenses.clone(), bytes));
+    }
+    if let Some(registry) = &plan.hosts {
+        let bytes = pretty_line(registry).map_err(RestoreError::untouched)?;
+        pending.push((SettingsFile::Hosts, paths.hosts.clone(), bytes));
+    }
+
+    let mut writes = Vec::with_capacity(pending.len());
+    for (file, path, contents) in pending {
+        let original = existing_regular_mode(&path)
+            .and_then(|mode| match mode {
+                Some(mode) => fs::read(&path).map(|bytes| Some((bytes, mode))),
+                None => Ok(None),
+            })
+            .map_err(RestoreError::untouched)?;
+        writes.push(PendingWrite {
+            file,
+            path,
+            contents,
+            original,
+            staged: None,
+        });
+    }
+
+    if let Err(err) = stage_all(&mut writes, hook) {
+        discard_staged(&mut writes);
+        return Err(RestoreError::untouched(err));
+    }
+    for idx in 0..writes.len() {
+        let Some(write) = writes.get(idx) else {
+            break;
+        };
+        let result = hook(RestoreStep::Commit(write.file)).and_then(|()| match &write.staged {
+            Some(tmp) => commit_temp(tmp, &write.path),
+            None => Err(io::Error::other("staged file missing")),
+        });
+        if let Err(err) = result {
+            let path = write.path.display().to_string();
+            discard_staged(&mut writes);
+            let rollback = roll_back(writes.get(..idx).unwrap_or_default());
+            return Err(RestoreError::Failed {
+                source: io::Error::new(err.kind(), format!("{path}: {err}")),
+                rolled_back: rollback.is_ok(),
+                rollback_error: rollback.err(),
+            });
+        }
+        if let Some(write) = writes.get_mut(idx) {
+            write.staged = None;
+        }
+    }
+    for write in &writes {
+        sync_parent(&write.path);
+    }
+    Ok(report(writes.iter().map(|w| w.file).collect()))
+}
+
+fn stage_all(
+    writes: &mut [PendingWrite],
+    hook: &mut dyn FnMut(RestoreStep) -> io::Result<()>,
+) -> io::Result<()> {
+    for write in writes {
+        hook(RestoreStep::Stage(write.file))?;
+        let mode = write.original.as_ref().map_or(0o600, |(_, mode)| *mode);
+        let tmp = write_temp_sibling(&write.path, &write.contents, mode).map_err(|err| {
+            io::Error::new(err.kind(), format!("{}: {err}", write.path.display()))
+        })?;
+        write.staged = Some(tmp);
+    }
+    Ok(())
+}
+
+fn discard_staged(writes: &mut [PendingWrite]) {
+    for write in writes {
+        if let Some(tmp) = write.staged.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Puts every already-replaced file back to its original bytes (or removes it if it did not exist).
+fn roll_back(committed: &[PendingWrite]) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for write in committed.iter().rev() {
+        let result = match &write.original {
+            Some((bytes, mode)) => write_temp_sibling(&write.path, bytes, *mode).and_then(|tmp| {
+                commit_temp(&tmp, &write.path).inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp);
+                })
+            }),
+            None => fs::remove_file(&write.path),
+        };
+        if let Err(err) = result {
+            failures.push(format!("{}: {err}", write.path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use baro_core::backup::{
+        ConflictPolicy, ExportSelection, RestoreSelection, build_backup, plan_restore,
+    };
+    use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+    use baro_core::preferences::{ClientPreferences, MotionStyle};
+    use baro_core::profiles::{LensBook, LensConfig, Profile};
+    use baro_core::types::{HostId, Lens};
+
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("barod-backup-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn paths_in(dir: &Path) -> SettingsPaths {
+        SettingsPaths {
+            preferences: ClientPreferencesTarget::canonical(dir.join("preferences.json"), None),
+            lenses: dir.join("lenses.json"),
+            hosts: dir.join("hosts.json"),
+        }
+    }
+
+    fn source_settings() -> CurrentSettings {
+        let mut config = LensConfig::default();
+        let mut custom = Profile::preset(Lens::General);
+        custom.name = String::from("Render");
+        config.profiles.push(custom);
+        config.peer_hosts =
+            BTreeMap::from([(String::from("registry:lab"), String::from("Render"))]);
+        CurrentSettings {
+            preferences: ClientPreferences {
+                motion: MotionStyle::Natural,
+                ..ClientPreferences::default()
+            },
+            lenses: LensBook::try_from(config).unwrap(),
+            hosts: HostRegistry {
+                hosts: vec![HostEntry {
+                    label: HostId::new("lab").unwrap(),
+                    endpoints: vec![Endpoint::parse("tcp://127.0.0.1:9").unwrap()],
+                    icon: None,
+                }],
+            },
+        }
+    }
+
+    fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .filter(|(name, _)| !name.contains(".lock"))
+            .collect()
+    }
+
+    fn seed_local(dir: &Path) {
+        fs::write(
+            dir.join("preferences.json"),
+            "{\n  \"motion\": \"off\"\n}\n",
+        )
+        .unwrap();
+        // lenses.json intentionally absent: rollback must remove a file restore created.
+        fs::write(dir.join("hosts.json"), "{\"hosts\":[]}\n").unwrap();
+    }
+
+    fn overwrite_plan(paths: &SettingsPaths) -> (CurrentSettings, RestorePlan) {
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let current = load_current(paths).unwrap();
+        let plan = plan_restore(
+            &backup,
+            &current,
+            &RestoreSelection::everything_in(&backup),
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        (current, plan)
+    }
+
+    #[test]
+    fn export_is_private_and_refuses_symlinks_and_silent_replacement() {
+        let dir = temp_dir("export");
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let file = dir.join("settings.json");
+        write_backup_file(&file, &backup, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(read_backup_file(&file).unwrap(), backup);
+
+        let err = write_backup_file(&file, &backup, false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        write_backup_file(&file, &backup, true).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.json");
+            fs::write(&target, "keep").unwrap();
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_backup_file(&link, &backup, true).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
+        assert!(
+            snapshot(&dir).keys().all(|name| !name.contains(".tmp")),
+            "no temporary files may remain"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_rejects_directories_oversized_and_non_utf8_files() {
+        let dir = temp_dir("read");
+        assert!(matches!(
+            read_backup_file(&dir),
+            Err(BackupFileError::Io(_))
+        ));
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; MAX_BACKUP_BYTES + 10]).unwrap();
+        assert!(matches!(
+            read_backup_file(&big),
+            Err(BackupFileError::Invalid(BackupError::TooLarge { .. }))
+        ));
+        let binary = dir.join("binary.json");
+        fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            read_backup_file(&binary),
+            Err(BackupFileError::Invalid(BackupError::Malformed(_)))
+        ));
+        assert!(matches!(
+            read_backup_file(&dir.join("missing.json")),
+            Err(BackupFileError::Io(_))
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_writes_every_planned_file() {
+        let dir = temp_dir("ok");
+        seed_local(&dir);
+        let paths = paths_in(&dir);
+        let (current, plan) = overwrite_plan(&paths);
+        let report = restore(&paths, &current, &plan).unwrap();
+        assert_eq!(
+            report.written,
+            [
+                SettingsFile::Preferences,
+                SettingsFile::Lenses,
+                SettingsFile::Hosts
+            ]
+        );
+        let after = load_current(&paths).unwrap();
+        assert_eq!(after.preferences.motion, MotionStyle::Natural);
+        assert!(
+            after
+                .lenses
+                .config()
+                .profiles
+                .iter()
+                .any(|p| p.name == "Render")
+        );
+        assert!(after.hosts.get("lab").is_some());
+        assert!(snapshot(&dir).keys().all(|name| !name.contains(".tmp")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn injected_failures_leave_prior_files_byte_for_byte_intact() {
+        for failing in [
+            RestoreStep::Stage(SettingsFile::Preferences),
+            RestoreStep::Stage(SettingsFile::Hosts),
+            RestoreStep::Commit(SettingsFile::Preferences),
+            RestoreStep::Commit(SettingsFile::Lenses),
+            RestoreStep::Commit(SettingsFile::Hosts),
+        ] {
+            let dir = temp_dir("inject");
+            seed_local(&dir);
+            let before = snapshot(&dir);
+            let paths = paths_in(&dir);
+            let (current, plan) = overwrite_plan(&paths);
+            let mut hook = |step: RestoreStep| {
+                if step == failing {
+                    Err(io::Error::new(ErrorKind::Interrupted, "cancelled"))
+                } else {
+                    Ok(())
+                }
+            };
+            let err = restore_with_hook(&paths, &current, &plan, &mut hook).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RestoreError::Failed {
+                        rolled_back: true,
+                        ..
+                    }
+                ),
+                "{failing:?}: {err}"
+            );
+            assert!(err.to_string().contains("previous settings are unchanged"));
+            assert_eq!(
+                snapshot(&dir),
+                before,
+                "{failing:?} must leave files intact"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn restore_refuses_stale_previews_and_blocked_plans() {
+        let dir = temp_dir("stale");
+        seed_local(&dir);
+        let paths = paths_in(&dir);
+        let (current, plan) = overwrite_plan(&paths);
+        fs::write(
+            dir.join("preferences.json"),
+            "{\n  \"motion\": \"snappy\"\n}\n",
+        )
+        .unwrap();
+        let before = snapshot(&dir);
+        assert!(matches!(
+            restore(&paths, &current, &plan),
+            Err(RestoreError::Stale)
+        ));
+        assert_eq!(snapshot(&dir), before);
+
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let current = load_current(&paths).unwrap();
+        let blocked = plan_restore(
+            &backup,
+            &current,
+            &RestoreSelection::everything_in(&backup),
+            ConflictPolicy::Fail,
+        )
+        .unwrap();
+        assert!(matches!(
+            restore(&paths, &current, &blocked),
+            Err(RestoreError::Blocked(_))
+        ));
+        assert_eq!(snapshot(&dir), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

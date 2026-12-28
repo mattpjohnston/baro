@@ -1,6 +1,7 @@
 //! Background collection daemon, Unix/TCP/SSH transport, and multi-host peer manager for `baro`.
 #![forbid(unsafe_code)]
 
+pub mod backup;
 pub mod client;
 pub mod pairing;
 pub mod preferences;

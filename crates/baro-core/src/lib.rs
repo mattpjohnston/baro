@@ -1,6 +1,7 @@
 //! Core domain types, ring-buffer history, workload grouping, and lens evaluation for `baro`.
 #![forbid(unsafe_code)]
 
+pub mod backup;
 pub mod collector;
 pub mod comparison;
 pub mod handoff;
