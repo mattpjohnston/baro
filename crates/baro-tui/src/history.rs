@@ -7,7 +7,7 @@ use baro_core::hosts::Endpoint;
 use baro_core::lens::evaluate;
 use baro_core::types::{Lens, SystemSnapshot};
 use barod::client::{
-    HistoryFetchError, HistorySummaryResult, fetch_backfill_snapshots, fetch_history_exact_pair,
+    HistoryFetchError, HistorySummaryResult, fetch_backfill_window, fetch_history_exact_pair,
     fetch_history_peak_pair, fetch_history_summary,
 };
 use clap::{CommandFactory, Parser, error::ErrorKind};
@@ -134,7 +134,8 @@ pub(super) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
             emit_summary_list(&mut out, &summary, args)?;
             return Ok(());
         }
-        let frames = fetch_backfill_snapshots(&target.endpoints, None)
+        let frames = fetch_backfill_window(&target.endpoints, None, None, None)
+            .map(|batch| batch.frames)
             .map_err(|err| format_transport_error(&target, &err))?;
         return run_on_frames(&mut out, frames, exact, args);
     }

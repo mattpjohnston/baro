@@ -443,16 +443,30 @@ pub enum ServerMessage {
 pub struct DeltaEncoder {
     last_host_identity: Option<(HostId, String, String, u32)>,
     procs: HashMap<u32, ProcessSample>,
+    emit_compacted_metadata: bool,
 }
 
 impl DeltaEncoder {
-    /// Creates an encoder with no baseline frame yet.
+    /// Creates an encoder restricted to legacy v3 [`StreamFrame::Full`] and [`StreamFrame::Delta`]
+    /// tags (0 and 1) so pre-compaction v3 clients can always decode every frame.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Encodes a snapshot as either an initial [`StreamFrame::Full`] or a [`StreamFrame::Delta`].
+    /// Creates an encoder for capability-negotiated streams (`SubscribeSession`,
+    /// `HistoryQuery::Window`) that also emits [`StreamFrame::CompactedFull`] and
+    /// [`StreamFrame::CompactedDelta`] when aged frames omit compacted processes.
+    #[must_use]
+    pub fn with_compacted_metadata() -> Self {
+        Self {
+            emit_compacted_metadata: true,
+            ..Self::default()
+        }
+    }
+
+    /// Encodes a snapshot as a [`StreamFrame`], emitting compacted metadata variants only when
+    /// negotiated via [`Self::with_compacted_metadata`].
     pub fn encode(&mut self, snap: &SystemSnapshot) -> StreamFrame {
         let same_host = self
             .last_host_identity
@@ -466,7 +480,7 @@ impl DeltaEncoder {
 
         if !same_host {
             self.reset_from_snapshot(snap);
-            return if snap.compacted_omitted_procs > 0 {
+            return if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
                 StreamFrame::CompactedFull {
                     snapshot: Box::new(snap.clone()),
                     compacted_omitted_procs: snap.compacted_omitted_procs,
@@ -524,7 +538,7 @@ impl DeltaEncoder {
             removed_pids,
             metric_updates,
         });
-        if snap.compacted_omitted_procs > 0 {
+        if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
             StreamFrame::CompactedDelta {
                 delta,
                 compacted_omitted_procs: snap.compacted_omitted_procs,

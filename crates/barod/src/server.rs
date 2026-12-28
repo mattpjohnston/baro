@@ -1524,6 +1524,22 @@ fn handle_history_query<W: Write>(
     }
 }
 
+/// Copies only immutable `Arc<SystemSnapshot>` handles under the collector mutex so
+/// read-only history analysis (`Summary`, `PeakPair`, `ExactPair`) runs lock-free.
+fn snapshot_history_view(shared: &Arc<DaemonShared>) -> HistoryStore {
+    let (frames, capacity) = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        (
+            guard.history.backfill_since(None),
+            NonZeroUsize::new(guard.history.capacity()).unwrap_or(NonZeroUsize::MIN),
+        )
+    };
+    HistoryStore::from_shared_frames(frames, capacity)
+}
+
 fn send_history_summary<W: Write>(
     writer: &mut W,
     shared: &Arc<DaemonShared>,
@@ -1544,29 +1560,23 @@ fn send_history_summary<W: Write>(
         );
     }
 
-    let extracted = {
-        let guard = match shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match validate_single_host(&guard.history) {
-            Err(rej) => Err(rej),
-            Ok(host_id) => {
-                let retained_first = guard.history.oldest().map_or(0, |s| s.timestamp_ms);
-                let retained_last = guard.history.latest().map_or(0, |s| s.timestamp_ms);
-                let samples: Vec<HistorySampleSummary> = guard
-                    .history
-                    .iter_window(from_ms, to_ms)
-                    .map(|s| HistorySampleSummary {
-                        timestamp_ms: s.timestamp_ms,
-                        health: evaluate(s, Lens::General).health,
-                        partial: partial_processes(s),
-                    })
-                    .collect();
-                let first_ms = samples.first().map_or(retained_first, |s| s.timestamp_ms);
-                let last_ms = samples.last().map_or(retained_last, |s| s.timestamp_ms);
-                Ok((host_id, first_ms, last_ms, samples))
-            }
+    let history = snapshot_history_view(shared);
+    let extracted = match validate_single_host(&history) {
+        Err(rej) => Err(rej),
+        Ok(host_id) => {
+            let retained_first = history.oldest().map_or(0, |s| s.timestamp_ms);
+            let retained_last = history.latest().map_or(0, |s| s.timestamp_ms);
+            let samples: Vec<HistorySampleSummary> = history
+                .iter_window(from_ms, to_ms)
+                .map(|s| HistorySampleSummary {
+                    timestamp_ms: s.timestamp_ms,
+                    health: evaluate(s, Lens::General).health,
+                    partial: partial_processes(s),
+                })
+                .collect();
+            let first_ms = samples.first().map_or(retained_first, |s| s.timestamp_ms);
+            let last_ms = samples.last().map_or(retained_last, |s| s.timestamp_ms);
+            Ok((host_id, first_ms, last_ms, samples))
         }
     };
 
@@ -1616,34 +1626,26 @@ fn send_history_peak_pair<W: Write>(
     writer: &mut W,
     shared: &Arc<DaemonShared>,
 ) -> Result<(), ProtocolError> {
-    let reply = {
-        let guard = match shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match validate_single_host(&guard.history) {
-            Err(rej) => HistoryReply::Rejected(rej),
-            Ok(_) => {
-                if let Some((before_sel, after_idx)) = peak_pair(&guard.history) {
-                    match (
-                        guard.history.get(before_sel.index),
-                        guard.history.get(after_idx),
-                    ) {
-                        (Some(before), Some(after)) => HistoryReply::Pair {
-                            before: CompactedSnapshot::from_snapshot(before.clone()),
-                            after: CompactedSnapshot::from_snapshot(after.clone()),
-                            baseline_period: Some(before_sel.period.into()),
-                        },
-                        _ => HistoryReply::Rejected(HistoryQueryRejection::Empty),
-                    }
-                } else {
-                    let rej = if guard.history.find_peak_spike_index().is_some() {
-                        HistoryQueryRejection::NoBaselineBeforePeak
-                    } else {
-                        HistoryQueryRejection::NoPressureSpike
-                    };
-                    HistoryReply::Rejected(rej)
+    let history = snapshot_history_view(shared);
+    let reply = match validate_single_host(&history) {
+        Err(rej) => HistoryReply::Rejected(rej),
+        Ok(_) => {
+            if let Some((before_sel, after_idx)) = peak_pair(&history) {
+                match (history.get(before_sel.index), history.get(after_idx)) {
+                    (Some(before), Some(after)) => HistoryReply::Pair {
+                        before: CompactedSnapshot::from_snapshot(before.clone()),
+                        after: CompactedSnapshot::from_snapshot(after.clone()),
+                        baseline_period: Some(before_sel.period.into()),
+                    },
+                    _ => HistoryReply::Rejected(HistoryQueryRejection::Empty),
                 }
+            } else {
+                let rej = if history.find_peak_spike_index().is_some() {
+                    HistoryQueryRejection::NoBaselineBeforePeak
+                } else {
+                    HistoryQueryRejection::NoPressureSpike
+                };
+                HistoryReply::Rejected(rej)
             }
         }
     };
@@ -1665,47 +1667,38 @@ fn send_history_exact_pair<W: Write>(
         );
     }
 
-    let reply = {
-        let guard = match shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match validate_single_host(&guard.history) {
-            Err(rej) => HistoryReply::Rejected(rej),
-            Ok(host_id) => {
-                let first_ms = guard.history.oldest().map_or(0, |s| s.timestamp_ms);
-                let last_ms = guard.history.latest().map_or(0, |s| s.timestamp_ms);
-                let before = guard
-                    .history
-                    .exact_index(from_ms)
-                    .and_then(|idx| guard.history.get(idx))
-                    .cloned();
-                let after = guard
-                    .history
-                    .exact_index(to_ms)
-                    .and_then(|idx| guard.history.get(idx))
-                    .cloned();
-                match (before, after) {
-                    (Some(before), Some(after)) => HistoryReply::Pair {
-                        before: CompactedSnapshot::from_snapshot(before),
-                        after: CompactedSnapshot::from_snapshot(after),
-                        baseline_period: None,
-                    },
-                    (None, _) => HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
-                        host_id,
-                        first_ms,
-                        last_ms,
-                        missing_ms: from_ms,
-                    }),
-                    (Some(_), None) => {
-                        HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
-                            host_id,
-                            first_ms,
-                            last_ms,
-                            missing_ms: to_ms,
-                        })
-                    }
-                }
+    let history = snapshot_history_view(shared);
+    let reply = match validate_single_host(&history) {
+        Err(rej) => HistoryReply::Rejected(rej),
+        Ok(host_id) => {
+            let first_ms = history.oldest().map_or(0, |s| s.timestamp_ms);
+            let last_ms = history.latest().map_or(0, |s| s.timestamp_ms);
+            let before = history
+                .exact_index(from_ms)
+                .and_then(|idx| history.get(idx))
+                .cloned();
+            let after = history
+                .exact_index(to_ms)
+                .and_then(|idx| history.get(idx))
+                .cloned();
+            match (before, after) {
+                (Some(before), Some(after)) => HistoryReply::Pair {
+                    before: CompactedSnapshot::from_snapshot(before),
+                    after: CompactedSnapshot::from_snapshot(after),
+                    baseline_period: None,
+                },
+                (None, _) => HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
+                    host_id,
+                    first_ms,
+                    last_ms,
+                    missing_ms: from_ms,
+                }),
+                (Some(_), None) => HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
+                    host_id,
+                    first_ms,
+                    last_ms,
+                    missing_ms: to_ms,
+                }),
             }
         }
     };
@@ -1792,7 +1785,7 @@ fn send_history_window<W: Write>(
     )?;
     write_frame(writer, &ServerMessage::SessionMeta(meta))?;
 
-    let mut encoder = DeltaEncoder::new();
+    let mut encoder = DeltaEncoder::with_compacted_metadata();
     write_backfill_batches(writer, shared, snaps, &mut encoder)
 }
 
@@ -1961,7 +1954,11 @@ fn stream_subscription<W: Write>(
     since_ts_ms: Option<u64>,
     session_opts: Option<SessionBackfillOpts>,
 ) -> Result<(), ProtocolError> {
-    let mut encoder = DeltaEncoder::new();
+    let mut encoder = if session_opts.is_some() {
+        DeltaEncoder::with_compacted_metadata()
+    } else {
+        DeltaEncoder::new()
+    };
     let (mut last_seq, mut last_ts) =
         send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, session_opts, &mut encoder)?;
 

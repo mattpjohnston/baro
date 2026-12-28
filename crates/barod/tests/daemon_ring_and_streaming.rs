@@ -16,13 +16,13 @@ use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::pairing::GapReason;
 use baro_core::protocol::{
-    BackfillContinuity, ClientRequest, DeltaDecoder, DeltaEncoder, HistoryQuery,
-    HistoryQueryRejection, HistoryReply, PROTOCOL_VERSION, ServerMessage, StreamFrame,
-    encode_message, read_frame_bounded, write_frame,
+    BackfillContinuity, ClientRequest, CompactedSnapshot, DeltaDecoder, DeltaEncoder, HistoryQuery,
+    HistoryQueryRejection, HistoryReply, HistorySampleSummary, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES,
+    PROTOCOL_VERSION, ServerMessage, StreamFrame, encode_message, read_frame_bounded, write_frame,
 };
 use baro_core::report::{CoverageStatus, HostAlias, IncidentReport, ReportBuildOptions};
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample, SystemSnapshot};
+use baro_core::types::{Bytes, HealthState, HostId, NonNegF32, Pid, ProcessSample, SystemSnapshot};
 use barod::client::{
     HistoryFetchError, LiveSessionConfig, ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate,
     fetch_backfill_snapshots, fetch_backfill_window, fetch_history_exact_pair,
@@ -117,28 +117,52 @@ struct SwitchableTcpProxy {
     addr: SocketAddr,
     backend: Arc<Mutex<Option<SocketAddr>>>,
     active_streams: Arc<Mutex<Vec<TcpStream>>>,
+    accepted: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl SwitchableTcpProxy {
     fn start(initial_backend: SocketAddr) -> io::Result<Self> {
+        Self::start_with_initial_drops(initial_backend, 0)
+    }
+
+    fn start_with_initial_drops(
+        initial_backend: SocketAddr,
+        initial_drops: usize,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
         let backend = Arc::new(Mutex::new(Some(initial_backend)));
         let active_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let b_clone = Arc::clone(&backend);
         let a_clone = Arc::clone(&active_streams);
+        let acc_clone = Arc::clone(&accepted);
         let s_clone = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
             while !s_clone.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((client_sock, _)) => {
+                    Ok((mut client_sock, _)) => {
+                        let seq = acc_clone.fetch_add(1, Ordering::AcqRel);
+                        if seq < initial_drops {
+                            // Consume the client's handshake frame before closing so localhost
+                            // TCP sends a clean FIN (pre-Hello EOF) rather than RST.
+                            let _ = client_sock.set_nonblocking(false);
+                            let _ = client_sock.set_read_timeout(Some(Duration::from_secs(1)));
+                            let _ = read_frame_bounded::<_, ClientRequest>(
+                                &mut client_sock,
+                                Duration::from_secs(1),
+                                None,
+                            );
+                            drop(client_sock);
+                            continue;
+                        }
                         let target = *b_clone
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -190,9 +214,14 @@ impl SwitchableTcpProxy {
             addr,
             backend,
             active_streams,
+            accepted,
             stop,
             handle: Some(handle),
         })
+    }
+
+    fn accepted_count(&self) -> usize {
+        self.accepted.load(Ordering::Acquire)
     }
 
     fn endpoint(&self) -> Endpoint {
@@ -507,13 +536,24 @@ fn request_history_preserves_v3_discriminants_and_compacted_delta_encoding() {
 
     let mut collector = DenseHostCollector::new(7, SimScenario::MlDataloader, "query-box", 96);
     let preseed = collector.preseed(4);
-    let mut enc = DeltaEncoder::new();
-    let mut dec = DeltaDecoder::new();
     let mut f0 = preseed.first().expect("f0").clone();
     let mut f1 = preseed.get(1).expect("f1").clone();
     let f2 = preseed.get(2).expect("f2").clone();
     baro_core::history::compact_snapshot_processes(&mut f0, AGED_COMPACT_MAX_PROCESSES);
     baro_core::history::compact_snapshot_processes(&mut f1, AGED_COMPACT_MAX_PROCESSES);
+
+    // Default v3 encoder emits strictly tags 0 (Full) and 1 (Delta) for legacy clients.
+    let mut legacy_enc = DeltaEncoder::new();
+    let l0 = legacy_enc.encode(&f0);
+    let l1 = legacy_enc.encode(&f1);
+    assert!(matches!(l0, StreamFrame::Full(_)));
+    assert!(matches!(l1, StreamFrame::Delta(_)));
+    assert_eq!(encode_message(&l0).expect("l0").first().copied(), Some(0));
+    assert_eq!(encode_message(&l1).expect("l1").first().copied(), Some(1));
+
+    // Capability-negotiated encoder preserves compacted_omitted_procs via tags 2 and 3.
+    let mut enc = DeltaEncoder::with_compacted_metadata();
+    let mut dec = DeltaDecoder::new();
     let w0 = enc.encode(&f0);
     let w1 = enc.encode(&f1);
     let w2 = enc.encode(&f2);
@@ -1290,4 +1330,571 @@ fn host_registry_preserves_stable_host_id_and_route_order_across_multi_route_ups
         .map(Endpoint::transport_name)
         .collect();
     assert_eq!(transports, vec!["tcp", "pair", "ssh"]);
+}
+
+fn spawn_canned_pipelined_reply_server(
+    replies: Vec<ServerMessage>,
+) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        )
+                    {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                        let _ = read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        );
+                        for msg in &replies {
+                            if write_frame(&mut sock, msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, handle))
+}
+
+#[test]
+fn legacy_subscribe_and_request_backfill_emit_only_v3_tags_while_negotiated_rpcs_preserve_compaction()
+ {
+    let (server, addr, accept_h, _) =
+        spawn_tcp_dense_daemon(51, SimScenario::MlDataloader, "compat-box", 96, 0, 45)
+            .expect("spawn compat daemon");
+
+    let assert_legacy_wire_tags = |req: &ClientRequest, expect_tick: bool| {
+        let mut sock = TcpStream::connect(addr).expect("connect raw tcp");
+        sock.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        write_frame(&mut sock, req).expect("write legacy req");
+        assert!(matches!(
+            read_frame_bounded::<_, ServerMessage>(&mut sock, Duration::from_secs(2), None)
+                .expect("read hello"),
+            Some(ServerMessage::Hello { .. })
+        ));
+        let mut decoded_count = 0_usize;
+        loop {
+            match read_frame_bounded::<_, ServerMessage>(&mut sock, Duration::from_secs(2), None)
+                .expect("read backfill")
+            {
+                Some(ServerMessage::Backfill { frames, done }) => {
+                    for frame in frames {
+                        assert!(
+                            matches!(frame, StreamFrame::Full(_) | StreamFrame::Delta(_)),
+                            "legacy v3 path must never emit CompactedFull/CompactedDelta"
+                        );
+                        decoded_count += 1;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                other => assert!(
+                    matches!(other, Some(ServerMessage::Backfill { .. })),
+                    "unexpected legacy message: {other:?}"
+                ),
+            }
+        }
+        assert!(decoded_count >= 45);
+        if expect_tick {
+            let tick =
+                read_frame_bounded::<_, ServerMessage>(&mut sock, Duration::from_secs(2), None)
+                    .expect("read tick");
+            assert!(matches!(
+                tick,
+                Some(ServerMessage::Tick(
+                    StreamFrame::Full(_) | StreamFrame::Delta(_)
+                ))
+            ));
+        }
+    };
+
+    assert_legacy_wire_tags(
+        &ClientRequest::RequestBackfill {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+        },
+        false,
+    );
+    assert_legacy_wire_tags(
+        &ClientRequest::Subscribe {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+        },
+        true,
+    );
+
+    // Capability-negotiated Window preserves compacted_omitted_procs on aged frames.
+    let ep = tcp_ep(addr);
+    let win = fetch_backfill_window(std::slice::from_ref(&ep), None, None, None).expect("window");
+    let aged_len = win.frames.len() - AGED_FULL_RECENT_FRAMES;
+    assert!(aged_len >= 15);
+    for (idx, frame) in win.frames.iter().enumerate() {
+        assert_eq!(frame.compacted_omitted_procs > 0, idx < aged_len);
+    }
+
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn history_summary_and_backfill_enforce_client_memory_and_chunk_caps() {
+    let host_id = HostId::new("flood-box").expect("host id");
+    // 1. Oversized single chunk (> MAX_HISTORY_SUMMARY_CHUNK_SAMPLES) is rejected.
+    let oversized: Vec<HistorySampleSummary> = (0..=MAX_HISTORY_SUMMARY_CHUNK_SAMPLES)
+        .map(|i| HistorySampleSummary {
+            timestamp_ms: 1_000 + u64::try_from(i).unwrap_or(0) * 1_000,
+            health: HealthState::Healthy,
+            partial: false,
+        })
+        .collect();
+    let (addr1, h1) = spawn_canned_pipelined_reply_server(vec![ServerMessage::History(
+        HistoryReply::SummaryChunk {
+            host_id: host_id.clone(),
+            first_ms: 1_000,
+            last_ms: 1_000 + u64::try_from(MAX_HISTORY_SUMMARY_CHUNK_SAMPLES).unwrap_or(0) * 1_000,
+            total_count: MAX_HISTORY_SUMMARY_CHUNK_SAMPLES + 1,
+            samples: oversized,
+            done: true,
+        },
+    )])
+    .expect("spawn oversized chunk");
+    let err1 = fetch_history_summary(&[tcp_ep(addr1)], None, None)
+        .expect_err("oversized summary chunk must be rejected");
+    let _ = h1.join();
+    assert!(matches!(err1, HistoryFetchError::Transport(_)));
+
+    // 2. Excess advertised total_count (> 65_536) is rejected immediately before reserving.
+    let (addr2, h2) = spawn_canned_pipelined_reply_server(vec![ServerMessage::History(
+        HistoryReply::SummaryChunk {
+            host_id: host_id.clone(),
+            first_ms: 1_000,
+            last_ms: 2_000,
+            total_count: 100_000,
+            samples: vec![HistorySampleSummary {
+                timestamp_ms: 1_000,
+                health: HealthState::Healthy,
+                partial: false,
+            }],
+            done: false,
+        },
+    )])
+    .expect("spawn huge total");
+    let err2 = fetch_history_summary(&[tcp_ep(addr2)], None, None)
+        .expect_err("excess summary total must be rejected");
+    let _ = h2.join();
+    assert!(matches!(err2, HistoryFetchError::Transport(_)));
+
+    // 3. Window backfill sending more frames than requested max_frames is rejected.
+    let mut sim = SimCollector::new(7);
+    let five_frames: Vec<StreamFrame> = sim
+        .preseed_history(5)
+        .into_iter()
+        .map(|s| StreamFrame::Full(Box::new(s)))
+        .collect();
+    let (addr3, h3) = spawn_canned_pipelined_reply_server(vec![
+        ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_id,
+            history_len: 5,
+            history_capacity: 60,
+            tick_ms: 1_000,
+        },
+        ServerMessage::Backfill {
+            frames: five_frames,
+            done: true,
+        },
+    ])
+    .expect("spawn excess window");
+    let err3 = fetch_backfill_window(&[tcp_ep(addr3)], None, None, Some(2))
+        .expect_err("backfill exceeding requested max_frames must be rejected");
+    let _ = h3.join();
+    assert!(err3.to_string().contains("limit"));
+}
+
+#[test]
+fn history_summary_rejects_malformed_server_replies() {
+    let host_a = HostId::new("host-a").expect("host a");
+    let host_b = HostId::new("host-b").expect("host b");
+    let row = |ts| HistorySampleSummary {
+        timestamp_ms: ts,
+        health: HealthState::Healthy,
+        partial: false,
+    };
+
+    // 1. Summary chunk #2 switches host_id.
+    let (addr1, h1) = spawn_canned_pipelined_reply_server(vec![
+        ServerMessage::History(HistoryReply::SummaryChunk {
+            host_id: host_a.clone(),
+            first_ms: 1_000,
+            last_ms: 2_000,
+            total_count: 2,
+            samples: vec![row(1_000)],
+            done: false,
+        }),
+        ServerMessage::History(HistoryReply::SummaryChunk {
+            host_id: host_b,
+            first_ms: 1_000,
+            last_ms: 2_000,
+            total_count: 2,
+            samples: vec![row(2_000)],
+            done: true,
+        }),
+    ])
+    .expect("spawn mixed host summary");
+    assert!(fetch_history_summary(&[tcp_ep(addr1)], None, None).is_err());
+    let _ = h1.join();
+
+    // 2. Summary chunk repeats timestamp (non-increasing).
+    let (addr2, h2) = spawn_canned_pipelined_reply_server(vec![ServerMessage::History(
+        HistoryReply::SummaryChunk {
+            host_id: host_a.clone(),
+            first_ms: 1_000,
+            last_ms: 1_000,
+            total_count: 2,
+            samples: vec![row(1_000), row(1_000)],
+            done: true,
+        },
+    )])
+    .expect("spawn duplicate ts summary");
+    assert!(fetch_history_summary(&[tcp_ep(addr2)], None, None).is_err());
+    let _ = h2.join();
+
+    // 3. Summary chunk finishes with fewer samples than advertised total_count.
+    let (addr3, h3) = spawn_canned_pipelined_reply_server(vec![ServerMessage::History(
+        HistoryReply::SummaryChunk {
+            host_id: host_a,
+            first_ms: 1_000,
+            last_ms: 3_000,
+            total_count: 3,
+            samples: vec![row(1_000)],
+            done: true,
+        },
+    )])
+    .expect("spawn truncated summary");
+    assert!(fetch_history_summary(&[tcp_ep(addr3)], None, None).is_err());
+    let _ = h3.join();
+}
+
+#[test]
+fn history_exact_pair_rejects_mismatched_timestamps() {
+    let mut sim = SimCollector::new(7);
+    let mut snaps = sim.preseed_history(3);
+    let wrong_after = snaps.pop().expect("s2");
+    let wrong_before = snaps.pop().expect("s1");
+    let req_from = snaps.pop().expect("s0").timestamp_ms;
+    let req_to = wrong_after.timestamp_ms;
+    let (addr, handle) =
+        spawn_canned_pipelined_reply_server(vec![ServerMessage::History(HistoryReply::Pair {
+            before: CompactedSnapshot::from_snapshot(wrong_before),
+            after: CompactedSnapshot::from_snapshot(wrong_after),
+            baseline_period: None,
+        })])
+        .expect("spawn wrong pair");
+    let err = fetch_history_exact_pair(&[tcp_ep(addr)], req_from, req_to)
+        .expect_err("mismatched exact pair timestamps must be rejected");
+    let _ = handle.join();
+    assert!(matches!(err, HistoryFetchError::Transport(_)));
+}
+
+fn spawn_repeating_denied_server() -> io::Result<(SocketAddr, Arc<AtomicBool>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        )
+                    {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                        let _ = read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        );
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Error {
+                                message: String::from("permission_denied: MonitoringReadOnly"),
+                            },
+                        );
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, stop, handle))
+}
+
+#[test]
+fn policy_denial_on_first_endpoint_is_terminal_without_falling_through() {
+    let (denied_addr, stop_denied, denied_srv) =
+        spawn_repeating_denied_server().expect("spawn denied");
+
+    // Endpoint 2 counts connections; it must NEVER be contacted after endpoint 1's denial.
+    let backup_listener = TcpListener::bind("127.0.0.1:0").expect("bind backup");
+    backup_listener.set_nonblocking(true).expect("nonblocking");
+    let backup_addr = backup_listener.local_addr().expect("addr");
+    let backup_conns = Arc::new(AtomicUsize::new(0));
+    let backup_conns_srv = Arc::clone(&backup_conns);
+    let stop_backup = Arc::new(AtomicBool::new(false));
+    let stop_backup_srv = Arc::clone(&stop_backup);
+    let backup_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_backup_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            match backup_listener.accept() {
+                Ok((_sock, _)) => {
+                    let _ = backup_conns_srv.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let endpoints = [tcp_ep(denied_addr), tcp_ep(backup_addr)];
+    assert!(
+        fetch_history_summary(&endpoints, None, None)
+            .expect_err("summary must fail")
+            .to_string()
+            .contains("permission_denied")
+    );
+    assert!(
+        fetch_history_peak_pair(&endpoints)
+            .expect_err("peak must fail")
+            .to_string()
+            .contains("permission_denied")
+    );
+    assert!(
+        probe_endpoints(&endpoints)
+            .expect_err("probe must fail")
+            .to_string()
+            .contains("permission_denied")
+    );
+    assert!(
+        fetch_backfill_window(&endpoints, None, None, None)
+            .expect_err("window must fail")
+            .to_string()
+            .contains("permission_denied")
+    );
+
+    stop_denied.store(true, Ordering::Release);
+    stop_backup.store(true, Ordering::Release);
+    let _ = denied_srv.join();
+    let _ = backup_srv.join();
+    assert_eq!(
+        backup_conns.load(Ordering::Acquire),
+        0,
+        "terminal policy denial must not fall through to secondary endpoints"
+    );
+}
+
+#[test]
+fn short_suspend_overflowing_small_ring_preserves_system_suspend_wake_gap() {
+    let mut collector = DenseHostCollector::new(61, SimScenario::MlDataloader, "wake-box", 12);
+    let preseed = collector.preseed(4);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(3),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn tiny-ring daemon");
+    let (srv_addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let ep = tcp_ep(srv_addr);
+
+    // Huge gap threshold so supervisor's threshold check alone would clear pending wake reason.
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("wake-box").expect("id"),
+            endpoints: vec![ep.clone()],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            gap_threshold_ms: 60_000,
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut last_ts_before_suspend = None;
+    let d1 = Instant::now() + Duration::from_secs(5);
+    while last_ts_before_suspend.is_none() && Instant::now() < d1 {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Tick { snapshot, .. } = upd {
+                last_ts_before_suspend = Some(snapshot.timestamp_ms);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(last_ts_before_suspend.is_some());
+
+    // Suspend and wait until the worker confirms suspension, tracking the final tick seen.
+    manager.notify_system_suspend();
+    let mut saw_suspended = false;
+    let susp_deadline = Instant::now() + Duration::from_secs(3);
+    while !saw_suspended && Instant::now() < susp_deadline {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Tick { snapshot, .. } => {
+                    last_ts_before_suspend = Some(snapshot.timestamp_ms);
+                }
+                PeerUpdate::Status {
+                    status: baro_core::hosts::PeerStatus::Reconnecting { last_error },
+                    ..
+                } if last_error.as_deref() == Some("system suspended") => {
+                    saw_suspended = true;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_suspended, "worker did not enter suspended state");
+    let cut_ts = last_ts_before_suspend.expect("tick before suspend");
+
+    let overflow_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let win = fetch_backfill_window(std::slice::from_ref(&ep), Some(cut_ts), None, None)
+            .expect("probe overflow");
+        if matches!(
+            win.session_meta.as_ref().map(|m| m.backfill_continuity),
+            Some(BackfillContinuity::RingOverflow { last_evicted_ms, .. })
+                if last_evicted_ms > cut_ts
+        ) {
+            break;
+        }
+        assert!(Instant::now() < overflow_deadline, "ring did not overflow");
+        thread::sleep(Duration::from_millis(30));
+    }
+    manager.notify_system_wake();
+
+    let mut wake_gap = None;
+    let d2 = Instant::now() + Duration::from_secs(5);
+    while wake_gap.is_none() && Instant::now() < d2 {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::StaleGap { gap, .. } = upd {
+                wake_gap = Some(gap);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let gap = wake_gap.expect("short suspend + ring overflow must emit explicit gap");
+    assert_eq!(gap.reason, GapReason::SystemSuspendWake);
+
+    drop(manager);
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
+    let (server, srv_addr, accept_h, _) =
+        spawn_tcp_dense_daemon(71, SimScenario::MlDataloader, "eof-box", 8, 0, 5)
+            .expect("spawn server");
+
+    // Proxy drops connection #1 before Hello (transient EOF), forwards connection #2 (one-shot
+    // legacy fallback), then after we drop #2 forwards connection #3 with SubscribeSession intact.
+    let proxy = SwitchableTcpProxy::start_with_initial_drops(srv_addr, 1).expect("start proxy");
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("eof-box").expect("id"),
+            endpoints: vec![proxy.endpoint()],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            ..ManagerConfig::default()
+        },
+    );
+
+    // Wait for one-shot legacy fallback connection #2 to deliver ticks.
+    let mut got_tick = false;
+    let d1 = Instant::now() + Duration::from_secs(5);
+    while !got_tick && Instant::now() < d1 {
+        for upd in manager.drain_updates() {
+            if matches!(upd, PeerUpdate::Tick { .. }) {
+                got_tick = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(got_tick, "fallback connection did not stream ticks");
+    assert!(manager.peer_session_info(0).is_none());
+
+    // Drop connection #2 so the worker reconnects on #3 and renegotiates SubscribeSession.
+    proxy.retarget(srv_addr);
+
+    let d2 = Instant::now() + Duration::from_secs(6);
+    while manager.peer_session_info(0).is_none() && Instant::now() < d2 {
+        let _ = manager.drain_updates();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let info = manager
+        .peer_session_info(0)
+        .expect("reconnect after transient pre-Hello EOF must restore SessionMeta");
+    assert_eq!(info.instance_id, server.instance_id());
+    assert!(info.persistent_daemon);
+    assert!(proxy.accepted_count() >= 3);
+
+    drop(manager);
+    drop(proxy);
+    server.shutdown();
+    let _ = accept_h.join();
 }

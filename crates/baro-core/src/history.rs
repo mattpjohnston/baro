@@ -49,6 +49,23 @@ impl HistoryStore {
         }
     }
 
+    /// Wraps an already-chronological list of shared snapshots without deep-cloning frames.
+    ///
+    /// Used by daemon query handlers to snapshot immutable `Arc<SystemSnapshot>` handles under
+    /// the collector mutex and run read-only analysis (`peak_pair`, summary scans) lock-free.
+    #[must_use]
+    pub fn from_shared_frames(frames: Vec<Arc<SystemSnapshot>>, capacity: NonZeroUsize) -> Self {
+        let effective_capacity =
+            NonZeroUsize::new(frames.len()).map_or(capacity, |n| n.max(capacity));
+        Self {
+            frames: VecDeque::from(frames),
+            capacity: effective_capacity,
+            compacted_through_ts: None,
+            deferred_pinned_ts: None,
+            last_evicted_ts: None,
+        }
+    }
+
     /// Creates a ring buffer sized for 5 minutes at 1 Hz (300 frames).
     #[must_use]
     pub fn default_five_minutes() -> Self {
