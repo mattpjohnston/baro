@@ -193,9 +193,11 @@ impl BackupUiState {
         if key.kind == KeyEventKind::Release {
             return BackupKeyOutcome::Ignore;
         }
+        let is_repeat = key.kind == KeyEventKind::Repeat;
         let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
         if key.modifiers == KeyModifiers::CONTROL
             && key.code == KeyCode::Char('u')
+            && !is_repeat
             && self.view == BackupView::Form
             && self.focused_row() == BackupRow::Path
         {
@@ -207,30 +209,38 @@ impl BackupUiState {
             return BackupKeyOutcome::Ignore;
         }
         match self.view {
-            BackupView::Form => self.handle_form_key(key.code),
-            BackupView::Preview { scroll } => self.handle_preview_key(key.code, scroll),
+            BackupView::Form => self.handle_form_key(key.code, is_repeat),
+            BackupView::Preview { scroll } => self.handle_preview_key(key.code, scroll, is_repeat),
         }
     }
 
-    fn handle_form_key(&mut self, code: KeyCode) -> BackupKeyOutcome {
+    fn handle_form_key(&mut self, code: KeyCode, is_repeat: bool) -> BackupKeyOutcome {
         let rows = self.rows();
         let row = self.focused_row();
         match code {
-            KeyCode::Esc => return BackupKeyOutcome::Close,
+            KeyCode::Esc if !is_repeat => return BackupKeyOutcome::Close,
             KeyCode::Up | KeyCode::BackTab => self.focus = self.focus.saturating_sub(1),
+            KeyCode::Char('k') if row != BackupRow::Path => {
+                self.focus = self.focus.saturating_sub(1);
+            }
             KeyCode::Down | KeyCode::Tab => {
                 self.focus = (self.focus + 1).min(rows.len().saturating_sub(1));
             }
-            KeyCode::Enter => self.primary_action(),
+            KeyCode::Char('j') if row != BackupRow::Path => {
+                self.focus = (self.focus + 1).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::Enter if !is_repeat => self.primary_action(),
             KeyCode::Backspace if row == BackupRow::Path => {
                 self.path.pop();
                 self.path_edited();
             }
-            KeyCode::Char(ch) if row == BackupRow::Path => {
+            KeyCode::Char(ch) if row == BackupRow::Path && !ch.is_control() => {
                 self.path.push(ch);
                 self.path_edited();
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => self.toggle(row, code),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if !is_repeat => {
+                self.toggle(row, code);
+            }
             _ => return BackupKeyOutcome::Ignore,
         }
         BackupKeyOutcome::Redraw
@@ -302,11 +312,16 @@ impl BackupUiState {
         match export_to_file(&self.paths, &selection, &path, self.confirm_replace) {
             Ok(report) => {
                 self.confirm_replace = false;
-                let mut text = format!(
-                    "Exported {} host(s) to {}",
-                    report.hosts.len(),
-                    path.display()
-                );
+                let section_count = report.sections.iter().count();
+                let mut text = if report.hosts.is_empty() {
+                    format!("Exported {section_count} section(s) to {}", path.display())
+                } else {
+                    format!(
+                        "Exported {section_count} section(s) ({} host(s)) to {}",
+                        report.hosts.len(),
+                        path.display()
+                    )
+                };
                 if !report.omitted_endpoints.is_empty() {
                     let _ = write!(
                         text,
@@ -377,9 +392,14 @@ impl BackupUiState {
         }
     }
 
-    fn handle_preview_key(&mut self, code: KeyCode, scroll: usize) -> BackupKeyOutcome {
+    fn handle_preview_key(
+        &mut self,
+        code: KeyCode,
+        scroll: usize,
+        is_repeat: bool,
+    ) -> BackupKeyOutcome {
         match code {
-            KeyCode::Esc | KeyCode::Backspace => {
+            KeyCode::Esc | KeyCode::Backspace if !is_repeat => {
                 self.view = BackupView::Form;
                 self.pending = None;
             }
@@ -403,11 +423,11 @@ impl BackupUiState {
                     scroll: scroll.saturating_sub(10),
                 };
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p') if !is_repeat => {
                 self.policy = self.policy.next();
                 self.preview();
             }
-            KeyCode::Char('y') | KeyCode::Enter => self.confirm_restore(),
+            KeyCode::Char('y') | KeyCode::Enter if !is_repeat => self.confirm_restore(),
             _ => return BackupKeyOutcome::Ignore,
         }
         BackupKeyOutcome::Redraw
@@ -749,8 +769,11 @@ fn push_host_details(
             }
         }
     }
-    lines.push(Line::styled(
-        " Nothing connects until you open a host.",
-        muted,
-    ));
+    for line in wrap_lines(
+        " ",
+        "Import writes local files only; it never runs remote operations or imports device trust.",
+        width,
+    ) {
+        lines.push(Line::styled(line, muted));
+    }
 }

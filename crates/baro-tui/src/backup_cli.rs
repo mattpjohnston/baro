@@ -485,7 +485,10 @@ fn write_diff_text(
     }
     write_hosts(out, &diff.included_hosts)?;
     if !diff.included_hosts.is_empty() {
-        writeln!(out, "Nothing connects until you open a host.")?;
+        writeln!(
+            out,
+            "Import writes local files only; it never runs remote operations or imports device trust."
+        )?;
     }
     Ok(())
 }

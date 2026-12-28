@@ -111,7 +111,7 @@ All views consume the same normalized telemetry schema on Linux, macOS and Windo
 
 ## Back up and move settings
 
-A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Restoring only writes local files; nothing connects until you open a host. Pair again on the new machine for `pair://` routes.
+A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only; it never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.
 
 - **Desktop** — Choose **Back up or restore settings** in the command palette or the **Manage** window. Pick sections and hosts, enter a file path, preview changes and conflicts, then confirm or cancel.
 - **Terminal** — Press `b`. Tab moves between rows, Space toggles the mode, sections and hosts, Ctrl+U clears the file path, Enter exports or loads and previews, `p` changes the conflict policy, `y` restores and Escape cancels.
