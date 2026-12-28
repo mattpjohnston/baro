@@ -47,6 +47,7 @@ pub enum GuiAction {
     OpenPreferences,
     OpenManageLenses,
     OpenManageHosts,
+    OpenSettingsBackup,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -285,6 +286,12 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             "Client preferences (appearance, motion, density)",
             "",
             GuiAction::OpenPreferences,
+        ),
+        (
+            "Settings",
+            "Back up or restore settings",
+            "",
+            GuiAction::OpenSettingsBackup,
         ),
         (
             "Overlay",

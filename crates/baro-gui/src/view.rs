@@ -40,6 +40,7 @@ use crate::actions::{
     CloseWindow, CycleHudCorner, CycleTrayReadout, GuiAction, ToggleHudOverlay, ToggleQuickGlance,
     WorkspaceKeyOutcome, lens_shortcut, map_workspace_key,
 };
+use crate::backup_modal::{BackupModal, render_backup_modal};
 use crate::handoff::{
     DebugWindowMetrics, GuiDebugStateConfig, apply_handoff_to_gui_state, build_gui_debug_state,
     emit_gui_debug_state,
@@ -849,6 +850,8 @@ pub struct BaroGuiView {
     pub state: GuiState,
     /// Daemon settings dialog; locked to its target when opened until closed.
     pub settings: SettingsEditor,
+    /// Settings backup and restore dialog.
+    pub backup: BackupModal,
     settings_backend: SettingsBackend,
     active_settings_backend: SettingsBackend,
     source: TelemetrySource,
@@ -967,6 +970,7 @@ impl BaroGuiView {
         let mut view = Self {
             state,
             settings: SettingsEditor::default(),
+            backup: BackupModal::new(barod::backup::SettingsPaths::from_env()),
             active_settings_backend: init_backend.clone(),
             settings_backend: init_backend,
             source,
@@ -2159,6 +2163,7 @@ impl BaroGuiView {
                 self.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 cx.notify();
             }
+            GuiAction::OpenSettingsBackup => self.open_settings_backup(cx),
             GuiAction::OpenReportPreview => {
                 self.open_report_modal();
                 cx.notify();
@@ -2194,6 +2199,7 @@ impl BaroGuiView {
         if self.settings.open || self.manager.open {
             return;
         }
+        self.backup.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -3189,6 +3195,9 @@ impl BaroGuiView {
         if self.manager.open {
             content = content.child(self.management_sheet(pal, cx));
         }
+        if self.backup.open && !self.state.palette_open {
+            content = content.child(render_backup_modal(&self.backup, pal, chrome, cx));
+        }
         if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 ReportModalInput {
@@ -3357,10 +3366,16 @@ impl Render for BaroGuiView {
             .text_color(pal.text_primary)
             .font_features(tabular_features())
             .on_action::<crate::actions::AboutBaro>(cx.listener(|this, _, _, cx| {
+                if !this.manager.open && !this.settings.open {
+                    this.backup.close();
+                }
                 this.show_information(GuiAction::About, cx);
             }))
             .on_action::<crate::actions::GettingStarted>(cx.listener(|this, _, _, cx| {
                 if !this.is_offline_report_mode() {
+                    if !this.manager.open && !this.settings.open {
+                        this.backup.close();
+                    }
                     this.show_information(GuiAction::Guide, cx);
                 }
             }))
@@ -3507,6 +3522,11 @@ impl BaroGuiView {
                 _ => {}
             }
         }
+        if self.backup.open {
+            self.backup_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.manager.open {
             self.manage_key(ev, cx);
             cx.stop_propagation();
@@ -3520,6 +3540,7 @@ impl BaroGuiView {
 
     fn modal_open(&self) -> bool {
         self.manager.open
+            || self.backup.open
             || self.settings.open
             || self.prefs_ui.open
             || self.state.palette_open
@@ -7550,6 +7571,7 @@ impl BaroGuiView {
     fn open_settings_with_backend(&mut self, backend: SettingsBackend, cx: &mut Context<Self>) {
         self.close_palette_view();
         self.close_report_modal();
+        self.backup.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -8634,6 +8656,7 @@ impl BaroGuiView {
             return;
         }
         self.close_report_modal();
+        self.backup.close();
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();
@@ -10073,8 +10096,43 @@ impl LiveStatusRegion {
         epoch: u64,
         pal: &GuiPalette,
     ) -> Self {
+        Self::modal_status(
+            "report-status",
+            "baro-report-status",
+            text,
+            is_error,
+            epoch,
+            pal,
+        )
+    }
+
+    pub(crate) fn backup_status(
+        text: String,
+        is_error: bool,
+        epoch: u64,
+        pal: &GuiPalette,
+    ) -> Self {
+        Self::modal_status(
+            "backup-status",
+            "baro-backup-status",
+            text,
+            is_error,
+            epoch,
+            pal,
+        )
+    }
+
+    /// Status strip under a modal header; `epoch` re-announces repeated text.
+    fn modal_status(
+        id: &'static str,
+        selector: &'static str,
+        text: String,
+        is_error: bool,
+        epoch: u64,
+        pal: &GuiPalette,
+    ) -> Self {
         Self {
-            id: ("report-status", epoch).into(),
+            id: (id, epoch).into(),
             role: if is_error {
                 gpui::Role::Alert
             } else {
@@ -10087,7 +10145,7 @@ impl LiveStatusRegion {
             },
             text: text.clone(),
             content: div()
-                .debug_selector(|| String::from("baro-report-status"))
+                .debug_selector(move || String::from(selector))
                 .px_3()
                 .py_1p5()
                 .border_b_1()

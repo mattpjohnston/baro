@@ -11,6 +11,7 @@ use crate::manage::{self, AcceptInviteField, HostField, LensField, ManageJob, Ma
 #[derive(Debug, Clone, Copy)]
 enum Command {
     Tab,
+    Backup,
     Select(usize),
     Move(bool),
     Reorder(bool),
@@ -46,6 +47,98 @@ enum Command {
 }
 
 impl BaroGuiView {
+    /// Opens the settings backup and restore dialog. Ignored in the offline report viewer and
+    /// while daemon settings or an unfinished Manage edit is open.
+    pub fn open_settings_backup(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() || self.settings.open {
+            return;
+        }
+        if self.manager.open {
+            if self.manager.busy
+                || self.manager.editing()
+                || self.manager.pair.open
+                || self.manager.staged.is_some()
+            {
+                return;
+            }
+            self.manager.close();
+            self.restore_invalid_file_notices_on_manager_close();
+        }
+        self.close_palette_view();
+        self.close_report_modal();
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
+        let _ = self.apply_pending_lenses_if_ready();
+        self.backup.open();
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings_backup(&mut self, cx: &mut Context<Self>) {
+        self.backup.close();
+        cx.notify();
+    }
+
+    pub(crate) fn activate_backup_control(
+        &mut self,
+        control: crate::backup_modal::BackupControl,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self.backup.activate(control);
+        self.finish_backup_input(outcome, cx);
+    }
+
+    pub(super) fn backup_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        if ev.is_held && matches!(key, "enter" | "escape" | "space") {
+            return;
+        }
+        let command = ks.modifiers.control || ks.modifiers.platform;
+        if command
+            && key == "v"
+            && self.backup.focused() == crate::backup_modal::BackupControl::Path
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.backup.paste(&text);
+                cx.notify();
+            }
+            return;
+        }
+        let typed = ks
+            .key_char
+            .as_deref()
+            .or_else(|| (key.chars().count() == 1).then_some(key));
+        let non_typing_mod = command || (ks.modifiers.alt && !ev.prefer_character_input);
+        let outcome = self
+            .backup
+            .handle_key(key, ks.modifiers.shift, non_typing_mod, typed);
+        self.finish_backup_input(outcome, cx);
+    }
+
+    fn finish_backup_input(
+        &mut self,
+        outcome: crate::backup_modal::BackupOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::backup_modal::BackupOutcome;
+        match outcome {
+            BackupOutcome::Ignored => return,
+            BackupOutcome::Changed => {}
+            BackupOutcome::Close => self.backup.close(),
+            BackupOutcome::Restored => {
+                // Reload restored lenses, hosts, and preferences immediately.
+                let _ = self.reload_external_preferences_now(cx);
+                if !self.poll_external_client_preferences(cx) {
+                    self.prefs_ui.last_poll = Instant::now()
+                        .checked_sub(Duration::from_secs(2))
+                        .unwrap_or_else(Instant::now);
+                    self.refresh_client_preferences(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_manager(&mut self, cx: &mut Context<Self>) {
         self.open_manager_tab(self.manager.tab, cx);
     }
@@ -54,6 +147,7 @@ impl BaroGuiView {
         if self.is_offline_report_mode() || self.settings.open {
             return;
         }
+        self.backup.close();
         if self.manager.open {
             if !self.manager.busy && !self.manager.editing() && !self.manager.pair.open {
                 self.manager.tab = tab;
@@ -1077,6 +1171,7 @@ impl BaroGuiView {
                     self.open_settings_for_endpoints(&label, &endpoints, cx);
                 }
             }
+            Command::Backup => self.open_settings_backup(cx),
             Command::Tab => {
                 self.manager.switch_tab();
                 self.prefs_watch.manage_scroll = ScrollHandle::new();
@@ -1232,6 +1327,7 @@ impl BaroGuiView {
             "d" => Command::Remove,
             "r" if lens => Command::Restore,
             "p" if !lens => Command::Probe,
+            "b" => Command::Backup,
             "c" if !lens => Command::HostSettings,
             "g" if !lens => Command::PairOpenPanel,
             "p" if ks.modifiers.shift => Command::Target,
@@ -1894,15 +1990,19 @@ impl BaroGuiView {
             (content, footer) = self.pair_panel_content(content, footer, pal, control);
         } else {
             let lenses = m.tab == ManageTab::Lenses;
-            header = header.child(control(
-                if lenses {
-                    "Manage hosts".into()
-                } else {
-                    "Manage lenses".into()
-                },
-                false,
-                Command::Tab,
-            ));
+            let switch = if lenses {
+                "Manage hosts"
+            } else {
+                "Manage lenses"
+            };
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(control(switch.into(), false, Command::Tab))
+                    .child(control("Back up or restore".into(), false, Command::Backup)),
+            );
             (content, footer) = self.management_list(content, footer, control);
             footer = footer.child(control("Done".into(), true, Command::Cancel));
         }

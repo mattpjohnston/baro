@@ -1,6 +1,7 @@
 //! Native GPUI desktop application and view-model state for `baro`.
 
 pub mod actions;
+pub mod backup_modal;
 pub mod handoff;
 pub mod hud;
 pub mod manage;

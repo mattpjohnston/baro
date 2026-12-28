@@ -2368,6 +2368,7 @@ impl GuiState {
             | GuiAction::OpenPreferences
             | GuiAction::OpenManageLenses
             | GuiAction::OpenManageHosts
+            | GuiAction::OpenSettingsBackup
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
