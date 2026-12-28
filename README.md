@@ -109,6 +109,14 @@ Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses
 
 All views consume the same normalized telemetry schema on Linux, macOS and Windows. Available metrics depend on OS APIs, hardware, drivers and process permissions. The Gaming HUD can operate with CPU and GPU telemetry while waiting for game frame timing.
 
+## Back up and move settings
+
+A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Restoring only writes local files; nothing connects until you open a host. Pair again on the new machine for `pair://` routes.
+
+- **Desktop** — Choose **Back up or restore settings** in the command palette or the **Manage** window. Pick sections and hosts, enter a file path, preview changes and conflicts, then confirm or cancel.
+- **Terminal** — Press `b`. Tab moves between rows, Space toggles the mode, sections and hosts, Ctrl+U clears the file path, Enter exports or loads and previews, `p` changes the conflict policy, `y` restores and Escape cancels.
+- **Command line** — `baro backup export --file settings.json`, then `baro backup validate`, `baro backup preview` and `baro backup restore --yes` on the other machine. `--include`, `--hosts`, `--on-conflict fail|skip|overwrite` and `--json` work the same way everywhere. Exit 3 means conflicts or missing lenses block the restore and nothing changed.
+
 ## Daemon settings
 
 This development revision uses protocol v3 for network evidence. Install matching clients and daemon on each peer. If upgrading from v2, stop the old daemon with the old client when ready to lose its in-memory history.

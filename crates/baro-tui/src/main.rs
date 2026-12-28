@@ -39,6 +39,7 @@ use baro_core::settings::DaemonSettings;
 use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
+use baro_tui::backup_cli::{BackupAction, BackupCliError, run_backup_action};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
@@ -286,6 +287,12 @@ enum Command {
     },
     /// Open a validated `baro://` handoff URI targeting a host, window, lens, or workload.
     Open(OpenArgs),
+    /// Export, validate, preview and restore portable settings backups.
+    #[command(after_help = baro_tui::backup_cli::BACKUP_AFTER_HELP)]
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -615,6 +622,9 @@ fn main() -> ExitCode {
             if let Some(prefs_err) = err.downcast_ref::<PrefsCliError>() {
                 return ExitCode::from(prefs_err.exit_code);
             }
+            if let Some(backup_err) = err.downcast_ref::<BackupCliError>() {
+                return ExitCode::from(backup_err.exit_code);
+            }
             if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
                 return ExitCode::from(cli_err.exit_code);
             }
@@ -904,6 +914,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Command::Report { action } => return handle_report_cmd(&action),
             Command::Open(args) => return handle_open_cmd(&args),
+            Command::Backup { action } => {
+                let mut out = io::stdout().lock();
+                return Ok(run_backup_action(&action, &mut out)?);
+            }
         }
     }
 

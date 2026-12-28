@@ -22,7 +22,7 @@ Running monitors refresh saved lenses and hosts live without restarting. Close a
 
 ## Make a view for a server
 
-Run these commands on the machine where you use the clients. A preferred lens changes how this client displays a host. The remote daemon and other machines’ preferences stay unchanged. [Planned backups and opt-in sync](PLAN.md#how-the-workflows-fit-together) will let you move selected preferences between devices. Replace `home-lab` with a host label from `baro hosts list` (or a multi-host demo name such as `mac-studio`, `linux-ml`, or `win-gaming`). Use `--local` to target the physical local machine explicitly—even if `hosts.json` also contains a saved host named `local`—or pass `local` when no saved host uses that name.
+Run these commands on the machine where you use the clients. A preferred lens changes how this client displays a host. The remote daemon and other machines’ preferences stay unchanged. To move lenses and per-host choices to another device, use a [settings backup](README.md#back-up-and-move-settings); opt-in sync is [planned](PLAN.md#how-the-workflows-fit-together). Replace `home-lab` with a host label from `baro hosts list` (or a multi-host demo name such as `mac-studio`, `linux-ml`, or `win-gaming`). Use `--local` to target the physical local machine explicitly—even if `hosts.json` also contains a saved host named `local`—or pass `local` when no saved host uses that name.
 
 ```sh
 baro lenses create "Database" --from Server --filter postgres --sort memory

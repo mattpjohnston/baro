@@ -23,6 +23,7 @@ use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::{LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec, PeerUpdate};
 
+use crate::backup_ui::{BackupKeyOutcome, BackupUiState};
 use crate::client_prefs::{
     ClientPrefsCommand, ClientPrefsEditor, ClientPrefsEvent, ClientPrefsKeyOutcome,
 };
@@ -65,6 +66,7 @@ pub enum InputMode {
     Settings,
     Help,
     ReportPreview,
+    Backup,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -248,6 +250,7 @@ pub struct AppState {
     pub client_prefs: ClientPrefsEditor,
     pub lens_manager: LensManagerState,
     pub host_manager: HostManagerState,
+    pub backup_ui: BackupUiState,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
     pub debug_state_notice: Option<String>,
@@ -316,6 +319,7 @@ impl AppState {
             client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
+            backup_ui: BackupUiState::default(),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -406,6 +410,7 @@ impl AppState {
             client_prefs: ClientPrefsEditor::default(),
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
+            backup_ui: BackupUiState::default(),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -2291,6 +2296,7 @@ impl AppState {
             InputMode::Settings => return self.handle_settings_mode_key(key),
             InputMode::Help => return self.handle_help_key(key),
             InputMode::ReportPreview => return self.handle_report_preview_key(key),
+            InputMode::Backup => return self.handle_backup_key(key),
             InputMode::Normal => {}
         }
 
@@ -2300,6 +2306,9 @@ impl AppState {
         }
         if key.kind == KeyEventKind::Repeat {
             return self.handle_repeat_key(key.code);
+        }
+        if key.code == KeyCode::Char('b') && self.open_backup() {
+            return LoopAction::Redraw;
         }
         self.handle_normal_key(key.code)
     }
@@ -2570,6 +2579,27 @@ impl AppState {
                 LoopAction::Redraw
             }
             _ => LoopAction::Ignore,
+        }
+    }
+
+    /// Opens the backup and restore flow; unavailable while viewing an offline report.
+    fn open_backup(&mut self) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        self.backup_ui.open();
+        self.input_mode = InputMode::Backup;
+        true
+    }
+
+    fn handle_backup_key(&mut self, key: KeyEvent) -> LoopAction {
+        match self.backup_ui.handle_key(key) {
+            BackupKeyOutcome::Ignore => LoopAction::Ignore,
+            BackupKeyOutcome::Redraw => LoopAction::Redraw,
+            BackupKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
         }
     }
 

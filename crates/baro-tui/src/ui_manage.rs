@@ -65,15 +65,15 @@ pub(crate) fn render_host_manager(
     }
 }
 
-struct ModalChrome {
-    hdr: Option<Rect>,
-    top_rule: Option<Rect>,
-    body: Rect,
-    bot_rule: Option<Rect>,
-    ftr: Option<Rect>,
+pub(crate) struct ModalChrome {
+    pub(crate) hdr: Option<Rect>,
+    pub(crate) top_rule: Option<Rect>,
+    pub(crate) body: Rect,
+    pub(crate) bot_rule: Option<Rect>,
+    pub(crate) ftr: Option<Rect>,
 }
 
-fn split_modal_chrome(area: Rect) -> ModalChrome {
+pub(crate) fn split_modal_chrome(area: Rect) -> ModalChrome {
     if area.height < 6 {
         return ModalChrome {
             hdr: None,
@@ -100,7 +100,7 @@ fn split_modal_chrome(area: Rect) -> ModalChrome {
     }
 }
 
-fn render_modal_header(
+pub(crate) fn render_modal_header(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &str,
@@ -133,7 +133,12 @@ fn render_modal_header(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_modal_footer(frame: &mut Frame<'_>, area: Rect, hint: &str, palette: &ThemePalette) {
+pub(crate) fn render_modal_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    hint: &str,
+    palette: &ThemePalette,
+) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             truncate(hint, usize::from(area.width)),
