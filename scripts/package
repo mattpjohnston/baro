@@ -444,6 +444,28 @@ def render_rpm_spec(
     )
 
 
+def render_macos_info_plist(version: str) -> dict[str, object]:
+    """Build macOS Baro.app Info.plist metadata including the `baro://` URL scheme."""
+    short_version = version.split("-")[0]
+    return {
+        "CFBundleExecutable": "baro-gui",
+        "CFBundleIconFile": "Baro.icns",
+        "CFBundleIdentifier": "com.github.mattpjohnston.baro",
+        "CFBundleName": "Baro",
+        "CFBundleShortVersionString": short_version,
+        "CFBundleVersion": short_version,
+        "CFBundlePackageType": "APPL",
+        "NSHighResolutionCapable": True,
+        "CFBundleURLTypes": [
+            {
+                "CFBundleURLName": "com.github.mattpjohnston.baro.handoff",
+                "CFBundleTypeRole": "Viewer",
+                "CFBundleURLSchemes": ["baro"],
+            }
+        ],
+    }
+
+
 def render_appimage_apprun() -> str:
     return """#!/bin/sh
 set -eu
@@ -1440,19 +1462,7 @@ def main() -> None:
             for helper in packaged_bins[1:]:
                 output("codesign", "--force", "--sign", "-", helper)
             with (tools.parent / "Info.plist").open("wb") as plist:
-                plistlib.dump(
-                    {
-                        "CFBundleExecutable": "baro-gui",
-                        "CFBundleIconFile": "Baro.icns",
-                        "CFBundleIdentifier": "com.github.mattpjohnston.baro",
-                        "CFBundleName": "Baro",
-                        "CFBundleShortVersionString": version.split("-")[0],
-                        "CFBundleVersion": version.split("-")[0],
-                        "CFBundlePackageType": "APPL",
-                        "NSHighResolutionCapable": True,
-                    },
-                    plist,
-                )
+                plistlib.dump(render_macos_info_plist(version), plist)
             output("codesign", "--force", "--sign", "-", stage / "Baro.app")
             output("codesign", "--verify", "--deep", "--strict", stage / "Baro.app")
             (stage / "Applications").symlink_to("/Applications")

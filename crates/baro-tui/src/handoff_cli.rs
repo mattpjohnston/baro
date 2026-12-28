@@ -1,0 +1,417 @@
+//! CLI/TUI `--debug-state` JSON introspection, `baro://` handoff routing, and RAII shutdown guard.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, ValueEnum};
+
+use baro_core::handoff::{
+    DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugCursorState,
+    DebugGapState, DebugHandoffState, DebugHostEntry, DebugInterface, DebugPinnedPair,
+    DebugSelectionState, DebugStateSnapshot, DebugStreamSummary, DebugWindowState, HandoffError,
+    HandoffRequest, HistoryCursorTarget, ShutdownReason, ShutdownReport, debug_transport_tag,
+    evaluate_window_close_shutdown, find_matching_workload_id, offline_report_debug_host,
+    peer_status_tag, resolve_handoff_lens_index, resolve_history_cursor, sanitize_debug_host_label,
+    sanitize_debug_text, summarize_debug_streams, write_debug_state_file,
+};
+use baro_core::hosts::PeerStatus;
+use baro_core::sim::SimScenario;
+use barod::client::MultiHostManager;
+
+use crate::app::{AppState, ComparisonState};
+use crate::theme::ThemeKind;
+
+/// Demo simulation scenario flag shared by `baro open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum OpenDemoScenario {
+    #[default]
+    Ml,
+    Agents,
+    Gaming,
+}
+
+impl From<OpenDemoScenario> for SimScenario {
+    fn from(val: OpenDemoScenario) -> Self {
+        match val {
+            OpenDemoScenario::Ml => Self::MlDataloader,
+            OpenDemoScenario::Agents => Self::AgentsMemory,
+            OpenDemoScenario::Gaming => Self::GamingStutter,
+        }
+    }
+}
+
+/// Arguments for `baro open <baro://...>`.
+#[derive(Debug, Clone, Args)]
+// REASON(2026-12-28): Clap subcommand flags map directly to independent CLI options.
+#[allow(clippy::struct_excessive_bools)]
+pub struct OpenArgs {
+    /// Validated `baro://` handoff URI (`baro://host/<alias>?...` or `baro://open?...`).
+    #[arg(value_name = "BARO_URI")]
+    pub uri: String,
+
+    /// Use deterministic simulated telemetry instead of live OS counters or remote hosts.
+    #[arg(long)]
+    pub demo: bool,
+
+    /// Populate all three simulated demo hosts (`mbp-m4`, `linux-ml`, `win-gaming`).
+    #[arg(long)]
+    pub demo_multi_host: bool,
+
+    /// Simulation scenario override when `--demo` is enabled.
+    #[arg(long, value_enum)]
+    pub demo_scenario: Option<OpenDemoScenario>,
+
+    /// Disable automatic startup of the local `barod` daemon.
+    #[arg(long)]
+    pub no_autostart: bool,
+
+    /// Resolve the handoff noninteractively and exit immediately.
+    #[arg(long)]
+    pub once: bool,
+
+    /// Emit the resolved snapshot as JSON to stdout (pair with `--once`).
+    #[arg(long, requires = "once")]
+    pub json: bool,
+
+    /// Emit structured `baro.debug_state.v1` JSON introspection and exit cleanly.
+    #[arg(long)]
+    pub debug_state: bool,
+
+    /// Write structured `baro.debug_state.v1` JSON atomically to `PATH`.
+    #[arg(long, value_name = "PATH")]
+    pub debug_state_out: Option<PathBuf>,
+
+    /// Built-in color theme for interactive TUI launch.
+    #[arg(long, value_enum, default_value_t = ThemeKind::Inherit)]
+    pub theme: ThemeKind,
+
+    /// Optional Ghostty color theme file overriding `--theme`.
+    #[arg(long)]
+    pub theme_file: Option<PathBuf>,
+
+    /// Polling interval in milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    pub tick_ms: u64,
+
+    /// Optional NDJSON file of scoped task boundary markers for inspection.
+    #[arg(long)]
+    pub markers_file: Option<PathBuf>,
+}
+
+/// Error returned while routing a validated `baro://` handoff request against TUI/CLI state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffRouteError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl std::fmt::Display for HandoffRouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(msg) | Self::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for HandoffRouteError {}
+
+/// Applies a validated [`HandoffRequest`] to `state`, selecting host, lens, window, and workload.
+///
+/// Never connects to unconfigured endpoints or exits offline report mode.
+///
+/// # Errors
+/// Returns [`HandoffRouteError`] if the requested host or lens is unknown/hidden.
+pub fn apply_handoff_to_tui_state(
+    state: &mut AppState,
+    request: &HandoffRequest,
+) -> Result<DebugHandoffState, HandoffRouteError> {
+    if state.is_offline_only() {
+        let handoff = DebugHandoffState::from_request(
+            request,
+            false,
+            Some(String::from("Handoff URI ignored in offline report mode")),
+        );
+        state.set_handoff_state(handoff.clone());
+        return Ok(handoff);
+    }
+
+    if let Some(target_host) = request.host.as_deref() {
+        let idx = find_tui_host_index(state, target_host).ok_or_else(|| {
+            HandoffRouteError::Runtime(format!(
+                "unknown host `{target_host}` (add via `baro hosts add` before opening via `baro://`)"
+            ))
+        })?;
+        state.switch_host(idx);
+    }
+
+    if let Some(raw_lens) = request.lens.as_deref() {
+        let idx = resolve_handoff_lens_index(&state.lenses, raw_lens).ok_or_else(|| {
+            HandoffRouteError::Usage(format!(
+                "unknown or hidden lens `{raw_lens}` (inspect available lenses with `baro lenses list`)"
+            ))
+        })?;
+        state.set_lens(idx);
+    }
+
+    let mut notices: Vec<String> = Vec::new();
+    match resolve_history_cursor(&state.history, request) {
+        HistoryCursorTarget::Live => {}
+        HistoryCursorTarget::EmptyHistory => {
+            notices.push(String::from(
+                "Requested time window pending telemetry samples",
+            ));
+        }
+        HistoryCursorTarget::Single { index, .. } => {
+            state.set_scrub_index(Some(index));
+        }
+        HistoryCursorTarget::Pair {
+            baseline_index,
+            target_index,
+            ..
+        } => {
+            state.set_scrub_index(Some(baseline_index));
+            let _ = state.pin_baseline();
+            state.set_scrub_index(Some(target_index));
+        }
+    }
+
+    if let Some(marker) = request.workload.as_deref() {
+        let matched =
+            find_matching_workload_id(state.display_workloads(), marker).map(str::to_owned);
+        if let Some(id) = matched {
+            state.selected_workload_id = Some(id);
+        } else {
+            notices.push(format!(
+                "Workload marker `{marker}` not active in current sample"
+            ));
+        }
+    }
+
+    let notice = (!notices.is_empty()).then(|| notices.join("; "));
+    let handoff = DebugHandoffState::from_request(request, true, notice);
+    state.set_handoff_state(handoff.clone());
+    Ok(handoff)
+}
+
+fn find_tui_host_index(state: &AppState, alias: &str) -> Option<usize> {
+    let summaries = state.peer_summaries();
+    if let Some(idx) = summaries
+        .iter()
+        .position(|peer| peer.label.as_str() == alias)
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = summaries
+        .iter()
+        .position(|peer| peer.label.as_str().eq_ignore_ascii_case(alias))
+    {
+        return Some(idx);
+    }
+    if alias.eq_ignore_ascii_case("local") {
+        return summaries.iter().position(|peer| {
+            matches!(
+                peer.status,
+                PeerStatus::Local | PeerStatus::LocalFallback { .. }
+            )
+        });
+    }
+    None
+}
+
+/// Builds a versioned, sanitized [`DebugStateSnapshot`] from [`AppState`].
+#[must_use]
+pub fn build_tui_debug_state(
+    state: &AppState,
+    interface: DebugInterface,
+    window: Option<DebugWindowState>,
+    streams_detached: bool,
+) -> DebugStateSnapshot {
+    let summaries = state.peer_summaries();
+    let offline_mode = state.is_offline_only();
+    let active_idx = state.active_host_index();
+    let is_demo = state.is_demo_mode();
+
+    let (active_host, hosts) = if offline_mode {
+        offline_report_debug_host(state.report_preview.as_ref())
+    } else {
+        let active_label = state.active_host_label().map(sanitize_debug_host_label);
+        let hosts = summaries
+            .iter()
+            .enumerate()
+            .map(|(idx, peer)| DebugHostEntry {
+                index: idx,
+                label: sanitize_debug_host_label(peer.label.as_str()),
+                active: idx == active_idx,
+                status: peer_status_tag(&peer.status).to_owned(),
+                transport: debug_transport_tag(&peer.status, state.peer_transport(idx), is_demo),
+                health: peer.health.label().to_owned(),
+                frame_count: peer.frame_count,
+            })
+            .collect();
+        (active_label, hosts)
+    };
+
+    let requested_lens = sanitize_debug_text(state.lenses.label(state.active_lens_index()), 64);
+    let active_lens = state.evaluated().map_or_else(
+        || requested_lens.clone(),
+        |ev| sanitize_debug_text(&ev.label, 64),
+    );
+
+    let selection = DebugSelectionState {
+        workload_id: state
+            .selected_workload_id
+            .as_deref()
+            .map(|id| sanitize_debug_text(id, 128)),
+        workload_label: state
+            .selected_workload()
+            .map(|row| sanitize_debug_text(&row.group.display_name(), 96)),
+        workload_marker: state
+            .handoff_state()
+            .and_then(|handoff| handoff.requested_workload.clone()),
+        filter_text: (!state.filter_text.trim().is_empty())
+            .then(|| sanitize_debug_text(state.filter_text.trim(), 96)),
+        inspector_open: state.inspector_open,
+    };
+
+    let pinned_pair = state.pinned_baseline().map(|pin| {
+        let comparison_ready = matches!(state.comparison_state(), ComparisonState::Ready { .. });
+        DebugPinnedPair {
+            baseline_ms: pin.timestamp_ms,
+            target_ms: state.active_snapshot().map(|s| s.timestamp_ms),
+            comparison_ready,
+        }
+    });
+
+    let cursor = DebugCursorState {
+        mode: if state.is_scrubbed() {
+            DebugCursorMode::Scrubbed
+        } else {
+            DebugCursorMode::Live
+        },
+        active_timestamp_ms: state.active_snapshot().map(|s| s.timestamp_ms),
+        active_index: state.active_index(),
+        history_len: state.history.len(),
+        pinned_pair,
+    };
+
+    let detached = streams_detached
+        || state
+            .shutdown_report()
+            .is_some_and(|report| report.remaining_streams == 0 && !report.kept_alive_in_tray);
+    let active_streams = summarize_debug_streams(
+        summaries.iter().map(|peer| &peer.status),
+        is_demo,
+        offline_mode,
+        detached,
+    );
+
+    DebugStateSnapshot {
+        schema: String::from(DEBUG_STATE_SCHEMA_ID),
+        schema_version: DEBUG_STATE_SCHEMA_VERSION,
+        interface,
+        window,
+        active_host,
+        hosts,
+        active_lens,
+        requested_lens,
+        selection,
+        cursor,
+        gaps: DebugGapState::from_markers(state.active_stale_gaps()),
+        offline_mode,
+        modal: state.active_modal_name().map(str::to_owned),
+        active_streams,
+        handoff: state.handoff_state().cloned(),
+        shutdown: state.shutdown_report().cloned(),
+    }
+}
+
+/// Validates and writes a [`DebugStateSnapshot`] to `out_path` (atomically) or `out`.
+///
+/// # Errors
+/// Returns [`HandoffError`] if validation, serialization, or I/O fails.
+pub fn emit_debug_state(
+    snapshot: &DebugStateSnapshot,
+    out_path: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<(), HandoffError> {
+    if let Some(path) = out_path {
+        let _ = write_debug_state_file(path, snapshot)?;
+        return Ok(());
+    }
+    let payload = snapshot.to_json_pretty()?;
+    out.write_all(payload.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .map_err(|err| HandoffError::Io(err.to_string()))
+}
+
+/// RAII shutdown guard ensuring TUI `MultiHostManager` streams and SSH helpers detach cleanly
+/// on normal quit, early error return, or drop, leaving zero orphaned worker threads.
+#[derive(Debug)]
+pub struct TuiSessionGuard {
+    manager: Option<MultiHostManager>,
+    streams_snapshot: DebugStreamSummary,
+    report: Option<ShutdownReport>,
+}
+
+impl TuiSessionGuard {
+    /// Wraps an active [`MultiHostManager`] along with its current [`DebugStreamSummary`].
+    #[must_use]
+    pub const fn new(manager: MultiHostManager, streams: DebugStreamSummary) -> Self {
+        Self {
+            manager: Some(manager),
+            streams_snapshot: streams,
+            report: None,
+        }
+    }
+
+    /// Updates the tracked stream summary as live peers connect or disconnect.
+    pub fn update_streams(&mut self, streams: DebugStreamSummary) {
+        if self.manager.is_some() {
+            self.streams_snapshot = streams;
+        }
+    }
+
+    /// Mutable access to the underlying [`MultiHostManager`] while attached.
+    pub const fn manager_mut(&mut self) -> Option<&mut MultiHostManager> {
+        self.manager.as_mut()
+    }
+
+    /// Number of currently active streams still owned by this guard (`0` after detach).
+    #[must_use]
+    pub const fn active_stream_count(&self) -> usize {
+        if self.manager.is_some() {
+            self.streams_snapshot.total
+        } else {
+            0
+        }
+    }
+
+    /// Whether all managed sessions have already been detached and joined.
+    #[must_use]
+    pub const fn is_detached(&self) -> bool {
+        self.manager.is_none()
+    }
+
+    /// Idempotently detaches and drops the [`MultiHostManager`], joining all peer worker threads
+    /// and terminating any child SSH tunnels cleanly.
+    pub fn detach(&mut self, reason: ShutdownReason) -> ShutdownReport {
+        if let Some(existing) = &self.report {
+            return existing.clone();
+        }
+        let report = evaluate_window_close_shutdown(false, &self.streams_snapshot, reason);
+        if let Some(manager) = self.manager.take() {
+            manager.set_consumer_active(false);
+            drop(manager);
+        }
+        self.streams_snapshot.detached = true;
+        self.report = Some(report.clone());
+        report
+    }
+}
+
+impl Drop for TuiSessionGuard {
+    fn drop(&mut self) {
+        let _ = self.detach(ShutdownReason::SignalOrDrop);
+    }
+}

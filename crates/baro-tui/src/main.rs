@@ -23,6 +23,10 @@ use ratatui::backend::CrosstermBackend;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{Collector, HostSource, LocalHostSource};
+use baro_core::handoff::{
+    DebugInterface, DebugWindowState, HandoffRequest, ShutdownReason, parse_handoff_uri,
+    summarize_debug_streams,
+};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerStatus};
 use baro_core::lens::evaluate;
 use baro_core::markers::MarkerKind;
@@ -36,6 +40,10 @@ use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
+use baro_tui::handoff_cli::{
+    HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
+    build_tui_debug_state, emit_debug_state,
+};
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
 use baro_tui::pair_cli::{
@@ -57,8 +65,8 @@ use baro_tui::ui;
 use barod::client::build_live_peer_plan;
 use barod::client::{
     LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
-    ensure_local_daemon, fetch_latest_snapshot, load_host_registry, load_lenses, probe_endpoints,
-    resolve_target_endpoints, stop_local_daemon,
+    ensure_local_daemon, fetch_backfill_snapshots, fetch_latest_snapshot, load_host_registry,
+    load_lenses, probe_endpoints, resolve_target_endpoints, stop_local_daemon,
 };
 use barod::pairing::{AcceptInviteRequest, OpenPairingRequest, PairHelperClient};
 use barod::preferences::{
@@ -207,6 +215,14 @@ struct Cli {
     #[arg(long, requires = "once")]
     json: bool,
 
+    /// Emit structured `baro.debug_state.v1` JSON introspection and exit cleanly.
+    #[arg(long)]
+    debug_state: bool,
+
+    /// Optional file path for `--debug-state` JSON introspection (written atomically).
+    #[arg(long, value_name = "PATH")]
+    debug_state_out: Option<PathBuf>,
+
     /// Built-in color theme for the TUI.
     #[arg(long, value_enum, default_value_t = ThemeKind::Inherit)]
     theme: ThemeKind,
@@ -268,6 +284,8 @@ enum Command {
         #[command(subcommand)]
         action: ReportAction,
     },
+    /// Open a validated `baro://` handoff URI targeting a host, window, lens, or workload.
+    Open(OpenArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -629,8 +647,62 @@ fn load_host_registry_sanitized(path: &Path) -> Result<HostRegistry, String> {
     })
 }
 
+fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut expects_value = false;
+    let mut found_baro_uri = false;
+    for arg in args.iter().skip(1) {
+        if expects_value {
+            expects_value = false;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if matches!(
+            text,
+            "-S" | "--host"
+                | "--peer"
+                | "--demo-scenario"
+                | "--debug-state-out"
+                | "--theme"
+                | "--theme-file"
+                | "--tick-ms"
+                | "--markers-file"
+                | "--open-report"
+        ) {
+            expects_value = true;
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        if text
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("baro://"))
+        {
+            found_baro_uri = true;
+        }
+        break;
+    }
+    if !found_baro_uri {
+        return args;
+    }
+    let mut rewritten = Vec::with_capacity(args.len() + 1);
+    let mut iter = args.into_iter();
+    if let Some(bin) = iter.next() {
+        rewritten.push(bin);
+    }
+    rewritten.push(std::ffi::OsString::from("open"));
+    rewritten.extend(iter);
+    rewritten
+}
+
 fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
-    let matches = match Cli::command().try_get_matches() {
+    let raw_args = normalize_positional_handoff_args(std::env::args_os().collect());
+    let matches = match Cli::command().try_get_matches_from(raw_args) {
         Ok(matches) => matches,
         Err(err) => {
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
@@ -708,7 +780,13 @@ pub(crate) fn resolve_cli_host_endpoints(
     resolve_host_endpoints_from_registry(target, &registry, usage_context)
 }
 
-fn run_host_once(target: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_once(
+    target: &str,
+    json: bool,
+    debug_state: bool,
+    debug_state_out: Option<&Path>,
+    palette: ThemePalette,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (safe_label, endpoints) = resolve_cli_host_endpoints(target, "--host")?;
     let snap = fetch_latest_snapshot(&endpoints).map_err(|_| match safe_label.as_deref() {
         Some(label) => format!(
@@ -718,8 +796,95 @@ fn run_host_once(target: &str, json: bool) -> Result<(), Box<dyn std::error::Err
             "Cannot read snapshot from requested endpoint. Check connectivity and daemon version with 'baro hosts check'.",
         ),
     })?;
+    if debug_state {
+        let display_label = safe_label.as_deref().unwrap_or("endpoint");
+        let transport = Endpoint::primary_transport(&endpoints)
+            .unwrap_or("remote")
+            .to_owned();
+        let mut state = AppState::with_peers(
+            vec![(
+                HostId::new(display_label)?,
+                PeerStatus::Connected {
+                    transport,
+                    rtt_ms: None,
+                },
+            )],
+            0,
+            palette,
+        )
+        .with_lenses(load_lenses()?);
+        state.push_snapshot(snap);
+        let debug_snap = build_tui_debug_state(&state, DebugInterface::Cli, None, false);
+        let mut out = io::stdout().lock();
+        emit_debug_state(&debug_snap, debug_state_out, &mut out)?;
+        return Ok(());
+    }
     emit_once(&snap, json)?;
     Ok(())
+}
+
+fn emit_local_once_or_debug_state(
+    cli: &Cli,
+    palette: ThemePalette,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Two short samples give `--once` populated CPU/disk/network delta rates.
+    let mut native = NativeCollector::new();
+    let _ = native.collect()?;
+    std::thread::sleep(Duration::from_millis(80));
+    let snap = native.collect()?;
+    if cli.debug_state {
+        let mut state = AppState::with_palette(palette).with_lenses(load_lenses()?);
+        state.push_snapshot(snap);
+        let debug_snap = build_tui_debug_state(&state, DebugInterface::Cli, None, false);
+        let mut out = io::stdout().lock();
+        emit_debug_state(&debug_snap, cli.debug_state_out.as_deref(), &mut out)?;
+        return Ok(());
+    }
+    emit_once(&snap, cli.json)?;
+    Ok(())
+}
+
+fn run_demo_single_cli(
+    cli: &Cli,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (sim, preseed) = demo_history(cli.demo_scenario.unwrap_or_default());
+    if cli.debug_state {
+        let mut state = AppState::with_history(preseed, palette)
+            .with_demo_mode(true)
+            .with_lenses(load_lenses()?);
+        state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+        load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
+        let debug_snap = build_tui_debug_state(&state, DebugInterface::Cli, None, false);
+        let mut out = io::stdout().lock();
+        emit_debug_state(&debug_snap, cli.debug_state_out.as_deref(), &mut out)?;
+        return Ok(());
+    }
+    if cli.once {
+        if let Some(last) = preseed.last() {
+            emit_once(last, cli.json)?;
+        }
+        return Ok(());
+    }
+    let host_id = preseed
+        .last()
+        .map_or_else(HostId::localhost, |s| s.host.id.clone());
+    let mut state = AppState::with_history(preseed, palette)
+        .with_demo_mode(true)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+    state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+    load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
+    run_tui(
+        LocalHostSource::new(host_id, sim),
+        state,
+        cli.tick_ms.max(100),
+        false,
+        initial_client_prefs,
+        cli.debug_state_out.as_deref(),
+        None,
+    )
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -738,6 +903,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(run_prefs_action(&action, &mut out)?);
             }
             Command::Report { action } => return handle_report_cmd(&action),
+            Command::Open(args) => return handle_open_cmd(&args),
         }
     }
 
@@ -745,10 +911,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--demo-scenario requires --demo".into());
     }
 
-    if !cli.once || cli.open_report.is_some() {
+    let noninteractive = cli.once || cli.debug_state;
+    if (!noninteractive || cli.open_report.is_some()) && !cli.debug_state {
         ensure_interactive_tty(cli.open_report.is_some());
     }
-    let initial_client_prefs = if cli.once {
+    let initial_client_prefs = if noninteractive {
         Ok(ClientPreferences::default())
     } else {
         load_client_preferences().map_err(|err| err.to_string())
@@ -759,7 +926,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let report = load_incident_report_file(report_path)?;
         let mut state = AppState::with_palette(palette);
         state.open_offline_viewer(report, Some(report_path.clone()));
-        return run_tui_offline_report(state);
+        if cli.debug_state {
+            let debug_snap = build_tui_debug_state(&state, DebugInterface::Cli, None, true);
+            let mut out = io::stdout().lock();
+            emit_debug_state(&debug_snap, cli.debug_state_out.as_deref(), &mut out)?;
+            return Ok(());
+        }
+        return run_tui_offline_report(state, cli.debug_state_out.as_deref());
     }
 
     if cli.demo_multi_host {
@@ -767,44 +940,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(target) = &cli.host
-        && cli.once
+        && noninteractive
     {
-        return run_host_once(target, cli.json);
-    }
-
-    if cli.demo {
-        let (sim, preseed) = demo_history(cli.demo_scenario.unwrap_or_default());
-        if cli.once {
-            if let Some(last) = preseed.last() {
-                emit_once(last, cli.json)?;
-            }
-            return Ok(());
-        }
-        let host_id = preseed
-            .last()
-            .map_or_else(HostId::localhost, |s| s.host.id.clone());
-        let mut state = AppState::with_history(preseed, palette)
-            .with_demo_mode(true)
-            .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
-        state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
-        load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
-        return run_tui(
-            LocalHostSource::new(host_id, sim),
-            state,
-            cli.tick_ms.max(100),
-            false,
-            initial_client_prefs,
+        return run_host_once(
+            target,
+            cli.json,
+            cli.debug_state,
+            cli.debug_state_out.as_deref(),
+            palette,
         );
     }
 
-    if cli.once {
-        // Two short samples give `--once` populated CPU/disk/network delta rates.
-        let mut native = NativeCollector::new();
-        let _ = native.collect()?;
-        std::thread::sleep(Duration::from_millis(80));
-        let snap = native.collect()?;
-        emit_once(&snap, cli.json)?;
-        return Ok(());
+    if cli.demo {
+        return run_demo_single_cli(&cli, palette, initial_client_prefs, cli_theme_override);
+    }
+
+    if noninteractive {
+        return emit_local_once_or_debug_state(&cli, palette);
     }
 
     run_live_multi(&cli, palette, initial_client_prefs, cli_theme_override)
@@ -1625,6 +1777,14 @@ fn handle_demo_multi(
         return Err("missing demo host".into());
     };
     let label = cli.host.as_deref().unwrap_or(scenario.host_name());
+    if cli.debug_state {
+        let mut state = build_preseeded_demo_multi_state(active_idx, label, palette)?;
+        load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
+        let debug_snap = build_tui_debug_state(&state, DebugInterface::Cli, None, false);
+        let mut out = io::stdout().lock();
+        emit_debug_state(&debug_snap, cli.debug_state_out.as_deref(), &mut out)?;
+        return Ok(());
+    }
     if cli.once {
         let mut sim = SimCollector::with_scenario(seed, scenario);
         let preseed = sim.preseed_history(120);
@@ -1635,26 +1795,47 @@ fn handle_demo_multi(
         return Ok(());
     }
 
+    let DemoMultiSpecs {
+        initial_slots,
+        peer_specs,
+    } = build_demo_multi_specs(active_idx, label, tick_ms)?;
+    let mut state = AppState::with_peers(initial_slots, active_idx, palette)
+        .with_demo_mode(true)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+    state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+    load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
+    let manager = MultiHostManager::start(peer_specs);
+    run_tui_multi(
+        manager,
+        state,
+        initial_client_prefs,
+        None,
+        None,
+        cli.debug_state_out.as_deref(),
+        None,
+    )
+}
+
+struct DemoMultiSpecs {
+    initial_slots: Vec<(HostId, PeerStatus)>,
+    peer_specs: Vec<PeerSpec>,
+}
+
+fn build_demo_multi_specs(
+    active_idx: usize,
+    active_label: &str,
+    tick_ms: u64,
+) -> Result<DemoMultiSpecs, Box<dyn std::error::Error>> {
     let mut initial_slots = Vec::with_capacity(DEMO_HOSTS.len());
     let mut peer_specs = Vec::with_capacity(DEMO_HOSTS.len());
     for (idx, (scenario, seed)) in DEMO_HOSTS.into_iter().enumerate() {
         let name = if idx == active_idx {
-            label
+            active_label
         } else {
             scenario.host_name()
         };
         let label = HostId::new(name)?;
-        let status = match scenario {
-            SimScenario::AgentsMemory => PeerStatus::Local,
-            SimScenario::MlDataloader => PeerStatus::Connected {
-                transport: String::from("ts"),
-                rtt_ms: Some(4),
-            },
-            SimScenario::GamingStutter => PeerStatus::Connected {
-                transport: String::from("ssh"),
-                rtt_ms: Some(12),
-            },
-        };
+        let status = demo_peer_status(scenario);
         initial_slots.push((label.clone(), status.clone()));
         peer_specs.push(PeerSpec::DemoSimulated {
             label,
@@ -1665,14 +1846,56 @@ fn handle_demo_multi(
             status,
         });
     }
+    Ok(DemoMultiSpecs {
+        initial_slots,
+        peer_specs,
+    })
+}
 
+fn demo_peer_status(scenario: SimScenario) -> PeerStatus {
+    match scenario {
+        SimScenario::AgentsMemory => PeerStatus::Local,
+        SimScenario::MlDataloader => PeerStatus::Connected {
+            transport: String::from("ts"),
+            rtt_ms: Some(4),
+        },
+        SimScenario::GamingStutter => PeerStatus::Connected {
+            transport: String::from("ssh"),
+            rtt_ms: Some(12),
+        },
+    }
+}
+
+fn build_preseeded_demo_multi_state(
+    active_idx: usize,
+    active_label: &str,
+    palette: ThemePalette,
+) -> Result<AppState, Box<dyn std::error::Error>> {
+    let mut initial_slots = Vec::with_capacity(DEMO_HOSTS.len());
+    for (idx, (scenario, _)) in DEMO_HOSTS.into_iter().enumerate() {
+        let name = if idx == active_idx {
+            active_label
+        } else {
+            scenario.host_name()
+        };
+        initial_slots.push((HostId::new(name)?, demo_peer_status(scenario)));
+    }
     let mut state = AppState::with_peers(initial_slots, active_idx, palette)
         .with_demo_mode(true)
-        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+        .with_lenses(load_lenses()?);
     state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
-    load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
-    let mut manager = MultiHostManager::start(peer_specs);
-    run_tui_multi(&mut manager, state, initial_client_prefs, None, None)
+    for (idx, (scenario, seed)) in DEMO_HOSTS.into_iter().enumerate() {
+        let mut sim = SimCollector::with_scenario(seed, scenario);
+        let mut frames = sim.preseed_history(120);
+        if idx == active_idx {
+            let host_id = HostId::new(active_label)?;
+            for frame in &mut frames {
+                frame.host.id = host_id.clone();
+            }
+        }
+        state.push_peer_backfill(idx, frames);
+    }
+    Ok(state)
 }
 
 fn run_live_multi(
@@ -1699,13 +1922,15 @@ fn run_live_multi(
         .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
     state.set_report_source_kind(source_kind);
     load_optional_tui_markers(&mut state, cli.markers_file.as_deref())?;
-    let mut manager = MultiHostManager::start_plan(&plan);
+    let manager = MultiHostManager::start_plan(&plan);
     run_tui_multi(
-        &mut manager,
+        manager,
         state,
         initial_client_prefs,
         Some(&session),
         Some(registry),
+        cli.debug_state_out.as_deref(),
+        None,
     )
 }
 
@@ -1728,6 +1953,8 @@ fn reject_misplaced_top_level_flags(cli: &Cli) -> Result<(), Box<dyn std::error:
         || cli.no_autostart
         || cli.once
         || cli.json
+        || cli.debug_state
+        || cli.debug_state_out.is_some()
         || cli.markers_file.is_some()
         || cli.open_report.is_some();
     if misplaced {
@@ -1735,6 +1962,277 @@ fn reject_misplaced_top_level_flags(cli: &Cli) -> Result<(), Box<dyn std::error:
             "source or output flags must follow the subcommand (for example: baro report export --demo --json)"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+fn map_handoff_route_err(err: HandoffRouteError) -> Box<dyn std::error::Error> {
+    match err {
+        HandoffRouteError::Usage(msg) => cli_usage_err(msg),
+        HandoffRouteError::Runtime(msg) => cli_runtime_err(msg),
+    }
+}
+
+fn handle_open_cmd(args: &OpenArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let cli_theme_override = args.theme_file.is_some() || args.theme != ThemeKind::Inherit;
+    run_handoff_open(args, cli_theme_override)
+}
+
+fn run_handoff_open(
+    args: &OpenArgs,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = parse_handoff_uri(&args.uri).map_err(|err| cli_usage_err(err.to_string()))?;
+    if args.demo_scenario.is_some() && !args.demo && !args.demo_multi_host {
+        return Err(cli_usage_err("--demo-scenario requires --demo"));
+    }
+
+    let noninteractive = args.once || args.debug_state;
+    if !noninteractive {
+        ensure_interactive_tty(false);
+    }
+    let initial_client_prefs = if noninteractive {
+        Ok(ClientPreferences::default())
+    } else {
+        load_client_preferences().map_err(|err| err.to_string())
+    };
+    let palette = if let Some(path) = &args.theme_file {
+        load_ghostty_theme_file(path)?
+    } else if cli_theme_override {
+        ThemePalette::from_kind(args.theme)
+    } else {
+        let kind = initial_client_prefs
+            .as_ref()
+            .map_or(ThemeKind::Inherit, |prefs| prefs.terminal_colors.into());
+        ThemePalette::from_kind(kind)
+    };
+
+    if args.demo_multi_host {
+        return run_handoff_open_demo_multi(
+            args,
+            &request,
+            palette,
+            initial_client_prefs,
+            cli_theme_override,
+        );
+    }
+    if args.demo {
+        return run_handoff_open_demo_single(
+            args,
+            &request,
+            palette,
+            initial_client_prefs,
+            cli_theme_override,
+        );
+    }
+    run_handoff_open_live(
+        args,
+        &request,
+        palette,
+        initial_client_prefs,
+        cli_theme_override,
+    )
+}
+
+fn run_handoff_open_demo_multi(
+    args: &OpenArgs,
+    request: &HandoffRequest,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let active_idx = demo_host_index(request.host.as_deref()).map_err(cli_runtime_err)?;
+    let Some(&(scenario, _)) = DEMO_HOSTS.get(active_idx) else {
+        return Err(cli_runtime_err("missing demo host"));
+    };
+    let label = request.host.as_deref().unwrap_or(scenario.host_name());
+
+    if args.once || args.debug_state {
+        let mut state = build_preseeded_demo_multi_state(active_idx, label, palette)?;
+        load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
+        let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+        return finish_handoff_noninteractive(args, &state);
+    }
+
+    let tick_ms = args.tick_ms.max(100);
+    let DemoMultiSpecs {
+        initial_slots,
+        peer_specs,
+    } = build_demo_multi_specs(active_idx, label, tick_ms)?;
+    let mut state = AppState::with_peers(initial_slots, active_idx, palette)
+        .with_demo_mode(true)
+        .with_lenses(load_lenses()?)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+    state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+    load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
+    let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+    let manager = MultiHostManager::start(peer_specs);
+    run_tui_multi(
+        manager,
+        state,
+        initial_client_prefs,
+        None,
+        None,
+        args.debug_state_out.as_deref(),
+        Some(request.clone()),
+    )
+}
+
+fn run_handoff_open_demo_single(
+    args: &OpenArgs,
+    request: &HandoffRequest,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (scenario, seed) = if let Some(alias) = request.host.as_deref() {
+        let idx = demo_host_index(Some(alias)).map_err(cli_runtime_err)?;
+        let Some(&(matched_scenario, matched_seed)) = DEMO_HOSTS.get(idx) else {
+            return Err(cli_runtime_err("missing demo host"));
+        };
+        if let Some(explicit) = args.demo_scenario
+            && SimScenario::from(explicit) != matched_scenario
+        {
+            return Err(cli_usage_err(format!(
+                "handoff host `{alias}` conflicts with explicit `--demo-scenario`"
+            )));
+        }
+        (matched_scenario, matched_seed)
+    } else {
+        (SimScenario::from(args.demo_scenario.unwrap_or_default()), 7)
+    };
+
+    let mut sim = SimCollector::with_scenario(seed, scenario);
+    let preseed = sim.preseed_history(120);
+    let host_id = preseed
+        .last()
+        .map_or_else(HostId::localhost, |s| s.host.id.clone());
+    let mut state = AppState::with_history(preseed, palette)
+        .with_demo_mode(true)
+        .with_lenses(load_lenses()?)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+    state.set_report_source_kind(baro_core::report::ReplaySourceKind::DemoSimulation);
+    load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
+    let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+
+    if args.once || args.debug_state {
+        return finish_handoff_noninteractive(args, &state);
+    }
+
+    run_tui(
+        LocalHostSource::new(host_id, sim),
+        state,
+        args.tick_ms.max(100),
+        false,
+        initial_client_prefs,
+        args.debug_state_out.as_deref(),
+        Some(request),
+    )
+}
+
+fn run_handoff_open_live(
+    args: &OpenArgs,
+    request: &HandoffRequest,
+    palette: ThemePalette,
+    initial_client_prefs: Result<ClientPreferences, String>,
+    cli_theme_override: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
+    let target_remote = match request.host.as_deref() {
+        None => None,
+        Some(alias) if alias.eq_ignore_ascii_case("local") => None,
+        Some(alias) => {
+            let Some(entry) = registry.get(alias) else {
+                return Err(cli_runtime_err(format!(
+                    "unknown host `{alias}` (add via `baro hosts add` before opening via `baro://`)"
+                )));
+            };
+            Some(entry.clone())
+        }
+    };
+
+    if args.once || args.debug_state {
+        let lenses = load_lenses()?;
+        let mut state = if let Some(entry) = target_remote {
+            let transport = Endpoint::primary_transport(&entry.endpoints)
+                .unwrap_or("remote")
+                .to_owned();
+            let frames = match fetch_backfill_snapshots(&entry.endpoints, None) {
+                Ok(frames) if !frames.is_empty() => frames,
+                _ => vec![fetch_latest_snapshot(&entry.endpoints).map_err(|_| {
+                    cli_runtime_err(format!(
+                        "Cannot read snapshot for host {}. Check connectivity and daemon version with 'baro hosts check'.",
+                        entry.label.as_str()
+                    ))
+                })?],
+            };
+            let mut st = AppState::with_peers(
+                vec![(
+                    entry.label,
+                    PeerStatus::Connected {
+                        transport,
+                        rtt_ms: None,
+                    },
+                )],
+                0,
+                palette,
+            )
+            .with_lenses(lenses);
+            st.push_peer_backfill(0, frames);
+            st
+        } else {
+            let mut native = NativeCollector::new();
+            let _ = native.collect()?;
+            std::thread::sleep(Duration::from_millis(80));
+            let snap = native.collect()?;
+            let mut st = AppState::with_palette(palette).with_lenses(lenses);
+            st.push_snapshot(snap);
+            st
+        };
+        load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
+        let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+        return finish_handoff_noninteractive(args, &state);
+    }
+
+    let host_target = target_remote.map(|entry| entry.label.as_str().to_owned());
+    let session = LiveSessionConfig::new(host_target, Vec::new(), !args.no_autostart, args.tick_ms);
+    let plan = session.build_initial_plan(&registry)?;
+    let source_kind = if args.no_autostart && request.host.is_none() {
+        baro_core::report::ReplaySourceKind::LocalCollector
+    } else {
+        baro_core::report::ReplaySourceKind::LiveDaemon
+    };
+    let mut state = AppState::with_peers(plan.initial_slots.clone(), plan.active_idx, palette)
+        .with_plan_metadata(&plan)
+        .with_lenses(load_lenses()?)
+        .with_client_preferences(initial_client_prefs.clone(), cli_theme_override);
+    state.set_report_source_kind(source_kind);
+    load_optional_tui_markers(&mut state, args.markers_file.as_deref())?;
+    let _ = apply_handoff_to_tui_state(&mut state, request).map_err(map_handoff_route_err)?;
+    let manager = MultiHostManager::start_plan(&plan);
+    run_tui_multi(
+        manager,
+        state,
+        initial_client_prefs,
+        Some(&session),
+        Some(registry),
+        args.debug_state_out.as_deref(),
+        Some(request.clone()),
+    )
+}
+
+fn finish_handoff_noninteractive(
+    args: &OpenArgs,
+    state: &AppState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if args.debug_state {
+        let debug_snap = build_tui_debug_state(state, DebugInterface::Cli, None, false);
+        let mut out = io::stdout().lock();
+        emit_debug_state(&debug_snap, args.debug_state_out.as_deref(), &mut out)?;
+        return Ok(());
+    }
+    if let Some(snap) = state.active_snapshot() {
+        emit_once(snap, args.json)?;
     }
     Ok(())
 }
@@ -1875,7 +2373,39 @@ fn handle_report_cmd(action: &ReportAction) -> Result<(), Box<dyn std::error::Er
     }
 }
 
-fn run_tui_offline_report(mut state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+fn tui_window_state(terminal: &Terminal<CrosstermBackend<io::Stdout>>) -> Option<DebugWindowState> {
+    terminal.size().ok().map(|size| DebugWindowState {
+        width: f32::from(size.width),
+        height: f32::from(size.height),
+        scale_factor: None,
+        focused: true,
+        visible: true,
+        rail_collapsed: false,
+    })
+}
+
+fn write_optional_tui_debug_state(
+    state: &AppState,
+    terminal: &Terminal<CrosstermBackend<io::Stdout>>,
+    out_path: Option<&Path>,
+    detached: bool,
+) {
+    if let Some(path) = out_path {
+        let snap = build_tui_debug_state(
+            state,
+            DebugInterface::Tui,
+            tui_window_state(terminal),
+            detached,
+        );
+        let mut sink = io::sink();
+        let _ = emit_debug_state(&snap, Some(path), &mut sink);
+    }
+}
+
+fn run_tui_offline_report(
+    mut state: AppState,
+    debug_state_out: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     ensure_interactive_tty(true);
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -1885,6 +2415,7 @@ fn run_tui_offline_report(mut state: AppState) -> Result<(), Box<dyn std::error:
     loop {
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
+            write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
             needs_redraw = false;
         }
         if event::poll(Duration::from_millis(100))? {
@@ -2902,12 +3433,17 @@ fn run_tui(
     tick_ms: u64,
     fast_first_delta: bool,
     initial_client_prefs: Result<ClientPreferences, String>,
+    debug_state_out: Option<&Path>,
+    initial_handoff: Option<&HandoffRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let initial_lenses = load_lenses()?;
     let initial_hosts = load_host_registry(&default_hosts_registry_path()).unwrap_or_default();
     state = state
         .with_host_registry(initial_hosts.clone())
         .with_lenses(initial_lenses.clone());
+    if let Some(req) = initial_handoff {
+        let _ = apply_handoff_to_tui_state(&mut state, req);
+    }
     let worker = if state.settings.demo_mode {
         None
     } else {
@@ -2939,6 +3475,7 @@ fn run_tui(
         }
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
+            write_optional_tui_debug_state(&state, &terminal, debug_state_out, false);
             needs_redraw = false;
         }
 
@@ -2978,6 +3515,7 @@ fn run_tui(
 
     let flush_outcome =
         client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
     drop(terminal);
     drop(guard);
     if let Some(warning) = flush_outcome.warning_message() {
@@ -2986,19 +3524,38 @@ fn run_tui(
     Ok(())
 }
 
+fn current_tui_stream_summary(state: &AppState) -> baro_core::handoff::DebugStreamSummary {
+    let summaries = state.peer_summaries();
+    summarize_debug_streams(
+        summaries.iter().map(|peer| &peer.status),
+        state.is_demo_mode(),
+        state.is_offline_only(),
+        false,
+    )
+}
+
 fn run_tui_multi(
-    manager: &mut MultiHostManager,
+    manager: MultiHostManager,
     mut state: AppState,
     initial_client_prefs: Result<ClientPreferences, String>,
     session: Option<&LiveSessionConfig>,
     initial_hosts: Option<HostRegistry>,
+    debug_state_out: Option<&Path>,
+    mut pending_handoff: Option<HandoffRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut session_guard = TuiSessionGuard::new(manager, current_tui_stream_summary(&state));
     let initial_lenses = load_lenses()?;
     let initial_hosts = initial_hosts
         .unwrap_or_else(|| load_host_registry(&default_hosts_registry_path()).unwrap_or_default());
     state = state
         .with_host_registry(initial_hosts.clone())
         .with_lenses(initial_lenses.clone());
+    if let Some(req) = pending_handoff.as_ref() {
+        let _ = apply_handoff_to_tui_state(&mut state, req);
+        if !state.history.is_empty() {
+            pending_handoff = None;
+        }
+    }
     let worker = if state.settings.demo_mode {
         None
     } else {
@@ -3014,29 +3571,35 @@ fn run_tui_multi(
     let mut next_marker_poll = Instant::now() + marker_poll_interval;
 
     loop {
-        let _ = manager.retry_dead_workers();
-        let updates = manager.drain_updates();
-        if !updates.is_empty() {
-            for upd in updates {
-                state.apply_peer_update(upd);
-            }
-            let _ = state.refresh_markers_file();
-            next_marker_poll = Instant::now() + marker_poll_interval;
-            needs_redraw = true;
-        } else if Instant::now() >= next_marker_poll {
-            if state.refresh_markers_file() {
+        if let Some(mgr) = session_guard.manager_mut() {
+            let _ = mgr.retry_dead_workers();
+            let updates = mgr.drain_updates();
+            if !updates.is_empty() {
+                for upd in updates {
+                    state.apply_peer_update(upd);
+                }
+                if !state.history.is_empty()
+                    && let Some(req) = pending_handoff.take()
+                {
+                    let _ = apply_handoff_to_tui_state(&mut state, &req);
+                }
+                let _ = state.refresh_markers_file();
+                next_marker_poll = Instant::now() + marker_poll_interval;
                 needs_redraw = true;
+            } else if Instant::now() >= next_marker_poll {
+                if state.refresh_markers_file() {
+                    needs_redraw = true;
+                }
+                next_marker_poll = Instant::now() + marker_poll_interval;
             }
-            next_marker_poll = Instant::now() + marker_poll_interval;
         }
+        session_guard.update_streams(current_tui_stream_summary(&state));
         if pump_settings_worker(&mut state, worker.as_ref()) {
             needs_redraw = true;
         }
-        if pump_prefs_worker(
-            &mut state,
-            &prefs_worker,
-            session.map(|cfg| (&mut *manager, cfg)),
-        ) {
+        if let Some(mgr) = session_guard.manager_mut()
+            && pump_prefs_worker(&mut state, &prefs_worker, session.map(|cfg| (mgr, cfg)))
+        {
             needs_redraw = true;
         }
         if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
@@ -3045,6 +3608,7 @@ fn run_tui_multi(
 
         if needs_redraw {
             terminal.draw(|frame| ui::render(frame, &state))?;
+            write_optional_tui_debug_state(&state, &terminal, debug_state_out, false);
             needs_redraw = false;
         }
 
@@ -3054,11 +3618,13 @@ fn run_tui_multi(
                     LoopAction::Quit => break,
                     LoopAction::Redraw => {
                         let _ = pump_settings_worker(&mut state, worker.as_ref());
-                        let _ = pump_prefs_worker(
-                            &mut state,
-                            &prefs_worker,
-                            session.map(|cfg| (&mut *manager, cfg)),
-                        );
+                        if let Some(mgr) = session_guard.manager_mut() {
+                            let _ = pump_prefs_worker(
+                                &mut state,
+                                &prefs_worker,
+                                session.map(|cfg| (mgr, cfg)),
+                            );
+                        }
                         let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
                         needs_redraw = true;
                     }
@@ -3070,8 +3636,11 @@ fn run_tui_multi(
         }
     }
 
+    let shutdown_report = session_guard.detach(ShutdownReason::TuiQuit);
+    state.record_shutdown(shutdown_report);
     let flush_outcome =
         client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    write_optional_tui_debug_state(&state, &terminal, debug_state_out, true);
     drop(terminal);
     drop(guard);
     if let Some(warning) = flush_outcome.warning_message() {
@@ -3435,5 +4004,51 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn positional_baro_uri_normalizes_without_breaking_subcommand_usage() {
+        let to_os = |slice: &[&str]| -> Vec<std::ffi::OsString> {
+            slice.iter().map(std::ffi::OsString::from).collect()
+        };
+        assert_eq!(
+            normalize_positional_handoff_args(to_os(&["baro", "-S", "lab", "history"])),
+            to_os(&["baro", "-S", "lab", "history"])
+        );
+        assert_eq!(
+            normalize_positional_handoff_args(to_os(&[
+                "baro",
+                "baro://host/mbp-m4?window=30",
+                "--demo-multi-host",
+                "--once",
+                "--debug-state"
+            ])),
+            to_os(&[
+                "baro",
+                "open",
+                "baro://host/mbp-m4?window=30",
+                "--demo-multi-host",
+                "--once",
+                "--debug-state"
+            ])
+        );
+        assert_eq!(
+            normalize_positional_handoff_args(to_os(&[
+                "baro",
+                "--demo",
+                "baro://host/linux-ml",
+                "--once"
+            ])),
+            to_os(&["baro", "open", "--demo", "baro://host/linux-ml", "--once"])
+        );
+        assert_eq!(
+            normalize_positional_handoff_args(to_os(&[
+                "baro",
+                "-S",
+                "baro://host/linux-ml",
+                "--once"
+            ])),
+            to_os(&["baro", "-S", "baro://host/linux-ml", "--once"])
+        );
     }
 }

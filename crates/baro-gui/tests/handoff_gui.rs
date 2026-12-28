@@ -1,0 +1,406 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::future::Future as _;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use baro_core::handoff::{
+    DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugInterface,
+    DebugStateSnapshot, ShutdownPhase, ShutdownReason, parse_handoff_uri,
+};
+use baro_core::hosts::{Endpoint, PeerStatus};
+use baro_core::pairing::{GapReason, StaleGapMarker};
+use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample};
+use baro_gui::actions::CloseWindow;
+use baro_gui::handoff::{GuiDebugStateConfig, HandoffUrlQueue};
+use baro_gui::state::GuiState;
+use baro_gui::theme::{Density, GuiThemeMode};
+use baro_gui::view::{
+    BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
+};
+use barod::client::{ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate};
+use barod::server::{DaemonConfig, DaemonServer};
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
+
+static GUI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_gui_test_dir(tag: &str) -> std::io::Result<PathBuf> {
+    let seq = GUI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "baro-gui-handoff-{tag}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn mount_handoff_window(
+    state: GuiState,
+    source: TelemetrySource,
+    width_px: f32,
+    height_px: f32,
+    initial_handoff: Option<&str>,
+) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+    let parsed_handoff = initial_handoff.and_then(|raw| parse_handoff_uri(raw).ok());
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(size(px(width_px), px(height_px)), |window, cx| {
+        let mut gui = BaroGuiView::new(state, source, window, cx);
+        if let Some(req) = parsed_handoff {
+            gui.apply_initial_handoff(req);
+        }
+        gui
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    Ok((view, vcx))
+}
+
+fn open_demo_multi_window(
+    width_px: f32,
+    height_px: f32,
+) -> gpui::Result<(Entity<BaroGuiView>, VisualTestContext)> {
+    let (slots, mut sims) = demo_multi_host_collectors();
+    let mut state = GuiState::with_peers(slots, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+    preseed_demo_multi(&mut state, &mut sims, 120);
+    let source = TelemetrySource::DemoMulti {
+        hosts: sims,
+        tick_ms: 1_000,
+        last_tick: Instant::now(),
+    };
+    mount_handoff_window(state, source, width_px, height_px, None)
+}
+
+#[test]
+fn gui_debug_state_captures_window_hosts_cursor_gaps_modal_and_handoff()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (view, mut vcx) = open_demo_multi_window(1120.0, 700.0)?;
+
+    // Inject an explicit workload tagged with BARO_WORKLOAD=oap:run-73 and a stale gap marker.
+    let (from_ts, to_ts) = vcx.update_entity(&view, |gui, cx| {
+        gui.state.select_host(1); // linux-ml
+        let from_ts = gui
+            .state
+            .history()
+            .get(30)
+            .map_or(0, |snap| snap.timestamp_ms);
+        if let Some(mut latest) = gui.state.history().latest().cloned() {
+            latest.timestamp_ms = latest.timestamp_ms.saturating_add(1_000);
+            latest.processes.push(ProcessSample {
+                pid: Pid::new(9073).unwrap_or(Pid::ONE),
+                ppid: 1,
+                name: Arc::from("oap-worker"),
+                cmdline: Arc::from("oap-worker --run 73"),
+                cwd: Some(Arc::from("~/work/oap")),
+                session_tag: Some(Arc::from("baro:oap:run-73")),
+                cpu_pct: NonNegF32::new(55.0),
+                rss: Bytes(512 * 1024 * 1024),
+                vram: Bytes(0),
+                io_bytes_per_sec: 1_024,
+            });
+            gui.state.push_local_snapshot(latest);
+        }
+        let to_ts = gui
+            .state
+            .history()
+            .latest()
+            .map_or(0, |snap| snap.timestamp_ms);
+        gui.state.apply_peer_update(PeerUpdate::StaleGap {
+            host_idx: 1,
+            gap: StaleGapMarker {
+                from_ts_ms: from_ts,
+                to_ts_ms: from_ts.saturating_add(5_000),
+                reason: GapReason::SystemSuspendWake,
+            },
+        });
+        cx.notify();
+        (from_ts, to_ts)
+    });
+
+    let uri =
+        format!("baro://host/linux-ml?from={from_ts}&to={to_ts}&lens=Compute&workload=oap:run-73");
+    let req = parse_handoff_uri(&uri)?;
+    let outcome = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&req, cx));
+    assert!(outcome.applied);
+
+    // Open Command Palette modal and refresh to capture rendered window metrics.
+    vcx.update_entity(&view, |gui, cx| {
+        gui.state.open_palette();
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    let snap = vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot());
+    let json = snap.to_json_pretty()?;
+    let decoded = DebugStateSnapshot::from_json_str(&json)?;
+    assert_eq!(decoded.schema, DEBUG_STATE_SCHEMA_ID);
+    assert_eq!(decoded.schema_version, DEBUG_STATE_SCHEMA_VERSION);
+    assert_eq!(decoded.interface, DebugInterface::Gui);
+    let win = decoded.window.ok_or("missing window metrics")?;
+    assert!(win.width >= 1000.0);
+    assert!(win.height >= 600.0);
+    assert_eq!(decoded.active_host.as_deref(), Some("linux-ml"));
+    assert_eq!(decoded.hosts.len(), 3);
+    assert_eq!(decoded.active_lens, "Compute");
+    assert_eq!(
+        decoded.selection.workload_id.as_deref(),
+        Some("session:baro:oap:run-73")
+    );
+    assert_eq!(
+        decoded.selection.workload_marker.as_deref(),
+        Some("oap:run-73")
+    );
+    assert_eq!(decoded.cursor.mode, DebugCursorMode::Scrubbed);
+    let pair = decoded.cursor.pinned_pair.ok_or("missing pinned pair")?;
+    assert_eq!(pair.baseline_ms, from_ts);
+    assert_eq!(pair.target_ms, Some(to_ts));
+    assert!(pair.comparison_ready);
+    assert_eq!(decoded.gaps.count, 1);
+    assert!(!decoded.offline_mode);
+    assert_eq!(decoded.modal.as_deref(), Some("palette"));
+    assert_eq!(decoded.active_streams.demo, 3);
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn offline_report_mode_refuses_handoff_and_q_triggers_clean_offline_shutdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = fresh_gui_test_dir("offline")?;
+    let report_path = dir.join("incident.json");
+    let report = IncidentReport::from_snapshots(
+        &[],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("isolated-host").map_err(|e| e.to_string())?,
+            ..ReportBuildOptions::default()
+        },
+    )?;
+    let _ = save_incident_report_file(&report_path, &report)?;
+
+    let mut state = GuiState::with_peers(
+        vec![(HostId::new("offline-report")?, PeerStatus::Local)],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    state.open_offline_report_session(&report_path)?;
+
+    let (view, mut vcx) =
+        mount_handoff_window(state, TelemetrySource::OfflineReport, 1024.0, 640.0, None)?;
+
+    let req = parse_handoff_uri("baro://host/linux-ml?lens=Compute")?;
+    let outcome = vcx.update_entity(&view, |gui, cx| gui.apply_handoff_request(&req, cx));
+    assert!(!outcome.applied);
+    assert!(
+        outcome
+            .notice
+            .as_deref()
+            .is_some_and(|msg| msg.contains("offline"))
+    );
+
+    let snap = vcx.read_entity(&view, |gui, _| gui.debug_state_snapshot());
+    assert!(snap.offline_mode);
+    assert_eq!(snap.modal.as_deref(), Some("report_offline"));
+    assert_eq!(snap.active_streams.total, 0);
+
+    // Close the modal with Esc, then press `q` in offline mode to trigger OfflineQuit shutdown.
+    vcx.update_entity(&view, |gui, cx| {
+        gui.state.close_report_preview();
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.simulate_keystrokes("q");
+    vcx.run_until_parked();
+
+    let shutdown = vcx.read_entity(&view, |gui, _| gui.shutdown_report().cloned());
+    let shutdown = shutdown.ok_or("expected offline shutdown report")?;
+    assert_eq!(shutdown.phase, ShutdownPhase::Detached);
+    assert_eq!(shutdown.reason, ShutdownReason::OfflineQuit);
+    assert_eq!(shutdown.remaining_streams, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn open_live_remote_window(
+    endpoint: Endpoint,
+) -> Result<(Entity<BaroGuiView>, VisualTestContext), Box<dyn std::error::Error>> {
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("lab")?,
+            endpoints: vec![endpoint],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_millis(500),
+            stream_read_timeout: Duration::from_millis(50),
+            ..ManagerConfig::default()
+        },
+    );
+    let state = GuiState::with_peers(
+        vec![(
+            HostId::new("lab")?,
+            PeerStatus::Connected {
+                transport: String::from("tcp"),
+                rtt_ms: Some(1),
+            },
+        )],
+        0,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    Ok(mount_handoff_window(
+        state,
+        TelemetrySource::LiveMulti(manager),
+        1120.0,
+        700.0,
+        None,
+    )?)
+}
+
+#[test]
+fn non_tray_window_close_detaches_live_remote_streams_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = DaemonServer::spawn(
+        SimCollector::with_scenario(7, SimScenario::MlDataloader),
+        DaemonConfig::default(),
+    )?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let endpoint = Endpoint::parse(&format!("tcp://{addr}"))?;
+
+    let (view, mut vcx) = open_live_remote_window(endpoint)?;
+    assert_eq!(
+        vcx.read_entity(&view, |gui, _| gui.active_stream_summary().remote),
+        1
+    );
+
+    let started = Instant::now();
+    vcx.dispatch_action(CloseWindow);
+    vcx.run_until_parked();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "window close must detach remote streams promptly"
+    );
+
+    let (detached, report, remaining_streams) = vcx.read_entity(&view, |gui, _| {
+        (
+            gui.is_source_detached(),
+            gui.shutdown_report().cloned(),
+            gui.active_stream_summary().total,
+        )
+    });
+    assert!(detached);
+    assert_eq!(remaining_streams, 0);
+    let report = report.ok_or("expected shutdown report on non-tray close")?;
+    assert_eq!(report.phase, ShutdownPhase::Detached);
+    assert_eq!(report.active_remote_streams_before, 1);
+    assert_eq!(report.remaining_streams, 0);
+    assert!(report.notice.is_some());
+
+    server.shutdown();
+    let _ = listener.join();
+    Ok(())
+}
+
+#[test]
+fn tray_keep_alive_preserves_streams_until_explicit_quit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = DaemonServer::spawn(
+        SimCollector::with_scenario(7, SimScenario::MlDataloader),
+        DaemonConfig::default(),
+    )?;
+    let (addr, listener) = server.serve_tcp("127.0.0.1:0")?;
+    let endpoint = Endpoint::parse(&format!("tcp://{addr}"))?;
+
+    let (tray_view, mut tray_vcx) = open_live_remote_window(endpoint)?;
+    tray_vcx.update_entity(&tray_view, |gui, _| gui.set_keep_alive_in_tray(true));
+    tray_vcx.dispatch_action(CloseWindow);
+    tray_vcx.run_until_parked();
+
+    let (still_attached, tray_report) = tray_vcx.read_entity(&tray_view, |gui, _| {
+        (!gui.is_source_detached(), gui.shutdown_report().cloned())
+    });
+    assert!(still_attached, "tray keep-alive must preserve live streams");
+    let tray_report = tray_report.ok_or("expected tray keep-alive report")?;
+    assert_eq!(tray_report.phase, ShutdownPhase::KeptAliveInTray);
+    assert!(tray_report.kept_alive_in_tray);
+    assert_eq!(tray_report.remaining_streams, 1);
+
+    let quit_report = tray_vcx.update_entity(&tray_view, |gui, _| {
+        gui.set_keep_alive_in_tray(false);
+        gui.detach_sessions_for_shutdown(ShutdownReason::ExplicitQuit)
+    });
+    assert_eq!(quit_report.phase, ShutdownPhase::Detached);
+    assert_eq!(quit_report.remaining_streams, 0);
+    assert!(tray_vcx.read_entity(&tray_view, |gui, _| gui.is_source_detached()));
+
+    server.shutdown();
+    let _ = listener.join();
+    Ok(())
+}
+
+#[test]
+fn one_shot_debug_state_writes_file_and_url_queue_delivers_fifo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = fresh_gui_test_dir("oneshot")?;
+    let out_file = dir.join("gui-debug.json");
+
+    let (view, mut vcx) = open_demo_multi_window(1080.0, 680.0)?;
+    vcx.update_entity(&view, |gui, cx| {
+        gui.configure_debug_state(GuiDebugStateConfig {
+            one_shot: true,
+            out_path: Some(out_file.clone()),
+        });
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    let raw = fs::read_to_string(&out_file)?;
+    let parsed = DebugStateSnapshot::from_json_str(&raw)?;
+    assert_eq!(parsed.interface, DebugInterface::Gui);
+    assert_eq!(parsed.hosts.len(), 3);
+    assert!(parsed.window.is_some());
+
+    // Async URL queue starts Pending, wakes on push_all, delivers FIFO, and terminates on close.
+    let queue = HandoffUrlQueue::new();
+    let waker = Waker::noop();
+    let mut task_cx = Context::from_waker(waker);
+    let mut pending_recv = pin!(queue.recv());
+    assert_eq!(pending_recv.as_mut().poll(&mut task_cx), Poll::Pending);
+
+    queue.push_all([
+        String::from("baro://host/linux-ml?lens=Compute"),
+        String::from("baro://host/mbp-m4?lens=Development"),
+    ]);
+    queue.close();
+
+    assert_eq!(
+        pending_recv.as_mut().poll(&mut task_cx),
+        Poll::Ready(Some(String::from("baro://host/linux-ml?lens=Compute")))
+    );
+    let mut second_recv = pin!(queue.recv());
+    assert_eq!(
+        second_recv.as_mut().poll(&mut task_cx),
+        Poll::Ready(Some(String::from("baro://host/mbp-m4?lens=Development")))
+    );
+    let mut closed_recv = pin!(queue.recv());
+    assert_eq!(closed_recv.as_mut().poll(&mut task_cx), Poll::Ready(None));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -3,6 +3,7 @@
 
 pub mod collector;
 pub mod comparison;
+pub mod handoff;
 pub mod history;
 pub mod hosts;
 pub mod lens;

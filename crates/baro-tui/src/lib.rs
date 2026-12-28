@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod client_prefs;
+pub mod handoff_cli;
 pub mod host_manager;
 pub mod lens_manager;
 pub mod pair_cli;
