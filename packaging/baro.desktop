@@ -2,7 +2,8 @@
 Type=Application
 Name=Baro
 Comment=Inspect system and workload activity
-Exec=baro-gui
+Exec=baro-gui %u
 Icon=baro
 Terminal=false
 Categories=System;Monitor;
+MimeType=x-scheme-handler/baro;

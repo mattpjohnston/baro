@@ -11,15 +11,19 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use baro_core::handoff::{
+    HandoffRequest, ShutdownReason, parse_handoff_uri, parse_handoff_uri_arg,
+};
 use baro_core::hosts::{HostRegistry, PeerStatus};
 use baro_core::report::ReplaySourceKind;
-use baro_core::sim::{SimCollector, SimScenario, demo_host_index};
+use baro_core::sim::{DEMO_HOSTS, SimCollector, SimScenario, demo_host_index};
 use baro_core::theme::{BaroThemeTokens, load_ghostty_theme_file};
 use baro_core::types::HostId;
 use baro_gui::actions::{
     CloseWindow, CycleHudCorner, CycleTrayReadout, GuiAction, QuitApp, ToggleHudOverlay,
     ToggleQuickGlance,
 };
+use baro_gui::handoff::{GuiDebugStateConfig, HandoffUrlQueue};
 use baro_gui::hud::HudCorner;
 use baro_gui::personalize::{
     CliPreferenceOverrides, ClientPreferencesInit, OpenPreferences, Personalization,
@@ -71,6 +75,14 @@ impl From<CliScenario> for SimScenario {
 // REASON(2026-12-13): Clap CLI flags map directly to independent command-line switches.
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
+    /// Optional `baro://` handoff URI (`baro://host/<alias>?...` or `baro://open?...`).
+    #[arg(
+        value_name = "BARO_URI",
+        value_parser = parse_handoff_uri_arg,
+        conflicts_with_all = ["host", "open_report"]
+    )]
+    handoff_uri: Option<String>,
+
     /// Target host label or endpoint URI (`unix://`, `tcp://`, `ssh://`) to inspect or focus.
     #[arg(short = 'S', long = "host")]
     host: Option<String>,
@@ -134,6 +146,14 @@ struct Cli {
     /// Reopen a saved redacted incident report offline without connecting to live hosts.
     #[arg(long)]
     open_report: Option<PathBuf>,
+
+    /// Emit structured `baro.debug_state.v1` JSON after opening the initial window and exit cleanly.
+    #[arg(long)]
+    debug_state: bool,
+
+    /// Optional file path for `--debug-state` JSON introspection (written atomically).
+    #[arg(long, value_name = "PATH")]
+    debug_state_out: Option<PathBuf>,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -163,6 +183,7 @@ enum LaunchSourcePlan {
 struct LaunchPlan {
     state: GuiState,
     source: LaunchSourcePlan,
+    initial_handoff: Option<HandoffRequest>,
 }
 
 impl LaunchPlan {
@@ -218,17 +239,28 @@ fn build_launch_plan(
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::OfflineReport,
+            initial_handoff: None,
         });
     }
 
+    let initial_handoff = cli
+        .handoff_uri
+        .as_deref()
+        .map(parse_handoff_uri)
+        .transpose()?;
+    let effective_host = cli
+        .host
+        .as_deref()
+        .or_else(|| initial_handoff.as_ref().and_then(|req| req.host.as_deref()));
+
     let tick_ms = cli.tick_ms.max(100);
     if cli.demo_multi_host {
-        let active_idx = demo_host_index(cli.host.as_deref())?;
+        let active_idx = demo_host_index(effective_host)?;
         let (mut slots, mut sims) = demo_multi_host_collectors();
-        if let Some(target) = &cli.host
+        if let Some(target) = effective_host
             && let Some((label, _)) = slots.get_mut(active_idx)
         {
-            *label = HostId::new(target.clone())?;
+            *label = HostId::new(target.to_owned())?;
         }
         let mut state =
             GuiState::with_peers(slots, active_idx, cli.theme, cli.density, custom_tokens);
@@ -245,13 +277,23 @@ fn build_launch_plan(
                 hosts: sims,
                 tick_ms,
             },
+            initial_handoff,
         });
     }
 
     if cli.demo {
-        let mut sim = SimCollector::with_scenario(7, cli.demo_scenario.into());
+        let (scenario, seed) = if let Some(alias) = effective_host {
+            let idx = demo_host_index(Some(alias))?;
+            DEMO_HOSTS
+                .get(idx)
+                .copied()
+                .ok_or("missing demo host scenario")?
+        } else {
+            (SimScenario::from(cli.demo_scenario), 7)
+        };
+        let mut sim = SimCollector::with_scenario(seed, scenario);
         let preseed = sim.preseed_history(120);
-        let label = HostId::new(SimScenario::from(cli.demo_scenario).host_name())?;
+        let label = HostId::new(scenario.host_name())?;
         let mut state = GuiState::with_peers(
             vec![(label, PeerStatus::Local)],
             0,
@@ -271,10 +313,11 @@ fn build_launch_plan(
         return Ok(LaunchPlan {
             state,
             source: LaunchSourcePlan::DemoSingle { sim, tick_ms },
+            initial_handoff,
         });
     }
 
-    build_live_launch_plan(cli, registry, custom_tokens, tick_ms)
+    build_live_launch_plan(cli, registry, custom_tokens, tick_ms, initial_handoff)
 }
 
 fn build_live_launch_plan(
@@ -282,9 +325,27 @@ fn build_live_launch_plan(
     registry: &HostRegistry,
     custom_tokens: Option<BaroThemeTokens>,
     tick_ms: u64,
+    initial_handoff: Option<HandoffRequest>,
 ) -> Result<LaunchPlan, Box<dyn std::error::Error>> {
+    let host_target = if let Some(explicit) = cli.host.clone() {
+        Some(explicit)
+    } else if let Some(alias) = initial_handoff.as_ref().and_then(|req| req.host.as_deref()) {
+        if alias.eq_ignore_ascii_case("local") {
+            None
+        } else {
+            if registry.get(alias).is_none() {
+                return Err(format!(
+                    "unknown host `{alias}` (add via `baro hosts add` before opening via `baro://`)"
+                )
+                .into());
+            }
+            Some(alias.to_owned())
+        }
+    } else {
+        None
+    };
     let session = LiveSessionConfig::new(
-        cli.host.clone(),
+        host_target.clone(),
         cli.peers.clone(),
         !cli.no_autostart,
         tick_ms,
@@ -300,7 +361,7 @@ fn build_live_launch_plan(
     .with_plan_endpoints(&plan);
     state.hud_corner = cli.hud_corner;
     state.set_tray_readout(cli.tray_readout);
-    let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
+    let source_kind = if cli.no_autostart && host_target.is_none() && cli.peers.is_empty() {
         ReplaySourceKind::LocalCollector
     } else {
         ReplaySourceKind::LiveDaemon
@@ -316,6 +377,7 @@ fn build_live_launch_plan(
             session,
             initial_hosts: registry.clone(),
         },
+        initial_handoff,
     })
 }
 
@@ -379,19 +441,87 @@ fn load_registry_for_cli(
 const DEFAULT_MAIN_WINDOW_WIDTH_PX: f32 = 1120.0;
 const DEFAULT_MAIN_WINDOW_HEIGHT_PX: f32 = 700.0;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum RuntimeSessionKind {
+    #[default]
+    Live,
+    OfflineReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppExitDirective {
+    QuitNormally,
+    TerminateNonZeroOnMacos,
+}
+
+const fn exit_directive_for_error(has_fatal_error: bool, is_macos: bool) -> AppExitDirective {
+    if has_fatal_error && is_macos {
+        AppExitDirective::TerminateNonZeroOnMacos
+    } else {
+        AppExitDirective::QuitNormally
+    }
+}
+
+fn finish_app_exit(has_fatal_error: bool, cx: &mut gpui::App) {
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    if exit_directive_for_error(has_fatal_error, cfg!(target_os = "macos"))
+        == AppExitDirective::TerminateNonZeroOnMacos
+    {
+        #[cfg(target_os = "macos")]
+        {
+            // REASON(2026-12-28): GPUI 0.3 on macOS exits 0 via NSApplication.terminate: without returning from app.run().
+            #[allow(clippy::exit)]
+            std::process::exit(1);
+        }
+    }
+    cx.quit();
+}
+
 #[derive(Default)]
 struct AppRuntime {
     main_window: Option<WindowHandle<BaroGuiView>>,
     view: Option<Entity<BaroGuiView>>,
     tray: Option<NativeTrayHandle>,
     tray_queue: Option<TrayEventQueue>,
+    url_queue: Option<HandoffUrlQueue>,
+    fatal_error_slot: Option<Arc<Mutex<Option<String>>>>,
+    pending_handoff_urls: Vec<String>,
     last_snapshot: Option<TraySnapshot>,
+    session_kind: RuntimeSessionKind,
     quitting: bool,
     prefs_flushed_for_quit: bool,
     open_in_flight: bool,
     view_obs: Option<Subscription>,
     #[cfg(target_os = "linux")]
     display: tray_display::TrayDisplay,
+}
+
+fn build_app_runtime(
+    is_offline_report: bool,
+    fatal_error_slot: Arc<Mutex<Option<String>>>,
+) -> (Rc<RefCell<AppRuntime>>, Option<HandoffUrlQueue>) {
+    if is_offline_report {
+        (
+            Rc::new(RefCell::new(AppRuntime {
+                url_queue: None,
+                fatal_error_slot: Some(fatal_error_slot),
+                session_kind: RuntimeSessionKind::OfflineReport,
+                ..AppRuntime::default()
+            })),
+            None,
+        )
+    } else {
+        let queue = HandoffUrlQueue::new();
+        (
+            Rc::new(RefCell::new(AppRuntime {
+                url_queue: Some(queue.clone()),
+                fatal_error_slot: Some(fatal_error_slot),
+                session_kind: RuntimeSessionKind::Live,
+                ..AppRuntime::default()
+            })),
+            Some(queue),
+        )
+    }
 }
 
 fn flush_view_preferences(
@@ -415,15 +545,102 @@ fn flush_view_preferences(
     }
 }
 
-fn quit_app_with_flush(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
+fn quit_app_with_flush(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    reason: ShutdownReason,
+    cx: &mut gpui::App,
+) {
     runtime.borrow_mut().quitting = true;
     flush_view_preferences(runtime, std::time::Duration::from_millis(1_500), cx);
-    cx.quit();
+    let (tray_queue, url_queue, view_opt, obs, fatal_error_slot) = {
+        let mut rt = runtime.borrow_mut();
+        rt.tray = None;
+        rt.main_window = None;
+        (
+            rt.tray_queue.take(),
+            rt.url_queue.take(),
+            rt.view.take(),
+            rt.view_obs.take(),
+            rt.fatal_error_slot.clone(),
+        )
+    };
+    drop(obs);
+    if let Some(queue) = tray_queue {
+        queue.close();
+    }
+    if let Some(queue) = url_queue {
+        queue.close();
+    }
+    if let Some(view) = view_opt {
+        view.update(cx, |gui, cx| {
+            gui.set_keep_alive_in_tray(false);
+            gui.close_hud_overlay(cx);
+            gui.close_quick_glance(cx);
+            let _ = gui.detach_sessions_for_shutdown(reason);
+        });
+    }
+    let has_fatal_error =
+        fatal_error_slot.is_some_and(|slot| slot.lock().is_ok_and(|guard| guard.is_some()));
+    finish_app_exit(has_fatal_error, cx);
 }
 
 fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
     let is_offline = cli.open_report.is_some();
-    (cli.hud && !is_offline, cli.no_tray || is_offline)
+    (
+        cli.hud && !is_offline && !cli.debug_state,
+        cli.no_tray || is_offline || cli.debug_state,
+    )
+}
+
+fn debug_state_config_for_cli(
+    cli: &Cli,
+    exit_error_slot: Option<Arc<Mutex<Option<String>>>>,
+) -> Option<GuiDebugStateConfig> {
+    if cli.debug_state || cli.debug_state_out.is_some() {
+        Some(GuiDebugStateConfig {
+            one_shot: cli.debug_state,
+            out_path: cli.debug_state_out.clone(),
+            exit_error_slot,
+        })
+    } else {
+        None
+    }
+}
+
+fn dispatch_handoff_url(runtime: &Rc<RefCell<AppRuntime>>, raw_url: &str, cx: &mut gpui::App) {
+    let view_opt = {
+        let mut rt = runtime.borrow_mut();
+        if rt.quitting || rt.session_kind == RuntimeSessionKind::OfflineReport {
+            return;
+        }
+        if rt.view.is_none() {
+            if rt.pending_handoff_urls.len() < 8 {
+                rt.pending_handoff_urls.push(raw_url.to_owned());
+            }
+            return;
+        }
+        rt.view.clone()
+    };
+    let Some(view) = view_opt else {
+        return;
+    };
+    if view.read_with(cx, |gui, _| gui.is_offline_report_mode()) {
+        return;
+    }
+    match parse_handoff_uri(raw_url) {
+        Ok(request) => {
+            view.update(cx, |gui, cx| {
+                let _ = gui.apply_handoff_request(&request, cx);
+            });
+            open_or_focus_main_window(runtime, cx);
+        }
+        Err(_) => {
+            view.update(cx, |gui, cx| {
+                gui.state.handoff_notice = Some(String::from("Ignored invalid handoff link"));
+                cx.notify();
+            });
+        }
+    }
 }
 
 fn build_app_menus(is_offline_report: bool) -> Vec<Menu> {
@@ -494,7 +711,7 @@ fn configure_global_actions_and_menus(
 ) {
     let rt_quit = Rc::clone(runtime);
     cx.on_action::<QuitApp>(move |_, cx| {
-        quit_app_with_flush(&rt_quit, cx);
+        quit_app_with_flush(&rt_quit, ShutdownReason::ExplicitQuit, cx);
     });
     cx.on_action::<CloseWindow>(|_, cx| {
         cx.defer(|cx| {
@@ -771,7 +988,7 @@ fn dispatch_tray_event(runtime: &Rc<RefCell<AppRuntime>>, event: TrayEvent, cx: 
             }
         }
         TrayEvent::MenuAction(TrayMenuCommand::Quit) => {
-            quit_app_with_flush(runtime, cx);
+            quit_app_with_flush(runtime, ShutdownReason::ExplicitQuit, cx);
         }
     }
 }
@@ -788,7 +1005,7 @@ fn install_tray_and_callbacks(
     });
     let rt_quit = Rc::clone(runtime);
     let quit_cb = Rc::new(move |cx: &mut gpui::App| {
-        quit_app_with_flush(&rt_quit, cx);
+        quit_app_with_flush(&rt_quit, ShutdownReason::ExplicitQuit, cx);
     });
     view.update(cx, |gui, _| {
         gui.set_app_callbacks(open_cb, quit_cb);
@@ -878,15 +1095,17 @@ fn attach_tray(
 fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_exit = Rc::clone(runtime);
     cx.on_app_quit(move |cx| {
-        let (queue, view_opt, obs, already_flushed) = {
+        let (queue, url_queue, view_opt, obs, already_flushed) = {
             let mut rt = rt_exit.borrow_mut();
             let already = rt.prefs_flushed_for_quit;
             rt.quitting = true;
             rt.prefs_flushed_for_quit = true;
             rt.tray = None;
+            rt.main_window = None;
             (
                 rt.tray_queue.take(),
-                rt.view.clone(),
+                rt.url_queue.take(),
+                rt.view.take(),
                 rt.view_obs.take(),
                 already,
             )
@@ -895,17 +1114,22 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
         if let Some(q) = queue {
             q.close();
         }
+        if let Some(q) = url_queue {
+            q.close();
+        }
         if let Some(view) = view_opt {
             let outcome = view.update(cx, |gui, cx| {
                 gui.set_keep_alive_in_tray(false);
                 gui.close_hud_overlay(cx);
                 gui.close_quick_glance(cx);
-                if already_flushed {
+                let flush = if already_flushed {
                     baro_gui::view::GuiPrefsFlushOutcome::Clean
                 } else {
                     // Bounded within GPUI 0.3.0's 200ms on_app_quit budget for OS-initiated quits.
                     gui.flush_preferences_blocking(std::time::Duration::from_millis(150))
-                }
+                };
+                let _ = gui.detach_sessions_for_shutdown(ShutdownReason::AppQuit);
+                flush
             });
             if let Some(warning) = outcome.warning_message() {
                 let _ =
@@ -935,23 +1159,27 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             #[cfg(target_os = "linux")]
             tray_display::schedule_release(&rt_closed, cx);
         } else {
-            quit_app_with_flush(&rt_closed, cx);
+            quit_app_with_flush(&rt_closed, ShutdownReason::WindowClose, cx);
         }
     })
     .detach();
 }
 
+// REASON(2026-12-28): Initial window startup wires launch plan, preferences, overlay flags, debug config, and startup error channel.
+#[allow(clippy::too_many_arguments)]
 fn open_initial_main_window(
     runtime: &Rc<RefCell<AppRuntime>>,
     plan: LaunchPlan,
     prefs: ClientPreferencesInit,
     open_hud: bool,
     no_tray: bool,
+    debug_state_cfg: Option<GuiDebugStateConfig>,
     startup_err_handle: &Arc<Mutex<Option<String>>>,
     cx: &mut gpui::App,
 ) {
     let target_os = plan.state.target_os();
     let init_bg = plan.state.platform_chrome().window_background;
+    let initial_handoff = plan.initial_handoff.clone();
     let bounds = Bounds::centered(
         None,
         size(
@@ -961,6 +1189,7 @@ fn open_initial_main_window(
         cx,
     );
     let rt_open = Rc::clone(runtime);
+    let rt_view = Rc::clone(runtime);
     let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -977,16 +1206,33 @@ fn open_initial_main_window(
                 cx.background_spawn(async { baro_gui::release_startup_memory() })
                     .detach();
             });
+            let rt_cb_open = Rc::clone(&rt_view);
+            let rt_cb_quit = Rc::clone(&rt_view);
             let view = cx.new(|cx| {
                 let mut gui = BaroGuiView::new(init_state, init_source, window, cx);
                 if let Some((session, initial_hosts)) = live_meta {
                     gui.set_live_session(session, initial_hosts);
                 }
                 gui.set_client_preferences(prefs);
+                gui.set_app_callbacks(
+                    Rc::new(move |cx: &mut gpui::App| open_or_focus_main_window(&rt_cb_open, cx)),
+                    Rc::new(move |cx: &mut gpui::App| {
+                        quit_app_with_flush(&rt_cb_quit, ShutdownReason::ExplicitQuit, cx);
+                    }),
+                );
+                if let Some(req) = initial_handoff {
+                    gui.apply_initial_handoff(req);
+                }
+                if let Some(cfg) = debug_state_cfg {
+                    gui.configure_debug_state(cfg);
+                }
                 gui
             });
             if open_hud {
                 view.update(cx, |gui, cx| gui.open_hud_overlay(window, cx));
+            }
+            if !rt_view.borrow().quitting {
+                rt_view.borrow_mut().view = Some(view.clone());
             }
             view
         },
@@ -999,22 +1245,32 @@ fn open_initial_main_window(
                 let Ok(view) = main_win.entity(cx) else {
                     return;
                 };
-                {
+                let pending_urls = {
                     let mut rt = rt_open.borrow_mut();
                     if rt.quitting {
                         return;
                     }
                     rt.main_window = Some(main_win);
                     rt.view = Some(view.clone());
-                }
+                    std::mem::take(&mut rt.pending_handoff_urls)
+                };
                 install_tray_and_callbacks(&rt_open, &view, no_tray, cx);
+                for url in pending_urls {
+                    dispatch_handoff_url(&rt_open, &url, cx);
+                }
             });
         }
         Err(err) => {
-            if let Ok(mut guard) = err_slot.lock() {
-                *guard = Some(err.to_string());
+            let msg = err.to_string();
+            if let Ok(mut guard) = err_slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(msg.clone());
             }
-            cx.update(|cx| cx.quit());
+            let mut stderr = std::io::stderr();
+            let _ = std::io::Write::write_fmt(&mut stderr, format_args!("baro-gui: {msg}\n"));
+            let _ = std::io::Write::flush(&mut stderr);
+            cx.update(|cx| quit_app_with_flush(&rt_open, ShutdownReason::AppQuit, cx));
         }
     })
     .detach();
@@ -1029,15 +1285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| {
-        #[cfg(windows)]
-        if error.use_stderr() {
-            baro_gui::show_startup_error(&error.to_string());
-        }
-        error.exit()
-    });
-    let cli = Cli::from_arg_matches(&matches)?;
+fn build_startup_preferences(matches: &clap::ArgMatches, cli: &Cli) -> ClientPreferencesInit {
     let prefs_target = barod::preferences::default_client_preferences_target();
     let (saved_client, load_error) =
         match barod::preferences::load_client_preferences_for(&prefs_target) {
@@ -1059,14 +1307,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         active_prefs.density = cli.density;
         cli_overrides = cli_overrides.with_density(true);
     }
-    let startup_prefs = ClientPreferencesInit {
+    ClientPreferencesInit {
         active: active_prefs,
         saved: saved_client,
         target: Some(prefs_target),
         load_error,
         cli_overrides,
         reduce_motion: system_reduce_motion(),
-    };
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| {
+        #[cfg(windows)]
+        if error.use_stderr() {
+            baro_gui::show_startup_error(&error.to_string());
+        }
+        error.exit()
+    });
+    let cli = Cli::from_arg_matches(&matches)?;
+    let startup_prefs = build_startup_preferences(&matches, &cli);
     let custom_tokens = load_custom_tokens(&cli)?;
     let is_offline_report = cli.open_report.is_some();
     let registry = load_registry_for_cli(&cli, &default_hosts_registry_path())?;
@@ -1086,15 +1346,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
+    let debug_state_cfg = debug_state_config_for_cli(&cli, Some(Arc::clone(&startup_error)));
 
     baro_gui::init_overlay_platform_env();
-    let runtime = Rc::new(RefCell::new(AppRuntime::default()));
+    let (runtime, url_queue) = build_app_runtime(is_offline_report, Arc::clone(&startup_error));
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
     app.text_system().add_fonts(vec![
         Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Medium.ttf")),
     ])?;
+    if let Some(url_tx) = url_queue.clone() {
+        app.on_open_urls(move |urls| {
+            url_tx.push_all(urls);
+        });
+    }
     app.on_reopen(move |cx| {
         #[cfg(target_os = "linux")]
         if let Some(queue) = &rt_reopen.borrow().tray_queue {
@@ -1108,6 +1374,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .detach();
         configure_global_actions_and_menus(&runtime, is_offline_report, cx);
         install_app_lifecycle_hooks(&runtime, cx);
+        if let Some(url_rx) = url_queue {
+            let rt_urls = Rc::clone(&runtime);
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                while let Some(raw_url) = url_rx.recv().await {
+                    let keep = cx.update(|cx| {
+                        dispatch_handoff_url(&rt_urls, &raw_url, cx);
+                        !rt_urls.borrow().quitting
+                    });
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if let Some(plan) = plan_opt.take() {
             open_initial_main_window(
                 &runtime,
@@ -1115,6 +1396,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 startup_prefs,
                 open_hud,
                 no_tray,
+                debug_state_cfg,
                 &startup_err_handle,
                 cx,
             );
@@ -1394,5 +1676,72 @@ mod tests {
         assert_eq!(demo_plan.state.markers().rejected_malformed_total(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_uri_and_debug_state_cli_flags_validate_and_route_hosts() {
+        let registry = HostRegistry::default();
+        let uri_cli = Cli::try_parse_from([
+            "baro-gui",
+            "--demo-multi-host",
+            "--debug-state",
+            "baro://host/linux-ml?lens=Compute&workload=oap:demo-1",
+        ])
+        .expect("uri cli");
+        assert!(uri_cli.debug_state);
+        assert_eq!(startup_overlay_flags(&uri_cli), (false, true));
+        let cfg = debug_state_config_for_cli(&uri_cli, None).expect("debug cfg");
+        assert!(cfg.one_shot);
+        let plan = build_launch_plan(&uri_cli, &registry, None).expect("uri plan");
+        assert_eq!(plan.state.active_host_index(), 1);
+        assert_eq!(
+            plan.initial_handoff
+                .as_ref()
+                .and_then(|req| req.lens.as_deref()),
+            Some("Compute")
+        );
+
+        assert!(
+            Cli::try_parse_from(["baro-gui", "baro://user@host/linux-ml"]).is_err(),
+            "userinfo must be rejected at CLI parse time"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "baro-gui",
+                "--open-report",
+                "/tmp/report.json",
+                "baro://host/linux-ml",
+            ])
+            .is_err(),
+            "--open-report must conflict with handoff URI"
+        );
+    }
+
+    #[test]
+    fn offline_runtime_skips_url_queue_and_macos_exit_directive_propagates_fatal_errors() {
+        let err_slot = Arc::new(Mutex::new(None));
+        let (offline_rt, offline_queue) = build_app_runtime(true, Arc::clone(&err_slot));
+        assert!(offline_queue.is_none());
+        assert!(offline_rt.borrow().url_queue.is_none());
+        assert_eq!(offline_rt.borrow().pending_handoff_urls.len(), 0);
+        assert!(offline_rt.borrow().session_kind == RuntimeSessionKind::OfflineReport);
+
+        let (live_rt, live_queue) = build_app_runtime(false, err_slot);
+        assert!(live_queue.is_some());
+        assert!(live_rt.borrow().url_queue.is_some());
+        assert!(live_rt.borrow().session_kind == RuntimeSessionKind::Live);
+
+        assert_eq!(
+            exit_directive_for_error(false, true),
+            AppExitDirective::QuitNormally
+        );
+        assert_eq!(
+            exit_directive_for_error(true, false),
+            AppExitDirective::QuitNormally
+        );
+        assert_eq!(
+            exit_directive_for_error(true, true),
+            AppExitDirective::TerminateNonZeroOnMacos
+        );
     }
 }

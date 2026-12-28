@@ -565,9 +565,10 @@ fn connect_ssh(
 }
 
 fn kill_child_slot(slot: &ChildSlot) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(mut child) = guard.take()
-    {
+    // Take the child out first so the slot lock is never held across `wait()`, which would stall
+    // `signal_kill_registry_children` on the UI thread.
+    let child = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -3564,6 +3565,23 @@ struct RetiredWorker {
     handle: JoinHandle<()>,
 }
 
+/// Sends a kill to every registered child without reaping, leaving each one registered so its
+/// owner or [`kill_registry_children`] can `wait()` on it off the UI thread.
+fn signal_kill_registry_children(children: &ChildRegistry) {
+    let slots = children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for slot in slots.iter() {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// Kills, drains and reaps every registered child, blocking until each one has exited.
 fn kill_registry_children(children: &ChildRegistry) {
     let slots: Vec<ChildSlot> = match children.lock() {
         Ok(mut guard) => guard.drain(..).collect(),
@@ -3985,14 +4003,36 @@ impl MultiHostManager {
     }
 }
 
-impl Drop for MultiHostManager {
-    fn drop(&mut self) {
+impl MultiHostManager {
+    /// Signals all active and retired peer workers to stop and kills helper children without
+    /// waiting for either to exit. Reaping happens in `Drop`.
+    pub fn signal_shutdown(&self) {
         for worker in &self.workers {
             worker.stop.store(true, Ordering::Release);
         }
         for worker in &self.retired {
             worker.stop.store(true, Ordering::Release);
         }
+        for worker in &self.workers {
+            signal_kill_registry_children(&worker.children);
+        }
+        for worker in &self.retired {
+            signal_kill_registry_children(&worker.children);
+        }
+    }
+
+    /// Signals shutdown and drops worker join handles without joining threads or reaping children.
+    pub fn detach_without_joining(mut self) {
+        self.signal_shutdown();
+        // Emptying both lists leaves `Drop` nothing to wait on.
+        self.workers.clear();
+        self.retired.clear();
+    }
+}
+
+impl Drop for MultiHostManager {
+    fn drop(&mut self) {
+        self.signal_shutdown();
         for worker in &self.workers {
             kill_registry_children(&worker.children);
         }
@@ -5863,6 +5903,38 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn manager_with_worker(children: ChildRegistry, handle: JoinHandle<()>) -> MultiHostManager {
+        let (tx, rx) = mpsc::channel();
+        MultiHostManager {
+            signals: Arc::new(SupervisorSignals::default()),
+            config: ManagerConfig::default(),
+            tx,
+            rx,
+            next_slot_id: 2,
+            workers: vec![WorkerEntry {
+                slot_id: 1,
+                spec: PeerSpec::Remote {
+                    label: HostId::new("hanging-ssh").expect("id"),
+                    endpoints: Vec::new(),
+                },
+                origin: PeerOrigin::Registry {
+                    key: HostId::new("hanging-ssh").expect("id"),
+                },
+                stop: Arc::new(AtomicBool::new(false)),
+                recovered: Arc::new(AtomicBool::new(false)),
+                session_info: Arc::new(Mutex::new(None)),
+                children,
+                handle: Some(handle),
+                spawned_at: Instant::now(),
+                spawn_attempts: 0,
+                next_retry_at: None,
+            }],
+            retired: Vec::new(),
+            peer_endpoints: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     // REASON(2026-12-10): Unit test verifies ChildRegistry kill-before-join teardown against a hanging child process.
     #[allow(clippy::disallowed_types)]
@@ -5890,34 +5962,7 @@ mod tests {
             let _ = ssh_stream.read(&mut buf);
         });
 
-        let (tx, rx) = mpsc::channel();
-        let manager = MultiHostManager {
-            signals: Arc::new(SupervisorSignals::default()),
-            config: ManagerConfig::default(),
-            tx,
-            rx,
-            next_slot_id: 2,
-            workers: vec![WorkerEntry {
-                slot_id: 1,
-                spec: PeerSpec::Remote {
-                    label: HostId::new("hanging-ssh").expect("id"),
-                    endpoints: Vec::new(),
-                },
-                origin: PeerOrigin::Registry {
-                    key: HostId::new("hanging-ssh").expect("id"),
-                },
-                stop: Arc::new(AtomicBool::new(false)),
-                recovered: Arc::new(AtomicBool::new(false)),
-                session_info: Arc::new(Mutex::new(None)),
-                children,
-                handle: Some(handle),
-                spawned_at: Instant::now(),
-                spawn_attempts: 0,
-                next_retry_at: None,
-            }],
-            retired: Vec::new(),
-            peer_endpoints: Vec::new(),
-        };
+        let manager = manager_with_worker(children, handle);
 
         let t0 = Instant::now();
         drop(manager);
@@ -5926,6 +5971,74 @@ mod tests {
             "MultiHostManager::drop stalled for {:?} with hanging child",
             t0.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-28): Unit test verifies non-blocking shutdown against real child processes.
+    #[allow(clippy::disallowed_types)]
+    fn signal_shutdown_and_detach_never_reap_children_or_join_stalled_workers() {
+        let registered_child = || {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep");
+            let slot: ChildSlot = Arc::new(Mutex::new(Some(child)));
+            let registry: ChildRegistry = Arc::new(Mutex::new(vec![Arc::clone(&slot)]));
+            (slot, registry)
+        };
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (retired_release_tx, retired_release_rx) = mpsc::channel::<()>();
+        let stalled_worker = |rx: mpsc::Receiver<()>| {
+            thread::spawn(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            })
+        };
+        let (active_slot, active_children) = registered_child();
+        let (retired_slot, retired_children) = registered_child();
+        let mut manager =
+            manager_with_worker(Arc::clone(&active_children), stalled_worker(release_rx));
+        manager.retired.push(RetiredWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            children: Arc::clone(&retired_children),
+            handle: stalled_worker(retired_release_rx),
+        });
+
+        let started = Instant::now();
+        manager.signal_shutdown();
+        manager.detach_without_joining();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "non-blocking shutdown took {elapsed:?}"
+        );
+
+        // A drained slot would mean shutdown had called `wait()`. Reaping here also proves the
+        // kill was delivered, since `sleep 30` cannot exit on its own within the deadline.
+        for (slot, registry) in [
+            (active_slot, active_children),
+            (retired_slot, retired_children),
+        ] {
+            assert_eq!(registry.lock().expect("registry").len(), 1);
+            let mut child = slot
+                .lock()
+                .expect("slot")
+                .take()
+                .expect("child must stay registered and unreaped");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "child was never killed");
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert!(!status.success());
+        }
+        drop((release_tx, retired_release_tx));
     }
 
     #[cfg(unix)]

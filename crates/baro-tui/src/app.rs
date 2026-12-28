@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
+use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_subsystems};
@@ -249,10 +250,13 @@ pub struct AppState {
     pub host_manager: HostManagerState,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
+    pub debug_state_notice: Option<String>,
     last_lenses_err: Option<String>,
     last_hosts_err: Option<String>,
     reconnecting_notice_origin: Option<PeerOrigin>,
     help_viewport: Cell<HelpViewport>,
+    handoff_state: Option<DebugHandoffState>,
+    shutdown_report: Option<ShutdownReport>,
 }
 
 impl AppState {
@@ -314,10 +318,13 @@ impl AppState {
             host_manager: HostManagerState::default(),
             lens_notice: None,
             host_notice: None,
+            debug_state_notice: None,
             last_lenses_err: None,
             last_hosts_err: None,
             reconnecting_notice_origin: None,
             help_viewport: Cell::new(HelpViewport::default()),
+            handoff_state: None,
+            shutdown_report: None,
         }
     }
 
@@ -401,17 +408,27 @@ impl AppState {
             host_manager: HostManagerState::default(),
             lens_notice: None,
             host_notice: None,
+            debug_state_notice: None,
             last_lenses_err: None,
             last_hosts_err: None,
             reconnecting_notice_origin: None,
             help_viewport: Cell::new(HelpViewport::default()),
+            handoff_state: None,
+            shutdown_report: None,
         }
     }
 
-    /// Initializes TUI state with pre-seeded historical frames (e.g., `--demo`).
+    /// Initializes TUI state with pre-seeded historical frames (e.g., `--demo` or local backfill),
+    /// expanding the history ring capacity when `frames` exceeds the default 5-minute capacity.
     #[must_use]
     pub fn with_history(frames: Vec<SystemSnapshot>, palette: ThemePalette) -> Self {
         let mut state = Self::with_palette(palette);
+        let desired_cap = frames.len().max(state.history.capacity());
+        if desired_cap > state.history.capacity()
+            && let Some(cap) = NonZeroUsize::new(desired_cap)
+        {
+            state.history = HistoryStore::new(cap);
+        }
         for frame in frames {
             state.push_snapshot(frame);
         }
@@ -623,6 +640,64 @@ impl AppState {
     #[must_use]
     pub const fn is_demo_mode(&self) -> bool {
         self.settings.demo_mode
+    }
+
+    /// Whether this TUI session is viewing a dedicated offline `--open-report` document.
+    #[must_use]
+    pub const fn is_offline_only(&self) -> bool {
+        self.offline_only
+    }
+
+    /// Active modal/panel identifier for `--debug-state` introspection.
+    #[must_use]
+    pub const fn active_modal_name(&self) -> Option<&'static str> {
+        match self.input_mode {
+            InputMode::Normal => None,
+            InputMode::Filtering => Some("filtering"),
+            InputMode::HostSwitcher => Some("host_switcher"),
+            InputMode::HostManager => Some("manage_hosts"),
+            InputMode::LensSwitcher => Some("lens_switcher"),
+            InputMode::LensManager => Some("manage_lenses"),
+            InputMode::Settings => match self.settings_tab {
+                SettingsTab::Daemon => Some("settings"),
+                SettingsTab::Preferences => Some("preferences"),
+            },
+            InputMode::Help => Some("help"),
+            InputMode::ReportPreview => {
+                if self.offline_only {
+                    Some("report_offline")
+                } else {
+                    Some("report_preview")
+                }
+            }
+        }
+    }
+
+    /// Last routed `baro://` handoff metadata applied to this session, if any.
+    #[must_use]
+    pub const fn handoff_state(&self) -> Option<&DebugHandoffState> {
+        self.handoff_state.as_ref()
+    }
+
+    /// Records the routed `baro://` handoff metadata for introspection.
+    pub fn set_handoff_state(&mut self, state: DebugHandoffState) {
+        self.handoff_state = Some(state);
+    }
+
+    /// Last clean shutdown guard transition recorded on quit, if any.
+    #[must_use]
+    pub const fn shutdown_report(&self) -> Option<&ShutdownReport> {
+        self.shutdown_report.as_ref()
+    }
+
+    /// Records a clean shutdown guard report and surfaces its notice when present.
+    pub fn record_shutdown(&mut self, report: ShutdownReport) {
+        if let Some(notice) = &report.notice
+            && self.host_notice.is_none()
+        {
+            self.host_notice = Some(notice.clone());
+        }
+        self.shutdown_report = Some(report);
     }
 
     fn is_single_local_peer(&self) -> bool {
@@ -867,10 +942,13 @@ impl AppState {
         self.apply_external_prefs_batch(Some(event), None, live_sync);
     }
 
-    /// Active workspace notice (host removal/error notices take priority over lens fallback notices).
+    /// Active workspace notice (`debug_state_notice` and host notices take priority over lens notices).
     #[must_use]
     pub fn active_notice(&self) -> Option<&str> {
-        self.host_notice.as_deref().or(self.lens_notice.as_deref())
+        self.debug_state_notice
+            .as_deref()
+            .or(self.host_notice.as_deref())
+            .or(self.lens_notice.as_deref())
     }
 
     /// Configured primary transport label (`unix`, `tcp`, `pair`, `ssh`) for peer slot `idx`, if known.
@@ -1640,6 +1718,10 @@ impl AppState {
             if let Some(last) = frames.last()
                 && self.peers.len() == 1
                 && let Some(slot) = self.peers.get_mut(0)
+                && matches!(
+                    slot.status,
+                    PeerStatus::Local | PeerStatus::LocalFallback { .. }
+                )
             {
                 slot.label = last.host.id.clone();
             }
@@ -1826,6 +1908,10 @@ impl AppState {
         self.last_poll_error = None;
         if self.peers.len() == 1
             && let Some(slot) = self.peers.get_mut(0)
+            && matches!(
+                slot.status,
+                PeerStatus::Local | PeerStatus::LocalFallback { .. }
+            )
         {
             slot.label = snapshot.host.id.clone();
         }

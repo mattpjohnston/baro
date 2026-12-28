@@ -117,6 +117,26 @@ class ArchitectureGate(unittest.TestCase):
         self.lock()
         self.check_gate("forbidden direct dependency ['baro-collectors'] in 'baro-gui'")
 
+    def test_process_exit_allowed_only_in_baro_gui_main(self):
+        self.lock()
+        (self.root / "crates/baro-gui/src/main.rs").write_text(
+            "#![forbid(unsafe_code)]\nfn main() {\n    std::process::exit(1);\n}\n"
+        )
+        self.check_gate(None)
+
+        (self.root / "crates/baro-gui/src/main.rs").write_text(
+            '#![forbid(unsafe_code)]\nfn main() { let _ = std::process::Command::new("sh"); }\n'
+        )
+        self.check_gate("forbidden Command usage detected in crates/baro-gui/src")
+
+        (self.root / "crates/baro-gui/src/main.rs").write_text(
+            "#![forbid(unsafe_code)]\nfn main() {}\n"
+        )
+        (self.root / CORE).write_text(
+            "#![forbid(unsafe_code)]\npub fn f() { std::process::exit(1); }\n"
+        )
+        self.check_gate("forbidden Command usage detected in crates/baro-core/src")
+
 
 if __name__ == "__main__":
     unittest.main()

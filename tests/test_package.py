@@ -729,6 +729,18 @@ class TestLinuxBundles(unittest.TestCase):
                 )
                 self.assertEqual(out, expected)
 
+    def test_render_macos_info_plist_registers_baro_url_scheme(self) -> None:
+        plist = self.pkg.render_macos_info_plist("0.1.0-alpha.9")
+        encoded = plistlib.dumps(plist)
+        decoded = plistlib.loads(encoded)
+        self.assertEqual(decoded["CFBundleExecutable"], "baro-gui")
+        self.assertEqual(decoded["CFBundleShortVersionString"], "0.1.0")
+        url_types = decoded["CFBundleURLTypes"]
+        self.assertIsInstance(url_types, list)
+        self.assertEqual(len(url_types), 1)
+        self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["baro"])
+        self.assertEqual(url_types[0]["CFBundleTypeRole"], "Viewer")
+
 
 if __name__ == "__main__":
     unittest.main()

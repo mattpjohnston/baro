@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use baro_core::collector::Collector as _;
+use baro_core::handoff::{
+    DebugHandoffState, DebugStateSnapshot, DebugStreamSummary, HandoffRequest, ShutdownPhase,
+    ShutdownReason, ShutdownReport, evaluate_window_close_shutdown, summarize_debug_streams,
+};
 use baro_core::hosts::HostRegistry;
 use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health};
 use baro_core::markers::MarkerKind;
@@ -35,6 +39,10 @@ use gpui::{
 use crate::actions::{
     CloseWindow, CycleHudCorner, CycleTrayReadout, GuiAction, ToggleHudOverlay, ToggleQuickGlance,
     WorkspaceKeyOutcome, lens_shortcut, map_workspace_key,
+};
+use crate::handoff::{
+    DebugWindowMetrics, GuiDebugStateConfig, apply_handoff_to_gui_state, build_gui_debug_state,
+    emit_gui_debug_state,
 };
 use crate::hud::{
     HudCorner, HudOpenResolution, HudOverlayConfig, HudOverlayView, OverlayBackendKind,
@@ -168,6 +176,8 @@ pub enum TelemetrySource {
     },
     /// Offline reopened incident report with zero live telemetry polling or network access.
     OfflineReport,
+    /// Active telemetry streams detached cleanly by the shutdown guard.
+    Detached,
 }
 
 impl std::fmt::Debug for TelemetrySource {
@@ -184,6 +194,7 @@ impl std::fmt::Debug for TelemetrySource {
                 .field("tick_ms", tick_ms)
                 .finish(),
             Self::OfflineReport => f.debug_tuple("OfflineReport").finish(),
+            Self::Detached => f.debug_tuple("Detached").finish(),
         }
     }
 }
@@ -817,6 +828,23 @@ impl ExternalPrefsWatch {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingHandoff {
+    request: HandoffRequest,
+    target_origin: Option<baro_core::hosts::PeerOrigin>,
+}
+
+#[derive(Debug, Default)]
+struct HandoffDebugRuntime {
+    last_window_metrics: Option<DebugWindowMetrics>,
+    debug_state_config: Option<GuiDebugStateConfig>,
+    last_debug_state_json: Option<String>,
+    last_debug_state_error: Option<String>,
+    handoff_state: Option<DebugHandoffState>,
+    pending_handoff: Option<PendingHandoff>,
+    shutdown_report: Option<ShutdownReport>,
+}
+
 pub struct BaroGuiView {
     pub state: GuiState,
     /// Daemon settings dialog; locked to its target when opened until closed.
@@ -861,8 +889,9 @@ pub struct BaroGuiView {
     last_app_appearance: AppAppearanceCache,
     open_main_window_cb: Option<AppCallback>,
     quit_app_cb: Option<AppCallback>,
+    handoff_rt: HandoffDebugRuntime,
     window_subs: Vec<Subscription>,
-    _poll_task: Task<()>,
+    poll_task: Option<Task<()>>,
     _window_closed_sub: Subscription,
 }
 
@@ -901,6 +930,7 @@ impl BaroGuiView {
                 let (hud_win, qg_win) = entity.update(cx, |this, _| {
                     this.main_window_id = None;
                     this.window_subs.clear();
+                    let _ = this.detach_sessions_for_shutdown(ShutdownReason::WindowClose);
                     if this.keep_alive_in_tray {
                         (None, None)
                     } else {
@@ -920,6 +950,7 @@ impl BaroGuiView {
         });
 
         cx.on_release(|this, cx| {
+            let _ = this.detach_sessions_for_shutdown(ShutdownReason::SignalOrDrop);
             let hud_win = this.take_hud_for_shutdown();
             let qg_win = this.take_quick_glance_for_shutdown();
             close_deferred_windows(hud_win, qg_win, cx);
@@ -976,8 +1007,9 @@ impl BaroGuiView {
             last_app_appearance: AppAppearanceCache::from_option(init_app_appearance),
             open_main_window_cb: None,
             quit_app_cb: None,
+            handoff_rt: HandoffDebugRuntime::default(),
             window_subs: Vec::new(),
-            _poll_task: poll_task,
+            poll_task: Some(poll_task),
             _window_closed_sub: window_closed_sub,
         };
         view.attach_main_window(window, cx);
@@ -990,7 +1022,10 @@ impl BaroGuiView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        if matches!(source, TelemetrySource::OfflineReport) {
+        if matches!(
+            source,
+            TelemetrySource::OfflineReport | TelemetrySource::Detached
+        ) {
             return cx.spawn(async move |_, _| {});
         }
         let initial_delay = Self::initial_poll_delay(source, state, window);
@@ -1031,13 +1066,23 @@ impl BaroGuiView {
             | TelemetrySource::DemoSingle {
                 tick_ms, last_tick, ..
             } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
-            TelemetrySource::OfflineReport => Duration::from_secs(3_600),
+            TelemetrySource::OfflineReport | TelemetrySource::Detached => {
+                Duration::from_secs(3_600)
+            }
         }
     }
 
     /// Binds activation, appearance, and focus listeners to a newly opened main workspace window.
     pub fn attach_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_subs.clear();
+        if self
+            .handoff_rt
+            .shutdown_report
+            .as_ref()
+            .is_some_and(|report| report.phase == ShutdownPhase::KeptAliveInTray)
+        {
+            self.handoff_rt.shutdown_report = None;
+        }
         crate::overlay_sys::configure_macos_metal_layer_memory(window);
         let _ = self.poll_sources();
         self.main_window_id = Some(gpui::Window::window_handle(window).window_id());
@@ -1102,6 +1147,288 @@ impl BaroGuiView {
     pub fn set_app_callbacks(&mut self, open_main: AppCallback, quit_app: AppCallback) {
         self.open_main_window_cb = Some(open_main);
         self.quit_app_cb = Some(quit_app);
+    }
+
+    /// Configures live or one-shot `--debug-state` JSON introspection for this view.
+    pub fn configure_debug_state(&mut self, config: GuiDebugStateConfig) {
+        self.handoff_rt.debug_state_config = Some(config);
+    }
+
+    /// Whether this view's telemetry source is simulated demo data.
+    #[must_use]
+    pub const fn is_demo_source(&self) -> bool {
+        self.source.is_demo_source()
+    }
+
+    /// Whether active telemetry streams have been detached by the clean shutdown guard.
+    #[must_use]
+    pub const fn is_source_detached(&self) -> bool {
+        self.source.is_detached()
+    }
+
+    /// Last routed `baro://` handoff metadata applied to this view, if any.
+    #[must_use]
+    pub const fn handoff_state(&self) -> Option<&DebugHandoffState> {
+        self.handoff_rt.handoff_state.as_ref()
+    }
+
+    /// Last clean shutdown guard transition recorded on window close or quit, if any.
+    #[must_use]
+    pub const fn shutdown_report(&self) -> Option<&ShutdownReport> {
+        self.handoff_rt.shutdown_report.as_ref()
+    }
+
+    /// Stable active modal/panel identifier for `--debug-state` introspection.
+    #[must_use]
+    pub fn active_modal_name(&self) -> Option<&'static str> {
+        if self.manager.open {
+            return Some(match self.manager.tab {
+                crate::manage::ManageTab::Lenses => "manage_lenses",
+                crate::manage::ManageTab::Hosts => "manage_hosts",
+            });
+        }
+        if self.settings.open {
+            return Some("settings");
+        }
+        if self.prefs_ui.open {
+            return Some("preferences");
+        }
+        if self.state.palette_open {
+            return Some("palette");
+        }
+        if self.state.is_report_modal_open() {
+            return Some(if self.state.is_report_reopened() {
+                "report_offline"
+            } else {
+                "report_preview"
+            });
+        }
+        match &self.state.panel {
+            Some(crate::state::Panel::About) => Some("about"),
+            Some(crate::state::Panel::Guide) => Some("guide"),
+            Some(crate::state::Panel::Example(_)) => Some("example"),
+            Some(crate::state::Panel::Lenses { .. }) => Some("lens_switcher"),
+            Some(crate::state::Panel::Hosts { .. }) => Some("host_switcher"),
+            Some(crate::state::Panel::Changes(_)) => Some("changes"),
+            Some(crate::state::Panel::Notice(_)) => Some("notice"),
+            None => None,
+        }
+    }
+
+    /// Aggregate active telemetry stream summary without leaking raw endpoints or paths.
+    #[must_use]
+    pub fn active_stream_summary(&self) -> DebugStreamSummary {
+        let peers = self.state.peer_summaries();
+        summarize_debug_streams(
+            peers.iter().map(|peer| &peer.status),
+            self.is_demo_source(),
+            self.is_offline_report_mode(),
+            self.is_source_detached(),
+        )
+    }
+
+    /// Captures the current live `baro.debug_state.v1` JSON introspection snapshot.
+    #[must_use]
+    pub fn debug_state_snapshot(&self) -> DebugStateSnapshot {
+        build_gui_debug_state(self, self.handoff_rt.last_window_metrics)
+    }
+
+    fn apply_handoff_inner(&mut self, request: HandoffRequest) -> DebugHandoffState {
+        let outcome = apply_handoff_to_gui_state(&mut self.state, &request, false);
+        let needs_backfill = outcome.applied
+            && self.state.history().is_empty()
+            && (request.from_ms.is_some()
+                || request.to_ms.is_some()
+                || request.window_secs.is_some()
+                || request.workload.is_some());
+        let target_origin = self.state.active_peer_origin().cloned();
+        self.handoff_rt.handoff_state = Some(outcome.clone());
+        self.handoff_rt.pending_handoff = needs_backfill.then_some(PendingHandoff {
+            request,
+            target_origin,
+        });
+        outcome
+    }
+
+    /// Applies an initial launch-time `baro://` handoff request, retaining time/workload filters
+    /// until first backfill arrives when live history is still empty.
+    pub fn apply_initial_handoff(&mut self, request: HandoffRequest) {
+        if self.is_offline_report_mode() {
+            return;
+        }
+        let _ = self.apply_handoff_inner(request);
+    }
+
+    /// Routes an incoming runtime `baro://` handoff request (e.g. from GPUI `on_open_urls`)
+    /// safely without mutating offline report sessions and while preserving pending
+    /// investigations until backfill arrives on an empty target host.
+    pub fn apply_handoff_request(
+        &mut self,
+        request: &HandoffRequest,
+        cx: &mut Context<Self>,
+    ) -> DebugHandoffState {
+        if self.is_offline_report_mode() {
+            return DebugHandoffState::from_request(
+                request,
+                false,
+                Some(String::from("Handoff URL ignored in offline report mode")),
+            );
+        }
+        let outcome = self.apply_handoff_inner(request.clone());
+        cx.notify();
+        outcome
+    }
+
+    /// Re-applies a queued `baro://` investigation once the bound target host receives telemetry.
+    pub fn apply_pending_handoff_if_ready(&mut self) -> bool {
+        if self.is_offline_report_mode() || self.state.history().is_empty() {
+            return false;
+        }
+        let ready = self
+            .handoff_rt
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| {
+                let host_ok = crate::handoff::gui_active_host_matches_handoff(
+                    &self.state,
+                    pending.request.host.as_deref(),
+                );
+                let origin_ok = pending
+                    .target_origin
+                    .as_ref()
+                    .is_none_or(|origin| self.state.active_peer_origin() == Some(origin));
+                host_ok && origin_ok
+            });
+        if !ready {
+            return false;
+        }
+        let Some(pending) = self.handoff_rt.pending_handoff.take() else {
+            return false;
+        };
+        let outcome = apply_handoff_to_gui_state(&mut self.state, &pending.request, false);
+        self.handoff_rt.handoff_state = Some(outcome);
+        true
+    }
+
+    /// Last debug-state output write error encountered during this session, if any.
+    #[must_use]
+    pub fn last_debug_state_error(&self) -> Option<&str> {
+        self.handoff_rt.last_debug_state_error.as_deref()
+    }
+
+    /// Cleanly detaches active telemetry streams on close/quit while preserving tray keep-alive
+    /// semantics on window close when `keep_alive_in_tray` is active.
+    ///
+    /// Live `MultiHostManager` teardown is retired onto a short-lived background reaper thread
+    /// (falling back to non-blocking `detach_without_joining` if spawning fails) so the UI thread
+    /// never blocks behind a stalled connect or daemon startup timeout.
+    pub fn detach_sessions_for_shutdown(&mut self, reason: ShutdownReason) -> ShutdownReport {
+        if let Some(existing) = &self.handoff_rt.shutdown_report
+            && existing.phase == ShutdownPhase::Detached
+        {
+            return existing.clone();
+        }
+        let streams = self.active_stream_summary();
+        let report = evaluate_window_close_shutdown(self.keep_alive_in_tray, &streams, reason);
+        if report.kept_alive_in_tray {
+            self.handoff_rt.shutdown_report = Some(report.clone());
+            return report;
+        }
+
+        self.poll_task = None;
+        let previous = std::mem::replace(&mut self.source, TelemetrySource::Detached);
+        if let TelemetrySource::LiveMulti(manager) = previous {
+            manager.set_consumer_active(false);
+            manager.signal_shutdown();
+            let slot = Arc::new(Mutex::new(Some(manager)));
+            let worker_slot = Arc::clone(&slot);
+            let spawned = std::thread::Builder::new()
+                .name(String::from("baro-gui-reap"))
+                .spawn(move || {
+                    let mgr = worker_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    drop(mgr);
+                });
+            if spawned.is_err()
+                && let Some(mgr) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                mgr.detach_without_joining();
+            }
+        }
+        self.open_main_window_cb = None;
+        self.quit_app_cb = None;
+        if let Some(notice) = &report.notice
+            && self.state.host_notice.is_none()
+        {
+            self.state.host_notice = Some(notice.clone());
+        }
+        self.handoff_rt.shutdown_report = Some(report.clone());
+        report
+    }
+
+    fn maybe_emit_debug_state(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.handoff_rt.debug_state_config.clone() else {
+            return;
+        };
+        let snapshot = self.debug_state_snapshot();
+        if cfg.one_shot {
+            self.handoff_rt.debug_state_config = None;
+            match emit_gui_debug_state(&snapshot, cfg.out_path.as_deref()) {
+                Ok(payload) => {
+                    self.handoff_rt.last_debug_state_json = Some(payload);
+                    self.handoff_rt.last_debug_state_error = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.handoff_rt.last_debug_state_error = Some(msg.clone());
+                    if let Some(slot) = cfg.exit_error_slot.as_ref()
+                        && let Ok(mut guard) = slot.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(msg.clone());
+                    }
+                    let mut stderr = std::io::stderr();
+                    let _ =
+                        std::io::Write::write_fmt(&mut stderr, format_args!("baro-gui: {msg}\n"));
+                    let _ = std::io::Write::flush(&mut stderr);
+                }
+            }
+            self.request_quit_app(cx);
+            return;
+        }
+        if let Some(out_path) = cfg.out_path.as_deref() {
+            match snapshot.to_json_pretty() {
+                Ok(payload) => {
+                    if self.handoff_rt.last_debug_state_json.as_deref() != Some(payload.as_str()) {
+                        match baro_core::handoff::write_debug_state_file(out_path, &snapshot) {
+                            Ok(_) => {
+                                self.handoff_rt.last_debug_state_json = Some(payload);
+                                self.handoff_rt.last_debug_state_error = None;
+                            }
+                            Err(err) => self.record_continuous_debug_state_error(&err.to_string()),
+                        }
+                    }
+                }
+                Err(err) => self.record_continuous_debug_state_error(&err.to_string()),
+            }
+        }
+    }
+
+    fn record_continuous_debug_state_error(&mut self, msg: &str) {
+        if self.handoff_rt.last_debug_state_error.as_deref() == Some(msg) {
+            return;
+        }
+        self.handoff_rt.last_debug_state_error = Some(msg.to_owned());
+        self.state.host_notice = Some(String::from("Could not write debug state output file"));
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("baro-gui: failed to write debug state: {msg}\n"),
+        );
     }
 
     /// Requests reopening or activating the main Baro window cleanly on the UI thread.
@@ -1967,7 +2294,9 @@ impl BaroGuiView {
             | TelemetrySource::DemoSingle {
                 tick_ms, last_tick, ..
             } => compute_demo_poll_delay(*tick_ms, last_tick.elapsed()),
-            TelemetrySource::OfflineReport => Duration::from_secs(3_600),
+            TelemetrySource::OfflineReport | TelemetrySource::Detached => {
+                Duration::from_secs(3_600)
+            }
         }
     }
 
@@ -2012,7 +2341,10 @@ impl BaroGuiView {
                     }
                 }
             }
-            TelemetrySource::OfflineReport => {}
+            TelemetrySource::OfflineReport | TelemetrySource::Detached => {}
+        }
+        if self.apply_pending_handoff_if_ready() {
+            changed = true;
         }
         if self.state.refresh_markers_file() {
             changed = true;
@@ -2077,8 +2409,10 @@ impl BaroGuiView {
     }
 
     fn quit_offline_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quit_app_cb.is_some() {
-            self.request_quit_app(cx);
+        let quit_cb = self.quit_app_cb.clone();
+        let _ = self.detach_sessions_for_shutdown(ShutdownReason::OfflineQuit);
+        if let Some(cb) = quit_cb {
+            cx.defer(move |cx| cb(cx));
         } else {
             window.remove_window();
         }
@@ -2275,7 +2609,9 @@ impl BaroGuiView {
             self.state.return_to_live();
             true
         } else {
-            self.state.host_notice.take().is_some() || self.state.lens_notice.take().is_some()
+            self.state.handoff_notice.take().is_some()
+                || self.state.host_notice.take().is_some()
+                || self.state.lens_notice.take().is_some()
         }
     }
 
@@ -2996,6 +3332,15 @@ impl Render for BaroGuiView {
         let pal = self.palette();
         self.sync_modal_focus(window, cx);
         let content = self.render_workspace_shell(&pal, window, cx);
+        let viewport = window.viewport_size();
+        self.handoff_rt.last_window_metrics = Some(DebugWindowMetrics {
+            width_px: viewport.width / px(1.0),
+            height_px: viewport.height / px(1.0),
+            scale_factor: window.scale_factor(),
+            focused: window.is_window_active(),
+            visible: window.is_visible(),
+        });
+        self.maybe_emit_debug_state(cx);
 
         div()
             .id("baro-root")
@@ -8016,10 +8361,11 @@ impl BaroGuiView {
 fn settings_backend_for(source: &TelemetrySource) -> SettingsBackend {
     match source {
         TelemetrySource::LiveMulti(_) => SettingsBackend::Local,
-        // Demo and offline report sessions never control a real daemon or settings file.
+        // Demo, detached, and offline report sessions never control a real daemon or settings file.
         TelemetrySource::DemoMulti { .. }
         | TelemetrySource::DemoSingle { .. }
-        | TelemetrySource::OfflineReport => SettingsBackend::Demo(SimulatedBackend::default()),
+        | TelemetrySource::OfflineReport
+        | TelemetrySource::Detached => SettingsBackend::Demo(SimulatedBackend::default()),
     }
 }
 
@@ -8033,6 +8379,14 @@ fn capitalize(text: &str) -> String {
 impl TelemetrySource {
     const fn is_demo(&self) -> bool {
         !matches!(self, Self::LiveMulti(_))
+    }
+
+    pub(crate) const fn is_demo_source(&self) -> bool {
+        matches!(self, Self::DemoMulti { .. } | Self::DemoSingle { .. })
+    }
+
+    pub(crate) const fn is_detached(&self) -> bool {
+        matches!(self, Self::Detached)
     }
 }
 
