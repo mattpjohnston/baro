@@ -5,7 +5,7 @@
 //! a remote daemon, so an imported host stays inert until the user connects to it.
 
 use std::fs;
-use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -220,8 +220,8 @@ pub fn read_backup_file(path: &Path) -> Result<SettingsBackup, BackupFileError> 
     SettingsBackup::from_json_str(&text).map_err(BackupFileError::Invalid)
 }
 
-/// Writes `bytes` to a new private temporary sibling of `path` and syncs it.
-fn write_temp_sibling(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
+/// Writes `contents` to a new private temporary sibling of `path` and syncs it.
+fn write_temp_sibling(path: &Path, mut contents: impl io::Read, mode: u32) -> io::Result<PathBuf> {
     let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = append_path_suffix(path, &format!(".{}.{seq}.restore.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
@@ -234,7 +234,7 @@ fn write_temp_sibling(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBu
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = opts.open(&tmp)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = io::copy(&mut contents, &mut file).and_then(|_| file.sync_all());
     #[cfg(unix)]
     let result = result.and_then(|()| {
         use std::os::unix::fs::PermissionsExt as _;
@@ -279,39 +279,33 @@ fn already_exists_err(path: &Path) -> io::Error {
     )
 }
 
+/// Filesystem calls that publish a backup, replaceable so tests can make them fail.
+struct PublishOps {
+    hard_link: fn(&Path, &Path) -> io::Result<()>,
+    sync_parent: fn(&Path) -> io::Result<()>,
+}
+
+const PUBLISH_OPS: PublishOps = PublishOps {
+    hard_link: |tmp, path| fs::hard_link(tmp, path),
+    sync_parent,
+};
+
 /// Atomically publishes `tmp` at `path` only if `path` does not exist, preventing concurrent
-/// writers without `--force` from clobbering each other.
-fn publish_exclusive(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    match fs::hard_link(tmp, path) {
+/// writers without `--force` from clobbering each other. The caller removes `tmp` on failure.
+fn publish_exclusive(tmp: &Path, path: &Path, ops: &PublishOps) -> io::Result<()> {
+    match (ops.hard_link)(tmp, path) {
         Ok(()) => {
             let _ = fs::remove_file(tmp);
             Ok(())
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(already_exists_err(path)),
-        Err(err) if err.kind() == ErrorKind::Unsupported => {
-            let _ = fs::remove_file(tmp);
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(path).map_err(|open_err| {
-                if open_err.kind() == ErrorKind::AlreadyExists {
-                    already_exists_err(path)
-                } else {
-                    io::Error::new(open_err.kind(), format!("{}: {open_err}", path.display()))
-                }
-            })?;
-            let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-            drop(file);
-            if let Err(write_err) = write_res {
-                let _ = fs::remove_file(path);
-                return Err(write_err);
-            }
-            Ok(())
-        }
+        Err(err) if err.kind() == ErrorKind::Unsupported => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{}: atomic exclusive export without --force is unsupported on this filesystem; re-run with --force to replace safely",
+                path.display()
+            ),
+        )),
         Err(err) => Err(io::Error::new(
             err.kind(),
             format!("{}: {err}", path.display()),
@@ -345,27 +339,66 @@ fn existing_regular_mode(path: &Path) -> io::Result<Option<u32>> {
 ///
 /// # Errors
 /// Returns `AlreadyExists` for an existing file without `replace`, `InvalidData` for symlinks or
-/// non-regular targets, or the underlying I/O error. A failed write leaves any previous file intact.
+/// non-regular targets, `Unsupported` when the filesystem cannot publish a new file exclusively, or
+/// the underlying I/O error. A failed write leaves any previous file intact.
 pub fn write_backup_file(path: &Path, backup: &SettingsBackup, replace: bool) -> io::Result<()> {
+    write_backup_file_with(path, backup, replace, &PUBLISH_OPS)
+}
+
+fn write_backup_file_with(
+    path: &Path,
+    backup: &SettingsBackup,
+    replace: bool,
+    ops: &PublishOps,
+) -> io::Result<()> {
+    let with_path =
+        |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
     let bytes = backup
         .to_validated_json_bytes()
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
-    if existing_regular_mode(path)?.is_some() && !replace {
+    let existing_mode = existing_regular_mode(path)?;
+    if existing_mode.is_some() && !replace {
         return Err(already_exists_err(path));
     }
-    let tmp = write_temp_sibling(path, &bytes, 0o600)
-        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+    let rollback = existing_mode
+        .map(|mode| fs::File::open(path).and_then(|old| write_temp_sibling(path, old, mode)))
+        .transpose()
+        .map_err(with_path)?;
+    let discard_rollback = || {
+        if let Some(saved) = &rollback {
+            let _ = fs::remove_file(saved);
+        }
+    };
+    let tmp = write_temp_sibling(path, bytes.as_slice(), 0o600)
+        .map_err(with_path)
+        .inspect_err(|_| discard_rollback())?;
     let publish = if replace {
         commit_temp(&tmp, path)
     } else {
-        publish_exclusive(&tmp, path, &bytes)
+        publish_exclusive(&tmp, path, ops)
     };
     if let Err(err) = publish {
         let _ = fs::remove_file(&tmp);
+        discard_rollback();
         return Err(err);
     }
-    sync_parent(path)
-        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+    if let Err(err) = (ops.sync_parent)(path) {
+        if let Some(saved) = &rollback {
+            commit_temp(saved, path).map_err(|undo| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{}: {err}; the previous backup could not be put back ({undo}) and is saved at {}",
+                        path.display(),
+                        saved.display()
+                    ),
+                )
+            })?;
+            let _ = (ops.sync_parent)(path);
+        }
+        return Err(with_path(err));
+    }
+    discard_rollback();
     Ok(())
 }
 
@@ -610,9 +643,10 @@ fn stage_all(
     for write in writes {
         hook(RestoreStep::Stage(write.file))?;
         let mode = write.original.as_ref().map_or(0o600, |(_, mode)| *mode);
-        let tmp = write_temp_sibling(&write.path, &write.contents, mode).map_err(|err| {
-            io::Error::new(err.kind(), format!("{}: {err}", write.path.display()))
-        })?;
+        let tmp =
+            write_temp_sibling(&write.path, write.contents.as_slice(), mode).map_err(|err| {
+                io::Error::new(err.kind(), format!("{}: {err}", write.path.display()))
+            })?;
         write.staged = Some(tmp);
     }
     Ok(())
@@ -631,11 +665,12 @@ fn roll_back(committed: &[PendingWrite]) -> Result<(), String> {
     let mut failures = Vec::new();
     for write in committed.iter().rev() {
         let result = match &write.original {
-            Some((bytes, mode)) => write_temp_sibling(&write.path, bytes, *mode).and_then(|tmp| {
-                commit_temp(&tmp, &write.path).inspect_err(|_| {
-                    let _ = fs::remove_file(&tmp);
-                })
-            }),
+            Some((bytes, mode)) => write_temp_sibling(&write.path, bytes.as_slice(), *mode)
+                .and_then(|tmp| {
+                    commit_temp(&tmp, &write.path).inspect_err(|_| {
+                        let _ = fs::remove_file(&tmp);
+                    })
+                }),
             None => fs::remove_file(&write.path),
         }
         .and_then(|()| sync_parent(&write.path));
@@ -1025,6 +1060,83 @@ mod tests {
             ExportError::Invalid(BackupError::TooLarge { .. })
         ));
         assert_eq!(fs::read(&file).unwrap(), original_bytes);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_parent_sync_restores_the_replaced_backup() {
+        let dir = temp_dir("sync-rollback");
+        let file = dir.join("backup.json");
+        fs::write(&file, "previous backup").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let before = snapshot(&dir);
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let ops = PublishOps {
+            sync_parent: |path| {
+                let published = fs::read_to_string(path)?;
+                Err(io::Error::other(if published == "previous backup" {
+                    "sync failed after rollback"
+                } else {
+                    "sync failed after publish"
+                }))
+            },
+            ..PUBLISH_OPS
+        };
+        let err = write_backup_file_with(&file, &backup, true, &ops).unwrap_err();
+        assert!(
+            err.to_string().contains("sync failed after publish"),
+            "the new backup must have been published before the failure: {err}"
+        );
+        assert_eq!(
+            snapshot(&dir),
+            before,
+            "previous backup restored, no strays"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+
+        write_backup_file(&file, &backup, true).unwrap();
+        assert_eq!(read_backup_file(&file).unwrap(), backup);
+        assert_eq!(snapshot(&dir).len(), 1, "rollback copy removed on success");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclusive_export_without_hard_links_writes_nothing_and_names_force() {
+        let dir = temp_dir("no-hard-link");
+        let file = dir.join("backup.json");
+        let (backup, _) = build_backup(
+            &source_settings(),
+            &ExportSelection::default(),
+            export_meta(),
+        )
+        .unwrap();
+        let ops = PublishOps {
+            hard_link: |_, _| Err(ErrorKind::Unsupported.into()),
+            ..PUBLISH_OPS
+        };
+        let err = write_backup_file_with(&file, &backup, false, &ops).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(err.to_string().contains("re-run with --force"), "{err}");
+        assert!(snapshot(&dir).is_empty(), "no partial or temporary file");
+
+        write_backup_file_with(&file, &backup, true, &ops).unwrap();
+        assert_eq!(read_backup_file(&file).unwrap(), backup);
         let _ = fs::remove_dir_all(dir);
     }
 

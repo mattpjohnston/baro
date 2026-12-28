@@ -338,6 +338,15 @@ impl BackupUiState {
                     "File exists. Press Enter again to replace it",
                 );
             }
+            Err(ExportError::Io(err))
+                if err.kind() == std::io::ErrorKind::Unsupported && !self.confirm_replace =>
+            {
+                self.confirm_replace = true;
+                self.set_banner(
+                    BackupBannerKind::Info,
+                    "This drive cannot guard against overwriting. Press Enter again to write anyway",
+                );
+            }
             Err(err) => self.set_banner(BackupBannerKind::Error, err.to_string()),
         }
     }

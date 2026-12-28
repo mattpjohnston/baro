@@ -873,19 +873,21 @@ impl HostEdit {
                     endpoints,
                     icon,
                 };
-                let activated_label = entry.label.as_str().to_owned();
                 if let Some(original) = original {
                     let current = registry
                         .hosts
                         .iter_mut()
                         .find(|h| h.label.as_str() == original)
                         .ok_or_else(|| missing_host(&original))?;
+                    let label = entry.label.as_str().to_owned();
                     *current = entry;
-                    registry.activate(&original);
+                    // Only `Activate` enables a host, so an edit or rename keeps it inactive.
+                    if registry.activate(&original) {
+                        registry.mark_inactive(&label);
+                    }
                 } else {
                     registry.hosts.push(entry);
                 }
-                registry.activate(&activated_label);
             }
             Self::Remove(label) => {
                 if !registry.remove(&label) {

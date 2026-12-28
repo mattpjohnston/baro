@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use baro_core::backup::{BackupSection, ConflictPolicy};
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
 use baro_core::profiles::Profile;
+use baro_core::sim::SimCollector;
 use baro_core::types::{HostId, Lens};
 use baro_gui::backup_modal::{BackupControl, BackupMode, BackupTone};
 use baro_gui::state::GuiState;
@@ -401,6 +402,88 @@ fn gui_live_reload_keeps_restored_host_offline_until_enabled()
     assert!(
         connected,
         "explicitly activating an imported host should connect it on live reload"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn refreshing_the_preview_keeps_the_focused_checkbox_in_view()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("baro-gui-preview-focus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let hosts: Vec<String> = (0..24)
+        .map(|n| format!(r#"{{"label":"peer-{n}","endpoints":["tcp://127.0.0.1:9"]}}"#))
+        .collect();
+    let backup_file = dir.join("hosts-backup.json");
+    std::fs::write(
+        &backup_file,
+        format!(
+            r#"{{"schema":"baro.settings_backup.v1","created_at_ms":1,"app_version":"0.1.0","source_os":"linux","hosts":[{}]}}"#,
+            hosts.join(",")
+        ),
+    )?;
+
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(size(px(900.0), px(480.0)), |window, cx| {
+        let mut view = BaroGuiView::new(
+            GuiState::new(GuiThemeMode::Dark, Density::Comfortable),
+            TelemetrySource::DemoSingle {
+                sim: SimCollector::new(7),
+                tick_ms: 60_000,
+                last_tick: std::time::Instant::now(),
+            },
+            window,
+            cx,
+        );
+        view.backup.paths = SettingsPaths {
+            preferences: ClientPreferencesTarget::canonical(dir.join("preferences.json"), None),
+            lenses: dir.join("lenses.json"),
+            hosts: dir.join("hosts.json"),
+        };
+        view
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    vcx.update(|_, cx| view.update(cx, BaroGuiView::open_settings_backup));
+    vcx.simulate_keystrokes("space");
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| v.backup.path = backup_file.display().to_string());
+    });
+    vcx.simulate_keystrokes("enter enter");
+    let in_view = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.refresh().ok()?;
+        vcx.run_until_parked();
+        let form = vcx.debug_bounds("baro-backup-form")?;
+        let item = vcx.debug_bounds(selector)?;
+        Some(item.top() >= form.top() && item.bottom() <= form.bottom())
+    };
+    assert_eq!(
+        in_view(&mut vcx, "backup-host-0"),
+        Some(false),
+        "entering the preview scrolls down to it"
+    );
+
+    tab_to(&mut vcx, &view, BackupControl::Host(0));
+    assert_eq!(in_view(&mut vcx, "backup-host-0"), Some(true));
+    vcx.simulate_keystrokes("space");
+    let (selected, previewed) = vcx.read_entity(&view, |v, _| {
+        (
+            v.backup.hosts.first().map(|(_, on)| *on),
+            v.backup.preview_diff().map(|d| d.included_hosts.len()),
+        )
+    });
+    assert_eq!((selected, previewed), (Some(false), Some(23)));
+    assert_eq!(
+        in_view(&mut vcx, "backup-host-0"),
+        Some(true),
+        "toggling must not jump away from the focused checkbox"
     );
 
     vcx.update(|window, _| window.remove_window());

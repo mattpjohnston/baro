@@ -737,6 +737,43 @@ fn legacy_and_structured_host_preferences_trigger_conflict_handling() {
 }
 
 #[test]
+fn restoring_a_saved_host_with_a_legacy_choice_keeps_the_same_named_alias_choice() {
+    let mut local_cfg = LensConfig::default();
+    local_cfg
+        .peer_hosts
+        .insert(String::from("alias:lab"), String::from("Gaming"));
+    let local = CurrentSettings {
+        lenses: LensBook::try_from(local_cfg).unwrap(),
+        ..CurrentSettings::default()
+    };
+    let incoming = SettingsBackup::from_json_str(&backup_json(
+        r#""host_preferences":{"hosts":{"lab":"Server"}},"hosts":[{"label":"lab","endpoints":["tcp://10.0.0.5:7878"]}]"#,
+    ))
+    .unwrap();
+    let plan = plan_restore(
+        &incoming,
+        &local,
+        &RestoreSelection::everything_in(&incoming),
+        ConflictPolicy::Overwrite,
+    )
+    .unwrap();
+    let book = plan.lenses.unwrap();
+    let config = book.config();
+    assert_eq!(
+        config.peer_hosts.get("alias:lab").map(String::as_str),
+        Some("Gaming"),
+        "the alias choice is independent of the restored saved host"
+    );
+    assert_eq!(config.hosts.get("lab").map(String::as_str), Some("Server"));
+    assert_eq!(plan.diff.counts.conflicts, 0);
+    let sections: Vec<BackupSection> = plan.diff.entries.iter().map(|e| e.section).collect();
+    assert_eq!(
+        sections,
+        [BackupSection::HostPreferences, BackupSection::Hosts]
+    );
+}
+
+#[test]
 fn host_filter_never_collapses_all_selected_to_unrestricted() {
     let mut current = custom_settings().unwrap();
     let filter = baro_core::backup::host_filter([("ci", true)]);
@@ -756,6 +793,26 @@ fn host_filter_never_collapses_all_selected_to_unrestricted() {
     .unwrap();
     let labels: Vec<&str> = backup.hosts().iter().map(|h| h.label.as_str()).collect();
     assert_eq!(labels, ["ci"]);
+}
+
+#[test]
+fn tcp_hosts_accept_one_dns_root_dot() {
+    let uri = "tcp://lab.example.com.:47621";
+    let endpoint = Endpoint::parse(uri).unwrap();
+    assert_eq!(endpoint.to_string(), uri);
+    for bad in [
+        "tcp://.:47621",
+        "tcp://..:47621",
+        "tcp://lab.example.com..:47621",
+        "tcp://lab..example.com:47621",
+        "tcp://.example.com:47621",
+        "tcp://lab-.:47621",
+        "tcp://[::1].:47621",
+    ] {
+        assert!(Endpoint::parse(bad).is_err(), "{bad}");
+    }
+    assert!(Endpoint::is_tailnet_or_lan_host("lab.tail1.ts.net."));
+    assert!(!Endpoint::is_tailnet_or_lan_host("lab.example.com."));
 }
 
 #[test]

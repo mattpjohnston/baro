@@ -1381,6 +1381,25 @@ pub fn plan_restore(
         counts: DiffCounts::default(),
     };
 
+    // Merged first because a restored host can take over a legacy per-host lens label.
+    let hosts = backup
+        .hosts
+        .as_ref()
+        .filter(|_| restore_hosts)
+        .map(|incoming| {
+            let chosen: Vec<&HostEntry> = incoming
+                .iter()
+                .filter(|h| {
+                    selection
+                        .hosts
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(h.label.as_str()))
+                })
+                .collect();
+            diff.included_hosts = chosen.iter().map(|h| HostDetail::from_entry(h)).collect();
+            merge_hosts(&mut diff, &current.hosts, &chosen)
+        });
+
     let preferences = backup
         .preferences
         .filter(|_| selection.sections.contains(BackupSection::Preferences))
@@ -1400,26 +1419,13 @@ pub fn plan_restore(
         .as_ref()
         .filter(|_| selection.sections.contains(BackupSection::HostPreferences))
     {
-        merge_host_preferences(&mut diff, &mut config, prefs, &current.hosts);
+        let owners = LegacyOwners {
+            before: &current.hosts,
+            after: hosts.as_ref().unwrap_or(&current.hosts),
+        };
+        merge_host_preferences(&mut diff, &mut config, prefs, owners);
     }
-
-    let hosts = backup
-        .hosts
-        .as_ref()
-        .filter(|_| restore_hosts)
-        .map(|incoming| {
-            let chosen: Vec<&HostEntry> = incoming
-                .iter()
-                .filter(|h| {
-                    selection
-                        .hosts
-                        .as_ref()
-                        .is_none_or(|filter| filter.contains(h.label.as_str()))
-                })
-                .collect();
-            diff.included_hosts = chosen.iter().map(|h| HostDetail::from_entry(h)).collect();
-            merge_hosts(&mut diff, &current.hosts, &chosen)
-        });
+    diff.entries.sort_by_key(|entry| entry.section);
 
     if diff.is_blocked() {
         return Ok(RestorePlan {
@@ -1697,14 +1703,29 @@ fn peer_key_origin(key: &str) -> Option<PeerOrigin> {
     None
 }
 
-fn legacy_key_for_peer(key: &str, local_hosts: &HostRegistry) -> Option<String> {
-    let origin = peer_key_origin(key)?;
-    unambiguous_legacy_host_key(&origin, Some(local_hosts)).map(str::to_owned)
+/// Saved hosts before and after the restore. A legacy label belongs to a CLI alias only when
+/// neither registry has a saved host with that label.
+#[derive(Clone, Copy)]
+struct LegacyOwners<'a> {
+    before: &'a HostRegistry,
+    after: &'a HostRegistry,
+}
+
+impl LegacyOwners<'_> {
+    fn legacy_key_for_peer(self, key: &str) -> Option<String> {
+        let origin = peer_key_origin(key)?;
+        unambiguous_legacy_host_key(&origin, Some(self.before))?;
+        unambiguous_legacy_host_key(&origin, Some(self.after)).map(str::to_owned)
+    }
+
+    fn has_saved_host(self, label: &str) -> bool {
+        self.before.get(label).is_some() || self.after.get(label).is_some()
+    }
 }
 
 fn structured_shadow_for_legacy(
     key: &str,
-    local_hosts: &HostRegistry,
+    owners: LegacyOwners<'_>,
     orig_peer: &BTreeMap<String, String>,
     incoming_peer: &BTreeMap<String, String>,
 ) -> Option<(String, String)> {
@@ -1713,7 +1734,7 @@ fn structured_shadow_for_legacy(
         candidates.push(String::from("local"));
     } else if !is_reserved_preference_key(key) {
         candidates.push(format!("registry:{key}"));
-        if local_hosts.get(key).is_none() {
+        if !owners.has_saved_host(key) {
             candidates.push(format!("alias:{key}"));
         }
     }
@@ -1727,7 +1748,7 @@ fn merge_host_preferences(
     diff: &mut PortableBackupDiff,
     config: &mut LensConfig,
     incoming: &PortableHostPreferences,
-    local_hosts: &HostRegistry,
+    owners: LegacyOwners<'_>,
 ) {
     let names = lens_names(&config.profiles);
     let orig_legacy = config.hosts.clone();
@@ -1735,7 +1756,7 @@ fn merge_host_preferences(
 
     for (key, lens) in &incoming.hosts {
         let shadow_peer =
-            structured_shadow_for_legacy(key, local_hosts, &orig_peer, &incoming.peer_hosts);
+            structured_shadow_for_legacy(key, owners, &orig_peer, &incoming.peer_hosts);
         let local = shadow_peer
             .as_ref()
             .map(|(_, val)| val.clone())
@@ -1779,7 +1800,8 @@ fn merge_host_preferences(
     for (key, lens) in &incoming.peer_hosts {
         let fallback_legacy = (!orig_peer.contains_key(key))
             .then(|| {
-                legacy_key_for_peer(key, local_hosts)
+                owners
+                    .legacy_key_for_peer(key)
                     .and_then(|legacy| orig_legacy.get(&legacy).map(|val| (legacy, val.clone())))
             })
             .flatten();

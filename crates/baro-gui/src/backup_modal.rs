@@ -447,7 +447,9 @@ impl BackupModal {
         self.confirm_replace = false;
         self.clamp_focus();
         if self.preview.take().is_some() {
+            // Keep the control being operated on screen while the preview below it refreshes.
             self.run_preview();
+            self.scroll_focused_into_view();
         }
     }
 
@@ -482,7 +484,12 @@ impl BackupModal {
                 Some(loaded) if loaded.path == self.path && self.preview.is_some() => {
                     return self.confirm_restore();
                 }
-                Some(loaded) if loaded.path == self.path => self.run_preview(),
+                Some(loaded) if loaded.path == self.path => {
+                    self.run_preview();
+                    if self.preview.is_some() {
+                        self.scroll.scroll_to_item(self.preview_child_index());
+                    }
+                }
                 _ => self.load(),
             },
         }
@@ -517,6 +524,15 @@ impl BackupModal {
                 self.announce(
                     BackupTone::Info,
                     "That file exists. Press Enter or Replace file again to overwrite it",
+                );
+            }
+            Err(ExportError::Io(err))
+                if err.kind() == std::io::ErrorKind::Unsupported && !self.confirm_replace =>
+            {
+                self.confirm_replace = true;
+                self.announce(
+                    BackupTone::Info,
+                    "This drive cannot guard against overwriting. Press Enter or Replace file again to write anyway",
                 );
             }
             Err(err) => {
@@ -571,7 +587,6 @@ impl BackupModal {
                     BackupTone::Info
                 };
                 self.preview = Some(preview);
-                self.scroll.scroll_to_item(self.preview_child_index());
                 self.announce(tone, text);
             }
             Err(err) => self.announce(BackupTone::Error, format!("Preview failed: {err}")),

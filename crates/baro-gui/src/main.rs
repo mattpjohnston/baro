@@ -350,13 +350,8 @@ fn build_live_launch_plan(
         !cli.no_autostart,
         tick_ms,
     );
-    let explicit_hosts: Vec<&str> = cli
-        .host
-        .as_deref()
-        .into_iter()
-        .chain(cli.peers.iter().map(String::as_str))
-        .collect();
-    let plan = session.build_initial_plan(&registry.active_registry_with(&explicit_hosts))?;
+    let launch = registry.launch_registry(cli.host.as_deref(), &cli.peers);
+    let plan = session.build_initial_plan(&launch)?;
     let mut state = GuiState::with_peers(
         plan.initial_slots.clone(),
         plan.active_idx,
@@ -1504,6 +1499,33 @@ mod tests {
                         })
                     )
         ));
+    }
+
+    #[test]
+    fn launch_plan_for_builtin_local_never_dials_an_inactive_host_named_local() {
+        let mut registry = HostRegistry::default();
+        registry.upsert(HostEntry {
+            label: HostId::new("local").expect("id"),
+            endpoints: vec![Endpoint::parse("tcp://10.0.0.66:47621").expect("tcp")],
+            icon: None,
+        });
+        let remote_count = |registry: &HostRegistry| {
+            let cli = Cli::try_parse_from(["baro-gui", "-S", "local"]).expect("cli");
+            let launch = build_launch_plan(&cli, registry, None).expect("plan");
+            assert_eq!(launch.state.active_host_index(), 0);
+            let LaunchSourcePlan::Live { plan, .. } = &launch.source else {
+                return None;
+            };
+            Some(
+                plan.specs
+                    .iter()
+                    .filter(|spec| matches!(spec, barod::client::PeerSpec::Remote { .. }))
+                    .count(),
+            )
+        };
+        assert_eq!(remote_count(&registry), Some(1), "active hosts still load");
+        registry.mark_inactive("local");
+        assert_eq!(remote_count(&registry), Some(0));
     }
 
     #[test]

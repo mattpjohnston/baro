@@ -65,7 +65,7 @@ use baro_tui::ui;
 #[cfg(test)]
 use barod::client::build_live_peer_plan;
 use barod::client::{
-    LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
+    LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec, default_hosts_registry_path,
     ensure_local_daemon, fetch_backfill_snapshots, fetch_latest_snapshot, load_host_registry,
     load_lenses, probe_endpoints, resolve_target_endpoints, stop_local_daemon,
 };
@@ -1115,6 +1115,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                     icon: icon.clone(),
                 })
             })?;
+            let inactive = updated.is_inactive(host_id.as_str());
             if !json {
                 writeln!(
                     out,
@@ -1122,12 +1123,19 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                     host_id.as_str(),
                     reg_path.display()
                 )?;
+                if inactive {
+                    writeln!(
+                        out,
+                        "Still inactive. Run `baro hosts enable {}` to connect.",
+                        host_id.as_str()
+                    )?;
+                }
                 return Ok(());
             }
             let entry = updated
                 .get(host_id.as_str())
                 .ok_or("Saved host missing from registry")?;
-            serde_json::json!({"host":host_entry_json(entry, false), "replaced":replaced})
+            serde_json::json!({"host":host_entry_json(entry, inactive), "replaced":replaced})
         }
         HostsAction::Remove { label, json } => {
             edit_hosts(|_| Ok(HostEdit::Remove(label.clone())))?;
@@ -1204,6 +1212,15 @@ fn host_entry_json(entry: &HostEntry, inactive: bool) -> serde_json::Value {
     }
 }
 
+/// Hides saved labels that are themselves endpoint URIs.
+fn printable_host_label(label: &str) -> &str {
+    if is_uri_like_target(label) {
+        "endpoint"
+    } else {
+        label
+    }
+}
+
 fn check_hosts(
     target: Option<&str>,
     registry: &HostRegistry,
@@ -1211,6 +1228,8 @@ fn check_hosts(
     out: &mut io::StdoutLock<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single;
+    let active;
+    let mut skipped = Vec::new();
     let entries = if let Some(raw) = target {
         let (safe_label, endpoints) =
             resolve_host_endpoints_from_registry(raw, registry, "baro hosts check")?;
@@ -1225,16 +1244,22 @@ fn check_hosts(
         }];
         &single[..]
     } else {
-        registry.list()
+        // Restored hosts stay offline until enabled, so a bulk check reports them undialed.
+        skipped.extend(
+            registry
+                .list()
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .filter(|label| registry.is_inactive(label))
+                .map(printable_host_label),
+        );
+        active = registry.active_registry();
+        active.list()
     };
     let mut failed = 0;
     let mut results = Vec::new();
     for entry in entries {
-        let label = if is_uri_like_target(entry.label.as_str()) {
-            "endpoint"
-        } else {
-            entry.label.as_str()
-        };
+        let label = printable_host_label(entry.label.as_str());
         match probe_endpoints(&entry.endpoints) {
             Ok(p) if json => results.push(serde_json::json!({
                 "ok":true, "label":label, "host_id":p.host_id, "transport":p.transport,
@@ -1259,10 +1284,19 @@ fn check_hosts(
         }
     }
     if json {
-        let report = serde_json::json!({"checked":entries.len(),"failed":failed,"results":results});
+        let report = serde_json::json!({
+            "checked":entries.len(), "failed":failed, "results":results, "skipped_inactive":skipped,
+        });
         writeln!(out, "{report}")?;
-    } else if entries.is_empty() {
+    } else if entries.is_empty() && skipped.is_empty() {
         writeln!(out, "No remote hosts configured.")?;
+    } else {
+        for label in &skipped {
+            writeln!(
+                out,
+                "SKIP {label}  Inactive. Run `baro hosts enable` to include it."
+            )?;
+        }
     }
     if failed > 0 {
         return Err(format!("{failed} host probe(s) failed").into());
@@ -1953,6 +1987,21 @@ fn build_preseeded_demo_multi_state(
     Ok(state)
 }
 
+fn build_live_launch_plan(
+    cli: &Cli,
+    registry: &HostRegistry,
+) -> Result<(LiveSessionConfig, LivePeerPlan), String> {
+    let session = LiveSessionConfig::new(
+        cli.host.clone(),
+        cli.peers.clone(),
+        !cli.no_autostart,
+        cli.tick_ms,
+    );
+    let launch = registry.launch_registry(cli.host.as_deref(), &cli.peers);
+    let plan = session.build_initial_plan(&launch)?;
+    Ok((session, plan))
+}
+
 fn run_live_multi(
     cli: &Cli,
     palette: ThemePalette,
@@ -1960,19 +2009,7 @@ fn run_live_multi(
     cli_theme_override: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = load_host_registry_sanitized(&default_hosts_registry_path())?;
-    let session = LiveSessionConfig::new(
-        cli.host.clone(),
-        cli.peers.clone(),
-        !cli.no_autostart,
-        cli.tick_ms,
-    );
-    let explicit_hosts: Vec<&str> = cli
-        .host
-        .as_deref()
-        .into_iter()
-        .chain(cli.peers.iter().map(String::as_str))
-        .collect();
-    let plan = session.build_initial_plan(&registry.active_registry_with(&explicit_hosts))?;
+    let (session, plan) = build_live_launch_plan(cli, &registry)?;
     let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
@@ -3818,6 +3855,36 @@ mod tests {
     use baro_core::hosts::HostRegistry;
 
     use super::*;
+
+    #[test]
+    fn launch_plan_for_builtin_local_never_dials_an_inactive_host_named_local() {
+        let saved = |label: &str, uri: &str| HostEntry {
+            label: HostId::new(label).expect("id"),
+            endpoints: vec![Endpoint::parse(uri).expect("uri")],
+            icon: None,
+        };
+        let mut registry = HostRegistry::default();
+        registry.upsert(saved("local", "tcp://10.0.0.66:47621"));
+        registry.upsert(saved("lab", "tcp://10.0.0.5:47621"));
+        let remotes = |registry: &HostRegistry, args: &[&str]| -> Vec<String> {
+            let cli = Cli::try_parse_from([&["baro"], args].concat()).expect("cli");
+            let (_, plan) = build_live_launch_plan(&cli, registry).expect("plan");
+            plan.peer_endpoints()
+                .iter()
+                .flatten()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(remotes(&registry, &["-S", "local"]).len(), 2);
+
+        registry.mark_inactive("local");
+        registry.mark_inactive("lab");
+        assert_eq!(remotes(&registry, &[]), Vec::<String>::new());
+        assert_eq!(remotes(&registry, &["-S", "local"]), Vec::<String>::new());
+        let lab = ["tcp://10.0.0.5:47621"];
+        assert_eq!(remotes(&registry, &["-S", "lab"]), lab);
+        assert_eq!(remotes(&registry, &["-S", "local", "--peer", "lab"]), lab);
+    }
 
     #[test]
     fn parse_peer_spec_preserves_ssh_bin_query_and_explicit_host_uri_overrides_collision() {

@@ -200,6 +200,7 @@ impl Endpoint {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_ascii_lowercase();
+        let stripped = stripped.strip_suffix('.').unwrap_or(&stripped);
         if stripped == "localhost"
             || stripped.ends_with(".ts.net")
             || stripped
@@ -396,12 +397,12 @@ fn validate_tcp_host(host: &str) -> Result<(), EndpointParseError> {
         }
         return Ok(());
     }
-    if host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
-        || !host
+    // One trailing dot is the DNS root of a fully qualified name (`lab.example.com.`).
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.starts_with('-')
+        || name.ends_with('-')
+        || name.split('.').any(str::is_empty)
+        || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
@@ -1106,6 +1107,22 @@ impl HostRegistry {
             inactive_hosts: BTreeSet::new(),
         }
     }
+
+    /// Returns the registry a live client may build workers from at launch: active hosts plus
+    /// inactive ones named by `-S`/`--host` or `--peer`.
+    ///
+    /// `-S local` always means built-in localhost and a `-S` URI is always ad hoc, so neither
+    /// admits an inactive saved host that happens to carry the same label.
+    #[must_use]
+    pub fn launch_registry(&self, host: Option<&str>, peers: &[String]) -> Self {
+        let explicit: Vec<&str> = host
+            .filter(|target| *target != "local" && !target.contains("://"))
+            .into_iter()
+            .chain(peers.iter().map(String::as_str))
+            .collect();
+        self.active_registry_with(&explicit)
+    }
+
     /// Inserts or replaces an entry matching `entry.label`.
     pub fn upsert(&mut self, entry: HostEntry) {
         if let Some(existing) = self.hosts.iter_mut().find(|item| item.label == entry.label) {
@@ -1125,6 +1142,9 @@ impl HostRegistry {
     /// pinned `host_id` is preserved when incoming `host_id` is `None`. When re-pairing an
     /// existing `label` with a different `endpoint_id`, stale `Endpoint::Pair` routes on that
     /// label are replaced so the newly accepted peer is always primary.
+    ///
+    /// Pairing enables an inactive entry only when every route left on it is `pair://`. Imported
+    /// `tcp://` or `ssh://` routes keep it inactive until the user enables it.
     pub fn upsert_paired_label(&mut self, label: HostId, mut endpoint: Endpoint) {
         let pair_eid = match &endpoint {
             Endpoint::Pair { endpoint_id, .. } => Some(endpoint_id.clone()),
@@ -1170,11 +1190,13 @@ impl HostRegistry {
                 })
             });
 
-        let activated_label = label.as_str().to_owned();
+        let saved_label = label.as_str().to_owned();
+        let mut stays_inactive = false;
         if let Some(existing) = existing_idx.and_then(|idx| self.hosts.get_mut(idx)) {
-            self.inactive_hosts.remove(existing.label.as_str());
+            let was_inactive = self.inactive_hosts.remove(existing.label.as_str());
             existing.label = label;
             merge_paired_endpoint(existing, endpoint);
+            stays_inactive = was_inactive && has_unpaired_route(&existing.endpoints);
         } else {
             self.hosts.push(HostEntry {
                 label,
@@ -1182,7 +1204,9 @@ impl HostRegistry {
                 icon: None,
             });
         }
-        self.inactive_hosts.remove(&activated_label);
+        if stays_inactive {
+            self.inactive_hosts.insert(saved_label);
+        }
         self.inactive_hosts
             .retain(|name| self.hosts.iter().any(|entry| entry.label.as_str() == name));
     }
@@ -1204,18 +1228,19 @@ impl HostRegistry {
                 *host_id = Some(target_id.to_owned());
             }
         }
-        let activated = label.as_str().to_owned();
         if let Some(existing) = self
             .hosts
             .iter_mut()
             .find(|entry| entry.stable_host_id() == target_id || entry.label == label)
         {
+            if !has_unpaired_route(&existing.endpoints) {
+                self.inactive_hosts.remove(existing.label.as_str());
+            }
             existing.endpoints.extend(endpoints);
             Endpoint::sort_by_route_priority(&mut existing.endpoints);
             if existing.icon.is_none() {
                 existing.icon = icon;
             }
-            self.inactive_hosts.remove(existing.label.as_str());
         } else {
             Endpoint::sort_by_route_priority(&mut endpoints);
             self.hosts.push(HostEntry {
@@ -1224,7 +1249,6 @@ impl HostRegistry {
                 icon,
             });
         }
-        self.inactive_hosts.remove(&activated);
         self.deduplicate_by_host_id();
     }
 
@@ -1270,6 +1294,13 @@ impl HostRegistry {
     pub fn list(&self) -> &[HostEntry] {
         &self.hosts
     }
+}
+
+/// Whether any route was saved or imported rather than established by pairing.
+fn has_unpaired_route(endpoints: &[Endpoint]) -> bool {
+    endpoints
+        .iter()
+        .any(|ep| !matches!(ep, Endpoint::Pair { .. }))
 }
 
 fn merge_paired_endpoint(existing: &mut HostEntry, endpoint: Endpoint) {

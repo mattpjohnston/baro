@@ -421,6 +421,58 @@ fn restoring_hosts_never_opens_a_connection() -> TestResult {
 }
 
 #[test]
+fn bulk_hosts_check_never_dials_an_inactive_restored_host() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let machine = Machine::create("bulk-check")?;
+    let file = machine.root.join("hosts-only.json");
+    fs::write(
+        &file,
+        format!(
+            r#"{{"schema":"baro.settings_backup.v1","created_at_ms":1,"app_version":"x","source_os":"linux","hosts":[{{"label":"restored","endpoints":["tcp://127.0.0.1:{port}"]}}]}}"#
+        ),
+    )?;
+    let restore = [
+        "backup",
+        "restore",
+        "--file",
+        path_str(&file),
+        "--yes",
+        "--json",
+    ];
+    machine.json(&restore, 0)?;
+
+    let report = machine.json(&["hosts", "check", "--json"], 0)?;
+    assert_eq!(at(&report, "/checked"), 0);
+    assert_eq!(at(&report, "/failed"), 0);
+    assert_eq!(at(&report, "/skipped_inactive/0"), "restored");
+    let text = machine.baro(&["hosts", "check"])?;
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("SKIP restored"), "{stdout}");
+    assert!(
+        matches!(listener.accept(), Err(ref err) if err.kind() == io::ErrorKind::WouldBlock),
+        "bulk check must open no connection to an inactive host"
+    );
+
+    // Naming the host is an explicit request, which also proves the listener sees real dials.
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    machine.json(&["hosts", "check", "restored", "--json"], 1)?;
+    assert!(server.join().unwrap_or(false), "explicit check dials");
+    Ok(())
+}
+
+#[test]
 fn help_documents_sections_policies_and_exit_codes() -> TestResult {
     let machine = Machine::create("help")?;
     let out = machine.baro(&["backup", "--help"])?;
