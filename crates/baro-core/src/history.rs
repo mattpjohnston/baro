@@ -21,6 +21,7 @@ pub struct HistoryStore {
     capacity: NonZeroUsize,
     compacted_through_ts: Option<u64>,
     deferred_pinned_ts: Option<u64>,
+    last_evicted_ts: Option<u64>,
 }
 
 impl HistoryStore {
@@ -32,6 +33,7 @@ impl HistoryStore {
             capacity,
             compacted_through_ts: None,
             deferred_pinned_ts: None,
+            last_evicted_ts: None,
         }
     }
 
@@ -43,6 +45,7 @@ impl HistoryStore {
             capacity,
             compacted_through_ts: None,
             deferred_pinned_ts: None,
+            last_evicted_ts: None,
         }
     }
 
@@ -70,6 +73,44 @@ impl HistoryStore {
         self.frames.range(start..).cloned().collect()
     }
 
+    /// Returns chronological snapshots inside the inclusive `[from_ms, to_ms]` window.
+    #[must_use]
+    pub fn backfill_window(
+        &self,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    ) -> Vec<Arc<SystemSnapshot>> {
+        let (start, end) = self.window_bounds(from_ms, to_ms);
+        self.frames.range(start..end).cloned().collect()
+    }
+
+    /// Iterates chronological snapshots inside the inclusive `[from_ms, to_ms]` window without cloning.
+    pub fn iter_window(
+        &self,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    ) -> impl Iterator<Item = &SystemSnapshot> {
+        let (start, end) = self.window_bounds(from_ms, to_ms);
+        self.frames.range(start..end).map(Arc::as_ref)
+    }
+
+    fn window_bounds(&self, from_ms: Option<u64>, to_ms: Option<u64>) -> (usize, usize) {
+        if let (Some(from), Some(to)) = (from_ms, to_ms)
+            && from > to
+        {
+            return (0, 0);
+        }
+        let start = from_ms.map_or(0, |from| {
+            self.frames
+                .partition_point(|frame| frame.timestamp_ms < from)
+        });
+        let end = to_ms.map_or(self.frames.len(), |to| {
+            self.frames
+                .partition_point(|frame| frame.timestamp_ms <= to)
+        });
+        if start >= end { (0, 0) } else { (start, end) }
+    }
+
     /// Pushes a snapshot, enforcing monotonic timestamps and bounded ring capacity.
     pub fn push(&mut self, mut snapshot: SystemSnapshot) {
         if let Some(prev) = self.frames.back_mut()
@@ -95,8 +136,10 @@ impl HistoryStore {
             {
                 snapshot.timestamp_ms = prev.timestamp_ms.saturating_add(1);
             }
-            if self.frames.len() == self.capacity.get() {
-                let _ = self.frames.pop_front();
+            if self.frames.len() == self.capacity.get()
+                && let Some(evicted) = self.frames.pop_front()
+            {
+                self.last_evicted_ts = Some(evicted.timestamp_ms);
             }
             self.frames.push_back(Arc::new(snapshot));
         }
@@ -154,6 +197,18 @@ impl HistoryStore {
         if let Some(last_compacted) = self.frames.get(cutoff.saturating_sub(1)) {
             self.compacted_through_ts = Some(last_compacted.timestamp_ms);
         }
+    }
+
+    /// Oldest retained snapshot.
+    #[must_use]
+    pub fn oldest(&self) -> Option<&SystemSnapshot> {
+        self.frames.front().map(Arc::as_ref)
+    }
+
+    /// Timestamp of the most recently evicted frame when the ring reached capacity, if any.
+    #[must_use]
+    pub const fn last_evicted_ts(&self) -> Option<u64> {
+        self.last_evicted_ts
     }
 
     /// Most recent snapshot.

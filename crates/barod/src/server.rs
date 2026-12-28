@@ -22,15 +22,21 @@ use rustix::event::{PollFd, PollFlags, poll};
 use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
-use baro_core::history::HistoryStore;
+use baro_core::comparison::{partial_processes, peak_pair};
+use baro_core::history::{
+    AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
+};
+use baro_core::lens::evaluate;
 use baro_core::pairing::AccessScope;
 use baro_core::protocol::{
-    ClientRequest, DeltaEncoder, MAX_BACKFILL_BATCH_BYTES, PROTOCOL_VERSION, ProtocolError,
-    RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage, StreamFrame,
+    BackfillContinuity, ClientRequest, CompactedSnapshot, DaemonSessionInfo, DaemonSessionMeta,
+    DeltaEncoder, HistoryQuery, HistoryQueryRejection, HistoryReply, HistorySampleSummary,
+    MAX_BACKFILL_BATCH_BYTES, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES, PROTOCOL_VERSION, ProtocolError,
+    RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage,
     check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
 };
 use baro_core::settings::DaemonSettings;
-use baro_core::types::{HostId, SystemSnapshot};
+use baro_core::types::{HostId, Lens, SystemSnapshot};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
@@ -166,27 +172,70 @@ impl DaemonServer {
     /// # Errors
     /// Returns [`CollectError`] when initial OS collection fails without preseeded frames.
     pub fn spawn<C: Collector + Send + 'static>(
-        mut collector: C,
+        collector: C,
         config: DaemonConfig,
     ) -> Result<Self, CollectError> {
-        let mut history = HistoryStore::new(config.history_capacity);
-        let host_id = if config.preseed.is_empty() {
+        Self::spawn_seeded(collector, config, 0)
+    }
+
+    /// Spawns a daemon collector loop and incrementally seeds `seed_frames` samples directly from
+    /// `collector`, compacting each frame as it ages past [`AGED_FULL_RECENT_FRAMES`] (matching
+    /// steady-state live tick memory behavior without pre-allocating an uncompacted preseed vector).
+    ///
+    /// # Errors
+    /// Returns [`CollectError`] when initial collection fails.
+    pub fn spawn_seeded<C: Collector + Send + 'static>(
+        mut collector: C,
+        config: DaemonConfig,
+        seed_frames: usize,
+    ) -> Result<Self, CollectError> {
+        let host_id;
+        let mut history;
+        if config.preseed.is_empty() && seed_frames == 0 {
+            history = HistoryStore::new(config.history_capacity);
             if collector.needs_priming() {
                 let _ = collector.collect()?;
                 thread::sleep(Duration::from_millis(100));
             }
             let first = collector.collect()?;
-            let id = first.host.id.clone();
+            host_id = first.host.id.clone();
             history.push(first);
-            id
+        } else if config.preseed.is_empty() {
+            history = HistoryStore::new(config.history_capacity);
+            if collector.needs_priming() {
+                let _ = collector.collect()?;
+                thread::sleep(Duration::from_millis(100));
+            }
+            for _ in 0..seed_frames {
+                let snap = collector.collect()?;
+                history.push(snap);
+                history.compact_aged_processes(
+                    AGED_FULL_RECENT_FRAMES,
+                    AGED_COMPACT_MAX_PROCESSES,
+                    None,
+                );
+            }
+            host_id = history
+                .latest()
+                .map_or_else(HostId::localhost, |s| s.host.id.clone());
         } else {
-            for snap in config.preseed {
+            history = HistoryStore::new(config.history_capacity);
+            let keep_start = config.preseed.len().saturating_sub(AGED_FULL_RECENT_FRAMES);
+            for (idx, mut snap) in config.preseed.into_iter().enumerate() {
+                if idx < keep_start {
+                    compact_snapshot_processes(&mut snap, AGED_COMPACT_MAX_PROCESSES);
+                }
                 history.push(snap);
             }
-            history
+            history.compact_aged_processes(
+                AGED_FULL_RECENT_FRAMES,
+                AGED_COMPACT_MAX_PROCESSES,
+                None,
+            );
+            host_id = history
                 .latest()
-                .map_or_else(HostId::localhost, |s| s.host.id.clone())
-        };
+                .map_or_else(HostId::localhost, |s| s.host.id.clone());
+        }
 
         let tick_ms = config.tick_ms.max(DaemonSettings::MIN_TICK_MS);
         let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -385,6 +434,9 @@ impl DaemonServer {
 
     /// Serves one SSH/CLI client stream directly over standard input and output.
     ///
+    /// A direct stdio server exists solely for this SSH session (no persistent background ring),
+    /// so session metadata reports `persistent_daemon = false`.
+    ///
     /// # Errors
     /// Returns [`ProtocolError`] if reading or writing frames fails abnormally.
     pub fn serve_stdio(&self) -> Result<(), ProtocolError> {
@@ -395,6 +447,7 @@ impl DaemonServer {
             stdout.lock(),
             &self.shared,
             ClientPrivilege::RemoteReadOnly,
+            false,
             None,
         )
     }
@@ -492,6 +545,11 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
             };
             guard.host_id = snap.host.id.clone();
             guard.history.push(snap);
+            guard.history.compact_aged_processes(
+                AGED_FULL_RECENT_FRAMES,
+                AGED_COMPACT_MAX_PROCESSES,
+                None,
+            );
             guard.seq = guard.seq.saturating_add(1);
             drop(guard);
             shared.changed.notify_all();
@@ -682,7 +740,15 @@ fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secr
             };
             let _ = stream.set_read_timeout(Some(client_read_timeout(shared.client_idle_timeout)));
             let idle = Some(shared.client_idle_timeout);
-            let _ = serve_stream(stream, writer, &shared, ClientPrivilege::RemoteAdmin, idle);
+            let persistent = is_persistent_daemon(&shared);
+            let _ = serve_stream(
+                stream,
+                writer,
+                &shared,
+                ClientPrivilege::RemoteAdmin,
+                persistent,
+                idle,
+            );
         });
 }
 
@@ -806,11 +872,13 @@ fn spawn_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>) {
         .name(String::from("barod-tcp-client"))
         .spawn(move || {
             let _guard = slot;
+            let persistent = is_persistent_daemon(&shared);
             let _ = serve_stream(
                 stream,
                 writer,
                 &shared,
                 ClientPrivilege::RemoteReadOnly,
+                persistent,
                 idle,
             );
         });
@@ -923,8 +991,13 @@ fn spawn_unix_client(
         .name(String::from("barod-unix-client"))
         .spawn(move || {
             let _guard = slot;
-            let _ = serve_stream(stream, writer, &shared, privilege, idle);
+            let persistent = is_persistent_daemon(&shared);
+            let _ = serve_stream(stream, writer, &shared, privilege, persistent, idle);
         });
+}
+
+fn is_persistent_daemon(shared: &DaemonShared) -> bool {
+    shared.remote_config.as_ref().is_none_or(|r| r.persistent)
 }
 
 fn serve_stream<R: Read, W: Write>(
@@ -932,6 +1005,7 @@ fn serve_stream<R: Read, W: Write>(
     mut writer: W,
     shared: &Arc<DaemonShared>,
     privilege: ClientPrivilege,
+    persistent_daemon: bool,
     idle_timeout: Option<Duration>,
 ) -> Result<(), ProtocolError> {
     let mut last_activity = Instant::now();
@@ -955,19 +1029,7 @@ fn serve_stream<R: Read, W: Write>(
             Err(err) => return Err(err),
         };
         match req {
-            ClientRequest::Ping { nonce } => {
-                let server_ts_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Pong {
-                        nonce,
-                        server_ts_ms,
-                    },
-                )?;
-            }
+            ClientRequest::Ping { nonce } => write_pong(&mut writer, nonce)?,
             ClientRequest::Shutdown => {
                 return handle_shutdown_request(&mut writer, shared, privilege);
             }
@@ -1008,17 +1070,55 @@ fn serve_stream<R: Read, W: Write>(
                 check_request_protocol_version(&mut writer, protocol_version)?;
                 send_hello_and_latest(&mut writer, shared)?;
             }
+            ClientRequest::RequestHistory {
+                protocol_version,
+                query,
+            } => {
+                check_request_protocol_version(&mut writer, protocol_version)?;
+                handle_history_query(&mut writer, shared, persistent_daemon, &query)?;
+            }
             ClientRequest::Subscribe {
                 protocol_version,
                 since_ts_ms,
             } => {
                 check_request_protocol_version(&mut writer, protocol_version)?;
-                stream_subscription(&mut writer, shared, since_ts_ms)?;
+                stream_subscription(&mut writer, shared, since_ts_ms, None)?;
+                return Ok(());
+            }
+            ClientRequest::SubscribeSession {
+                protocol_version,
+                since_ts_ms,
+                expected_instance_id,
+            } => {
+                check_request_protocol_version(&mut writer, protocol_version)?;
+                stream_subscription(
+                    &mut writer,
+                    shared,
+                    since_ts_ms,
+                    Some(SessionBackfillOpts {
+                        persistent_daemon,
+                        expected_instance_id,
+                    }),
+                )?;
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+
+fn write_pong<W: Write>(writer: &mut W, nonce: u64) -> Result<(), ProtocolError> {
+    let server_ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    write_frame(
+        writer,
+        &ServerMessage::Pong {
+            nonce,
+            server_ts_ms,
+        },
+    )
 }
 
 fn check_request_protocol_version<W: Write>(
@@ -1353,36 +1453,332 @@ fn send_hello_and_latest<W: Write>(
         },
     )?;
 
-    let frames = latest_snap.map_or_default(|snap| vec![StreamFrame::Full(Box::new(snap))]);
+    let frames = latest_snap.map_or_default(|snap| {
+        let mut encoder = DeltaEncoder::new();
+        vec![encoder.encode(&snap)]
+    });
     write_frame(writer, &ServerMessage::Backfill { frames, done: true })
 }
 
-fn send_hello_and_backfill<W: Write>(
+fn validate_single_host(history: &HistoryStore) -> Result<HostId, HistoryQueryRejection> {
+    let Some(first) = history.oldest() else {
+        return Err(HistoryQueryRejection::Empty);
+    };
+    let host_id = first.host.id.clone();
+    if history.iter().all(|s| s.host.id == host_id) {
+        Ok(host_id)
+    } else {
+        Err(HistoryQueryRejection::MixedHosts)
+    }
+}
+
+fn handle_history_query<W: Write>(
     writer: &mut W,
     shared: &Arc<DaemonShared>,
-    since_ts_ms: Option<u64>,
-    encoder: &mut DeltaEncoder,
-) -> Result<(u64, Option<u64>), ProtocolError> {
-    let (host_id, history_len, capacity, seq, backfill_snaps, latest_ts) = {
+    persistent_daemon: bool,
+    query: &HistoryQuery,
+) -> Result<(), ProtocolError> {
+    match *query {
+        HistoryQuery::SessionInfo => {
+            let info = {
+                let guard = match shared.state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                DaemonSessionInfo {
+                    host_id: guard.host_id.clone(),
+                    instance_id: shared.instance_id,
+                    persistent_daemon,
+                    tick_ms: shared.tick_ms,
+                    history_len: guard.history.len(),
+                    history_capacity: guard.history.capacity(),
+                    oldest_ts_ms: guard.history.oldest().map(|s| s.timestamp_ms),
+                    latest_ts_ms: guard.history.latest().map(|s| s.timestamp_ms),
+                    last_evicted_ts_ms: guard.history.last_evicted_ts(),
+                }
+            };
+            write_frame(
+                writer,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            )
+        }
+        HistoryQuery::Summary { from_ms, to_ms } => {
+            send_history_summary(writer, shared, from_ms, to_ms)
+        }
+        HistoryQuery::PeakPair => send_history_peak_pair(writer, shared),
+        HistoryQuery::ExactPair { from_ms, to_ms } => {
+            send_history_exact_pair(writer, shared, from_ms, to_ms)
+        }
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        } => send_history_window(
+            writer,
+            shared,
+            persistent_daemon,
+            from_ms,
+            to_ms,
+            max_frames,
+        ),
+    }
+}
+
+fn send_history_summary<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+) -> Result<(), ProtocolError> {
+    if let (Some(f), Some(t)) = (from_ms, to_ms)
+        && f > t
+    {
+        return write_frame(
+            writer,
+            &ServerMessage::History(HistoryReply::Rejected(
+                HistoryQueryRejection::InvalidRange {
+                    from_ms: f,
+                    to_ms: t,
+                },
+            )),
+        );
+    }
+
+    let extracted = {
         let guard = match shared.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let srv_latest = guard.history.latest().map(|s| s.timestamp_ms);
-        let effective_since = match (since_ts_ms, srv_latest) {
-            (Some(req_ts), Some(latest)) if req_ts != u64::MAX && req_ts > latest => None,
-            _ => since_ts_ms,
+        match validate_single_host(&guard.history) {
+            Err(rej) => Err(rej),
+            Ok(host_id) => {
+                let retained_first = guard.history.oldest().map_or(0, |s| s.timestamp_ms);
+                let retained_last = guard.history.latest().map_or(0, |s| s.timestamp_ms);
+                let samples: Vec<HistorySampleSummary> = guard
+                    .history
+                    .iter_window(from_ms, to_ms)
+                    .map(|s| HistorySampleSummary {
+                        timestamp_ms: s.timestamp_ms,
+                        health: evaluate(s, Lens::General).health,
+                        partial: partial_processes(s),
+                    })
+                    .collect();
+                let first_ms = samples.first().map_or(retained_first, |s| s.timestamp_ms);
+                let last_ms = samples.last().map_or(retained_last, |s| s.timestamp_ms);
+                Ok((host_id, first_ms, last_ms, samples))
+            }
+        }
+    };
+
+    let (host_id, first_ms, last_ms, samples) = match extracted {
+        Ok(data) => data,
+        Err(rej) => {
+            return write_frame(writer, &ServerMessage::History(HistoryReply::Rejected(rej)));
+        }
+    };
+
+    let total_count = samples.len();
+    if samples.is_empty() {
+        return write_frame(
+            writer,
+            &ServerMessage::History(HistoryReply::SummaryChunk {
+                host_id,
+                first_ms,
+                last_ms,
+                total_count: 0,
+                samples: Vec::new(),
+                done: true,
+            }),
+        );
+    }
+
+    let chunk_count = total_count.div_ceil(MAX_HISTORY_SUMMARY_CHUNK_SAMPLES);
+    for (idx, chunk) in samples
+        .chunks(MAX_HISTORY_SUMMARY_CHUNK_SAMPLES)
+        .enumerate()
+    {
+        write_frame(
+            writer,
+            &ServerMessage::History(HistoryReply::SummaryChunk {
+                host_id: host_id.clone(),
+                first_ms,
+                last_ms,
+                total_count,
+                samples: chunk.to_vec(),
+                done: idx + 1 == chunk_count,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn send_history_peak_pair<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+) -> Result<(), ProtocolError> {
+    let reply = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-        let snaps = guard.history.backfill_since(effective_since);
+        match validate_single_host(&guard.history) {
+            Err(rej) => HistoryReply::Rejected(rej),
+            Ok(_) => {
+                if let Some((before_sel, after_idx)) = peak_pair(&guard.history) {
+                    match (
+                        guard.history.get(before_sel.index),
+                        guard.history.get(after_idx),
+                    ) {
+                        (Some(before), Some(after)) => HistoryReply::Pair {
+                            before: CompactedSnapshot::from_snapshot(before.clone()),
+                            after: CompactedSnapshot::from_snapshot(after.clone()),
+                            baseline_period: Some(before_sel.period.into()),
+                        },
+                        _ => HistoryReply::Rejected(HistoryQueryRejection::Empty),
+                    }
+                } else {
+                    let rej = if guard.history.find_peak_spike_index().is_some() {
+                        HistoryQueryRejection::NoBaselineBeforePeak
+                    } else {
+                        HistoryQueryRejection::NoPressureSpike
+                    };
+                    HistoryReply::Rejected(rej)
+                }
+            }
+        }
+    };
+    write_frame(writer, &ServerMessage::History(reply))
+}
+
+fn send_history_exact_pair<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<(), ProtocolError> {
+    if from_ms >= to_ms {
+        return write_frame(
+            writer,
+            &ServerMessage::History(HistoryReply::Rejected(
+                HistoryQueryRejection::InvalidRange { from_ms, to_ms },
+            )),
+        );
+    }
+
+    let reply = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match validate_single_host(&guard.history) {
+            Err(rej) => HistoryReply::Rejected(rej),
+            Ok(host_id) => {
+                let first_ms = guard.history.oldest().map_or(0, |s| s.timestamp_ms);
+                let last_ms = guard.history.latest().map_or(0, |s| s.timestamp_ms);
+                let before = guard
+                    .history
+                    .exact_index(from_ms)
+                    .and_then(|idx| guard.history.get(idx))
+                    .cloned();
+                let after = guard
+                    .history
+                    .exact_index(to_ms)
+                    .and_then(|idx| guard.history.get(idx))
+                    .cloned();
+                match (before, after) {
+                    (Some(before), Some(after)) => HistoryReply::Pair {
+                        before: CompactedSnapshot::from_snapshot(before),
+                        after: CompactedSnapshot::from_snapshot(after),
+                        baseline_period: None,
+                    },
+                    (None, _) => HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
+                        host_id,
+                        first_ms,
+                        last_ms,
+                        missing_ms: from_ms,
+                    }),
+                    (Some(_), None) => {
+                        HistoryReply::Rejected(HistoryQueryRejection::SampleNotFound {
+                            host_id,
+                            first_ms,
+                            last_ms,
+                            missing_ms: to_ms,
+                        })
+                    }
+                }
+            }
+        }
+    };
+    write_frame(writer, &ServerMessage::History(reply))
+}
+
+fn send_history_window<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    persistent_daemon: bool,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+) -> Result<(), ProtocolError> {
+    if let (Some(f), Some(t)) = (from_ms, to_ms)
+        && f > t
+    {
+        return write_frame(
+            writer,
+            &ServerMessage::History(HistoryReply::Rejected(
+                HistoryQueryRejection::InvalidRange {
+                    from_ms: f,
+                    to_ms: t,
+                },
+            )),
+        );
+    }
+
+    let (host_id, history_len, capacity, mut snaps, meta) = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let oldest_ts_ms = guard.history.oldest().map(|s| s.timestamp_ms);
+        let latest_ts_ms = guard.history.latest().map(|s| s.timestamp_ms);
+        let last_evicted_ts_ms = guard.history.last_evicted_ts();
+        let backfill_continuity = match (from_ms, last_evicted_ts_ms) {
+            (Some(req_from), Some(evicted)) if req_from <= evicted => {
+                BackfillContinuity::RingOverflow {
+                    requested_since_ms: req_from,
+                    daemon_oldest_ms: oldest_ts_ms,
+                    last_evicted_ms: evicted,
+                }
+            }
+            _ => BackfillContinuity::Contiguous,
+        };
+        let snaps = guard.history.backfill_window(from_ms, to_ms);
+        let meta = DaemonSessionMeta {
+            host_id: guard.host_id.clone(),
+            instance_id: shared.instance_id,
+            persistent_daemon,
+            oldest_ts_ms,
+            latest_ts_ms,
+            last_evicted_ts_ms,
+            backfill_continuity,
+        };
         (
             guard.host_id.clone(),
             guard.history.len(),
             guard.history.capacity(),
-            guard.seq,
             snaps,
-            srv_latest,
+            meta,
         )
     };
+
+    if let Some(limit) = max_frames {
+        if limit == 0 {
+            snaps.clear();
+        } else if snaps.len() > limit {
+            let drop_count = snaps.len() - limit;
+            let _ = snaps.drain(..drop_count);
+        }
+    }
 
     write_frame(
         writer,
@@ -1394,8 +1790,78 @@ fn send_hello_and_backfill<W: Write>(
             tick_ms: shared.tick_ms,
         },
     )?;
+    write_frame(writer, &ServerMessage::SessionMeta(meta))?;
 
-    let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
+    let mut encoder = DeltaEncoder::new();
+    write_backfill_batches(writer, shared, snaps, &mut encoder)
+}
+
+fn compute_backfill_continuity(
+    history: &HistoryStore,
+    current_instance_id: u64,
+    since_ts_ms: Option<u64>,
+    expected_instance_id: Option<u64>,
+) -> (BackfillContinuity, Option<u64>) {
+    let oldest_ts = history.oldest().map(|s| s.timestamp_ms);
+    let latest_ts = history.latest().map(|s| s.timestamp_ms);
+    let last_evicted_ts = history.last_evicted_ts();
+
+    if let Some(prev_id) = expected_instance_id
+        && prev_id != current_instance_id
+    {
+        let effective_since = match (since_ts_ms, latest_ts) {
+            (Some(u64::MAX), _) => Some(u64::MAX),
+            (Some(req_ts), Some(latest)) if req_ts > latest => None,
+            (Some(req_ts), _) if oldest_ts.is_some_and(|oldest| req_ts < oldest) => None,
+            _ => since_ts_ms,
+        };
+        return (
+            BackfillContinuity::DaemonRestarted {
+                previous_instance_id: prev_id,
+                current_instance_id,
+            },
+            effective_since,
+        );
+    }
+
+    match since_ts_ms {
+        None | Some(u64::MAX) => (BackfillContinuity::Contiguous, since_ts_ms),
+        Some(req_ts) => {
+            if let Some(latest) = latest_ts
+                && req_ts > latest
+            {
+                return (
+                    BackfillContinuity::TimestampDiscontinuity {
+                        requested_since_ms: req_ts,
+                        daemon_oldest_ms: oldest_ts,
+                        daemon_latest_ms: latest_ts,
+                    },
+                    None,
+                );
+            }
+            if let Some(evicted) = last_evicted_ts
+                && req_ts < evicted
+            {
+                return (
+                    BackfillContinuity::RingOverflow {
+                        requested_since_ms: req_ts,
+                        daemon_oldest_ms: oldest_ts,
+                        last_evicted_ms: evicted,
+                    },
+                    Some(req_ts),
+                );
+            }
+            (BackfillContinuity::Contiguous, Some(req_ts))
+        }
+    }
+}
+
+fn write_backfill_batches<W: Write>(
+    writer: &mut W,
+    shared: &DaemonShared,
+    backfill_snaps: Vec<Arc<SystemSnapshot>>,
+    encoder: &mut DeltaEncoder,
+) -> Result<(), ProtocolError> {
     let encoded_frames = backfill_snaps
         .into_iter()
         .map(|snapshot| encoder.encode(&snapshot))
@@ -1411,6 +1877,81 @@ fn send_hello_and_backfill<W: Write>(
             },
         )?;
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct SessionBackfillOpts {
+    persistent_daemon: bool,
+    expected_instance_id: Option<u64>,
+}
+
+fn send_hello_and_backfill<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    since_ts_ms: Option<u64>,
+    encoder: &mut DeltaEncoder,
+) -> Result<(u64, Option<u64>), ProtocolError> {
+    send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, None, encoder)
+}
+
+fn send_hello_and_backfill_with_meta<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    since_ts_ms: Option<u64>,
+    session_opts: Option<SessionBackfillOpts>,
+    encoder: &mut DeltaEncoder,
+) -> Result<(u64, Option<u64>), ProtocolError> {
+    let (host_id, history_len, capacity, seq, backfill_snaps, latest_ts, session_meta) = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let srv_latest = guard.history.latest().map(|s| s.timestamp_ms);
+        let (continuity, effective_since) = compute_backfill_continuity(
+            &guard.history,
+            shared.instance_id,
+            since_ts_ms,
+            session_opts.and_then(|o| o.expected_instance_id),
+        );
+        let snaps = guard.history.backfill_since(effective_since);
+        let meta = session_opts.map(|opts| DaemonSessionMeta {
+            host_id: guard.host_id.clone(),
+            instance_id: shared.instance_id,
+            persistent_daemon: opts.persistent_daemon,
+            oldest_ts_ms: guard.history.oldest().map(|s| s.timestamp_ms),
+            latest_ts_ms: srv_latest,
+            last_evicted_ts_ms: guard.history.last_evicted_ts(),
+            backfill_continuity: continuity,
+        });
+        (
+            guard.host_id.clone(),
+            guard.history.len(),
+            guard.history.capacity(),
+            guard.seq,
+            snaps,
+            srv_latest,
+            meta,
+        )
+    };
+
+    write_frame(
+        writer,
+        &ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_id,
+            history_len,
+            history_capacity: capacity,
+            tick_ms: shared.tick_ms,
+        },
+    )?;
+
+    if let Some(meta) = session_meta {
+        write_frame(writer, &ServerMessage::SessionMeta(meta))?;
+    }
+
+    let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
+    write_backfill_batches(writer, shared, backfill_snaps, encoder)?;
     Ok((seq, last_sent_ts))
 }
 
@@ -1418,10 +1959,11 @@ fn stream_subscription<W: Write>(
     writer: &mut W,
     shared: &Arc<DaemonShared>,
     since_ts_ms: Option<u64>,
+    session_opts: Option<SessionBackfillOpts>,
 ) -> Result<(), ProtocolError> {
     let mut encoder = DeltaEncoder::new();
     let (mut last_seq, mut last_ts) =
-        send_hello_and_backfill(writer, shared, since_ts_ms, &mut encoder)?;
+        send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, session_opts, &mut encoder)?;
 
     while !shared.shutdown.load(Ordering::Acquire) {
         let next_batch = {
@@ -1484,7 +2026,9 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     ClientRequest::Ping { .. }
                     | ClientRequest::RequestBackfill { .. }
                     | ClientRequest::RequestLatest { .. }
-                    | ClientRequest::Subscribe { .. } => None,
+                    | ClientRequest::RequestHistory { .. }
+                    | ClientRequest::Subscribe { .. }
+                    | ClientRequest::SubscribeSession { .. } => None,
                 };
                 if let Some(message) = blocked_msg {
                     let _guard = in_stdout_lock.lock();

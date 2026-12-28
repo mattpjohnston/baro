@@ -1,0 +1,1293 @@
+#![forbid(unsafe_code)]
+
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use baro_core::collector::{CollectError, Collector};
+use baro_core::comparison::compare;
+use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES};
+use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
+use baro_core::pairing::GapReason;
+use baro_core::protocol::{
+    BackfillContinuity, ClientRequest, DeltaDecoder, DeltaEncoder, HistoryQuery,
+    HistoryQueryRejection, HistoryReply, PROTOCOL_VERSION, ServerMessage, StreamFrame,
+    encode_message, read_frame_bounded, write_frame,
+};
+use baro_core::report::{CoverageStatus, HostAlias, IncidentReport, ReportBuildOptions};
+use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::{Bytes, HostId, NonNegF32, Pid, ProcessSample, SystemSnapshot};
+use barod::client::{
+    HistoryFetchError, LiveSessionConfig, ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate,
+    fetch_backfill_snapshots, fetch_backfill_window, fetch_history_exact_pair,
+    fetch_history_peak_pair, fetch_history_summary, probe_endpoints,
+};
+use barod::server::{DaemonConfig, DaemonServer};
+
+#[cfg(unix)]
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct DenseHostCollector {
+    sim: SimCollector,
+    label: Option<HostId>,
+    workers: Vec<ProcessSample>,
+    ts_offset_ms: i64,
+}
+
+impl DenseHostCollector {
+    fn new(seed: u64, scenario: SimScenario, label: &str, proc_count: u32) -> Self {
+        let mut workers = Vec::with_capacity(usize::try_from(proc_count).unwrap_or(96));
+        for i in 0..proc_count {
+            let Some(pid) = Pid::new(2_000_u32.saturating_add(i)) else {
+                continue;
+            };
+            let parent_pid = if i > 0 && i % 8 == 0 {
+                2_000 + i - 1
+            } else {
+                1
+            };
+            workers.push(ProcessSample {
+                pid,
+                ppid: parent_pid,
+                name: Arc::from(format!("worker-{i:03}")),
+                cmdline: Arc::from(format!("/usr/bin/worker --slot {i}")),
+                cwd: Some(Arc::from(format!("/srv/work-{i}"))),
+                session_tag: Some(Arc::from(format!("job-{}", i / 12))),
+                cpu_pct: NonNegF32::new(if i < 12 {
+                    15.0 - f32::from(u8::try_from(i).unwrap_or(0))
+                } else {
+                    0.0
+                }),
+                rss: Bytes((16 + u64::from(i)) * 1024 * 1024),
+                vram: Bytes(if i == 5 { 4 * 1_073_741_824 } else { 0 }),
+                io_bytes_per_sec: if i == 6 { 128 * 1024 * 1024 } else { 0 },
+            });
+        }
+        Self {
+            sim: SimCollector::with_scenario(seed, scenario),
+            label: HostId::new(label).ok(),
+            workers,
+            ts_offset_ms: 0,
+        }
+    }
+
+    fn with_ts_offset(mut self, offset_ms: i64) -> Self {
+        self.ts_offset_ms = offset_ms;
+        self
+    }
+
+    fn preseed(&mut self, count: usize) -> Vec<SystemSnapshot> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Ok(snap) = self.collect() {
+                out.push(snap);
+            }
+        }
+        out
+    }
+}
+
+impl Collector for DenseHostCollector {
+    fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
+        let mut snap = self.sim.collect()?;
+        if let Some(id) = &self.label {
+            snap.host.id = id.clone();
+        }
+        snap.timestamp_ms = if self.ts_offset_ms >= 0 {
+            snap.timestamp_ms
+                .saturating_add(self.ts_offset_ms.unsigned_abs())
+        } else {
+            snap.timestamp_ms
+                .saturating_sub(self.ts_offset_ms.unsigned_abs())
+        };
+        snap.processes.clone_from(&self.workers);
+        Ok(snap)
+    }
+}
+
+/// Controllable TCP relay proxy that can drop active connections, pause reconnects, or retarget
+/// a live endpoint to a replacement `DaemonServer` (simulating network outages and restarts).
+struct SwitchableTcpProxy {
+    addr: SocketAddr,
+    backend: Arc<Mutex<Option<SocketAddr>>>,
+    active_streams: Arc<Mutex<Vec<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SwitchableTcpProxy {
+    fn start(initial_backend: SocketAddr) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let backend = Arc::new(Mutex::new(Some(initial_backend)));
+        let active_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let b_clone = Arc::clone(&backend);
+        let a_clone = Arc::clone(&active_streams);
+        let s_clone = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !s_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client_sock, _)) => {
+                        let target = *b_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(target_addr) = target else {
+                            drop(client_sock);
+                            continue;
+                        };
+                        let Ok(server_sock) =
+                            TcpStream::connect_timeout(&target_addr, Duration::from_secs(2))
+                        else {
+                            drop(client_sock);
+                            continue;
+                        };
+                        let _ = client_sock.set_nonblocking(false);
+                        let _ = server_sock.set_nonblocking(false);
+                        if let (Ok(c_clone), Ok(s_sock_clone)) =
+                            (client_sock.try_clone(), server_sock.try_clone())
+                        {
+                            let mut guard = a_clone
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push(c_clone);
+                            guard.push(s_sock_clone);
+                        }
+                        if let (Ok(mut c_read), Ok(mut s_write)) =
+                            (client_sock.try_clone(), server_sock.try_clone())
+                        {
+                            let _ = thread::spawn(move || {
+                                let _ = io::copy(&mut c_read, &mut s_write);
+                                let _ = s_write.shutdown(std::net::Shutdown::Both);
+                            });
+                        }
+                        let _ = thread::spawn(move || {
+                            let mut s_read = server_sock;
+                            let mut c_write = client_sock;
+                            let _ = io::copy(&mut s_read, &mut c_write);
+                            let _ = c_write.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            backend,
+            active_streams,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: self.addr.port(),
+        }
+    }
+
+    fn cut(&self) {
+        let mut b = self
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *b = None;
+        drop(b);
+        self.shutdown_active();
+    }
+
+    fn retarget(&self, next: SocketAddr) {
+        let mut b = self
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *b = Some(next);
+        drop(b);
+        self.shutdown_active();
+    }
+
+    fn shutdown_active(&self) {
+        let streams: Vec<TcpStream> = {
+            let mut guard = self
+                .active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain(..).collect()
+        };
+        for s in streams {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for SwitchableTcpProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.shutdown_active();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn daemon_server_compacts_aged_frames_on_preseed_and_live_ticks_preserving_report_invariants() {
+    let mut collector = DenseHostCollector::new(7, SimScenario::MlDataloader, "aged-box", 96);
+    let preseed = collector.preseed(45);
+    assert_eq!(preseed.first().expect("frame 0").processes.len(), 96);
+
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(89),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn server");
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+
+    // Wait for at least 4 live ticks so tick-time compaction executes too.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.snapshot_count() < 49 {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not record live ticks"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let frames = fetch_backfill_snapshots(std::slice::from_ref(&ep), None).expect("backfill");
+    assert!(frames.len() >= 49);
+    let aged_count = frames.len() - AGED_FULL_RECENT_FRAMES;
+    for (idx, frame) in frames.iter().enumerate() {
+        if idx < aged_count {
+            assert!(
+                frame.processes.len() <= AGED_COMPACT_MAX_PROCESSES + 8,
+                "aged frame {idx} kept {} processes",
+                frame.processes.len()
+            );
+            assert!(
+                frame.compacted_omitted_procs > 0,
+                "aged frame {idx} lost compacted_omitted_procs over wire"
+            );
+            assert_eq!(
+                frame.processes.len()
+                    + usize::try_from(frame.compacted_omitted_procs).expect("u32"),
+                96,
+                "aged frame {idx} omitted count must account for every dropped process"
+            );
+        } else {
+            assert_eq!(
+                frame.processes.len(),
+                96,
+                "recent frame {idx} should retain full process list"
+            );
+            assert_eq!(frame.compacted_omitted_procs, 0);
+        }
+    }
+
+    // Verify baro.incident_report.v1 invariants remain intact on daemon-compacted frames.
+    let report = IncidentReport::from_snapshots(
+        &frames,
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("aged-box").expect("alias"),
+            history_capacity_frames: 90,
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("build incident report");
+    assert_eq!(report.coverage.status, CoverageStatus::PartialCompacted);
+    assert_eq!(report.coverage.compacted_frame_count, aged_count);
+    assert!(report.coverage.total_omitted_processes > 0);
+    let json = report.to_json_pretty().expect("serialize report");
+    let reloaded = IncidentReport::from_json_str(&json).expect("reload report");
+    assert_eq!(reloaded, report);
+
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+fn spawn_tcp_dense_daemon(
+    seed: u64,
+    scenario: SimScenario,
+    label: &str,
+    proc_count: u32,
+    offset_ms: i64,
+    preseed_len: usize,
+) -> io::Result<(DaemonServer, SocketAddr, JoinHandle<()>, u64)> {
+    let mut collector =
+        DenseHostCollector::new(seed, scenario, label, proc_count).with_ts_offset(offset_ms);
+    let preseed = collector.preseed(preseed_len);
+    let first_ts = preseed.first().map_or(0, |s| s.timestamp_ms);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(63),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
+    let (addr, handle) = server.serve_tcp("127.0.0.1:0")?;
+    Ok((server, addr, handle, first_ts))
+}
+
+fn spawn_legacy_history_server(
+    frames_srv: Vec<SystemSnapshot>,
+    send_unsupported_err: bool,
+) -> io::Result<(SocketAddr, Arc<AtomicBool>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok(host_id) = HostId::new("linux-ml") else {
+                        continue;
+                    };
+                    let send_backfill = |s: &mut TcpStream, since_ts_ms: Option<u64>| {
+                        let _ = write_frame(
+                            s,
+                            &ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                host_id: host_id.clone(),
+                                history_len: frames_srv.len(),
+                                history_capacity: 120,
+                                tick_ms: 1_000,
+                            },
+                        );
+                        let out: Vec<StreamFrame> = if since_ts_ms == Some(u64::MAX) {
+                            Vec::new()
+                        } else {
+                            frames_srv
+                                .iter()
+                                .cloned()
+                                .map(|snap| StreamFrame::Full(Box::new(snap)))
+                                .collect()
+                        };
+                        let _ = write_frame(
+                            s,
+                            &ServerMessage::Backfill {
+                                frames: out,
+                                done: true,
+                            },
+                        );
+                    };
+                    match read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(2),
+                        None,
+                    ) {
+                        Ok(Some(ClientRequest::Ping { nonce })) => {
+                            let _ = write_frame(
+                                &mut sock,
+                                &ServerMessage::Pong {
+                                    nonce,
+                                    server_ts_ms: 1,
+                                },
+                            );
+                            match read_frame_bounded::<_, ClientRequest>(
+                                &mut sock,
+                                Duration::from_secs(2),
+                                None,
+                            ) {
+                                Ok(Some(ClientRequest::RequestHistory { .. }))
+                                    if send_unsupported_err =>
+                                {
+                                    let _ = write_frame(
+                                        &mut sock,
+                                        &ServerMessage::Error {
+                                            message: String::from("unsupported request"),
+                                        },
+                                    );
+                                }
+                                Ok(Some(ClientRequest::RequestBackfill {
+                                    since_ts_ms, ..
+                                })) => {
+                                    send_backfill(&mut sock, since_ts_ms);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(Some(ClientRequest::RequestBackfill { since_ts_ms, .. })) => {
+                            send_backfill(&mut sock, since_ts_ms);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, stop, handle))
+}
+
+#[test]
+fn request_history_preserves_v3_discriminants_and_compacted_delta_encoding() {
+    assert_eq!(
+        encode_message(&ClientRequest::Ping { nonce: 1 })
+            .expect("ping")
+            .first()
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(
+        encode_message(&ClientRequest::RequestLatest {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .expect("latest")
+        .first()
+        .copied(),
+        Some(7)
+    );
+    assert_eq!(
+        encode_message(&ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query: HistoryQuery::SessionInfo,
+        })
+        .expect("history")
+        .first()
+        .copied(),
+        Some(8)
+    );
+    assert_eq!(
+        encode_message(&ClientRequest::SubscribeSession {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+            expected_instance_id: None,
+        })
+        .expect("sub session")
+        .first()
+        .copied(),
+        Some(9)
+    );
+    assert_eq!(
+        encode_message(&ServerMessage::History(HistoryReply::Rejected(
+            HistoryQueryRejection::Empty,
+        )))
+        .expect("history reply")
+        .first()
+        .copied(),
+        Some(7)
+    );
+
+    let mut collector = DenseHostCollector::new(7, SimScenario::MlDataloader, "query-box", 96);
+    let preseed = collector.preseed(4);
+    let mut enc = DeltaEncoder::new();
+    let mut dec = DeltaDecoder::new();
+    let mut f0 = preseed.first().expect("f0").clone();
+    let mut f1 = preseed.get(1).expect("f1").clone();
+    let f2 = preseed.get(2).expect("f2").clone();
+    baro_core::history::compact_snapshot_processes(&mut f0, AGED_COMPACT_MAX_PROCESSES);
+    baro_core::history::compact_snapshot_processes(&mut f1, AGED_COMPACT_MAX_PROCESSES);
+    let w0 = enc.encode(&f0);
+    let w1 = enc.encode(&f1);
+    let w2 = enc.encode(&f2);
+    assert!(matches!(w0, StreamFrame::CompactedFull { .. }));
+    assert!(matches!(w1, StreamFrame::CompactedDelta { .. }));
+    assert!(matches!(w2, StreamFrame::Delta(_)));
+    assert_eq!(
+        dec.decode(w0).expect("d0").compacted_omitted_procs,
+        f0.compacted_omitted_procs
+    );
+    assert_eq!(
+        dec.decode(w1).expect("d1").compacted_omitted_procs,
+        f1.compacted_omitted_procs
+    );
+    assert_eq!(dec.decode(w2).expect("d2").compacted_omitted_procs, 0);
+}
+
+#[test]
+fn request_history_serves_summary_peak_exact_and_window_rpcs() {
+    let mut collector = DenseHostCollector::new(7, SimScenario::MlDataloader, "query-box", 96);
+    let preseed = collector.preseed(100);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 60_000,
+            history_capacity: NonZeroUsize::MIN.saturating_add(199),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn query server");
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    };
+
+    let probe = probe_endpoints(std::slice::from_ref(&ep)).expect("probe");
+    assert_eq!(probe.instance_id, Some(server.instance_id()));
+    assert_eq!(probe.persistent_daemon, Some(true));
+    assert_eq!(probe.history_len, 100);
+
+    let summary = fetch_history_summary(std::slice::from_ref(&ep), None, None).expect("summary");
+    assert_eq!(summary.host_id.as_str(), "query-box");
+    assert_eq!(summary.sample_count, 100);
+    let aged_end = 100 - AGED_FULL_RECENT_FRAMES;
+    for (idx, row) in summary.samples.iter().enumerate() {
+        assert_eq!(row.partial, idx < aged_end, "row {idx} partial mismatch");
+    }
+
+    let peak = fetch_history_peak_pair(std::slice::from_ref(&ep)).expect("peak pair");
+    assert!(peak.baseline_period.is_some());
+    assert!(peak.before.timestamp_ms < peak.after.timestamp_ms);
+    let exact = fetch_history_exact_pair(
+        std::slice::from_ref(&ep),
+        peak.before.timestamp_ms,
+        peak.after.timestamp_ms,
+    )
+    .expect("exact pair");
+    assert_eq!(exact.before.timestamp_ms, peak.before.timestamp_ms);
+    assert_eq!(exact.after.timestamp_ms, peak.after.timestamp_ms);
+    assert_eq!(
+        exact.before.compacted_omitted_procs,
+        peak.before.compacted_omitted_procs
+    );
+    assert_eq!(
+        exact.after.compacted_omitted_procs,
+        peak.after.compacted_omitted_procs
+    );
+    assert!(compare(&peak.before, &peak.after).is_some());
+
+    let missing_err = fetch_history_exact_pair(
+        std::slice::from_ref(&ep),
+        summary.first_ms + 500,
+        summary.last_ms,
+    )
+    .expect_err("missing sample must fail");
+    assert!(matches!(
+        missing_err,
+        HistoryFetchError::Rejected(HistoryQueryRejection::SampleNotFound { missing_ms, .. })
+            if missing_ms == summary.first_ms + 500
+    ));
+
+    let w_from = summary.samples.get(10).expect("s10").timestamp_ms;
+    let w_to = summary.samples.get(39).expect("s39").timestamp_ms;
+    let window = fetch_backfill_window(
+        std::slice::from_ref(&ep),
+        Some(w_from),
+        Some(w_to),
+        Some(12),
+    )
+    .expect("window");
+    assert_eq!(window.frames.len(), 12);
+    assert!(window.frames.first().expect("w0").timestamp_ms >= w_from);
+    assert_eq!(window.frames.last().expect("wlast").timestamp_ms, w_to);
+    let meta = window.session_meta.expect("window session meta");
+    assert_eq!(meta.instance_id, server.instance_id());
+    assert!(meta.persistent_daemon);
+    assert_eq!(meta.backfill_continuity, BackfillContinuity::Contiguous);
+
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn request_history_falls_back_to_request_backfill_on_legacy_daemons() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(90);
+    let expected_first = preseed.first().expect("first").timestamp_ms;
+    let expected_last = preseed.last().expect("last").timestamp_ms;
+
+    for send_unsupported_err in [false, true] {
+        let (addr, stop, srv) = spawn_legacy_history_server(preseed.clone(), send_unsupported_err)
+            .expect("spawn legacy server");
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: addr.port(),
+        };
+        let probe = probe_endpoints(std::slice::from_ref(&ep)).expect("legacy probe");
+        assert_eq!(probe.instance_id, None);
+        assert_eq!(probe.persistent_daemon, None);
+        assert_eq!(probe.history_len, 90);
+
+        let sum =
+            fetch_history_summary(std::slice::from_ref(&ep), None, None).expect("legacy summary");
+        assert_eq!(sum.sample_count, 90);
+        assert_eq!(sum.first_ms, expected_first);
+        assert_eq!(sum.last_ms, expected_last);
+
+        let peak = fetch_history_peak_pair(std::slice::from_ref(&ep)).expect("legacy peak");
+        let exact = fetch_history_exact_pair(
+            std::slice::from_ref(&ep),
+            peak.before.timestamp_ms,
+            peak.after.timestamp_ms,
+        )
+        .expect("legacy exact");
+        assert_eq!(exact.after.timestamp_ms, peak.after.timestamp_ms);
+
+        let win = fetch_backfill_window(
+            std::slice::from_ref(&ep),
+            Some(expected_first + 5_000),
+            Some(expected_first + 14_000),
+            Some(4),
+        )
+        .expect("legacy window");
+        assert_eq!(win.frames.len(), 4);
+        assert!(win.session_meta.is_none());
+
+        stop.store(true, Ordering::Release);
+        srv.join().expect("legacy server joined");
+    }
+}
+
+#[test]
+fn request_history_propagates_auth_error_without_falling_back() {
+    let denied_listener = TcpListener::bind("127.0.0.1:0").expect("bind denied");
+    denied_listener.set_nonblocking(true).expect("nonblocking");
+    let denied_addr = denied_listener.local_addr().expect("addr");
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_srv = Arc::clone(&conns);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = Arc::clone(&done);
+    let denied_srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            match denied_listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = conns_srv.fetch_add(1, Ordering::AcqRel);
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        )
+                    {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                        let _ = read_frame_bounded::<_, ClientRequest>(
+                            &mut sock,
+                            Duration::from_secs(2),
+                            None,
+                        );
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Error {
+                                message: String::from("permission_denied: MonitoringReadOnly"),
+                            },
+                        );
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: denied_addr.port(),
+    };
+    let err = fetch_history_summary(&[ep], None, None).expect_err("auth error must not fallback");
+    done.store(true, Ordering::Release);
+    denied_srv.join().expect("denied server joined");
+    assert!(matches!(err, HistoryFetchError::Transport(_)));
+    assert!(err.to_string().contains("permission_denied"));
+    assert_eq!(conns.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn contiguous_reconnect_backfill_emits_zero_gaps_while_ring_retains_range() {
+    let mut collector = DenseHostCollector::new(11, SimScenario::MlDataloader, "contig-box", 16);
+    let preseed = collector.preseed(5);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(199),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn server");
+    let (srv_addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let proxy = SwitchableTcpProxy::start(srv_addr).expect("start proxy");
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("contig-box").expect("id"),
+            endpoints: vec![proxy.endpoint()],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            gap_threshold_ms: 3_000,
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut received_ts = Vec::new();
+    let mut gaps = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received_ts.len() < 7 && Instant::now() < deadline {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Backfill { frames, .. } => {
+                    received_ts.extend(frames.into_iter().map(|f| f.timestamp_ms));
+                }
+                PeerUpdate::Tick { snapshot, .. } => received_ts.push(snapshot.timestamp_ms),
+                PeerUpdate::StaleGap { gap, .. } => gaps.push(gap),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(received_ts.len() >= 7 && gaps.is_empty());
+    let info_before = manager.peer_session_info(0).expect("session info");
+    assert_eq!(info_before.instance_id, server.instance_id());
+    assert!(info_before.persistent_daemon);
+
+    let count_before_cut = server.snapshot_count();
+    proxy.cut();
+    let wait_ticks = Instant::now() + Duration::from_secs(2);
+    while server.snapshot_count() < count_before_cut + 4 {
+        assert!(Instant::now() < wait_ticks, "daemon stalled during outage");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    proxy.retarget(srv_addr);
+    let reconnect_deadline = Instant::now() + Duration::from_secs(6);
+    let (mut saw_reconnect_backfill, mut saw_post_tick) = (false, false);
+    while (!saw_reconnect_backfill || !saw_post_tick) && Instant::now() < reconnect_deadline {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Backfill { frames, .. } => {
+                    assert!(frames.len() >= 3, "got {} frames", frames.len());
+                    received_ts.extend(frames.into_iter().map(|f| f.timestamp_ms));
+                    saw_reconnect_backfill = true;
+                }
+                PeerUpdate::Tick { snapshot, .. } => {
+                    received_ts.push(snapshot.timestamp_ms);
+                    saw_post_tick |= saw_reconnect_backfill;
+                }
+                PeerUpdate::StaleGap { gap, .. } => gaps.push(gap),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_reconnect_backfill && saw_post_tick);
+    assert!(gaps.is_empty(), "unexpected gaps: {gaps:?}");
+    for pair in received_ts.windows(2) {
+        let [a, b] = pair else { continue };
+        assert_eq!(b.saturating_sub(*a), 1_000, "discontinuity {a} -> {b}");
+    }
+    assert_eq!(
+        manager.peer_session_info(0).map(|i| i.instance_id),
+        Some(server.instance_id())
+    );
+
+    drop(manager);
+    drop(proxy);
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn ring_overflow_emits_explicit_backfill_expired_gap_below_wall_threshold() {
+    let mut collector = DenseHostCollector::new(17, SimScenario::MlDataloader, "overflow-box", 12);
+    let preseed = collector.preseed(4);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(3), // 4-frame ring
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn tiny-ring server");
+    let (srv_addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+    let proxy = SwitchableTcpProxy::start(srv_addr).expect("start proxy");
+
+    // Deliberately huge wall-clock gap threshold (60s) so ONLY explicit ring-overflow signaling
+    // can produce the BackfillExpired gap marker.
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("overflow-box").expect("id"),
+            endpoints: vec![proxy.endpoint()],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            gap_threshold_ms: 60_000,
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut last_ts_before_cut = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while last_ts_before_cut.is_none() && Instant::now() < deadline {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Tick { snapshot, .. } = upd {
+                last_ts_before_cut = Some(snapshot.timestamp_ms);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let cut_ts = last_ts_before_cut.expect("received live tick before cut");
+
+    // Cut connection and let daemon overflow its 4-frame ring (advance by >= 8 frames).
+    proxy.cut();
+    let overflow_deadline = Instant::now() + Duration::from_secs(4);
+    let srv_ep = Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: srv_addr.port(),
+    };
+    loop {
+        let win = fetch_backfill_window(std::slice::from_ref(&srv_ep), Some(cut_ts), None, None)
+            .expect("probe overflow window");
+        if matches!(
+            win.session_meta.as_ref().map(|m| m.backfill_continuity),
+            Some(BackfillContinuity::RingOverflow { .. })
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < overflow_deadline,
+            "daemon ring did not overflow within deadline"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // Reconnect and assert explicit GapReason::BackfillExpired marker arrives.
+    proxy.retarget(srv_addr);
+    let mut expired_gap = None;
+    let gap_deadline = Instant::now() + Duration::from_secs(6);
+    while expired_gap.is_none() && Instant::now() < gap_deadline {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::StaleGap { gap, .. } = upd {
+                expired_gap = Some(gap);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let gap = expired_gap.expect("ring overflow must emit explicit StaleGap");
+    assert_eq!(gap.reason, GapReason::BackfillExpired);
+    assert!(gap.from_ts_ms >= cut_ts);
+    assert!(gap.to_ts_ms > gap.from_ts_ms);
+
+    drop(manager);
+    drop(proxy);
+    server.shutdown();
+    let _ = accept_h.join();
+}
+
+#[test]
+fn daemon_restart_instance_id_and_timestamp_discontinuity_emit_explicit_gaps() {
+    let (srv1, addr1, h1, _) =
+        spawn_tcp_dense_daemon(23, SimScenario::MlDataloader, "restart-box", 8, 0, 4)
+            .expect("srv1");
+    let proxy = SwitchableTcpProxy::start(addr1).expect("proxy");
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("restart-box").expect("id"),
+            endpoints: vec![proxy.endpoint()],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            gap_threshold_ms: 60_000,
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut ts1 = None;
+    let d1 = Instant::now() + Duration::from_secs(5);
+    while ts1.is_none() && Instant::now() < d1 {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Tick { snapshot, .. } = upd {
+                ts1 = Some(snapshot.timestamp_ms);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ts1.is_some());
+    assert_eq!(
+        manager.peer_session_info(0).map(|i| i.instance_id),
+        Some(srv1.instance_id())
+    );
+
+    // Instance #2: restarted daemon with NEW instance_id and forward timestamps (+20s).
+    let (srv2, addr2, h2, _) =
+        spawn_tcp_dense_daemon(24, SimScenario::MlDataloader, "restart-box", 8, 20_000, 3)
+            .expect("srv2");
+    assert_ne!(srv1.instance_id(), srv2.instance_id());
+    proxy.retarget(addr2);
+
+    let mut restart_gap_1 = None;
+    let d2 = Instant::now() + Duration::from_secs(6);
+    while restart_gap_1.is_none() && Instant::now() < d2 {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::StaleGap { gap, .. } = upd {
+                restart_gap_1 = Some(gap);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        restart_gap_1.expect("gap after restart #2").reason,
+        GapReason::BackfillExpired
+    );
+    assert_eq!(
+        manager.peer_session_info(0).map(|i| i.instance_id),
+        Some(srv2.instance_id())
+    );
+
+    // Instance #3: restarted daemon with NEW instance_id AND backward timestamp discontinuity (-100s).
+    let (srv3, addr3, h3, expected_back_ts) =
+        spawn_tcp_dense_daemon(25, SimScenario::MlDataloader, "restart-box", 8, -100_000, 2)
+            .expect("srv3");
+    proxy.retarget(addr3);
+
+    let mut restart_gap_2 = None;
+    let mut post_stepback_tick = false;
+    let d3 = Instant::now() + Duration::from_secs(6);
+    while (restart_gap_2.is_none() || !post_stepback_tick) && Instant::now() < d3 {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::StaleGap { gap, .. } => restart_gap_2 = Some(gap),
+                PeerUpdate::Tick { snapshot, .. }
+                    if restart_gap_2.is_some() && snapshot.timestamp_ms >= expected_back_ts =>
+                {
+                    post_stepback_tick = true;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let gap2 = restart_gap_2.expect("gap after step-back");
+    assert_eq!(gap2.reason, GapReason::BackfillExpired);
+    assert!(gap2.to_ts_ms < gap2.from_ts_ms);
+    assert!(post_stepback_tick);
+    assert_eq!(
+        manager.peer_session_info(0).map(|i| i.instance_id),
+        Some(srv3.instance_id())
+    );
+
+    drop(manager);
+    drop(proxy);
+    srv1.shutdown();
+    srv2.shutdown();
+    srv3.shutdown();
+    let _ = h1.join();
+    let _ = h2.join();
+    let _ = h3.join();
+}
+
+#[cfg(unix)]
+#[test]
+// REASON(2026-12-28): Integration test runs compiled `barod --stdio` binary to prove persistent proxy vs ephemeral session-only distinction.
+#[expect(clippy::disallowed_types)]
+fn persistent_daemon_vs_ssh_session_only_collector_distinction() {
+    use std::process::{Command, Stdio};
+
+    let pid = std::process::id();
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("b_persist_{pid}_{seq}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let live_sock = dir.join("barod.sock");
+    let missing_sock = dir.join("missing.sock");
+
+    let mut collector = DenseHostCollector::new(31, SimScenario::MlDataloader, "persist-box", 8);
+    let preseed = collector.preseed(6);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(63),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn persistent daemon");
+    let unix_h = server.serve_unix(&live_sock).expect("serve unix");
+
+    let query_stdio_session = |args: &[&str]| -> (u64, bool, usize) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_barod"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn barod stdio");
+        let mut cin = child.stdin.take().expect("stdin");
+        let mut cout = child.stdout.take().expect("stdout");
+
+        write_frame(
+            &mut cin,
+            &ClientRequest::RequestHistory {
+                protocol_version: PROTOCOL_VERSION,
+                query: HistoryQuery::SessionInfo,
+            },
+        )
+        .expect("write SessionInfo");
+        let reply = read_frame_bounded::<_, ServerMessage>(&mut cout, Duration::from_secs(4), None)
+            .expect("read SessionInfo");
+        drop(cin);
+        drop(cout);
+        let _ = child.wait();
+        let Some(ServerMessage::History(HistoryReply::SessionInfo(info))) = reply else {
+            assert!(
+                matches!(
+                    reply,
+                    Some(ServerMessage::History(HistoryReply::SessionInfo(_)))
+                ),
+                "expected SessionInfo reply, got {reply:?}"
+            );
+            return (0, false, 0);
+        };
+        (info.instance_id, info.persistent_daemon, info.history_len)
+    };
+
+    // 1. Proxying `barod --stdio` to a live persistent daemon preserves instance_id & persistent=true.
+    let live_sock_str = live_sock.to_string_lossy().into_owned();
+    let (id_a, persist_a, len_a) = query_stdio_session(&["--socket", &live_sock_str, "--stdio"]);
+    assert!(
+        persist_a,
+        "proxied daemon must report persistent_daemon=true"
+    );
+    assert_eq!(id_a, server.instance_id());
+    assert!(len_a >= 6);
+
+    thread::sleep(Duration::from_millis(120));
+    let (id_b, persist_b, len_b) = query_stdio_session(&["--socket", &live_sock_str, "--stdio"]);
+    assert!(persist_b);
+    assert_eq!(id_b, id_a, "persistent daemon instance_id must stay stable");
+    assert!(
+        len_b > len_a,
+        "persistent daemon keeps recording between SSH sessions"
+    );
+
+    // 2. Session-only `barod --stdio` (missing socket) reports persistent_daemon=false & new instance_id each time.
+    let missing_sock_str = missing_sock.to_string_lossy().into_owned();
+    let (ephem_a, ephem_persist_a, _) = query_stdio_session(&[
+        "--socket",
+        &missing_sock_str,
+        "--stdio",
+        "--demo",
+        "--history-frames",
+        "4",
+    ]);
+    let (ephem_b, ephem_persist_b, _) = query_stdio_session(&[
+        "--socket",
+        &missing_sock_str,
+        "--stdio",
+        "--demo",
+        "--history-frames",
+        "4",
+    ]);
+    assert!(
+        !ephem_persist_a && !ephem_persist_b,
+        "session-only stdio collector must report persistent_daemon=false"
+    );
+    assert_ne!(
+        ephem_a, ephem_b,
+        "ephemeral session-only stdio collectors must mint distinct instance_ids"
+    );
+
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tcp_ep(addr: SocketAddr) -> Endpoint {
+    Endpoint::Tcp {
+        host: String::from("127.0.0.1"),
+        port: addr.port(),
+    }
+}
+
+#[test]
+fn endpoint_change_reconciles_target_without_gapping_steady_peer() {
+    let (steady_srv, steady_addr, steady_h, _) =
+        spawn_tcp_dense_daemon(41, SimScenario::AgentsMemory, "steady-box", 8, 0, 4)
+            .expect("steady srv");
+    let (old_srv, old_addr, old_h, _) =
+        spawn_tcp_dense_daemon(42, SimScenario::MlDataloader, "gpu-node", 8, 0, 4)
+            .expect("old srv");
+    let (new_srv, new_addr, new_h, _) =
+        spawn_tcp_dense_daemon(43, SimScenario::MlDataloader, "gpu-node", 8, 0, 4)
+            .expect("new srv");
+    let (steady_ep, old_ep, new_ep) = (tcp_ep(steady_addr), tcp_ep(old_addr), tcp_ep(new_addr));
+
+    let mut reg = HostRegistry::default();
+    reg.upsert(HostEntry {
+        label: HostId::new("steady").expect("id"),
+        endpoints: vec![steady_ep.clone()],
+        icon: None,
+    });
+    reg.upsert(HostEntry {
+        label: HostId::new("gpu").expect("id"),
+        endpoints: vec![old_ep],
+        icon: None,
+    });
+
+    let session = LiveSessionConfig::new(None, Vec::new(), false, 100);
+    let initial = session.build_initial_plan(&reg).expect("initial plan");
+    let mut manager = MultiHostManager::start_plan_with_config(
+        &initial,
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(80),
+            ..ManagerConfig::default()
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (manager.peer_session_info(1).is_none() || manager.peer_session_info(2).is_none())
+        && Instant::now() < deadline
+    {
+        let _ = manager.drain_updates();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        manager.peer_session_info(1).map(|i| i.instance_id),
+        Some(steady_srv.instance_id())
+    );
+    assert_eq!(
+        manager.peer_session_info(2).map(|i| i.instance_id),
+        Some(old_srv.instance_id())
+    );
+
+    reg.upsert(HostEntry {
+        label: HostId::new("gpu").expect("id"),
+        endpoints: vec![new_ep.clone()],
+        icon: None,
+    });
+    let plan = manager
+        .reconcile_registry(&session, &reg)
+        .expect("reconcile")
+        .expect("endpoint change triggers plan");
+    assert_eq!(plan.initial_slots.len(), 3);
+    assert_eq!(manager.peer_endpoints(1), std::slice::from_ref(&steady_ep));
+    assert_eq!(manager.peer_endpoints(2), std::slice::from_ref(&new_ep));
+
+    let mut steady_gaps = 0_usize;
+    let mut gpu_switched = false;
+    let d2 = Instant::now() + Duration::from_secs(5);
+    while !gpu_switched && Instant::now() < d2 {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::StaleGap { host_idx: 1, .. } => steady_gaps += 1,
+                PeerUpdate::Backfill {
+                    host_idx: 2,
+                    frames,
+                    ..
+                } if frames
+                    .first()
+                    .is_some_and(|s| s.host.id.as_str() == "gpu-node")
+                    && manager.peer_session_info(2).map(|i| i.instance_id)
+                        == Some(new_srv.instance_id()) =>
+                {
+                    gpu_switched = true;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gpu_switched && steady_gaps == 0);
+    assert_eq!(
+        manager.peer_session_info(1).map(|i| i.instance_id),
+        Some(steady_srv.instance_id())
+    );
+
+    drop(manager);
+    steady_srv.shutdown();
+    old_srv.shutdown();
+    new_srv.shutdown();
+    let _ = steady_h.join();
+    let _ = old_h.join();
+    let _ = new_h.join();
+}
+
+#[test]
+fn host_registry_preserves_stable_host_id_and_route_order_across_multi_route_upserts() {
+    let mut id_reg = HostRegistry::default();
+    let stable_id = HostId::new("gpu-node").expect("id");
+    id_reg.upsert_by_host_id(
+        &stable_id,
+        HostId::new("gpu").expect("id"),
+        vec![
+            Endpoint::Ssh {
+                target: String::from("ops@gpu-node"),
+                port: None,
+                remote_bin: None,
+            },
+            Endpoint::Pair {
+                endpoint_id: "a".repeat(64),
+                relay_url: None,
+                host_id: None,
+                direct_addrs: Vec::new(),
+            },
+        ],
+        None,
+    );
+    id_reg.upsert_by_host_id(
+        &stable_id,
+        HostId::new("gpu-lan").expect("id"),
+        vec![Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: 47_621,
+        }],
+        None,
+    );
+    assert_eq!(id_reg.list().len(), 1);
+    let merged = id_reg.list().first().expect("merged entry");
+    assert_eq!(merged.stable_host_id(), "gpu-node");
+    let transports: Vec<&str> = merged
+        .endpoints
+        .iter()
+        .map(Endpoint::transport_name)
+        .collect();
+    assert_eq!(transports, vec!["tcp", "pair", "ssh"]);
+}

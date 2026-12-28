@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use baro_core::collector::{CollectError, Collector};
@@ -18,9 +19,18 @@ impl Collector for BuildHost {
     }
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut workers = Vec::new();
-    for i in 0..512 {
+    let proc_count = u32::try_from(env_usize("BARO_PROFILE_PROCS", 512))?;
+    let mut workers = Vec::with_capacity(usize::try_from(proc_count).unwrap_or(512));
+    for i in 0..proc_count {
         workers.push(ProcessSample {
             pid: Pid::new(1000 + i).ok_or("invalid worker PID")?,
             ppid: 1,
@@ -39,10 +49,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workers,
     };
     let mut config = DaemonConfig::default();
-    for _ in 0..config.history_capacity.get() {
-        config.preseed.push(host.collect()?);
-    }
-    let server = DaemonServer::spawn(host, config)?;
+    let frame_count = env_usize("BARO_PROFILE_FRAMES", config.history_capacity.get());
+    config.history_capacity = NonZeroUsize::new(frame_count).ok_or("non-zero frame count")?;
+    let server = if std::env::var("BARO_PROFILE_MODE").as_deref() == Ok("preseed") {
+        for _ in 0..frame_count {
+            config.preseed.push(host.collect()?);
+        }
+        DaemonServer::spawn(host, config)?
+    } else {
+        DaemonServer::spawn_seeded(host, config, frame_count)?
+    };
     #[cfg(unix)]
     {
         let path = std::env::args_os()

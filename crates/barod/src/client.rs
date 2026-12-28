@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,22 +19,25 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
+use baro_core::comparison::{BaselinePeriod, partial_processes, peak_pair};
 use baro_core::history::{
-    AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, compact_snapshot_processes,
+    AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, validate_ssh_components};
+use baro_core::lens::evaluate;
 use baro_core::pairing::{
-    ConnectionSupervisorState, RouteKind, StaleGapMarker, SupervisorAction, SupervisorConfig,
-    SupervisorEvent,
+    ConnectionSupervisorState, GapReason, RouteKind, StaleGapMarker, SupervisorAction,
+    SupervisorConfig, SupervisorEvent,
 };
 use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
-    ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    read_frame_bounded, read_frame_until, write_frame,
+    BackfillContinuity, ClientRequest, DaemonSessionMeta, DeltaDecoder, HistoryQuery,
+    HistoryQueryRejection, HistoryReply, HistorySampleSummary, PROTOCOL_VERSION, ProtocolError,
+    ServerMessage, read_frame_bounded, read_frame_until, write_frame,
 };
 use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{HostId, SystemSnapshot};
+use baro_core::types::{HostId, Lens, SystemSnapshot};
 
 use crate::server::{default_socket_path, default_tcp_addr};
 
@@ -252,6 +255,11 @@ pub struct EndpointProbe {
     pub tick_ms: u64,
     pub history_len: usize,
     pub history_capacity: usize,
+    /// Monotonic daemon instance identifier when supported by the responding daemon.
+    pub instance_id: Option<u64>,
+    /// Whether the responding server is a persistent daemon (`Some(true)`) versus an ephemeral
+    /// SSH session-only collector (`Some(false)`), or `None` for legacy daemons.
+    pub persistent_daemon: Option<bool>,
 }
 
 /// Connects to the first reachable endpoint in declared preference order (`unix://` -> `tcp://` -> `pair://` -> `ssh://`).
@@ -799,49 +807,90 @@ fn try_endpoints_rpc<T>(
     Err(CollectError::Io(last_err))
 }
 
-/// Probes an ordered endpoint list for latency, active sampling interval and history capacity.
-///
-/// # Errors
-/// Returns [`CollectError`] on connection, protocol, or server error.
-pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectError> {
-    try_endpoints_rpc(endpoints, |stream, transport| {
-        let t0 = Instant::now();
-        write_frame(stream, &ClientRequest::Ping { nonce: 1 })
-            .map_err(|e| CollectError::Io(e.to_string()))?;
-        let pong: Option<ServerMessage> = read_frame_bounded(stream, RPC_TIMEOUT, None)
-            .map_err(|e| CollectError::Parse(e.to_string()))?;
-        if !matches!(pong, Some(ServerMessage::Pong { nonce: 1, .. })) {
-            return Err(CollectError::Parse(String::from(
-                "unexpected ping response",
-            )));
-        }
-        let rtt_ms = t0.elapsed().as_millis() as u32;
-
-        write_frame(
-            stream,
-            &ClientRequest::RequestBackfill {
-                protocol_version: PROTOCOL_VERSION,
-                since_ts_ms: Some(u64::MAX),
-            },
-        )
-        .map_err(|e| CollectError::Io(e.to_string()))?;
-
-        let details = read_hello_rpc(stream)?;
-        drain_backfill_chunks(stream)?;
-        Ok(EndpointProbe {
-            host_id: details.host_id,
-            transport: transport.to_string(),
-            rtt_ms,
-            tick_ms: details.tick_ms,
-            history_len: details.history_len,
-            history_capacity: details.history_capacity,
-        })
-    })
+/// Lightweight chronological sample listing returned by [`fetch_history_summary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySummaryResult {
+    pub host_id: HostId,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub sample_count: usize,
+    pub samples: Vec<HistorySampleSummary>,
 }
 
-enum LatestRpcAttempt {
-    Snapshot(Box<SystemSnapshot>),
-    Empty,
+/// Two-sample history comparison payload returned by [`fetch_history_peak_pair`] or [`fetch_history_exact_pair`].
+#[derive(Debug, Clone)]
+pub struct HistoryPairResult {
+    pub before: SystemSnapshot,
+    pub after: SystemSnapshot,
+    pub baseline_period: Option<BaselinePeriod>,
+}
+
+/// Time-windowed backfill batch paired with optional daemon session metadata.
+#[derive(Debug, Clone)]
+pub struct WindowedBackfillBatch {
+    pub frames: Vec<SystemSnapshot>,
+    pub history_capacity: usize,
+    pub tick_ms: u64,
+    pub session_meta: Option<DaemonSessionMeta>,
+}
+
+/// Structured error distinguishing transport failures from authoritative daemon query rejections.
+#[derive(Debug, Clone)]
+pub enum HistoryFetchError {
+    Transport(CollectError),
+    Rejected(HistoryQueryRejection),
+    DuplicateOrOutOfOrderTimestamps,
+}
+
+impl std::fmt::Display for HistoryFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => err.fmt(f),
+            Self::Rejected(HistoryQueryRejection::Empty) => {
+                f.write_str("No samples retained by the selected daemon")
+            }
+            Self::Rejected(HistoryQueryRejection::MixedHosts) => {
+                f.write_str("History contains samples from different hosts")
+            }
+            Self::Rejected(HistoryQueryRejection::NoPressureSpike) => {
+                f.write_str("No pressure spike in retained history")
+            }
+            Self::Rejected(HistoryQueryRejection::NoBaselineBeforePeak) => {
+                f.write_str("No clear baseline retained before the peak")
+            }
+            Self::Rejected(HistoryQueryRejection::InvalidRange { .. }) => {
+                f.write_str("--from must be earlier than --to")
+            }
+            Self::Rejected(HistoryQueryRejection::SampleNotFound {
+                host_id,
+                first_ms,
+                last_ms,
+                missing_ms,
+            }) => {
+                let reason = if *missing_ms < *first_ms {
+                    "Requested time precedes retained history"
+                } else if *missing_ms > *last_ms {
+                    "Requested time follows the latest sample"
+                } else {
+                    "No exact reading within this interval"
+                };
+                write!(
+                    f,
+                    "No sample at {missing_ms} ms on {}. {reason}. Retained range {first_ms} to {last_ms} ms. Omit --from and --to to list available samples.",
+                    host_id.as_str(),
+                )
+            }
+            Self::DuplicateOrOutOfOrderTimestamps => {
+                f.write_str("History timestamps are duplicated or out of order")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HistoryFetchError {}
+
+enum PipelinedRpcAttempt<T> {
+    Ok(T),
     FallbackNeeded(CollectError),
     Failed(CollectError),
 }
@@ -855,7 +904,7 @@ fn remaining_deadline(deadline: Instant) -> Result<Duration, CollectError> {
     }
 }
 
-fn is_legacy_unsupported_latest_error(message: &str) -> bool {
+fn is_legacy_unsupported_request_error(message: &str) -> bool {
     let trimmed = message.trim();
     trimmed.eq_ignore_ascii_case("unsupported request")
         || trimmed.eq_ignore_ascii_case("unsupported local request")
@@ -888,93 +937,249 @@ fn read_server_msg_with_deadline(
     read_frame_until::<_, ServerMessage>(&mut reader, deadline, None)
 }
 
-fn try_fetch_latest_on_stream(stream: &mut BarodStream, deadline: Instant) -> LatestRpcAttempt {
-    const LATEST_PROBE_NONCE: u64 = 0x4C41_5445;
-
+/// Pipelines `Ping` + `request` in one round trip so a verified `Pong` distinguishes a live
+/// legacy `barod` (which closes cleanly at frame boundary on unknown variants) from SSH auth
+/// failures, unreachable sockets, or policy/auth rejections.
+fn send_pipelined_probe_and_read_first(
+    stream: &mut BarodStream,
+    nonce: u64,
+    request: &ClientRequest,
+    deadline: Instant,
+) -> PipelinedRpcAttempt<(ServerMessage, u32)> {
     let Ok(rem) = remaining_deadline(deadline) else {
-        return LatestRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
+        return PipelinedRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
     };
     let _ = stream.set_write_timeout(Some(rem));
 
-    // Pipeline Ping + RequestLatest in one round trip so a verified Pong distinguishes a live
-    // legacy barod (which closes cleanly at frame boundary on unknown RequestLatest) from SSH
-    // auth failures, unreachable sockets, or policy/auth rejections before RequestLatest.
-    if let Err(err) = write_frame(
-        stream,
-        &ClientRequest::Ping {
-            nonce: LATEST_PROBE_NONCE,
-        },
-    ) {
-        return LatestRpcAttempt::Failed(CollectError::Io(err.to_string()));
+    let t0 = Instant::now();
+    if let Err(err) = write_frame(stream, &ClientRequest::Ping { nonce }) {
+        return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
     }
-    if let Err(err) = write_frame(
-        stream,
-        &ClientRequest::RequestLatest {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    ) {
-        return LatestRpcAttempt::Failed(CollectError::Io(err.to_string()));
+    if let Err(err) = write_frame(stream, request) {
+        return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
     }
 
     match read_server_msg_with_deadline(stream, deadline) {
         Ok(Some(ServerMessage::Pong {
-            nonce: LATEST_PROBE_NONCE,
-            ..
-        })) => {}
+            nonce: got_nonce, ..
+        })) if got_nonce == nonce => {}
         Ok(Some(ServerMessage::Error { message })) => {
-            return LatestRpcAttempt::Failed(CollectError::Io(message));
+            return PipelinedRpcAttempt::Failed(CollectError::Io(message));
         }
         Ok(Some(_)) => {
-            return LatestRpcAttempt::Failed(CollectError::Parse(String::from(
+            return PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
                 "unexpected ping response",
             )));
         }
         Ok(None) => {
-            return LatestRpcAttempt::Failed(CollectError::Io(String::from(
+            return PipelinedRpcAttempt::Failed(CollectError::Io(String::from(
                 "peer closed before ping acknowledgement",
             )));
         }
-        Err(err) => return LatestRpcAttempt::Failed(CollectError::Io(err.to_string())),
+        Err(err) => return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string())),
     }
+    let rtt_ms = t0.elapsed().as_millis() as u32;
 
-    let first_msg = match read_server_msg_with_deadline(stream, deadline) {
-        Ok(Some(msg)) => msg,
-        Ok(None) => {
-            return LatestRpcAttempt::FallbackNeeded(CollectError::Io(String::from(
-                "legacy daemon closed on RequestLatest",
-            )));
-        }
-        Err(err) => return LatestRpcAttempt::Failed(CollectError::Io(err.to_string())),
-    };
-
-    match first_msg {
-        ServerMessage::Hello {
-            protocol_version, ..
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                return LatestRpcAttempt::Failed(CollectError::Parse(format!(
-                    "protocol version {protocol_version} != {PROTOCOL_VERSION}"
-                )));
-            }
-            match read_backfill_frames_with_deadline(stream, Some(deadline)) {
-                Ok(frames) => frames
-                    .into_iter()
-                    .last()
-                    .map_or(LatestRpcAttempt::Empty, |snap| {
-                        LatestRpcAttempt::Snapshot(Box::new(snap))
-                    }),
-                Err(err) => LatestRpcAttempt::Failed(err),
-            }
-        }
-        ServerMessage::Error { message } => {
-            if is_legacy_unsupported_latest_error(&message) {
-                LatestRpcAttempt::FallbackNeeded(CollectError::Io(message))
+    match read_server_msg_with_deadline(stream, deadline) {
+        Ok(Some(ServerMessage::Error { message })) => {
+            if is_legacy_unsupported_request_error(&message) {
+                PipelinedRpcAttempt::FallbackNeeded(CollectError::Io(message))
             } else {
-                LatestRpcAttempt::Failed(CollectError::Io(message))
+                PipelinedRpcAttempt::Failed(CollectError::Io(message))
             }
         }
-        _ => LatestRpcAttempt::Failed(CollectError::Parse(String::from("expected server hello"))),
+        Ok(Some(msg)) => PipelinedRpcAttempt::Ok((msg, rtt_ms)),
+        Ok(None) => PipelinedRpcAttempt::FallbackNeeded(CollectError::Io(String::from(
+            "legacy daemon closed on extended request",
+        ))),
+        Err(err) => PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string())),
     }
+}
+
+fn run_pipelined_rpc_with_fallback<T>(
+    endpoints: &[Endpoint],
+    timeout: Duration,
+    mut primary_action: impl FnMut(&mut BarodStream, &str, Instant) -> PipelinedRpcAttempt<T>,
+    mut fallback_action: impl FnMut(&mut BarodStream, &str, Option<Instant>) -> Result<T, CollectError>,
+) -> Result<T, CollectError> {
+    if endpoints.is_empty() {
+        return Err(CollectError::Io(String::from("no endpoints configured")));
+    }
+
+    let mut last_err = String::from("no endpoint succeeded");
+    for ep in endpoints {
+        let transport_label = ep.transport_name();
+        if matches!(ep, Endpoint::Pair { .. }) {
+            // Keep pair:// on the single-shot path so helper locks and relay reconciliation
+            // never contend with tight pipelined fallback deadlines.
+            match connect_single(ep, None, None) {
+                Err(err) => last_err = format!("{transport_label}: {err}"),
+                Ok((mut stream, transport)) => {
+                    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+                    match fallback_action(&mut stream, &transport, None) {
+                        Ok(res) => return Ok(res),
+                        Err(err) => last_err = format!("{transport_label}: {err}"),
+                    }
+                }
+            }
+            continue;
+        }
+
+        let deadline = Instant::now() + timeout;
+        if remaining_deadline(deadline).is_err() {
+            last_err = format!("{transport_label}: {}", ProtocolError::TimedOut);
+            continue;
+        }
+        let resolved_tcp = match ep {
+            Endpoint::Tcp { host, port } => {
+                let dns_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+                match resolve_tcp_addrs_with_deadline(host, *port, dns_deadline) {
+                    Ok(addrs) => Some(addrs),
+                    Err(err) => {
+                        last_err = format!("{transport_label}: {err}");
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
+            Err(err) => last_err = format!("{transport_label}: {err}"),
+            Ok((mut stream, transport)) => {
+                match primary_action(&mut stream, &transport, deadline) {
+                    PipelinedRpcAttempt::Ok(val) => return Ok(val),
+                    PipelinedRpcAttempt::Failed(err) => {
+                        last_err = format!("{transport_label}: {err}");
+                    }
+                    PipelinedRpcAttempt::FallbackNeeded(primary_err) => {
+                        drop(stream);
+                        if let Err(err) = remaining_deadline(deadline) {
+                            last_err = format!("{transport_label}: {err}");
+                            continue;
+                        }
+                        match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
+                            Err(err) => {
+                                last_err = format!("{transport_label}: {err} ({primary_err})");
+                            }
+                            Ok((mut fallback_stream, fb_transport)) => {
+                                match fallback_action(
+                                    &mut fallback_stream,
+                                    &fb_transport,
+                                    Some(deadline),
+                                ) {
+                                    Ok(val) => return Ok(val),
+                                    Err(err) => last_err = format!("{transport_label}: {err}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(CollectError::Io(last_err))
+}
+
+fn legacy_probe_on_stream(
+    stream: &mut BarodStream,
+    transport: &str,
+    deadline: Option<Instant>,
+) -> Result<EndpointProbe, CollectError> {
+    if let Some(dl) = deadline {
+        let rem = remaining_deadline(dl)?;
+        let _ = stream.set_write_timeout(Some(rem));
+        let _ = stream.set_read_timeout(Some(rem));
+    }
+    let t0 = Instant::now();
+    write_frame(stream, &ClientRequest::Ping { nonce: 1 })
+        .map_err(|e| CollectError::Io(e.to_string()))?;
+    let pong = match deadline {
+        Some(dl) => read_server_msg_with_deadline(stream, dl)
+            .map_err(|e| CollectError::Parse(e.to_string()))?,
+        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+            .map_err(|e| CollectError::Parse(e.to_string()))?,
+    };
+    if !matches!(pong, Some(ServerMessage::Pong { nonce: 1, .. })) {
+        return Err(CollectError::Parse(String::from(
+            "unexpected ping response",
+        )));
+    }
+    let rtt_ms = t0.elapsed().as_millis() as u32;
+
+    write_frame(
+        stream,
+        &ClientRequest::RequestBackfill {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: Some(u64::MAX),
+        },
+    )
+    .map_err(|e| CollectError::Io(e.to_string()))?;
+
+    let details = read_hello_rpc_with_deadline(stream, deadline)?;
+    drain_backfill_chunks_with_deadline(stream, deadline)?;
+    Ok(EndpointProbe {
+        host_id: details.host_id,
+        transport: transport.to_string(),
+        rtt_ms,
+        tick_ms: details.tick_ms,
+        history_len: details.history_len,
+        history_capacity: details.history_capacity,
+        instance_id: None,
+        persistent_daemon: None,
+    })
+}
+
+/// Probes an ordered endpoint list for latency, active sampling interval, history capacity,
+/// daemon instance identity, and persistent-daemon vs SSH session-only mode.
+///
+/// # Errors
+/// Returns [`CollectError`] on connection, protocol, or server error.
+pub fn probe_endpoints(endpoints: &[Endpoint]) -> Result<EndpointProbe, CollectError> {
+    probe_endpoints_with_timeout(endpoints, RPC_TIMEOUT)
+}
+
+fn probe_endpoints_with_timeout(
+    endpoints: &[Endpoint],
+    timeout: Duration,
+) -> Result<EndpointProbe, CollectError> {
+    const PROBE_NONCE: u64 = 1;
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::SessionInfo,
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        timeout,
+        |stream, transport, deadline| {
+            let (first_msg, rtt_ms) =
+                match send_pipelined_probe_and_read_first(stream, PROBE_NONCE, &req, deadline) {
+                    PipelinedRpcAttempt::Ok(pair) => pair,
+                    PipelinedRpcAttempt::FallbackNeeded(err) => {
+                        return PipelinedRpcAttempt::FallbackNeeded(err);
+                    }
+                    PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+                };
+            match first_msg {
+                ServerMessage::History(HistoryReply::SessionInfo(info)) => {
+                    PipelinedRpcAttempt::Ok(EndpointProbe {
+                        host_id: info.host_id,
+                        transport: transport.to_string(),
+                        rtt_ms,
+                        tick_ms: info.tick_ms,
+                        history_len: info.history_len,
+                        history_capacity: info.history_capacity,
+                        instance_id: Some(info.instance_id),
+                        persistent_daemon: Some(info.persistent_daemon),
+                    })
+                }
+                _ => PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                    "expected session info reply",
+                ))),
+            }
+        },
+        legacy_probe_on_stream,
+    )
 }
 
 /// Fetches the latest full snapshot (`--host ... --once`), using `RequestLatest` when supported
@@ -990,91 +1195,502 @@ fn fetch_latest_snapshot_with_timeout(
     endpoints: &[Endpoint],
     timeout: Duration,
 ) -> Result<SystemSnapshot, CollectError> {
-    if endpoints.is_empty() {
-        return Err(CollectError::Io(String::from("no endpoints configured")));
-    }
-
-    let mut last_err = String::from("no endpoint succeeded");
-    for ep in endpoints {
-        if matches!(ep, Endpoint::Pair { .. }) {
-            // Keep pair:// on the single-shot backfill path so helper locks and relay
-            // reconciliation never contend with tight RequestLatest fallback deadlines.
-            match connect_single(ep, None, None) {
-                Err(err) => last_err = format!("{ep}: {err}"),
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
-                    match fetch_backfill_on_stream_with_deadline(&mut stream, None, None) {
-                        Ok(batch) => {
-                            return batch.frames.into_iter().last().ok_or_else(|| {
+    const LATEST_PROBE_NONCE: u64 = 0x4C41_5445;
+    let req = ClientRequest::RequestLatest {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        timeout,
+        |stream, _, deadline| {
+            let (first_msg, _) = match send_pipelined_probe_and_read_first(
+                stream,
+                LATEST_PROBE_NONCE,
+                &req,
+                deadline,
+            ) {
+                PipelinedRpcAttempt::Ok(pair) => pair,
+                PipelinedRpcAttempt::FallbackNeeded(err) => {
+                    return PipelinedRpcAttempt::FallbackNeeded(err);
+                }
+                PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+            };
+            match first_msg {
+                ServerMessage::Hello {
+                    protocol_version, ..
+                } => {
+                    if protocol_version != PROTOCOL_VERSION {
+                        return PipelinedRpcAttempt::Failed(CollectError::Parse(format!(
+                            "protocol version {protocol_version} != {PROTOCOL_VERSION}"
+                        )));
+                    }
+                    match read_backfill_frames_with_deadline(stream, Some(deadline)) {
+                        Ok((frames, _)) => {
+                            PipelinedRpcAttempt::Ok(frames.into_iter().last().ok_or_else(|| {
                                 CollectError::Parse(String::from("peer buffered zero snapshots"))
-                            });
+                            }))
                         }
-                        Err(err) => last_err = format!("{ep}: {err}"),
+                        Err(err) => PipelinedRpcAttempt::Failed(err),
                     }
                 }
+                _ => PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                    "expected server hello",
+                ))),
             }
-            continue;
-        }
+        },
+        |stream, _, deadline| {
+            let batch = fetch_backfill_on_stream_with_deadline(stream, None, deadline)?;
+            Ok(batch
+                .frames
+                .into_iter()
+                .last()
+                .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots"))))
+        },
+    )?
+}
 
-        let deadline = Instant::now() + timeout;
-        if remaining_deadline(deadline).is_err() {
-            last_err = format!("{ep}: {}", ProtocolError::TimedOut);
-            continue;
+fn build_validated_history(frames: Vec<SystemSnapshot>) -> Result<HistoryStore, HistoryFetchError> {
+    let Some(capacity) = NonZeroUsize::new(frames.len()) else {
+        return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
+    };
+    let mut history = HistoryStore::new(capacity);
+    for sample in frames {
+        if let Some(previous) = history.latest() {
+            if previous.host.id != sample.host.id {
+                return Err(HistoryFetchError::Rejected(
+                    HistoryQueryRejection::MixedHosts,
+                ));
+            }
+            if previous.timestamp_ms >= sample.timestamp_ms {
+                return Err(HistoryFetchError::DuplicateOrOutOfOrderTimestamps);
+            }
         }
-        let resolved_tcp = match ep {
-            Endpoint::Tcp { host, port } => {
-                let dns_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
-                match resolve_tcp_addrs_with_deadline(host, *port, dns_deadline) {
-                    Ok(addrs) => Some(addrs),
-                    Err(err) => {
-                        last_err = format!("{ep}: {err}");
-                        continue;
+        history.push(sample);
+    }
+    Ok(history)
+}
+
+fn summarize_legacy_frames(
+    frames: Vec<SystemSnapshot>,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+) -> Result<HistorySummaryResult, HistoryFetchError> {
+    if let (Some(f), Some(t)) = (from_ms, to_ms)
+        && f > t
+    {
+        return Err(HistoryFetchError::Rejected(
+            HistoryQueryRejection::InvalidRange {
+                from_ms: f,
+                to_ms: t,
+            },
+        ));
+    }
+    let history = build_validated_history(frames)?;
+    let Some(first) = history.oldest() else {
+        return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
+    };
+    let Some(last) = history.latest() else {
+        return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
+    };
+    let samples: Vec<HistorySampleSummary> = history
+        .iter_window(from_ms, to_ms)
+        .map(|s| HistorySampleSummary {
+            timestamp_ms: s.timestamp_ms,
+            health: evaluate(s, Lens::General).health,
+            partial: partial_processes(s),
+        })
+        .collect();
+    let first_ms = samples
+        .first()
+        .map_or(first.timestamp_ms, |s| s.timestamp_ms);
+    let last_ms = samples.last().map_or(last.timestamp_ms, |s| s.timestamp_ms);
+    Ok(HistorySummaryResult {
+        host_id: first.host.id.clone(),
+        first_ms,
+        last_ms,
+        sample_count: samples.len(),
+        samples,
+    })
+}
+
+fn peak_pair_from_legacy_frames(
+    frames: Vec<SystemSnapshot>,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    let history = build_validated_history(frames)?;
+    let Some((before_sel, after_idx)) = peak_pair(&history) else {
+        let rej = if history.find_peak_spike_index().is_some() {
+            HistoryQueryRejection::NoBaselineBeforePeak
+        } else {
+            HistoryQueryRejection::NoPressureSpike
+        };
+        return Err(HistoryFetchError::Rejected(rej));
+    };
+    let (Some(before), Some(after)) = (history.get(before_sel.index), history.get(after_idx))
+    else {
+        return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
+    };
+    Ok(HistoryPairResult {
+        before: before.clone(),
+        after: after.clone(),
+        baseline_period: Some(before_sel.period),
+    })
+}
+
+fn exact_pair_from_legacy_frames(
+    frames: Vec<SystemSnapshot>,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    if from_ms >= to_ms {
+        return Err(HistoryFetchError::Rejected(
+            HistoryQueryRejection::InvalidRange { from_ms, to_ms },
+        ));
+    }
+    let history = build_validated_history(frames)?;
+    let (Some(first), Some(last)) = (history.oldest(), history.latest()) else {
+        return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
+    };
+    let Some(before) = history.exact_index(from_ms).and_then(|i| history.get(i)) else {
+        return Err(HistoryFetchError::Rejected(
+            HistoryQueryRejection::SampleNotFound {
+                host_id: first.host.id.clone(),
+                first_ms: first.timestamp_ms,
+                last_ms: last.timestamp_ms,
+                missing_ms: from_ms,
+            },
+        ));
+    };
+    let Some(after) = history.exact_index(to_ms).and_then(|i| history.get(i)) else {
+        return Err(HistoryFetchError::Rejected(
+            HistoryQueryRejection::SampleNotFound {
+                host_id: first.host.id.clone(),
+                first_ms: first.timestamp_ms,
+                last_ms: last.timestamp_ms,
+                missing_ms: to_ms,
+            },
+        ));
+    };
+    Ok(HistoryPairResult {
+        before: before.clone(),
+        after: after.clone(),
+        baseline_period: None,
+    })
+}
+
+/// Fetches a lightweight chronological sample summary (`baro history [--json]`), using
+/// `RequestHistory(Summary)` and falling back to `RequestBackfill` on legacy daemons under one deadline.
+///
+/// # Errors
+/// Returns [`HistoryFetchError`] on transport errors or authoritative daemon rejections.
+pub fn fetch_history_summary(
+    endpoints: &[Endpoint],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+) -> Result<HistorySummaryResult, HistoryFetchError> {
+    fetch_history_summary_with_timeout(endpoints, from_ms, to_ms, RPC_TIMEOUT)
+}
+
+fn fetch_history_summary_with_timeout(
+    endpoints: &[Endpoint],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    timeout: Duration,
+) -> Result<HistorySummaryResult, HistoryFetchError> {
+    const SUMMARY_NONCE: u64 = 0x4853_554D;
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::Summary { from_ms, to_ms },
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        timeout,
+        |stream, _, deadline| {
+            let (first_msg, _) =
+                match send_pipelined_probe_and_read_first(stream, SUMMARY_NONCE, &req, deadline) {
+                    PipelinedRpcAttempt::Ok(pair) => pair,
+                    PipelinedRpcAttempt::FallbackNeeded(err) => {
+                        return PipelinedRpcAttempt::FallbackNeeded(err);
+                    }
+                    PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+                };
+            let mut next_msg = Some(first_msg);
+            let mut out: Option<HistorySummaryResult> = None;
+            loop {
+                let msg = match next_msg.take() {
+                    Some(m) => m,
+                    None => match read_server_msg_with_deadline(stream, deadline) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => {
+                            return PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                                "closed before history summary finished",
+                            )));
+                        }
+                        Err(err) => {
+                            return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
+                        }
+                    },
+                };
+                match msg {
+                    ServerMessage::History(HistoryReply::SummaryChunk {
+                        host_id,
+                        first_ms,
+                        last_ms,
+                        total_count,
+                        samples,
+                        done,
+                    }) => {
+                        let summary = out.get_or_insert_with(|| HistorySummaryResult {
+                            host_id,
+                            first_ms,
+                            last_ms,
+                            sample_count: total_count,
+                            samples: Vec::with_capacity(total_count.min(65_536)),
+                        });
+                        summary.samples.extend(samples);
+                        if done {
+                            summary.sample_count = summary.samples.len();
+                            return PipelinedRpcAttempt::Ok(Ok(summary.clone()));
+                        }
+                    }
+                    ServerMessage::History(HistoryReply::Rejected(rej)) => {
+                        return PipelinedRpcAttempt::Ok(Err(HistoryFetchError::Rejected(rej)));
+                    }
+                    ServerMessage::Error { message } => {
+                        return PipelinedRpcAttempt::Failed(CollectError::Io(message));
+                    }
+                    _ => {
+                        return PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                            "expected history summary chunk",
+                        )));
                     }
                 }
             }
-            _ => None,
-        };
-        match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
-            Err(err) => last_err = format!("{ep}: {err}"),
-            Ok((mut stream, _)) => match try_fetch_latest_on_stream(&mut stream, deadline) {
-                LatestRpcAttempt::Snapshot(snap) => return Ok(*snap),
-                LatestRpcAttempt::Empty => {
-                    return Err(CollectError::Parse(String::from(
-                        "peer buffered zero snapshots",
-                    )));
-                }
-                LatestRpcAttempt::Failed(err) => last_err = format!("{ep}: {err}"),
-                LatestRpcAttempt::FallbackNeeded(latest_err) => {
-                    drop(stream);
-                    if let Err(err) = remaining_deadline(deadline) {
-                        last_err = format!("{ep}: {err}");
-                        continue;
+        },
+        |stream, _, deadline| {
+            let batch = fetch_backfill_on_stream_with_deadline(stream, None, deadline)?;
+            Ok(summarize_legacy_frames(batch.frames, from_ms, to_ms))
+        },
+    )
+    .map_err(HistoryFetchError::Transport)?
+}
+
+fn fetch_history_pair_with_timeout(
+    endpoints: &[Endpoint],
+    nonce: u64,
+    query: HistoryQuery,
+    timeout: Duration,
+    mut legacy_resolve: impl FnMut(Vec<SystemSnapshot>) -> Result<HistoryPairResult, HistoryFetchError>,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query,
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        timeout,
+        |stream, _, deadline| {
+            let (first_msg, _) =
+                match send_pipelined_probe_and_read_first(stream, nonce, &req, deadline) {
+                    PipelinedRpcAttempt::Ok(pair) => pair,
+                    PipelinedRpcAttempt::FallbackNeeded(err) => {
+                        return PipelinedRpcAttempt::FallbackNeeded(err);
                     }
-                    match connect_latest_endpoint(ep, resolved_tcp.as_deref(), deadline) {
-                        Err(err) => last_err = format!("{ep}: {err} ({latest_err})"),
-                        Ok((mut fallback_stream, _)) => {
-                            match fetch_backfill_on_stream_with_deadline(
-                                &mut fallback_stream,
-                                None,
-                                Some(deadline),
-                            ) {
-                                Ok(batch) => {
-                                    return batch.frames.into_iter().last().ok_or_else(|| {
-                                        CollectError::Parse(String::from(
-                                            "peer buffered zero snapshots",
-                                        ))
-                                    });
-                                }
-                                Err(err) => last_err = format!("{ep}: {err}"),
-                            }
-                        }
-                    }
+                    PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+                };
+            match first_msg {
+                ServerMessage::History(HistoryReply::Pair {
+                    before,
+                    after,
+                    baseline_period,
+                }) => PipelinedRpcAttempt::Ok(Ok(HistoryPairResult {
+                    before: before.into_snapshot(),
+                    after: after.into_snapshot(),
+                    baseline_period: baseline_period.map(BaselinePeriod::from),
+                })),
+                ServerMessage::History(HistoryReply::Rejected(rej)) => {
+                    PipelinedRpcAttempt::Ok(Err(HistoryFetchError::Rejected(rej)))
                 }
-            },
+                _ => PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                    "expected history pair reply",
+                ))),
+            }
+        },
+        |stream, _, deadline| {
+            let batch = fetch_backfill_on_stream_with_deadline(stream, None, deadline)?;
+            Ok(legacy_resolve(batch.frames))
+        },
+    )
+    .map_err(HistoryFetchError::Transport)?
+}
+
+/// Fetches only the peak incident and preceding unconstrained baseline pair (`baro history --peak`),
+/// falling back cleanly to `RequestBackfill` on legacy daemons under one shared deadline.
+///
+/// # Errors
+/// Returns [`HistoryFetchError`] on transport errors or authoritative daemon rejections.
+pub fn fetch_history_peak_pair(
+    endpoints: &[Endpoint],
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    fetch_history_peak_pair_with_timeout(endpoints, RPC_TIMEOUT)
+}
+
+fn fetch_history_peak_pair_with_timeout(
+    endpoints: &[Endpoint],
+    timeout: Duration,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    const PEAK_NONCE: u64 = 0x4850_454B;
+    fetch_history_pair_with_timeout(
+        endpoints,
+        PEAK_NONCE,
+        HistoryQuery::PeakPair,
+        timeout,
+        peak_pair_from_legacy_frames,
+    )
+}
+
+/// Fetches only the exact two snapshots for `from_ms` and `to_ms` (`baro history --from/--to`),
+/// falling back cleanly to `RequestBackfill` on legacy daemons under one shared deadline.
+///
+/// # Errors
+/// Returns [`HistoryFetchError`] on transport errors or authoritative daemon rejections.
+pub fn fetch_history_exact_pair(
+    endpoints: &[Endpoint],
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    fetch_history_exact_pair_with_timeout(endpoints, from_ms, to_ms, RPC_TIMEOUT)
+}
+
+fn fetch_history_exact_pair_with_timeout(
+    endpoints: &[Endpoint],
+    from_ms: u64,
+    to_ms: u64,
+    timeout: Duration,
+) -> Result<HistoryPairResult, HistoryFetchError> {
+    const EXACT_NONCE: u64 = 0x4845_5854;
+    fetch_history_pair_with_timeout(
+        endpoints,
+        EXACT_NONCE,
+        HistoryQuery::ExactPair { from_ms, to_ms },
+        timeout,
+        |frames| exact_pair_from_legacy_frames(frames, from_ms, to_ms),
+    )
+}
+
+fn filter_legacy_window_batch(
+    mut batch: BackfillBatch,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+) -> WindowedBackfillBatch {
+    batch.frames.retain(|snap| {
+        from_ms.is_none_or(|f| snap.timestamp_ms >= f)
+            && to_ms.is_none_or(|t| snap.timestamp_ms <= t)
+    });
+    if let Some(limit) = max_frames {
+        if limit == 0 {
+            batch.frames.clear();
+        } else if batch.frames.len() > limit {
+            let drop_count = batch.frames.len() - limit;
+            let _ = batch.frames.drain(..drop_count);
         }
     }
-    Err(CollectError::Io(last_err))
+    WindowedBackfillBatch {
+        frames: batch.frames,
+        history_capacity: batch.history_capacity,
+        tick_ms: batch.tick_ms,
+        session_meta: None,
+    }
+}
+
+/// Fetches a time-windowed, optionally capped backfill slice (`[from_ms, to_ms]` inclusive) using
+/// `RequestHistory(Window)` with strict single-deadline legacy `RequestBackfill` fallback.
+///
+/// # Errors
+/// Returns [`CollectError`] on transport, protocol, or range validation failures.
+pub fn fetch_backfill_window(
+    endpoints: &[Endpoint],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+) -> Result<WindowedBackfillBatch, CollectError> {
+    fetch_backfill_window_with_timeout(endpoints, from_ms, to_ms, max_frames, RPC_TIMEOUT)
+}
+
+fn fetch_backfill_window_with_timeout(
+    endpoints: &[Endpoint],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+    timeout: Duration,
+) -> Result<WindowedBackfillBatch, CollectError> {
+    const WINDOW_NONCE: u64 = 0x4857_494E;
+    if let (Some(f), Some(t)) = (from_ms, to_ms)
+        && f > t
+    {
+        return Err(CollectError::Parse(format!(
+            "invalid history window: from_ms ({f}) > to_ms ({t})"
+        )));
+    }
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        timeout,
+        |stream, _, deadline| {
+            let (first_msg, _) =
+                match send_pipelined_probe_and_read_first(stream, WINDOW_NONCE, &req, deadline) {
+                    PipelinedRpcAttempt::Ok(pair) => pair,
+                    PipelinedRpcAttempt::FallbackNeeded(err) => {
+                        return PipelinedRpcAttempt::FallbackNeeded(err);
+                    }
+                    PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+                };
+            match first_msg {
+                ServerMessage::Hello {
+                    protocol_version,
+                    history_capacity,
+                    tick_ms,
+                    ..
+                } => {
+                    if protocol_version != PROTOCOL_VERSION {
+                        return PipelinedRpcAttempt::Failed(CollectError::Parse(format!(
+                            "protocol version {protocol_version} != {PROTOCOL_VERSION}"
+                        )));
+                    }
+                    match read_backfill_frames_with_deadline(stream, Some(deadline)) {
+                        Ok((frames, session_meta)) => {
+                            PipelinedRpcAttempt::Ok(WindowedBackfillBatch {
+                                frames,
+                                history_capacity,
+                                tick_ms,
+                                session_meta,
+                            })
+                        }
+                        Err(err) => PipelinedRpcAttempt::Failed(err),
+                    }
+                }
+                ServerMessage::History(HistoryReply::Rejected(rej)) => PipelinedRpcAttempt::Failed(
+                    CollectError::Parse(format!("history window rejected: {rej:?}")),
+                ),
+                _ => PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                    "expected server hello",
+                ))),
+            }
+        },
+        |stream, _, deadline| {
+            let batch = fetch_backfill_on_stream_with_deadline(stream, None, deadline)?;
+            Ok(filter_legacy_window_batch(
+                batch, from_ms, to_ms, max_frames,
+            ))
+        },
+    )
 }
 
 /// Retained backfill snapshots paired with the daemon's advertised capacity and cadence.
@@ -1129,7 +1745,7 @@ fn fetch_backfill_on_stream_with_deadline(
     .map_err(|e| CollectError::Io(e.to_string()))?;
 
     let hello = read_hello_rpc_with_deadline(stream, deadline)?;
-    let frames = read_backfill_frames_with_deadline(stream, deadline)?;
+    let (frames, _) = read_backfill_frames_with_deadline(stream, deadline)?;
     Ok(BackfillBatch {
         frames,
         history_capacity: hello.history_capacity,
@@ -1140,9 +1756,10 @@ fn fetch_backfill_on_stream_with_deadline(
 fn read_backfill_frames_with_deadline(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
-) -> Result<Vec<SystemSnapshot>, CollectError> {
+) -> Result<(Vec<SystemSnapshot>, Option<DaemonSessionMeta>), CollectError> {
     let mut decoder = DeltaDecoder::new();
     let mut out = Vec::new();
+    let mut session_meta = None;
     loop {
         let msg_opt = match deadline {
             Some(dl) => {
@@ -1163,6 +1780,9 @@ fn read_backfill_frames_with_deadline(
             )));
         };
         match msg {
+            ServerMessage::SessionMeta(meta) => {
+                session_meta = Some(meta);
+            }
             ServerMessage::Backfill { frames, done } => {
                 for frame in frames {
                     let snap = decoder
@@ -1180,7 +1800,7 @@ fn read_backfill_frames_with_deadline(
             }
         }
     }
-    Ok(out)
+    Ok((out, session_meta))
 }
 
 struct HelloDetails {
@@ -1188,10 +1808,6 @@ struct HelloDetails {
     tick_ms: u64,
     history_len: usize,
     history_capacity: usize,
-}
-
-fn read_hello_rpc(stream: &mut BarodStream) -> Result<HelloDetails, CollectError> {
-    read_hello_rpc_with_deadline(stream, None)
 }
 
 fn read_hello_rpc_with_deadline(
@@ -1241,13 +1857,20 @@ fn read_hello_rpc_with_deadline(
     }
 }
 
-fn drain_backfill_chunks(stream: &mut BarodStream) -> Result<(), CollectError> {
-    while let Some(msg) = read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
-        .map_err(|e| CollectError::Parse(e.to_string()))?
-    {
+fn drain_backfill_chunks_with_deadline(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+) -> Result<(), CollectError> {
+    loop {
+        let msg = match deadline {
+            Some(dl) => read_server_msg_with_deadline(stream, dl)
+                .map_err(|e| CollectError::Parse(e.to_string()))?,
+            None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+                .map_err(|e| CollectError::Parse(e.to_string()))?,
+        };
         match msg {
-            ServerMessage::Backfill { done: false, .. } => {}
-            ServerMessage::Error { message } => return Err(CollectError::Io(message)),
+            Some(ServerMessage::Backfill { done: false, .. } | ServerMessage::SessionMeta(_)) => {}
+            Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
             _ => break,
         }
     }
@@ -2258,10 +2881,18 @@ impl WorkerTx {
 
 const WORKER_RECOVERY_UPTIME: Duration = Duration::from_secs(30);
 
+/// Observed daemon session identity and persistence mode reported by a live peer worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerSessionInfo {
+    pub instance_id: u64,
+    pub persistent_daemon: bool,
+}
+
 struct WorkerRuntime {
     tx: WorkerTx,
     stop: Arc<AtomicBool>,
     recovered: Arc<AtomicBool>,
+    session_info: Arc<Mutex<Option<PeerSessionInfo>>>,
     signals: Arc<SupervisorSignals>,
     children: ChildRegistry,
     config: ManagerConfig,
@@ -2274,6 +2905,7 @@ struct WorkerEntry {
     origin: PeerOrigin,
     stop: Arc<AtomicBool>,
     recovered: Arc<AtomicBool>,
+    session_info: Arc<Mutex<Option<PeerSessionInfo>>>,
     children: ChildRegistry,
     handle: Option<JoinHandle<()>>,
     spawned_at: Instant,
@@ -2497,6 +3129,7 @@ impl MultiHostManager {
         self.next_slot_id = self.next_slot_id.saturating_add(1);
         let stop = Arc::new(AtomicBool::new(false));
         let recovered = Arc::new(AtomicBool::new(false));
+        let session_info = Arc::new(Mutex::new(None));
         let children: ChildRegistry = Arc::default();
         let failure_tx = WorkerTx {
             slot_id,
@@ -2509,6 +3142,7 @@ impl MultiHostManager {
             },
             stop: Arc::clone(&stop),
             recovered: Arc::clone(&recovered),
+            session_info: Arc::clone(&session_info),
             signals: Arc::clone(&self.signals),
             children: Arc::clone(&children),
             config: self.config,
@@ -2537,6 +3171,7 @@ impl MultiHostManager {
             origin,
             stop,
             recovered,
+            session_info,
             children,
             handle,
             spawned_at,
@@ -2726,6 +3361,16 @@ impl MultiHostManager {
     #[must_use]
     pub fn peer_endpoints(&self, host_idx: usize) -> &[Endpoint] {
         self.peer_endpoints.get(host_idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// Latest daemon instance identity and persistence mode reported by the peer at `host_idx`.
+    #[must_use]
+    pub fn peer_session_info(&self, host_idx: usize) -> Option<PeerSessionInfo> {
+        let entry = self.workers.get(host_idx)?;
+        *match entry.session_info.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     /// Notifies all peer supervisors that the local host is entering sleep/suspend (`#24`),
@@ -3004,6 +3649,7 @@ fn collect_until_retry(
 enum StreamOutcome {
     ChannelClosed,
     Suspended,
+    LegacySubscribeFallback,
     Upgraded {
         endpoint_idx: usize,
         stream: BarodStream,
@@ -3019,6 +3665,7 @@ struct StreamCtx<'a> {
     shutdown_arc: &'a Arc<AtomicBool>,
     shutdown: &'a AtomicBool,
     recovered: &'a AtomicBool,
+    session_info: &'a Mutex<Option<PeerSessionInfo>>,
     signals: &'a SupervisorSignals,
     children: &'a ChildRegistry,
     endpoints: &'a [Endpoint],
@@ -3265,8 +3912,12 @@ fn emit_supervisor_gaps(host_idx: usize, tx: &WorkerTx, actions: Vec<SupervisorA
 struct WorkerLoopState {
     origin: Instant,
     clock_watch: WallClockWatch,
+    supervisor_config: SupervisorConfig,
     supervisor: ConnectionSupervisorState,
     last_seen_ts: Option<u64>,
+    last_instance_id: Option<u64>,
+    pending_explicit_gap_from: Option<u64>,
+    legacy_subscribe_endpoints: HashSet<usize>,
     backoff_ms: u64,
     ever_connected: bool,
     collector: Option<NativeCollector>,
@@ -3278,19 +3929,24 @@ struct WorkerLoopState {
 impl WorkerLoopState {
     fn new(endpoints: &[Endpoint], signals: &SupervisorSignals, config: ManagerConfig) -> Self {
         let candidate_routes = endpoints.iter().map(RouteKind::from_endpoint).collect();
-        let mut supervisor = ConnectionSupervisorState::new(SupervisorConfig {
+        let supervisor_config = SupervisorConfig {
             always_on: config.always_on,
             candidate_routes,
             upgrade_probe_interval_ms: config.upgrade_probe_interval.as_millis() as u64,
             stale_threshold_ms: 5_000,
             gap_threshold_ms: config.gap_threshold_ms,
-        });
+        };
+        let mut supervisor = ConnectionSupervisorState::new(supervisor_config.clone());
         let _ = supervisor.step(SupervisorEvent::ConsumerAttached);
         Self {
             origin: Instant::now(),
             clock_watch: WallClockWatch::now(),
+            supervisor_config,
             supervisor,
             last_seen_ts: None,
+            last_instance_id: None,
+            pending_explicit_gap_from: None,
+            legacy_subscribe_endpoints: HashSet::new(),
             backoff_ms: 500,
             ever_connected: false,
             collector: None,
@@ -3360,17 +4016,22 @@ impl WorkerLoopState {
         if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
             return AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()));
         }
+        let use_legacy_subscribe = self.legacy_subscribe_endpoints.contains(&idx);
         match stream_endpoint(
             ctx,
             idx,
             route,
+            use_legacy_subscribe,
             &mut stream,
             transport,
             t0,
             self.origin,
             &mut self.clock_watch,
+            &self.supervisor_config,
             &mut self.supervisor,
             &mut self.last_seen_ts,
+            &mut self.last_instance_id,
+            &mut self.pending_explicit_gap_from,
             &mut self.backoff_ms,
             &mut self.collector,
             &mut self.observed_epoch,
@@ -3379,6 +4040,10 @@ impl WorkerLoopState {
             StreamOutcome::Suspended => {
                 self.last_working_idx = Some(idx);
                 AttemptControl::RestartCycle
+            }
+            StreamOutcome::LegacySubscribeFallback => {
+                let _ = self.legacy_subscribe_endpoints.insert(idx);
+                AttemptControl::RetryLegacySameEndpoint
             }
             StreamOutcome::Upgraded {
                 endpoint_idx,
@@ -3408,6 +4073,7 @@ impl WorkerLoopState {
 enum AttemptControl {
     ExitWorker,
     RestartCycle,
+    RetryLegacySameEndpoint,
     TryNext(String),
     Backoff(String),
 }
@@ -3434,6 +4100,7 @@ fn run_remote_worker(
         shutdown_arc: shutdown,
         shutdown: shutdown.as_ref(),
         recovered: rt.recovered.as_ref(),
+        session_info: rt.session_info.as_ref(),
         signals,
         children: &rt.children,
         endpoints,
@@ -3507,6 +4174,9 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
                 Instant::now(),
             ) {
                 AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
+                AttemptControl::RetryLegacySameEndpoint => {
+                    try_indices.insert(0, promoted_idx);
+                }
                 AttemptControl::TryNext(err) => last_err = err,
                 AttemptControl::Backoff(err) => return Some(err),
             }
@@ -3517,32 +4187,38 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
         let Some(ep) = ctx.endpoints.get(idx) else {
             continue;
         };
-        if ctx.shutdown.load(Ordering::Acquire) || ctx.signals.is_suspended() {
-            return None;
-        }
-        let t0 = Instant::now();
-        let route = RouteKind::from_endpoint(ep);
-        let connection = match ep {
-            Endpoint::Tcp { host, port } if state.collector.is_some() => {
-                connect_tcp_with_deadline(host, *port, Instant::now() + STREAM_READ_TIMEOUT)
+        loop {
+            if ctx.shutdown.load(Ordering::Acquire) || ctx.signals.is_suspended() {
+                return None;
             }
-            _ => connect_single(ep, Some(ctx.children), Some(ctx.shutdown)),
-        };
-        let (stream, transport) = match connection {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = state.supervisor.step(SupervisorEvent::ProbeResult {
-                    route,
-                    reachable: false,
-                });
-                last_err = format!("{}: {err}", ep.transport_name());
-                continue;
+            let t0 = Instant::now();
+            let route = RouteKind::from_endpoint(ep);
+            let connection = match ep {
+                Endpoint::Tcp { host, port } if state.collector.is_some() => {
+                    connect_tcp_with_deadline(host, *port, Instant::now() + STREAM_READ_TIMEOUT)
+                }
+                _ => connect_single(ep, Some(ctx.children), Some(ctx.shutdown)),
+            };
+            let (stream, transport) = match connection {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = state.supervisor.step(SupervisorEvent::ProbeResult {
+                        route,
+                        reachable: false,
+                    });
+                    last_err = format!("{}: {err}", ep.transport_name());
+                    break;
+                }
+            };
+            match state.run_stream_attempt(ctx, idx, ep, stream, &transport, t0) {
+                AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
+                AttemptControl::RetryLegacySameEndpoint => {}
+                AttemptControl::TryNext(err) => {
+                    last_err = err;
+                    break;
+                }
+                AttemptControl::Backoff(err) => return Some(err),
             }
-        };
-        match state.run_stream_attempt(ctx, idx, ep, stream, &transport, t0) {
-            AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
-            AttemptControl::TryNext(err) => last_err = err,
-            AttemptControl::Backoff(err) => return Some(err),
         }
     }
     Some(last_err)
@@ -3578,30 +4254,58 @@ fn wait_worker_backoff(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState, last_er
     true
 }
 
-// REASON(2026-12-23): Streaming handshake coordinates supervisor transitions, backfill, and live handover explicitly.
+enum HelloHandshakeError {
+    LegacyClosedOrUnsupported,
+    Failed(CollectError),
+}
+
+fn reset_supervisor_connected(
+    supervisor: &mut ConnectionSupervisorState,
+    supervisor_config: &SupervisorConfig,
+    route: RouteKind,
+    tick_ms: u64,
+    now_ms: u64,
+) {
+    *supervisor = ConnectionSupervisorState::new(supervisor_config.clone());
+    supervisor.set_sample_interval_ms(tick_ms);
+    let _ = supervisor.step(SupervisorEvent::ConsumerAttached);
+    let _ = supervisor.step(SupervisorEvent::Connected { route, now_ms });
+}
+
+// REASON(2026-12-23): Streaming handshake coordinates supervisor transitions, session continuity, backfill, and live handover explicitly.
 #[allow(clippy::too_many_arguments)]
 fn stream_endpoint(
     ctx: &StreamCtx<'_>,
     endpoint_idx: usize,
     route: RouteKind,
+    use_legacy_subscribe: bool,
     stream: &mut BarodStream,
     transport: &str,
     connect_started: Instant,
     origin: Instant,
     clock_watch: &mut WallClockWatch,
+    supervisor_config: &SupervisorConfig,
     supervisor: &mut ConnectionSupervisorState,
     last_seen_ts: &mut Option<u64>,
+    last_instance_id: &mut Option<u64>,
+    pending_explicit_gap_from: &mut Option<u64>,
     backoff_ms: &mut u64,
     collector: &mut Option<NativeCollector>,
     observed_epoch: &mut u64,
 ) -> StreamOutcome {
-    if let Err(err) = write_frame(
-        stream,
-        &ClientRequest::Subscribe {
+    let sub_req = if use_legacy_subscribe {
+        ClientRequest::Subscribe {
             protocol_version: PROTOCOL_VERSION,
             since_ts_ms: *last_seen_ts,
-        },
-    ) {
+        }
+    } else {
+        ClientRequest::SubscribeSession {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: *last_seen_ts,
+            expected_instance_id: *last_instance_id,
+        }
+    };
+    if let Err(err) = write_frame(stream, &sub_req) {
         return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
     }
 
@@ -3616,7 +4320,15 @@ fn stream_endpoint(
         ctx.handshake_timeout,
     ) {
         Ok(info) => info,
-        Err(err) => return StreamOutcome::HandshakeFailed(err),
+        Err(HelloHandshakeError::LegacyClosedOrUnsupported) if !use_legacy_subscribe => {
+            return StreamOutcome::LegacySubscribeFallback;
+        }
+        Err(HelloHandshakeError::LegacyClosedOrUnsupported) => {
+            return StreamOutcome::HandshakeFailed(CollectError::Io(String::from(
+                "peer closed during hello",
+            )));
+        }
+        Err(HelloHandshakeError::Failed(err)) => return StreamOutcome::HandshakeFailed(err),
     };
 
     supervisor.set_sample_interval_ms(tick_ms);
@@ -3636,7 +4348,7 @@ fn stream_endpoint(
     };
 
     let mut decoder = DeltaDecoder::new();
-    let (batch, batch_last_ts) = match read_backfill_batch(
+    let read_res = match read_backfill_batch(
         stream,
         ctx.shutdown,
         retry_deadline,
@@ -3650,18 +4362,24 @@ fn stream_endpoint(
     let Ok(pending_provenance) = emit_backfill_and_provenance(
         ctx,
         origin,
+        route,
+        supervisor_config,
         supervisor,
-        batch,
+        read_res.batch,
         &status,
         collector.is_some(),
         history_capacity,
         tick_ms,
+        *last_seen_ts,
+        last_instance_id,
+        pending_explicit_gap_from,
+        read_res.session_meta.as_ref(),
     ) else {
         return StreamOutcome::ChannelClosed;
     };
     ctx.recovered.store(true, Ordering::Release);
     *backoff_ms = 500;
-    *last_seen_ts = batch_last_ts;
+    *last_seen_ts = read_res.last_ts;
 
     stream_live_ticks(
         ctx,
@@ -3672,8 +4390,10 @@ fn stream_endpoint(
         &mut decoder,
         origin,
         clock_watch,
+        supervisor_config,
         supervisor,
         last_seen_ts,
+        pending_explicit_gap_from,
         tick_ms,
         collector,
         pending_provenance,
@@ -3681,19 +4401,19 @@ fn stream_endpoint(
     )
 }
 
-// REASON(2026-12-23): Backfill handover passes stream context, supervisor state, and provenance metadata explicitly.
-#[allow(clippy::too_many_arguments)]
-fn emit_backfill_and_provenance(
+struct BackfillReadResult {
+    batch: Vec<SystemSnapshot>,
+    last_ts: Option<u64>,
+    session_meta: Option<DaemonSessionMeta>,
+}
+
+fn feed_backfill_samples(
     ctx: &StreamCtx<'_>,
     origin: Instant,
     supervisor: &mut ConnectionSupervisorState,
-    batch: Vec<SystemSnapshot>,
-    status: &PeerStatus,
-    has_local_collector: bool,
-    history_capacity: usize,
-    tick_ms: u64,
-) -> Result<Option<(usize, u64)>, ()> {
-    for snap in &batch {
+    samples: &[SystemSnapshot],
+) -> Result<(), ()> {
+    for snap in samples {
         let actions = supervisor.step(SupervisorEvent::SampleReceived {
             sample_ts_ms: snap.timestamp_ms,
             now_ms: supervisor_now_ms(origin),
@@ -3702,6 +4422,160 @@ fn emit_backfill_and_provenance(
         if !emit_supervisor_gaps(ctx.host_idx, ctx.tx, actions) {
             return Err(());
         }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct DiscontinuitySample {
+    route: RouteKind,
+    tick_ms: u64,
+    from_ts_ms: u64,
+    sample_ts_ms: u64,
+    from_backfill: bool,
+}
+
+fn emit_explicit_discontinuity_sample(
+    ctx: &StreamCtx<'_>,
+    origin: Instant,
+    supervisor_config: &SupervisorConfig,
+    supervisor: &mut ConnectionSupervisorState,
+    sample: DiscontinuitySample,
+) -> bool {
+    let now_ms = supervisor_now_ms(origin);
+    if sample.sample_ts_ms <= sample.from_ts_ms {
+        reset_supervisor_connected(
+            supervisor,
+            supervisor_config,
+            sample.route,
+            sample.tick_ms,
+            now_ms,
+        );
+        let _ = supervisor.step(SupervisorEvent::SampleReceived {
+            sample_ts_ms: sample.sample_ts_ms,
+            now_ms,
+            from_backfill: sample.from_backfill,
+        });
+        return ctx
+            .tx
+            .send(PeerUpdate::StaleGap {
+                host_idx: ctx.host_idx,
+                gap: StaleGapMarker {
+                    from_ts_ms: sample.from_ts_ms,
+                    to_ts_ms: sample.sample_ts_ms,
+                    reason: GapReason::BackfillExpired,
+                },
+            })
+            .is_ok();
+    }
+    let actions = supervisor.step(SupervisorEvent::SampleReceived {
+        sample_ts_ms: sample.sample_ts_ms,
+        now_ms,
+        from_backfill: sample.from_backfill,
+    });
+    let mut emitted_gap = false;
+    for action in actions {
+        if let SupervisorAction::RecordGap(mut gap) = action {
+            // Preserve `SystemSuspendWake` when a host suspend/wake caused the unbridged jump;
+            // otherwise upgrade generic disconnect gaps to `BackfillExpired` for ring overflow or restart.
+            if gap.reason != GapReason::SystemSuspendWake {
+                gap.reason = GapReason::BackfillExpired;
+            }
+            if ctx
+                .tx
+                .send(PeerUpdate::StaleGap {
+                    host_idx: ctx.host_idx,
+                    gap,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            emitted_gap = true;
+        }
+    }
+    if !emitted_gap {
+        return ctx
+            .tx
+            .send(PeerUpdate::StaleGap {
+                host_idx: ctx.host_idx,
+                gap: StaleGapMarker {
+                    from_ts_ms: sample.from_ts_ms,
+                    to_ts_ms: sample.sample_ts_ms,
+                    reason: GapReason::BackfillExpired,
+                },
+            })
+            .is_ok();
+    }
+    true
+}
+
+// REASON(2026-12-23): Backfill handover passes stream context, session continuity, supervisor state, and provenance metadata explicitly.
+#[allow(clippy::too_many_arguments)]
+fn emit_backfill_and_provenance(
+    ctx: &StreamCtx<'_>,
+    origin: Instant,
+    route: RouteKind,
+    supervisor_config: &SupervisorConfig,
+    supervisor: &mut ConnectionSupervisorState,
+    batch: Vec<SystemSnapshot>,
+    status: &PeerStatus,
+    has_local_collector: bool,
+    history_capacity: usize,
+    tick_ms: u64,
+    prev_last_seen_ts: Option<u64>,
+    last_instance_id: &mut Option<u64>,
+    pending_explicit_gap_from: &mut Option<u64>,
+    session_meta: Option<&DaemonSessionMeta>,
+) -> Result<Option<(usize, u64)>, ()> {
+    let prev_ts = prev_last_seen_ts.filter(|&ts| ts != u64::MAX);
+    let mut explicit_discontinuity = false;
+
+    if let Some(meta) = session_meta {
+        let mut slot = match ctx.session_info.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *slot = Some(PeerSessionInfo {
+            instance_id: meta.instance_id,
+            persistent_daemon: meta.persistent_daemon,
+        });
+        drop(slot);
+
+        let instance_changed = last_instance_id.is_some_and(|prev| prev != meta.instance_id);
+        *last_instance_id = Some(meta.instance_id);
+        explicit_discontinuity =
+            instance_changed || !matches!(meta.backfill_continuity, BackfillContinuity::Contiguous);
+    }
+
+    if let Some(from_ts_ms) = prev_ts
+        && let Some(first) = batch.first()
+        && (explicit_discontinuity || first.timestamp_ms <= from_ts_ms)
+    {
+        *pending_explicit_gap_from = None;
+        if !emit_explicit_discontinuity_sample(
+            ctx,
+            origin,
+            supervisor_config,
+            supervisor,
+            DiscontinuitySample {
+                route,
+                tick_ms,
+                from_ts_ms,
+                sample_ts_ms: first.timestamp_ms,
+                from_backfill: true,
+            },
+        ) {
+            return Err(());
+        }
+        if let Some(rest) = batch.get(1..) {
+            feed_backfill_samples(ctx, origin, supervisor, rest)?;
+        }
+    } else {
+        if batch.is_empty() && explicit_discontinuity {
+            *pending_explicit_gap_from = prev_ts;
+        }
+        feed_backfill_samples(ctx, origin, supervisor, &batch)?;
     }
 
     let pending_provenance = if has_local_collector && batch.is_empty() {
@@ -3735,9 +4609,10 @@ fn read_backfill_batch(
     retry_deadline: Option<Instant>,
     decoder: &mut DeltaDecoder,
     initial_last_ts: Option<u64>,
-) -> Result<(Vec<SystemSnapshot>, Option<u64>), CollectError> {
+) -> Result<BackfillReadResult, CollectError> {
     let mut batch = Vec::new();
     let mut batch_last_ts = initial_last_ts;
+    let mut session_meta = None;
     loop {
         let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
         match read_msg_with_deadline(stream, shutdown, bf_deadline)? {
@@ -3745,6 +4620,9 @@ fn read_backfill_batch(
                 return Err(CollectError::Io(String::from(
                     "peer disconnected during backfill",
                 )));
+            }
+            Some(ServerMessage::SessionMeta(meta)) => {
+                session_meta = Some(meta);
             }
             Some(ServerMessage::Backfill { frames, done }) => {
                 for frame in frames {
@@ -3754,7 +4632,7 @@ fn read_backfill_batch(
                     batch_last_ts = Some(snap.timestamp_ms);
                     batch.push(snap);
                     // Compact frames aging past the recent scrub window immediately so
-                    // 900-frame backfill never spikes client heap across 500+ process hosts.
+                    // 900-frame backfill from legacy daemons never spikes client heap.
                     if let Some(age_idx) = batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
                         && let Some(aged) = batch.get_mut(age_idx)
                     {
@@ -3762,7 +4640,11 @@ fn read_backfill_batch(
                     }
                 }
                 if done {
-                    return Ok((batch, batch_last_ts));
+                    return Ok(BackfillReadResult {
+                        batch,
+                        last_ts: batch_last_ts,
+                        session_meta,
+                    });
                 }
             }
             Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
@@ -3792,8 +4674,10 @@ fn stream_live_ticks(
     decoder: &mut DeltaDecoder,
     origin: Instant,
     clock_watch: &mut WallClockWatch,
+    supervisor_config: &SupervisorConfig,
     supervisor: &mut ConnectionSupervisorState,
     last_seen_ts: &mut Option<u64>,
+    pending_explicit_gap_from: &mut Option<u64>,
     tick_ms: u64,
     collector: &mut Option<NativeCollector>,
     mut pending_provenance: Option<(usize, u64)>,
@@ -3875,7 +4759,11 @@ fn stream_live_ticks(
                 if !emit_live_tick_snap(
                     ctx,
                     origin,
+                    active_route,
+                    supervisor_config,
                     supervisor,
+                    pending_explicit_gap_from,
+                    tick_ms,
                     &mut pending_provenance,
                     status,
                     snap,
@@ -3890,27 +4778,53 @@ fn stream_live_ticks(
             | ServerMessage::Hello { .. }
             | ServerMessage::Backfill { .. }
             | ServerMessage::ShutdownAck { .. }
-            | ServerMessage::RemoteConfig(_) => {}
+            | ServerMessage::RemoteConfig(_)
+            | ServerMessage::History(_)
+            | ServerMessage::SessionMeta(_) => {}
         }
     }
     StreamOutcome::ChannelClosed
 }
 
+// REASON(2026-12-28): Live tick emission threads explicit discontinuity gap tracking alongside provenance handover.
+#[allow(clippy::too_many_arguments)]
 fn emit_live_tick_snap(
     ctx: &StreamCtx<'_>,
     origin: Instant,
+    route: RouteKind,
+    supervisor_config: &SupervisorConfig,
     supervisor: &mut ConnectionSupervisorState,
+    pending_explicit_gap_from: &mut Option<u64>,
+    tick_ms: u64,
     pending_provenance: &mut Option<(usize, u64)>,
     status: &PeerStatus,
     snap: SystemSnapshot,
 ) -> bool {
-    let actions = supervisor.step(SupervisorEvent::SampleReceived {
-        sample_ts_ms: snap.timestamp_ms,
-        now_ms: supervisor_now_ms(origin),
-        from_backfill: false,
-    });
-    if !emit_supervisor_gaps(ctx.host_idx, ctx.tx, actions) {
-        return false;
+    if let Some(from_ts_ms) = pending_explicit_gap_from.take() {
+        if !emit_explicit_discontinuity_sample(
+            ctx,
+            origin,
+            supervisor_config,
+            supervisor,
+            DiscontinuitySample {
+                route,
+                tick_ms,
+                from_ts_ms,
+                sample_ts_ms: snap.timestamp_ms,
+                from_backfill: false,
+            },
+        ) {
+            return false;
+        }
+    } else {
+        let actions = supervisor.step(SupervisorEvent::SampleReceived {
+            sample_ts_ms: snap.timestamp_ms,
+            now_ms: supervisor_now_ms(origin),
+            from_backfill: false,
+        });
+        if !emit_supervisor_gaps(ctx.host_idx, ctx.tx, actions) {
+            return false;
+        }
     }
     if let Some((history_capacity, daemon_tick_ms)) = pending_provenance.take()
         && ctx
@@ -4029,10 +4943,12 @@ fn read_hello_with_timeout(
     shutdown: &AtomicBool,
     retry_deadline: Option<Instant>,
     handshake_timeout: Duration,
-) -> Result<(u64, usize), CollectError> {
+) -> Result<(u64, usize), HelloHandshakeError> {
     let deadline = retry_deadline.or_else(|| Instant::now().checked_add(handshake_timeout));
-    let Some(msg) = read_msg_with_deadline(stream, shutdown, deadline)? else {
-        return Err(CollectError::Io(String::from("peer closed during hello")));
+    let msg_opt =
+        read_msg_with_deadline(stream, shutdown, deadline).map_err(HelloHandshakeError::Failed)?;
+    let Some(msg) = msg_opt else {
+        return Err(HelloHandshakeError::LegacyClosedOrUnsupported);
     };
     match msg {
         ServerMessage::Hello {
@@ -4042,14 +4958,22 @@ fn read_hello_with_timeout(
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
-                return Err(CollectError::Parse(format!(
+                return Err(HelloHandshakeError::Failed(CollectError::Parse(format!(
                     "protocol version {protocol_version} != {PROTOCOL_VERSION}"
-                )));
+                ))));
             }
             Ok((tick_ms, history_capacity))
         }
-        ServerMessage::Error { message } => Err(CollectError::Io(message)),
-        _ => Err(CollectError::Parse(String::from("expected hello"))),
+        ServerMessage::Error { message } => {
+            if is_legacy_unsupported_request_error(&message) {
+                Err(HelloHandshakeError::LegacyClosedOrUnsupported)
+            } else {
+                Err(HelloHandshakeError::Failed(CollectError::Io(message)))
+            }
+        }
+        _ => Err(HelloHandshakeError::Failed(CollectError::Parse(
+            String::from("expected hello"),
+        ))),
     }
 }
 
@@ -4327,6 +5251,7 @@ mod tests {
                 },
                 stop: Arc::new(AtomicBool::new(false)),
                 recovered: Arc::new(AtomicBool::new(false)),
+                session_info: Arc::new(Mutex::new(None)),
                 children,
                 handle: Some(handle),
                 spawned_at: Instant::now(),
@@ -5624,6 +6549,7 @@ mod tests {
                     origin: PeerOrigin::Local,
                     stop: Arc::new(AtomicBool::new(false)),
                     recovered: Arc::new(AtomicBool::new(slot0_recovered)),
+                    session_info: Arc::new(Mutex::new(None)),
                     children: Arc::default(),
                     handle: Some(finished_thread_handle()),
                     spawned_at: Instant::now(),
@@ -5638,6 +6564,7 @@ mod tests {
                     },
                     stop: Arc::new(AtomicBool::new(false)),
                     recovered: Arc::new(AtomicBool::new(false)),
+                    session_info: Arc::new(Mutex::new(None)),
                     children: Arc::default(),
                     handle: None,
                     spawned_at: Instant::now(),
@@ -6015,5 +6942,73 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("secret-token-dir"), "leaked path: {text}");
         assert!(text.contains("unix"), "expected transport name: {text}");
+    }
+
+    #[test]
+    fn fetch_history_legacy_fallback_shares_single_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow legacy");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let fallback_seen = Arc::new(AtomicBool::new(false));
+        let fallback_seen_srv = Arc::clone(&fallback_seen);
+
+        let srv = thread::spawn(move || {
+            if let Some(mut sock) =
+                accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
+                && let Ok(Some(ClientRequest::Ping { nonce })) =
+                    read_frame_bounded::<_, ClientRequest>(
+                        &mut sock,
+                        Duration::from_secs(1),
+                        Some(&stop_srv),
+                    )
+            {
+                thread::sleep(Duration::from_millis(120));
+                let _ = write_frame(
+                    &mut sock,
+                    &ServerMessage::Pong {
+                        nonce,
+                        server_ts_ms: 1,
+                    },
+                );
+                let _ = read_frame_bounded::<_, ClientRequest>(
+                    &mut sock,
+                    Duration::from_secs(1),
+                    Some(&stop_srv),
+                );
+            }
+            if let Some(_sock2) = accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
+            {
+                fallback_seen_srv.store(true, Ordering::Release);
+                let hold_until = Instant::now() + Duration::from_secs(5);
+                while !stop_srv.load(Ordering::Acquire) && Instant::now() < hold_until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let ep = Endpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port: addr.port(),
+        };
+        let t0 = Instant::now();
+        let err = fetch_history_summary_with_timeout(&[ep], None, None, Duration::from_millis(240))
+            .expect_err("slow history fallback must hit shared deadline");
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Release);
+        srv.join().expect("server joined");
+        assert!(
+            fallback_seen.load(Ordering::Acquire),
+            "legacy fallback reconnect must occur before shared deadline"
+        );
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(340),
+            "history fallback exceeded shared single deadline: {elapsed:?}"
+        );
     }
 }
