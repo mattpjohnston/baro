@@ -14,7 +14,7 @@ use baro_core::handoff::{
     DEBUG_STATE_SCHEMA_ID, DEBUG_STATE_SCHEMA_VERSION, DebugCursorMode, DebugInterface,
     DebugStateSnapshot, ShutdownPhase, ShutdownReason, parse_handoff_uri,
 };
-use baro_core::hosts::{Endpoint, PeerStatus};
+use baro_core::hosts::{Endpoint, PeerOrigin, PeerStatus};
 use baro_core::pairing::{GapReason, StaleGapMarker};
 use baro_core::report::{HostAlias, IncidentReport, ReportBuildOptions, save_incident_report_file};
 use baro_core::sim::{SimCollector, SimScenario};
@@ -26,7 +26,7 @@ use baro_gui::theme::{Density, GuiThemeMode};
 use baro_gui::view::{
     BaroGuiView, TelemetrySource, demo_multi_host_collectors, preseed_demo_multi,
 };
-use barod::client::{ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate};
+use barod::client::{LivePeerPlan, ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate};
 use barod::server::{DaemonConfig, DaemonServer};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 
@@ -739,5 +739,39 @@ fn next_valid_handoff_clears_only_the_previous_handoff_notice()
         assert_eq!(state.handoff_notice, None);
         assert_eq!(state.host_notice.as_deref(), Some(host_notice));
     }
+    Ok(())
+}
+
+#[test]
+fn automatic_host_removal_clears_handoff_notice_and_keeps_removal_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let local = (HostId::new("local")?, PeerStatus::Local);
+    let mut state = GuiState::with_peers(
+        vec![local.clone(), (HostId::new("alpha")?, PeerStatus::Local)],
+        1,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    );
+    let failed = apply_handoff_to_gui_state(
+        &mut state,
+        &parse_handoff_uri("baro://host/not-configured")?,
+        false,
+    );
+    assert!(!failed.applied);
+    assert!(state.handoff_notice.is_some());
+
+    state.reconcile_live_peers(&LivePeerPlan {
+        specs: Vec::new(),
+        initial_slots: vec![local],
+        origins: vec![PeerOrigin::Local],
+        active_idx: 0,
+    });
+    assert_eq!(state.active_host_index(), 0);
+    assert_eq!(state.handoff_notice, None);
+    assert_eq!(
+        state.active_notice().as_deref(),
+        Some("Switched to local: host 'alpha' was removed")
+    );
     Ok(())
 }

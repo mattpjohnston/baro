@@ -1068,6 +1068,38 @@ fn partial_process_warning_survives_frame_time_on_a_short_terminal() {
 }
 
 #[test]
+fn debug_state_notice_and_comparison_both_fit_at_45x20_with_inspector_open() {
+    let frames = SimCollector::with_scenario(5, SimScenario::GamingStutter).preseed_history(90);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    let gaming = state
+        .lenses
+        .visible()
+        .position(|name| name == "Gaming")
+        .expect("Gaming lens");
+    state.set_lens(gaming);
+    state.handle_key(key(KeyCode::Char('c')));
+    state.inspector_open = true;
+    let label = state
+        .active_comparison()
+        .and_then(|comparison| comparison.baseline_period)
+        .expect("comparison baseline")
+        .label();
+    state.debug_state_notice = Some(String::from("Debug state write failed"));
+
+    let view = render_to_string(&state, 45, 20);
+    assert_no_box_corners(&view);
+    for expected in [
+        label.as_str(),
+        "Debug state write failed",
+        "Inspector:",
+        "Workload",
+        "[q] Quit",
+    ] {
+        assert!(view.contains(expected), "missing {expected:?}:\n{view}");
+    }
+}
+
+#[test]
 fn training_pair_stays_on_its_host_while_reconnecting() -> Result<(), Box<dyn std::error::Error>> {
     let mut sim = SimCollector::new(7);
     let mut state = AppState::with_peers(

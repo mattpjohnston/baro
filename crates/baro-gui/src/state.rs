@@ -885,6 +885,7 @@ impl GuiState {
         );
         self.swap_active_with_slot(next_active_idx);
         if active_changed {
+            self.handoff_notice = None;
             self.end_scrubbing();
             self.lens = self
                 .peers

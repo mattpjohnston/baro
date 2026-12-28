@@ -632,7 +632,7 @@ fn dispatch_handoff_url(runtime: &Rc<RefCell<AppRuntime>>, raw_url: &str, cx: &m
         }
         Err(_) => {
             view.update(cx, |gui, cx| {
-                gui.state.host_notice = Some(String::from("Ignored invalid handoff link"));
+                gui.state.handoff_notice = Some(String::from("Ignored invalid handoff link"));
                 cx.notify();
             });
         }

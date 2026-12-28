@@ -574,7 +574,16 @@ fn render_narrow(
     let debug_notice_first = has_debug_notice && secondary_status_h == 0;
     let base_reserved = 1 + primary_status_h + secondary_status_h + 1 + sub_rows + 1 + 1;
     let avail = area.height.saturating_sub(base_reserved);
-    let work_min = if show_inspector { 2 } else { 3 };
+    // The debug-state row would otherwise take the last comparison row on a short terminal (e.g.
+    // 45x20 Gaming), so the workload list gives one up. Eight body rows is the only budget where
+    // that helps: nine already fit a comparison row, and seven cannot fit one either way.
+    let debug_notice_squeezes_comparison =
+        has_debug_notice && show_inspector && state.has_comparison_state() && avail == 8;
+    let work_min = match (show_inspector, debug_notice_squeezes_comparison) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, _) => 3,
+    };
     let insp_cap = if avail <= 10 { 6 } else { 7 };
     let layout = compute_inline_body_layout(
         state,
