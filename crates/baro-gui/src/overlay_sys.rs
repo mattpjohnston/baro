@@ -1040,25 +1040,27 @@ pub(crate) fn prefers_reduced_motion(previous: bool) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn portal_setting<T: TryFrom<zbus::zvariant::OwnedValue>>(namespace: &str, key: &str) -> Option<T> {
-    use zbus::blocking::connection::Builder;
-    use zbus::zvariant::OwnedValue;
+fn portal_setting<T: TryFrom<zbus::OwnedVariant>>(namespace: &str, key: &str) -> Option<T> {
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
-    let bus = Builder::session()
-        .ok()?
-        .method_timeout(std::time::Duration::from_millis(50))
-        .build()
-        .ok()?;
-    bus.call_method(
-        Some("org.freedesktop.portal.Desktop"),
-        "/org/freedesktop/portal/desktop",
-        Some("org.freedesktop.portal.Settings"),
-        "ReadOne",
-        &(namespace, key),
-    )
-    .ok()
-    .and_then(|msg| msg.body().deserialize::<OwnedValue>().ok())
-    .and_then(|value| T::try_from(value).ok())
+    let value = zbus::block_on(async {
+        let bus = zbus::connection::Builder::session()
+            .method_timeout(std::time::Duration::from_millis(50))
+            .build()
+            .await
+            .ok()?;
+        let msg = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Settings"),
+                "ReadOne",
+                &(namespace, key),
+            )
+            .await
+            .ok()?;
+        msg.body().deserialize::<zbus::OwnedVariant>().ok()
+    })?;
+    T::try_from(value).ok()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

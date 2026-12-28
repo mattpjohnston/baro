@@ -65,10 +65,8 @@ mod linux {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use zbus::blocking::Connection;
-    use zbus::interface;
     use zbus::names::BusName;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str, Structure, Value};
+    use zbus::{Connection, OwnedObjectPath, OwnedVariant, Str, Structure, Variant, interface};
 
     use crate::tray::{
         TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuCommand, TrayMenuItem,
@@ -98,7 +96,7 @@ mod linux {
     type SharedLinuxState = Arc<Mutex<LinuxTrayState>>;
     type SniPixmap = (i32, i32, Vec<u8>);
     type SniToolTip = (String, Vec<SniPixmap>, String, String);
-    type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+    type DbusMenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
     pub(super) struct LinuxTrayHandle {
         tx: Sender<LinuxTrayCmd>,
@@ -107,14 +105,6 @@ mod linux {
 
     impl LinuxTrayHandle {
         pub(super) fn start(initial: TraySnapshot, queue: TrayEventQueue) -> Option<Self> {
-            let conn = zbus::blocking::connection::Builder::session()
-                .ok()?
-                .method_timeout(Duration::from_secs(2))
-                .build()
-                .ok()?;
-            if !has_status_notifier_watcher(&conn) {
-                return None;
-            }
             let mut menu_registry = TrayMenuRegistry::new();
             let menu_items = indexed_menu_entries(&mut menu_registry, &initial);
             let shared = Arc::new(Mutex::new(LinuxTrayState {
@@ -123,16 +113,28 @@ mod linux {
                 menu_items,
                 menu_revision: 1,
             }));
-            register_item(&conn, &shared, queue).ok()?;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let (tx, rx) = mpsc::channel();
+            // zbus 6 drives a connection on the thread whose `block_on` built it (and on a zbus
+            // helper thread between calls), so the tray thread owns the connection end to end.
             let thread = thread::Builder::new()
                 .name(String::from("baro-tray-sni"))
                 .spawn(move || {
+                    let conn = zbus::block_on(connect_and_register(&shared, queue));
+                    let registered = conn.is_some();
+                    let _ = ready_tx.send(registered);
+                    let Some(conn) = conn else {
+                        return;
+                    };
                     while let Ok(LinuxTrayCmd::Update(next)) = rx.recv() {
-                        apply_sni_update(&conn, &shared, next);
+                        zbus::block_on(apply_sni_update(&conn, &shared, next));
                     }
                 })
                 .ok()?;
+            if ready_rx.recv().ok() != Some(true) {
+                let _ = thread.join();
+                return None;
+            }
             Some(Self {
                 tx,
                 thread: Some(thread),
@@ -153,20 +155,39 @@ mod linux {
         }
     }
 
-    fn has_status_notifier_watcher(conn: &Connection) -> bool {
-        let Ok(reply) = conn.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "NameHasOwner",
-            &WATCHER_SERVICE,
-        ) else {
+    async fn connect_and_register(
+        shared: &SharedLinuxState,
+        queue: TrayEventQueue,
+    ) -> Option<Connection> {
+        let conn = zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(2))
+            .build()
+            .await
+            .ok()?;
+        if !has_status_notifier_watcher(&conn).await {
+            return None;
+        }
+        register_item(&conn, shared, queue).await.ok()?;
+        Some(conn)
+    }
+
+    async fn has_status_notifier_watcher(conn: &Connection) -> bool {
+        let Ok(reply) = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &WATCHER_SERVICE,
+            )
+            .await
+        else {
             return false;
         };
         reply.body().deserialize::<bool>().unwrap_or(false)
     }
 
-    fn register_item(
+    async fn register_item(
         conn: &Connection,
         shared: &SharedLinuxState,
         queue: TrayEventQueue,
@@ -179,8 +200,8 @@ mod linux {
             state: Arc::clone(shared),
             queue,
         };
-        conn.object_server().at(SNI_PATH, sni)?;
-        conn.object_server().at(MENU_PATH, menu)?;
+        conn.object_server().at(SNI_PATH, sni).await?;
+        conn.object_server().at(MENU_PATH, menu).await?;
 
         let unique_tag: String = conn.unique_name().map_or_else(
             || String::from("baro"),
@@ -198,18 +219,19 @@ mod linux {
             },
         );
         let bus_name = format!("org.kde.StatusNotifierItem-{unique_tag}-1");
-        conn.request_name(bus_name.as_str())?;
+        conn.request_name(bus_name.as_str()).await?;
         conn.call_method(
             Some(WATCHER_SERVICE),
             WATCHER_PATH,
             Some(WATCHER_SERVICE),
             "RegisterStatusNotifierItem",
             &bus_name,
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
-    fn apply_sni_update(conn: &Connection, shared: &SharedLinuxState, next: TraySnapshot) {
+    async fn apply_sni_update(conn: &Connection, shared: &SharedLinuxState, next: TraySnapshot) {
         let (icon_changed, tip_changed, status_changed, menu_rev) = {
             let Ok(mut guard) = shared.lock() else {
                 return;
@@ -233,30 +255,38 @@ mod linux {
 
         let no_dest: Option<BusName<'_>> = None;
         if icon_changed {
-            let _ = conn.emit_signal(no_dest.as_ref(), SNI_PATH, SNI_IFACE, "NewIcon", &());
+            let _ = conn
+                .emit_signal(no_dest.as_ref(), SNI_PATH, SNI_IFACE, "NewIcon", &())
+                .await;
         }
         if tip_changed {
-            let _ = conn.emit_signal(no_dest.as_ref(), SNI_PATH, SNI_IFACE, "NewToolTip", &());
+            let _ = conn
+                .emit_signal(no_dest.as_ref(), SNI_PATH, SNI_IFACE, "NewToolTip", &())
+                .await;
         }
         if status_changed {
             let status_str = shared
                 .lock()
                 .map_or("Active", |g| sni_status_str(g.snapshot.badge));
-            let _ = conn.emit_signal(
-                no_dest.as_ref(),
-                SNI_PATH,
-                SNI_IFACE,
-                "NewStatus",
-                &status_str,
-            );
+            let _ = conn
+                .emit_signal(
+                    no_dest.as_ref(),
+                    SNI_PATH,
+                    SNI_IFACE,
+                    "NewStatus",
+                    &status_str,
+                )
+                .await;
         }
-        let _ = conn.emit_signal(
-            no_dest,
-            MENU_PATH,
-            MENU_IFACE,
-            "LayoutUpdated",
-            &(menu_rev, 0_i32),
-        );
+        let _ = conn
+            .emit_signal(
+                no_dest,
+                MENU_PATH,
+                MENU_IFACE,
+                "LayoutUpdated",
+                &(menu_rev, 0_i32),
+            )
+            .await;
     }
 
     const fn sni_status_str(badge: TrayHealthBadge) -> &'static str {
@@ -415,23 +445,23 @@ mod linux {
             .collect()
     }
 
-    fn menu_item_props(item: &TrayMenuItem) -> HashMap<String, OwnedValue> {
+    fn menu_item_props(item: &TrayMenuItem) -> HashMap<String, OwnedVariant> {
         let mut props = HashMap::new();
         match item {
             TrayMenuItem::Separator => {
                 props.insert(
                     String::from("type"),
-                    OwnedValue::from(Str::from("separator")),
+                    OwnedVariant::from(Str::from("separator")),
                 );
                 props
             }
             TrayMenuItem::Action { id, label, checked } => {
                 props.insert(
                     String::from("label"),
-                    OwnedValue::from(Str::from(label.as_str())),
+                    OwnedVariant::from(Str::from(label.as_str())),
                 );
-                props.insert(String::from("enabled"), OwnedValue::from(true));
-                props.insert(String::from("visible"), OwnedValue::from(true));
+                props.insert(String::from("enabled"), OwnedVariant::from(true));
+                props.insert(String::from("visible"), OwnedVariant::from(true));
                 let checkable = is_host_menu_id(*id)
                     || !matches!(
                         id_to_command(*id),
@@ -444,11 +474,11 @@ mod linux {
                 if checkable {
                     props.insert(
                         String::from("toggle-type"),
-                        OwnedValue::from(Str::from("checkmark")),
+                        OwnedVariant::from(Str::from("checkmark")),
                     );
                     props.insert(
                         String::from("toggle-state"),
-                        OwnedValue::from(i32::from(*checked)),
+                        OwnedVariant::from(i32::from(*checked)),
                     );
                 }
                 props
@@ -456,23 +486,23 @@ mod linux {
         }
     }
 
-    fn build_dbus_menu_children(entries: &[(i32, TrayMenuItem)]) -> Vec<OwnedValue> {
+    fn build_dbus_menu_children(entries: &[(i32, TrayMenuItem)]) -> Vec<OwnedVariant> {
         let mut out = Vec::new();
         for (id, item) in entries {
             let props = menu_item_props(item);
-            let tuple = Structure::from((*id, props, Vec::<OwnedValue>::new()));
-            if let Ok(val) = OwnedValue::try_from(Value::from(tuple)) {
+            let tuple = Structure::from((*id, props, Vec::<OwnedVariant>::new()));
+            if let Ok(val) = OwnedVariant::try_from(Variant::from(tuple)) {
                 out.push(val);
             }
         }
         out
     }
 
-    fn root_menu_props() -> HashMap<String, OwnedValue> {
+    fn root_menu_props() -> HashMap<String, OwnedVariant> {
         let mut props = HashMap::new();
         props.insert(
             String::from("children-display"),
-            OwnedValue::from(Str::from("submenu")),
+            OwnedVariant::from(Str::from("submenu")),
         );
         props
     }
@@ -524,7 +554,7 @@ mod linux {
                 {
                     return Ok((rev, (*item_id, menu_item_props(item), Vec::new())));
                 }
-                props.insert(String::from("visible"), OwnedValue::from(false));
+                props.insert(String::from("visible"), OwnedVariant::from(false));
                 return Ok((rev, (parent_id, props, Vec::new())));
             }
             let children = if recursion_depth == 0 {
@@ -539,7 +569,7 @@ mod linux {
             &self,
             ids: Vec<i32>,
             property_names: Vec<String>,
-        ) -> zbus::fdo::Result<Vec<(i32, HashMap<String, OwnedValue>)>> {
+        ) -> zbus::fdo::Result<Vec<(i32, HashMap<String, OwnedVariant>)>> {
             drop(property_names);
             let Ok(guard) = self.state.lock() else {
                 return Err(zbus::fdo::Error::Failed(String::from("lock poisoned")));
@@ -558,7 +588,7 @@ mod linux {
             Ok(result)
         }
 
-        fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<OwnedValue> {
+        fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<OwnedVariant> {
             let Ok(guard) = self.state.lock() else {
                 return Err(zbus::fdo::Error::Failed(String::from("lock poisoned")));
             };
@@ -577,7 +607,7 @@ mod linux {
             Err(zbus::fdo::Error::Failed(String::from("unknown menu id")))
         }
 
-        fn event(&self, id: i32, event_id: &str, data: OwnedValue, timestamp: u32) {
+        fn event(&self, id: i32, event_id: &str, data: OwnedVariant, timestamp: u32) {
             let _ = (data, timestamp);
             if event_id == "clicked"
                 && let Ok(raw_id) = u32::try_from(id)
@@ -591,7 +621,7 @@ mod linux {
             }
         }
 
-        fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+        fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
             let resolved: Vec<TrayEvent> = {
                 let Ok(guard) = self.state.lock() else {
                     return Vec::new();
