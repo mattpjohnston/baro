@@ -495,10 +495,18 @@ impl DaemonSettingsEditor {
         self.apply_event(response.event);
     }
 
-    /// Validates both text drafts against [`DaemonSettings::new_validated`].
+    /// Validates both text drafts: writable targets enforce the write ceilings
+    /// ([`DaemonSettings::new_validated`]), while read-only targets only need the values to be
+    /// readable ([`DaemonSettings::new`]) because legacy configs and older peers may legitimately
+    /// report settings above today's write ceilings.
     #[must_use]
     pub fn validate(&self) -> DraftValidation {
-        validate_draft(&self.tick_draft, &self.frames_draft)
+        let bounds = if self.can_edit_target() {
+            DraftBounds::Write
+        } else {
+            DraftBounds::Read
+        };
+        validate_draft_with(&self.tick_draft, &self.frames_draft, bounds)
     }
 
     /// Whether the current text drafts differ from the last loaded saved settings.
@@ -1274,9 +1282,41 @@ impl DaemonSettingsEditor {
     }
 }
 
+/// Which canonical bounds a draft must satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftBounds {
+    /// New configuration writes ([`DaemonSettings::new_validated`]).
+    Write,
+    /// Displaying settings that cannot be edited ([`DaemonSettings::new`]).
+    Read,
+}
+
 /// Validates draft strings against canonical write bounds ([`DaemonSettings::new_validated`]).
 #[must_use]
 pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
+    validate_draft_with(tick_raw, frames_raw, DraftBounds::Write)
+}
+
+fn validate_draft_with(tick_raw: &str, frames_raw: &str, bounds: DraftBounds) -> DraftValidation {
+    // Read bounds reuse `DaemonSettings::new` per field: one frame cannot overflow retention for
+    // any tick, and the minimum tick isolates the frame-count check.
+    let check_tick = |v: u64| match bounds {
+        DraftBounds::Write => DaemonSettings::validate_write_tick_ms(v),
+        DraftBounds::Read => DaemonSettings::new(v, 1).map(DaemonSettings::tick_ms),
+    };
+    let check_frames = |v: usize| match bounds {
+        DraftBounds::Write => {
+            DaemonSettings::validate_write_history_frames(v).map(std::num::NonZeroUsize::get)
+        }
+        DraftBounds::Read => {
+            DaemonSettings::new(DaemonSettings::MIN_TICK_MS, v).map(DaemonSettings::history_frames)
+        }
+    };
+    let combine = |tick: u64, frames: usize| match bounds {
+        DraftBounds::Write => DaemonSettings::new_validated(tick, frames),
+        DraftBounds::Read => DaemonSettings::new(tick, frames),
+    };
+
     let tick_trimmed = tick_raw.trim();
     let frames_trimmed = frames_raw.trim();
 
@@ -1285,7 +1325,7 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
         tick_error = Some("Enter a sampling interval (at least 50 ms)");
         None
     } else if let Ok(v) = tick_trimmed.parse::<u64>() {
-        match DaemonSettings::validate_write_tick_ms(v) {
+        match check_tick(v) {
             Ok(valid) => Some(valid),
             Err(err) => {
                 tick_error = Some(err);
@@ -1302,8 +1342,8 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
         frames_error = Some("Enter a history capacity (at least 1 frame)");
         None
     } else if let Ok(v) = frames_trimmed.parse::<usize>() {
-        match DaemonSettings::validate_write_history_frames(v) {
-            Ok(valid) => Some(valid.get()),
+        match check_frames(v) {
+            Ok(valid) => Some(valid),
             Err(err) => {
                 frames_error = Some(err);
                 None
@@ -1315,7 +1355,7 @@ pub fn validate_draft(tick_raw: &str, frames_raw: &str) -> DraftValidation {
     };
 
     let parsed = match (tick_val, frames_val) {
-        (Some(t), Some(f)) => match DaemonSettings::new_validated(t, f) {
+        (Some(t), Some(f)) => match combine(t, f) {
             Ok(settings) => Some(settings),
             Err(err) => {
                 frames_error = Some(err);
@@ -1389,5 +1429,74 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    fn monitoring_only_peer() -> Result<SettingsTarget, Box<dyn std::error::Error>> {
+        Ok(SettingsTarget::remote(RemoteTarget {
+            label: String::from("studio"),
+            endpoint_id: baro_core::pairing::EndpointIdHex::new("ab".repeat(32))?,
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            expected_host_id: None,
+        }))
+    }
+
+    #[test]
+    fn read_only_peer_above_write_ceilings_shows_no_validation_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = DaemonSettings::new(90_000, 10_000)?;
+        let mut modal = DaemonSettingsEditor::default();
+        modal.open_for_target(monitoring_only_peer()?);
+        let _ = modal.take_command();
+        modal.apply_event(SettingsEvent::RemoteRefreshed {
+            meta: RemoteSettingsMeta {
+                host_id: HostId::new("studio")?,
+                access_scope: AccessScope::MonitoringReadOnly,
+                instance_id: None,
+                persistent_daemon: false,
+                can_edit: false,
+                can_restart: false,
+                read_only_reason: Some(String::from("monitoring grant")),
+            },
+            saved: None,
+            active: ActiveDaemonState::Running(legacy),
+            overwrite_draft: true,
+        });
+        assert!(!modal.can_edit_target());
+        assert_eq!(modal.tick_draft, "90000");
+        assert_eq!(modal.frames_draft, "10000");
+
+        let validation = modal.validate();
+        assert_eq!(validation.tick_error, None);
+        assert_eq!(validation.frames_error, None);
+        assert_eq!(validation.parsed, Some(legacy));
+
+        // Read-only targets still never queue a write.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(modal.take_command().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn editable_local_target_rejects_drafts_above_write_ceilings() {
+        let mut modal = DaemonSettingsEditor::default();
+        modal.open_for_target(SettingsTarget::Local);
+        let _ = modal.take_command();
+        modal.apply_event(SettingsEvent::Refreshed {
+            saved: Ok(DaemonSettings::default()),
+            active: ActiveDaemonState::Running(DaemonSettings::default()),
+            overwrite_draft: true,
+        });
+        assert!(modal.can_edit_target());
+
+        modal.tick_draft = String::from("60001");
+        modal.frames_draft = String::from("7201");
+        let validation = modal.validate();
+        assert!(validation.tick_error.is_some());
+        assert!(validation.frames_error.is_some());
+        assert!(validation.parsed.is_none());
+
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(modal.take_command().is_none());
     }
 }
