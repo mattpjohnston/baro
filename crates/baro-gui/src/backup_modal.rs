@@ -563,7 +563,7 @@ pub(crate) fn render_backup_modal(
         BackupMode::Export => "Back up settings",
         BackupMode::Restore => "Restore settings",
     };
-    let subtitle = "Local files only · Saved hosts never connect until you open one";
+    let subtitle = "Local files only · Never runs remote operations or imports device trust";
     let (status_text, is_error) = modal.status.as_ref().map_or_else(
         || {
             (
@@ -870,12 +870,12 @@ fn field_row(label: &'static str, control: impl IntoElement, pal: &GuiPalette) -
                 .text_color(pal.text_secondary)
                 .child(label),
         )
-        .child(div().flex_1().min_w(px(0.0)).child(control))
+        .child(div().flex_1().min_w(px(0.0)).flex().child(control))
 }
 
 fn group_heading(label: &'static str, pal: &GuiPalette) -> Div {
     div()
-        .pt_1p5()
+        .pt_1()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(pal.text_secondary)
@@ -887,7 +887,8 @@ fn muted_line(id: &'static str, text: &str, pal: &GuiPalette) -> Stateful<Div> {
         .id(id)
         .role(gpui::Role::Label)
         .aria_label(text.to_owned())
-        .pt_1()
+        .aria_value(text.to_owned())
+        .pt_0p5()
         .text_xs()
         .text_color(pal.text_muted)
         .child(text.to_owned())
@@ -935,6 +936,16 @@ fn segmented(
     row
 }
 
+fn visible_path(path: &str, max_chars: usize) -> String {
+    let total = path.chars().count();
+    if total <= max_chars {
+        return path.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = path.chars().skip(total.saturating_sub(keep)).collect();
+    format!("…{tail}")
+}
+
 fn path_input(
     modal: &BackupModal,
     (_, focused, _): Ctl,
@@ -947,6 +958,7 @@ fn path_input(
         BackupMode::Export => "Backup file to write",
         BackupMode::Restore => "Backup file to restore from",
     };
+    let shown = visible_path(&modal.path, 58);
     focus_ring(
         div()
             .id("backup-path-input")
@@ -954,6 +966,7 @@ fn path_input(
             .role(gpui::Role::TextInput)
             .aria_label(label)
             .aria_value(modal.path.clone())
+            .w_full()
             .px_2()
             .py(px(3.0))
             .rounded(px(radius))
@@ -967,7 +980,7 @@ fn path_input(
             .on_click(cx.listener(|this, _, _, cx| {
                 this.activate_backup_control(BackupControl::Path, cx);
             }))
-            .child(format!("{}{caret}", modal.path)),
+            .child(format!("{shown}{caret}")),
         focused,
         pal,
     )
@@ -1013,8 +1026,25 @@ fn checkbox(
             .on_click(cx.listener(move |this, _, _, cx| this.activate_backup_control(control, cx)))
             .child(
                 div()
-                    .text_color(if checked { pal.accent } else { pal.text_muted })
-                    .child(if checked { "☑" } else { "☐" }),
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(if checked {
+                        pal.accent
+                    } else if enabled {
+                        pal.border_strong
+                    } else {
+                        pal.border_hairline
+                    })
+                    .bg(if checked { pal.accent } else { pal.bg_window })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |el| {
+                        el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(1.5)).bg(pal.bg_rail))
+                    }),
             )
             .child(
                 div()
@@ -1064,6 +1094,7 @@ fn preview_line(id: String, text: String, color: Hsla) -> Stateful<Div> {
         .id(SharedString::from(id))
         .role(gpui::Role::Label)
         .aria_label(text.clone())
+        .aria_value(text.clone())
         .font_family(MONO_FONT)
         .text_xs()
         .text_color(color)
@@ -1151,7 +1182,15 @@ fn append_preview_hosts(
     if hosts.is_empty() {
         return body;
     }
-    body = body.child(group_heading("Host details included", pal));
+    body = body.child(
+        preview_line(
+            next_id(),
+            String::from("Host details included"),
+            pal.text_secondary,
+        )
+        .pt_1()
+        .font_weight(gpui::FontWeight::SEMIBOLD),
+    );
     for host in hosts {
         body = body.child(preview_line(next_id(), host.one_line(), pal.text_primary));
         for note in &host.notes {
@@ -1164,7 +1203,9 @@ fn append_preview_hosts(
     }
     body.child(preview_line(
         next_id(),
-        String::from("Nothing connects until you open a host."),
+        String::from(
+            "Import writes local files only; it never runs remote operations or imports device trust.",
+        ),
         pal.text_secondary,
     ))
 }
