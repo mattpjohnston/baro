@@ -111,11 +111,16 @@ All views consume the same normalized telemetry schema on Linux, macOS and Windo
 
 ## Back up and move settings
 
-A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only; it never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.
+A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only and marks newly restored hosts inactive until you enable them (`baro hosts enable <label>`, `c` in TUI Manage hosts, or **Connect** in GUI Manage hosts); it never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.
 
 - **Desktop** — Choose **Back up or restore settings** in the command palette or the **Manage** window. Pick sections and hosts, enter a file path, preview changes and conflicts, then confirm or cancel.
 - **Terminal** — Press `b`. Tab moves between rows, Space toggles the mode, sections and hosts, Ctrl+U clears the file path, Enter exports or loads and previews, `p` changes the conflict policy, `y` restores and Escape cancels.
-- **Command line** — `baro backup export --file settings.json`, then `baro backup validate`, `baro backup preview` and `baro backup restore --yes` on the other machine. `--include`, `--hosts`, `--on-conflict fail|skip|overwrite` and `--json` work the same way everywhere. Exit 3 means conflicts or missing lenses block the restore and nothing changed.
+- **Command line** —
+  - `baro backup export --file <path> [--include <sections>] [--hosts <labels>] [--force] [--json]`
+  - `baro backup validate --file <path> [--json]`
+  - `baro backup preview --file <path> [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]`
+  - `baro backup restore --file <path> --yes [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]`
+  Exit 3 means conflicts or missing lenses block the restore and nothing changed.
 
 ## Daemon settings
 

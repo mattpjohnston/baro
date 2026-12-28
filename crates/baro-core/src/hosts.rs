@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -370,10 +371,39 @@ pub fn validate_ssh_components(
 }
 
 fn validate_tcp_host(host: &str) -> Result<(), EndpointParseError> {
-    if host.is_empty()
-        || host.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | ';' | '&' | '|' | '$')
-        })
+    if host.is_empty() {
+        return Err(EndpointParseError::InvalidTarget(String::from(
+            "invalid tcp host",
+        )));
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        let inside = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .ok_or_else(|| EndpointParseError::InvalidTarget(String::from("invalid tcp host")))?;
+        if inside.parse::<Ipv6Addr>().is_err() {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "invalid tcp host",
+            )));
+        }
+        return Ok(());
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        if host.contains(':') {
+            return Err(EndpointParseError::InvalidTarget(String::from(
+                "invalid tcp host",
+            )));
+        }
+        return Ok(());
+    }
+    if host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return Err(EndpointParseError::InvalidTarget(String::from(
             "invalid tcp host",
@@ -601,6 +631,9 @@ fn validate_remote_bin(bin: &str) -> Result<(), EndpointParseError> {
 }
 
 fn parse_nonzero_port(raw: &str) -> Result<u16, EndpointParseError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(EndpointParseError::InvalidPort(raw.to_string()));
+    }
     let port = raw
         .parse::<u16>()
         .map_err(|_| EndpointParseError::InvalidPort(raw.to_string()))?;
@@ -926,10 +959,14 @@ impl PeerOrigin {
 #[serde(try_from = "RawHostRegistry")]
 pub struct HostRegistry {
     pub hosts: Vec<HostEntry>,
+    /// Saved host labels imported from a backup that stay offline until explicitly enabled.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inactive_hosts: BTreeSet<String>,
 }
 
 struct RawHostRegistry {
     hosts: Vec<HostEntry>,
+    inactive_hosts: BTreeSet<String>,
 }
 
 struct RawHostRegistryVisitor;
@@ -943,12 +980,18 @@ impl<'de> serde::de::Visitor<'de> for RawHostRegistryVisitor {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut hosts: Option<Vec<HostEntry>> = None;
+        let mut inactive_hosts: Option<BTreeSet<String>> = None;
         while let Some(key) = map.next_key::<String>()? {
             if key == "hosts" {
                 if hosts.is_some() {
                     return Err(serde::de::Error::duplicate_field("hosts"));
                 }
                 hosts = Some(map.next_value()?);
+            } else if key == "inactive_hosts" {
+                if inactive_hosts.is_some() {
+                    return Err(serde::de::Error::duplicate_field("inactive_hosts"));
+                }
+                inactive_hosts = Some(map.next_value()?);
             } else {
                 return Err(serde::de::Error::custom(
                     "unknown field in host registry object; expected only `hosts`",
@@ -956,7 +999,10 @@ impl<'de> serde::de::Visitor<'de> for RawHostRegistryVisitor {
             }
         }
         let hosts = hosts.ok_or_else(|| serde::de::Error::missing_field("hosts"))?;
-        Ok(RawHostRegistry { hosts })
+        Ok(RawHostRegistry {
+            hosts,
+            inactive_hosts: inactive_hosts.unwrap_or_default(),
+        })
     }
 }
 
@@ -970,7 +1016,10 @@ impl TryFrom<RawHostRegistry> for HostRegistry {
     type Error = String;
 
     fn try_from(raw: RawHostRegistry) -> Result<Self, String> {
-        let registry = Self { hosts: raw.hosts };
+        let registry = Self {
+            hosts: raw.hosts,
+            inactive_hosts: raw.inactive_hosts,
+        };
         registry.validate()?;
         Ok(registry)
     }
@@ -1009,7 +1058,53 @@ impl HostRegistry {
                 ));
             }
         }
+        for label in &self.inactive_hosts {
+            if !seen.contains(label.as_str()) {
+                return Err(String::from("unknown host in inactive_hosts"));
+            }
+        }
         Ok(())
+    }
+
+    /// Returns whether `label` was imported inactive and must not auto-connect until enabled.
+    #[must_use]
+    pub fn is_inactive(&self, label: &str) -> bool {
+        self.inactive_hosts.contains(label)
+    }
+
+    /// Marks an existing saved host as inactive so live clients do not auto-connect to it.
+    pub fn mark_inactive(&mut self, label: &str) {
+        if self.get(label).is_some() {
+            self.inactive_hosts.insert(label.to_owned());
+        }
+    }
+
+    /// Clears the inactive flag for `label`, returning `true` when it was inactive.
+    pub fn activate(&mut self, label: &str) -> bool {
+        self.inactive_hosts.remove(label)
+    }
+
+    /// Returns a registry containing only active hosts (excluding imported-inactive entries).
+    #[must_use]
+    pub fn active_registry(&self) -> Self {
+        self.active_registry_with(&[])
+    }
+
+    /// Returns a registry containing active hosts plus any labels explicitly requested by the user.
+    #[must_use]
+    pub fn active_registry_with(&self, explicit_labels: &[&str]) -> Self {
+        Self {
+            hosts: self
+                .hosts
+                .iter()
+                .filter(|entry| {
+                    let label = entry.label.as_str();
+                    !self.inactive_hosts.contains(label) || explicit_labels.contains(&label)
+                })
+                .cloned()
+                .collect(),
+            inactive_hosts: BTreeSet::new(),
+        }
     }
     /// Inserts or replaces an entry matching `entry.label`.
     pub fn upsert(&mut self, entry: HostEntry) {
@@ -1075,54 +1170,11 @@ impl HostRegistry {
                 })
             });
 
+        let activated_label = label.as_str().to_owned();
         if let Some(existing) = existing_idx.and_then(|idx| self.hosts.get_mut(idx)) {
+            self.inactive_hosts.remove(existing.label.as_str());
             existing.label = label;
-            if let Endpoint::Pair {
-                endpoint_id: new_eid,
-                relay_url: new_relay,
-                host_id: new_host_id,
-                direct_addrs: new_addrs,
-            } = endpoint
-            {
-                if let Some(Endpoint::Pair {
-                    relay_url: cur_relay,
-                    host_id: cur_host_id,
-                    direct_addrs: cur_addrs,
-                    ..
-                }) = existing.endpoints.iter_mut().find(|ep| {
-                    matches!(ep, Endpoint::Pair { endpoint_id, .. } if endpoint_id == &new_eid)
-                }) {
-                    if new_relay.is_some() {
-                        *cur_relay = new_relay;
-                    }
-                    if new_host_id.is_some() {
-                        *cur_host_id = new_host_id;
-                    }
-                    let mut merged: Vec<String> = Vec::with_capacity(MAX_PAIR_DIRECT_ADDRS);
-                    for addr in new_addrs.into_iter().chain(cur_addrs.drain(..)) {
-                        if merged.len() >= MAX_PAIR_DIRECT_ADDRS {
-                            break;
-                        }
-                        if !merged.contains(&addr) {
-                            merged.push(addr);
-                        }
-                    }
-                    *cur_addrs = merged;
-                } else {
-                    existing
-                        .endpoints
-                        .retain(|ep| !matches!(ep, Endpoint::Pair { .. }));
-                    existing.endpoints.push(Endpoint::Pair {
-                        endpoint_id: new_eid,
-                        relay_url: new_relay,
-                        host_id: new_host_id,
-                        direct_addrs: new_addrs,
-                    });
-                }
-            } else {
-                existing.endpoints.push(endpoint);
-            }
-            Endpoint::sort_by_route_priority(&mut existing.endpoints);
+            merge_paired_endpoint(existing, endpoint);
         } else {
             self.hosts.push(HostEntry {
                 label,
@@ -1130,6 +1182,9 @@ impl HostRegistry {
                 icon: None,
             });
         }
+        self.inactive_hosts.remove(&activated_label);
+        self.inactive_hosts
+            .retain(|name| self.hosts.iter().any(|entry| entry.label.as_str() == name));
     }
 
     /// Merges endpoints for a verified `stable_host_id` into one deduplicated entry, ordering routes
@@ -1149,6 +1204,7 @@ impl HostRegistry {
                 *host_id = Some(target_id.to_owned());
             }
         }
+        let activated = label.as_str().to_owned();
         if let Some(existing) = self
             .hosts
             .iter_mut()
@@ -1159,6 +1215,7 @@ impl HostRegistry {
             if existing.icon.is_none() {
                 existing.icon = icon;
             }
+            self.inactive_hosts.remove(existing.label.as_str());
         } else {
             Endpoint::sort_by_route_priority(&mut endpoints);
             self.hosts.push(HostEntry {
@@ -1167,6 +1224,7 @@ impl HostRegistry {
                 icon,
             });
         }
+        self.inactive_hosts.remove(&activated);
         self.deduplicate_by_host_id();
     }
 
@@ -1187,12 +1245,15 @@ impl HostRegistry {
             }
         }
         self.hosts = merged;
+        self.inactive_hosts
+            .retain(|label| self.hosts.iter().any(|entry| entry.label.as_str() == label));
     }
 
     /// Removes a host entry by label, returning `true` when present.
     pub fn remove(&mut self, label: &str) -> bool {
         let before = self.hosts.len();
         self.hosts.retain(|entry| entry.label.as_str() != label);
+        self.inactive_hosts.remove(label);
         self.hosts.len() != before
     }
 
@@ -1209,6 +1270,57 @@ impl HostRegistry {
     pub fn list(&self) -> &[HostEntry] {
         &self.hosts
     }
+}
+
+fn merge_paired_endpoint(existing: &mut HostEntry, endpoint: Endpoint) {
+    if let Endpoint::Pair {
+        endpoint_id: new_eid,
+        relay_url: new_relay,
+        host_id: new_host_id,
+        direct_addrs: new_addrs,
+    } = endpoint
+    {
+        if let Some(Endpoint::Pair {
+            relay_url: cur_relay,
+            host_id: cur_host_id,
+            direct_addrs: cur_addrs,
+            ..
+        }) = existing
+            .endpoints
+            .iter_mut()
+            .find(|ep| matches!(ep, Endpoint::Pair { endpoint_id, .. } if endpoint_id == &new_eid))
+        {
+            if new_relay.is_some() {
+                *cur_relay = new_relay;
+            }
+            if new_host_id.is_some() {
+                *cur_host_id = new_host_id;
+            }
+            let mut merged: Vec<String> = Vec::with_capacity(MAX_PAIR_DIRECT_ADDRS);
+            for addr in new_addrs.into_iter().chain(cur_addrs.drain(..)) {
+                if merged.len() >= MAX_PAIR_DIRECT_ADDRS {
+                    break;
+                }
+                if !merged.contains(&addr) {
+                    merged.push(addr);
+                }
+            }
+            *cur_addrs = merged;
+        } else {
+            existing
+                .endpoints
+                .retain(|ep| !matches!(ep, Endpoint::Pair { .. }));
+            existing.endpoints.push(Endpoint::Pair {
+                endpoint_id: new_eid,
+                relay_url: new_relay,
+                host_id: new_host_id,
+                direct_addrs: new_addrs,
+            });
+        }
+    } else {
+        existing.endpoints.push(endpoint);
+    }
+    Endpoint::sort_by_route_priority(&mut existing.endpoints);
 }
 
 /// Live transport connection state for a host shown in the switcher / rail.

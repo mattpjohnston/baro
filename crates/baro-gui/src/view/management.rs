@@ -26,6 +26,7 @@ enum Command {
     Host(HostField),
     Metric(baro_core::profiles::Metric),
     Probe,
+    ActivateHost,
     HostSettings,
     Preview,
     Save,
@@ -710,7 +711,11 @@ impl BaroGuiView {
         let super::TelemetrySource::LiveMulti(manager) = &mut self.source else {
             return false;
         };
-        match manager.reconcile_registry(&session, registry) {
+        // Filter imported-inactive hosts out of live auto-connect reconciliation so restoring a
+        // backup never initiates remote connections until a host is explicitly enabled.
+        // (`barod::client::LiveSessionConfig::rebuild_plan_for_reload` can also enforce this
+        // directly once `crates/barod/src/client.rs` is updated.)
+        match manager.reconcile_registry(&session, &registry.active_registry()) {
             Ok(Some(plan)) => {
                 self.state.reconcile_live_peers(&plan);
                 let live_keys: std::collections::HashSet<String> = self
@@ -1146,13 +1151,14 @@ impl BaroGuiView {
                     self.restore_invalid_file_notices_on_manager_close();
                 }
             }
-            Command::Save => {
-                if let Some(job) = self.manager.confirm() {
-                    self.run_management(job, cx);
-                }
-            }
-            Command::Probe => {
-                if let Some(job) = self.manager.probe() {
+            Command::Save | Command::Probe | Command::ActivateHost => {
+                let job = match action {
+                    Command::Save => self.manager.confirm(),
+                    Command::Probe => self.manager.probe(),
+                    Command::ActivateHost => self.manager.activate_host(),
+                    _ => None,
+                };
+                if let Some(job) = job {
                     self.run_management(job, cx);
                 }
             }
@@ -1327,6 +1333,7 @@ impl BaroGuiView {
             "d" => Command::Remove,
             "r" if lens => Command::Restore,
             "p" if !lens => Command::Probe,
+            "u" if !lens => Command::ActivateHost,
             "b" => Command::Backup,
             "c" if !lens => Command::HostSettings,
             "g" if !lens => Command::PairOpenPanel,
@@ -1530,38 +1537,66 @@ impl BaroGuiView {
                 }
             }
         } else {
-            actions.push(("Add host", Command::New));
-            actions.push(("Pair & access grants", Command::PairOpenPanel));
-            if m.hosts.list().is_empty() {
-                content =
-                    content.child("Add a host to save its connection details on this device.");
-            } else {
-                actions.extend([
-                    ("Edit", Command::Edit),
-                    ("Daemon settings", Command::HostSettings),
-                    ("Test connection", Command::Probe),
-                    ("Remove", Command::Remove),
-                ]);
-            }
-            for (i, h) in m.hosts.list().iter().enumerate() {
-                let endpoints = h
-                    .endpoints
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                content = content.child(control(
-                    format!("{}    {endpoints}", h.label.as_str()),
-                    m.selected == i,
-                    Command::Select(i),
-                ));
-            }
+            return self.management_hosts_list(content, footer, control);
         }
         for (name, action) in actions {
             footer = footer.child(control(name.to_owned(), false, action));
         }
         (content, footer)
     }
+
+    fn management_hosts_list(
+        &self,
+        mut content: Stateful<Div>,
+        mut footer: Div,
+        control: &impl Fn(String, bool, Command) -> Stateful<Div>,
+    ) -> (Stateful<Div>, Div) {
+        let m = &self.manager;
+        let mut actions = vec![
+            ("Add host", Command::New),
+            ("Pair & access grants", Command::PairOpenPanel),
+        ];
+        if m.hosts.list().is_empty() {
+            content = content.child("Add a host to save its connection details on this device.");
+        } else {
+            if m.hosts
+                .list()
+                .get(m.selected)
+                .is_some_and(|h| m.hosts.is_inactive(h.label.as_str()))
+            {
+                actions.push(("Connect", Command::ActivateHost));
+            }
+            actions.extend([
+                ("Edit", Command::Edit),
+                ("Daemon settings", Command::HostSettings),
+                ("Test connection", Command::Probe),
+                ("Remove", Command::Remove),
+            ]);
+        }
+        for (i, h) in m.hosts.list().iter().enumerate() {
+            let endpoints = h
+                .endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if m.hosts.is_inactive(h.label.as_str()) {
+                "  ·  Inactive (imported)"
+            } else {
+                ""
+            };
+            content = content.child(control(
+                format!("{}    {endpoints}{suffix}", h.label.as_str()),
+                m.selected == i,
+                Command::Select(i),
+            ));
+        }
+        for (name, action) in actions {
+            footer = footer.child(control(name.to_owned(), false, action));
+        }
+        (content, footer)
+    }
+
     fn host_fields(
         &self,
         mut content: Stateful<Div>,

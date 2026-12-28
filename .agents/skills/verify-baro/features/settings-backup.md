@@ -15,7 +15,8 @@ Baro exports a versioned `baro.settings_backup.v1` file holding only allowlisted
 
 ## How to get to it (user POV)
 
-- Run `baro backup export --file <path>`, `baro backup validate --file <path>`, `baro backup preview --file <path>` and `baro backup restore --file <path> --yes` (all accept `--include`, `--hosts`, `--on-conflict fail|skip|overwrite` and `--json`).
+- Run `baro backup export --file <path> [--include <sections>] [--hosts <labels>] [--force] [--json]`, `baro backup validate --file <path> [--json]`, `baro backup preview --file <path> [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]` and `baro backup restore --file <path> --yes [--include <sections>] [--hosts <labels>] [--on-conflict fail|skip|overwrite] [--json]`.
+- Enable an imported-inactive host when ready to connect via `baro hosts enable <label>`, `c` in TUI Manage hosts, or **Connect** in GUI Manage hosts.
 - Press `b` in the `baro` TUI.
 - Choose **Back up or restore settings** from the desktop Command palette (`Ctrl+K`) or the **Manage** window.
 

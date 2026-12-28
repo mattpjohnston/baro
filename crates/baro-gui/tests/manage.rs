@@ -1381,7 +1381,10 @@ fn build_ordered_registry(
             icon: None,
         });
     }
-    Ok(HostRegistry { hosts })
+    Ok(HostRegistry {
+        hosts,
+        ..HostRegistry::default()
+    })
 }
 
 fn verify_tray_ids_across_reorder(

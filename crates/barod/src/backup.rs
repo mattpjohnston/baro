@@ -253,15 +253,70 @@ fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
     reject_symlink(path).and_then(|_| fs::rename(tmp, path))
 }
 
-fn sync_parent(path: &Path) {
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = fs::File::open(parent)
     {
-        let _ = dir.sync_all();
+        fs::File::open(parent)?.sync_all()
     }
     #[cfg(not(unix))]
-    let _ = path;
+    {
+        let _ = fs::metadata(parent)?;
+        Ok(())
+    }
+}
+
+fn already_exists_err(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "{}: file exists; choose another path or replace it",
+            path.display()
+        ),
+    )
+}
+
+/// Atomically publishes `tmp` at `path` only if `path` does not exist, preventing concurrent
+/// writers without `--force` from clobbering each other.
+fn publish_exclusive(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(already_exists_err(path)),
+        Err(err) if err.kind() == ErrorKind::Unsupported => {
+            let _ = fs::remove_file(tmp);
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(path).map_err(|open_err| {
+                if open_err.kind() == ErrorKind::AlreadyExists {
+                    already_exists_err(path)
+                } else {
+                    io::Error::new(open_err.kind(), format!("{}: {open_err}", path.display()))
+                }
+            })?;
+            let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(write_err) = write_res {
+                let _ = fs::remove_file(path);
+                return Err(write_err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("{}: {err}", path.display()),
+        )),
+    }
 }
 
 /// Checks that `path` is absent or a regular file, returning its current permission bits.
@@ -292,26 +347,25 @@ fn existing_regular_mode(path: &Path) -> io::Result<Option<u32>> {
 /// Returns `AlreadyExists` for an existing file without `replace`, `InvalidData` for symlinks or
 /// non-regular targets, or the underlying I/O error. A failed write leaves any previous file intact.
 pub fn write_backup_file(path: &Path, backup: &SettingsBackup, replace: bool) -> io::Result<()> {
-    if existing_regular_mode(path)?.is_some() && !replace {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "{}: file exists; choose another path or replace it",
-                path.display()
-            ),
-        ));
-    }
-    let mut json = backup
-        .to_json_pretty()
+    let bytes = backup
+        .to_validated_json_bytes()
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
-    json.push('\n');
-    let tmp = write_temp_sibling(path, json.as_bytes(), 0o600)
+    if existing_regular_mode(path)?.is_some() && !replace {
+        return Err(already_exists_err(path));
+    }
+    let tmp = write_temp_sibling(path, &bytes, 0o600)
         .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
-    if let Err(err) = commit_temp(&tmp, path) {
+    let publish = if replace {
+        commit_temp(&tmp, path)
+    } else {
+        publish_exclusive(&tmp, path, &bytes)
+    };
+    if let Err(err) = publish {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    sync_parent(path);
+    sync_parent(path)
+        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
     Ok(())
 }
 
@@ -531,10 +585,22 @@ pub fn restore_with_hook(
             write.staged = None;
         }
     }
-    for write in &writes {
-        sync_parent(&write.path);
-    }
+    sync_committed_parents(&writes)?;
     Ok(report(writes.iter().map(|w| w.file).collect()))
+}
+
+fn sync_committed_parents(writes: &[PendingWrite]) -> Result<(), RestoreError> {
+    for write in writes {
+        if let Err(err) = sync_parent(&write.path) {
+            let rollback = roll_back(writes);
+            return Err(RestoreError::Failed {
+                source: io::Error::new(err.kind(), format!("{}: {err}", write.path.display())),
+                rolled_back: rollback.is_ok(),
+                rollback_error: rollback.err(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn stage_all(
@@ -571,7 +637,8 @@ fn roll_back(committed: &[PendingWrite]) -> Result<(), String> {
                 })
             }),
             None => fs::remove_file(&write.path),
-        };
+        }
+        .and_then(|()| sync_parent(&write.path));
         if let Err(err) = result {
             failures.push(format!("{}: {err}", write.path.display()));
         }
@@ -635,6 +702,7 @@ mod tests {
                     endpoints: vec![Endpoint::parse("tcp://127.0.0.1:9").unwrap()],
                     icon: None,
                 }],
+                ..HostRegistry::default()
             },
         }
     }
@@ -866,5 +934,103 @@ mod tests {
         ));
         assert_eq!(snapshot(&dir), before);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_non_replacing_exports_never_clobber_each_other() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = temp_dir("race");
+        let file = Arc::new(dir.join("shared.json"));
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let file = Arc::clone(&file);
+            let barrier = Arc::clone(&barrier);
+            let mut settings = source_settings();
+            settings.hosts.upsert(HostEntry {
+                label: HostId::new(format!("worker-{idx}")).unwrap(),
+                endpoints: vec![
+                    Endpoint::parse(&format!("tcp://127.0.0.1:{}", 1000 + idx)).unwrap(),
+                ],
+                icon: None,
+            });
+            let (backup, _) =
+                build_backup(&settings, &ExportSelection::default(), export_meta()).unwrap();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                (
+                    idx,
+                    backup.clone(),
+                    write_backup_file(&file, &backup, false),
+                )
+            }));
+        }
+        let mut winners = Vec::new();
+        let mut exists_errs = 0usize;
+        for handle in handles {
+            let (idx, backup, res) = handle.join().unwrap();
+            match res {
+                Ok(()) => winners.push((idx, backup)),
+                Err(err) => {
+                    assert_eq!(
+                        err.kind(),
+                        ErrorKind::AlreadyExists,
+                        "unexpected write error on worker {idx}: {err}"
+                    );
+                    exists_errs += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one concurrent writer must win");
+        assert_eq!(exists_errs, workers - 1);
+        let on_disk = read_backup_file(&file).unwrap();
+        assert_eq!(on_disk, winners.first().unwrap().1);
+        assert!(snapshot(&dir).keys().all(|name| !name.contains(".tmp")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_export_preserves_existing_backup_even_with_replace() {
+        let dir = temp_dir("oversized-replace");
+        let file = dir.join("backup.json");
+        let valid_paths = paths_in(&dir);
+        let valid = source_settings();
+        let (valid_backup, _) =
+            build_backup(&valid, &ExportSelection::default(), export_meta()).unwrap();
+        write_backup_file(&file, &valid_backup, false).unwrap();
+        let original_bytes = fs::read(&file).unwrap();
+
+        let mut cfg = LensConfig::default();
+        let huge_filter = "z".repeat(60_000);
+        for idx in 0..20 {
+            let mut profile = Profile::preset(Lens::General);
+            profile.name = format!("Big {idx}");
+            profile.filter.clone_from(&huge_filter);
+            cfg.profiles.push(profile);
+        }
+        let huge_book = LensBook::try_from(cfg).unwrap();
+        fs::write(
+            &valid_paths.lenses,
+            serde_json::to_string_pretty(&huge_book).unwrap(),
+        )
+        .unwrap();
+
+        let err =
+            export_to_file(&valid_paths, &ExportSelection::default(), &file, true).unwrap_err();
+        assert!(matches!(
+            err,
+            ExportError::Invalid(BackupError::TooLarge { .. })
+        ));
+        assert_eq!(fs::read(&file).unwrap(), original_bytes);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_parent_resolves_relative_filenames_to_current_directory() {
+        // Relative filename has empty `parent()`; sync_parent must resolve it to "." cleanly.
+        assert!(sync_parent(Path::new("relative-backup.json")).is_ok());
     }
 }

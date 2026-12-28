@@ -516,6 +516,8 @@ pub enum HostEdit {
         icon: Option<String>,
     },
     Remove(String),
+    /// Enables an imported-inactive host so live clients may connect to it.
+    Activate(String),
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -871,6 +873,7 @@ impl HostEdit {
                     endpoints,
                     icon,
                 };
+                let activated_label = entry.label.as_str().to_owned();
                 if let Some(original) = original {
                     let current = registry
                         .hosts
@@ -878,14 +881,22 @@ impl HostEdit {
                         .find(|h| h.label.as_str() == original)
                         .ok_or_else(|| missing_host(&original))?;
                     *current = entry;
+                    registry.activate(&original);
                 } else {
                     registry.hosts.push(entry);
                 }
+                registry.activate(&activated_label);
             }
             Self::Remove(label) => {
                 if !registry.remove(&label) {
                     return Err(missing_host(&label));
                 }
+            }
+            Self::Activate(label) => {
+                if registry.get(&label).is_none() {
+                    return Err(missing_host(&label));
+                }
+                registry.activate(&label);
             }
         }
         Ok(())

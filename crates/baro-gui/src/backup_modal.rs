@@ -243,6 +243,59 @@ impl BackupModal {
         } else {
             (self.focus + len - 1) % len
         };
+        self.scroll_focused_into_view();
+    }
+
+    fn form_child_index(&self, control: BackupControl) -> Option<usize> {
+        let has_selection = self.mode == BackupMode::Export || self.loaded.is_some();
+        let hosts_shown = has_selection && self.sections.contains(BackupSection::Hosts);
+        let hosts_rows = if hosts_shown {
+            1 + self.hosts.len().max(1)
+        } else {
+            0
+        };
+        match control {
+            BackupControl::Mode => Some(0),
+            BackupControl::Path => Some(1),
+            BackupControl::Section(section) if has_selection => {
+                let offset = BackupSection::ALL
+                    .iter()
+                    .position(|s| *s == section)
+                    .unwrap_or(0);
+                Some(3 + offset)
+            }
+            BackupControl::Host(idx) if hosts_shown && idx < self.hosts.len() => Some(8 + idx),
+            BackupControl::Policy if self.mode == BackupMode::Restore && self.loaded.is_some() => {
+                Some(7 + hosts_rows)
+            }
+            BackupControl::Section(_)
+            | BackupControl::Host(_)
+            | BackupControl::Policy
+            | BackupControl::Cancel
+            | BackupControl::Primary => None,
+        }
+    }
+
+    fn preview_child_index(&self) -> usize {
+        let has_selection = self.mode == BackupMode::Export || self.loaded.is_some();
+        let mut idx = 2;
+        if has_selection {
+            idx += 5;
+            if self.sections.contains(BackupSection::Hosts) {
+                idx += 1 + self.hosts.len().max(1);
+            }
+        }
+        if self.mode == BackupMode::Restore && self.loaded.is_some() {
+            idx += 1;
+        }
+        // Skip the `Never included` line to reach the `Restore preview` region.
+        idx + 1
+    }
+
+    fn scroll_focused_into_view(&self) {
+        if let Some(idx) = self.form_child_index(self.focused()) {
+            self.scroll.scroll_to_item(idx);
+        }
     }
 
     fn scroll_by(&self, delta_px: f32) {
@@ -264,8 +317,14 @@ impl BackupModal {
         match key {
             "escape" => return self.cancel(),
             "tab" => self.move_focus(!shift),
-            "up" => self.focus = self.focus.saturating_sub(1),
-            "down" => self.focus = (self.focus + 1).min(self.controls().len().saturating_sub(1)),
+            "up" => {
+                self.focus = self.focus.saturating_sub(1);
+                self.scroll_focused_into_view();
+            }
+            "down" => {
+                self.focus = (self.focus + 1).min(self.controls().len().saturating_sub(1));
+                self.scroll_focused_into_view();
+            }
             "pageup" => self.scroll_by(-180.0),
             "pagedown" => self.scroll_by(180.0),
             "enter" if self.focused() == BackupControl::Cancel => return self.cancel(),
@@ -512,6 +571,7 @@ impl BackupModal {
                     BackupTone::Info
                 };
                 self.preview = Some(preview);
+                self.scroll.scroll_to_item(self.preview_child_index());
                 self.announce(tone, text);
             }
             Err(err) => self.announce(BackupTone::Error, format!("Preview failed: {err}")),
@@ -688,7 +748,7 @@ fn render_footer(
             ctl(BackupControl::Cancel),
             "backup-cancel-btn",
             modal.cancel_label(),
-            false,
+            ActionTone::Secondary,
             pal,
             radius,
             cx,
@@ -697,7 +757,14 @@ fn render_footer(
             ctl(BackupControl::Primary),
             "backup-primary-btn",
             modal.primary_label(),
-            true,
+            if modal
+                .preview_diff()
+                .is_some_and(PortableBackupDiff::is_blocked)
+            {
+                ActionTone::Blocked
+            } else {
+                ActionTone::Primary
+            },
             pal,
             radius,
             cx,
@@ -1063,26 +1130,46 @@ fn checkbox(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionTone {
+    Secondary,
+    Primary,
+    Blocked,
+}
+
 fn action_button(
     (control, focused, _): Ctl,
     id: &'static str,
     label: &'static str,
-    primary: bool,
+    tone: ActionTone,
     pal: &GuiPalette,
     radius: f32,
     cx: &mut Context<BaroGuiView>,
 ) -> Stateful<Div> {
+    let blocked = tone == ActionTone::Blocked;
     let el = toolbar_btn(
         id,
         label,
-        primary,
+        tone == ActionTone::Primary,
         pal,
         radius,
         cx.listener(move |this, _, _, cx| this.activate_backup_control(control, cx)),
     );
+    let el = if blocked {
+        el.bg(pal.bg_window)
+            .border_color(pal.border_hairline)
+            .text_color(pal.text_muted)
+            .aria_description("Blocked until conflicts or missing lenses are resolved")
+    } else {
+        el
+    };
     if focused {
         el.border_color(pal.accent)
-            .text_color(pal.text_primary)
+            .text_color(if blocked {
+                pal.text_secondary
+            } else {
+                pal.text_primary
+            })
             .aria_active_descendant()
     } else {
         el

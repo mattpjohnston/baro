@@ -1027,7 +1027,16 @@ fn render_host_list(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         render_hairline(frame, rule, palette);
     }
     if let Some(ftr) = chrome.ftr {
-        let hint = if width >= 96 {
+        let selected_inactive = hm
+            .selected_entry()
+            .is_some_and(|entry| hm.registry.is_inactive(entry.label.as_str()));
+        let hint = if selected_inactive {
+            if width >= 96 {
+                " [j/k] Select  [c] Connect  [e/Enter] Edit  [t] Probe  [d] Remove  [g] Reload  [Esc] Close"
+            } else {
+                " [c]Connect [e]Edit [t]Probe [d]Del [Esc]"
+            }
+        } else if width >= 96 {
             " [j/k] Select  [a] Add  [e/Enter] Edit  [t] Probe  [p] Pair  [d] Remove  [g] Reload  [Esc] Close"
         } else if width >= 56 {
             " [a]Add [e]Edit [t]Probe [p]Pair [d]Del [g]Rel [Esc]"
@@ -1071,8 +1080,14 @@ fn build_host_list_items(
             } else {
                 String::new()
             };
-            let (probe_text, probe_color) =
-                host_probe_badge(hm.probes.get(entry.label.as_str()), wide, palette);
+            let (probe_text, probe_color) = if hm.registry.is_inactive(entry.label.as_str()) {
+                (
+                    String::from(if wide { "inactive" } else { "off" }),
+                    palette.text_secondary,
+                )
+            } else {
+                host_probe_badge(hm.probes.get(entry.label.as_str()), wide, palette)
+            };
             let ep_budget = width
                 .saturating_sub(3 + label_w + 2 + display_width(&probe_text) + 2)
                 .max(10);

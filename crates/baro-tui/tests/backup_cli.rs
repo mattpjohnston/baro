@@ -402,11 +402,22 @@ fn restoring_hosts_never_opens_a_connection() -> TestResult {
     assert!(
         String::from_utf8(machine.read("hosts.json").unwrap_or_default())?.contains("listener")
     );
+    let listed = machine.json(&["hosts", "list", "--json"], 0)?;
+    assert_eq!(at(&listed, "/hosts/0/inactive"), true);
+    let text_list = machine.baro(&["hosts", "list"])?;
+    assert!(String::from_utf8_lossy(&text_list.stdout).contains("[inactive]"));
     match listener.accept() {
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
-        Ok((_, peer)) => Err(format!("restore connected to the imported host from {peer}").into()),
-        Err(err) => Err(err.into()),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Ok((_, peer)) => {
+            return Err(format!("restore connected to the imported host from {peer}").into());
+        }
+        Err(err) => return Err(err.into()),
     }
+    let enabled = machine.json(&["hosts", "enable", "listener", "--json"], 0)?;
+    assert_eq!(at(&enabled, "/enabled"), true);
+    let listed_after = machine.json(&["hosts", "list", "--json"], 0)?;
+    assert_eq!(at(&listed_after, "/hosts/0/inactive"), Value::Null);
+    Ok(())
 }
 
 #[test]

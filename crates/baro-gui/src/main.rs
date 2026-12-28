@@ -350,7 +350,13 @@ fn build_live_launch_plan(
         !cli.no_autostart,
         tick_ms,
     );
-    let plan = session.build_initial_plan(registry)?;
+    let explicit_hosts: Vec<&str> = cli
+        .host
+        .as_deref()
+        .into_iter()
+        .chain(cli.peers.iter().map(String::as_str))
+        .collect();
+    let plan = session.build_initial_plan(&registry.active_registry_with(&explicit_hosts))?;
     let mut state = GuiState::with_peers(
         plan.initial_slots.clone(),
         plan.active_idx,

@@ -15,9 +15,12 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hosts::{Endpoint, HostEntry, HostRegistry, is_valid_peer_host_key};
+use crate::hosts::{
+    Endpoint, HostEntry, HostRegistry, PeerOrigin, is_reserved_preference_key,
+    is_valid_peer_host_key,
+};
 use crate::preferences::ClientPreferences;
-use crate::profiles::{LensBook, LensConfig, Profile, SortBy};
+use crate::profiles::{LensBook, LensConfig, Profile, SortBy, unambiguous_legacy_host_key};
 use crate::types::HostId;
 
 /// Schema identifier written into every portable settings backup.
@@ -625,6 +628,27 @@ impl SettingsBackup {
         serde_json::to_string_pretty(&raw).map_err(|err| BackupError::Malformed(err.to_string()))
     }
 
+    /// Serializes the backup to canonical pretty JSON (with a trailing newline) and verifies that
+    /// the exact bytes stay within [`MAX_BACKUP_BYTES`] and pass [`Self::from_json_str`].
+    ///
+    /// # Errors
+    /// Returns [`BackupError::TooLarge`] or another [`BackupError`] if the serialized bytes would
+    /// not pass validation on restore.
+    pub fn to_validated_json_bytes(&self) -> Result<Vec<u8>, BackupError> {
+        let mut json = self.to_json_pretty()?;
+        json.push('\n');
+        if json.len() > MAX_BACKUP_BYTES {
+            return Err(BackupError::TooLarge { bytes: json.len() });
+        }
+        let reparsed = Self::from_json_str(&json)?;
+        if reparsed != *self {
+            return Err(BackupError::Malformed(String::from(
+                "exported backup failed round-trip verification",
+            )));
+        }
+        Ok(json.into_bytes())
+    }
+
     #[must_use]
     pub const fn meta(&self) -> &BackupMeta {
         &self.meta
@@ -915,21 +939,19 @@ pub struct ExportSelection {
     pub hosts: Option<BTreeSet<String>>,
 }
 
-/// Turns per-host checkbox choices into a host filter: `None` when every host is chosen.
+/// Turns per-host checkbox choices into an explicit host allowlist so unreviewed hosts added
+/// concurrently are never exported or restored unexpectedly.
 #[must_use]
 pub fn host_filter<'a>(
     choices: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> Option<BTreeSet<String>> {
-    let mut all = true;
-    let mut chosen = BTreeSet::new();
-    for (label, on) in choices {
-        if on {
-            chosen.insert(label.to_owned());
-        } else {
-            all = false;
-        }
-    }
-    (!all).then_some(chosen)
+    Some(
+        choices
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(label, _)| label.to_owned())
+            .collect(),
+    )
 }
 
 impl Default for ExportSelection {
@@ -1005,7 +1027,9 @@ pub fn build_backup(
             for endpoint in &entry.endpoints {
                 let round_trips = Endpoint::parse(&endpoint.to_string()).as_ref() == Ok(endpoint);
                 if is_portable(endpoint) && round_trips {
-                    endpoints.push(endpoint.clone());
+                    if !endpoints.contains(endpoint) {
+                        endpoints.push(endpoint.clone());
+                    }
                 } else {
                     report.omitted_endpoints.push(OmittedEndpoint {
                         host: entry.label.as_str().to_owned(),
@@ -1055,6 +1079,7 @@ pub fn build_backup(
         }),
         hosts,
     };
+    let _ = backup.to_validated_json_bytes()?;
     Ok((backup, report))
 }
 
@@ -1375,7 +1400,7 @@ pub fn plan_restore(
         .as_ref()
         .filter(|_| selection.sections.contains(BackupSection::HostPreferences))
     {
-        merge_host_preferences(&mut diff, &mut config, prefs);
+        merge_host_preferences(&mut diff, &mut config, prefs, &current.hosts);
     }
 
     let hosts = backup
@@ -1589,83 +1614,209 @@ fn merge_lenses(diff: &mut PortableBackupDiff, config: &mut LensConfig, incoming
         apply_order = status == EntryStatus::Unchanged || wrote;
     }
 
+    config.profiles =
+        merge_profile_list(&config.profiles, &incoming.profiles, &writes, apply_order);
+}
+
+fn merge_profile_list(
+    local_profiles: &[Profile],
+    incoming_profiles: &[Profile],
+    writes: &[bool],
+    apply_order: bool,
+) -> Vec<Profile> {
+    let find_local = |name: &str| {
+        let key = name.to_lowercase();
+        local_profiles.iter().find(|p| p.name.to_lowercase() == key)
+    };
     let write_for = |name: &str| {
         let key = name.to_lowercase();
-        incoming
-            .profiles
+        incoming_profiles
             .iter()
-            .zip(&writes)
+            .zip(writes)
             .find(|(p, _)| p.name.to_lowercase() == key)
             .map(|(p, write)| (p, *write))
     };
     let mut merged: Vec<Profile> =
-        Vec::with_capacity(config.profiles.len() + incoming.profiles.len());
+        Vec::with_capacity(local_profiles.len() + incoming_profiles.len());
     if apply_order {
-        for (profile, write) in incoming.profiles.iter().zip(&writes) {
-            match (write, find_local(&profile.name)) {
-                (false, Some(local)) => merged.push(local.clone()),
-                (true, _) => merged.push(profile.clone()),
-                (false, None) => {}
+        let mut common_slots: Vec<Profile> = Vec::new();
+        let mut before_common: Vec<Vec<Profile>> = Vec::new();
+        let mut pending_new: Vec<Profile> = Vec::new();
+        for (profile, write) in incoming_profiles.iter().zip(writes) {
+            if let Some(local) = find_local(&profile.name) {
+                before_common.push(std::mem::take(&mut pending_new));
+                common_slots.push(if *write {
+                    profile.clone()
+                } else {
+                    local.clone()
+                });
+            } else if *write {
+                pending_new.push(profile.clone());
             }
         }
-        for local in &config.profiles {
+        let mut common_iter = common_slots.into_iter().zip(before_common);
+        for local in local_profiles {
             if write_for(&local.name).is_none() {
                 merged.push(local.clone());
+            } else if let Some((chosen, prefix_new)) = common_iter.next() {
+                merged.extend(prefix_new);
+                merged.push(chosen);
             }
         }
+        merged.extend(pending_new);
     } else {
-        for local in &config.profiles {
+        for local in local_profiles {
             match write_for(&local.name) {
                 Some((profile, true)) => merged.push(profile.clone()),
                 _ => merged.push(local.clone()),
             }
         }
-        for (profile, write) in incoming.profiles.iter().zip(&writes) {
+        for (profile, write) in incoming_profiles.iter().zip(writes) {
             if *write && find_local(&profile.name).is_none() {
                 merged.push(profile.clone());
             }
         }
     }
-    config.profiles = merged;
+    merged
+}
+
+fn peer_key_origin(key: &str) -> Option<PeerOrigin> {
+    if key == "local" {
+        return Some(PeerOrigin::Local);
+    }
+    if let Some(rest) = key.strip_prefix("registry:") {
+        return HostId::new(rest)
+            .ok()
+            .map(|key| PeerOrigin::Registry { key });
+    }
+    if let Some(rest) = key.strip_prefix("alias:") {
+        return HostId::new(rest)
+            .ok()
+            .map(|label| PeerOrigin::CliAlias { label });
+    }
+    None
+}
+
+fn legacy_key_for_peer(key: &str, local_hosts: &HostRegistry) -> Option<String> {
+    let origin = peer_key_origin(key)?;
+    unambiguous_legacy_host_key(&origin, Some(local_hosts)).map(str::to_owned)
+}
+
+fn structured_shadow_for_legacy(
+    key: &str,
+    local_hosts: &HostRegistry,
+    orig_peer: &BTreeMap<String, String>,
+    incoming_peer: &BTreeMap<String, String>,
+) -> Option<(String, String)> {
+    let mut candidates = Vec::new();
+    if key == "local" {
+        candidates.push(String::from("local"));
+    } else if !is_reserved_preference_key(key) {
+        candidates.push(format!("registry:{key}"));
+        if local_hosts.get(key).is_none() {
+            candidates.push(format!("alias:{key}"));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|peer_key| !incoming_peer.contains_key(peer_key))
+        .find_map(|peer_key| orig_peer.get(&peer_key).map(|val| (peer_key, val.clone())))
 }
 
 fn merge_host_preferences(
     diff: &mut PortableBackupDiff,
     config: &mut LensConfig,
     incoming: &PortableHostPreferences,
+    local_hosts: &HostRegistry,
 ) {
     let names = lens_names(&config.profiles);
-    for (legacy, map) in [(true, &incoming.hosts), (false, &incoming.peer_hosts)] {
-        for (key, lens) in map {
-            let target = if legacy {
-                &mut config.hosts
-            } else {
-                &mut config.peer_hosts
-            };
-            let local = target.get(key).cloned();
-            let status = local.as_ref().map_or(EntryStatus::Added, |l| {
-                classify(&l.to_lowercase(), &lens.to_lowercase(), false)
-            });
-            let display_key = if legacy {
-                format!("{key} (legacy label)")
-            } else {
-                key.clone()
-            };
-            if diff.push(
-                BackupSection::HostPreferences,
-                display_key.clone(),
-                status,
-                local,
-                lens.clone(),
-            ) {
-                if names.contains(&lens.to_lowercase()) {
-                    target.insert(key.clone(), lens.clone());
+    let orig_legacy = config.hosts.clone();
+    let orig_peer = config.peer_hosts.clone();
+
+    for (key, lens) in &incoming.hosts {
+        let shadow_peer =
+            structured_shadow_for_legacy(key, local_hosts, &orig_peer, &incoming.peer_hosts);
+        let local = shadow_peer
+            .as_ref()
+            .map(|(_, val)| val.clone())
+            .or_else(|| orig_legacy.get(key).cloned());
+        let status = local.as_ref().map_or(EntryStatus::Added, |l| {
+            if l.eq_ignore_ascii_case(lens) {
+                if orig_legacy
+                    .get(key)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(lens))
+                {
+                    EntryStatus::Unchanged
                 } else {
-                    diff.missing_lens_references.push(MissingLensRef {
-                        key: display_key,
-                        lens: lens.clone(),
-                    });
+                    EntryStatus::Updated
                 }
+            } else {
+                EntryStatus::Conflict
+            }
+        });
+        let display_key = format!("{key} (legacy label)");
+        if diff.push(
+            BackupSection::HostPreferences,
+            display_key.clone(),
+            status,
+            local,
+            lens.clone(),
+        ) {
+            if names.contains(&lens.to_lowercase()) {
+                config.hosts.insert(key.clone(), lens.clone());
+                if let Some((peer_key, _)) = shadow_peer {
+                    config.peer_hosts.remove(&peer_key);
+                }
+            } else {
+                diff.missing_lens_references.push(MissingLensRef {
+                    key: display_key,
+                    lens: lens.clone(),
+                });
+            }
+        }
+    }
+
+    for (key, lens) in &incoming.peer_hosts {
+        let fallback_legacy = (!orig_peer.contains_key(key))
+            .then(|| {
+                legacy_key_for_peer(key, local_hosts)
+                    .and_then(|legacy| orig_legacy.get(&legacy).map(|val| (legacy, val.clone())))
+            })
+            .flatten();
+        let local = orig_peer
+            .get(key)
+            .cloned()
+            .or_else(|| fallback_legacy.as_ref().map(|(_, val)| val.clone()));
+        let status = local.as_ref().map_or(EntryStatus::Added, |l| {
+            if l.eq_ignore_ascii_case(lens) {
+                if orig_peer.contains_key(key) {
+                    EntryStatus::Unchanged
+                } else {
+                    EntryStatus::Updated
+                }
+            } else {
+                EntryStatus::Conflict
+            }
+        });
+        if diff.push(
+            BackupSection::HostPreferences,
+            key.clone(),
+            status,
+            local,
+            lens.clone(),
+        ) {
+            if names.contains(&lens.to_lowercase()) {
+                config.peer_hosts.insert(key.clone(), lens.clone());
+                if let Some((legacy_key, _)) = fallback_legacy
+                    && !incoming.hosts.contains_key(&legacy_key)
+                {
+                    config.hosts.remove(&legacy_key);
+                }
+            } else {
+                diff.missing_lens_references.push(MissingLensRef {
+                    key: key.clone(),
+                    lens: lens.clone(),
+                });
             }
         }
     }
@@ -1737,6 +1888,9 @@ fn merge_hosts(
                 endpoints,
                 icon: entry.icon.clone(),
             });
+            // Restored hosts stay inactive until explicitly enabled so restore never initiates
+            // a remote connection automatically.
+            registry.mark_inactive(entry.label.as_str());
         }
     }
     registry

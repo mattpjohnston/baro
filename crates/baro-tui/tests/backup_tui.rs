@@ -259,3 +259,133 @@ fn invalid_backup_reports_error_without_leaving_the_flow() -> Result<(), Box<dyn
     assert_eq!(state.input_mode, InputMode::Backup);
     Ok(())
 }
+
+#[test]
+fn interactive_export_excludes_host_added_concurrently_after_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = ConfigDir::new("concurrent-host")?;
+    fs::write(
+        dir.0.join("hosts.json"),
+        r#"{"hosts":[{"label":"reviewed","endpoints":[{"Tcp":{"host":"10.1.2.3","port":7878}}],"icon":null}]}"#,
+    )?;
+    let backup_file = dir.0.join("out.json");
+    let mut state = demo_state(&dir);
+    press(&mut state, KeyCode::Char('b'));
+    // Another client adds a host while the export form is open.
+    fs::write(
+        dir.0.join("hosts.json"),
+        r#"{"hosts":[{"label":"reviewed","endpoints":[{"Tcp":{"host":"10.1.2.3","port":7878}}],"icon":null},{"label":"unreviewed","endpoints":[{"Tcp":{"host":"10.9.9.9","port":7878}}],"icon":null}]}"#,
+    )?;
+    state.backup_ui.path = backup_file.display().to_string();
+    press(&mut state, KeyCode::Enter);
+    let exported = fs::read_to_string(&backup_file)?;
+    assert!(exported.contains("reviewed"));
+    assert!(
+        !exported.contains("unreviewed"),
+        "concurrently added host must not be exported silently: {exported}"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_reload_never_connects_to_restored_host_until_activated()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use baro_tui::host_manager::{HostCommand, HostEvent};
+    use barod::client::{LiveSessionConfig, MultiHostManager, load_host_registry};
+    use barod::preferences::HostEdit;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let dir = ConfigDir::new("live-inactive")?;
+    let backup_file = dir.0.join("incoming.json");
+    fs::write(
+        &backup_file,
+        format!(
+            r#"{{"schema":"baro.settings_backup.v1","created_at_ms":1,"app_version":"0.1.0","source_os":"linux","hosts":[{{"label":"peer-x","endpoints":["tcp://127.0.0.1:{port}"]}}]}}"#
+        ),
+    )?;
+
+    let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+    let initial_plan = session
+        .build_initial_plan(&load_host_registry(&dir.0.join("hosts.json"))?.active_registry())?;
+    let mut manager = MultiHostManager::start_plan(&initial_plan);
+    let mut state = AppState::with_peers(
+        initial_plan.initial_slots.clone(),
+        initial_plan.active_idx,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_plan_metadata(&initial_plan);
+    state.backup_ui.paths = dir.paths();
+
+    press(&mut state, KeyCode::Char('b'));
+    press(&mut state, KeyCode::Char(' '));
+    state.backup_ui.path = backup_file.display().to_string();
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Char('y'),
+        KeyCode::Esc,
+    ] {
+        press(&mut state, code);
+    }
+
+    let restored_reg = load_host_registry(&dir.0.join("hosts.json"))?;
+    assert!(restored_reg.is_inactive("peer-x"));
+    state.apply_external_prefs_batch(
+        Some(HostEvent::ExternalUpdated(Ok(restored_reg.clone()))),
+        None,
+        Some((&mut manager, &session)),
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert!(matches!(listener.accept(), Err(ref err) if err.kind() == io::ErrorKind::WouldBlock));
+
+    press(&mut state, KeyCode::Char('h'));
+    press(&mut state, KeyCode::Char('m'));
+    assert!(matches!(
+        state.take_host_command(),
+        Some(HostCommand::Reload)
+    ));
+    state.apply_external_prefs_batch(
+        Some(HostEvent::Reloaded(Ok(restored_reg.clone()))),
+        None,
+        Some((&mut manager, &session)),
+    );
+    let rendered = render_to_string(&state, 80, 24);
+    assert!(
+        rendered.contains("peer-x") && rendered.contains("inactive"),
+        "{rendered}"
+    );
+    press(&mut state, KeyCode::Char('c'));
+    assert!(matches!(
+        state.take_host_command(),
+        Some(HostCommand::Save { edit: HostEdit::Activate(ref label), .. }) if label == "peer-x"
+    ));
+
+    let mut active_reg = restored_reg;
+    active_reg.activate("peer-x");
+    state.apply_external_prefs_batch(
+        Some(HostEvent::Saved {
+            registry: active_reg,
+            focus_label: Some(String::from("peer-x")),
+            summary: String::from("Enabled host 'peer-x'."),
+        }),
+        None,
+        Some((&mut manager, &session)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if listener.accept().is_ok() {
+            connected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(connected, "explicit activation must connect the host");
+    Ok(())
+}

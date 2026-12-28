@@ -937,6 +937,7 @@ impl HostManagerState {
                 }
                 HostKeyOutcome::Redraw
             }
+            KeyCode::Char('c') if is_press => self.activate_selected_host(),
             KeyCode::Char('t') if is_press => {
                 if let Some(entry) = self.selected_entry().cloned() {
                     self.queue_probe(
@@ -964,6 +965,31 @@ impl HostManagerState {
             }
             _ => HostKeyOutcome::Ignore,
         }
+    }
+
+    fn activate_selected_host(&mut self) -> HostKeyOutcome {
+        let Some(label) = self
+            .selected_entry()
+            .map(|entry| entry.label.as_str().to_owned())
+        else {
+            self.banner = Some(HostBanner::info("No saved host selected to enable."));
+            return HostKeyOutcome::Redraw;
+        };
+        if self.registry.is_inactive(&label) {
+            self.pending_io = true;
+            self.conflict = false;
+            self.banner = Some(HostBanner::info(format!("Enabling host '{label}'...")));
+            self.queued_commands.push(HostCommand::Save {
+                expected: self.registry.clone(),
+                edit: HostEdit::Activate(label.clone()),
+                focus_label: Some(label),
+            });
+        } else {
+            self.banner = Some(HostBanner::info(format!(
+                "Host '{label}' is already enabled."
+            )));
+        }
+        HostKeyOutcome::Redraw
     }
 
     fn handle_edit_key(&mut self, key: KeyEvent) -> HostKeyOutcome {

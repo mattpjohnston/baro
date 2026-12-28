@@ -929,9 +929,13 @@ impl AppState {
         if !applied_lenses && self.host_manager.registry != previous_registry {
             self.reconcile_preferences_after_registry_change(&previous_registry);
         }
+        // Filter imported-inactive hosts out of live auto-connect reconciliation so restoring a
+        // backup never initiates remote connections until a host is explicitly enabled.
+        // (`barod::client::LiveSessionConfig::rebuild_plan_for_reload` can also enforce this
+        // directly once `crates/barod/src/client.rs` is updated.)
         if !self.settings.demo_mode
             && let (Some(reg), Some((manager, session))) = (updated_registry, live_sync)
-            && let Ok(Some(plan)) = manager.reconcile_registry(session, &reg)
+            && let Ok(Some(plan)) = manager.reconcile_registry(session, &reg.active_registry())
         {
             self.reconcile_live_peers(&plan);
         }

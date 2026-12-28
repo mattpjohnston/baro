@@ -74,6 +74,7 @@ fn seed_sandbox(dir: &Path) -> Result<SettingsPaths, Box<dyn std::error::Error>>
                 endpoints: vec![Endpoint::parse("tcp://127.0.0.1:9")?],
                 icon: None,
             }],
+            ..HostRegistry::default()
         },
     )?;
     barod::client::edit_lenses(|config| {
@@ -291,12 +292,120 @@ fn verify_restore_and_manage(
     vcx.simulate_keystrokes("escape");
     assert!(!vcx.read_entity(view, |v, _| v.backup.open));
     assert!(vcx.debug_bounds("baro-backup-dialog").is_none());
+    // Restored host is marked inactive until explicitly activated in Manage hosts.
+    let restored_hosts = barod::client::load_host_registry(&dir.join("hosts.json"))?;
+    assert!(restored_hosts.is_inactive("lab"));
     vcx.simulate_keystrokes("ctrl-shift-m");
     assert!(vcx.debug_bounds("management-Backup").is_some());
     vcx.simulate_keystrokes("b");
     assert!(vcx.read_entity(view, |v, _| v.backup.open));
     assert!(vcx.debug_bounds("baro-management").is_none());
     vcx.simulate_keystrokes("escape");
+    Ok(())
+}
+
+#[test]
+fn gui_live_reload_keeps_restored_host_offline_until_enabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use barod::client::{LiveSessionConfig, MultiHostManager};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+
+    let dir = std::env::temp_dir().join(format!("baro-gui-inactive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let paths = SettingsPaths {
+        preferences: ClientPreferencesTarget::canonical(dir.join("preferences.json"), None),
+        lenses: dir.join("lenses.json"),
+        hosts: dir.join("hosts.json"),
+    };
+    let backup_file = dir.join("hosts-backup.json");
+    std::fs::write(
+        &backup_file,
+        format!(
+            r#"{{"schema":"baro.settings_backup.v1","created_at_ms":1,"app_version":"0.1.0","source_os":"linux","hosts":[{{"label":"gui-peer","endpoints":["tcp://127.0.0.1:{port}"]}}]}}"#
+        ),
+    )?;
+
+    let session = LiveSessionConfig::new(None, Vec::new(), false, 1_000);
+    let empty_reg = HostRegistry::default();
+    let plan = session.build_initial_plan(&empty_reg)?;
+    let manager = MultiHostManager::start_plan(&plan);
+    let state = GuiState::with_peers(
+        plan.initial_slots.clone(),
+        plan.active_idx,
+        GuiThemeMode::Dark,
+        Density::Comfortable,
+        None,
+    )
+    .with_plan_endpoints(&plan);
+
+    let mut cx = TestAppContext::single();
+    let window = cx.open_window(size(px(1120.0), px(700.0)), |window, cx| {
+        let mut view = BaroGuiView::new(state, TelemetrySource::LiveMulti(manager), window, cx);
+        view.set_live_session(session.clone(), empty_reg.clone());
+        view.backup.paths = paths.clone();
+        view
+    });
+    let view = window.root(&mut cx)?;
+    let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+    vcx.refresh()?;
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| view.update(cx, BaroGuiView::open_settings_backup));
+    vcx.simulate_keystrokes("space");
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| v.backup.path = backup_file.display().to_string());
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let restored_reg = barod::client::load_host_registry(&paths.hosts)?;
+    assert!(restored_reg.is_inactive("gui-peer"));
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.apply_external_preferences(Ok(v.state.lenses.clone()), Ok(restored_reg.clone()));
+        });
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        matches!(listener.accept(), Err(ref err) if err.kind() == ErrorKind::WouldBlock),
+        "GUI live reload must never auto-connect an imported-inactive host"
+    );
+
+    let mut active_reg = restored_reg;
+    active_reg.activate("gui-peer");
+    assert!(!active_reg.is_inactive("gui-peer"));
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.apply_external_preferences(Ok(v.state.lenses.clone()), Ok(active_reg.clone()));
+        });
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut connected = false;
+    while std::time::Instant::now() < deadline {
+        if listener.accept().is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        connected,
+        "explicitly activating an imported host should connect it on live reload"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 

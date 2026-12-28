@@ -70,6 +70,7 @@ fn custom_settings() -> TestResult<CurrentSettings> {
                 host("paired-only", &[&format!("pair://{EID}")])?,
                 host("ci", &["tcp://ci.example.com:7878"])?,
             ],
+            ..HostRegistry::default()
         },
     })
 }
@@ -293,6 +294,8 @@ fn preview_classifies_entries_and_policies_decide_conflicts() {
     );
     let hosts = plan.hosts.clone().unwrap();
     assert_eq!(hosts.list().len(), 2);
+    assert!(hosts.is_inactive("lab") && hosts.is_inactive("ci"));
+    assert_eq!(hosts.active_registry().list(), []);
     assert!(
         hosts
             .list()
@@ -313,6 +316,7 @@ fn preview_classifies_entries_and_policies_decide_conflicts() {
             )
             .unwrap(),
         ],
+        ..HostRegistry::default()
     };
     let fail = plan_restore(&backup, &local, &selection, ConflictPolicy::Fail).unwrap();
     assert!(fail.diff.is_blocked());
@@ -497,5 +501,294 @@ fn selection_must_match_backup_contents() {
     assert_eq!(
         "OVERWRITE".parse::<ConflictPolicy>(),
         Ok(ConflictPolicy::Overwrite)
+    );
+}
+
+#[test]
+fn export_deduplicates_portable_endpoints_and_enforces_size_limit() {
+    let mut current = custom_settings().unwrap();
+    current.hosts.upsert(
+        host(
+            "dup",
+            &[
+                "tcp://10.0.0.9:7878",
+                "ssh://me@dup.example.com",
+                "tcp://10.0.0.9:7878",
+            ],
+        )
+        .unwrap(),
+    );
+    let (backup, _) = build_backup(&current, &ExportSelection::default(), meta()).unwrap();
+    let dup = backup
+        .hosts()
+        .iter()
+        .find(|h| h.label.as_str() == "dup")
+        .unwrap();
+    assert_eq!(dup.endpoints.len(), 2);
+    let bytes = backup.to_validated_json_bytes().unwrap();
+    let reparsed = SettingsBackup::from_json_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(reparsed, backup);
+
+    // Oversized export (> 1 MiB) fails cleanly before writing.
+    let mut big = CurrentSettings::default();
+    let mut cfg = LensConfig::default();
+    let huge_filter = "x".repeat(60_000);
+    for idx in 0..20 {
+        let mut profile = Profile::preset(Lens::General);
+        profile.name = format!("Lens {idx}");
+        profile.filter.clone_from(&huge_filter);
+        cfg.profiles.push(profile);
+    }
+    big.lenses = LensBook::try_from(cfg).unwrap();
+    let err = build_backup(&big, &ExportSelection::default(), meta()).unwrap_err();
+    assert_eq!(err.code(), "too_large");
+}
+
+#[test]
+fn merge_lenses_preserves_local_only_positions_without_unpreviewed_reorder() {
+    let mut local_cfg = LensConfig {
+        hide_auto: false,
+        profiles: vec![
+            {
+                let mut custom = Profile::preset(Lens::General);
+                custom.name = String::from("Custom");
+                custom
+            },
+            Profile::preset(Lens::Agents),
+            Profile::preset(Lens::MlCompute),
+        ],
+        ..LensConfig::default()
+    };
+    let local = CurrentSettings {
+        lenses: LensBook::try_from(local_cfg.clone()).unwrap(),
+        ..CurrentSettings::default()
+    };
+    let incoming_same = CurrentSettings {
+        lenses: LensBook::try_from(LensConfig {
+            hide_auto: false,
+            profiles: vec![
+                Profile::preset(Lens::Agents),
+                Profile::preset(Lens::MlCompute),
+            ],
+            ..LensConfig::default()
+        })
+        .unwrap(),
+        ..CurrentSettings::default()
+    };
+    let backup_same = export_all(&incoming_same).unwrap();
+    let plan = plan_restore(
+        &backup_same,
+        &local,
+        &RestoreSelection {
+            sections: SectionSet::parse_list("lenses").unwrap(),
+            hosts: None,
+        },
+        ConflictPolicy::Fail,
+    )
+    .unwrap();
+    assert!(
+        plan.lenses.is_none(),
+        "local-only Custom must stay in place when common order is unchanged: {:#?}",
+        plan.lenses
+    );
+
+    // Adding a new lens positioned before Development keeps Custom at index 0 and is idempotent.
+    let mut build = Profile::preset(Lens::General);
+    build.name = String::from("Build farm");
+    let incoming_new = CurrentSettings {
+        lenses: LensBook::try_from(LensConfig {
+            hide_auto: false,
+            profiles: vec![
+                build,
+                Profile::preset(Lens::Agents),
+                Profile::preset(Lens::MlCompute),
+            ],
+            ..LensConfig::default()
+        })
+        .unwrap(),
+        ..CurrentSettings::default()
+    };
+    let backup_new = export_all(&incoming_new).unwrap();
+    let plan = plan_restore(
+        &backup_new,
+        &local,
+        &RestoreSelection {
+            sections: SectionSet::parse_list("lenses").unwrap(),
+            hosts: None,
+        },
+        ConflictPolicy::Fail,
+    )
+    .unwrap();
+    let merged = plan.lenses.unwrap();
+    let names: Vec<&str> = merged
+        .config()
+        .profiles
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["Custom", "Build farm", "Development", "Compute"]);
+    local_cfg = merged.config().clone();
+    let after = CurrentSettings {
+        lenses: LensBook::try_from(local_cfg).unwrap(),
+        ..CurrentSettings::default()
+    };
+    let second = plan_restore(
+        &backup_new,
+        &after,
+        &RestoreSelection {
+            sections: SectionSet::parse_list("lenses").unwrap(),
+            hosts: None,
+        },
+        ConflictPolicy::Fail,
+    )
+    .unwrap();
+    assert!(second.lenses.is_none(), "second restore must be idempotent");
+}
+
+#[test]
+fn legacy_and_structured_host_preferences_trigger_conflict_handling() {
+    // Local legacy hosts["lab"] = "Gaming" vs incoming peer_hosts["registry:lab"] = "Server".
+    let mut local_cfg = LensConfig::default();
+    local_cfg
+        .hosts
+        .insert(String::from("lab"), String::from("Gaming"));
+    let local = CurrentSettings {
+        lenses: LensBook::try_from(local_cfg).unwrap(),
+        hosts: HostRegistry {
+            hosts: vec![host("lab", &["tcp://10.0.0.5:7878"]).unwrap()],
+            ..HostRegistry::default()
+        },
+        ..CurrentSettings::default()
+    };
+    let incoming_peer = SettingsBackup::from_json_str(&backup_json(
+        r#""host_preferences":{"peer_hosts":{"registry:lab":"Server"}}"#,
+    ))
+    .unwrap();
+    let sel = RestoreSelection::everything_in(&incoming_peer);
+    let fail = plan_restore(&incoming_peer, &local, &sel, ConflictPolicy::Fail).unwrap();
+    assert!(fail.diff.is_blocked());
+    assert_eq!(fail.diff.counts.conflicts, 1);
+
+    let skip = plan_restore(&incoming_peer, &local, &sel, ConflictPolicy::Skip).unwrap();
+    assert!(
+        skip.lenses.is_none(),
+        "skip must preserve legacy hosts[lab]=Gaming"
+    );
+
+    let over = plan_restore(&incoming_peer, &local, &sel, ConflictPolicy::Overwrite).unwrap();
+    let book = over.lenses.unwrap();
+    assert_eq!(
+        book.config()
+            .peer_hosts
+            .get("registry:lab")
+            .map(String::as_str),
+        Some("Server")
+    );
+    assert!(
+        !book.config().hosts.contains_key("lab"),
+        "overwrite clears superseded legacy key"
+    );
+
+    // Mirror: local peer_hosts["registry:lab"] = "Gaming" vs incoming legacy hosts["lab"] = "Server".
+    let mut local_peer_cfg = LensConfig::default();
+    local_peer_cfg
+        .peer_hosts
+        .insert(String::from("registry:lab"), String::from("Gaming"));
+    let local_peer = CurrentSettings {
+        lenses: LensBook::try_from(local_peer_cfg).unwrap(),
+        hosts: local.hosts.clone(),
+        ..CurrentSettings::default()
+    };
+    let incoming_legacy = SettingsBackup::from_json_str(&backup_json(
+        r#""host_preferences":{"hosts":{"lab":"Server"}}"#,
+    ))
+    .unwrap();
+    let sel_legacy = RestoreSelection::everything_in(&incoming_legacy);
+    let fail2 = plan_restore(
+        &incoming_legacy,
+        &local_peer,
+        &sel_legacy,
+        ConflictPolicy::Fail,
+    )
+    .unwrap();
+    assert!(fail2.diff.is_blocked());
+    assert_eq!(fail2.diff.counts.conflicts, 1);
+    let skip2 = plan_restore(
+        &incoming_legacy,
+        &local_peer,
+        &sel_legacy,
+        ConflictPolicy::Skip,
+    )
+    .unwrap();
+    assert!(skip2.lenses.is_none());
+    let over2 = plan_restore(
+        &incoming_legacy,
+        &local_peer,
+        &sel_legacy,
+        ConflictPolicy::Overwrite,
+    )
+    .unwrap();
+    let book2 = over2.lenses.unwrap();
+    assert_eq!(
+        book2.config().hosts.get("lab").map(String::as_str),
+        Some("Server")
+    );
+    assert!(!book2.config().peer_hosts.contains_key("registry:lab"));
+}
+
+#[test]
+fn host_filter_never_collapses_all_selected_to_unrestricted() {
+    let mut current = custom_settings().unwrap();
+    let filter = baro_core::backup::host_filter([("ci", true)]);
+    assert_eq!(filter, Some(BTreeSet::from([String::from("ci")])));
+    // Another client adds a new host before export runs.
+    current
+        .hosts
+        .upsert(host("unreviewed", &["tcp://10.0.0.99:7878"]).unwrap());
+    let (backup, _) = build_backup(
+        &current,
+        &ExportSelection {
+            sections: SectionSet::all(),
+            hosts: filter,
+        },
+        meta(),
+    )
+    .unwrap();
+    let labels: Vec<&str> = backup.hosts().iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(labels, ["ci"]);
+}
+
+#[test]
+fn rejects_malformed_tcp_authorities_and_accepts_ipv6() {
+    for bad in [
+        "tcp://lab:bad:443",
+        "tcp://::1:443",
+        "tcp://[not-ipv6]:443",
+        "tcp://lab:+443",
+        "tcp://lab?x:443",
+        "tcp://.bad:443",
+        "tcp://-bad:443",
+        "tcp://:443",
+        "tcp://lab:0",
+        "tcp://lab:99999",
+    ] {
+        let doc = backup_json(&format!(
+            r#""hosts":[{{"label":"lab","endpoints":["{bad}"]}}]"#
+        ));
+        assert_eq!(
+            code(&doc),
+            "invalid_endpoint",
+            "expected rejection for {bad}"
+        );
+    }
+    let ipv6 = backup_json(r#""hosts":[{"label":"v6","endpoints":["tcp://[::1]:47621"]}]"#);
+    let parsed = SettingsBackup::from_json_str(&ipv6).unwrap();
+    assert_eq!(
+        parsed
+            .hosts()
+            .first()
+            .and_then(|h| h.endpoints.first())
+            .map(ToString::to_string),
+        Some(String::from("tcp://[::1]:47621"))
     );
 }

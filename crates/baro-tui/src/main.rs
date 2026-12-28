@@ -494,6 +494,13 @@ enum HostsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Enable an imported-inactive host so live clients may connect to it.
+    Enable {
+        label: String,
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe reachability, transport, RTT, and buffered history depth.
     Check {
         target: Option<String>,
@@ -1082,22 +1089,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
     let reg_path = default_hosts_registry_path();
     let mut out = io::stdout().lock();
     let response = match action {
-        HostsAction::List { json } => {
-            let registry = load_host_registry_sanitized(&reg_path)?;
-            if *json {
-                let entries: Vec<_> = registry.list().iter().map(host_entry_json).collect();
-                serde_json::json!({"hosts": entries})
-            } else {
-                if registry.list().is_empty() {
-                    writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
-                }
-                for entry in registry.list() {
-                    let uris: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
-                    writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
-                }
-                return Ok(());
-            }
-        }
+        HostsAction::List { json } => return list_hosts_cmd(&reg_path, *json, &mut out),
         HostsAction::Add {
             label,
             endpoints,
@@ -1135,7 +1127,7 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
             let entry = updated
                 .get(host_id.as_str())
                 .ok_or("Saved host missing from registry")?;
-            serde_json::json!({"host":host_entry_json(entry), "replaced":replaced})
+            serde_json::json!({"host":host_entry_json(entry, false), "replaced":replaced})
         }
         HostsAction::Remove { label, json } => {
             edit_hosts(|_| Ok(HostEdit::Remove(label.clone())))?;
@@ -1144,6 +1136,17 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
                 return Ok(());
             }
             serde_json::json!({"removed":true, "label":label})
+        }
+        HostsAction::Enable { label, json } => {
+            let updated = edit_hosts(|_| Ok(HostEdit::Activate(label.clone())))?;
+            if !json {
+                writeln!(out, "Enabled host {label}")?;
+                return Ok(());
+            }
+            let entry = updated
+                .get(label)
+                .ok_or("Enabled host missing from registry")?;
+            serde_json::json!({"enabled":true, "host":host_entry_json(entry, false)})
         }
         HostsAction::Check { target, json } => {
             return check_hosts(
@@ -1158,9 +1161,47 @@ fn handle_hosts_cmd(action: &HostsAction) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-fn host_entry_json(entry: &HostEntry) -> serde_json::Value {
+fn list_hosts_cmd(
+    reg_path: &Path,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = load_host_registry_sanitized(reg_path)?;
+    if json {
+        let entries: Vec<_> = registry
+            .list()
+            .iter()
+            .map(|entry| host_entry_json(entry, registry.is_inactive(entry.label.as_str())))
+            .collect();
+        writeln!(out, "{}", serde_json::json!({"hosts": entries}))?;
+        return Ok(());
+    }
+    if registry.list().is_empty() {
+        writeln!(out, "No remote hosts configured ({})", reg_path.display())?;
+    }
+    for entry in registry.list() {
+        let uris: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
+        if registry.is_inactive(entry.label.as_str()) {
+            writeln!(
+                out,
+                "{}\t{}\t[inactive]",
+                entry.label.as_str(),
+                uris.join(",")
+            )?;
+        } else {
+            writeln!(out, "{}\t{}", entry.label.as_str(), uris.join(","))?;
+        }
+    }
+    Ok(())
+}
+
+fn host_entry_json(entry: &HostEntry, inactive: bool) -> serde_json::Value {
     let endpoints: Vec<_> = entry.endpoints.iter().map(ToString::to_string).collect();
-    serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon})
+    if inactive {
+        serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon, "inactive":true})
+    } else {
+        serde_json::json!({"label":entry.label, "endpoints":endpoints, "icon":entry.icon})
+    }
 }
 
 fn check_hosts(
@@ -1925,7 +1966,13 @@ fn run_live_multi(
         !cli.no_autostart,
         cli.tick_ms,
     );
-    let plan = session.build_initial_plan(&registry)?;
+    let explicit_hosts: Vec<&str> = cli
+        .host
+        .as_deref()
+        .into_iter()
+        .chain(cli.peers.iter().map(String::as_str))
+        .collect();
+    let plan = session.build_initial_plan(&registry.active_registry_with(&explicit_hosts))?;
     let source_kind = if cli.no_autostart && cli.host.is_none() && cli.peers.is_empty() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
@@ -3082,6 +3129,7 @@ fn execute_host_command(cmd: HostCommand, watch: &mut PrefsWatchState) -> HostEv
                     ..
                 } => format!("Saved host '{label}'."),
                 HostEdit::Remove(label) => format!("Removed host '{label}'."),
+                HostEdit::Activate(label) => format!("Enabled host '{label}'."),
             };
             match save_host(&expected, edit) {
                 Ok(registry) => {
