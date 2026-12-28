@@ -381,6 +381,50 @@ pub fn write_backup_file(
     write_backup_file_with(path, backup, replace, &PUBLISH_OPS)
 }
 
+/// Rejects directory/trailing-separator paths and acquires a sibling `.lock` without ever
+/// creating missing parent directories.
+fn lock_export_target(path: &Path) -> io::Result<fs::File> {
+    reject_directory_export_path(path)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: refusing to write backup to a directory path",
+                path.display()
+            ),
+        ));
+    };
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    let lock_path = parent_dir(path).join(lock_name);
+    let _ = reject_symlink(&lock_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn reject_directory_export_path(path: &Path) -> io::Result<()> {
+    let raw = path.as_os_str().to_string_lossy();
+    let ends_with_sep = raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\'));
+    if ends_with_sep || path.file_name().is_none() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: refusing to write backup to a directory path",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn write_backup_file_with(
     path: &Path,
     backup: &SettingsBackup,
@@ -389,6 +433,7 @@ fn write_backup_file_with(
 ) -> Result<(), BackupExportError> {
     let with_path =
         |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
+    reject_directory_export_path(path)?;
     let bytes = backup
         .to_validated_json_bytes()
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
@@ -398,9 +443,8 @@ fn write_backup_file_with(
     }
     // Held until return, so a failing export cannot roll back over a newer successful one.
     let _lock = if replace {
-        // Taking the lock would otherwise create a missing (possibly mistyped) directory.
         fs::metadata(parent_dir(path)).map_err(with_path)?;
-        let lock = lock_client_preferences(path).map_err(with_path)?;
+        let lock = lock_export_target(path).map_err(with_path)?;
         existing_mode = existing_regular_mode(path)?;
         Some(lock)
     } else {
@@ -1219,6 +1263,10 @@ mod tests {
         )
         .unwrap();
         write_backup_file(&dir.join("typo/backup.json"), &backup, true).unwrap_err();
+        assert!(!dir.join("typo").exists());
+        write_backup_file(&dir.join("typo/"), &backup, true).unwrap_err();
+        assert!(!dir.join("typo").exists());
+        write_backup_file(&dir.join("typo/"), &backup, false).unwrap_err();
         assert!(!dir.join("typo").exists());
         let _ = fs::remove_dir_all(dir);
     }

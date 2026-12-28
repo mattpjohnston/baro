@@ -1229,7 +1229,7 @@ fn check_hosts(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single;
     let active;
-    let mut skipped = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let entries = if let Some(raw) = target {
         let (safe_label, endpoints) =
             resolve_host_endpoints_from_registry(raw, registry, "baro hosts check")?;
@@ -1251,7 +1251,7 @@ fn check_hosts(
                 .iter()
                 .map(|entry| entry.label.as_str())
                 .filter(|label| registry.is_inactive(label))
-                .map(printable_host_label),
+                .map(|raw| (raw.to_owned(), printable_host_label(raw).to_owned())),
         );
         active = registry.active_registry();
         active.list()
@@ -1284,24 +1284,36 @@ fn check_hosts(
         }
     }
     if json {
+        let skipped_display: Vec<&str> = skipped.iter().map(|(_, disp)| disp.as_str()).collect();
         let report = serde_json::json!({
-            "checked":entries.len(), "failed":failed, "results":results, "skipped_inactive":skipped,
+            "checked":entries.len(), "failed":failed, "results":results, "skipped_inactive":skipped_display,
         });
         writeln!(out, "{report}")?;
     } else if entries.is_empty() && skipped.is_empty() {
         writeln!(out, "No remote hosts configured.")?;
     } else {
-        for label in &skipped {
-            writeln!(
-                out,
-                "SKIP {label}  Inactive. Run `baro hosts enable {label}` to include it."
-            )?;
+        for (raw, disp) in &skipped {
+            let cmd = inactive_enable_command(raw, disp);
+            writeln!(out, "SKIP {disp}  Inactive. Run `{cmd}` to include it.")?;
         }
     }
     if failed > 0 {
         return Err(format!("{failed} host probe(s) failed").into());
     }
     Ok(())
+}
+
+fn inactive_enable_command(raw_label: &str, display_label: &str) -> String {
+    if raw_label == display_label
+        && !display_label.is_empty()
+        && display_label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        format!("baro hosts enable {display_label}")
+    } else {
+        String::from("baro hosts enable <label>")
+    }
 }
 
 fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -4280,6 +4292,22 @@ mod tests {
                 "--once"
             ])),
             to_os(&["baro", "-S", "baro://host/linux-ml", "--once"])
+        );
+    }
+
+    #[test]
+    fn inactive_enable_command_uses_placeholder_for_unsafe_or_redacted_labels() {
+        assert_eq!(
+            inactive_enable_command("lab", "lab"),
+            "baro hosts enable lab"
+        );
+        assert_eq!(
+            inactive_enable_command("office pc", "office pc"),
+            "baro hosts enable <label>"
+        );
+        assert_eq!(
+            inactive_enable_command("tcp://secret:47621", "endpoint"),
+            "baro hosts enable <label>"
         );
     }
 }
