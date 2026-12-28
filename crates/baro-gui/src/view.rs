@@ -1200,6 +1200,9 @@ impl BaroGuiView {
         if self.state.palette_open {
             return Some("palette");
         }
+        if self.backup.open {
+            return Some("backup");
+        }
         if self.state.is_report_modal_open() {
             return Some(if self.state.is_report_reopened() {
                 "report_offline"

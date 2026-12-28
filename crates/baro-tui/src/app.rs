@@ -668,6 +668,7 @@ impl AppState {
                 SettingsTab::Preferences => Some("preferences"),
             },
             InputMode::Help => Some("help"),
+            InputMode::Backup => Some("backup"),
             InputMode::ReportPreview => {
                 if self.offline_only {
                     Some("report_offline")

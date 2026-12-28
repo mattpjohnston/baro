@@ -333,9 +333,16 @@ fn build_live_launch_plan(
         if alias.eq_ignore_ascii_case("local") {
             None
         } else {
-            if registry.get(alias).is_none() {
+            let Some(entry) = registry.get(alias) else {
                 return Err(format!(
                     "unknown host `{alias}` (add via `baro hosts add` before opening via `baro://`)"
+                )
+                .into());
+            };
+            if registry.is_inactive(entry.label.as_str()) {
+                return Err(format!(
+                    "host `{}` is inactive (enable it in Manage hosts before opening via `baro://`)",
+                    entry.label.as_str()
                 )
                 .into());
             }

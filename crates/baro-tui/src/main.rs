@@ -2258,6 +2258,13 @@ fn run_handoff_open_live(
                     "unknown host `{alias}` (add via `baro hosts add` before opening via `baro://`)"
                 )));
             };
+            if registry.is_inactive(entry.label.as_str()) {
+                let disp = printable_host_label(entry.label.as_str());
+                let cmd = inactive_enable_command(entry.label.as_str(), disp);
+                return Err(cli_runtime_err(format!(
+                    "host `{disp}` is inactive (run `{cmd}` before opening via `baro://`)"
+                )));
+            }
             Some(entry.clone())
         }
     };
@@ -2313,7 +2320,7 @@ fn run_handoff_open_live(
 
     let host_target = target_remote.map(|entry| entry.label.as_str().to_owned());
     let session = LiveSessionConfig::new(host_target, Vec::new(), !args.no_autostart, args.tick_ms);
-    let plan = session.build_initial_plan(&registry)?;
+    let plan = session.build_initial_plan(&registry.active_registry())?;
     let source_kind = if args.no_autostart && request.host.is_none() {
         baro_core::report::ReplaySourceKind::LocalCollector
     } else {
