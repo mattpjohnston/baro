@@ -846,13 +846,14 @@ impl PairHelperClient {
                 Some(&target_str),
                 admin_owned.as_deref(),
                 None,
+                None,
             )?;
             return Ok(true);
         }
         if !self.has_active_persisted_grants() {
             return Ok(false);
         }
-        self.spawn_helper_under_lock(None, Some(&target_str), admin_owned.as_deref(), None)?;
+        self.spawn_helper_under_lock(None, Some(&target_str), admin_owned.as_deref(), None, None)?;
         Ok(true)
     }
 
@@ -884,7 +885,7 @@ impl PairHelperClient {
         {
             return Ok(false);
         }
-        self.ensure_helper_running_locked(&policy.effective, None, None)?;
+        self.ensure_helper_running_locked(&policy.effective, None, None, None)?;
         Ok(true)
     }
 
@@ -918,7 +919,7 @@ impl PairHelperClient {
         }
         let effective_grant_ttl = policy.effective_grant_ttl(req.grant_ttl_secs);
 
-        self.ensure_helper_running_locked(&policy, None, None)?;
+        self.ensure_helper_running_locked(&policy, None, None, None)?;
         let params = serde_json::json!({
             "scope": req.scope.to_helper_wire_scope(),
             "ttl_secs": req.ttl_secs,
@@ -974,7 +975,7 @@ impl PairHelperClient {
         }
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None)?;
+        self.ensure_helper_running_locked(&policy, None, None, None)?;
         let mut direct_addrs = req.direct_addrs.clone();
         if direct_addrs.is_empty() {
             direct_addrs.clone_from(&self.config.direct_addrs);
@@ -1115,7 +1116,7 @@ impl PairHelperClient {
             return Ok(false);
         }
         let _lock = self.acquire_helper_lock()?;
-        self.spawn_helper_under_lock(None, None, None, None)?;
+        self.spawn_helper_under_lock(None, None, None, None, None)?;
         let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
         Ok(resp.revoked)
     }
@@ -1133,7 +1134,7 @@ impl PairHelperClient {
     ) -> Result<BaroHelperReply, PairHelperError> {
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None)?;
+        self.ensure_helper_running_locked(&policy, None, None, None)?;
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
         } else {
@@ -1181,6 +1182,7 @@ impl PairHelperClient {
             relay_url,
             direct_addrs,
             None,
+            None,
         )
     }
 
@@ -1195,12 +1197,35 @@ impl PairHelperClient {
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
     ) -> Result<PairTransportStream, PairHelperError> {
+        self.dial_baro_stream_cancellable_with_deadline(
+            peer_id,
+            relay_url,
+            direct_addrs,
+            shutdown,
+            None,
+        )
+    }
+
+    /// Opens a raw bidirectional stream spliced to `baro-telemetry`, bounded by an optional
+    /// absolute `deadline` across helper startup, relay validation, and control-socket dial I/O.
+    ///
+    /// # Errors
+    /// Returns [`PairHelperError`] when cancelled, timed out, disabled by policy, helper is absent, or dialing fails.
+    pub fn dial_baro_stream_cancellable_with_deadline(
+        &self,
+        peer_id: &EndpointIdHex,
+        relay_url: Option<&str>,
+        direct_addrs: &[String],
+        shutdown: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<PairTransportStream, PairHelperError> {
         self.dial_named_service_stream(
             BARO_PAIR_SERVICE_NAME,
             peer_id,
             relay_url,
             direct_addrs,
             shutdown,
+            deadline,
         )
     }
 
@@ -1211,6 +1236,7 @@ impl PairHelperClient {
         relay_url: Option<&str>,
         direct_addrs: &[String],
         shutdown: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<PairTransportStream, PairHelperError> {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PairHelperError::Transport(String::from("dial cancelled")));
@@ -1230,28 +1256,32 @@ impl PairHelperClient {
                 )));
             }
         }
-        self.ensure_helper_running_locked(&policy, relay_url, shutdown)?;
-        if let Some(relay) = relay_url
-            && let Ok(mut check_conn) = connect_existing_control(&self.config.socket_path)
-            && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
-                &mut check_conn.stream,
-                check_conn.auth_token.as_deref(),
-                "status",
-                serde_json::json!({}),
-                Duration::from_secs(2),
-                shutdown,
-            )
-            && let Some(live_relay) = wire.relay_url.as_deref()
-            && canonical_relay_url(live_relay) != canonical_relay_url(relay)
-        {
-            return Err(PairHelperError::InvalidArgument(format!(
-                "endpoint relay `{relay}` conflicts with running baro-net-pair relay `{live_relay}`"
-            )));
+        let _ = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
+        self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
+        if let Some(relay) = relay_url {
+            let status_timeout = bounded_pair_timeout(deadline, Duration::from_secs(2))?;
+            if let Ok(mut check_conn) = connect_existing_control(&self.config.socket_path)
+                && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
+                    &mut check_conn.stream,
+                    check_conn.auth_token.as_deref(),
+                    "status",
+                    serde_json::json!({}),
+                    status_timeout,
+                    shutdown,
+                )
+                && let Some(live_relay) = wire.relay_url.as_deref()
+                && canonical_relay_url(live_relay) != canonical_relay_url(relay)
+            {
+                return Err(PairHelperError::InvalidArgument(format!(
+                    "endpoint relay `{relay}` conflicts with running baro-net-pair relay `{live_relay}`"
+                )));
+            }
         }
 
+        let write_timeout = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
         let mut conn = connect_existing_control(&self.config.socket_path)
             .map_err(|err| PairHelperError::Transport(format!("connect helper control: {err}")))?;
-        let _ = conn.stream.set_write_timeout(Some(HELPER_RPC_TIMEOUT));
+        let _ = conn.stream.set_write_timeout(Some(write_timeout));
 
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
@@ -1268,8 +1298,9 @@ impl PairHelperClient {
             auth_token: conn.auth_token,
         };
         write_json_line(&mut conn.stream, &req)?;
+        let read_timeout = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
         let resp: UdsRpcResponse =
-            read_json_line_unbuffered(&mut conn.stream, HELPER_RPC_TIMEOUT, shutdown)?;
+            read_json_line_unbuffered(&mut conn.stream, read_timeout, shutdown)?;
         if !resp.ok {
             let clean_err = resp.error.map_or_else(
                 || String::from("dial rejected by helper"),
@@ -1374,6 +1405,7 @@ impl PairHelperClient {
         policy: &DevicePolicy,
         relay_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<(), PairHelperError> {
         if !policy.remote_pairing_enabled {
             return Err(PairHelperError::PolicyDisabled(String::from(
@@ -1424,6 +1456,7 @@ impl PairHelperClient {
             desired_target.as_deref(),
             desired_admin.as_deref(),
             shutdown,
+            deadline,
         )
     }
 
@@ -1433,6 +1466,7 @@ impl PairHelperClient {
         target_override: Option<&str>,
         admin_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<(), PairHelperError> {
         if connect_existing_control(&self.config.socket_path).is_ok() {
             return Ok(());
@@ -1442,6 +1476,7 @@ impl PairHelperClient {
                 "baro-net-pair helper binary is not installed",
             )));
         };
+        let max_wait = bounded_pair_timeout(deadline, HELPER_START_TIMEOUT)?;
         let mut effective_cfg = self.config.clone();
         if effective_cfg.relay_url.is_none()
             && let Some(relay) = relay_override
@@ -1461,7 +1496,7 @@ impl PairHelperClient {
 
         let mut child = spawn_pair_helper_command(bin, &effective_cfg)?;
         let pid = child.id();
-        let started = Instant::now();
+        let start_deadline = Instant::now() + max_wait;
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 let _ = child.kill();
@@ -1485,14 +1520,15 @@ impl PairHelperClient {
                     "baro-net-pair exited during startup ({status})"
                 )));
             }
-            if started.elapsed() >= HELPER_START_TIMEOUT {
+            let remaining = start_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(PairHelperError::Transport(String::from(
-                    "baro-net-pair did not bind its local control socket in time",
+                    "timed out waiting for baro-net-pair local control socket",
                 )));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25).min(remaining));
         }
     }
 
@@ -1746,18 +1782,45 @@ impl PairHelperClient {
     }
 }
 
-/// Connects to a `pair://<endpoint_id>` endpoint via [`PairHelperClient::dial_baro_stream_cancellable`].
+fn bounded_pair_timeout(
+    deadline: Option<Instant>,
+    cap: Duration,
+) -> Result<Duration, PairHelperError> {
+    match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                Err(PairHelperError::Transport(String::from(
+                    "timed out waiting for pair helper",
+                )))
+            } else {
+                Ok(rem.min(cap))
+            }
+        }
+        None => Ok(cap),
+    }
+}
+
+/// Connects to a `pair://<endpoint_id>` endpoint via
+/// [`PairHelperClient::dial_baro_stream_cancellable_with_deadline`].
 pub(crate) fn connect_pair_endpoint(
     endpoint_id: &str,
     relay_url: Option<&str>,
     direct_addrs: &[String],
     shutdown: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> io::Result<PairTransportStream> {
     let eid = EndpointIdHex::new(endpoint_id)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let client = PairHelperClient::from_env();
     client
-        .dial_baro_stream_cancellable(&eid, relay_url, direct_addrs, shutdown)
+        .dial_baro_stream_cancellable_with_deadline(
+            &eid,
+            relay_url,
+            direct_addrs,
+            shutdown,
+            deadline,
+        )
         .map_err(pair_error_to_io)
 }
 
@@ -1771,7 +1834,13 @@ fn pair_error_to_io(err: PairHelperError) -> io::Error {
         PairHelperError::HelperRejected { status, message } => {
             io::Error::other(format!("pair helper ({status}): {message}"))
         }
-        PairHelperError::Transport(msg) => io::Error::other(msg),
+        PairHelperError::Transport(msg) => {
+            if msg.to_ascii_lowercase().contains("timed out") {
+                io::Error::new(io::ErrorKind::TimedOut, msg)
+            } else {
+                io::Error::other(msg)
+            }
+        }
     }
 }
 
@@ -2559,6 +2628,59 @@ mod tests {
                 "10.0.0.5:5002",
                 "10.0.0.6:5002",
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dial_baro_stream_cancellable_with_deadline_bounds_stalling_helper() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("b_pair_dl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let sock_path = dir.join("helper.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind fake helper");
+        let hold_stop = Arc::new(AtomicBool::new(false));
+        let hold_stop_srv = Arc::clone(&hold_stop);
+        let srv = std::thread::spawn(move || {
+            if let Ok((_sock, _)) = listener.accept() {
+                let until = Instant::now() + Duration::from_secs(3);
+                while !hold_stop_srv.load(Ordering::Acquire) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let mut cfg = PairHelperConfig::from_env();
+        cfg.socket_path = sock_path;
+        cfg.state_dir = dir.clone();
+        cfg.policy_path = dir.join("missing-policy.jsonc");
+        cfg.helper_bin = None;
+        let client = PairHelperClient::new(cfg);
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+
+        let t0 = Instant::now();
+        let err = client
+            .dial_baro_stream_cancellable_with_deadline(
+                &peer,
+                None,
+                &[],
+                None,
+                Some(Instant::now() + Duration::from_millis(180)),
+            )
+            .expect_err("stalling helper dial must honor tight deadline");
+        let elapsed = t0.elapsed();
+        hold_stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+
+        let io_err = pair_error_to_io(err);
+        assert_eq!(io_err.kind(), io::ErrorKind::TimedOut, "got: {io_err}");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "helper dial ignored deadline: {elapsed:?}"
         );
     }
 }

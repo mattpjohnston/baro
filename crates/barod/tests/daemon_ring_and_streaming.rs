@@ -1898,3 +1898,207 @@ fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
     server.shutdown();
     let _ = accept_h.join();
 }
+
+#[test]
+fn legacy_window_fallback_uses_bounded_rolling_decode_for_max_frames() {
+    let mut base = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+        .collect()
+        .expect("base snap");
+    // 1 MiB os_name across 160 delta frames would exceed the 128 MiB cap if buffered into a Vec
+    // before filtering, so succeeding with max_frames=Some(4) proves bounded rolling VecDeque decode.
+    base.host.os_name = "x".repeat(1_024 * 1_024);
+    let start_ts = base.timestamp_ms;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy rolling");
+    let addr = listener.local_addr().expect("addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        let rd = Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((mut sock, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+            match read_frame_bounded::<_, ClientRequest>(&mut sock, rd, None) {
+                Ok(Some(ClientRequest::Ping { nonce })) => {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(&mut sock, rd, None);
+                }
+                Ok(Some(ClientRequest::RequestBackfill { .. })) => {
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            host_id: base.host.id.clone(),
+                            history_len: 160,
+                            history_capacity: 200,
+                            tick_ms: 1_000,
+                        },
+                    );
+                    let mut enc = DeltaEncoder::new();
+                    let first_wire = enc.encode(&base);
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Backfill {
+                            frames: vec![first_wire],
+                            done: false,
+                        },
+                    );
+                    let deltas: Vec<StreamFrame> = (1..160_u64)
+                        .map(|step| {
+                            let mut next = base.clone();
+                            next.timestamp_ms = start_ts.saturating_add(step * 1_000);
+                            enc.encode(&next)
+                        })
+                        .collect();
+                    let _ = write_frame(
+                        &mut sock,
+                        &ServerMessage::Backfill {
+                            frames: deltas,
+                            done: true,
+                        },
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let win = fetch_backfill_window(
+        &[tcp_ep(addr)],
+        Some(start_ts + 20_000),
+        Some(start_ts + 149_000),
+        Some(4),
+    )
+    .expect("bounded rolling legacy window decode must succeed");
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert!(win.session_meta.is_none());
+    let got_ts: Vec<u64> = win.frames.iter().map(|s| s.timestamp_ms).collect();
+    assert_eq!(
+        got_ts,
+        vec![
+            start_ts + 146_000,
+            start_ts + 147_000,
+            start_ts + 148_000,
+            start_ts + 149_000,
+        ]
+    );
+    assert!(
+        win.frames
+            .iter()
+            .all(|s| s.host.os_name.len() == 1_024 * 1_024)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_retry_dial_after_pre_hello_eof_does_not_leak_legacy_subscribe() {
+    use std::os::unix::net::UnixListener;
+
+    let pid = std::process::id();
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("b_eof_dial_{pid}_{seq}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sock_path = dir.join("barod.sock");
+
+    // Step 1: bind a temporary Unix listener that accepts conn #1, reads SubscribeSession,
+    // closes cleanly (pre-Hello EOF -> LegacySubscribeFallback { confirmed: false }), then removes
+    // the socket so the immediate legacy retry dial fails with ENOENT.
+    let listener = UnixListener::bind(&sock_path).expect("bind temp unix");
+    let eof_done = Arc::new(AtomicBool::new(false));
+    let eof_done_srv = Arc::clone(&eof_done);
+    let sock_for_eof = sock_path.clone();
+    let eof_h = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_frame_bounded::<_, ClientRequest>(&mut s, Duration::from_secs(2), None);
+            drop(s);
+        }
+        drop(listener);
+        let _ = std::fs::remove_file(&sock_for_eof);
+        eof_done_srv.store(true, Ordering::Release);
+    });
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("dial-fail-box").expect("id"),
+            endpoints: vec![Endpoint::Unix(sock_path.clone())],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            ..ManagerConfig::default()
+        },
+    );
+
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !eof_done.load(Ordering::Acquire) && Instant::now() < d1 {
+        let _ = manager.drain_updates();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        eof_done.load(Ordering::Acquire),
+        "did not trigger pre-Hello EOF"
+    );
+    let _ = eof_h.join();
+
+    // Give the immediate retry dial time to fail against the absent socket and enter backoff.
+    thread::sleep(Duration::from_millis(120));
+
+    // Step 2: start the healthy modern DaemonServer on the same socket path. The next reconnect
+    // cycle MUST negotiate SubscribeSession (never leaking legacy Subscribe from the failed retry).
+    let mut collector = DenseHostCollector::new(73, SimScenario::MlDataloader, "dial-fail-box", 8);
+    let preseed = collector.preseed(4);
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(63),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn modern unix daemon");
+    let unix_h = server.serve_unix(&sock_path).expect("serve unix");
+
+    let mut saw_first_tick = false;
+    let d2 = Instant::now() + Duration::from_secs(5);
+    while !saw_first_tick && Instant::now() < d2 {
+        for upd in manager.drain_updates() {
+            if matches!(upd, PeerUpdate::Tick { .. }) {
+                saw_first_tick = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_first_tick,
+        "did not receive live tick from healthy daemon"
+    );
+    let info = manager
+        .peer_session_info(0)
+        .expect("first healthy reconnect after failed retry dial must use SubscribeSession");
+    assert_eq!(info.instance_id, server.instance_id());
+    assert!(info.persistent_daemon);
+
+    drop(manager);
+    server.shutdown();
+    let _ = unix_h.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
