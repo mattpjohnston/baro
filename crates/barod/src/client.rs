@@ -1755,7 +1755,7 @@ fn connect_diagnostics_endpoint(
             port,
             remote_bin,
         } => connect_ssh(target, *port, remote_bin.as_deref(), None, cancel),
-        _ => connect_latest_endpoint(endpoint, resolved_tcp_addrs, deadline),
+        Endpoint::Unix(_) => connect_latest_endpoint(endpoint, resolved_tcp_addrs, deadline),
     }
 }
 

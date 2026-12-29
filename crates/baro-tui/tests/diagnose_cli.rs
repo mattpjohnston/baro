@@ -239,12 +239,69 @@ fn inactive_saved_host_named_local_is_not_dialed_as_local_daemon() -> TestResult
 }
 
 #[cfg(unix)]
-#[test]
-fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult {
+type FakePairHelper = (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+);
+
+#[cfg(unix)]
+fn spawn_fake_pair_helper(
+    helper_sock: &std::path::Path,
+    status_resp: String,
+) -> Result<FakePairHelper, Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex};
+
+    let listener = UnixListener::bind(helper_sock)?;
+    listener.set_nonblocking(true)?;
+    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let methods_srv = Arc::clone(&methods);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok()
+                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
+            {
+                let method = req
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Ok(mut guard) = methods_srv.lock() {
+                    guard.push(method.clone());
+                }
+                let resp = if method == "status" {
+                    status_resp.as_str()
+                } else {
+                    r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#
+                };
+                let _ = writeln!(stream, "{resp}");
+                let _ = stream.flush();
+            }
+        }
+    });
+    Ok((stop, methods, handle))
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
 
     let sb = Sandbox::create("pair-readonly")?;
     let state_dir = sb.root.join("pair-state");
@@ -263,47 +320,12 @@ fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult
     fs::set_permissions(&tcp_target_path, fs::Permissions::from_mode(0o600))?;
 
     let helper_sock = sb.root.join("pair-helper.sock");
-    let listener = UnixListener::bind(&helper_sock)?;
-    listener.set_nonblocking(true)?;
-    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
-    let methods_srv = Arc::clone(&methods);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
-    let helper_thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            };
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(match stream.try_clone() {
-                Ok(s) => s,
-                Err(_) => continue,
-            });
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok()
-                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
-            {
-                let method = req
-                    .get("method")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if let Ok(mut guard) = methods_srv.lock() {
-                    guard.push(method.clone());
-                }
-                let resp = if method == "status" {
-                    r#"{"ok":true,"status":200,"result":{"endpoint_online":true,"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","policy_enabled":true,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}"#
-                } else {
-                    r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#
-                };
-                let _ = writeln!(stream, "{resp}");
-                let _ = stream.flush();
-            }
-        }
-    });
+    let (stop, methods, helper_thread) = spawn_fake_pair_helper(
+        &helper_sock,
+        String::from(
+            r#"{"ok":true,"status":200,"result":{"endpoint_online":true,"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","policy_enabled":true,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}"#,
+        ),
+    )?;
 
     // REASON(2026-12-29): Black-box CLI test runs the built `baro` binary with isolated pair helper env vars.
     #[expect(clippy::disallowed_types)]
@@ -465,10 +487,6 @@ fn dual_route_disabled_policy_denial_is_not_masked_and_adhoc_uris_redact_labels(
 #[cfg(unix)]
 #[test]
 fn offline_policy_disabled_helper_denial_is_not_masked_by_route_two() -> TestResult {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{Arc, Mutex};
-
     let sb = Sandbox::create("helper-policy-disabled")?;
     let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let state_dir = sb.root.join("pair-state");
@@ -477,49 +495,12 @@ fn offline_policy_disabled_helper_denial_is_not_masked_by_route_two() -> TestRes
     fs::write(&policy_path, r#"{"remote_pairing_enabled": true}"#)?;
 
     let helper_sock = sb.root.join("pair-helper.sock");
-    let listener = UnixListener::bind(&helper_sock)?;
-    listener.set_nonblocking(true)?;
-    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
-    let methods_srv = Arc::clone(&methods);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
-    let helper_thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            };
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(match stream.try_clone() {
-                Ok(s) => s,
-                Err(_) => continue,
-            });
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok()
-                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
-            {
-                let method = req
-                    .get("method")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if let Ok(mut guard) = methods_srv.lock() {
-                    guard.push(method.clone());
-                }
-                let resp = if method == "status" {
-                    format!(
-                        r#"{{"ok":true,"status":200,"result":{{"endpoint_online":false,"endpoint_id":"{pair_eid}","policy_enabled":false,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}}}"#
-                    )
-                } else {
-                    String::from(r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#)
-                };
-                let _ = writeln!(stream, "{resp}");
-                let _ = stream.flush();
-            }
-        }
-    });
+    let (stop, methods, helper_thread) = spawn_fake_pair_helper(
+        &helper_sock,
+        format!(
+            r#"{{"ok":true,"status":200,"result":{{"endpoint_online":false,"endpoint_id":"{pair_eid}","policy_enabled":false,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}}}"#
+        ),
+    )?;
 
     // Route 2 is a healthy synthetic `barod` TCP peer. Helper policy denial on route 1 MUST
     // still fail closed as `authorization_denied` (`denied`) rather than falling through.
@@ -585,9 +566,10 @@ fn invalid_device_policy_reports_authorization_denied() -> TestResult {
     let bad_policy = sb.root.join("bad-device-policy.jsonc");
     fs::write(&bad_policy, "{not valid jsonc")?;
 
-    let mut invalid_paths = vec![bad_policy];
     #[cfg(unix)]
-    invalid_paths.push(PathBuf::from("/dev/null"));
+    let invalid_paths = [bad_policy, PathBuf::from("/dev/null")];
+    #[cfg(not(unix))]
+    let invalid_paths = [bad_policy];
 
     for policy_path in invalid_paths {
         // REASON(2026-12-29): Black-box CLI test runs the built `baro` binary with an invalid device policy.
