@@ -1895,6 +1895,11 @@ enum RecordWriteError {
     PartialOrIo(String),
 }
 
+/// POSIX `_POSIX_PIPE_BUF` (also macOS XNU `PIPE_BUF`). Pipe writes at or below this bound are
+/// atomic, so XNU `pipe_write` cannot copy a partial prefix of a large write and then discard the
+/// byte count on `EPIPE` (which would leave `written == 0` and misclassify truncation as clean).
+const RECORD_WRITE_CHUNK: usize = 512;
+
 /// Writes one complete NDJSON line, classifying `BrokenPipe`/`ConnectionReset`/`WriteZero` as a
 /// clean reader close ONLY at a record boundary (`written == 0`). A partial mid-line break
 /// returns an explicit error so truncated JSON never exits 0.
@@ -1904,7 +1909,10 @@ fn write_record(out: &mut impl Write, line: &[u8]) -> Result<(), RecordWriteErro
         let Some(rest) = line.get(written..) else {
             break;
         };
-        match out.write(rest) {
+        let chunk = rest
+            .get(..rest.len().min(RECORD_WRITE_CHUNK))
+            .unwrap_or(rest);
+        match out.write(chunk) {
             Ok(0) => {
                 return Err(if written == 0 {
                     RecordWriteError::CleanClose
@@ -1915,7 +1923,27 @@ fn write_record(out: &mut impl Write, line: &[u8]) -> Result<(), RecordWriteErro
                     ))
                 });
             }
-            Ok(n) => written = written.saturating_add(n),
+            Ok(n) => {
+                if written == 0 {
+                    // Flush before committing `written = n` so a buffered writer (e.g. LineWriter)
+                    // over an already-closed pipe reports CleanClose rather than mid-record EPIPE.
+                    if let Err(err) = out.flush() {
+                        return Err(
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                            ) {
+                                RecordWriteError::CleanClose
+                            } else {
+                                RecordWriteError::PartialOrIo(format!(
+                                    "flush failed before writing record: {err}"
+                                ))
+                            },
+                        );
+                    }
+                }
+                written = written.saturating_add(n);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err)
                 if written == 0
@@ -2959,6 +2987,118 @@ mod tests {
             write_record(&mut truncated, b"{\"seq\":1}\n"),
             Err(RecordWriteError::PartialOrIo(msg)) if msg.contains("mid-record")
         ));
+    }
+
+    #[test]
+    fn xnu_style_broken_pipe_after_partial_buffer_never_returns_clean_close() {
+        // Models XNU pipe_write on oversized writes: if buf.len() exceeds remaining pipe capacity,
+        // it fails with EPIPE discarding progress; writes <= remaining succeed completely.
+        struct XnuPipe {
+            capacity: usize,
+            written: usize,
+        }
+        impl Write for XnuPipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let rem = self.capacity.saturating_sub(self.written);
+                if buf.len() > rem {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+                }
+                self.written = self.written.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload = vec![b'a'; 2048];
+        let mut partial = XnuPipe {
+            capacity: 1024,
+            written: 0,
+        };
+        assert!(matches!(
+            write_record(&mut partial, &payload),
+            Err(RecordWriteError::PartialOrIo(msg)) if msg.contains("mid-record")
+        ));
+        assert_eq!(partial.written, 1024);
+
+        let mut closed = XnuPipe {
+            capacity: 0,
+            written: 0,
+        };
+        assert!(matches!(
+            write_record(&mut closed, &payload),
+            Err(RecordWriteError::CleanClose)
+        ));
+
+        let mut buffered_closed = io::LineWriter::new(XnuPipe {
+            capacity: 0,
+            written: 0,
+        });
+        assert!(matches!(
+            write_record(&mut buffered_closed, &payload),
+            Err(RecordWriteError::CleanClose)
+        ));
+
+        let mut buffered_partial = io::LineWriter::new(XnuPipe {
+            capacity: 1024,
+            written: 0,
+        });
+        assert!(matches!(
+            write_record(&mut buffered_partial, &payload),
+            Err(RecordWriteError::PartialOrIo(msg)) if msg.contains("mid-record")
+        ));
+    }
+
+    #[test]
+    fn demo_events_timeout_cancels_before_demo_interval() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let target = TelemetryTarget::Demo(SimScenario::AgentsMemory);
+        let timeout = Duration::from_millis(250);
+        let opts = EventOptions {
+            timeout: Some(timeout),
+            demo_interval: Duration::from_secs(5),
+            ..EventOptions::default()
+        };
+        let caller = CallerContext {
+            pid: std::process::id(),
+            ppid: None,
+            session_tag: None,
+            telemetry_is_local: false,
+        };
+        let started = Instant::now();
+        let deadline = Some(started + timeout);
+        let outcome = run_events_with_deadline(&target, &opts, &caller, buf.clone(), deadline)
+            .expect("demo events timeout");
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.stop, StopReason::Timeout);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "demo events waited too long instead of cancelling on timeout: {elapsed:?}"
+        );
+        let text = String::from_utf8(buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            .expect("utf8 ndjson");
+        let first_line = text.lines().next().expect("hello line");
+        let parsed: serde_json::Value = serde_json::from_str(first_line).expect("json hello");
+        assert_eq!(
+            parsed.get("kind").and_then(serde_json::Value::as_str),
+            Some("hello")
+        );
     }
 
     #[test]

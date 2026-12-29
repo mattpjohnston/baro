@@ -499,6 +499,56 @@ fn event_options(args: &EventsArgs) -> Result<EventOptions, AutomationError> {
     })
 }
 
+enum EventStdout {
+    Raw(std::fs::File),
+    Buffered(io::Stdout),
+}
+
+impl Write for EventStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(file) => file.write(buf),
+            Self::Buffered(stdout) => stdout.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Raw(file) => file.flush(),
+            Self::Buffered(stdout) => stdout.flush(),
+        }
+    }
+}
+
+/// Returns an unbuffered stdout handle so `<= PIPE_BUF` NDJSON chunks hit the OS pipe directly
+/// without `std::io::Stdout`'s `LineWriter` coalescing chunks across line boundaries.
+fn event_stdout() -> EventStdout {
+    let mut stdout = io::stdout();
+    let _ = stdout.flush();
+    #[cfg(unix)]
+    {
+        std::os::fd::AsFd::as_fd(&stdout)
+            .try_clone_to_owned()
+            .map_or_else(
+                |_| EventStdout::Buffered(io::stdout()),
+                |fd| EventStdout::Raw(std::fs::File::from(fd)),
+            )
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::io::AsHandle::as_handle(&stdout)
+            .try_clone_to_owned()
+            .map_or_else(
+                |_| EventStdout::Buffered(io::stdout()),
+                |handle| EventStdout::Raw(std::fs::File::from(handle)),
+            )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        EventStdout::Buffered(stdout)
+    }
+}
+
 pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Capture one absolute deadline at command entry so early validation, policy-refusal, or
     // invalid-host error writes to a full stdout pipe still honor `--timeout-ms`.
@@ -510,7 +560,7 @@ pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error
         let opts = event_options(args)?;
         let target = resolve_target(&args.source)?;
         let caller = caller_context(target.is_local());
-        run_events_with_deadline(&target, &opts, &caller, io::stdout(), deadline)
+        run_events_with_deadline(&target, &opts, &caller, event_stdout(), deadline)
     })();
     match outcome {
         Ok(outcome) if outcome.stop == StopReason::SessionUnresolved => Err(exit_error(

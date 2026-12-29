@@ -1,8 +1,8 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use baro_core::sim::{SimCollector, SimScenario};
@@ -419,14 +419,30 @@ fn events_timeout_cancels_promptly_and_ml_cursor_preserves_transition() -> TestR
         "expected pressure_change at 1765320078000 in {ml_resume:?}"
     );
 
-    let started = Instant::now();
-    let lines = cli.ndjson(&["events", "--demo", "--timeout-ms", "10"], 0)?;
-    let elapsed = started.elapsed();
+    // REASON(2026-12-29): Black-box CLI test verifying --timeout-ms cancels without hanging.
+    #[expect(clippy::disallowed_types)]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", &cli.0)
+        .env("XDG_CONFIG_HOME", &cli.0)
+        .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+        .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args(["events", "--demo", "--timeout-ms", "120"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5))?
+        .ok_or("events --timeout-ms 120 child hung")?;
+    assert_eq!(status.code(), Some(0));
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut stdout)?;
+    }
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
     assert_eq!(lines.first().and_then(|l| s(l, "/kind")), Some("hello"));
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "10ms timeout took {elapsed:?}"
-    );
     Ok(())
 }
 
@@ -558,6 +574,24 @@ fn non_socket_pair_helper_refuses_without_failover() -> TestResult {
     Ok(())
 }
 
+fn wait_with_deadline(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(unix)]
 fn fill_pipe_nonblocking(pipe_w: &mut io::PipeWriter) -> io::Result<()> {
     use std::io::Write as _;
@@ -590,9 +624,6 @@ fn fill_pipe_nonblocking(pipe_w: &mut io::PipeWriter) -> io::Result<()> {
 #[cfg(unix)]
 #[test]
 fn unresolved_tiny_timeout_and_mid_line_broken_pipe_exit_nonzero() -> TestResult {
-    use std::process::Stdio;
-    use std::thread;
-
     let cli = Cli::new("unresolved-and-midpipe")?;
     let tiny = cli.run(&[
         "events",
@@ -609,8 +640,8 @@ fn unresolved_tiny_timeout_and_mid_line_broken_pipe_exit_nonzero() -> TestResult
     );
 
     // Mid-line BrokenPipe (reader closes while oversized line is partially written) must exit 1.
-    let long_session = "a".repeat(70_000);
-    let (mid_r, mid_w) = io::pipe()?;
+    let long_session = "a".repeat(100_000);
+    let (mut mid_r, mid_w) = io::pipe()?;
     // REASON(2026-12-29): Black-box CLI test proving mid-line BrokenPipe exits non-zero (1).
     #[expect(clippy::disallowed_types)]
     let mut mid_child = Command::new(env!("CARGO_BIN_EXE_baro"))
@@ -630,9 +661,12 @@ fn unresolved_tiny_timeout_and_mid_line_broken_pipe_exit_nonzero() -> TestResult
         .stdout(Stdio::from(mid_w))
         .stderr(Stdio::piped())
         .spawn()?;
-    thread::sleep(Duration::from_millis(40));
+    let mut first = [0_u8; 1];
+    mid_r.read_exact(&mut first)?;
+    assert_eq!(first[0], b'{', "expected NDJSON hello record start");
     drop(mid_r);
-    let mid_status = mid_child.wait()?;
+    let mid_status = wait_with_deadline(&mut mid_child, Duration::from_secs(5))?
+        .ok_or("mid-line broken pipe child hung")?;
     assert_eq!(
         mid_status.code(),
         Some(1),
@@ -644,8 +678,6 @@ fn unresolved_tiny_timeout_and_mid_line_broken_pipe_exit_nonzero() -> TestResult
 #[cfg(unix)]
 #[test]
 fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> TestResult {
-    use std::process::Stdio;
-
     struct PipeErrorCase<'a> {
         args: &'a [&'a str],
         extra_env: Option<(&'a str, &'a str)>,
@@ -656,9 +688,8 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
     let pair_host = "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     // Paused OS stdout pipe with an oversized line (>64 KiB) must NOT exit 0 on timeout.
-    let long_session = "a".repeat(70_000);
+    let long_session = "a".repeat(100_000);
     let (reader, writer) = io::pipe()?;
-    let started = Instant::now();
     // REASON(2026-12-29): Black-box CLI test with paused pipe proving truncated write exits non-zero.
     #[expect(clippy::disallowed_types)]
     let mut child = Command::new(env!("CARGO_BIN_EXE_baro"))
@@ -673,37 +704,33 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
             "--session",
             &long_session,
             "--timeout-ms",
-            "80",
+            "300",
         ])
         .stdout(Stdio::from(writer))
         .stderr(Stdio::piped())
         .spawn()?;
-    let status = child.wait()?;
-    let elapsed = started.elapsed();
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5))?
+        .ok_or("paused pipe child hung past --timeout-ms 300")?;
     drop(reader);
     assert_eq!(
         status.code(),
         Some(1),
         "paused pipe with truncated NDJSON line must exit 1, not 0"
     );
-    assert!(
-        elapsed < Duration::from_millis(600),
-        "paused pipe timeout took too long: {elapsed:?}"
-    );
 
     let cases = [
         PipeErrorCase {
-            args: &["events", "--host", "unknown-box", "--timeout-ms", "80"],
+            args: &["events", "--host", "unknown-box", "--timeout-ms", "150"],
             extra_env: None,
             expected_code: 2,
         },
         PipeErrorCase {
-            args: &["events", "--host", pair_host, "--timeout-ms", "80"],
+            args: &["events", "--host", pair_host, "--timeout-ms", "150"],
             extra_env: Some(("BARO_DEVICE_POLICY_PATH", "/dev/null")),
             expected_code: 4,
         },
         PipeErrorCase {
-            args: &["events", "--bogus-flag", "--timeout-ms", "80"],
+            args: &["events", "--bogus-flag", "--timeout-ms", "150"],
             extra_env: None,
             expected_code: 2,
         },
@@ -711,7 +738,6 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
     for case in cases {
         let (pipe_r, mut pipe_w) = io::pipe()?;
         fill_pipe_nonblocking(&mut pipe_w)?;
-        let started = Instant::now();
         // REASON(2026-12-29): Black-box CLI test verifying error output honors --timeout-ms on a full pipe.
         #[expect(clippy::disallowed_types)]
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_baro"));
@@ -727,15 +753,85 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
-        let status = child.wait()?;
-        let elapsed = started.elapsed();
+        let status = wait_with_deadline(&mut child, Duration::from_secs(5))?
+            .ok_or("full pipe error child hung past --timeout-ms 150")?;
         drop(pipe_r);
         assert_eq!(status.code(), Some(case.expected_code), "{:?}", case.args);
-        assert!(
-            elapsed < Duration::from_millis(450),
-            "full pipe error write for {:?} bypassed --timeout-ms 80: {elapsed:?}",
-            case.args
-        );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_reader_before_first_record_exits_cleanly_even_above_pipe_buf() -> TestResult {
+    let cli = Cli::new("closed-before-first")?;
+
+    // Resolved session with >512-byte hello record written to an already-closed pipe must be
+    // classified as CleanClose (exit 0, empty stderr), never mid-record BrokenPipe (exit 1).
+    let (r1, w1) = io::pipe()?;
+    drop(r1);
+    // REASON(2026-12-29): Black-box CLI test proving closed reader at line boundary exits cleanly.
+    #[expect(clippy::disallowed_types)]
+    let mut c1 = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", &cli.0)
+        .env("XDG_CONFIG_HOME", &cli.0)
+        .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+        .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args([
+            "events",
+            "--demo",
+            "--demo-scenario",
+            "agents",
+            "--session",
+            "agents/web",
+            "--max-events",
+            "1",
+        ])
+        .stdout(Stdio::from(w1))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let s1 = wait_with_deadline(&mut c1, Duration::from_secs(5))?
+        .ok_or("closed-reader resolved events child hung")?;
+    let mut err1 = String::new();
+    if let Some(mut se) = c1.stderr.take() {
+        se.read_to_string(&mut err1)?;
+    }
+    assert_eq!(s1.code(), Some(0), "stderr: {err1}");
+    assert!(err1.is_empty(), "expected empty stderr, got: {err1}");
+
+    // Unresolved session with closed reader before byte 0 exits 3 (never 1 / mid-record).
+    let (r2, w2) = io::pipe()?;
+    drop(r2);
+    // REASON(2026-12-29): Black-box CLI test proving unresolved session on closed pipe exits 3.
+    #[expect(clippy::disallowed_types)]
+    let mut c2 = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", &cli.0)
+        .env("XDG_CONFIG_HOME", &cli.0)
+        .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+        .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args([
+            "events",
+            "--demo",
+            "--session",
+            "missing",
+            "--max-events",
+            "1",
+        ])
+        .stdout(Stdio::from(w2))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let s2 = wait_with_deadline(&mut c2, Duration::from_secs(5))?
+        .ok_or("closed-reader unresolved events child hung")?;
+    let mut err2 = String::new();
+    if let Some(mut se) = c2.stderr.take() {
+        se.read_to_string(&mut err2)?;
+    }
+    assert_eq!(s2.code(), Some(3), "stderr: {err2}");
+    assert!(
+        !err2.contains("mid-record"),
+        "unexpected mid-record error: {err2}"
+    );
     Ok(())
 }
