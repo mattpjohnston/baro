@@ -732,9 +732,9 @@ fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
             if !matches!(
                 err.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) && let Some((command, json)) = automation_cli::detect_automation_command(&raw_args)
+            ) && let Some(inv) = automation_cli::detect_automation_command(&raw_args)
             {
-                return Err(automation_cli::emit_parse_error(command, json, &err));
+                return Err(automation_cli::emit_parse_error(inv, &err));
             }
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
                 let rendered = err.to_string();

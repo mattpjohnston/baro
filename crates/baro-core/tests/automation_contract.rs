@@ -984,3 +984,134 @@ fn capabilities_document_every_code_kind_schema_and_accurate_units() {
     assert!(has_unit("memory_used_pct", "percent_of_physical_memory"));
     assert!(has_unit("memory_pressure_pct", "pressure_score_0_100"));
 }
+
+#[test]
+fn verified_session_survives_more_than_64_distinct_pids() {
+    let base = demo(SimScenario::MlDataloader).remove(0);
+    let host = base.host.id.as_str().to_owned();
+    let base_ts = 1_765_400_000_000_u64;
+    let samples: Vec<SystemSnapshot> = (0_u32..75)
+        .map(|step| {
+            let pid = 1000 + step;
+            let parent = if step == 0 { 1 } else { 1000 + step - 1 };
+            with_processes(
+                &base,
+                base_ts + u64::from(step) * 1_000,
+                vec![process(
+                    pid,
+                    parent,
+                    "worker",
+                    Some("/srv/app"),
+                    Some("baro:long-run"),
+                )],
+            )
+        })
+        .collect();
+    let grouped = group_samples(&samples);
+    let caller = CallerContext {
+        pid: 1074,
+        ppid: Some(1073),
+        session_tag: Some(String::from("baro:long-run")),
+        telemetry_is_local: true,
+    };
+    let resolution = resolve_session(&SessionFilter::Caller, &grouped, &caller);
+    assert!(resolution.is_resolved(), "{resolution:?}");
+    let life = resolution.lifetime.as_ref().expect("lifetime");
+    assert_eq!(life.sample_count, 75);
+    assert!(
+        life.pids.contains(&1074),
+        "newest PID missing: {:?}",
+        life.pids
+    );
+
+    let snap_workloads = |events: &[EventEnvelope]| -> Option<usize> {
+        events.iter().find_map(|e| match &e.event {
+            Event::Snapshot(d) => Some(d.workloads.len()),
+            _ => None,
+        })
+    };
+
+    let mut live_stream = EventStream::with_scope(
+        host.clone(),
+        SessionScope::from_resolution(Some(&resolution), &caller),
+    );
+    let initial = live_stream.replay(&samples, None, 1_000).expect("replay");
+    assert_eq!(snap_workloads(&initial), Some(1));
+    let tick_75 = with_processes(
+        &base,
+        base_ts + 75_000,
+        vec![process(
+            1075,
+            1074,
+            "worker",
+            Some("/srv/app"),
+            Some("baro:long-run"),
+        )],
+    );
+    assert_eq!(
+        snap_workloads(&live_stream.ingest(&tick_75).expect("tick 75")),
+        Some(1)
+    );
+    let imposter = with_processes(
+        &base,
+        base_ts + 76_000,
+        vec![process(
+            9999,
+            1,
+            "other",
+            Some("/srv/other"),
+            Some("baro:long-run"),
+        )],
+    );
+    assert_eq!(
+        snap_workloads(&live_stream.ingest(&imposter).expect("imposter")),
+        Some(0)
+    );
+
+    let mut full_stream = EventStream::with_scope(
+        host.clone(),
+        SessionScope::from_resolution(Some(&resolution), &caller),
+    );
+    let cursor = EventCursor {
+        host,
+        sample_ms: base_ts.saturating_sub(1_000),
+        event_idx: None,
+    };
+    let replayed = full_stream
+        .replay(&samples, Some(&cursor), 1_000)
+        .expect("full replay");
+    let active_snaps = replayed
+        .iter()
+        .filter(|e| matches!(&e.event, Event::Snapshot(d) if d.workloads.len() == 1))
+        .count();
+    assert_eq!(active_snaps, 75);
+}
+
+#[test]
+fn begin_replay_with_eviction_reports_cursor_expired_on_single_sample_eviction() {
+    let base = demo(SimScenario::MlDataloader).remove(0);
+    let host = base.host.id.as_str().to_owned();
+    let base_ts = 1_765_500_000_000_u64;
+    let ring: Vec<SystemSnapshot> = (0_u64..4)
+        .map(|i| with_processes(&base, base_ts + (i + 2) * 50, Vec::new()))
+        .collect();
+    // Ring holds [base+100, base+150, base+200, base+250]; cursor was at base+50 which was evicted.
+    let cursor = EventCursor {
+        host: host.clone(),
+        sample_ms: base_ts + 50,
+        event_idx: Some(0),
+    };
+    let mut stream = EventStream::new(host, None);
+    let plan = stream
+        .begin_replay_with_eviction(&ring, Some(&cursor), 50, Some(base_ts + 50))
+        .expect("plan");
+    assert_eq!(plan.next_index, 0);
+    assert!(
+        plan.initial_events.iter().any(|e| matches!(
+            &e.event,
+            Event::Gap(g) if g.cause == GapCause::CursorExpired
+        )),
+        "expected cursor_expired gap when last_evicted_ts_ms >= cursor: {:?}",
+        plan.initial_events
+    );
+}

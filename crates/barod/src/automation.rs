@@ -5,32 +5,33 @@
 //! already permits. A target that cannot be reached is an error, never a silent fallback, and
 //! policy or revocation denials terminate immediately without retrying or failing over.
 
-use std::io::{self, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baro_core::automation::{
     AutomationError, CallerContext, ConnectionState, DEFAULT_EVENT_BUFFER, DEFAULT_HEARTBEAT_MS,
-    ErrorCode, EventCursor, EventEnvelope, EventQueue, EventStream, HelloData, QueryReport,
-    QueryRequest, SessionFilter, SessionScope, SourceKind, TimeSelection, group_samples,
-    resolve_session, run_query, run_query_with_retention, session_tag_from_env, validate_samples,
+    ErrorCode, EventCursor, EventEnvelope, EventQueue, EventStream, GapCause, HelloData,
+    QueryReport, QueryRequest, SessionFilter, SessionScope, SourceKind, TimeSelection,
+    group_samples, resolve_session, run_query, run_query_with_retention, session_tag_from_env,
+    validate_samples,
 };
 use baro_core::collector::{CollectError, Collector};
-use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
+use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
 use baro_core::protocol::{
-    ClientRequest, DeltaDecoder, HistoryQuery, HistoryQueryRejection, HistoryReply,
-    PROTOCOL_VERSION, ServerMessage, read_frame_until, write_frame,
+    ClientRequest, DaemonSessionMeta, DeltaDecoder, HistoryQuery, HistoryQueryRejection,
+    HistoryReply, PROTOCOL_VERSION, ServerMessage, read_frame_until, write_frame,
 };
 use baro_core::sim::{SIM_CADENCE_MS, SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::client::{
-    BarodStream, HistoryFetchError, ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate,
-    connect_ordered, fetch_backfill_window, fetch_history_summary, fetch_latest_snapshot,
-    resolve_target_endpoints,
+    ManagerConfig, MultiHostManager, PeerSpec, PeerUpdate, resolve_target_endpoints,
 };
 use crate::pairing::PairHelperClient;
 
@@ -43,9 +44,17 @@ const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const CONSUMER_WAIT_SLICE: Duration = Duration::from_millis(25);
 const REPLAY_BACKPRESSURE_GRACE: Duration = Duration::from_millis(5);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_AUTOMATION_BACKFILL_FRAMES: usize = 16_384;
+const MAX_AUTOMATION_BACKFILL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_AUTOMATION_DNS_LOOKUPS: usize = 8;
+const SSH_DROP_JOIN_GRACE: Duration = Duration::from_millis(50);
 const SESSION_INFO_NONCE: u64 = 0x4134_3453;
 const WINDOW_NONCE: u64 = 0x4134_3457;
 const LATEST_NONCE: u64 = 0x4134_344C;
+const LEGACY_NONCE: u64 = 0x4134_3442;
+const OUTPUT_TIMEOUT_MESSAGE: &str = "Event output timed out before completing an event line.";
+
+static ACTIVE_AUTOMATION_DNS: AtomicUsize = AtomicUsize::new(0);
 
 const URI_SCHEME_PREFIXES: &[&str] =
     &["unix:", "tcp:", "ssh:", "pair:", "http:", "https:", "file:"];
@@ -204,8 +213,8 @@ fn demo_collector(scenario: SimScenario) -> (SimCollector, Vec<SystemSnapshot>) 
 }
 
 /// Recognizes every policy, grant, revocation, or permission denial phrasing from `barod`,
-/// `baro-net-pair` (`PairHelperError`, `evaluate_policy_file`), and OS sockets so automation
-/// exits `4` and never retries.
+/// `baro-net-pair` (`PairHelperError`, `evaluate_policy_file`, local control-socket guards), and
+/// OS sockets so automation exits `4` and never retries or fails over.
 #[must_use]
 pub fn is_permission_or_policy_error(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
@@ -221,6 +230,9 @@ pub fn is_permission_or_policy_error(message: &str) -> bool {
         || lowered.contains("path is not a regular file")
         || lowered.contains("opened descriptor is not a regular file")
         || lowered.contains("refusing to open symlink")
+        || lowered.contains("refusing to connect to non-socket path")
+        || lowered.contains("refusing to write over symlink")
+        || lowered.contains("helper control descriptor address must be loopback")
         || lowered.contains("insecure file permissions")
         || lowered.contains("remote_pairing_enabled")
         || lowered.contains("peer_revoked")
@@ -282,7 +294,7 @@ fn check_pair_policy(target: &TelemetryTarget, ep: &Endpoint) -> Result<(), Auto
     Ok(())
 }
 
-/// Lightweight daemon metadata returned by `HistoryQuery::SessionInfo` (or `Summary` fallback)
+/// Lightweight daemon metadata returned by `HistoryQuery::SessionInfo` (or legacy fallback)
 /// paired with the single endpoint that answered.
 #[derive(Debug, Clone)]
 struct DaemonBounds {
@@ -293,6 +305,7 @@ struct DaemonBounds {
     history_capacity: usize,
     oldest_ts_ms: Option<u64>,
     latest_ts_ms: Option<u64>,
+    last_evicted_ts_ms: Option<u64>,
 }
 
 impl DaemonBounds {
@@ -303,23 +316,455 @@ impl DaemonBounds {
     }
 }
 
-fn set_stream_timeouts(stream: &BarodStream, timeout: Duration) {
-    let timeout = Some(timeout.max(Duration::from_millis(1)));
-    match stream {
+#[derive(Debug, Clone, Copy)]
+struct BackfillLimits {
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+#[derive(Debug)]
+struct DecodedBackfill {
+    frames: Vec<SystemSnapshot>,
+    session_meta: Option<DaemonSessionMeta>,
+}
+
+struct DnsPermit {
+    counter: &'static AtomicUsize,
+}
+
+impl DnsPermit {
+    fn acquire(counter: &'static AtomicUsize, cap: usize) -> Option<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < cap).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self { counter })
+    }
+}
+
+impl Drop for DnsPermit {
+    fn drop(&mut self) {
+        let _ = self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn parse_literal_ip(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn resolve_tcp_with_deadline_using<F>(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    counter: &'static AtomicUsize,
+    cap: usize,
+    lookup: F,
+) -> Result<Vec<SocketAddr>, CollectError>
+where
+    F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(CollectError::Io(String::from("timed out resolving host")));
+    }
+    if let Some(ip) = parse_literal_ip(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let Some(permit) = DnsPermit::acquire(counter, cap) else {
+        return Err(CollectError::Io(String::from(
+            "timed out resolving host: DNS concurrency limit reached",
+        )));
+    };
+    let (tx, rx) = mpsc::channel();
+    let target = format!("{host}:{port}");
+    thread::Builder::new()
+        .name(String::from("baro-auto-dns"))
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(lookup(target));
+        })
+        .map_err(|err| CollectError::Io(err.to_string()))?;
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Err(CollectError::Io(String::from("timed out resolving host")));
+    }
+    match rx.recv_timeout(wait) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err(CollectError::Io(String::from("no resolved addresses"))),
+        Ok(Err(err)) => Err(CollectError::Io(err.to_string())),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(CollectError::Io(String::from("timed out resolving host")))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(CollectError::Io(String::from(
+            "DNS lookup worker terminated",
+        ))),
+    }
+}
+
+fn resolve_tcp_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, CollectError> {
+    resolve_tcp_with_deadline_using(
+        host,
+        port,
+        deadline,
+        &ACTIVE_AUTOMATION_DNS,
+        MAX_AUTOMATION_DNS_LOOKUPS,
+        |addr| addr.to_socket_addrs().map(Iterator::collect),
+    )
+}
+
+/// Deadline-bounded stdio child stream for `ssh://` automation RPCs; kills and reaps the child
+/// cleanly on timeout or drop so stalled SSH sessions never outlast `--timeout-ms`.
+struct BoundedSshStream {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+    rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    deadline: Instant,
+    reader_done: Arc<(Mutex<bool>, Condvar)>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl BoundedSshStream {
+    // REASON(2026-12-29): Read-only automation RPC over ssh:// invokes barod --stdio bounded by the caller's deadline.
+    #[allow(clippy::disallowed_types)]
+    fn spawn_command(
+        program: &str,
+        args: &[String],
+        deadline: Instant,
+    ) -> Result<Self, CollectError> {
+        let mut cmd = std::process::Command::new(program);
         #[cfg(unix)]
-        BarodStream::Unix(s) => {
-            let _ = s.set_read_timeout(timeout);
-            let _ = s.set_write_timeout(timeout);
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
-        BarodStream::Tcp(s) => {
-            let _ = s.set_read_timeout(timeout);
-            let _ = s.set_write_timeout(timeout);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        BarodStream::Pair(s) => {
-            let _ = s.set_read_timeout(timeout);
-            let _ = s.set_write_timeout(timeout);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| CollectError::Io(err.to_string()))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CollectError::Io(String::from("ssh stdin unavailable")));
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CollectError::Io(String::from("ssh stdout unavailable")));
+        };
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(32);
+        let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_signal = Arc::clone(&reader_done);
+        let reader = match thread::Builder::new()
+            .name(String::from("baro-auto-ssh-read"))
+            .spawn(move || {
+                let mut scratch = [0_u8; 8_192];
+                loop {
+                    match stdout.read(&mut scratch) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let Some(chunk) = scratch.get(..n) else {
+                                break;
+                            };
+                            if tx.send(Ok(chunk.to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+                let mut finished = done_signal.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *finished = true;
+                done_signal.1.notify_all();
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CollectError::Io(err.to_string()));
+            }
+        };
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            rx: Some(rx),
+            pending: Vec::new(),
+            pending_pos: 0,
+            deadline,
+            reader_done,
+            reader: Some(reader),
+        })
+    }
+
+    fn connect_ssh(
+        target: &str,
+        port: Option<u16>,
+        remote_bin: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Self, CollectError> {
+        let bin = remote_bin.unwrap_or("barod");
+        validate_ssh_components(target, Some(bin))
+            .map_err(|err| CollectError::Io(err.to_string()))?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CollectError::Io(String::from("timed out")));
         }
-        BarodStream::Ssh(_) => {}
+        let connect_secs = rem
+            .as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0))
+            .clamp(1, 5);
+        let mut args = vec![
+            String::from("-o"),
+            String::from("BatchMode=yes"),
+            String::from("-o"),
+            format!("ConnectTimeout={connect_secs}"),
+            String::from("-o"),
+            String::from("ServerAliveInterval=5"),
+            String::from("-o"),
+            String::from("ServerAliveCountMax=2"),
+            String::from("-T"),
+        ];
+        if let Some(p) = port {
+            args.push(String::from("-p"));
+            args.push(p.to_string());
+        }
+        args.push(String::from("--"));
+        args.push(target.to_owned());
+        args.push(bin.to_owned());
+        args.push(String::from("--stdio"));
+        Self::spawn_command("ssh", &args, deadline)
+    }
+
+    fn copy_buffered(&mut self, dst: &mut [u8]) -> usize {
+        let Some(rest) = self.pending.get(self.pending_pos..) else {
+            return 0;
+        };
+        if rest.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(rest.len());
+        if let (Some(out), Some(src)) = (dst.get_mut(..n), rest.get(..n)) {
+            out.copy_from_slice(src);
+            self.pending_pos += n;
+            if self.pending_pos >= self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            }
+            return n;
+        }
+        0
+    }
+}
+
+impl Read for BoundedSshStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let cached = self.copy_buffered(buf);
+        if cached > 0 {
+            return Ok(cached);
+        }
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh rpc deadline expired",
+            ));
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            return Ok(0);
+        };
+        match rx.recv_timeout(rem) {
+            Ok(Ok(chunk)) if chunk.is_empty() => Ok(0),
+            Ok(Ok(chunk)) => {
+                self.pending = chunk;
+                self.pending_pos = 0;
+                Ok(self.copy_buffered(buf))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh rpc deadline expired",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+        }
+    }
+}
+
+impl Write for BoundedSshStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh rpc deadline expired",
+            ));
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ssh stdin closed",
+            ));
+        };
+        stdin.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh rpc deadline expired",
+            ));
+        }
+        self.stdin.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+impl Drop for BoundedSshStream {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        drop(self.rx.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.reader.take() {
+            let mut finished = self
+                .reader_done
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let wait_end = Instant::now() + SSH_DROP_JOIN_GRACE;
+            while !*finished {
+                let rem = wait_end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                finished = self
+                    .reader_done
+                    .1
+                    .wait_timeout(finished, rem)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            let can_join = *finished;
+            drop(finished);
+            if can_join {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Deadline-aware RPC transport covering every `barod` endpoint type without starting fresh
+/// fallback timeout budgets or leaving SSH reads unbounded.
+enum AutomationStream {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(TcpStream),
+    Pair(crate::pairing::PairTransportStream),
+    Ssh(BoundedSshStream),
+}
+
+impl Read for AutomationStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+            Self::Pair(s) => s.read(buf),
+            Self::Ssh(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for AutomationStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+            Self::Pair(s) => s.write(buf),
+            Self::Ssh(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+            Self::Pair(s) => s.flush(),
+            Self::Ssh(s) => s.flush(),
+        }
+    }
+}
+
+impl AutomationStream {
+    fn refresh_timeouts(&mut self, deadline: Instant) -> Result<(), CollectError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CollectError::Io(String::from("timed out")));
+        }
+        let slice = Some(rem.max(Duration::from_millis(1)));
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_read_timeout(slice);
+                let _ = s.set_write_timeout(slice);
+            }
+            Self::Tcp(s) => {
+                let _ = s.set_read_timeout(slice);
+                let _ = s.set_write_timeout(slice);
+            }
+            Self::Pair(s) => {
+                let _ = s.set_read_timeout(slice);
+                let _ = s.set_write_timeout(slice);
+            }
+            Self::Ssh(s) => {
+                s.deadline = deadline;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_connect_io_err(err: &io::Error) -> CollectError {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        CollectError::Io(format!("permission_denied: {err}"))
+    } else {
+        CollectError::Io(err.to_string())
     }
 }
 
@@ -329,18 +774,33 @@ fn is_legacy_unsupported(message: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("unsupported local request")
 }
 
-/// Connects to one endpoint respecting `deadline` for TCP connect and socket I/O timeouts.
-fn connect_ep_with_deadline(ep: &Endpoint, deadline: Instant) -> Result<BarodStream, CollectError> {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
+/// Connects to one endpoint respecting `deadline` across DNS lookup, TCP/pair/SSH connect,
+/// and socket/stdio I/O timeouts.
+fn connect_ep_with_deadline(
+    ep: &Endpoint,
+    deadline: Instant,
+) -> Result<AutomationStream, CollectError> {
+    if deadline_expired(Some(deadline)) {
         return Err(CollectError::Io(String::from("timed out")));
     }
-    let stream = match ep {
+    let mut stream = match ep {
+        Endpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                let sock = std::os::unix::net::UnixStream::connect(path)
+                    .map_err(|e| map_connect_io_err(&e))?;
+                AutomationStream::Unix(sock)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err(CollectError::Io(String::from(
+                    "unix sockets unavailable on this platform",
+                )));
+            }
+        }
         Endpoint::Tcp { host, port } => {
-            let addrs: Vec<_> = (host.as_str(), *port)
-                .to_socket_addrs()
-                .map_err(|err| CollectError::Io(err.to_string()))?
-                .collect();
+            let addrs = resolve_tcp_with_deadline(host, *port, deadline)?;
             let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addr");
             let mut connected = None;
             for addr in addrs {
@@ -350,33 +810,55 @@ fn connect_ep_with_deadline(ep: &Endpoint, deadline: Instant) -> Result<BarodStr
                 }
                 match TcpStream::connect_timeout(&addr, slice) {
                     Ok(sock) => {
-                        connected = Some(BarodStream::Tcp(sock));
+                        connected = Some(AutomationStream::Tcp(sock));
                         break;
                     }
                     Err(err) => last_err = err,
                 }
             }
-            connected.ok_or_else(|| CollectError::Io(last_err.to_string()))?
+            connected.ok_or_else(|| map_connect_io_err(&last_err))?
         }
-        _ => connect_ordered(std::slice::from_ref(ep))?.0,
+        Endpoint::Pair {
+            endpoint_id,
+            relay_url,
+            direct_addrs,
+            ..
+        } => {
+            let sock = crate::pairing::connect_pair_endpoint(
+                endpoint_id,
+                relay_url.as_deref(),
+                direct_addrs,
+                None,
+                Some(deadline),
+            )
+            .map_err(|e| map_connect_io_err(&e))?;
+            AutomationStream::Pair(sock)
+        }
+        Endpoint::Ssh {
+            target,
+            port,
+            remote_bin,
+        } => {
+            let ssh =
+                BoundedSshStream::connect_ssh(target, *port, remote_bin.as_deref(), deadline)?;
+            AutomationStream::Ssh(ssh)
+        }
     };
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return Err(CollectError::Io(String::from("timed out")));
-    }
-    set_stream_timeouts(&stream, rem);
+    stream.refresh_timeouts(deadline)?;
     Ok(stream)
 }
 
 fn send_ping_and_request(
-    stream: &mut BarodStream,
+    stream: &mut AutomationStream,
     nonce: u64,
     req: &ClientRequest,
     deadline: Instant,
 ) -> Result<Option<ServerMessage>, CollectError> {
+    stream.refresh_timeouts(deadline)?;
     let ping = ClientRequest::Ping { nonce };
     write_frame(stream, &ping).map_err(|err| CollectError::Io(err.to_string()))?;
     write_frame(stream, req).map_err(|err| CollectError::Io(err.to_string()))?;
+    stream.refresh_timeouts(deadline)?;
     match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
         Ok(Some(ServerMessage::Pong { nonce: got, .. })) if got == nonce => {}
         Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
@@ -384,8 +866,215 @@ fn send_ping_and_request(
         Ok(None) => return Err(CollectError::Io(String::from("peer closed during ping"))),
         Err(err) => return Err(CollectError::Io(err.to_string())),
     }
+    stream.refresh_timeouts(deadline)?;
     read_frame_until::<_, ServerMessage>(stream, deadline, None)
         .map_err(|err| CollectError::Io(err.to_string()))
+}
+
+fn snapshot_decoded_bytes(snap: &SystemSnapshot) -> usize {
+    let mut total = std::mem::size_of::<SystemSnapshot>()
+        .saturating_add(snap.host.id.as_str().len())
+        .saturating_add(snap.host.os_name.len())
+        .saturating_add(snap.host.hardware_summary.len())
+        .saturating_add(
+            snap.cpu
+                .per_core_pct
+                .len()
+                .saturating_mul(std::mem::size_of::<baro_core::types::Percent>()),
+        );
+    for gpu in &snap.gpus {
+        total = total
+            .saturating_add(std::mem::size_of::<baro_core::types::GpuMetrics>())
+            .saturating_add(gpu.name.len());
+    }
+    for proc in &snap.processes {
+        total = total
+            .saturating_add(std::mem::size_of::<baro_core::types::ProcessSample>())
+            .saturating_add(proc.name.len())
+            .saturating_add(proc.cmdline.len())
+            .saturating_add(proc.cwd.as_deref().map_or(0, str::len))
+            .saturating_add(proc.session_tag.as_deref().map_or(0, str::len));
+    }
+    if let Some(ev) = &snap.network.evidence {
+        total = total.saturating_add(ev.interval.interface.len());
+    }
+    if let Some(frame) = &snap.frame {
+        total = total.saturating_add(frame.target_name.len());
+    }
+    total
+}
+
+/// Strictly decodes `ServerMessage::Backfill` batches up to `done: true`, enforcing both
+/// frame-count and decoded-memory ceilings and rejecting premature EOF or unexpected frames.
+fn read_decoded_backfill_with_limits<R: Read>(
+    stream: &mut R,
+    deadline: Instant,
+    limits: BackfillLimits,
+) -> Result<DecodedBackfill, CollectError> {
+    let mut decoder = DeltaDecoder::new();
+    let mut frames = Vec::new();
+    let mut session_meta = None;
+    let mut decoded_bytes = 0_usize;
+    loop {
+        match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
+            Ok(Some(ServerMessage::SessionMeta(meta))) => {
+                session_meta = Some(meta);
+            }
+            Ok(Some(ServerMessage::Backfill {
+                frames: batch,
+                done,
+            })) => {
+                for frame in batch {
+                    if frames.len() >= limits.max_frames {
+                        return Err(CollectError::Parse(format!(
+                            "backfill frame count exceeds client limit ({})",
+                            limits.max_frames
+                        )));
+                    }
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    decoded_bytes = decoded_bytes.saturating_add(snapshot_decoded_bytes(&snap));
+                    if decoded_bytes > limits.max_bytes {
+                        return Err(CollectError::Parse(String::from(
+                            "backfill decoded payload exceeds client memory limit",
+                        )));
+                    }
+                    frames.push(snap);
+                }
+                if done {
+                    return Ok(DecodedBackfill {
+                        frames,
+                        session_meta,
+                    });
+                }
+            }
+            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
+            Ok(None) => {
+                return Err(CollectError::Parse(String::from(
+                    "peer closed before backfill completed",
+                )));
+            }
+            Ok(Some(_)) => {
+                return Err(CollectError::Parse(String::from(
+                    "unexpected server message during backfill",
+                )));
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        }
+    }
+}
+
+fn read_decoded_backfill_until(
+    stream: &mut AutomationStream,
+    deadline: Instant,
+    max_frames_cap: Option<usize>,
+) -> Result<DecodedBackfill, CollectError> {
+    stream.refresh_timeouts(deadline)?;
+    let max_frames = max_frames_cap.map_or(MAX_AUTOMATION_BACKFILL_FRAMES, |cap| {
+        cap.min(MAX_AUTOMATION_BACKFILL_FRAMES)
+    });
+    read_decoded_backfill_with_limits(
+        stream,
+        deadline,
+        BackfillLimits {
+            max_frames,
+            max_bytes: MAX_AUTOMATION_BACKFILL_BYTES,
+        },
+    )
+}
+
+/// Streams a legacy `RequestBackfill` response under the caller's remaining `deadline`,
+/// filtering to `from_ms..=to_ms` while enforcing client-side frame/memory limits and `done: true`.
+fn fetch_legacy_backfill_filtered(
+    ep: &Endpoint,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+    deadline: Instant,
+) -> Result<(Vec<SystemSnapshot>, usize, u64), CollectError> {
+    let mut stream = connect_ep_with_deadline(ep, deadline)?;
+    let req = ClientRequest::RequestBackfill {
+        protocol_version: PROTOCOL_VERSION,
+        since_ts_ms: None,
+    };
+    let (history_capacity, tick_ms) =
+        match send_ping_and_request(&mut stream, LEGACY_NONCE, &req, deadline)? {
+            Some(ServerMessage::Hello {
+                protocol_version,
+                history_capacity,
+                tick_ms,
+                ..
+            }) if protocol_version == PROTOCOL_VERSION => (history_capacity, tick_ms.max(1)),
+            Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
+            Some(_) => return Err(CollectError::Parse(String::from("expected server hello"))),
+            None => {
+                return Err(CollectError::Io(String::from(
+                    "peer closed during legacy backfill",
+                )));
+            }
+        };
+    stream.refresh_timeouts(deadline)?;
+    let retained_cap = max_frames.map_or(MAX_AUTOMATION_BACKFILL_FRAMES, |cap| {
+        cap.min(MAX_AUTOMATION_BACKFILL_FRAMES)
+    });
+    let mut decoder = DeltaDecoder::new();
+    let mut ring: VecDeque<SystemSnapshot> = VecDeque::with_capacity(retained_cap.min(64));
+    let mut retained_bytes = 0_usize;
+    let mut decoded_total = 0_usize;
+    loop {
+        match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
+            Ok(Some(ServerMessage::SessionMeta(_))) => {}
+            Ok(Some(ServerMessage::Backfill { frames, done })) => {
+                for frame in frames {
+                    if decoded_total >= MAX_AUTOMATION_BACKFILL_FRAMES {
+                        return Err(CollectError::Parse(format!(
+                            "backfill frame count exceeds client limit ({MAX_AUTOMATION_BACKFILL_FRAMES})"
+                        )));
+                    }
+                    decoded_total = decoded_total.saturating_add(1);
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    let snap_bytes = snapshot_decoded_bytes(&snap);
+                    if retained_bytes.saturating_add(snap_bytes) > MAX_AUTOMATION_BACKFILL_BYTES {
+                        return Err(CollectError::Parse(String::from(
+                            "backfill decoded payload exceeds client memory limit",
+                        )));
+                    }
+                    if retained_cap == 0
+                        || from_ms.is_some_and(|lo| snap.timestamp_ms < lo)
+                        || to_ms.is_some_and(|hi| snap.timestamp_ms > hi)
+                    {
+                        continue;
+                    }
+                    if ring.len() >= retained_cap
+                        && let Some(evicted) = ring.pop_front()
+                    {
+                        retained_bytes =
+                            retained_bytes.saturating_sub(snapshot_decoded_bytes(&evicted));
+                    }
+                    retained_bytes = retained_bytes.saturating_add(snap_bytes);
+                    ring.push_back(snap);
+                }
+                if done {
+                    return Ok((Vec::from(ring), history_capacity, tick_ms));
+                }
+            }
+            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
+            Ok(None) => {
+                return Err(CollectError::Parse(String::from(
+                    "peer closed before legacy backfill completed",
+                )));
+            }
+            Ok(Some(_)) => {
+                return Err(CollectError::Parse(String::from(
+                    "unexpected server message during legacy backfill",
+                )));
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        }
+    }
 }
 
 /// Fetches lightweight `SessionInfo` from one endpoint without transferring full snapshots.
@@ -407,6 +1096,7 @@ fn query_single_session_info(
             history_capacity: info.history_capacity.max(info.history_len).max(1),
             oldest_ts_ms: info.oldest_ts_ms,
             latest_ts_ms: info.latest_ts_ms,
+            last_evicted_ts_ms: info.last_evicted_ts_ms,
         }),
         Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
             Err(CollectError::Io(message))
@@ -415,7 +1105,7 @@ fn query_single_session_info(
             if deadline_expired(Some(deadline)) {
                 return Err(CollectError::Io(String::from("timed out")));
             }
-            query_legacy_summary_bounds(ep)
+            query_legacy_summary_bounds(ep, deadline)
         }
         Some(_) => Err(CollectError::Parse(String::from(
             "expected session info reply",
@@ -423,70 +1113,119 @@ fn query_single_session_info(
     }
 }
 
-fn query_legacy_summary_bounds(ep: &Endpoint) -> Result<DaemonBounds, CollectError> {
-    match fetch_history_summary(std::slice::from_ref(ep), None, None) {
-        Ok(summary) => Ok(DaemonBounds {
-            endpoint: ep.clone(),
-            host_id: summary.host_id.as_str().to_owned(),
-            tick_ms: SIM_CADENCE_MS,
-            history_len: summary.sample_count,
-            history_capacity: summary.sample_count.max(1),
-            oldest_ts_ms: (summary.sample_count > 0).then_some(summary.first_ms),
-            latest_ts_ms: (summary.sample_count > 0).then_some(summary.last_ms),
-        }),
-        Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty)) => Ok(DaemonBounds {
-            endpoint: ep.clone(),
-            host_id: String::new(),
-            tick_ms: SIM_CADENCE_MS,
-            history_len: 0,
-            history_capacity: 1,
-            oldest_ts_ms: None,
-            latest_ts_ms: None,
-        }),
-        Err(HistoryFetchError::Transport(err)) => Err(err),
-        Err(other) => Err(CollectError::Parse(other.to_string())),
-    }
-}
-
-fn read_decoded_backfill_until(
-    stream: &mut BarodStream,
+fn query_legacy_summary_bounds(
+    ep: &Endpoint,
     deadline: Instant,
-) -> Result<Vec<SystemSnapshot>, CollectError> {
-    let mut decoder = DeltaDecoder::new();
-    let mut frames = Vec::new();
-    loop {
-        match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
-            Ok(Some(ServerMessage::Backfill {
-                frames: batch,
-                done,
-            })) => {
-                for frame in batch {
-                    let snap = decoder
-                        .decode(frame)
-                        .map_err(|err| CollectError::Parse(err.to_string()))?;
-                    frames.push(snap);
-                }
-                if done {
-                    return Ok(frames);
+) -> Result<DaemonBounds, CollectError> {
+    let mut stream = connect_ep_with_deadline(ep, deadline)?;
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::Summary {
+            from_ms: None,
+            to_ms: None,
+        },
+    };
+    match send_ping_and_request(&mut stream, LEGACY_NONCE, &req, deadline)? {
+        Some(ServerMessage::History(HistoryReply::SummaryChunk {
+            host_id,
+            first_ms,
+            last_ms,
+            total_count,
+            done,
+            ..
+        })) => {
+            if !done {
+                stream.refresh_timeouts(deadline)?;
+                loop {
+                    match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
+                        Ok(Some(ServerMessage::History(HistoryReply::SummaryChunk {
+                            done: chunk_done,
+                            ..
+                        }))) => {
+                            if chunk_done {
+                                break;
+                            }
+                        }
+                        Ok(Some(ServerMessage::Error { message })) => {
+                            return Err(CollectError::Io(message));
+                        }
+                        Ok(None) => {
+                            return Err(CollectError::Parse(String::from(
+                                "peer closed before history summary completed",
+                            )));
+                        }
+                        Ok(Some(_)) => {
+                            return Err(CollectError::Parse(String::from(
+                                "unexpected message during history summary",
+                            )));
+                        }
+                        Err(err) => return Err(CollectError::Io(err.to_string())),
+                    }
                 }
             }
-            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
-            Ok(None) => return Ok(frames),
-            Ok(Some(_)) => {}
-            Err(err) => return Err(CollectError::Io(err.to_string())),
+            Ok(DaemonBounds {
+                endpoint: ep.clone(),
+                host_id: host_id.as_str().to_owned(),
+                tick_ms: SIM_CADENCE_MS,
+                history_len: total_count,
+                history_capacity: total_count.max(1),
+                oldest_ts_ms: (total_count > 0).then_some(first_ms),
+                latest_ts_ms: (total_count > 0).then_some(last_ms),
+                last_evicted_ts_ms: None,
+            })
         }
+        Some(ServerMessage::History(HistoryReply::Rejected(HistoryQueryRejection::Empty))) => {
+            Ok(DaemonBounds {
+                endpoint: ep.clone(),
+                host_id: String::new(),
+                tick_ms: SIM_CADENCE_MS,
+                history_len: 0,
+                history_capacity: 1,
+                oldest_ts_ms: None,
+                latest_ts_ms: None,
+                last_evicted_ts_ms: None,
+            })
+        }
+        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
+            Err(CollectError::Io(message))
+        }
+        Some(ServerMessage::Error { .. }) | None => {
+            if deadline_expired(Some(deadline)) {
+                return Err(CollectError::Io(String::from("timed out")));
+            }
+            let (frames, cap, tick_ms) =
+                fetch_legacy_backfill_filtered(ep, None, None, None, deadline)?;
+            Ok(DaemonBounds {
+                endpoint: ep.clone(),
+                host_id: frames
+                    .first()
+                    .map_or_else(String::new, |s| s.host.id.as_str().to_owned()),
+                tick_ms,
+                history_len: frames.len(),
+                history_capacity: cap.max(frames.len()).max(1),
+                oldest_ts_ms: frames.first().map(|s| s.timestamp_ms),
+                latest_ts_ms: frames.last().map(|s| s.timestamp_ms),
+                last_evicted_ts_ms: None,
+            })
+        }
+        Some(ServerMessage::History(HistoryReply::Rejected(rej))) => Err(CollectError::Parse(
+            format!("history summary rejected: {rej:?}"),
+        )),
+        Some(_) => Err(CollectError::Parse(String::from(
+            "expected history summary reply",
+        ))),
     }
 }
 
-/// Fetches a bounded history window respecting `deadline`, falling back to `fetch_backfill_window`
-/// only for legacy daemons when time remains.
+/// Fetches a bounded history window respecting `deadline`, falling back to legacy
+/// `RequestBackfill` on the exact same remaining deadline when needed.
 fn fetch_window_with_deadline(
     ep: &Endpoint,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     max_frames: Option<usize>,
     deadline: Instant,
-) -> Result<Vec<SystemSnapshot>, CollectError> {
+) -> Result<DecodedBackfill, CollectError> {
     let mut stream = connect_ep_with_deadline(ep, deadline)?;
     let req = ClientRequest::RequestHistory {
         protocol_version: PROTOCOL_VERSION,
@@ -500,7 +1239,7 @@ fn fetch_window_with_deadline(
         Some(ServerMessage::Hello {
             protocol_version, ..
         }) if protocol_version == PROTOCOL_VERSION => {
-            read_decoded_backfill_until(&mut stream, deadline)
+            read_decoded_backfill_until(&mut stream, deadline, max_frames)
         }
         Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
             Err(CollectError::Io(message))
@@ -509,8 +1248,12 @@ fn fetch_window_with_deadline(
             if deadline_expired(Some(deadline)) {
                 return Err(CollectError::Io(String::from("timed out")));
             }
-            fetch_backfill_window(std::slice::from_ref(ep), from_ms, to_ms, max_frames)
-                .map(|batch| batch.frames)
+            let (frames, _, _) =
+                fetch_legacy_backfill_filtered(ep, from_ms, to_ms, max_frames, deadline)?;
+            Ok(DecodedBackfill {
+                frames,
+                session_meta: None,
+            })
         }
         Some(ServerMessage::History(HistoryReply::Rejected(rej))) => Err(CollectError::Parse(
             format!("history window rejected: {rej:?}"),
@@ -519,7 +1262,7 @@ fn fetch_window_with_deadline(
     }
 }
 
-/// Fetches the single latest snapshot respecting `deadline`.
+/// Fetches the single latest snapshot respecting `deadline` and enforcing a 1-frame client limit.
 fn fetch_latest_with_deadline(
     ep: &Endpoint,
     deadline: Instant,
@@ -532,7 +1275,8 @@ fn fetch_latest_with_deadline(
         Some(ServerMessage::Hello {
             protocol_version, ..
         }) if protocol_version == PROTOCOL_VERSION => {
-            read_decoded_backfill_until(&mut stream, deadline)?
+            read_decoded_backfill_until(&mut stream, deadline, Some(1))?
+                .frames
                 .into_iter()
                 .last()
                 .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
@@ -544,7 +1288,11 @@ fn fetch_latest_with_deadline(
             if deadline_expired(Some(deadline)) {
                 return Err(CollectError::Io(String::from("timed out")));
             }
-            fetch_latest_snapshot(std::slice::from_ref(ep))
+            let (frames, _, _) = fetch_legacy_backfill_filtered(ep, None, None, Some(1), deadline)?;
+            frames
+                .into_iter()
+                .last()
+                .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
         }
         Some(_) => Err(CollectError::Parse(String::from("expected server hello"))),
     }
@@ -600,6 +1348,7 @@ pub fn load_samples(target: &TelemetryTarget) -> Result<Vec<SystemSnapshot>, Aut
                 deadline,
             )
             .map_err(|err| transport_error(target, &err))?
+            .frames
         }
     };
     validate_samples(&samples)?;
@@ -651,14 +1400,17 @@ pub fn execute_query(
             };
             let frames = match fetch_bounds {
                 None => Vec::new(),
-                Some((from_ms, to_ms, max_frames)) => fetch_window_with_deadline(
-                    &bounds.endpoint,
-                    Some(from_ms),
-                    Some(to_ms),
-                    Some(max_frames),
-                    deadline,
-                )
-                .map_err(|err| transport_error(target, &err))?,
+                Some((from_ms, to_ms, max_frames)) => {
+                    fetch_window_with_deadline(
+                        &bounds.endpoint,
+                        Some(from_ms),
+                        Some(to_ms),
+                        Some(max_frames),
+                        deadline,
+                    )
+                    .map_err(|err| transport_error(target, &err))?
+                    .frames
+                }
             };
             run_query_with_retention(
                 &bounds.host_id,
@@ -732,21 +1484,22 @@ fn deadline_expired(deadline: Option<Instant>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bounded deadline-aware NDJSON writer thread (prevents paused stdout pipes from hanging past timeout)
+// Bounded deadline-aware writer thread (prevents paused stdout pipes from hanging past timeout)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
     Written,
     Closed,
-    TimedOut,
+    ExpiredBeforeQueue,
+    TimedOutStalled,
 }
 
 #[derive(Debug)]
 struct WriterState {
     pending: Option<Vec<u8>>,
     in_flight: bool,
-    eof: bool,
+    cancelled: bool,
     closed: bool,
     io_error: Option<String>,
 }
@@ -769,7 +1522,7 @@ impl BoundedWriter {
             state: Mutex::new(WriterState {
                 pending: None,
                 in_flight: false,
-                eof: false,
+                cancelled: false,
                 closed: false,
                 io_error: None,
             }),
@@ -798,7 +1551,14 @@ impl BoundedWriter {
             AutomationError::new(ErrorCode::Io, format!("Cannot encode event: {err}"))
         })?;
         buf.push(b'\n');
+        self.submit_bytes(buf, deadline)
+    }
 
+    fn submit_bytes(
+        &self,
+        buf: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> Result<WriteOutcome, AutomationError> {
         let mut st = self
             .shared
             .state
@@ -813,8 +1573,11 @@ impl BoundedWriter {
         if st.closed {
             return Ok(WriteOutcome::Closed);
         }
+        if st.cancelled {
+            return Ok(WriteOutcome::TimedOutStalled);
+        }
         if deadline_expired(deadline) {
-            return Ok(WriteOutcome::TimedOut);
+            return Ok(WriteOutcome::ExpiredBeforeQueue);
         }
         st.pending = Some(buf);
         drop(st);
@@ -825,11 +1588,21 @@ impl BoundedWriter {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while (st.pending.is_some() || st.in_flight) && !st.closed && st.io_error.is_none() {
+        while (st.pending.is_some() || st.in_flight)
+            && !st.closed
+            && !st.cancelled
+            && st.io_error.is_none()
+        {
             if let Some(d) = deadline {
                 let rem = d.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    return Ok(WriteOutcome::TimedOut);
+                    // Atomically cancel and drop any unstarted queued line before returning so
+                    // the worker thread can never subsequently pick it up and block on shutdown.
+                    st.cancelled = true;
+                    st.pending = None;
+                    drop(st);
+                    self.shared.has_work.notify_one();
+                    return Ok(WriteOutcome::TimedOutStalled);
                 }
                 st = self
                     .shared
@@ -852,51 +1625,102 @@ impl BoundedWriter {
             ))
         } else if st.closed {
             Ok(WriteOutcome::Closed)
+        } else if st.cancelled {
+            Ok(WriteOutcome::TimedOutStalled)
         } else {
             Ok(WriteOutcome::Written)
         }
     }
 
-    /// Signals EOF and joins the writer thread unless it is blocked mid-write past `deadline`,
-    /// in which case it is detached so timeout cancellation returns promptly.
-    fn finish(mut self, deadline: Option<Instant>) {
+    /// Cancels and clears any unstarted pending write BEFORE joining, so shutdown never joins a
+    /// worker that could subsequently start a blocked write. If an OS `write(2)` is already
+    /// mid-flight past `deadline`, detaches rather than hanging because safe `std::io::Write`
+    /// cannot cancel an in-flight kernel pipe write on an arbitrary `W`.
+    fn shutdown(&mut self, deadline: Option<Instant>) {
         let should_join = {
             let mut st = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.eof = true;
-            if deadline_expired(deadline) && st.in_flight {
-                st.pending = None;
-                false
-            } else {
-                true
+            st.cancelled = true;
+            st.pending = None;
+            while st.in_flight {
+                let Some(d) = deadline else {
+                    break;
+                };
+                let rem = d.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                st = self
+                    .shared
+                    .drained
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
+            !st.in_flight
         };
         self.shared.has_work.notify_one();
         if should_join && let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
+
+    fn finish(mut self, deadline: Option<Instant>) {
+        self.shutdown(deadline);
+    }
+}
+
+impl Drop for BoundedWriter {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.shutdown(None);
+        }
+    }
+}
+
+/// Writes `bytes` to `out` bounded by `deadline` so a full stdout pipe cannot hang past
+/// `--timeout-ms` when emitting CLI error documents. Returns `true` if fully written and flushed.
+pub fn write_bytes_bounded<W: Write + Send + 'static>(
+    out: W,
+    bytes: Vec<u8>,
+    deadline: Option<Instant>,
+) -> bool {
+    if deadline_expired(deadline) {
+        return false;
+    }
+    let Ok(writer) = BoundedWriter::spawn(out) else {
+        return false;
+    };
+    let written = matches!(
+        writer.submit_bytes(bytes, deadline),
+        Ok(WriteOutcome::Written)
+    );
+    writer.finish(deadline);
+    written
 }
 
 fn writer_loop(shared: &WriterShared, out: &mut impl Write) {
     loop {
         let line = {
             let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            while st.pending.is_none() && !st.eof {
+            while st.pending.is_none() && !st.cancelled {
                 st = shared
                     .has_work
                     .wait(st)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if let Some(bytes) = st.pending.take() {
-                st.in_flight = true;
-                bytes
-            } else {
+            if st.cancelled {
+                st.pending = None;
                 break;
             }
+            let Some(bytes) = st.pending.take() else {
+                break;
+            };
+            st.in_flight = true;
+            bytes
         };
         let res = out.write_all(&line).and_then(|()| out.flush());
         let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -925,8 +1749,12 @@ fn writer_loop(shared: &WriterShared, out: &mut impl Write) {
                 break;
             }
         }
+        let cancelled = st.cancelled;
         drop(st);
         shared.drained.notify_all();
+        if cancelled {
+            break;
+        }
     }
 }
 
@@ -1066,6 +1894,7 @@ struct InitialEventsSource {
     host: String,
     samples: Vec<SystemSnapshot>,
     interval_ms: u64,
+    last_evicted_ts_ms: Option<u64>,
     demo_sim: Option<SimCollector>,
     pinned_endpoint: Option<Endpoint>,
 }
@@ -1110,6 +1939,7 @@ fn load_initial_events_source(
                 host,
                 samples,
                 interval_ms: SIM_CADENCE_MS,
+                last_evicted_ts_ms: None,
                 demo_sim: Some(sim),
                 pinned_endpoint: None,
             })
@@ -1120,23 +1950,17 @@ fn load_initial_events_source(
                 |d| d.min(Instant::now() + RPC_DEADLINE),
             );
             let bounds = select_endpoint_bounds(target, endpoints, rpc_end)?;
-            let (Some(oldest_ms), Some(latest_ms)) = (bounds.oldest_ts_ms, bounds.latest_ts_ms)
-            else {
+            if bounds.oldest_ts_ms.is_none() || bounds.latest_ts_ms.is_none() {
                 return Err(AutomationError::new(
                     ErrorCode::NoRetainedHistory,
                     "No samples retained by the selected daemon yet. Wait for a tick and retry.",
                 ));
-            };
+            }
             if let Some(cursor) = &opts.cursor {
                 cursor.ensure_host(&bounds.host_id)?;
             }
-            let samples = fetch_initial_event_samples(
-                target,
-                &bounds,
-                (oldest_ms, latest_ms),
-                opts,
-                rpc_end,
-            )?;
+            let (samples, last_evicted_ts_ms) =
+                fetch_initial_event_samples(target, &bounds, opts, rpc_end)?;
             validate_samples(&samples)?;
             // Validate every initial sample against the established SessionInfo host identity
             // BEFORE resolving sessions or emitting `hello` (even when `--max-events 1`).
@@ -1157,6 +1981,7 @@ fn load_initial_events_source(
                 host: bounds.host_id,
                 samples,
                 interval_ms,
+                last_evicted_ts_ms,
                 demo_sim: None,
                 pinned_endpoint: Some(bounds.endpoint),
             })
@@ -1167,64 +1992,34 @@ fn load_initial_events_source(
 fn fetch_initial_event_samples(
     target: &TelemetryTarget,
     bounds: &DaemonBounds,
-    retained: (u64, u64),
     opts: &EventOptions,
     deadline: Instant,
-) -> Result<Vec<SystemSnapshot>, AutomationError> {
+) -> Result<(Vec<SystemSnapshot>, Option<u64>), AutomationError> {
     let ep = &bounds.endpoint;
     if opts.session.is_none() && opts.cursor.is_none() {
         let latest = fetch_latest_with_deadline(ep, deadline)
             .map_err(|err| transport_error(target, &err))?;
-        return Ok(vec![latest]);
+        return Ok((vec![latest], bounds.last_evicted_ts_ms));
     }
-    if let Some(cursor) = &opts.cursor
-        && opts.session.is_none()
-    {
-        // Fetch the true immediately preceding retained sample strictly before `cursor.sample_ms`
-        // regardless of configured `tick_ms`, then append all retained samples from `cursor` onward.
-        let mut combined = Vec::new();
-        if cursor.sample_ms > retained.0 {
-            let pred = fetch_window_with_deadline(
-                ep,
-                None,
-                Some(cursor.sample_ms.saturating_sub(1)),
-                Some(1),
-                deadline,
-            )
+    // Fetch one atomic retained window (single daemon lock acquisition) so predecessor lookup and
+    // tail replay come from the same ring state and retention advancement between two RPCs can
+    // never hide evicted samples behind a stale predecessor.
+    let backfill =
+        fetch_window_with_deadline(ep, None, None, Some(bounds.retention_cap()), deadline)
             .map_err(|err| transport_error(target, &err))?;
-            combined.extend(pred);
-        }
-        let tail_from = cursor.sample_ms.max(retained.0);
-        if tail_from <= retained.1 {
-            let tail = fetch_window_with_deadline(
-                ep,
-                Some(tail_from),
-                None,
-                Some(bounds.retention_cap()),
-                deadline,
-            )
-            .map_err(|err| transport_error(target, &err))?;
-            let last_ts = combined.last().map(|s| s.timestamp_ms);
-            for frame in tail {
-                if last_ts.is_none_or(|prev| frame.timestamp_ms > prev) {
-                    combined.push(frame);
-                }
-            }
-        }
-        return Ok(combined);
-    }
-    fetch_window_with_deadline(
-        ep,
-        Some(retained.0),
-        Some(retained.1),
-        Some(bounds.retention_cap()),
-        deadline,
-    )
-    .map_err(|err| transport_error(target, &err))
+    let last_evicted = backfill
+        .session_meta
+        .and_then(|meta| meta.last_evicted_ts_ms)
+        .or(bounds.last_evicted_ts_ms);
+    Ok((backfill.frames, last_evicted))
+}
+
+fn output_timeout_error() -> AutomationError {
+    AutomationError::new(ErrorCode::Io, OUTPUT_TIMEOUT_MESSAGE)
 }
 
 /// Streams `baro.events.v1` NDJSON to `out` until `max_events`, `timeout`, reader close, or a
-/// terminal revocation/host-mismatch error.
+/// terminal revocation/host-mismatch/output-timeout error.
 ///
 /// # Errors
 /// Returns a transport, permission, host-mismatch, cursor or output error. An unresolved
@@ -1236,8 +2031,22 @@ pub fn run_events<W: Write + Send + 'static>(
     caller: &CallerContext,
     out: W,
 ) -> Result<EventsOutcome, AutomationError> {
-    // One absolute deadline covers setup, replay, live streaming, writer flushing and cancellation.
     let deadline = opts.timeout.map(|t| Instant::now() + t);
+    run_events_with_deadline(target, opts, caller, out, deadline)
+}
+
+/// Like [`run_events`], reusing a pre-computed absolute `deadline` captured at CLI invocation.
+///
+/// # Errors
+/// Returns a transport, permission, host-mismatch, cursor or output error.
+pub fn run_events_with_deadline<W: Write + Send + 'static>(
+    target: &TelemetryTarget,
+    opts: &EventOptions,
+    caller: &CallerContext,
+    out: W,
+    deadline: Option<Instant>,
+) -> Result<EventsOutcome, AutomationError> {
+    // One absolute deadline covers setup, replay, live streaming, writer flushing and cancellation.
     let initial = load_initial_events_source(target, opts, deadline)?;
     let session = opts
         .session
@@ -1266,13 +2075,17 @@ pub fn run_events<W: Write + Send + 'static>(
                 stop: StopReason::ReaderClosed,
             });
         }
-        WriteOutcome::TimedOut => {
+        WriteOutcome::ExpiredBeforeQueue => {
             writer.finish(deadline);
             return Ok(EventsOutcome {
                 delivered: 0,
                 dropped: 0,
                 stop: StopReason::Timeout,
             });
+        }
+        WriteOutcome::TimedOutStalled => {
+            writer.finish(deadline);
+            return Err(output_timeout_error());
         }
         WriteOutcome::Written => {}
     }
@@ -1343,6 +2156,7 @@ fn spawn_producer(
                 &initial.samples,
                 opts.cursor.as_ref(),
                 initial.interval_ms,
+                initial.last_evicted_ts_ms,
                 &shared,
                 deadline,
             ) {
@@ -1351,7 +2165,15 @@ fn spawn_producer(
             if let Some(sim) = initial.demo_sim {
                 produce_demo(sim, stream, &shared, &opts, deadline);
             } else if let Some(endpoint) = initial.pinned_endpoint {
-                produce_daemon(&target, endpoint, stream, &shared, &opts, deadline);
+                produce_daemon(
+                    &target,
+                    endpoint,
+                    initial.interval_ms,
+                    stream,
+                    &shared,
+                    &opts,
+                    deadline,
+                );
             }
         })
         .map_err(|err| {
@@ -1364,16 +2186,18 @@ fn stream_replay_incrementally(
     samples: &[SystemSnapshot],
     cursor: Option<&EventCursor>,
     interval_ms: u64,
+    last_evicted_ts_ms: Option<u64>,
     shared: &Shared,
     deadline: Option<Instant>,
 ) -> bool {
-    let plan = match stream.begin_replay(samples, cursor, interval_ms) {
-        Ok(plan) => plan,
-        Err(err) => {
-            shared.fail(err);
-            return false;
-        }
-    };
+    let plan =
+        match stream.begin_replay_with_eviction(samples, cursor, interval_ms, last_evicted_ts_ms) {
+            Ok(plan) => plan,
+            Err(err) => {
+                shared.fail(err);
+                return false;
+            }
+        };
     for event in plan.initial_events {
         if !shared.push_replay(event, deadline) {
             return false;
@@ -1447,7 +2271,8 @@ fn consume(
         match writer.submit(&event, deadline)? {
             WriteOutcome::Written => delivered = delivered.saturating_add(1),
             WriteOutcome::Closed => return Ok((delivered, StopReason::ReaderClosed)),
-            WriteOutcome::TimedOut => return Ok((delivered, StopReason::Timeout)),
+            WriteOutcome::ExpiredBeforeQueue => return Ok((delivered, StopReason::Timeout)),
+            WriteOutcome::TimedOutStalled => return Err(output_timeout_error()),
         }
     }
 }
@@ -1499,9 +2324,16 @@ fn status_denied(status: &PeerStatus) -> bool {
     )
 }
 
+struct LiveStreamTracker {
+    connection: ConnectionState,
+    interval_ms: u64,
+    last_gap_to_ms: Option<u64>,
+}
+
 fn produce_daemon(
     target: &TelemetryTarget,
     pinned_endpoint: Endpoint,
+    interval_ms: u64,
     mut stream: EventStream,
     shared: &Shared,
     opts: &EventOptions,
@@ -1529,13 +2361,17 @@ fn produce_daemon(
         }],
         cfg,
     );
-    let mut connection = ConnectionState::Connecting;
+    let mut tracker = LiveStreamTracker {
+        connection: ConnectionState::Connecting,
+        interval_ms: interval_ms.max(1),
+        last_gap_to_ms: None,
+    };
     let mut last_push = Instant::now();
     while !shared.stopped() && !deadline_expired(deadline) {
         let mut events = Vec::new();
         for update in manager.drain_updates() {
             if let Err(err) =
-                apply_daemon_update(target, &mut stream, &mut connection, update, &mut events)
+                apply_daemon_update(target, &mut stream, &mut tracker, update, &mut events)
             {
                 manager.signal_shutdown();
                 shared.fail(err);
@@ -1546,7 +2382,7 @@ fn produce_daemon(
         if shared.push_live(events) {
             last_push = Instant::now();
         } else if last_push.elapsed() >= opts.heartbeat {
-            let _ = shared.push_live([stream.heartbeat(connection, now_ms())]);
+            let _ = shared.push_live([stream.heartbeat(tracker.connection, now_ms())]);
             last_push = Instant::now();
         }
         if !shared.wait_stop_or(DAEMON_POLL_INTERVAL, deadline) {
@@ -1564,7 +2400,7 @@ fn produce_daemon(
 fn apply_daemon_update(
     target: &TelemetryTarget,
     stream: &mut EventStream,
-    connection: &mut ConnectionState,
+    tracker: &mut LiveStreamTracker,
     update: PeerUpdate,
     events: &mut Vec<EventEnvelope>,
 ) -> Result<(), AutomationError> {
@@ -1573,7 +2409,19 @@ fn apply_daemon_update(
             if status_denied(&status) {
                 return Err(permission_denied_error(target));
             }
-            note_status(stream, connection, &status, events);
+            note_status(stream, &mut tracker.connection, &status, events);
+            let tolerance = tracker
+                .interval_ms
+                .saturating_add(tracker.interval_ms / 2)
+                .max(1);
+            if let (Some(last_ms), Some(first)) = (stream.last_sample_ms(), frames.first())
+                && first.timestamp_ms > last_ms
+                && first.timestamp_ms - last_ms > tolerance
+                && tracker.last_gap_to_ms != Some(first.timestamp_ms)
+            {
+                events.push(stream.gap(last_ms, first.timestamp_ms, GapCause::BackfillExpired));
+            }
+            tracker.last_gap_to_ms = None;
             for frame in &frames {
                 events.extend(stream.ingest(frame)?);
             }
@@ -1584,16 +2432,18 @@ fn apply_daemon_update(
             if status_denied(&status) {
                 return Err(permission_denied_error(target));
             }
-            note_status(stream, connection, &status, events);
+            note_status(stream, &mut tracker.connection, &status, events);
+            tracker.last_gap_to_ms = None;
             events.extend(stream.ingest(&snapshot)?);
         }
         PeerUpdate::Status { status, .. } => {
             if status_denied(&status) {
                 return Err(permission_denied_error(target));
             }
-            note_status(stream, connection, &status, events);
+            note_status(stream, &mut tracker.connection, &status, events);
         }
         PeerUpdate::StaleGap { gap, .. } => {
+            tracker.last_gap_to_ms = Some(gap.to_ts_ms);
             events.push(stream.gap(gap.from_ts_ms, gap.to_ts_ms, gap.reason.into()));
         }
         PeerUpdate::Provenance { .. } => {}
@@ -1619,6 +2469,7 @@ fn note_status(
 mod tests {
     use super::*;
     use crate::pairing::PairHelperError;
+    use baro_core::protocol::DeltaEncoder;
 
     #[test]
     fn transport_errors_distinguish_policy_refusals_from_outages() {
@@ -1639,6 +2490,9 @@ mod tests {
             "pair: path is not a regular file",
             "pair: opened descriptor is not a regular file",
             "pair: refusing to open symlink",
+            "pair: refusing to connect to non-socket path /dev/null",
+            "pair: refusing to write over symlink /tmp/sock",
+            "pair: helper control descriptor address must be loopback with non-zero port",
             "pair: insecure file permissions 0o666",
             "pair: unable to inspect policy file: EACCES",
             "pair: relay url `https://x` is not allowlisted by device-policy.jsonc",
@@ -1681,5 +2535,174 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn backfill_reader_rejects_premature_eof_unexpected_messages_and_limits() {
+        let (_, samples) = demo_collector(SimScenario::MlDataloader);
+        let mut enc = DeltaEncoder::new();
+        let f0 = enc.encode(samples.first().expect("s0"));
+        let f1 = enc.encode(samples.get(1).expect("s1"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // Premature EOF after done: false must fail.
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            &ServerMessage::Backfill {
+                frames: vec![f0.clone()],
+                done: false,
+            },
+        )
+        .expect("encode");
+        let err = read_decoded_backfill_with_limits(
+            &mut buf.as_slice(),
+            deadline,
+            BackfillLimits {
+                max_frames: 10,
+                max_bytes: MAX_AUTOMATION_BACKFILL_BYTES,
+            },
+        )
+        .expect_err("premature EOF must fail");
+        assert!(
+            err.to_string().contains("before backfill completed"),
+            "{err}"
+        );
+
+        // Unexpected message (Pong) during backfill must fail.
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            &ServerMessage::Pong {
+                nonce: 1,
+                server_ts_ms: 1,
+            },
+        )
+        .expect("encode");
+        let err = read_decoded_backfill_with_limits(
+            &mut buf.as_slice(),
+            deadline,
+            BackfillLimits {
+                max_frames: 10,
+                max_bytes: MAX_AUTOMATION_BACKFILL_BYTES,
+            },
+        )
+        .expect_err("unexpected message must fail");
+        assert!(
+            err.to_string().contains("unexpected server message"),
+            "{err}"
+        );
+
+        // Frame count ceiling must be enforced.
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            &ServerMessage::Backfill {
+                frames: vec![f0.clone(), f1.clone()],
+                done: true,
+            },
+        )
+        .expect("encode");
+        let err = read_decoded_backfill_with_limits(
+            &mut buf.as_slice(),
+            deadline,
+            BackfillLimits {
+                max_frames: 1,
+                max_bytes: MAX_AUTOMATION_BACKFILL_BYTES,
+            },
+        )
+        .expect_err("frame ceiling must reject");
+        assert!(err.to_string().contains("frame count exceeds"), "{err}");
+
+        // Decoded byte ceiling must be enforced.
+        let err = read_decoded_backfill_with_limits(
+            &mut buf.as_slice(),
+            deadline,
+            BackfillLimits {
+                max_frames: 10,
+                max_bytes: 16,
+            },
+        )
+        .expect_err("byte ceiling must reject");
+        assert!(err.to_string().contains("memory limit"), "{err}");
+    }
+
+    #[test]
+    fn dns_lookup_and_bounded_ssh_stream_honor_deadline() {
+        static TEST_DNS_SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(40);
+        let err = resolve_tcp_with_deadline_using(
+            "slow.example.invalid",
+            7878,
+            deadline,
+            &TEST_DNS_SLOTS,
+            4,
+            |_| {
+                thread::sleep(Duration::from_millis(500));
+                Ok(Vec::new())
+            },
+        )
+        .expect_err("stalling dns must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "dns exceeded deadline: {:?}",
+            started.elapsed()
+        );
+
+        #[cfg(unix)]
+        {
+            let started = Instant::now();
+            let ssh_deadline = started + Duration::from_millis(50);
+            let mut stream = BoundedSshStream::spawn_command(
+                "/bin/sh",
+                &[String::from("-c"), String::from("sleep 30")],
+                ssh_deadline,
+            )
+            .expect("spawn child");
+            let mut byte = [0_u8; 1];
+            let err = stream
+                .read(&mut byte)
+                .expect_err("stalled ssh read must time out");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            drop(stream);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "ssh read + drop/reap took too long: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_writer_cancels_pending_line_and_joins_cleanly() {
+        use std::sync::atomic::AtomicBool;
+        struct CountingWriter(Arc<AtomicBool>);
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let writer = BoundedWriter::spawn(CountingWriter(Arc::clone(&called))).expect("spawn");
+        // Seed an unstarted pending line under the mutex, then call finish immediately.
+        {
+            let mut st = writer
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.pending = Some(b"should-never-write\n".to_vec());
+        }
+        writer.finish(Some(Instant::now()));
+        assert!(
+            !called.load(Ordering::Acquire),
+            "cancelled pending write must never reach underlying writer"
+        );
     }
 }

@@ -670,6 +670,24 @@ pub struct CallerObservation {
     pub observed_in_latest_sample: bool,
 }
 
+/// Internal uncapped PID/parent continuity seed carried from `resolve_session` into
+/// `SessionScope::from_resolution` so long-lived verified runs with >64 historical PIDs never
+/// lose active continuity when `SessionLifetime::pids` is capped for JSON compactness.
+#[derive(Debug, Clone, Default)]
+struct VerifiedRunSeed {
+    verified_pids: BTreeSet<u32>,
+    latest_pids: BTreeSet<u32>,
+    latest_parents: HashMap<u32, u32>,
+}
+
+impl PartialEq for VerifiedRunSeed {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifiedRunSeed {}
+
 /// Structured outcome of resolving a `--session` filter. Unresolved filters never widen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionResolution {
@@ -685,6 +703,8 @@ pub struct SessionResolution {
     pub lifetime: Option<SessionLifetime>,
     pub candidates: Vec<String>,
     pub caller: Option<CallerObservation>,
+    #[serde(skip)]
+    verified_run: Option<Box<VerifiedRunSeed>>,
 }
 
 impl SessionResolution {
@@ -712,6 +732,7 @@ impl SessionResolution {
             lifetime: None,
             candidates: Vec::new(),
             caller: None,
+            verified_run: None,
         }
     }
 }
@@ -780,14 +801,22 @@ fn lifetime_for(
 ) -> Option<SessionLifetime> {
     let first = grouped.get(*scope.first()?)?;
     let last = grouped.get(*scope.last()?)?;
+    // Prioritize newest-sample members first when capping the serialized PID list to 64 so
+    // active PIDs stay visible even in long-lived sessions with high process churn.
     let mut pids = BTreeSet::new();
-    for group in scope
+    'outer: for group in scope
         .iter()
+        .rev()
         .filter_map(|i| grouped.get(*i))
         .flat_map(|g| g.groups.iter())
         .filter(|g| g.session_tag.as_deref() == Some(tag))
     {
-        pids.extend(group.members.iter().map(|m| m.pid.get()));
+        for member in &group.members {
+            if pids.len() >= MAX_LIFETIME_PIDS && !pids.contains(&member.pid.get()) {
+                break 'outer;
+            }
+            pids.insert(member.pid.get());
+        }
     }
     Some(SessionLifetime {
         first_seen_ms: first.sample.timestamp_ms,
@@ -795,8 +824,24 @@ fn lifetime_for(
         sample_count: scope.len(),
         runs,
         scoped_to_latest_run: latest_run_only,
-        pids: pids.into_iter().take(MAX_LIFETIME_PIDS).collect(),
+        pids: pids.into_iter().collect(),
     })
+}
+
+fn verified_run_seed(grouped: &[GroupedSample<'_>], tag: &str, scope: &[usize]) -> VerifiedRunSeed {
+    let mut verified_pids = BTreeSet::new();
+    for g in scope.iter().filter_map(|i| grouped.get(*i)) {
+        verified_pids.extend(tag_member_pids(g, tag));
+    }
+    let (latest_pids, latest_parents) = scope
+        .last()
+        .and_then(|i| grouped.get(*i))
+        .map_or_default(|g| (tag_member_pids(g, tag), parent_map(g.sample)));
+    VerifiedRunSeed {
+        verified_pids,
+        latest_pids,
+        latest_parents,
+    }
 }
 
 fn observed_tags(grouped: &[GroupedSample<'_>]) -> BTreeSet<String> {
@@ -956,6 +1001,8 @@ fn resolved_with_scope(
         ),
         candidates: Vec::new(),
         caller: None,
+        verified_run: (matched_by == MatchRule::CallerEnvironment)
+            .then(|| Box::new(verified_run_seed(grouped, tag, bounds.indices))),
     }
 }
 
@@ -1918,6 +1965,7 @@ pub enum SessionScope {
         tag: String,
         first_seen_ms: u64,
         last_verified_ms: u64,
+        verified_pids: BTreeSet<u32>,
         active_pids: BTreeSet<u32>,
         active_ppids: HashMap<u32, u32>,
         seeded: bool,
@@ -1941,12 +1989,24 @@ impl SessionScope {
         if res.matched_by == Some(MatchRule::CallerEnvironment)
             && let Some(life) = &res.lifetime
         {
+            let (verified_pids, active_pids, active_parents) = match res.verified_run.as_deref() {
+                Some(seed) if !seed.verified_pids.is_empty() => (
+                    seed.verified_pids.clone(),
+                    seed.latest_pids.clone(),
+                    seed.latest_parents.clone(),
+                ),
+                _ => {
+                    let fallback: BTreeSet<u32> = life.pids.iter().copied().collect();
+                    (fallback.clone(), fallback, HashMap::new())
+                }
+            };
             return Self::ActiveRun {
                 tag,
                 first_seen_ms: life.first_seen_ms,
                 last_verified_ms: life.last_seen_ms,
-                active_pids: life.pids.iter().copied().collect(),
-                active_ppids: HashMap::new(),
+                verified_pids,
+                active_pids,
+                active_ppids: active_parents,
                 seeded: false,
                 ended: false,
             };
@@ -1969,6 +2029,7 @@ impl SessionScope {
                 tag,
                 first_seen_ms,
                 last_verified_ms,
+                verified_pids,
                 active_pids,
                 active_ppids,
                 seeded,
@@ -1990,12 +2051,13 @@ impl SessionScope {
                     .flat_map(|g| g.members.iter().map(|m| m.pid.get()))
                     .collect();
                 let current_parents = parent_map(sample);
-                // Inside the already-verified interval [first_seen_ms..=last_verified_ms], the
-                // first observed sample seeds exact per-tick active PIDs; every subsequent step
-                // enforces strict step-to-step PID/ppid continuity.
+                // Inside the already-verified interval [first_seen_ms..=last_verified_ms], seed
+                // from the uncapped verified PID set (never the 64-PID display summary); after
+                // `last_verified_ms` or on subsequent ticks, enforce step-to-step PID/ppid
+                // continuity seeded from the newest verified sample's live processes.
                 let continuous = if !*seeded && sample.timestamp_ms <= *last_verified_ms {
                     *seeded = true;
-                    current_pids.iter().any(|pid| active_pids.contains(pid))
+                    current_pids.iter().any(|pid| verified_pids.contains(pid))
                 } else {
                     *seeded = true;
                     pids_continuous(active_pids, active_ppids, &current_pids, &current_parents)
@@ -2234,6 +2296,22 @@ impl EventStream {
         cursor: Option<&EventCursor>,
         interval_ms: u64,
     ) -> Result<ReplayPlan, AutomationError> {
+        self.begin_replay_with_eviction(samples, cursor, interval_ms, None)
+    }
+
+    /// Like [`Self::begin_replay`], additionally using the daemon's atomic `last_evicted_ts_ms`
+    /// watermark so cursor eviction is always detected even when ring retention advances by a
+    /// single sample.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::HostMismatch`] if any sample belongs to a different host.
+    pub fn begin_replay_with_eviction(
+        &mut self,
+        samples: &[SystemSnapshot],
+        cursor: Option<&EventCursor>,
+        interval_ms: u64,
+        last_evicted_ts_ms: Option<u64>,
+    ) -> Result<ReplayPlan, AutomationError> {
         for sample in samples {
             self.verify_host(sample)?;
         }
@@ -2246,8 +2324,9 @@ impl EventStream {
         let mut initial_events = Vec::new();
         if let Some(first) = samples.first() {
             let tolerance = interval_ms.saturating_add(interval_ms / 2).max(1);
+            let evicted_past_cursor = last_evicted_ts_ms.is_some_and(|ev| ev >= cursor.sample_ms);
             if first.timestamp_ms > cursor.sample_ms
-                && first.timestamp_ms - cursor.sample_ms > tolerance
+                && (evicted_past_cursor || first.timestamp_ms - cursor.sample_ms > tolerance)
             {
                 self.last_sample_ms = Some(cursor.sample_ms);
                 self.last_event_idx = cursor.event_idx;

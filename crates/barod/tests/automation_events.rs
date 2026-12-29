@@ -266,8 +266,9 @@ fn slow_reader_drops_oldest_events_with_explicit_notice() {
     };
     let opts = EventOptions {
         max_buffer: NonZeroUsize::new(4).expect("cap"),
+        max_events: Some(20),
         demo_interval: Duration::from_millis(1),
-        timeout: Some(Duration::from_millis(800)),
+        timeout: Some(Duration::from_secs(5)),
         ..EventOptions::default()
     };
     let outcome = run_events(
@@ -277,12 +278,13 @@ fn slow_reader_drops_oldest_events_with_explicit_notice() {
         writer.clone(),
     )
     .expect("events");
-    assert_eq!(outcome.stop, StopReason::Timeout);
+    assert_eq!(outcome.stop, StopReason::MaxEvents);
     assert!(
         outcome.dropped > 0,
         "a 25ms reader must fall behind a 1ms producer"
     );
     let lines = writer.lines();
+    assert_eq!(lines.len(), 20);
     assert_monotonic(&lines);
     let dropped: Vec<&Value> = lines
         .iter()
@@ -292,7 +294,6 @@ fn slow_reader_drops_oldest_events_with_explicit_notice() {
     let notice = field(dropped.first().expect("notice"), "data");
     assert_eq!(field(notice, "reason"), "slow_reader");
     assert!(field(notice, "count").as_u64().is_some_and(|n| n > 0));
-    assert!(lines.len() < 60);
 }
 
 #[test]
@@ -857,10 +858,11 @@ impl Write for BlockingWriter {
 
 #[test]
 fn stalled_writer_and_stalled_daemon_socket_honor_timeout() {
-    // 1. A paused/stalled stdout writer must not block past --timeout-ms 15.
+    // 1. A paused/stalled stdout writer must not block past --timeout-ms 15 and must fail with
+    //    an explicit error (never exit 0 with truncated/unterminated NDJSON).
     let release = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
-    let outcome = run_events(
+    let err = run_events(
         &TelemetryTarget::Demo(SimScenario::MlDataloader),
         &EventOptions {
             timeout: Some(Duration::from_millis(15)),
@@ -871,10 +873,10 @@ fn stalled_writer_and_stalled_daemon_socket_honor_timeout() {
             release: Arc::clone(&release),
         },
     )
-    .expect("timeout on stalled writer");
+    .expect_err("stalled writer must return output timeout error");
     let elapsed = started.elapsed();
     release.store(true, Ordering::Release);
-    assert_eq!(outcome.stop, StopReason::Timeout);
+    assert_eq!(err.code, ErrorCode::Io);
     assert!(
         elapsed < Duration::from_millis(150),
         "stalled writer exceeded 15ms timeout: {elapsed:?}"
@@ -1352,4 +1354,402 @@ fn session_self_resolves_against_the_local_daemon_and_rejects_unverified_caller(
     );
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn spawn_mock_rpc_server<F>(
+    handler: F,
+) -> io::Result<(
+    std::net::SocketAddr,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+)>
+where
+    F: Fn(ClientRequest, &mut std::net::TcpStream) -> bool + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut stream, Duration::from_secs(2), None)
+            {
+                if let ClientRequest::Ping { nonce } = req {
+                    let _ = write_frame(
+                        &mut stream,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 0,
+                        },
+                    );
+                    continue;
+                }
+                if !handler(req, &mut stream) {
+                    break;
+                }
+            }
+        }
+    });
+    Ok((addr, stop, handle))
+}
+
+#[test]
+fn interrupted_backfill_eof_before_done_fails_query_and_events() {
+    let samples = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(6);
+    let oldest = samples.first().expect("first").timestamp_ms;
+    let latest = samples.last().expect("last").timestamp_ms;
+    let host_id = samples.first().expect("first").host.id.clone();
+
+    let (addr, stop, srv) = spawn_mock_rpc_server(move |req, stream| match req {
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::SessionInfo,
+            ..
+        } => {
+            let info = DaemonSessionInfo {
+                host_id: host_id.clone(),
+                instance_id: 1,
+                persistent_daemon: true,
+                tick_ms: 1_000,
+                history_len: samples.len(),
+                history_capacity: 64,
+                oldest_ts_ms: Some(oldest),
+                latest_ts_ms: Some(latest),
+                last_evicted_ts_ms: None,
+            };
+            let _ = write_frame(
+                stream,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            );
+            true
+        }
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::Window { .. },
+            ..
+        }
+        | ClientRequest::RequestLatest { .. } => {
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: host_id.clone(),
+                    history_len: samples.len(),
+                    history_capacity: 64,
+                    tick_ms: 1_000,
+                },
+            );
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Backfill {
+                    frames: vec![StreamFrame::Full(Box::new(
+                        samples.first().expect("s0").clone(),
+                    ))],
+                    done: false,
+                },
+            );
+            false
+        }
+        _ => false,
+    })
+    .expect("mock server");
+
+    let target = tcp_target(addr).expect("target");
+    let q_req = QueryRequest {
+        time: TimeSelection::Retained,
+        session: None,
+    };
+    let q_err = execute_query(&target, &q_req, &remote_caller())
+        .expect_err("truncated backfill must fail query");
+    assert_eq!(q_err.code, ErrorCode::TransportUnavailable);
+    let e_err = run_events(
+        &target,
+        &EventOptions {
+            max_events: Some(2),
+            timeout: Some(Duration::from_secs(2)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        SharedWriter::default(),
+    )
+    .expect_err("truncated backfill must fail events");
+    assert_eq!(e_err.code, ErrorCode::TransportUnavailable);
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+#[test]
+fn backfill_exceeding_requested_frame_limit_is_rejected() {
+    let samples = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(5);
+    let oldest = samples.first().expect("first").timestamp_ms;
+    let latest = samples.last().expect("last").timestamp_ms;
+    let host_id = samples.first().expect("first").host.id.clone();
+
+    let (addr, stop, srv) = spawn_mock_rpc_server(move |req, stream| match req {
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::SessionInfo,
+            ..
+        } => {
+            let info = DaemonSessionInfo {
+                host_id: host_id.clone(),
+                instance_id: 1,
+                persistent_daemon: true,
+                tick_ms: 1_000,
+                history_len: 2,
+                history_capacity: 2,
+                oldest_ts_ms: Some(oldest),
+                latest_ts_ms: Some(latest),
+                last_evicted_ts_ms: None,
+            };
+            let _ = write_frame(
+                stream,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            );
+            true
+        }
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::Window { .. },
+            ..
+        }
+        | ClientRequest::RequestLatest { .. } => {
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: host_id.clone(),
+                    history_len: 2,
+                    history_capacity: 2,
+                    tick_ms: 1_000,
+                },
+            );
+            let frames: Vec<StreamFrame> = samples
+                .iter()
+                .map(|s| StreamFrame::Full(Box::new(s.clone())))
+                .collect();
+            let _ = write_frame(stream, &ServerMessage::Backfill { frames, done: true });
+            false
+        }
+        _ => false,
+    })
+    .expect("mock server");
+
+    let target = tcp_target(addr).expect("target");
+    let q_req = QueryRequest {
+        time: TimeSelection::Retained,
+        session: None,
+    };
+    assert!(
+        execute_query(&target, &q_req, &remote_caller()).is_err(),
+        "Window returning more frames than requested cap must be rejected"
+    );
+    assert!(
+        run_events(
+            &target,
+            &EventOptions {
+                max_events: Some(2),
+                timeout: Some(Duration::from_secs(2)),
+                ..EventOptions::default()
+            },
+            &remote_caller(),
+            SharedWriter::default(),
+        )
+        .is_err(),
+        "RequestLatest returning >1 frame must be rejected"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+#[test]
+fn cursor_replay_detects_evicted_samples_when_ring_advances() {
+    use baro_core::protocol::{BackfillContinuity, DaemonSessionMeta};
+
+    let mut base_samples =
+        SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(8);
+    let host_id = base_samples.first().expect("s0").host.id.clone();
+    for (idx, snap) in base_samples.iter_mut().enumerate() {
+        snap.timestamp_ms = 1_765_500_001_000 + u64::try_from(idx).unwrap_or(0) * 50;
+    }
+    let info_oldest = base_samples.first().expect("s0").timestamp_ms;
+    let info_latest = base_samples.get(3).expect("s3").timestamp_ms;
+    let cursor_ts = base_samples.get(1).expect("s1").timestamp_ms;
+    let advanced_ring: Vec<SystemSnapshot> =
+        base_samples.get(2..6).expect("advanced slice").to_vec();
+
+    let (addr, stop, srv) = spawn_mock_rpc_server(move |req, stream| match req {
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::SessionInfo,
+            ..
+        } => {
+            let info = DaemonSessionInfo {
+                host_id: host_id.clone(),
+                instance_id: 1,
+                persistent_daemon: true,
+                tick_ms: 50,
+                history_len: 4,
+                history_capacity: 4,
+                oldest_ts_ms: Some(info_oldest),
+                latest_ts_ms: Some(info_latest),
+                last_evicted_ts_ms: None,
+            };
+            let _ = write_frame(
+                stream,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            );
+            true
+        }
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::Window { .. },
+            ..
+        } => {
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: host_id.clone(),
+                    history_len: advanced_ring.len(),
+                    history_capacity: 4,
+                    tick_ms: 50,
+                },
+            );
+            let meta = DaemonSessionMeta {
+                host_id: host_id.clone(),
+                instance_id: 1,
+                persistent_daemon: true,
+                oldest_ts_ms: advanced_ring.first().map(|s| s.timestamp_ms),
+                latest_ts_ms: advanced_ring.last().map(|s| s.timestamp_ms),
+                last_evicted_ts_ms: Some(cursor_ts),
+                backfill_continuity: BackfillContinuity::Contiguous,
+            };
+            let _ = write_frame(stream, &ServerMessage::SessionMeta(meta));
+            let frames: Vec<StreamFrame> = advanced_ring
+                .iter()
+                .map(|s| StreamFrame::Full(Box::new(s.clone())))
+                .collect();
+            let _ = write_frame(stream, &ServerMessage::Backfill { frames, done: true });
+            false
+        }
+        _ => false,
+    })
+    .expect("mock server");
+
+    let writer = SharedWriter::default();
+    let outcome = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            cursor: Some(EventCursor {
+                host: String::from("linux-ml"),
+                sample_ms: cursor_ts,
+                event_idx: Some(0),
+            }),
+            max_events: Some(4),
+            timeout: Some(Duration::from_secs(2)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        writer.clone(),
+    )
+    .expect("events");
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert_eq!(outcome.stop, StopReason::MaxEvents);
+    let lines = writer.lines();
+    assert_eq!(field(lines.first().expect("hello"), "kind"), "hello");
+    assert_eq!(
+        field(lines.get(1).expect("gap"), "kind"),
+        "gap",
+        "evicted cursor sample must emit cursor_expired gap instead of silently skipping: {lines:?}"
+    );
+    assert_eq!(
+        field(field(lines.get(1).expect("gap"), "data"), "cause"),
+        "cursor_expired"
+    );
+}
+
+#[test]
+fn legacy_fallback_shares_single_absolute_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+    let srv = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut held = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let idx = conn_count_srv.fetch_add(1, Ordering::AcqRel);
+            if idx == 0 {
+                // First RPC: reply Ping + legacy "unsupported request" to trigger fallback.
+                while let Ok(Some(req)) = read_frame_bounded::<_, ClientRequest>(
+                    &mut stream,
+                    Duration::from_secs(1),
+                    None,
+                ) {
+                    match req {
+                        ClientRequest::Ping { nonce } => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &ServerMessage::Pong {
+                                    nonce,
+                                    server_ts_ms: 0,
+                                },
+                            );
+                        }
+                        ClientRequest::RequestHistory { .. } => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &ServerMessage::Error {
+                                    message: String::from("unsupported request"),
+                                },
+                            );
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                // Fallback connection: hold socket open silently.
+                held.push(stream);
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let err = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            timeout: Some(Duration::from_millis(60)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        SharedWriter::default(),
+    )
+    .expect_err("stalled legacy fallback must honor absolute deadline");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert_eq!(err.code, ErrorCode::TransportUnavailable);
+    assert!(
+        conn_count.load(Ordering::Acquire) >= 2,
+        "expected fallback connection attempt"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "legacy fallback started fresh budget instead of sharing 60ms deadline: {elapsed:?}"
+    );
 }

@@ -488,3 +488,171 @@ fn existing_snapshot_and_history_json_stay_unversioned() -> TestResult {
     assert_eq!(s(&history, "/source"), Some("demo"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn non_socket_pair_helper_refuses_without_failover() -> TestResult {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+
+    let cli = Cli::new("pair-nonsock")?;
+    let pair_host = "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let fallback_listener = TcpListener::bind("127.0.0.1:0")?;
+    let fallback_addr = fallback_listener.local_addr()?;
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits_srv = Arc::clone(&fallback_hits);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_srv);
+    let srv = thread::spawn(move || {
+        let _ = fallback_listener.set_nonblocking(true);
+        while !stop_flag.load(Ordering::Acquire) {
+            if fallback_listener.accept().is_ok() {
+                let _ = fallback_hits_srv.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let hosts_json = format!(
+        r#"{{"hosts":[{{"label":"pair-lab","endpoints":[{{"Pair":{{"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","relay_url":null,"host_id":null,"direct_addrs":[]}}}},{{"Tcp":{{"host":"127.0.0.1","port":{}}}}}],"icon":null}}],"inactive_hosts":[]}}"#,
+        fallback_addr.port()
+    );
+    fs::write(cli.0.join("hosts.json"), hosts_json)?;
+
+    for args in [
+        vec!["query", "--host", pair_host, "--json"],
+        vec!["events", "--host", pair_host],
+        vec!["query", "--host", "pair-lab", "--json"],
+    ] {
+        // REASON(2026-12-29): Black-box CLI regression for BARO_PAIR_HELPER_SOCK=/dev/null.
+        #[expect(clippy::disallowed_types)]
+        let out = Command::new(env!("CARGO_BIN_EXE_baro"))
+            .env("XDG_RUNTIME_DIR", &cli.0)
+            .env("XDG_CONFIG_HOME", &cli.0)
+            .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+            .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+            .env("BARO_PAIR_HELPER_SOCK", "/dev/null")
+            .env("NO_COLOR", "1")
+            .args(&args)
+            .output()?;
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout)?;
+        let doc: Value = serde_json::from_str(stdout.trim())?;
+        assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+        assert_eq!(s(&doc, "/code"), Some("permission_denied"));
+        assert!(
+            !stdout.contains("/dev/null"),
+            "leaked socket path: {stdout}"
+        );
+    }
+    stop_srv.store(true, Ordering::Release);
+    let _ = srv.join();
+    assert_eq!(
+        fallback_hits.load(Ordering::Acquire),
+        0,
+        "non-socket pair helper refusal must not fail over to fallback TCP endpoint"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> TestResult {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    struct PipeErrorCase<'a> {
+        args: &'a [&'a str],
+        extra_env: Option<(&'a str, &'a str)>,
+        expected_code: i32,
+    }
+
+    let cli = Cli::new("pipe-timeout")?;
+    let pair_host = "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let long_session = "a".repeat(70_000);
+    let (reader, writer) = io::pipe()?;
+    let started = Instant::now();
+    // REASON(2026-12-29): Black-box CLI test with paused pipe proving truncated write exits non-zero.
+    #[expect(clippy::disallowed_types)]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", &cli.0)
+        .env("XDG_CONFIG_HOME", &cli.0)
+        .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+        .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args([
+            "events",
+            "--demo",
+            "--session",
+            &long_session,
+            "--timeout-ms",
+            "80",
+        ])
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let status = child.wait()?;
+    let elapsed = started.elapsed();
+    drop(reader);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "paused pipe with truncated NDJSON line must exit 1, not 0"
+    );
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "paused pipe timeout took too long: {elapsed:?}"
+    );
+
+    let cases = [
+        PipeErrorCase {
+            args: &["events", "--host", "unknown-box", "--timeout-ms", "80"],
+            extra_env: None,
+            expected_code: 2,
+        },
+        PipeErrorCase {
+            args: &["events", "--host", pair_host, "--timeout-ms", "80"],
+            extra_env: Some(("BARO_DEVICE_POLICY_PATH", "/dev/null")),
+            expected_code: 4,
+        },
+        PipeErrorCase {
+            args: &["events", "--bogus-flag", "--timeout-ms", "80"],
+            extra_env: None,
+            expected_code: 2,
+        },
+    ];
+    for case in cases {
+        let (pipe_r, mut pipe_w) = io::pipe()?;
+        pipe_w.write_all(&vec![b'x'; 65_536])?;
+        let started = Instant::now();
+        // REASON(2026-12-29): Black-box CLI test verifying error output honors --timeout-ms on a full pipe.
+        #[expect(clippy::disallowed_types)]
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_baro"));
+        cmd.env("XDG_RUNTIME_DIR", &cli.0)
+            .env("XDG_CONFIG_HOME", &cli.0)
+            .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+            .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+            .env("NO_COLOR", "1")
+            .args(case.args)
+            .stdout(Stdio::from(pipe_w))
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = case.extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
+        let status = child.wait()?;
+        let elapsed = started.elapsed();
+        drop(pipe_r);
+        assert_eq!(status.code(), Some(case.expected_code), "{:?}", case.args);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "full pipe error write for {:?} bypassed --timeout-ms 80: {elapsed:?}",
+            case.args
+        );
+    }
+    Ok(())
+}

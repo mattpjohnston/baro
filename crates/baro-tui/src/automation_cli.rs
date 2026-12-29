@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use baro_core::automation::{
     AutomationError, Capabilities, DEFAULT_EVENT_BUFFER, ErrorCode, EventCursor, MAX_EVENT_BUFFER,
@@ -14,7 +14,7 @@ use baro_core::hosts::HostRegistry;
 use baro_core::types::Bytes;
 use barod::automation::{
     EventOptions, StopReason, TelemetryTarget, caller_context, default_local_endpoint,
-    execute_query, run_events,
+    execute_query, run_events_with_deadline, write_bytes_bounded,
 };
 use barod::client::default_hosts_registry_path;
 
@@ -90,6 +90,10 @@ fn exit_error(exit_code: u8, message: impl Into<String>) -> Box<dyn std::error::
     })
 }
 
+/// Minimum grace for writing a small JSON error document after an upstream transport timeout on
+/// a normal (non-blocked) pipe, while still bounding a blocked stdout pipe tightly.
+const ERROR_WRITE_FLOOR: Duration = Duration::from_millis(15);
+
 /// Writes `baro.error.v1` to stdout for machine readers, then fails with the stable exit code.
 fn fail(
     out: &mut impl Write,
@@ -105,19 +109,51 @@ fn fail(
     exit_error(err.exit_code(), err.message.clone())
 }
 
+/// Writes `baro.error.v1` to stdout bounded by `deadline` when `deadline` is set so a full
+/// stdout pipe never hangs past `--timeout-ms`, then returns the exact CLI exit error.
+fn fail_stdout_bounded(
+    command: &str,
+    json: bool,
+    err: &AutomationError,
+    deadline: Option<Instant>,
+) -> Box<dyn std::error::Error> {
+    if json && let Ok(mut bytes) = serde_json::to_vec(&err.report(command)) {
+        bytes.push(b'\n');
+        if let Some(d) = deadline {
+            let write_deadline = d.max(Instant::now() + ERROR_WRITE_FLOOR);
+            let _ = write_bytes_bounded(io::stdout(), bytes, Some(write_deadline));
+        } else {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(&bytes);
+            let _ = out.flush();
+        }
+    }
+    exit_error(err.exit_code(), err.message.clone())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AutomationInvocation {
+    pub command: &'static str,
+    pub json: bool,
+    pub timeout_ms: Option<u64>,
+}
+
 /// If `raw_args` targets an automation subcommand (`capabilities`, `query`, or `events`),
-/// returns `(command, json_mode)` so Clap syntax errors never leak raw untrusted values (such as
-/// credential-bearing `--host` arguments) and emit `baro.error.v1` JSON on stdout whenever JSON
-/// mode applies (`events` always, or `--json` present anywhere before `--`).
+/// returns its command name, JSON mode, and optional `--timeout-ms` so Clap syntax errors never
+/// leak raw untrusted values, emit `baro.error.v1` JSON on stdout when applicable, and honor
+/// `--timeout-ms` even on a full stdout pipe.
 pub(super) fn detect_automation_command(
     raw_args: &[std::ffi::OsString],
-) -> Option<(&'static str, bool)> {
+) -> Option<AutomationInvocation> {
     let mut subcommand: Option<&'static str> = None;
     let mut saw_json = false;
+    let mut timeout_ms: Option<u64> = None;
     let mut expect_value = false;
+    let mut expect_timeout = false;
     for arg in raw_args.iter().skip(1) {
         let Some(text) = arg.to_str() else {
             expect_value = false;
+            expect_timeout = false;
             continue;
         };
         if text == "--" {
@@ -126,13 +162,29 @@ pub(super) fn detect_automation_command(
         // An option token (starting with `-`) after a flag expecting a value is a missing value,
         // never a value that consumes `--json` or hides an unexpected flag.
         if expect_value {
+            let was_timeout = expect_timeout;
             expect_value = false;
+            expect_timeout = false;
             if !text.starts_with('-') {
+                if was_timeout
+                    && let Ok(ms) = text.parse::<u64>()
+                    && ms > 0
+                {
+                    timeout_ms = Some(ms);
+                }
                 continue;
             }
         }
         if text == "--json" {
             saw_json = true;
+            continue;
+        }
+        if let Some(raw_ms) = text.strip_prefix("--timeout-ms=") {
+            if let Ok(ms) = raw_ms.parse::<u64>()
+                && ms > 0
+            {
+                timeout_ms = Some(ms);
+            }
             continue;
         }
         if subcommand.is_none() {
@@ -160,6 +212,9 @@ pub(super) fn detect_automation_command(
                 "events" => Some("events"),
                 _ => return None,
             };
+        } else if text == "--timeout-ms" {
+            expect_value = true;
+            expect_timeout = true;
         } else if matches!(
             text,
             "--host"
@@ -171,12 +226,15 @@ pub(super) fn detect_automation_command(
                 | "--cursor"
                 | "--max-events"
                 | "--max-buffer"
-                | "--timeout-ms"
         ) {
             expect_value = true;
         }
     }
-    subcommand.map(|cmd| (cmd, cmd == "events" || saw_json))
+    subcommand.map(|command| AutomationInvocation {
+        command,
+        json: command == "events" || saw_json,
+        timeout_ms: (command == "events").then_some(timeout_ms).flatten(),
+    })
 }
 
 /// Returns a safe known option name from Clap's error context without ever echoing untrusted
@@ -193,11 +251,11 @@ fn safe_clap_option_name(err: &clap::Error) -> Option<String> {
 /// Emits a sanitized Clap syntax error (with `baro.error.v1` JSON on stdout when `json` is true)
 /// without ever echoing raw `--host` values or untrusted argument payloads.
 pub(super) fn emit_parse_error(
-    command: &str,
-    json: bool,
+    inv: AutomationInvocation,
     err: &clap::Error,
 ) -> Box<dyn std::error::Error> {
     use clap::error::ErrorKind;
+    let command = inv.command;
     let message = match err.kind() {
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => match safe_clap_option_name(err) {
             Some(opt) => format!("Invalid value for {opt}."),
@@ -218,8 +276,10 @@ pub(super) fn emit_parse_error(
         _ => format!("Invalid arguments. Run `baro {command} --help`."),
     };
     let auto_err = AutomationError::new(ErrorCode::InvalidArguments, message);
-    let mut out = io::stdout().lock();
-    fail(&mut out, command, json, &auto_err)
+    let deadline = inv
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    fail_stdout_bounded(command, inv.json, &auto_err, deadline)
 }
 
 fn resolve_target(source: &SourceArgs) -> Result<TelemetryTarget, AutomationError> {
@@ -444,11 +504,17 @@ fn event_options(args: &EventsArgs) -> Result<EventOptions, AutomationError> {
 }
 
 pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // Capture one absolute deadline at command entry so early validation, policy-refusal, or
+    // invalid-host error writes to a full stdout pipe still honor `--timeout-ms`.
+    let deadline = args
+        .timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
     let outcome = (|| {
         let opts = event_options(args)?;
         let target = resolve_target(&args.source)?;
         let caller = caller_context(target.is_local());
-        run_events(&target, &opts, &caller, io::stdout())
+        run_events_with_deadline(&target, &opts, &caller, io::stdout(), deadline)
     })();
     match outcome {
         Ok(outcome) if outcome.stop == StopReason::SessionUnresolved => Err(exit_error(
@@ -457,8 +523,12 @@ pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error
         )),
         Ok(_) => Ok(()),
         Err(err) => {
-            let mut out = io::stdout().lock();
-            Err(fail(&mut out, "events", true, &err))
+            // Do not attempt a second stdout write when stdout itself timed out (may be mid-line
+            // or blocked on a full pipe); exit promptly with the exact non-zero error status.
+            if err.code == ErrorCode::Io && err.message.contains("timed out") {
+                return Err(exit_error(err.exit_code(), err.message));
+            }
+            Err(fail_stdout_bounded("events", true, &err, deadline))
         }
     }
 }
