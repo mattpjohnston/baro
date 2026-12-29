@@ -272,13 +272,19 @@ impl FleetOverviewModal {
     ) -> FleetGuiOutcome {
         match key {
             "enter" => {
-                self.view.commit_filter_edit();
-                self.reconcile_after_filter_edit(snapshot);
+                if self.view.commit_filter_edit() {
+                    self.reconcile_after_filter_edit(snapshot);
+                } else {
+                    self.reconcile(snapshot);
+                }
                 FleetGuiOutcome::Changed
             }
             "escape" => {
-                self.view.cancel_filter_edit();
-                self.reconcile_after_filter_edit(snapshot);
+                if self.view.cancel_filter_edit() {
+                    self.reconcile_after_filter_edit(snapshot);
+                } else {
+                    self.reconcile(snapshot);
+                }
                 FleetGuiOutcome::Changed
             }
             "backspace" => {

@@ -601,6 +601,19 @@ fn tui_help_opens_fleet_in_one_press_and_live_filter_drop_blocks_enter() -> Test
         Some("linux-ml")
     );
     assert!(!state.fleet.diagnostics_open);
+    // Cancelling or committing an unchanged filter edit must NOT silently retarget to mbp-m4.
+    let _ = press(&mut state, KeyCode::Char('/'));
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(
+        state.fleet.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    let _ = press(&mut state, KeyCode::Char('/'));
+    let _ = press(&mut state, KeyCode::Enter);
+    assert_eq!(
+        state.fleet.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
     let _ = press(&mut state, KeyCode::Enter);
     assert_eq!(state.input_mode, InputMode::FleetOverview);
     assert_eq!(state.active_host_label(), Some("mbp-m4"));
@@ -669,7 +682,13 @@ fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
 
     for argv in [
         vec!["baro", "fleet", "--timeout-ms", "bad", "--json"],
-        vec!["baro", "fleet", "--sort", "bogus", "--json"],
+        vec![
+            "baro",
+            "fleet",
+            "--sort",
+            "bad Authorization: Bearer DEMO_VALUE",
+            "--json",
+        ],
         vec!["baro", "fleet", "--timeout-ms", "--json"],
     ] {
         let raw: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
@@ -678,8 +697,18 @@ fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
         };
         let mut out = Vec::new();
         let handled = maybe_emit_fleet_clap_error(&raw, &err, &mut out);
-        assert_eq!(handled.map(|e| e.exit_code), Some(EXIT_USAGE));
-        let parsed: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(handled.as_ref().map(|e| e.exit_code), Some(EXIT_USAGE));
+        let rendered = String::from_utf8(out)?;
+        assert!(
+            !rendered.contains("DEMO_VALUE"),
+            "leaked secret: {rendered}"
+        );
+        assert!(
+            !handled
+                .as_ref()
+                .is_some_and(|e| e.message.contains("DEMO_VALUE"))
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&rendered)?;
         assert_eq!(
             parsed.get("schema").and_then(serde_json::Value::as_str),
             Some(ERROR_SCHEMA)
@@ -696,5 +725,19 @@ fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
             Some("usage")
         );
     }
+
+    // Top-level `--host fleet` must NOT be misclassified as the `baro fleet` subcommand.
+    let non_fleet: Vec<std::ffi::OsString> = [
+        "baro", "--host", "fleet", "--once", "--peer", "abc", "--json",
+    ]
+    .iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    let Err(non_fleet_err) = TestCli::command().try_get_matches_from(&non_fleet) else {
+        return Err("expected clap parse error".into());
+    };
+    let mut non_fleet_out = Vec::new();
+    assert!(maybe_emit_fleet_clap_error(&non_fleet, &non_fleet_err, &mut non_fleet_out).is_none());
+    assert_eq!(non_fleet_out, Vec::<u8>::new());
     Ok(())
 }

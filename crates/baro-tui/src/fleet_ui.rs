@@ -175,15 +175,23 @@ fn handle_filter_key(
     let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
     match key.code {
         KeyCode::Enter if is_press => {
-            fleet.commit_filter_edit();
+            let changed = fleet.commit_filter_edit();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
+            if changed {
+                fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
+            } else {
+                fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            }
             FleetKeyOutcome::Redraw
         }
         KeyCode::Esc if is_press => {
-            fleet.cancel_filter_edit();
+            let changed = fleet.cancel_filter_edit();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
+            if changed {
+                fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
+            } else {
+                fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            }
             FleetKeyOutcome::Redraw
         }
         KeyCode::Backspace => {

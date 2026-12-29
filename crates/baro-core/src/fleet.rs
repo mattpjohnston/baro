@@ -993,17 +993,19 @@ impl ClockSkewTracker {
     /// Records a live `PeerUpdate::Tick` received at client wall-clock `received_at_ms`.
     ///
     /// Only calibrates a clock offset when consecutive sample timestamps advance in step with
-    /// client wall time, proving the remote collector is actively ticking rather than replaying a
-    /// frozen stale timestamp.
+    /// real elapsed client wall time (rejecting burst-drained queued frames and frozen buffers).
     pub fn observe_live_tick(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
         if let (Some(prev_ts), Some(prev_recv)) = (self.last_sample_ts, self.last_recv)
             && sample_ts_ms > prev_ts
         {
             let delta_sample = sample_ts_ms.saturating_sub(prev_ts);
             let delta_wall = received_at_ms.saturating_sub(prev_recv);
-            if delta_sample <= 120_000
+            let max_jitter = (delta_sample / 4).clamp(150, 1_000);
+            if delta_sample >= 250
+                && delta_wall >= 250
+                && delta_sample <= 120_000
                 && delta_wall <= 120_000
-                && delta_wall.abs_diff(delta_sample) <= 5_000
+                && delta_wall.abs_diff(delta_sample) <= max_jitter
             {
                 self.offset = Some(
                     received_at_ms
@@ -1248,7 +1250,13 @@ impl FleetViewState {
                 saved_hid.as_ref(),
                 saved_fp.as_deref(),
             ) {
-                self.bind_to_row(found);
+                self.bind_new_selection(found);
+                if self.selected_host_id.is_none() {
+                    self.selected_host_id = saved_hid;
+                }
+                if self.selected_endpoint_fp.is_none() {
+                    self.selected_endpoint_fp = saved_fp;
+                }
                 self.removed_selection_label = None;
                 self.filtered_out_selection_label = None;
             }
@@ -1266,7 +1274,7 @@ impl FleetViewState {
                 self.mark_selection_removed();
             }
         } else if let Some(first) = visible_rows.first() {
-            self.bind_to_row(first);
+            self.bind_new_selection(first);
             self.removed_selection_label = None;
             self.filtered_out_selection_label = None;
         }
@@ -1275,7 +1283,15 @@ impl FleetViewState {
         self.clamp_scroll(visible_rows, viewport_rows);
     }
 
-    fn bind_to_row(&mut self, row: &FleetHostRow) {
+    fn bind_new_selection(&mut self, row: &FleetHostRow) {
+        self.selected_origin = Some(row.origin_key.clone());
+        self.selected_label_hint = Some(row.label.as_str().to_owned());
+        self.selected_host_id.clone_from(&row.host_id);
+        self.selected_endpoint_fp
+            .clone_from(&row.endpoint_fingerprint);
+    }
+
+    fn refresh_bound_row(&mut self, row: &FleetHostRow) {
         self.selected_origin = Some(row.origin_key.clone());
         self.selected_label_hint = Some(row.label.as_str().to_owned());
         if let Some(hid) = &row.host_id {
@@ -1293,7 +1309,7 @@ impl FleetViewState {
         allow_filter_retarget: bool,
     ) {
         let prev_key = self.selected_origin.clone();
-        self.bind_to_row(found_all);
+        self.refresh_bound_row(found_all);
         if self.removed_selection_label.take().is_some()
             && self
                 .notice
@@ -1329,10 +1345,7 @@ impl FleetViewState {
                     self.pre_filter_host_id = self.selected_host_id.clone();
                     self.pre_filter_endpoint_fp = self.selected_endpoint_fp.clone();
                 }
-                self.selected_host_id.clone_from(&first_vis.host_id);
-                self.selected_endpoint_fp
-                    .clone_from(&first_vis.endpoint_fingerprint);
-                self.bind_to_row(first_vis);
+                self.bind_new_selection(first_vis);
                 self.filtered_out_selection_label = None;
             } else {
                 self.filtered_out_selection_label = Some(found_all.label.as_str().to_owned());
@@ -1499,18 +1512,26 @@ impl FleetViewState {
         }
     }
 
-    /// Commits the current filter text and exits filter-edit mode.
-    pub fn commit_filter_edit(&mut self) {
-        self.saved_filter_edit = None;
+    /// Commits the current filter text and exits filter-edit mode, returning whether the filter changed.
+    pub fn commit_filter_edit(&mut self) -> bool {
+        let changed = self
+            .saved_filter_edit
+            .take()
+            .is_some_and(|prev| prev != self.filter);
         self.filter_editing = false;
+        changed
     }
 
-    /// Cancels filter editing and restores the previously committed filter text.
-    pub fn cancel_filter_edit(&mut self) {
+    /// Cancels filter editing and restores the previously committed filter text, returning whether
+    /// the filter actually changed back from an edited draft.
+    pub fn cancel_filter_edit(&mut self) -> bool {
+        let mut changed = false;
         if let Some(prev) = self.saved_filter_edit.take() {
+            changed = prev != self.filter;
             self.filter = prev;
         }
         self.filter_editing = false;
+        changed
     }
 
     /// Appends one printable character to the filter query up to [`MAX_FLEET_FILTER_CHARS`].
@@ -1610,7 +1631,7 @@ impl FleetViewState {
                 .as_ref()
                 .is_some_and(|cur| cur.origin_key == row.origin_key)
         {
-            self.diagnostics_open = false;
+            self.close_diagnostics();
             return None;
         }
         let target = row.diagnostics_target();
@@ -1620,9 +1641,11 @@ impl FleetViewState {
         Some(target)
     }
 
-    /// Closes the inline diagnostics view without losing fleet selection, sort, filter, or scroll.
+    /// Closes the inline diagnostics view and clears any cached target without losing fleet
+    /// selection, sort, filter, or scroll.
     pub fn close_diagnostics(&mut self) {
         self.diagnostics_open = false;
+        self.diagnostics_target = None;
     }
 
     fn clamp_scroll(&mut self, visible_rows: &[&FleetHostRow], viewport_rows: usize) {
@@ -1790,18 +1813,31 @@ pub fn sanitize_status_detail(raw: &str) -> String {
     let mut out_tokens = Vec::new();
     let mut redact_next = false;
     for token in cleaned.split_whitespace() {
-        if redact_next {
-            out_tokens.push(String::from("[redacted]"));
-            redact_next = false;
-            continue;
-        }
         let t_lower = token.to_ascii_lowercase();
+        let stripped =
+            t_lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
         if matches!(
-            t_lower.trim_end_matches(':'),
-            "bearer" | "basic" | "token" | "authorization" | "password" | "passwd" | "secret"
+            stripped,
+            "bearer"
+                | "basic"
+                | "digest"
+                | "token"
+                | "authorization"
+                | "proxy-authorization"
+                | "password"
+                | "passwd"
+                | "secret"
+                | "apikey"
+                | "api-key"
+                | "api_key"
         ) {
             out_tokens.push(String::from("[redacted]"));
             redact_next = true;
+            continue;
+        }
+        if redact_next {
+            out_tokens.push(String::from("[redacted]"));
+            redact_next = false;
             continue;
         }
         if contains_credential_or_uri_secret(token, &t_lower) {
@@ -1827,8 +1863,13 @@ fn classify_safe_status_phrase(cleaned: &str, lower: &str) -> Option<String> {
     }
     if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
         let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.starts_with("Timed out after ") && !collapsed.contains(['@', '=', ':']) {
-            return Some(truncate_chars(&collapsed, 48));
+        if let Some(rest) = collapsed.strip_prefix("Timed out after ")
+            && let Some(digits) = rest.strip_suffix("ms")
+            && !digits.is_empty()
+            && digits.len() <= 7
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("Timed out after {digits}ms"));
         }
         return Some(String::from("Timed out"));
     }
@@ -2903,9 +2944,8 @@ mod tests {
         assert!(text.contains("Sample"));
         assert!(text.contains(&format_utc_timestamp(now_ms)));
 
-        // Credential redaction across row, diagnostics, JSON, and text.
-        let secret_err =
-            "custom error Bearer sk-secret-999 ssh://alice:hunter2@10.0.0.5 token=tok_xyz";
+        // Credential redaction across row, diagnostics, JSON, and text (incl. Authorization: Bearer).
+        let secret_err = "custom error Authorization: Bearer DEMO_VALUE Bearer sk-secret-999 ssh://alice:hunter2@10.0.0.5 token=tok_xyz";
         let host_id = HostId::new("bad-peer")?;
         let peers = [LivePeerFleetInput {
             origin: &reg_origin("bad-peer")?,
@@ -2930,11 +2970,19 @@ mod tests {
             .diagnostics_target()
             .detail_lines()
             .join("\n");
-        for needle in ["sk-secret-999", "hunter2", "alice", "tok_xyz"] {
+        for needle in ["DEMO_VALUE", "sk-secret-999", "hunter2", "alice", "tok_xyz"] {
             assert!(!serialized.contains(needle), "leaked {needle} in JSON");
             assert!(!rendered.contains(needle), "leaked {needle} in text");
             assert!(!diag.contains(needle), "leaked {needle} in diagnostics");
         }
+        assert_eq!(
+            sanitize_status_detail("Timed out after 500ms Bearer DEMO_VALUE"),
+            "Timed out"
+        );
+        assert_eq!(
+            sanitize_status_detail("Timed out after 500ms"),
+            "Timed out after 500ms"
+        );
 
         // Timeout without snapshot agrees across CLI & interactive (Unavailable, not Offline).
         assert_eq!(
@@ -2942,19 +2990,125 @@ mod tests {
             FleetConnectionKind::TimedOut
         );
         let mut tracker = ClockSkewTracker::default();
-        tracker.observe_live_tick(now_ms - 30_000, now_ms);
-        tracker.observe_live_tick(now_ms - 29_000, now_ms + 1_000);
-        assert_eq!(tracker.offset_ms(), Some(30_000));
+        // Burst-drained 30s-old queued samples (0ms and 20ms apart) must NOT calibrate skew.
+        tracker.observe_live_tick(now_ms - 31_000, now_ms);
+        tracker.observe_live_tick(now_ms - 30_000, now_ms + 20);
+        assert_eq!(tracker.offset_ms(), None);
+
+        // Real-time paced live ticks calibrate skew cleanly.
+        let mut live_tracker = ClockSkewTracker::default();
+        live_tracker.observe_live_tick(now_ms - 30_000, now_ms);
+        live_tracker.observe_live_tick(now_ms - 29_000, now_ms + 1_000);
+        assert_eq!(live_tracker.offset_ms(), Some(30_000));
         let mut skewed = idle_a;
         skewed.timestamp_ms = now_ms - 29_000;
         assert_eq!(
-            compute_sample_age_ms(&skewed, now_ms + 1_200, tracker.offset_ms()),
+            compute_sample_age_ms(&skewed, now_ms + 1_200, live_tracker.offset_ms()),
             200
         );
         assert_eq!(
-            compute_sample_age_ms(&skewed, now_ms + 11_000, tracker.offset_ms()),
+            compute_sample_age_ms(&skewed, now_ms + 11_000, live_tracker.offset_ms()),
             10_000
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_clear_preserves_offline_identity_and_closing_diagnostics_clears_target() -> TestResult
+    {
+        let mut snap_a = sample_at_tick(SimScenario::MlDataloader, 7, 119)?;
+        snap_a.host.id = HostId::new("host-a")?;
+        let mut snap_b = snap_a.clone();
+        snap_b.host.id = HostId::new("host-b")?;
+
+        let ep_a = endpoint_fingerprint_for(&[Endpoint::parse("tcp://10.0.0.10:47621")?]);
+        let ep_b = endpoint_fingerprint_for(&[Endpoint::parse("tcp://10.0.0.11:47621")?]);
+
+        let offline_a = FleetHostRow::from_observation(FleetRowInput {
+            origin_key: reg_origin("alpha")?.preference_key(),
+            label: HostId::new("alpha")?,
+            endpoint_fingerprint: ep_a.clone(),
+            connection: FleetConnection {
+                kind: FleetConnectionKind::Offline,
+                transport: Some(String::from("tcp")),
+                rtt_ms: None,
+                detail: Some(String::from("Connection refused")),
+            },
+            snapshot: None,
+            sample_age_ms: None,
+            stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+            history_frames: Some(0),
+            openable: true,
+        });
+        let online_b = FleetHostRow::from_observation(FleetRowInput {
+            origin_key: reg_origin("beta")?.preference_key(),
+            label: HostId::new("beta")?,
+            endpoint_fingerprint: ep_b.clone(),
+            connection: FleetConnection {
+                kind: FleetConnectionKind::Connected,
+                transport: Some(String::from("tcp")),
+                rtt_ms: Some(3),
+                detail: None,
+            },
+            snapshot: Some(&snap_b),
+            sample_age_ms: Some(0),
+            stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+            history_frames: Some(12),
+            openable: true,
+        });
+
+        let rows1 = vec![offline_a, online_b.clone()];
+        let mut view = FleetViewState::default();
+        let vis1 = view.project(&rows1);
+        view.reconcile(&rows1, &vis1, 10);
+        view.select_origin("registry:alpha", "alpha", &vis1, 10);
+
+        // Filter to beta (connected with host-b), then clear filter back to offline alpha.
+        view.set_filter("beta");
+        let vis_beta = view.project(&rows1);
+        view.reconcile_after_filter_edit(&rows1, &vis_beta, 10);
+        assert_eq!(view.selected_origin.as_deref(), Some("registry:beta"));
+
+        view.clear_filter();
+        let vis_cleared = view.project(&rows1);
+        view.reconcile_after_filter_edit(&rows1, &vis_cleared, 10);
+        assert_eq!(view.selected_origin.as_deref(), Some("registry:alpha"));
+
+        // Alpha later comes online with host-a; must NOT falsely conflict with beta's host-b!
+        let online_a = FleetHostRow::from_observation(FleetRowInput {
+            origin_key: reg_origin("alpha")?.preference_key(),
+            label: HostId::new("alpha")?,
+            endpoint_fingerprint: ep_a,
+            connection: FleetConnection {
+                kind: FleetConnectionKind::Connected,
+                transport: Some(String::from("tcp")),
+                rtt_ms: Some(2),
+                detail: None,
+            },
+            snapshot: Some(&snap_a),
+            sample_age_ms: Some(0),
+            stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+            history_frames: Some(1),
+            openable: true,
+        });
+        let rows2 = vec![online_a, online_b];
+        let vis2 = view.project(&rows2);
+        view.reconcile(&rows2, &vis2, 10);
+        assert_eq!(view.removed_selection_label, None);
+        assert_eq!(view.selected_origin.as_deref(), Some("registry:alpha"));
+
+        // Opening then closing diagnostics clears cached diagnostics_target completely.
+        let _ = view.trigger_diagnostics(&vis2);
+        assert!(view.diagnostics_target.is_some());
+        view.close_diagnostics();
+        assert!(!view.diagnostics_open);
+        assert_eq!(view.diagnostics_target, None);
+
+        let _ = view.trigger_diagnostics(&vis2);
+        assert!(view.diagnostics_target.is_some());
+        let _ = view.trigger_diagnostics(&vis2);
+        assert!(!view.diagnostics_open);
+        assert_eq!(view.diagnostics_target, None);
         Ok(())
     }
 }

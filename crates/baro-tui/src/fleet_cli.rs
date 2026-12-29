@@ -5,12 +5,13 @@ use std::fmt;
 use std::io::Write;
 use std::time::Duration;
 
+use clap::error::{ContextKind, ContextValue, ErrorKind as ClapErrorKind};
 use clap::{Args, ValueEnum};
 use serde_json::json;
 
 use baro_core::fleet::{
     DEFAULT_FLEET_TIMEOUT_MS, FleetSnapshot, FleetSort, MAX_FLEET_FILTER_CHARS,
-    MAX_FLEET_TIMEOUT_MS, MIN_FLEET_TIMEOUT_MS, sanitize_status_detail,
+    MAX_FLEET_TIMEOUT_MS, MIN_FLEET_TIMEOUT_MS,
 };
 use barod::fleet::probe_default_fleet;
 
@@ -205,6 +206,9 @@ fn validate_args(args: &FleetArgs) -> Result<(), FleetCliError> {
 
 /// Emits a structured `baro.error.v1` JSON usage error (exit `2`) when Clap fails to parse a
 /// `baro fleet ... --json` invocation, returning `Some(FleetCliError)` if handled.
+///
+/// Only matches when `fleet` is the actual subcommand token (never when `fleet` is a value passed
+/// to a top-level flag like `--host fleet`) and never echoes raw untrusted CLI argument values.
 pub fn maybe_emit_fleet_clap_error(
     raw_args: &[OsString],
     err: &clap::Error,
@@ -212,51 +216,69 @@ pub fn maybe_emit_fleet_clap_error(
 ) -> Option<FleetCliError> {
     if matches!(
         err.kind(),
-        clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+        ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
     ) {
         return None;
     }
-    let mut saw_fleet = false;
-    let mut saw_json = false;
-    for arg in raw_args.iter().skip(1) {
-        let Some(token) = arg.to_str() else {
-            continue;
-        };
-        if token == "--" {
-            break;
-        }
-        if !saw_fleet {
-            if token == "fleet" {
-                saw_fleet = true;
-            }
-            continue;
-        }
-        if token == "--json" {
-            saw_json = true;
-            break;
-        }
-    }
-    if !(saw_fleet && saw_json) {
+    // Top-level `Cli` uses `args_conflicts_with_subcommands = true`, so `baro fleet` always has
+    // `"fleet"` as the first argument (`argv[1]`). Checking `argv[1]` directly prevents top-level
+    // flags such as `baro --host fleet --once --peer abc --json` from ever matching.
+    if raw_args.get(1).and_then(|arg| arg.to_str()) != Some("fleet") {
         return None;
     }
-    let first_line = err
-        .to_string()
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("Invalid arguments for `baro fleet`")
-        .trim()
-        .strip_prefix("error:")
-        .map_or_else(
-            || String::from("Invalid arguments for `baro fleet`"),
-            |rest| sanitize_status_detail(rest.trim()),
-        );
-    let cli_err = FleetCliError::usage(if first_line.is_empty() {
-        String::from("Invalid arguments for `baro fleet`")
-    } else {
-        first_line
-    });
+    let saw_json = raw_args
+        .iter()
+        .skip(2)
+        .take_while(|arg| arg.to_str() != Some("--"))
+        .any(|arg| arg.to_str() == Some("--json"));
+    if !saw_json {
+        return None;
+    }
+    let message = safe_clap_usage_message(err);
+    let cli_err = FleetCliError::usage(message);
     let _ = emit_error_json(out, &cli_err);
     Some(cli_err)
+}
+
+fn safe_clap_usage_message(err: &clap::Error) -> String {
+    let known_flag = err.get(ContextKind::InvalidArg).and_then(|val| match val {
+        ContextValue::String(s) => allowlisted_fleet_flag(s),
+        _ => None,
+    });
+    match (err.kind(), known_flag) {
+        (ClapErrorKind::InvalidValue | ClapErrorKind::ValueValidation, Some("--sort")) => {
+            String::from("Invalid value for --sort (expected: attention, name, cpu, memory, age)")
+        }
+        (ClapErrorKind::InvalidValue | ClapErrorKind::ValueValidation, Some("--timeout-ms")) => {
+            format!(
+                "Invalid value for --timeout-ms (expected integer between {MIN_FLEET_TIMEOUT_MS} and {MAX_FLEET_TIMEOUT_MS})"
+            )
+        }
+        (ClapErrorKind::InvalidValue | ClapErrorKind::ValueValidation, Some(flag)) => {
+            format!("Invalid value for {flag}")
+        }
+        (ClapErrorKind::InvalidValue | ClapErrorKind::ValueValidation, None) => {
+            String::from("Invalid option value for `baro fleet` (run `baro fleet --help`)")
+        }
+        (ClapErrorKind::UnknownArgument, _) => {
+            String::from("Unknown flag or argument for `baro fleet` (run `baro fleet --help`)")
+        }
+        (ClapErrorKind::TooFewValues | ClapErrorKind::MissingRequiredArgument, Some(flag)) => {
+            format!("Missing required value for {flag}")
+        }
+        _ => String::from("Invalid arguments for `baro fleet` (run `baro fleet --help`)"),
+    }
+}
+
+fn allowlisted_fleet_flag(raw: &str) -> Option<&'static str> {
+    const KNOWN: &[&str] = &[
+        "--sort",
+        "--timeout-ms",
+        "--filter",
+        "--json",
+        "--demo-multi-host",
+    ];
+    KNOWN.iter().copied().find(|flag| raw.starts_with(flag))
 }
 
 fn emit_error_json(out: &mut impl Write, err: &FleetCliError) -> Result<(), FleetCliError> {

@@ -406,6 +406,19 @@ fn gui_live_filter_drop_blocks_open_and_tracks_diagnostics_and_scroll() -> TestR
     );
     assert!(!modal.view.diagnostics_open);
     assert_eq!(modal.diagnostics_target(), None);
+    // Cancelling or committing an unchanged filter edit must NOT silently retarget selection.
+    modal.start_filter_edit();
+    let _ = modal.handle_key(&snap2, "escape", false, false, false, None);
+    assert_eq!(
+        modal.view.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    modal.start_filter_edit();
+    let _ = modal.handle_key(&snap2, "enter", false, false, false, None);
+    assert_eq!(
+        modal.view.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
     assert_eq!(modal.open_selected(&snap2), FleetGuiOutcome::Changed);
     assert!(modal.open);
 
