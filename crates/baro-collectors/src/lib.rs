@@ -320,9 +320,16 @@ mod diagnostics_probe_tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create test dir");
         let dir_err = probe_file_readable(&tmp).expect_err("reading a directory must fail");
+        #[cfg(unix)]
         assert_eq!(
             classify_io_error_kind(dir_err.kind()),
             LinuxProbeOutcome::IoError
+        );
+        // On Windows, `File::open` on a directory fails with `ERROR_ACCESS_DENIED` before `read`.
+        #[cfg(not(unix))]
+        assert_eq!(
+            classify_io_error_kind(dir_err.kind()),
+            LinuxProbeOutcome::PermissionDenied
         );
 
         let file_path = tmp.join("energy_uj");
