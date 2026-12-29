@@ -705,11 +705,20 @@ fn local_daemon_ctx<'a>(ctx: &'a PoolContext<'a>, allow_direct_fallback: bool) -
     }
 }
 
+fn local_fallback_detail(failure: Option<ProbeFailureKind>) -> &'static str {
+    match failure {
+        None | Some(ProbeFailureKind::Offline) => "Local daemon offline; direct reading",
+        Some(ProbeFailureKind::TimedOut) => "Local daemon timed out; direct reading",
+        Some(ProbeFailureKind::Unavailable) => "Local daemon unavailable; direct reading",
+    }
+}
+
 fn execute_local_job(
     job: &ProbeJob,
     ctx: &PoolContext<'_>,
     allow_direct_fallback: bool,
 ) -> FleetHostRow {
+    let mut daemon_failure = None;
     if !job.endpoints.is_empty() {
         let daemon_ctx = local_daemon_ctx(ctx, allow_direct_fallback);
         match probe_endpoints_latest(&job.endpoints, &daemon_ctx) {
@@ -738,7 +747,7 @@ fn execute_local_job(
             Err(err) if !allow_direct_fallback => {
                 return error_row(job, err, ctx.timeout_ms);
             }
-            Err(_) => {}
+            Err(err) => daemon_failure = Some(err.kind),
         }
     }
 
@@ -777,7 +786,7 @@ fn execute_local_job(
                     kind: FleetConnectionKind::LocalFallback,
                     transport: Some(String::from("local")),
                     rtt_ms: None,
-                    detail: Some(String::from("Local daemon offline; direct reading")),
+                    detail: Some(String::from(local_fallback_detail(daemon_failure))),
                 },
                 snapshot: Some(&snapshot),
                 sample_age_ms,
@@ -2604,6 +2613,22 @@ mod tests {
         assert_eq!(
             local_daemon_probe_budget(Duration::MAX, true),
             Duration::from_millis(300)
+        );
+        assert_eq!(
+            local_fallback_detail(None),
+            "Local daemon offline; direct reading"
+        );
+        assert_eq!(
+            local_fallback_detail(Some(ProbeFailureKind::Offline)),
+            "Local daemon offline; direct reading"
+        );
+        assert_eq!(
+            local_fallback_detail(Some(ProbeFailureKind::TimedOut)),
+            "Local daemon timed out; direct reading"
+        );
+        assert_eq!(
+            local_fallback_detail(Some(ProbeFailureKind::Unavailable)),
+            "Local daemon unavailable; direct reading"
         );
     }
 
