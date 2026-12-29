@@ -394,12 +394,14 @@ fn connect_pair(
 
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 8;
 static ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_TCP_CONNECTS: usize = 8;
+static ACTIVE_TCP_CONNECTS: AtomicUsize = AtomicUsize::new(0);
 
-struct DnsLookupSlot {
+struct BoundedSlot {
     counter: &'static AtomicUsize,
 }
 
-impl DnsLookupSlot {
+impl BoundedSlot {
     fn try_acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         while cur < limit {
@@ -410,33 +412,64 @@ impl DnsLookupSlot {
         }
         None
     }
+
+    fn acquire_until(
+        counter: &'static AtomicUsize,
+        limit: usize,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        label: &str,
+    ) -> io::Result<Self> {
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    ErrorKind::Interrupted,
+                    "diagnostics cancelled",
+                ));
+            }
+            if let Some(slot) = Self::try_acquire(counter, limit) {
+                return Ok(slot);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("timed out waiting for {label} capacity"),
+                ));
+            }
+            thread::sleep(rem.min(Duration::from_millis(20)));
+        }
+    }
 }
 
-impl Drop for DnsLookupSlot {
+impl Drop for BoundedSlot {
     fn drop(&mut self) {
         let _ = self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn resolve_tcp_addrs_with_deadline(
+fn resolve_tcp_addrs_with_deadline_cancel(
     host: &str,
     port: u16,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<Vec<SocketAddr>> {
-    resolve_tcp_addrs_with_limits(
+    resolve_tcp_addrs_with_limits_cancel(
         host,
         port,
         deadline,
+        cancel,
         &ACTIVE_DNS_LOOKUPS,
         MAX_CONCURRENT_DNS_LOOKUPS,
         |target| target.to_socket_addrs().map(Iterator::collect),
     )
 }
 
-fn resolve_tcp_addrs_with_limits<F>(
+fn resolve_tcp_addrs_with_limits_cancel<F>(
     host: &str,
     port: u16,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
     slot_counter: &'static AtomicUsize,
     slot_limit: usize,
     resolver: F,
@@ -444,6 +477,12 @@ fn resolve_tcp_addrs_with_limits<F>(
 where
     F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
 {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "diagnostics cancelled",
+        ));
+    }
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
         return Err(io::Error::new(
@@ -460,7 +499,7 @@ where
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let Some(slot) = DnsLookupSlot::try_acquire(slot_counter, slot_limit) else {
+    let Some(slot) = BoundedSlot::try_acquire(slot_counter, slot_limit) else {
         return Err(io::Error::new(
             ErrorKind::TimedOut,
             format!("timed out resolving {host}:{port}: DNS lookup capacity reached"),
@@ -474,25 +513,28 @@ where
             let _slot = slot;
             let _ = tx.send(resolver(target));
         })?;
-    let rem_after_spawn = deadline.saturating_duration_since(Instant::now());
-    if rem_after_spawn.is_zero() {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            format!("timed out resolving {host}:{port}"),
-        ));
-    }
-    let addrs = match rx.recv_timeout(rem_after_spawn) {
-        Ok(res) => res?,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+    let addrs = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "diagnostics cancelled",
+            ));
+        }
+        let rem_wait = deadline.saturating_duration_since(Instant::now());
+        if rem_wait.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 format!("timed out resolving {host}:{port}"),
             ));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(io::Error::other(format!(
-                "DNS resolver exited unexpectedly for {host}:{port}"
-            )));
+        match rx.recv_timeout(rem_wait.min(CANCEL_POLL_SLICE)) {
+            Ok(res) => break res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other(format!(
+                    "DNS resolver exited unexpectedly for {host}:{port}"
+                )));
+            }
         }
     };
     if addrs.is_empty() {
@@ -504,11 +546,117 @@ where
     Ok(addrs)
 }
 
+#[cfg(test)]
+fn resolve_tcp_addrs_with_limits<F>(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    slot_counter: &'static AtomicUsize,
+    slot_limit: usize,
+    resolver: F,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    resolve_tcp_addrs_with_limits_cancel(
+        host,
+        port,
+        deadline,
+        None,
+        slot_counter,
+        slot_limit,
+        resolver,
+    )
+}
+
+// REASON(2026-12-29): internal helper threads cancel flag, bounded pool state, and injectable connector for tests.
+#[expect(clippy::too_many_arguments)]
+fn connect_tcp_addr_with_connector_cancel<F>(
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    slot_counter: &'static AtomicUsize,
+    slot_limit: usize,
+    connector: F,
+) -> io::Result<TcpStream>
+where
+    F: FnOnce(&SocketAddr, Duration) -> io::Result<TcpStream> + Send + 'static,
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "diagnostics cancelled",
+        ));
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out connecting to {host}:{port}"),
+        ));
+    }
+    if cancel.is_none() {
+        return connector(&addr, rem);
+    }
+    let slot =
+        BoundedSlot::acquire_until(slot_counter, slot_limit, deadline, cancel, "TCP connect")?;
+    let rem_after_slot = deadline.saturating_duration_since(Instant::now());
+    if rem_after_slot.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out connecting to {host}:{port}"),
+        ));
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name(String::from("barod-tcp-connect"))
+        .spawn(move || {
+            let _slot = slot;
+            let _ = tx.send(connector(&addr, rem_after_slot));
+        })?;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "diagnostics cancelled",
+            ));
+        }
+        let rem_wait = deadline.saturating_duration_since(Instant::now());
+        if rem_wait.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to {host}:{port}"),
+            ));
+        }
+        match rx.recv_timeout(rem_wait.min(CANCEL_POLL_SLICE)) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other(format!(
+                    "TCP connector exited unexpectedly for {host}:{port}"
+                )));
+            }
+        }
+    }
+}
+
 fn connect_tcp_addrs_with_deadline(
     host: &str,
     port: u16,
     addrs: &[SocketAddr],
     deadline: Instant,
+) -> io::Result<(BarodStream, String)> {
+    connect_tcp_addrs_with_deadline_cancel(host, port, addrs, deadline, None)
+}
+
+fn connect_tcp_addrs_with_deadline_cancel(
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -518,16 +666,26 @@ fn connect_tcp_addrs_with_deadline(
     }
     let mut last_err = io::Error::new(ErrorKind::NotFound, "no resolved addresses");
     for &addr in addrs {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                format!("timed out connecting to {host}:{port}"),
-            ));
-        }
-        match TcpStream::connect_timeout(&addr, rem) {
+        match connect_tcp_addr_with_connector_cancel(
+            host,
+            port,
+            addr,
+            deadline,
+            cancel,
+            &ACTIVE_TCP_CONNECTS,
+            MAX_CONCURRENT_TCP_CONNECTS,
+            TcpStream::connect_timeout,
+        ) {
             Ok(stream) => return Ok((BarodStream::Tcp(stream), String::from("tcp"))),
-            Err(err) => last_err = err,
+            Err(err) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(io::Error::new(
+                        ErrorKind::Interrupted,
+                        "diagnostics cancelled",
+                    ));
+                }
+                last_err = err;
+            }
         }
     }
     Err(last_err)
@@ -538,8 +696,17 @@ fn connect_tcp_with_deadline(
     port: u16,
     deadline: Instant,
 ) -> io::Result<(BarodStream, String)> {
-    let addrs = resolve_tcp_addrs_with_deadline(host, port, deadline)?;
-    connect_tcp_addrs_with_deadline(host, port, &addrs, deadline)
+    connect_tcp_with_deadline_cancel(host, port, deadline, None)
+}
+
+fn connect_tcp_with_deadline_cancel(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
+    let addrs = resolve_tcp_addrs_with_deadline_cancel(host, port, deadline, cancel)?;
+    connect_tcp_addrs_with_deadline_cancel(host, port, &addrs, deadline, cancel)
 }
 
 fn connect_ssh(
@@ -1014,6 +1181,15 @@ fn is_terminal_io_error(err: &io::Error) -> bool {
     err.kind() == ErrorKind::PermissionDenied || is_terminal_policy_or_auth_error(&err.to_string())
 }
 
+fn format_connect_error(transport_label: &str, err: &io::Error) -> String {
+    let text = err.to_string();
+    if err.kind() == ErrorKind::PermissionDenied && !is_terminal_policy_or_auth_error(&text) {
+        format!("{transport_label}: permission denied: {text}")
+    } else {
+        format!("{transport_label}: {text}")
+    }
+}
+
 enum PipelinedRpcAttempt<T> {
     Ok(T),
     FallbackNeeded(CollectError),
@@ -1260,9 +1436,12 @@ fn run_pipelined_rpc_with_connector_cancellable<T>(
         let resolved_tcp = match ep {
             Endpoint::Tcp { host, port } => {
                 let dns_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
-                match resolve_tcp_addrs_with_deadline(host, *port, dns_deadline) {
+                match resolve_tcp_addrs_with_deadline_cancel(host, *port, dns_deadline, cancel) {
                     Ok(addrs) => Some(addrs),
                     Err(err) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(CollectError::Io(String::from("diagnostics cancelled")));
+                        }
                         last_err = format!("{transport_label}: {err}");
                         continue;
                     }
@@ -1272,7 +1451,7 @@ fn run_pipelined_rpc_with_connector_cancellable<T>(
         };
         match connect_ep(ep, resolved_tcp.as_deref(), deadline) {
             Err(err) => {
-                let msg = format!("{transport_label}: {err}");
+                let msg = format_connect_error(transport_label, &err);
                 if is_terminal_io_error(&err) || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err(CollectError::Io(msg));
                 }
@@ -1303,13 +1482,12 @@ fn run_pipelined_rpc_with_connector_cancellable<T>(
                         }
                         match connect_ep(ep, resolved_tcp.as_deref(), deadline) {
                             Err(err) => {
-                                let msg = format!("{transport_label}: {err} ({primary_err})");
+                                let base = format_connect_error(transport_label, &err);
+                                let msg = format!("{base} ({primary_err})");
                                 if is_terminal_io_error(&err)
                                     || cancel.is_some_and(|c| c.load(Ordering::Acquire))
                                 {
-                                    return Err(CollectError::Io(format!(
-                                        "{transport_label}: {err}"
-                                    )));
+                                    return Err(CollectError::Io(base));
                                 }
                                 last_err = msg;
                             }
@@ -1564,6 +1742,14 @@ fn connect_diagnostics_endpoint(
             cancel,
             Some(deadline),
         ),
+        Endpoint::Tcp { host, port } => {
+            let tcp_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+            if let Some(addrs) = resolved_tcp_addrs {
+                connect_tcp_addrs_with_deadline_cancel(host, *port, addrs, tcp_deadline, cancel)
+            } else {
+                connect_tcp_with_deadline_cancel(host, *port, tcp_deadline, cancel)
+            }
+        }
         Endpoint::Ssh {
             target,
             port,
@@ -1573,23 +1759,58 @@ fn connect_diagnostics_endpoint(
     }
 }
 
-/// Streams backfill messages keeping only the newest decoded snapshot in O(1) memory so an
-/// ultra-old pre-`RequestLatest` daemon never exhausts the client's full-history buffer.
+/// Streams backfill messages keeping only the newest decoded snapshot in O(1) memory while
+/// enforcing the client's frame-count and decoded-memory limits so an ultra-old
+/// pre-`RequestLatest` daemon cannot exhaust client memory.
 fn read_streaming_latest_backfill(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<Box<SystemSnapshot>>, RpcStreamError> {
+    read_streaming_latest_backfill_with_limits(
+        stream,
+        deadline,
+        cancel,
+        MAX_CLIENT_BACKFILL_FRAMES,
+        MAX_CLIENT_BACKFILL_ESTIMATED_BYTES,
+    )
+}
+
+fn read_streaming_latest_backfill_with_limits(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    max_frames: usize,
+    max_bytes: usize,
+) -> Result<Option<Box<SystemSnapshot>>, RpcStreamError> {
     let mut decoder = DeltaDecoder::new();
     let mut latest: Option<SystemSnapshot> = None;
+    let mut decoded_total = 0_usize;
     loop {
         match read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)? {
             ServerMessage::SessionMeta(_) => {}
             ServerMessage::Backfill { frames, done } => {
                 for frame in frames {
+                    if decoded_total >= max_frames {
+                        return Err(RpcStreamError::Retryable(CollectError::Parse(format!(
+                            "backfill frame count exceeds client limit ({max_frames})"
+                        ))));
+                    }
+                    decoded_total = decoded_total.saturating_add(1);
                     let snap = decoder.decode(frame).map_err(|e| {
                         RpcStreamError::Retryable(CollectError::Parse(e.to_string()))
                     })?;
+                    // Both `decoder` and `latest` hold full process state across deltas, so bound
+                    // cumulative decoded state before overwriting `latest`.
+                    let snap_bytes = estimate_snapshot_bytes(&snap);
+                    let latest_bytes = latest.as_ref().map_or(0, estimate_snapshot_bytes);
+                    if snap_bytes.saturating_add(latest_bytes) > max_bytes
+                        || snap_bytes.saturating_mul(2) > max_bytes
+                    {
+                        return Err(RpcStreamError::Retryable(CollectError::Parse(
+                            String::from("backfill decoded payload exceeds client memory limit"),
+                        )));
+                    }
                     latest = Some(snap);
                 }
                 if done {
@@ -8573,6 +8794,180 @@ mod tests {
 
         server.shutdown();
         let _ = accept_h.join();
+    }
+
+    #[test]
+    fn resolve_tcp_addrs_cancels_promptly_while_resolver_blocks() {
+        static CANCEL_DNS_SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_t = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_t.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let err = resolve_tcp_addrs_with_limits_cancel(
+            "stalled.invalid",
+            47621,
+            Instant::now() + Duration::from_secs(3),
+            Some(&cancel),
+            &CANCEL_DNS_SLOTS,
+            2,
+            move |_| {
+                thread::sleep(Duration::from_secs(3));
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 47621))])
+            },
+        )
+        .expect_err("cancelled DNS lookup must abort promptly");
+        let elapsed = t0.elapsed();
+        let _ = trigger.join();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "DNS cancel stalled: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn connect_tcp_addr_cancels_promptly_while_connect_blocks() {
+        static CANCEL_TCP_SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_t = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_t.store(true, Ordering::Release);
+        });
+        let addr = SocketAddr::from(([127, 0, 0, 1], 47621));
+        let t0 = Instant::now();
+        let err = connect_tcp_addr_with_connector_cancel(
+            "127.0.0.1",
+            47621,
+            addr,
+            Instant::now() + Duration::from_secs(3),
+            Some(&cancel),
+            &CANCEL_TCP_SLOTS,
+            2,
+            |_, _| {
+                thread::sleep(Duration::from_secs(3));
+                Err(io::Error::new(ErrorKind::TimedOut, "simulated hang"))
+            },
+        )
+        .expect_err("cancelled TCP connect must abort promptly");
+        let elapsed = t0.elapsed();
+        let _ = trigger.join();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "TCP connect cancel stalled: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_latest_backfill_enforces_frame_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let frames = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(4);
+        let srv = thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let wire = frames
+                .into_iter()
+                .map(|s| baro_core::protocol::StreamFrame::Full(Box::new(s)))
+                .collect();
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Backfill {
+                    frames: wire,
+                    done: true,
+                },
+            );
+        });
+        let tcp = TcpStream::connect(addr).expect("connect");
+        let mut stream = BarodStream::Tcp(tcp);
+        let err = read_streaming_latest_backfill_with_limits(
+            &mut stream,
+            Some(Instant::now() + Duration::from_secs(2)),
+            None,
+            3,
+            MAX_CLIENT_BACKFILL_ESTIMATED_BYTES,
+        )
+        .expect_err("exceeding frame limit must fail");
+        let _ = srv.join();
+        assert!(
+            matches!(err, RpcStreamError::Retryable(CollectError::Parse(ref msg)) if msg.contains("backfill frame count exceeds client limit")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_latest_backfill_enforces_cumulative_delta_memory_limit() {
+        use baro_core::protocol::{ProcessMeta, SnapshotDelta, StreamFrame};
+        use baro_core::types::{Pid, ProcessSample};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = SimCollector::with_scenario(7, SimScenario::MlDataloader)
+            .preseed_history(1)
+            .pop()
+            .expect("base snapshot");
+        let base_bytes = estimate_snapshot_bytes(&base);
+        let max_bytes = base_bytes.saturating_mul(2).saturating_add(4_096);
+
+        let delta = SnapshotDelta {
+            timestamp_ms: base.timestamp_ms.saturating_add(1_000),
+            uptime_secs: base.host.uptime_secs.saturating_add(1),
+            cpu: base.cpu.clone(),
+            memory: base.memory.clone(),
+            gpus: base.gpus.clone(),
+            storage: base.storage.clone(),
+            network: base.network.clone(),
+            frame: base.frame.clone(),
+            collector_duration_us: base.collector_duration_us,
+            meta_upserts: (0..12)
+                .map(|i| ProcessMeta {
+                    pid: Pid::new(90_000 + i).expect("valid pid"),
+                    ppid: 0,
+                    name: Arc::from("worker"),
+                    cmdline: Arc::from("x".repeat(1_024)),
+                    cwd: None,
+                    session_tag: None,
+                })
+                .collect(),
+            metric_updates: Vec::new(),
+            removed_pids: Vec::new(),
+        };
+        let _ = std::mem::size_of::<ProcessSample>();
+        let srv = thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Backfill {
+                    frames: vec![
+                        StreamFrame::Full(Box::new(base)),
+                        StreamFrame::Delta(Box::new(delta)),
+                    ],
+                    done: true,
+                },
+            );
+        });
+        let tcp = TcpStream::connect(addr).expect("connect");
+        let mut stream = BarodStream::Tcp(tcp);
+        let err = read_streaming_latest_backfill_with_limits(
+            &mut stream,
+            Some(Instant::now() + Duration::from_secs(2)),
+            None,
+            16,
+            max_bytes,
+        )
+        .expect_err("cumulative delta memory growth must fail");
+        let _ = srv.join();
+        assert!(
+            matches!(err, RpcStreamError::Retryable(CollectError::Parse(ref msg)) if msg.contains("backfill decoded payload exceeds client memory limit")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]

@@ -310,6 +310,7 @@ struct ResolvedTarget {
     kind: TargetKind,
     endpoints: Vec<Endpoint>,
     inactive: bool,
+    redact_daemon_host_label: bool,
 }
 
 fn local_endpoint(socket: Option<PathBuf>) -> Result<Endpoint, DiagnoseTargetError> {
@@ -334,6 +335,7 @@ fn resolve(
             kind: TargetKind::Local,
             endpoints: vec![local_endpoint(socket.clone())?],
             inactive: false,
+            redact_daemon_host_label: false,
         }),
         DiagnosticsTarget::Tcp(raw) => {
             let trimmed = raw.trim();
@@ -361,6 +363,7 @@ fn resolve(
                 kind,
                 endpoints: vec![ep],
                 inactive: false,
+                redact_daemon_host_label: true,
             })
         }
         DiagnosticsTarget::Host(spec) => {
@@ -370,6 +373,7 @@ fn resolve(
                     kind: TargetKind::Remote,
                     endpoints: entry.endpoints.clone(),
                     inactive: registry.is_inactive(spec),
+                    redact_daemon_host_label: false,
                 });
             }
             if spec.eq_ignore_ascii_case("local") {
@@ -387,6 +391,7 @@ fn resolve(
                 kind,
                 endpoints,
                 inactive: false,
+                redact_daemon_host_label: true,
             })
         }
         DiagnosticsTarget::Endpoints { label, endpoints } => {
@@ -395,11 +400,16 @@ fn resolve(
                     "no endpoints configured for target",
                 )));
             }
+            let redact_daemon_host_label = matches!(
+                label.as_str(),
+                "tcp-host" | "ssh-host" | "paired-host" | "remote-host"
+            ) || label == redacted_adhoc_target_label(endpoints);
             Ok(ResolvedTarget {
                 label: label.clone(),
                 kind: TargetKind::Remote,
                 endpoints: endpoints.clone(),
                 inactive: false,
+                redact_daemon_host_label,
             })
         }
     }
@@ -507,10 +517,13 @@ pub fn diagnose_cancellable(
     let observed = now_unix_ms();
     let report = match fetched {
         Ok(DiagnosticsFetch::Supported {
-            payload,
+            mut payload,
             transport: label,
             rtt_ms,
         }) => {
+            if resolved.redact_daemon_host_label {
+                payload.health.host_label.clone_from(&resolved.label);
+            }
             let mut client = ClientObservedFacts::new(
                 observed,
                 &resolved.label,

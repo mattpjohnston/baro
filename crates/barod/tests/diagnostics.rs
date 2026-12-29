@@ -946,3 +946,93 @@ fn legacy_request_latest_fallback_never_downloads_full_history() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn adhoc_endpoint_uris_never_leak_hostnames_even_on_success() -> TestResult {
+    let mut sim = SimCollector::with_scenario(9, SimScenario::MlDataloader);
+    let snap = sim.preseed_history(1).pop().ok_or("sim snapshot")?;
+    let host_id = HostId::new("buildrunner")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut sock, _)) = listener.accept() else {
+                break;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(3), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestDiagnostics {
+                        max_log_entries, ..
+                    } => {
+                        let mut demo = baro_core::diagnostics::demo_report_with_max_logs(
+                            baro_core::diagnostics::DemoDiagnosticsScenario::Healthy,
+                            host_id.as_str(),
+                            baro_core::diagnostics::TargetKind::Remote,
+                            &snap,
+                            max_log_entries,
+                        );
+                        if let Some(mut health) = demo.daemon.take() {
+                            health.host_label = host_id.as_str().to_owned();
+                            let payload = baro_core::diagnostics::DaemonDiagnosticsPayload {
+                                health,
+                                metrics: demo.metrics,
+                                logs: demo.logs,
+                                logs_omitted: demo.logs_omitted,
+                            };
+                            let _ = write_frame(
+                                &mut sock,
+                                &ServerMessage::Diagnostics(Box::new(payload)),
+                            );
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let cases = [
+        (
+            DiagnosticsTarget::Host(format!("tcp://{addr}")),
+            "local",
+            "local",
+        ),
+        (DiagnosticsTarget::Tcp(addr.to_string()), "local", "local"),
+        (
+            DiagnosticsTarget::Endpoints {
+                label: String::from("tcp-host"),
+                endpoints: vec![baro_core::hosts::Endpoint::parse(&format!("tcp://{addr}"))?],
+            },
+            "tcp-host",
+            "tcp-host",
+        ),
+    ];
+    for (target, expected_client_label, expected_daemon_label) in cases {
+        let report = run(target)?;
+        assert_eq!(report.client.connection, ConnectionState::Connected);
+        assert_eq!(report.client.target_label, expected_client_label);
+        let daemon = report.daemon.as_ref().ok_or("expected daemon summary")?;
+        assert_eq!(daemon.host_label, expected_daemon_label);
+        let json = serde_json::to_string(&report)?;
+        assert!(
+            !json.contains("buildrunner"),
+            "successful ad-hoc diagnostics leaked hostname: {json}"
+        );
+    }
+    let _ = srv.join();
+    Ok(())
+}

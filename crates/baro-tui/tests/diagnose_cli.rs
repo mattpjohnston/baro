@@ -461,3 +461,154 @@ fn dual_route_disabled_policy_denial_is_not_masked_and_adhoc_uris_redact_labels(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn offline_policy_disabled_helper_denial_is_not_masked_by_route_two() -> TestResult {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    let sb = Sandbox::create("helper-policy-disabled")?;
+    let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let state_dir = sb.root.join("pair-state");
+    fs::create_dir_all(&state_dir)?;
+    let policy_path = sb.root.join("device-policy.jsonc");
+    fs::write(&policy_path, r#"{"remote_pairing_enabled": true}"#)?;
+
+    let helper_sock = sb.root.join("pair-helper.sock");
+    let listener = UnixListener::bind(&helper_sock)?;
+    listener.set_nonblocking(true)?;
+    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let methods_srv = Arc::clone(&methods);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let helper_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => continue,
+            });
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok()
+                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
+            {
+                let method = req
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Ok(mut guard) = methods_srv.lock() {
+                    guard.push(method.clone());
+                }
+                let resp = if method == "status" {
+                    format!(
+                        r#"{{"ok":true,"status":200,"result":{{"endpoint_online":false,"endpoint_id":"{pair_eid}","policy_enabled":false,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}}}"#
+                    )
+                } else {
+                    String::from(r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#)
+                };
+                let _ = writeln!(stream, "{resp}");
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    // Route 2 is a healthy synthetic `barod` TCP peer. Helper policy denial on route 1 MUST
+    // still fail closed as `authorization_denied` (`denied`) rather than falling through.
+    let mut sim = SimCollector::new(7);
+    let preseed = sim.preseed_history(5);
+    let daemon = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 1_000,
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (srv_addr, _srv_h) = daemon.serve_tcp("127.0.0.1:0")?;
+
+    fs::write(
+        sb.root.join("hosts.json"),
+        format!(
+            r#"{{"hosts":[{{"label":"dual-helper","endpoints":[{{"Pair":{{"endpoint_id":"{pair_eid}","relay_url":null,"host_id":null,"direct_addrs":[]}}}},{{"Tcp":{{"host":"{}","port":{}}}}}],"icon":null}}]}}"#,
+            srv_addr.ip(),
+            srv_addr.port(),
+        ),
+    )?;
+
+    // REASON(2026-12-29): Black-box CLI test runs the built `baro` binary with isolated pair helper env vars.
+    #[expect(clippy::disallowed_types)]
+    let out = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .args(["diagnose", "dual-helper", "--json"])
+        .env("XDG_CONFIG_HOME", sb.root.join("config"))
+        .env("XDG_RUNTIME_DIR", &sb.root)
+        .env("HOME", &sb.root)
+        .env("BARO_HOSTS_PATH", sb.root.join("hosts.json"))
+        .env("BARO_LENSES_PATH", sb.root.join("lenses.json"))
+        .env("BARO_DEVICE_POLICY_PATH", &policy_path)
+        .env("BARO_PAIR_HELPER_SOCK", &helper_sock)
+        .env("BARO_PAIR_STATE_DIR", &state_dir)
+        .output()?;
+
+    stop.store(true, Ordering::Release);
+    let _ = helper_thread.join();
+    daemon.shutdown();
+
+    let seen = methods.lock().map_or_default(|g| g.clone());
+    assert_eq!(
+        seen,
+        vec![String::from("status")],
+        "expected ONLY read-only status probe, saw {seen:?}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let parsed = report(&out)?;
+    assert_eq!(parsed.verdict, DiagnosticsVerdict::Denied);
+    assert_eq!(
+        parsed.client.connection,
+        ConnectionState::AuthorizationDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_device_policy_reports_authorization_denied() -> TestResult {
+    let sb = Sandbox::create("invalid-device-policy")?;
+    let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let bad_policy = sb.root.join("bad-device-policy.jsonc");
+    fs::write(&bad_policy, "{not valid jsonc")?;
+
+    let mut invalid_paths = vec![bad_policy];
+    #[cfg(unix)]
+    invalid_paths.push(PathBuf::from("/dev/null"));
+
+    for policy_path in invalid_paths {
+        // REASON(2026-12-29): Black-box CLI test runs the built `baro` binary with an invalid device policy.
+        #[expect(clippy::disallowed_types)]
+        let out = Command::new(env!("CARGO_BIN_EXE_baro"))
+            .args(["diagnose", &format!("pair://{pair_eid}"), "--json"])
+            .env("XDG_CONFIG_HOME", sb.root.join("config"))
+            .env("XDG_RUNTIME_DIR", &sb.root)
+            .env("HOME", &sb.root)
+            .env("BARO_HOSTS_PATH", sb.root.join("hosts.json"))
+            .env("BARO_LENSES_PATH", sb.root.join("lenses.json"))
+            .env("BARO_DEVICE_POLICY_PATH", &policy_path)
+            .output()?;
+
+        assert_eq!(out.status.code(), Some(1), "{policy_path:?}: {out:?}");
+        let parsed = report(&out)?;
+        assert_eq!(parsed.verdict, DiagnosticsVerdict::Denied);
+        assert_eq!(
+            parsed.client.connection,
+            ConnectionState::AuthorizationDenied
+        );
+    }
+    Ok(())
+}

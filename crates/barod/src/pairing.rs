@@ -1342,6 +1342,11 @@ impl PairHelperClient {
             status_timeout,
             shutdown,
         )?;
+        if !wire.policy_enabled {
+            return Err(PairHelperError::PolicyDisabled(String::from(
+                "pairing disabled by helper device policy",
+            )));
+        }
         if !wire.endpoint_online {
             return Err(PairHelperError::Transport(String::from(
                 "read_only_deferred: pairing helper is not online; diagnostics stay read-only and will not start it",
@@ -1474,6 +1479,11 @@ impl PairHelperClient {
                 shutdown,
             ) {
                 Ok(wire) => {
+                    if !wire.policy_enabled {
+                        return Err(PairHelperError::PolicyDisabled(String::from(
+                            "pairing disabled by helper device policy",
+                        )));
+                    }
                     if let Some(live_relay) = wire.relay_url.as_deref()
                         && canonical_relay_url(live_relay) != canonical_relay_url(relay)
                     {
@@ -2226,8 +2236,26 @@ struct DialServiceRequest<'a> {
 fn pair_error_to_io(err: PairHelperError) -> io::Error {
     match err {
         PairHelperError::NotSupported(msg) => io::Error::new(io::ErrorKind::Unsupported, msg),
-        PairHelperError::PolicyDisabled(msg) | PairHelperError::PermissionDenied(msg) => {
-            io::Error::new(io::ErrorKind::PermissionDenied, msg)
+        PairHelperError::PolicyDisabled(msg) => {
+            let formatted = if msg.to_ascii_lowercase().contains("policy_disabled") {
+                msg
+            } else {
+                format!("policy_disabled: {msg}")
+            };
+            io::Error::new(io::ErrorKind::PermissionDenied, formatted)
+        }
+        PairHelperError::PermissionDenied(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let formatted = if lower.contains("permission denied")
+                || lower.contains("permission_denied")
+                || lower.contains("policy_disabled")
+                || lower.contains("revoked")
+            {
+                msg
+            } else {
+                format!("permission denied: {msg}")
+            };
+            io::Error::new(io::ErrorKind::PermissionDenied, formatted)
         }
         PairHelperError::InvalidArgument(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
         PairHelperError::HelperRejected { status, message } => {
@@ -3483,6 +3511,16 @@ mod tests {
         assert_eq!(
             policy_err.to_string(),
             "permission denied: policy_disabled: remote pairing off"
+        );
+
+        let raw_policy_err = pair_error_to_io(PairHelperError::PolicyDisabled(String::from(
+            "policy file must be a regular file",
+        )));
+        assert_eq!(raw_policy_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(raw_policy_err.to_string().starts_with("policy_disabled: "));
+        assert_eq!(
+            crate::diagnostics::classify_connection_error(&format!("pair: {raw_policy_err}")),
+            baro_core::diagnostics::ConnectionState::AuthorizationDenied
         );
 
         let bare_err = pair_error_to_io(map_helper_error(403, String::from("permission denied:")));
