@@ -2,14 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use baro_core::diagnostics::MetricId;
+use baro_core::fleet::endpoint_fingerprint_for;
 use baro_core::hosts::{Endpoint, PeerOrigin, PeerStatus};
 use baro_core::types::HostId;
 use gpui::{Context, KeyDownEvent, prelude::*};
 
 use super::BaroGuiView;
 use crate::diagnostics_modal::{
-    DiagnosticsContext, DiagnosticsControl, DiagnosticsJob, DiagnosticsOutcome, DiagnosticsSubject,
-    plan_diagnostics_job, run_diagnostics_job,
+    DiagnosticsContext, DiagnosticsControl, DiagnosticsJob, DiagnosticsOutcome,
+    DiagnosticsReturnTarget, DiagnosticsSubject, plan_diagnostics_job, run_diagnostics_job,
 };
 
 impl BaroGuiView {
@@ -39,9 +40,15 @@ impl BaroGuiView {
             }
             _ => peer.label.as_str().to_owned(),
         };
+        let endpoint_fingerprint = if self.is_demo_source() {
+            None
+        } else {
+            self.peer_endpoint_fingerprint(host_idx, &peer.origin)
+        };
         let subject = DiagnosticsSubject {
             label,
             origin: peer.origin,
+            endpoint_fingerprint,
         };
         self.open_diagnostics_for_subject(subject, metric, cx);
     }
@@ -55,9 +62,15 @@ impl BaroGuiView {
         if self.is_offline_report_mode() || self.settings.open {
             return;
         }
+        let endpoint_fingerprint = self
+            .state
+            .host_registry()
+            .get(label.as_str())
+            .and_then(|entry| endpoint_fingerprint_for(&entry.endpoints));
         let subject = DiagnosticsSubject {
             label: label.as_str().to_owned(),
             origin: PeerOrigin::Registry { key: label },
+            endpoint_fingerprint,
         };
         self.open_diagnostics_for_subject(subject, None, cx);
     }
@@ -71,11 +84,49 @@ impl BaroGuiView {
         self.close_palette_view();
         self.close_report_modal();
         self.backup.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         let (generation, cancel) = self.diagnostics.open(subject, metric);
         self.start_diagnostics(generation, cancel, cx);
+    }
+
+    /// Opens `#33` Diagnostics for a host selected in Fleet Overview (including inactive saved
+    /// hosts) and restores Fleet Overview with its preserved state on close.
+    pub(super) fn open_diagnostics_from_fleet(&mut self, origin_key: &str, cx: &mut Context<Self>) {
+        self.fleet.view.close_diagnostics();
+        if let Some(peer) = self
+            .state
+            .peer_summaries()
+            .into_iter()
+            .find(|p| p.origin.preference_key() == origin_key)
+        {
+            self.open_diagnostics(peer.host_idx, None, cx);
+            if self.diagnostics.open {
+                self.diagnostics
+                    .set_return_target(DiagnosticsReturnTarget::FleetOverview);
+            }
+            return;
+        }
+        if let Some(reg_key) = origin_key.strip_prefix("registry:")
+            && let Some(entry_label) = self
+                .state
+                .host_registry()
+                .get(reg_key)
+                .map(|entry| entry.label.clone())
+        {
+            self.open_diagnostics_for_saved_host(entry_label, cx);
+            if self.diagnostics.open {
+                self.diagnostics
+                    .set_return_target(DiagnosticsReturnTarget::FleetOverview);
+            }
+            return;
+        }
+        self.fleet.open = true;
+        self.fleet.view.notice = Some(String::from(
+            "Selected host is no longer available; select another host",
+        ));
     }
 
     /// Opens diagnostics for the active host.
@@ -85,6 +136,22 @@ impl BaroGuiView {
         cx: &mut Context<Self>,
     ) {
         self.open_diagnostics(self.state.active_host_index(), metric, cx);
+    }
+
+    fn peer_endpoint_fingerprint(&self, host_idx: usize, origin: &PeerOrigin) -> Option<String> {
+        let peer_endpoints = self.state.peer_endpoints(host_idx);
+        if peer_endpoints.is_empty() {
+            match origin {
+                PeerOrigin::Registry { key } => self
+                    .state
+                    .host_registry()
+                    .get(key.as_str())
+                    .and_then(|entry| endpoint_fingerprint_for(&entry.endpoints)),
+                _ => None,
+            }
+        } else {
+            endpoint_fingerprint_for(peer_endpoints)
+        }
     }
 
     fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -141,6 +208,34 @@ impl BaroGuiView {
         let endpoints = live_idx.map_or(fallback_endpoints.as_slice(), |idx| {
             self.state.peer_endpoints(idx)
         });
+        if let Some(expected_fp) = subject.endpoint_fingerprint.as_deref() {
+            let current_fp = live_idx.map_or_else(
+                || endpoint_fingerprint_for(&fallback_endpoints),
+                |idx| self.peer_endpoint_fingerprint(idx, &subject.origin),
+            );
+            let registry_mismatch = !self.is_demo_source()
+                && match &subject.origin {
+                    PeerOrigin::Registry { key } => self
+                        .state
+                        .host_registry()
+                        .get(key.as_str())
+                        .is_some_and(|entry| {
+                            endpoint_fingerprint_for(&entry.endpoints).as_deref()
+                                != Some(expected_fp)
+                        }),
+                    _ => false,
+                };
+            if current_fp.as_deref() != Some(expected_fp) || registry_mismatch {
+                let _ = self.diagnostics.finish(
+                    generation,
+                    Err(String::from(
+                        "This host was replaced or removed. Close and choose another host.",
+                    )),
+                );
+                cx.notify();
+                return;
+            }
+        }
         let snapshot = live_idx.and_then(|idx| self.state.latest_snapshot_for_host(idx));
         let job = plan_diagnostics_job(&DiagnosticsContext {
             label: &subject.label,
@@ -173,8 +268,22 @@ impl BaroGuiView {
         cx.notify();
     }
 
+    /// Host label currently shown in the diagnostics drawer, when open.
+    #[must_use]
+    pub fn diagnostics_subject_label(&self) -> Option<&str> {
+        self.diagnostics.open.then(|| {
+            self.diagnostics
+                .subject()
+                .map(|subject| subject.label.as_str())
+        })?
+    }
+
     pub(crate) fn close_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.diagnostics.close();
+        if self.diagnostics.close_returning() == DiagnosticsReturnTarget::FleetOverview {
+            let snapshot = self.current_fleet_snapshot();
+            self.fleet.open = true;
+            self.fleet.reconcile(&snapshot);
+        }
         cx.notify();
     }
 
@@ -216,7 +325,13 @@ impl BaroGuiView {
         match outcome {
             DiagnosticsOutcome::Ignored => return,
             DiagnosticsOutcome::Changed => {}
-            DiagnosticsOutcome::Close => self.diagnostics.close(),
+            DiagnosticsOutcome::Close => {
+                if self.diagnostics.close_returning() == DiagnosticsReturnTarget::FleetOverview {
+                    let snapshot = self.current_fleet_snapshot();
+                    self.fleet.open = true;
+                    self.fleet.reconcile(&snapshot);
+                }
+            }
             DiagnosticsOutcome::Refresh => self.refresh_diagnostics(cx),
         }
         cx.notify();
@@ -355,6 +470,106 @@ mod tests {
         assert_eq!(
             vcx.read_entity(&view, |v, _| v.active_modal_name()),
             Some("diagnostics")
+        );
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.report().map(|r| r.verdict)),
+            Some(DiagnosticsVerdict::Healthy)
+        );
+        close(vcx);
+    }
+
+    #[test]
+    fn diagnostics_rejects_refresh_after_saved_host_endpoint_replacement() {
+        use baro_core::hosts::{HostEntry, HostRegistry};
+
+        let make_registry = |port: u16| {
+            let mut registry = HostRegistry::default();
+            registry.upsert(HostEntry {
+                label: HostId::new("lab").expect("host"),
+                endpoints: vec![
+                    Endpoint::parse(&format!("tcp://127.0.0.1:{port}")).expect("endpoint"),
+                ],
+                icon: None,
+            });
+            registry
+        };
+
+        let (view, mut vcx) = mount_demo_multi(0, false);
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.set_host_registry(make_registry(47621));
+                gui.open_diagnostics_from_fleet("registry:lab", cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.active_modal_name()),
+            Some("diagnostics")
+        );
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.error().map(str::to_owned))
+                .as_deref(),
+            Some("No sample yet. Wait for the first reading, then refresh.")
+        );
+
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.set_host_registry(make_registry(49999));
+                gui.activate_diagnostics_control(DiagnosticsControl::Refresh, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.error().map(str::to_owned))
+                .as_deref(),
+            Some("This host was replaced or removed. Close and choose another host.")
+        );
+        close(vcx);
+    }
+
+    #[test]
+    fn demo_diagnostics_ignores_saved_host_with_matching_label() {
+        use baro_core::hosts::{HostEntry, HostRegistry};
+
+        let make_registry = |port: u16| {
+            let mut registry = HostRegistry::default();
+            registry.upsert(HostEntry {
+                label: HostId::new("linux-ml").expect("host"),
+                endpoints: vec![
+                    Endpoint::parse(&format!("tcp://127.0.0.1:{port}")).expect("endpoint"),
+                ],
+                icon: None,
+            });
+            registry
+        };
+
+        let (view, mut vcx) = mount_demo_multi(1, false);
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.set_host_registry(make_registry(47621));
+                gui.open_diagnostics_from_fleet("registry:linux-ml", cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.error().map(str::to_owned)),
+            None
+        );
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.report().map(|r| r.verdict)),
+            Some(DiagnosticsVerdict::Healthy)
+        );
+
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.set_host_registry(make_registry(49999));
+                gui.activate_diagnostics_control(DiagnosticsControl::Refresh, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.diagnostics.error().map(str::to_owned)),
+            None
         );
         assert_eq!(
             vcx.read_entity(&view, |v, _| v.diagnostics.report().map(|r| r.verdict)),

@@ -55,7 +55,7 @@ def check_build_freshness(profile: str) -> dict[str, Any]:
 
 def proc_stat(pid: int) -> tuple[int, int, int] | None:
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     rparen = raw.rfind(")")

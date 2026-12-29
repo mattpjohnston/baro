@@ -52,6 +52,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         crate::ui_manage::render_host_manager(frame, area, state, palette);
         return;
     }
+    if state.input_mode == InputMode::FleetOverview {
+        crate::fleet_ui::render_fleet_overview(frame, area, state, palette);
+        return;
+    }
     if state.input_mode == InputMode::Settings {
         render_settings(frame, area, state, palette);
         return;
@@ -5061,12 +5065,13 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 18] = [
+    let control_entries: [(&str, &str); 19] = [
         (", / a", "Local daemon settings; [a] client prefs"),
         ("b", "Back up or restore portable settings"),
         ("d / h -> d", "Diagnose this host or the highlighted host"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
+        ("F", "Compare all hosts in fleet overview"),
         ("h / Tab", "Choose a host or cycle through hosts"),
         ("h -> m", "Add, edit, probe, remove saved hosts"),
         ("Space / [/]", "Pause or resume, step through history"),

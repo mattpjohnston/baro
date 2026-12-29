@@ -69,6 +69,7 @@ impl BaroGuiView {
         self.close_palette_view();
         self.close_report_modal();
         self.diagnostics.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -152,6 +153,7 @@ impl BaroGuiView {
         }
         self.backup.close();
         self.diagnostics.close();
+        self.fleet.close();
         if self.manager.open {
             if !self.manager.busy && !self.manager.editing() && !self.manager.pair.open {
                 self.manager.tab = tab;

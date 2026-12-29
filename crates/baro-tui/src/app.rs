@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
+use baro_core::fleet::{
+    ClockSkewTracker, FleetSnapshot, FleetViewState, LivePeerFleetInput, build_live_fleet_snapshot,
+    endpoint_fingerprint_for, epoch_ms_now,
+};
 use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, PeerSummary};
@@ -35,6 +39,7 @@ use crate::client_prefs::{
 use crate::diagnostics_ui::{
     DiagnosticsFocus, DiagnosticsKeyOutcome, DiagnosticsOrigin, DiagnosticsUiState,
 };
+use crate::fleet_ui::{FleetKeyOutcome, handle_fleet_key};
 use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerState};
 use crate::lens_manager::{
     LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
@@ -68,6 +73,7 @@ pub enum InputMode {
     Normal,
     Filtering,
     HostSwitcher,
+    FleetOverview,
     HostManager,
     LensSwitcher,
     LensManager,
@@ -135,6 +141,7 @@ struct PeerSlot {
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
     reported_tick_ms: Option<u64>,
+    clock_skew: ClockSkewTracker,
     history: HistoryStore,
     markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
@@ -168,6 +175,7 @@ impl PeerSlot {
             source_kind: None,
             reported_capacity: None,
             reported_tick_ms: None,
+            clock_skew: ClockSkewTracker::default(),
             history: HistoryStore::new(cap),
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
@@ -261,6 +269,8 @@ pub struct AppState {
     pub host_manager: HostManagerState,
     pub backup_ui: BackupUiState,
     pub diagnostics: DiagnosticsUiState,
+    pub fleet: FleetViewState,
+    fleet_viewport_rows: Cell<usize>,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
     pub debug_state_notice: Option<String>,
@@ -331,6 +341,8 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            fleet: FleetViewState::default(),
+            fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -423,6 +435,8 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            fleet: FleetViewState::default(),
+            fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -673,6 +687,7 @@ impl AppState {
             InputMode::Normal => None,
             InputMode::Filtering => Some("filtering"),
             InputMode::HostSwitcher => Some("host_switcher"),
+            InputMode::FleetOverview => Some("fleet_overview"),
             InputMode::HostManager => Some("manage_hosts"),
             InputMode::LensSwitcher => Some("lens_switcher"),
             InputMode::LensManager => Some("manage_lenses"),
@@ -1062,6 +1077,7 @@ impl AppState {
         self.sync_lens_manager_target_host();
         self.reconcile_host_picker_selection(next_active_idx, prev_picker_origin);
         self.swap_active_with_slot(next_active_idx);
+        self.reconcile_fleet_selection();
         if active_changed {
             self.pre_preview_workload_id = SavedPreviewSelection::Inactive;
             self.lens_picker_idx = self.lens;
@@ -1729,6 +1745,7 @@ impl AppState {
                 slot.last_poll_error = err_msg;
             }
         }
+        self.reconcile_fleet_selection();
     }
 
     /// Appends one backfill batch into peer `host_idx` cleanly without displacing the active view.
@@ -1767,6 +1784,7 @@ impl AppState {
                     }
                 }
             }
+            self.reconcile_fleet_selection();
             return;
         }
         let Some(slot) = self.peers.get_mut(host_idx) else {
@@ -1785,6 +1803,7 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             pinned_ts,
         );
+        self.reconcile_fleet_selection();
     }
 
     /// Appends a live snapshot for peer `host_idx`.
@@ -1807,6 +1826,20 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             pinned_ts,
         );
+        self.reconcile_fleet_selection();
+    }
+
+    /// Records a live tick timestamp for peer clock-skew tracking (`client_ms - peer_ms`).
+    pub fn observe_peer_live_tick_at(
+        &mut self,
+        host_idx: usize,
+        sample_ts_ms: u64,
+        received_at_ms: u64,
+    ) {
+        if let Some(slot) = self.peers.get_mut(host_idx) {
+            slot.clock_skew
+                .observe_live_tick(sample_ts_ms, received_at_ms);
+        }
     }
 
     /// Applies a [`PeerUpdate`] received from `barod::client::MultiHostManager`.
@@ -1821,6 +1854,11 @@ impl AppState {
                 if frames.is_empty() {
                     return;
                 }
+                if let Some(last_ts) = frames.last().map(|s| s.timestamp_ms)
+                    && let Some(slot) = self.peers.get_mut(host_idx)
+                {
+                    slot.clock_skew.seed_backfill(last_ts, epoch_ms_now());
+                }
                 self.set_peer_status(host_idx, status);
                 self.push_peer_backfill(host_idx, frames);
             }
@@ -1829,6 +1867,7 @@ impl AppState {
                 snapshot,
                 status,
             } => {
+                self.observe_peer_live_tick_at(host_idx, snapshot.timestamp_ms, epoch_ms_now());
                 self.set_peer_status(host_idx, status);
                 self.push_peer_snapshot(host_idx, *snapshot);
             }
@@ -1901,6 +1940,87 @@ impl AppState {
             .collect()
     }
 
+    /// Builds a deterministic `baro.fleet.v1` snapshot at explicit epoch milliseconds `now_ms`.
+    #[must_use]
+    pub fn fleet_snapshot_at(&self, now_ms: u64) -> FleetSnapshot {
+        let inputs: Vec<LivePeerFleetInput<'_>> = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let hist = if idx == self.active_host {
+                    &self.history
+                } else {
+                    &slot.history
+                };
+                LivePeerFleetInput {
+                    origin: &slot.origin,
+                    label: &slot.label,
+                    endpoints: &slot.endpoints,
+                    status: &slot.status,
+                    primary_transport: Endpoint::primary_transport(&slot.endpoints),
+                    latest_snapshot: hist.latest(),
+                    history_frames: hist.len(),
+                    reported_tick_ms: slot.reported_tick_ms,
+                    clock_offset_ms: slot.clock_skew.offset_ms(),
+                }
+            })
+            .collect();
+        let inactive_reg = (!self.settings.demo_mode).then_some(&self.host_manager.registry);
+        build_live_fleet_snapshot(&inputs, inactive_reg, now_ms, self.fleet.sort, "")
+    }
+
+    /// Builds a live `baro.fleet.v1` snapshot using the current wall-clock UTC timestamp.
+    #[must_use]
+    pub fn fleet_snapshot(&self) -> FleetSnapshot {
+        self.fleet_snapshot_at(baro_core::fleet::epoch_ms_now())
+    }
+
+    /// Updates the rendered viewport row count used by Fleet Overview scrolling.
+    pub fn set_fleet_viewport_rows(&self, rows: usize) {
+        self.fleet_viewport_rows.set(rows.max(1));
+    }
+
+    /// Switches focused host by stable `PeerOrigin::preference_key`, returning whether found.
+    pub fn switch_host_by_origin_key(&mut self, origin_key: &str) -> bool {
+        if let Some(idx) = self
+            .peers
+            .iter()
+            .position(|slot| slot.origin.preference_key() == origin_key)
+        {
+            self.switch_host(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens the Fleet Overview without disturbing previously saved selection, sort, filter, or scroll.
+    pub fn open_fleet_overview(&mut self) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        self.fleet.return_on_escape = false;
+        if self.fleet.selected_origin.is_none()
+            && let Some(slot) = self.peers.get(self.active_host)
+        {
+            self.fleet.selected_origin = Some(slot.origin.preference_key());
+        }
+        self.reconcile_fleet_selection();
+        self.input_mode = InputMode::FleetOverview;
+        true
+    }
+
+    fn reconcile_fleet_selection(&mut self) {
+        if self.fleet.selected_origin.is_none() && self.input_mode != InputMode::FleetOverview {
+            return;
+        }
+        let snapshot = self.fleet_snapshot();
+        let visible = self.fleet.project(&snapshot.hosts);
+        self.fleet
+            .reconcile(&snapshot.hosts, &visible, self.fleet_viewport_rows.get());
+    }
+
     /// Highest non-healthy severity across inactive background peers (`None` when all healthy).
     #[must_use]
     pub fn any_background_peer_alert(&self) -> Option<HealthState> {
@@ -1955,6 +2075,7 @@ impl AppState {
                 }
             }
         }
+        self.reconcile_fleet_selection();
     }
 
     /// Index into [`HistoryStore`] currently displayed (resolved by timestamp when scrubbed).
@@ -2309,6 +2430,7 @@ impl AppState {
         match self.input_mode {
             InputMode::Filtering => return self.handle_filter_key(key),
             InputMode::HostSwitcher => return self.handle_host_switcher_key(key),
+            InputMode::FleetOverview => return self.handle_fleet_overview_key(key),
             InputMode::HostManager => return self.handle_host_manager_key(key),
             InputMode::LensSwitcher => return self.handle_lens_switcher_key(key),
             InputMode::LensManager => return self.handle_lens_manager_key(key),
@@ -2342,17 +2464,22 @@ impl AppState {
         self.handle_normal_key(key.code)
     }
 
+    fn open_daemon_settings(&mut self) {
+        let target = self.settings_target_for_peer(self.active_host);
+        self.settings_tab = SettingsTab::Daemon;
+        self.settings.open_for_target(target);
+        self.settings_daemon_bound = true;
+        self.input_mode = InputMode::Settings;
+    }
+
     fn handle_normal_key(&mut self, code: KeyCode) -> LoopAction {
         match code {
             KeyCode::Char('q') => return LoopAction::Quit,
             KeyCode::Char(',') => {
-                let target = self.settings_target_for_peer(self.active_host);
-                self.settings_tab = SettingsTab::Daemon;
-                self.settings.open_for_target(target);
-                self.settings_daemon_bound = true;
-                self.input_mode = InputMode::Settings;
+                self.open_daemon_settings();
                 return LoopAction::Redraw;
             }
+            KeyCode::Char('F') if self.open_fleet_overview() => return LoopAction::Redraw,
             KeyCode::Char('a') => {
                 self.open_client_preferences();
                 return LoopAction::Redraw;
@@ -2460,6 +2587,10 @@ impl AppState {
             || self.lens_notice.take().is_some()
         {
             self.reconnecting_notice_origin = None;
+            LoopAction::Redraw
+        } else if self.fleet.return_on_escape {
+            self.fleet.return_on_escape = false;
+            let _ = self.open_fleet_overview();
             LoopAction::Redraw
         } else {
             LoopAction::Ignore
@@ -2621,6 +2752,9 @@ impl AppState {
                 );
                 LoopAction::Redraw
             }
+            KeyCode::Char('F') if plain_mod && is_press && self.open_fleet_overview() => {
+                LoopAction::Redraw
+            }
             _ => LoopAction::Ignore,
         }
     }
@@ -2638,6 +2772,12 @@ impl AppState {
         let Some(slot) = self.peers.get(idx) else {
             return false;
         };
+        let origin_key = slot.origin.preference_key();
+        let fp = if self.settings.demo_mode {
+            None
+        } else {
+            peer_endpoint_fingerprint(&self.host_manager.registry, slot)
+        };
         let label = slot.label.as_str().to_owned();
         let display_label = match slot.origin {
             PeerOrigin::CliAdHoc { .. } => {
@@ -2646,21 +2786,103 @@ impl AppState {
             _ => label.clone(),
         };
         self.diagnostics
-            .open_with_display_label(&label, &display_label, origin, focus);
+            .open_with_target(&origin_key, fp, &label, &display_label, origin, focus);
         self.input_mode = InputMode::Diagnostics;
         self.refresh_diagnostics();
         true
+    }
+
+    /// Opens read-only diagnostics for a host selected in Fleet Overview (including inactive saved
+    /// hosts), returning to Fleet Overview on close.
+    fn open_diagnostics_from_fleet(&mut self, origin_key: &str) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        if let Some(idx) = self
+            .peers
+            .iter()
+            .position(|slot| slot.origin.preference_key() == origin_key)
+        {
+            return self.open_diagnostics(
+                idx,
+                DiagnosticsOrigin::FleetOverview,
+                DiagnosticsFocus::Overview,
+            );
+        }
+        if let Some(reg_key) = origin_key.strip_prefix("registry:")
+            && let Some(entry) = self.host_manager.registry.get(reg_key)
+        {
+            let fp = endpoint_fingerprint_for(&entry.endpoints);
+            self.diagnostics.open_with_target(
+                origin_key,
+                fp,
+                reg_key,
+                reg_key,
+                DiagnosticsOrigin::FleetOverview,
+                DiagnosticsFocus::Overview,
+            );
+            self.input_mode = InputMode::Diagnostics;
+            self.refresh_diagnostics();
+            return true;
+        }
+        false
     }
 
     /// Rebuilds the report: demo sessions use the cached simulated sample, live sessions queue a
     /// read-only diagnose call for the worker thread.
     fn refresh_diagnostics(&mut self) {
         let label = self.diagnostics.host_label().to_owned();
-        let Some(idx) = self.peers.iter().position(|s| s.label.as_str() == label) else {
+        let expected_fp = self.diagnostics.endpoint_fingerprint().map(str::to_owned);
+        let peer_idx = match self.diagnostics.origin_key() {
+            Some(key) => self
+                .peers
+                .iter()
+                .position(|s| s.origin.preference_key() == key),
+            None => self.peers.iter().position(|s| s.label.as_str() == label),
+        };
+        let Some(idx) = peer_idx else {
+            if !self.settings.demo_mode
+                && let Some(reg_key) = self
+                    .diagnostics
+                    .origin_key()
+                    .and_then(|k| k.strip_prefix("registry:"))
+                && let Some(entry) = self.host_manager.registry.get(reg_key)
+            {
+                if let Some(expected) = expected_fp.as_deref()
+                    && endpoint_fingerprint_for(&entry.endpoints).as_deref() != Some(expected)
+                {
+                    self.diagnostics.show_error(
+                        "This host was replaced or removed. Close and choose another host.",
+                    );
+                    return;
+                }
+                let request = DiagnoseRequest {
+                    target: DiagnosticsTarget::Host(reg_key.to_owned()),
+                    max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+                    dial_inactive: false,
+                    cached_snapshot: None,
+                };
+                let registry = self.host_manager.registry.clone();
+                self.diagnostics.request_live(request, registry);
+                return;
+            }
             self.diagnostics
                 .show_error("This host is no longer in the host list");
             return;
         };
+        if let Some(expected) = expected_fp.as_deref()
+            && let Some(slot) = self.peers.get(idx)
+            && !diagnostics_peer_fingerprint_matches(
+                &self.host_manager.registry,
+                self.settings.demo_mode,
+                slot,
+                expected,
+            )
+        {
+            self.diagnostics
+                .show_error("This host was replaced or removed. Close and choose another host.");
+            return;
+        }
         let snapshot = if idx == self.active_host {
             self.history.latest()
         } else {
@@ -2750,7 +2972,40 @@ impl AppState {
                 self.input_mode = match self.diagnostics.origin() {
                     DiagnosticsOrigin::Dashboard => InputMode::Normal,
                     DiagnosticsOrigin::HostSwitcher => InputMode::HostSwitcher,
+                    DiagnosticsOrigin::FleetOverview => InputMode::FleetOverview,
                 };
+                LoopAction::Redraw
+            }
+        }
+    }
+
+    fn handle_fleet_overview_key(&mut self, key: KeyEvent) -> LoopAction {
+        let snapshot = self.fleet_snapshot();
+        let rows = self.fleet_viewport_rows.get();
+        match handle_fleet_key(&mut self.fleet, &snapshot, rows, key) {
+            FleetKeyOutcome::Ignore => LoopAction::Ignore,
+            FleetKeyOutcome::Redraw => LoopAction::Redraw,
+            FleetKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            FleetKeyOutcome::Quit => LoopAction::Quit,
+            FleetKeyOutcome::OpenHost { origin_key, .. } => {
+                if self.switch_host_by_origin_key(&origin_key) {
+                    self.input_mode = InputMode::Normal;
+                } else {
+                    self.fleet.notice = Some(String::from(
+                        "Selected host is no longer connected; select another host",
+                    ));
+                }
+                LoopAction::Redraw
+            }
+            FleetKeyOutcome::OpenDiagnostics { origin_key, .. } => {
+                if !self.open_diagnostics_from_fleet(&origin_key) {
+                    self.fleet.notice = Some(String::from(
+                        "Selected host is no longer available; select another host",
+                    ));
+                }
                 LoopAction::Redraw
             }
         }
@@ -3015,7 +3270,7 @@ impl AppState {
                 self.input_mode = InputMode::Normal;
                 return LoopAction::Redraw;
             }
-            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'r' | 'q') if press => {
+            KeyCode::Char(',' | 'a' | 'v' | 'h' | 'H' | 'F' | 'r' | 'q') if press => {
                 self.input_mode = InputMode::Normal;
                 return self.handle_normal_key(key.code);
             }
@@ -3231,5 +3486,37 @@ impl AppState {
         if !still_exists {
             self.selected_workload_id = rows.first().map(|w| w.group.id.clone());
         }
+    }
+}
+
+fn peer_endpoint_fingerprint(registry: &HostRegistry, slot: &PeerSlot) -> Option<String> {
+    if !slot.endpoints.is_empty() {
+        return endpoint_fingerprint_for(&slot.endpoints);
+    }
+    match &slot.origin {
+        PeerOrigin::Registry { key } => registry
+            .get(key.as_str())
+            .and_then(|entry| endpoint_fingerprint_for(&entry.endpoints)),
+        _ => None,
+    }
+}
+
+fn diagnostics_peer_fingerprint_matches(
+    registry: &HostRegistry,
+    demo_mode: bool,
+    slot: &PeerSlot,
+    expected: &str,
+) -> bool {
+    if peer_endpoint_fingerprint(registry, slot).as_deref() != Some(expected) {
+        return false;
+    }
+    if demo_mode {
+        return true;
+    }
+    match &slot.origin {
+        PeerOrigin::Registry { key } => registry.get(key.as_str()).is_none_or(|entry| {
+            endpoint_fingerprint_for(&entry.endpoints).as_deref() == Some(expected)
+        }),
+        _ => true,
     }
 }

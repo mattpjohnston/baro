@@ -7,6 +7,10 @@ use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use baro_core::fleet::{
+    ClockSkewTracker, FleetSnapshot, FleetSort, LivePeerFleetInput, build_live_fleet_snapshot,
+    epoch_ms_now,
+};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus};
 use baro_core::lens::EvaluatedView;
@@ -293,6 +297,7 @@ struct PeerSlot {
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
     reported_tick_ms: Option<u64>,
+    clock_skew: ClockSkewTracker,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
@@ -328,6 +333,7 @@ impl PeerSlot {
             source_kind: None,
             reported_capacity: None,
             reported_tick_ms: None,
+            clock_skew: ClockSkewTracker::default(),
             history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
@@ -1670,6 +1676,11 @@ impl GuiState {
                     if frames.is_empty() {
                         continue;
                     }
+                    if let Some(last_ts) = frames.last().map(|s| s.timestamp_ms)
+                        && let Some(slot) = self.peers.get_mut(host_idx)
+                    {
+                        slot.clock_skew.seed_backfill(last_ts, epoch_ms_now());
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_backfill(host_idx, frames) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -1680,6 +1691,10 @@ impl GuiState {
                     snapshot,
                     status,
                 } => {
+                    if let Some(slot) = self.peers.get_mut(host_idx) {
+                        slot.clock_skew
+                            .observe_live_tick(snapshot.timestamp_ms, epoch_ms_now());
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_snapshot(host_idx, *snapshot) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -2388,6 +2403,7 @@ impl GuiState {
             | GuiAction::OpenManageHosts
             | GuiAction::OpenSettingsBackup
             | GuiAction::DiagnoseHost
+            | GuiAction::ToggleFleetOverview
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),
@@ -2476,6 +2492,57 @@ impl GuiState {
     #[must_use]
     pub const fn is_scrubbed(&self) -> bool {
         matches!(self.playback, PlaybackMode::Scrubbed { .. })
+    }
+
+    /// Resolves a live peer [`PeerOrigin`] matching a stable `PeerOrigin::preference_key`.
+    #[must_use]
+    pub fn peer_origin_by_key(&self, origin_key: &str) -> Option<PeerOrigin> {
+        self.peers
+            .iter()
+            .find(|slot| slot.origin.preference_key() == origin_key)
+            .map(|slot| slot.origin.clone())
+    }
+
+    /// Builds a deterministic `baro.fleet.v1` snapshot at explicit epoch milliseconds `now_ms`.
+    #[must_use]
+    pub fn fleet_snapshot_at(
+        &self,
+        now_ms: u64,
+        sort: FleetSort,
+        filter: &str,
+        demo_mode: bool,
+    ) -> FleetSnapshot {
+        let inputs: Vec<LivePeerFleetInput<'_>> = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(host_idx, slot)| {
+                let hist = if host_idx == self.active_host {
+                    &self.history
+                } else {
+                    &slot.history
+                };
+                LivePeerFleetInput {
+                    origin: &slot.origin,
+                    label: &slot.label,
+                    endpoints: &slot.endpoints,
+                    status: &slot.status,
+                    primary_transport: Endpoint::primary_transport(&slot.endpoints),
+                    latest_snapshot: hist.latest(),
+                    history_frames: hist.len(),
+                    reported_tick_ms: slot.reported_tick_ms,
+                    clock_offset_ms: slot.clock_skew.offset_ms(),
+                }
+            })
+            .collect();
+        let inactive_reg = (!demo_mode).then_some(&self.host_registry);
+        build_live_fleet_snapshot(&inputs, inactive_reg, now_ms, sort, filter)
+    }
+
+    /// Builds a live `baro.fleet.v1` snapshot using the current wall-clock UTC timestamp.
+    #[must_use]
+    pub fn fleet_snapshot(&self, sort: FleetSort, filter: &str, demo_mode: bool) -> FleetSnapshot {
+        self.fleet_snapshot_at(baro_core::fleet::epoch_ms_now(), sort, filter, demo_mode)
     }
 
     /// Summaries of all configured peers for left rail rendering and Command Palette actions.

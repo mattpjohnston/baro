@@ -49,6 +49,7 @@ pub enum GuiAction {
     OpenManageHosts,
     OpenSettingsBackup,
     DiagnoseHost,
+    ToggleFleetOverview,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -104,6 +105,7 @@ pub fn map_workspace_key(
         "t" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleTheme),
         "i" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleShowAllIdle),
         "r" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::OpenReportPreview),
+        "f" | "F" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleFleetOverview),
         "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
         "escape" if !is_held => WorkspaceKeyOutcome::Escape,
         _ => WorkspaceKeyOutcome::Ignore,
@@ -200,6 +202,12 @@ pub fn build_palette_commands(
                 "Ctrl+Shift+M"
             },
             GuiAction::OpenManageLenses,
+        ),
+        (
+            "Host",
+            "Open fleet overview",
+            "F",
+            GuiAction::ToggleFleetOverview,
         ),
         ("Host", "Manage hosts", "", GuiAction::OpenManageHosts),
         ("Host", "Diagnose host", "", GuiAction::DiagnoseHost),
