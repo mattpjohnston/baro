@@ -105,12 +105,13 @@ fn fail(
     exit_error(err.exit_code(), err.message.clone())
 }
 
-/// If `raw_args` targets an automation subcommand in JSON/NDJSON mode (`events` always, or
-/// `capabilities`/`query` with `--json`), returns that subcommand name so Clap syntax errors
-/// still emit `baro.error.v1` JSON on stdout with exit code `2`.
-pub(super) fn detect_json_automation_command(
+/// If `raw_args` targets an automation subcommand (`capabilities`, `query`, or `events`),
+/// returns `(command, json_mode)` so Clap syntax errors never leak raw untrusted values (such as
+/// credential-bearing `--host` arguments) and emit `baro.error.v1` JSON on stdout whenever JSON
+/// mode applies (`events` always, or `--json` present anywhere before `--`).
+pub(super) fn detect_automation_command(
     raw_args: &[std::ffi::OsString],
-) -> Option<&'static str> {
+) -> Option<(&'static str, bool)> {
     let mut subcommand: Option<&'static str> = None;
     let mut saw_json = false;
     let mut expect_value = false;
@@ -122,9 +123,13 @@ pub(super) fn detect_json_automation_command(
         if text == "--" {
             break;
         }
+        // An option token (starting with `-`) after a flag expecting a value is a missing value,
+        // never a value that consumes `--json` or hides an unexpected flag.
         if expect_value {
             expect_value = false;
-            continue;
+            if !text.starts_with('-') {
+                continue;
+            }
         }
         if text == "--json" {
             saw_json = true;
@@ -171,29 +176,50 @@ pub(super) fn detect_json_automation_command(
             expect_value = true;
         }
     }
-    match subcommand {
-        Some("events") => Some("events"),
-        Some(cmd) if saw_json => Some(cmd),
-        _ => None,
-    }
+    subcommand.map(|cmd| (cmd, cmd == "events" || saw_json))
 }
 
-/// Emits a `baro.error.v1` JSON document for a Clap syntax error and returns an exit-2 error.
-pub(super) fn emit_parse_error_json(
+/// Returns a safe known option name from Clap's error context without ever echoing untrusted
+/// user values or credential-bearing argument text.
+fn safe_clap_option_name(err: &clap::Error) -> Option<String> {
+    let raw = err.get(clap::error::ContextKind::InvalidArg)?.to_string();
+    let trimmed = raw.trim();
+    let is_known_flag = trimmed.starts_with("--")
+        && !trimmed.contains([':', '@', '=', '/', '\\', '?', '#'])
+        && !trimmed.chars().any(char::is_control);
+    is_known_flag.then(|| trimmed.to_owned())
+}
+
+/// Emits a sanitized Clap syntax error (with `baro.error.v1` JSON on stdout when `json` is true)
+/// without ever echoing raw `--host` values or untrusted argument payloads.
+pub(super) fn emit_parse_error(
     command: &str,
+    json: bool,
     err: &clap::Error,
 ) -> Box<dyn std::error::Error> {
-    let rendered = err.to_string();
-    let first_line = rendered
-        .lines()
-        .next()
-        .map_or("invalid arguments", str::trim);
-    let message = first_line
-        .strip_prefix("error:")
-        .map_or(first_line, str::trim);
+    use clap::error::ErrorKind;
+    let message = match err.kind() {
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => match safe_clap_option_name(err) {
+            Some(opt) => format!("Invalid value for {opt}."),
+            None => format!("Invalid option value. Run `baro {command} --help`."),
+        },
+        ErrorKind::MissingRequiredArgument | ErrorKind::TooFewValues => {
+            match safe_clap_option_name(err) {
+                Some(opt) => format!("Missing value for {opt}."),
+                None => format!("Missing required value. Run `baro {command} --help`."),
+            }
+        }
+        ErrorKind::UnknownArgument => {
+            format!("Unknown option or misplaced argument. Run `baro {command} --help`.")
+        }
+        ErrorKind::ArgumentConflict => {
+            format!("Conflicting options. Run `baro {command} --help`.")
+        }
+        _ => format!("Invalid arguments. Run `baro {command} --help`."),
+    };
     let auto_err = AutomationError::new(ErrorCode::InvalidArguments, message);
     let mut out = io::stdout().lock();
-    fail(&mut out, command, true, &auto_err)
+    fail(&mut out, command, json, &auto_err)
 }
 
 fn resolve_target(source: &SourceArgs) -> Result<TelemetryTarget, AutomationError> {
@@ -418,12 +444,11 @@ fn event_options(args: &EventsArgs) -> Result<EventOptions, AutomationError> {
 }
 
 pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut out = io::stdout().lock();
     let outcome = (|| {
         let opts = event_options(args)?;
         let target = resolve_target(&args.source)?;
         let caller = caller_context(target.is_local());
-        run_events(&target, &opts, &caller, &mut out)
+        run_events(&target, &opts, &caller, io::stdout())
     })();
     match outcome {
         Ok(outcome) if outcome.stop == StopReason::SessionUnresolved => Err(exit_error(
@@ -431,6 +456,9 @@ pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error
             "Session filter could not be resolved; see the hello line. Nothing was widened.",
         )),
         Ok(_) => Ok(()),
-        Err(err) => Err(fail(&mut out, "events", true, &err)),
+        Err(err) => {
+            let mut out = io::stdout().lock();
+            Err(fail(&mut out, "events", true, &err))
+        }
     }
 }

@@ -168,7 +168,7 @@ fn demo_events_stream_hello_then_snapshots_in_all_three_scenarios() {
             &TelemetryTarget::Demo(scenario),
             &opts,
             &remote_caller(),
-            &mut writer.clone(),
+            writer.clone(),
         )
         .expect("events");
         assert_eq!(outcome.stop, StopReason::MaxEvents);
@@ -226,7 +226,7 @@ fn unresolved_session_ends_events_after_hello_without_broadening() {
         &TelemetryTarget::Demo(SimScenario::AgentsMemory),
         &opts,
         &remote_caller(),
-        &mut writer.clone(),
+        writer.clone(),
     )
     .expect("events");
     assert_eq!(outcome.stop, StopReason::SessionUnresolved);
@@ -249,7 +249,7 @@ fn unresolved_session_ends_events_after_hello_without_broadening() {
         &TelemetryTarget::Demo(SimScenario::MlDataloader),
         &self_opts,
         &remote_caller(),
-        &mut self_writer.clone(),
+        self_writer.clone(),
     )
     .expect("events");
     assert_eq!(outcome.stop, StopReason::SessionUnresolved);
@@ -274,7 +274,7 @@ fn slow_reader_drops_oldest_events_with_explicit_notice() {
         &TelemetryTarget::Demo(SimScenario::GamingStutter),
         &opts,
         &remote_caller(),
-        &mut writer.clone(),
+        writer.clone(),
     )
     .expect("events");
     assert_eq!(outcome.stop, StopReason::Timeout);
@@ -316,7 +316,7 @@ fn incremental_replay_streams_small_buffer_without_premature_drops() {
         &TelemetryTarget::Demo(SimScenario::AgentsMemory),
         &opts,
         &remote_caller(),
-        &mut writer.clone(),
+        writer.clone(),
     )
     .expect("events");
     assert_eq!(outcome.stop, StopReason::MaxEvents);
@@ -356,7 +356,7 @@ fn incremental_replay_streams_small_buffer_without_premature_drops() {
         &TelemetryTarget::Demo(SimScenario::MlDataloader),
         &slow_opts,
         &remote_caller(),
-        &mut slow_writer.clone(),
+        slow_writer.clone(),
     )
     .expect("slow replay");
     assert!(slow_outcome.dropped > 0);
@@ -374,7 +374,7 @@ fn incremental_replay_streams_small_buffer_without_premature_drops() {
             ..EventOptions::default()
         },
         &remote_caller(),
-        &mut hello_only.clone(),
+        hello_only.clone(),
     )
     .expect("hello only");
     assert_eq!(outcome.stop, StopReason::MaxEvents);
@@ -395,7 +395,7 @@ fn short_timeout_cancels_promptly_even_with_long_demo_interval() {
             ..EventOptions::default()
         },
         &remote_caller(),
-        &mut writer.clone(),
+        writer.clone(),
     )
     .expect("timeout events");
     let elapsed = started.elapsed();
@@ -659,8 +659,260 @@ fn bounded_query_sends_session_info_and_bounded_window_rpc() {
     assert_eq!(*from_ms, Some(latest - 10_000));
     assert_eq!(*to_ms, Some(latest));
     assert!(
-        max_frames.is_some_and(|n| (11..120).contains(&n)),
-        "expected bounded max_frames, got {max_frames:?}"
+        max_frames.is_some_and(|n| n >= 11),
+        "expected non-truncating max_frames, got {max_frames:?}"
+    );
+}
+
+#[test]
+fn bounded_window_query_does_not_truncate_samples_when_tick_ms_is_large() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(120);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 60_000,
+            history_capacity: NonZeroUsize::MIN.saturating_add(255),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("daemon");
+    let (addr, _handle) = server.serve_tcp("127.0.0.1:0").expect("serve");
+    let report = execute_query(
+        &tcp_target(addr).expect("target"),
+        &QueryRequest {
+            time: TimeSelection::Window { secs: 30 },
+            session: None,
+        },
+        &remote_caller(),
+    )
+    .expect("query");
+    server.shutdown();
+    assert_eq!(
+        report.range.sample_count, 31,
+        "large configured tick_ms must never truncate retained samples in a 30s window"
+    );
+}
+
+#[test]
+fn cursor_replay_restores_predecessor_when_tick_ms_is_smaller_than_sample_gap() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let preseed = sim.preseed_history(120);
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 250,
+            history_capacity: NonZeroUsize::MIN.saturating_add(255),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("daemon");
+    let (addr, _handle) = server.serve_tcp("127.0.0.1:0").expect("serve");
+    let writer = SharedWriter::default();
+    let outcome = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            cursor: Some(EventCursor::parse("v1:1765320078000.0:linux-ml").expect("cursor")),
+            max_events: Some(4),
+            timeout: Some(Duration::from_secs(5)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        writer.clone(),
+    )
+    .expect("events");
+    server.shutdown();
+    assert_eq!(outcome.stop, StopReason::MaxEvents);
+    let lines = writer.lines();
+    let second = lines.get(1).expect("event after hello");
+    assert_eq!(
+        field(second, "kind"),
+        "pressure_change",
+        "true predecessor at 1765320077000 must be restored even with tick_ms=250: {lines:?}"
+    );
+    assert_eq!(field(second, "timestamp_ms"), 1_765_320_078_000_u64);
+}
+
+#[test]
+fn initial_host_mismatch_between_session_info_and_backfill_fails_before_hello() {
+    let ml_snaps = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(5);
+    let wrong_snap = SimCollector::with_scenario(11, SimScenario::AgentsMemory)
+        .preseed_history(5)
+        .pop()
+        .expect("wrong snap");
+    let oldest = ml_snaps.first().expect("first").timestamp_ms;
+    let latest = ml_snaps.last().expect("last").timestamp_ms;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut stream, Duration::from_secs(2), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 0,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestHistory {
+                        query: HistoryQuery::SessionInfo,
+                        ..
+                    } => {
+                        let info = DaemonSessionInfo {
+                            host_id: HostId::new("linux-ml")
+                                .unwrap_or_else(|_| HostId::localhost()),
+                            instance_id: 1,
+                            persistent_daemon: true,
+                            tick_ms: 1_000,
+                            history_len: 5,
+                            history_capacity: 64,
+                            oldest_ts_ms: Some(oldest),
+                            latest_ts_ms: Some(latest),
+                            last_evicted_ts_ms: None,
+                        };
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::History(HistoryReply::SessionInfo(info)),
+                        );
+                    }
+                    ClientRequest::RequestLatest { .. } => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                host_id: HostId::new("mbp-m4")
+                                    .unwrap_or_else(|_| HostId::localhost()),
+                                history_len: 5,
+                                history_capacity: 64,
+                                tick_ms: 1_000,
+                            },
+                        );
+                        let _ = write_frame(
+                            &mut stream,
+                            &ServerMessage::Backfill {
+                                frames: vec![StreamFrame::Full(Box::new(wrong_snap.clone()))],
+                                done: true,
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let writer = SharedWriter::default();
+    let err = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            max_events: Some(1),
+            timeout: Some(Duration::from_secs(5)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        writer.clone(),
+    )
+    .expect_err("initial host mismatch must fail before hello");
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
+    assert_eq!(err.code, ErrorCode::HostMismatch);
+    assert_eq!(
+        writer.lines().len(),
+        0,
+        "no hello or event may be written on initial host mismatch"
+    );
+}
+
+struct BlockingWriter {
+    release: Arc<AtomicBool>,
+}
+
+impl Write for BlockingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        while !self.release.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stalled_writer_and_stalled_daemon_socket_honor_timeout() {
+    // 1. A paused/stalled stdout writer must not block past --timeout-ms 15.
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let outcome = run_events(
+        &TelemetryTarget::Demo(SimScenario::MlDataloader),
+        &EventOptions {
+            timeout: Some(Duration::from_millis(15)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        BlockingWriter {
+            release: Arc::clone(&release),
+        },
+    )
+    .expect("timeout on stalled writer");
+    let elapsed = started.elapsed();
+    release.store(true, Ordering::Release);
+    assert_eq!(outcome.stop, StopReason::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "stalled writer exceeded 15ms timeout: {elapsed:?}"
+    );
+
+    // 2. A stalled daemon TCP socket that accepts and sends nothing must abort at --timeout-ms 25.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let silent = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut held = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            if let Ok((s, _)) = listener.accept() {
+                held.push(s);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let started = Instant::now();
+    let err = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            timeout: Some(Duration::from_millis(25)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        SharedWriter::default(),
+    )
+    .expect_err("stalled daemon must time out");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    let _ = silent.join();
+    assert_eq!(err.code, ErrorCode::TransportUnavailable);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "stalled daemon socket exceeded 25ms timeout: {elapsed:?}"
     );
 }
 
@@ -803,7 +1055,7 @@ fn revoked_access_after_initial_read_stops_without_retry_or_failover() {
             ..EventOptions::default()
         },
         &remote_caller(),
-        &mut writer.clone(),
+        writer.clone(),
     )
     .expect_err("revoked live stream must terminate with PermissionDenied");
 
@@ -831,7 +1083,7 @@ fn live_daemon_restart_switching_host_id_fails_closed() {
     let (addr, handle) = first.serve_tcp("127.0.0.1:0").expect("serve");
     let target = tcp_target(addr).expect("target");
     let writer = SharedWriter::default();
-    let mut stream_writer = writer.clone();
+    let stream_writer = writer.clone();
     let opts = EventOptions {
         timeout: Some(Duration::from_secs(15)),
         heartbeat: Duration::from_millis(200),
@@ -842,8 +1094,7 @@ fn live_daemon_restart_switching_host_id_fails_closed() {
         },
         ..EventOptions::default()
     };
-    let runner =
-        thread::spawn(move || run_events(&target, &opts, &remote_caller(), &mut stream_writer));
+    let runner = thread::spawn(move || run_events(&target, &opts, &remote_caller(), stream_writer));
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
@@ -902,7 +1153,7 @@ fn cursor_for_another_host_is_rejected() {
         &TelemetryTarget::Demo(SimScenario::MlDataloader),
         &opts,
         &remote_caller(),
-        &mut SharedWriter::default(),
+        SharedWriter::default(),
     )
     .expect_err("mismatch");
     assert_eq!(err.code, ErrorCode::CursorHostMismatch);
@@ -915,7 +1166,7 @@ fn live_daemon_restart_surfaces_reconnect_gap_and_reader_close_stops_cleanly() {
     let target = tcp_target(addr).expect("tcp target");
     let writer = SharedWriter::default();
     let closed = Arc::clone(&writer.closed);
-    let mut stream_writer = writer.clone();
+    let stream_writer = writer.clone();
     let opts = EventOptions {
         timeout: Some(Duration::from_secs(30)),
         heartbeat: Duration::from_millis(200),
@@ -926,8 +1177,7 @@ fn live_daemon_restart_surfaces_reconnect_gap_and_reader_close_stops_cleanly() {
         },
         ..EventOptions::default()
     };
-    let runner =
-        thread::spawn(move || run_events(&target, &opts, &remote_caller(), &mut stream_writer));
+    let runner = thread::spawn(move || run_events(&target, &opts, &remote_caller(), stream_writer));
 
     let wait_for = |pred: &dyn Fn(&[Value]) -> bool, secs: u64| {
         let deadline = Instant::now() + Duration::from_secs(secs);

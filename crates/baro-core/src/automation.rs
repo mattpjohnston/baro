@@ -449,10 +449,10 @@ pub fn attribute_workload_with_env(
         .filter(|m| m.cwd.as_deref().is_none_or(str::is_empty))
         .count();
     let Some(tag) = group.session_tag.as_deref() else {
-        let source = if unreadable > 0 {
-            AttributionSource::UnreadableEnvironment
-        } else if env_readability == EnvReadability::ConfirmedReadable {
+        let source = if env_readability == EnvReadability::ConfirmedReadable {
             AttributionSource::ProcessTree
+        } else if unreadable > 0 {
+            AttributionSource::UnreadableEnvironment
         } else {
             AttributionSource::EnvironmentUnverified
         };
@@ -807,21 +807,136 @@ fn observed_tags(grouped: &[GroupedSample<'_>]) -> BTreeSet<String> {
         .collect()
 }
 
-fn resolved(
+fn tag_member_pids(sample: &GroupedSample<'_>, tag: &str) -> BTreeSet<u32> {
+    sample
+        .groups
+        .iter()
+        .filter(|g| g.session_tag.as_deref() == Some(tag))
+        .flat_map(|g| g.members.iter().map(|m| m.pid.get()))
+        .collect()
+}
+
+fn parent_map(sample: &SystemSnapshot) -> HashMap<u32, u32> {
+    sample
+        .processes
+        .iter()
+        .map(|p| (p.pid.get(), p.ppid))
+        .collect()
+}
+
+/// True when two adjacent samples' process sets share at least one live PID or direct parent-child
+/// PID link (preventing an unrelated process reusing the same tag from merging into one run).
+fn pids_continuous(
+    prev_pids: &BTreeSet<u32>,
+    prev_parents: &HashMap<u32, u32>,
+    next_pids: &BTreeSet<u32>,
+    next_parents: &HashMap<u32, u32>,
+) -> bool {
+    if prev_pids.iter().any(|pid| next_pids.contains(pid)) {
+        return true;
+    }
+    if next_pids.iter().any(|pid| {
+        next_parents
+            .get(pid)
+            .is_some_and(|pp| prev_pids.contains(pp))
+    }) {
+        return true;
+    }
+    prev_pids.iter().any(|pid| {
+        prev_parents
+            .get(pid)
+            .is_some_and(|pp| next_pids.contains(pp))
+    })
+}
+
+/// Counts distinct PID-continuous runs of `tag` across `grouped`.
+fn count_pid_continuous_runs(grouped: &[GroupedSample<'_>], tag: &str) -> usize {
+    let mut runs = 0_usize;
+    let mut prev: Option<(usize, BTreeSet<u32>, HashMap<u32, u32>)> = None;
+    for (idx, g) in grouped.iter().enumerate() {
+        let pids = tag_member_pids(g, tag);
+        if pids.is_empty() {
+            continue;
+        }
+        let parents = parent_map(g.sample);
+        let continuous = prev.as_ref().is_some_and(|(p_idx, p_pids, p_parents)| {
+            *p_idx + 1 == idx && pids_continuous(p_pids, p_parents, &pids, &parents)
+        });
+        if !continuous {
+            runs += 1;
+        }
+        prev = Some((idx, pids, parents));
+    }
+    runs
+}
+
+/// Walks backward from the newest sample to anchor `--session self` strictly to the single
+/// active, PID-continuous run containing `caller`'s verified lineage at the newest sample.
+fn verified_caller_run(
+    grouped: &[GroupedSample<'_>],
+    tag: &str,
+    caller: &CallerContext,
+) -> Option<(Vec<usize>, usize)> {
+    let last_idx = grouped.len().checked_sub(1)?;
+    let last_g = grouped.get(last_idx)?;
+    let lineage = caller_lineage_pids(caller);
+    let active_in_latest = last_g
+        .groups
+        .iter()
+        .filter(|w| w.session_tag.as_deref() == Some(tag))
+        .any(|w| group_contains_caller_lineage(last_g.sample, w, &lineage));
+    if !active_in_latest {
+        return None;
+    }
+    let mut scope = vec![last_idx];
+    let mut next_pids = tag_member_pids(last_g, tag);
+    let mut next_parents = parent_map(last_g.sample);
+    for idx in (0..last_idx).rev() {
+        let Some(g) = grouped.get(idx) else {
+            break;
+        };
+        let pids = tag_member_pids(g, tag);
+        if pids.is_empty() {
+            break;
+        }
+        let parents = parent_map(g.sample);
+        if !pids_continuous(&pids, &parents, &next_pids, &next_parents) {
+            break;
+        }
+        scope.push(idx);
+        next_pids = pids;
+        next_parents = parents;
+    }
+    scope.reverse();
+    let runs = count_pid_continuous_runs(grouped, tag).max(1);
+    Some((scope, runs))
+}
+
+#[derive(Clone, Copy)]
+struct ScopeBounds<'a> {
+    indices: &'a [usize],
+    runs: usize,
+    latest_run_only: bool,
+}
+
+fn resolved_with_scope(
     grouped: &[GroupedSample<'_>],
     requested: String,
     tag: &str,
     matched_by: MatchRule,
-    latest_run_only: bool,
+    bounds: ScopeBounds<'_>,
     explanation: String,
 ) -> SessionResolution {
-    let (scope, runs) = tag_scope(grouped, tag, latest_run_only);
-    let attribution = scope.last().and_then(|i| grouped.get(*i)).and_then(|g| {
-        g.groups
-            .iter()
-            .find(|w| w.session_tag.as_deref() == Some(tag))
-            .map(|w| attribute_workload(w, &g.sample.processes))
-    });
+    let attribution = bounds
+        .indices
+        .last()
+        .and_then(|i| grouped.get(*i))
+        .and_then(|g| {
+            g.groups
+                .iter()
+                .find(|w| w.session_tag.as_deref() == Some(tag))
+                .map(|w| attribute_workload(w, &g.sample.processes))
+        });
     SessionResolution {
         requested,
         status: ResolutionStatus::Resolved,
@@ -832,10 +947,39 @@ fn resolved(
         source: attribution.as_ref().map(|a| a.source),
         confidence: attribution.as_ref().map(|a| a.confidence),
         matched_by: Some(matched_by),
-        lifetime: lifetime_for(grouped, tag, &scope, runs, latest_run_only),
+        lifetime: lifetime_for(
+            grouped,
+            tag,
+            bounds.indices,
+            bounds.runs,
+            bounds.latest_run_only,
+        ),
         candidates: Vec::new(),
         caller: None,
     }
+}
+
+fn resolved(
+    grouped: &[GroupedSample<'_>],
+    requested: String,
+    tag: &str,
+    matched_by: MatchRule,
+    latest_run_only: bool,
+    explanation: String,
+) -> SessionResolution {
+    let (scope, runs) = tag_scope(grouped, tag, latest_run_only);
+    resolved_with_scope(
+        grouped,
+        requested,
+        tag,
+        matched_by,
+        ScopeBounds {
+            indices: &scope,
+            runs,
+            latest_run_only,
+        },
+        explanation,
+    )
 }
 
 /// Resolves a `--session` filter against grouped samples without ever broadening it.
@@ -947,8 +1091,7 @@ fn resolve_caller(
         out.caller = Some(observation(observed_direct));
         return out;
     };
-    let (scope, _runs) = tag_scope(grouped, tag, true);
-    if scope.is_empty() {
+    if !grouped.iter().any(|g| has_tag(&g.groups, tag)) {
         let mut out = SessionResolution::unresolved(
             requested,
             ResolutionStatus::Unresolved,
@@ -961,18 +1104,11 @@ fn resolve_caller(
         out.caller = Some(observation(observed_direct));
         return out;
     }
-    let active_at_latest = scope.last().copied() == grouped.len().checked_sub(1);
-    let lineage = caller_lineage_pids(caller);
-    let lineage_in_latest_run = scope.iter().filter_map(|i| grouped.get(*i)).any(|g| {
-        g.groups
-            .iter()
-            .filter(|w| w.session_tag.as_deref() == Some(tag))
-            .any(|w| group_contains_caller_lineage(g.sample, w, &lineage))
-    });
-    if !active_at_latest || !lineage_in_latest_run {
+    let Some((scope, runs)) = verified_caller_run(grouped, tag, caller) else {
+        let active_at_latest = grouped.last().is_some_and(|g| has_tag(&g.groups, tag));
         let detail = if active_at_latest {
             format!(
-                "Workloads carrying {tag} exist, but neither caller PID {} nor its parent lineage was observed in that active run. Refusing a tag-only match to avoid claiming another run; pass --session {tag} explicitly.",
+                "Workloads carrying {tag} exist, but neither caller PID {} nor its parent lineage was observed in that active run at the newest sample. Refusing a tag-only match to avoid claiming another run; pass --session {tag} explicitly.",
                 caller.pid
             )
         } else {
@@ -988,15 +1124,19 @@ fn resolve_caller(
         );
         out.caller = Some(observation(observed_direct));
         return out;
-    }
-    let mut out = resolved(
+    };
+    let mut out = resolved_with_scope(
         grouped,
         requested,
         tag,
         MatchRule::CallerEnvironment,
-        true,
+        ScopeBounds {
+            indices: &scope,
+            runs,
+            latest_run_only: true,
+        },
         format!(
-            "Resolved from the caller's verified process lineage and environment ({}); matching is limited to this active run of {tag} on this host.",
+            "Resolved from the caller's verified process lineage and environment ({}); matching is limited to this active PID-continuous run of {tag} on this host.",
             AttributionSource::from_tag(tag).label()
         ),
     );
@@ -1400,11 +1540,7 @@ pub fn run_query_with_retention(
         report.session = session;
         return Ok(report);
     }
-    let scope = session.as_ref().and_then(|r| {
-        let tag = r.session_tag.clone()?;
-        let latest_only = r.lifetime.as_ref().is_some_and(|l| l.scoped_to_latest_run);
-        Some((tag.clone(), tag_scope(&grouped, &tag, latest_only).0))
-    });
+    let scope = resolved_query_scope(&grouped, session.as_ref());
     report.samples = grouped
         .iter()
         .enumerate()
@@ -1420,6 +1556,31 @@ pub fn run_query_with_retention(
     report.workloads = aggregate_workloads(&grouped, scope.as_ref());
     report.session = session;
     Ok(report)
+}
+
+fn resolved_query_scope(
+    grouped: &[GroupedSample<'_>],
+    session: Option<&SessionResolution>,
+) -> Option<(String, Vec<usize>)> {
+    let r = session?;
+    let tag = r.session_tag.clone()?;
+    let indices = if r.matched_by == Some(MatchRule::CallerEnvironment)
+        && let Some(life) = &r.lifetime
+    {
+        grouped
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                (life.first_seen_ms..=life.last_seen_ms).contains(&g.sample.timestamp_ms)
+                    && has_tag(&g.groups, &tag)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        let latest_only = r.lifetime.as_ref().is_some_and(|l| l.scoped_to_latest_run);
+        tag_scope(grouped, &tag, latest_only).0
+    };
+    Some((tag, indices))
 }
 
 fn aggregate_workloads(
@@ -1750,13 +1911,16 @@ pub enum SessionScope {
     All,
     /// Include workloads carrying `tag`.
     Tag(String),
-    /// Include only one verified active run (used for `--session self`). Once the run ends or a
-    /// disjoint process tree reuses the tag, the scope closes so another run never leaks in.
+    /// Include only one verified active run (used for `--session self`). Once the run ends or
+    /// PID-lineage continuity breaks across consecutive samples, the scope closes permanently so
+    /// another run reusing the same tag never leaks in.
     ActiveRun {
         tag: String,
         first_seen_ms: u64,
-        lineage_pids: BTreeSet<u32>,
+        last_verified_ms: u64,
         active_pids: BTreeSet<u32>,
+        active_ppids: HashMap<u32, u32>,
+        seeded: bool,
         ended: bool,
     },
 }
@@ -1764,7 +1928,10 @@ pub enum SessionScope {
 impl SessionScope {
     /// Derives the stream scope from a resolved [`SessionResolution`].
     #[must_use]
-    pub fn from_resolution(resolution: Option<&SessionResolution>, caller: &CallerContext) -> Self {
+    pub fn from_resolution(
+        resolution: Option<&SessionResolution>,
+        _caller: &CallerContext,
+    ) -> Self {
         let Some(res) = resolution else {
             return Self::All;
         };
@@ -1777,8 +1944,10 @@ impl SessionScope {
             return Self::ActiveRun {
                 tag,
                 first_seen_ms: life.first_seen_ms,
-                lineage_pids: caller_lineage_pids(caller),
+                last_verified_ms: life.last_seen_ms,
                 active_pids: life.pids.iter().copied().collect(),
+                active_ppids: HashMap::new(),
+                seeded: false,
                 ended: false,
             };
         }
@@ -1799,8 +1968,10 @@ impl SessionScope {
             Self::ActiveRun {
                 tag,
                 first_seen_ms,
-                lineage_pids,
+                last_verified_ms,
                 active_pids,
+                active_ppids,
+                seeded,
                 ended,
             } => {
                 if sample.timestamp_ms < *first_seen_ms || *ended {
@@ -1818,23 +1989,23 @@ impl SessionScope {
                     .iter()
                     .flat_map(|g| g.members.iter().map(|m| m.pid.get()))
                     .collect();
-                let by_pid: HashMap<u32, u32> = sample
-                    .processes
-                    .iter()
-                    .map(|p| (p.pid.get(), p.ppid))
-                    .collect();
-                let continuous = current_pids.iter().any(|pid| {
-                    active_pids.contains(pid)
-                        || lineage_pids.contains(pid)
-                        || by_pid
-                            .get(pid)
-                            .is_some_and(|pp| active_pids.contains(pp) || lineage_pids.contains(pp))
-                });
+                let current_parents = parent_map(sample);
+                // Inside the already-verified interval [first_seen_ms..=last_verified_ms], the
+                // first observed sample seeds exact per-tick active PIDs; every subsequent step
+                // enforces strict step-to-step PID/ppid continuity.
+                let continuous = if !*seeded && sample.timestamp_ms <= *last_verified_ms {
+                    *seeded = true;
+                    current_pids.iter().any(|pid| active_pids.contains(pid))
+                } else {
+                    *seeded = true;
+                    pids_continuous(active_pids, active_ppids, &current_pids, &current_parents)
+                };
                 if !continuous {
                     *ended = true;
                     return Vec::new();
                 }
                 *active_pids = current_pids;
+                *active_ppids = current_parents;
                 matching
             }
         }

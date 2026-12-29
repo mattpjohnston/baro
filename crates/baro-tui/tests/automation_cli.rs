@@ -251,6 +251,78 @@ fn invalid_arguments_malformed_hosts_and_policy_refusals_emit_error_documents() 
 }
 
 #[test]
+fn missing_option_values_credential_hosts_and_pair_policy_errors() -> TestResult {
+    let cli = Cli::new("errors-r2")?;
+
+    // Missing option values before --json must NOT consume --json.
+    for args in [
+        &["query", "--demo", "--window", "--json"][..],
+        &["query", "--host", "--json"][..],
+    ] {
+        let (doc, _) = cli.failing_json(args, 2)?;
+        assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"), "{args:?}");
+        assert_eq!(s(&doc, "/command"), Some("query"), "{args:?}");
+        assert_eq!(s(&doc, "/code"), Some("invalid_arguments"), "{args:?}");
+        assert_eq!(doc.pointer("/exit_code").and_then(Value::as_u64), Some(2));
+    }
+
+    // Malformed, flag-like, or credential-bearing hosts must never echo untrusted values.
+    for (args, expected_code) in [
+        (
+            &["query", "--host", "--ssh:user:dummy@host", "--json"][..],
+            "invalid_arguments",
+        ),
+        (
+            &["query", "--host", "token=dummy", "--json"][..],
+            "unknown_host",
+        ),
+    ] {
+        let (doc, stderr) = cli.failing_json(args, 2)?;
+        assert_eq!(s(&doc, "/code"), Some(expected_code), "{args:?}");
+        let json_text = doc.to_string();
+        assert!(
+            !json_text.contains("dummy")
+                && !json_text.contains("ssh:user")
+                && !json_text.contains("token="),
+            "leaked host value in JSON for {args:?}: {json_text}"
+        );
+        assert!(
+            !stderr.contains("dummy") && !stderr.contains("ssh:user") && !stderr.contains("token="),
+            "leaked host value in stderr for {args:?}: {stderr}"
+        );
+    }
+
+    // Invalid/non-regular device policy file (/dev/null) with pair:// must fail closed as
+    // permission_denied (exit 4), never transport_unavailable (exit 1).
+    #[cfg(unix)]
+    {
+        let pair_uri = "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for args in [
+            &["query", "--host", pair_uri, "--json"][..],
+            &["events", "--host", pair_uri][..],
+        ] {
+            // REASON(2026-12-28): Exercise the built CLI with an isolated invalid policy path.
+            #[expect(clippy::disallowed_types)]
+            let out = Command::new(env!("CARGO_BIN_EXE_baro"))
+                .env("XDG_RUNTIME_DIR", &cli.0)
+                .env("XDG_CONFIG_HOME", &cli.0)
+                .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+                .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+                .env("BARO_DEVICE_POLICY_PATH", "/dev/null")
+                .env("NO_COLOR", "1")
+                .args(args)
+                .output()?;
+            assert_eq!(out.status.code(), Some(4), "{args:?}: {out:?}");
+            let doc: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(s(&doc, "/schema"), Some("baro.error.v1"));
+            assert_eq!(s(&doc, "/code"), Some("permission_denied"));
+            assert_eq!(doc.pointer("/exit_code").and_then(Value::as_u64), Some(4));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn events_stream_ndjson_with_cursor_replay_transitions_and_prompt_timeout() -> TestResult {
     let cli = Cli::new("events")?;
     let lines = cli.ndjson(&["events", "--demo", "--max-events", "3"], 0)?;

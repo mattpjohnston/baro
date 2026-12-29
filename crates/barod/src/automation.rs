@@ -6,6 +6,7 @@
 //! policy or revocation denials terminate immediately without retrying or failing over.
 
 use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
@@ -20,8 +21,8 @@ use baro_core::automation::{
 use baro_core::collector::{CollectError, Collector};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus};
 use baro_core::protocol::{
-    ClientRequest, HistoryQuery, HistoryQueryRejection, HistoryReply, PROTOCOL_VERSION,
-    ServerMessage, read_frame_until, write_frame,
+    ClientRequest, DeltaDecoder, HistoryQuery, HistoryQueryRejection, HistoryReply,
+    PROTOCOL_VERSION, ServerMessage, read_frame_until, write_frame,
 };
 use baro_core::sim::{SIM_CADENCE_MS, SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
@@ -31,6 +32,7 @@ use crate::client::{
     connect_ordered, fetch_backfill_window, fetch_history_summary, fetch_latest_snapshot,
     resolve_target_endpoints,
 };
+use crate::pairing::PairHelperClient;
 
 /// Seed and preseed length shared with `baro --demo` so every interface shows the same samples.
 pub const DEMO_SEED: u64 = 7;
@@ -42,6 +44,8 @@ const CONSUMER_WAIT_SLICE: Duration = Duration::from_millis(25);
 const REPLAY_BACKPRESSURE_GRACE: Duration = Duration::from_millis(5);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
 const SESSION_INFO_NONCE: u64 = 0x4134_3453;
+const WINDOW_NONCE: u64 = 0x4134_3457;
+const LATEST_NONCE: u64 = 0x4134_344C;
 
 const URI_SCHEME_PREFIXES: &[&str] =
     &["unix:", "tcp:", "ssh:", "pair:", "http:", "https:", "file:"];
@@ -51,7 +55,7 @@ const URI_SCHEME_PREFIXES: &[&str] =
 #[must_use]
 pub fn is_uri_or_credential_like(value: &str) -> bool {
     if value.contains("://")
-        || value.contains(['/', '\\', '@', ':', '?', '#'])
+        || value.contains(['/', '\\', '@', ':', '?', '#', '='])
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return true;
@@ -116,7 +120,7 @@ pub enum TelemetryTarget {
 
 impl TelemetryTarget {
     /// Resolves `--host` (or the local daemon when absent), refusing inactive saved hosts before
-    /// any connection is attempted and redacting URI-like or credential-bearing inputs on error.
+    /// any connection is attempted and never echoing raw untrusted host strings on error.
     ///
     /// # Errors
     /// Returns [`ErrorCode::HostInactive`] or [`ErrorCode::UnknownHost`].
@@ -134,11 +138,9 @@ impl TelemetryTarget {
         };
         let (label, endpoints) = resolve_target_endpoints(raw, registry).map_err(|_| {
             let message = if is_uri_or_credential_like(raw) {
-                String::from(
-                    "Invalid endpoint URI for --host. Use unix://, tcp://, ssh:// or pair://.",
-                )
+                "Invalid endpoint URI for --host. Use unix://, tcp://, ssh:// or pair://."
             } else {
-                format!("Unknown host {raw}. Add it with `baro hosts add` or pass an endpoint URI.")
+                "Unknown host for --host. Add it with `baro hosts add` or pass a unix://, tcp://, ssh:// or pair:// URI."
             };
             AutomationError::new(ErrorCode::UnknownHost, message)
         })?;
@@ -202,7 +204,8 @@ fn demo_collector(scenario: SimScenario) -> (SimCollector, Vec<SystemSnapshot>) 
 }
 
 /// Recognizes every policy, grant, revocation, or permission denial phrasing from `barod`,
-/// `baro-net-pair` (`PairHelperError`), and OS sockets so automation exits `4` and never retries.
+/// `baro-net-pair` (`PairHelperError`, `evaluate_policy_file`), and OS sockets so automation
+/// exits `4` and never retries.
 #[must_use]
 pub fn is_permission_or_policy_error(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
@@ -212,6 +215,13 @@ pub fn is_permission_or_policy_error(message: &str) -> bool {
         || lowered.contains("policy_disabled")
         || lowered.contains("pairing disabled by device policy")
         || lowered.contains("disabled by device policy")
+        || lowered.contains("remote pairing disabled")
+        || lowered.contains("device-policy.jsonc")
+        || lowered.contains("unable to inspect policy file")
+        || lowered.contains("path is not a regular file")
+        || lowered.contains("opened descriptor is not a regular file")
+        || lowered.contains("refusing to open symlink")
+        || lowered.contains("insecure file permissions")
         || lowered.contains("remote_pairing_enabled")
         || lowered.contains("peer_revoked")
         || lowered.contains("grant_revoked")
@@ -248,6 +258,30 @@ fn transport_error(target: &TelemetryTarget, err: &CollectError) -> AutomationEr
     )
 }
 
+/// Enforces `device-policy.jsonc` fail-closed before dialing any `pair://` endpoint so
+/// disabled/invalid/non-regular policy files always classify as `PermissionDenied` (exit `4`).
+fn check_pair_policy(target: &TelemetryTarget, ep: &Endpoint) -> Result<(), AutomationError> {
+    let Endpoint::Pair { relay_url, .. } = ep else {
+        return Ok(());
+    };
+    let client = PairHelperClient::from_env();
+    let eval = client.evaluate_policy();
+    if !eval.effective.remote_pairing_enabled {
+        return Err(permission_denied_error(target));
+    }
+    if let Some(relay) = relay_url.as_deref()
+        && !eval.effective.allows_relay_url(relay)
+    {
+        return Err(permission_denied_error(target));
+    }
+    if let Some(configured) = client.config().relay_url.as_deref()
+        && !eval.effective.allows_relay_url(configured)
+    {
+        return Err(permission_denied_error(target));
+    }
+    Ok(())
+}
+
 /// Lightweight daemon metadata returned by `HistoryQuery::SessionInfo` (or `Summary` fallback)
 /// paired with the single endpoint that answered.
 #[derive(Debug, Clone)]
@@ -256,8 +290,17 @@ struct DaemonBounds {
     host_id: String,
     tick_ms: u64,
     history_len: usize,
+    history_capacity: usize,
     oldest_ts_ms: Option<u64>,
     latest_ts_ms: Option<u64>,
+}
+
+impl DaemonBounds {
+    /// Safe upper frame cap derived from ring retention rather than configured `tick_ms`, so
+    /// high `tick_ms` settings never silently truncate retained samples in a bounded window.
+    fn retention_cap(&self) -> usize {
+        self.history_capacity.max(self.history_len).max(1)
+    }
 }
 
 fn set_stream_timeouts(stream: &BarodStream, timeout: Duration) {
@@ -286,52 +329,97 @@ fn is_legacy_unsupported(message: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("unsupported local request")
 }
 
-/// Fetches lightweight `SessionInfo` from one endpoint without transferring full snapshots.
-fn query_single_session_info(
-    ep: &Endpoint,
-    deadline: Instant,
-) -> Result<DaemonBounds, CollectError> {
-    let (mut stream, _) = connect_ordered(std::slice::from_ref(ep))?;
+/// Connects to one endpoint respecting `deadline` for TCP connect and socket I/O timeouts.
+fn connect_ep_with_deadline(ep: &Endpoint, deadline: Instant) -> Result<BarodStream, CollectError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(CollectError::Io(String::from("timed out")));
+    }
+    let stream = match ep {
+        Endpoint::Tcp { host, port } => {
+            let addrs: Vec<_> = (host.as_str(), *port)
+                .to_socket_addrs()
+                .map_err(|err| CollectError::Io(err.to_string()))?
+                .collect();
+            let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addr");
+            let mut connected = None;
+            for addr in addrs {
+                let slice = deadline.saturating_duration_since(Instant::now());
+                if slice.is_zero() {
+                    return Err(CollectError::Io(String::from("timed out")));
+                }
+                match TcpStream::connect_timeout(&addr, slice) {
+                    Ok(sock) => {
+                        connected = Some(BarodStream::Tcp(sock));
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            connected.ok_or_else(|| CollectError::Io(last_err.to_string()))?
+        }
+        _ => connect_ordered(std::slice::from_ref(ep))?.0,
+    };
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
         return Err(CollectError::Io(String::from("timed out")));
     }
     set_stream_timeouts(&stream, rem);
-    let ping = ClientRequest::Ping {
-        nonce: SESSION_INFO_NONCE,
-    };
-    let req = ClientRequest::RequestHistory {
-        protocol_version: PROTOCOL_VERSION,
-        query: HistoryQuery::SessionInfo,
-    };
-    write_frame(&mut stream, &ping).map_err(|err| CollectError::Io(err.to_string()))?;
-    write_frame(&mut stream, &req).map_err(|err| CollectError::Io(err.to_string()))?;
+    Ok(stream)
+}
 
-    match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
-        Ok(Some(ServerMessage::Pong { nonce, .. })) if nonce == SESSION_INFO_NONCE => {}
+fn send_ping_and_request(
+    stream: &mut BarodStream,
+    nonce: u64,
+    req: &ClientRequest,
+    deadline: Instant,
+) -> Result<Option<ServerMessage>, CollectError> {
+    let ping = ClientRequest::Ping { nonce };
+    write_frame(stream, &ping).map_err(|err| CollectError::Io(err.to_string()))?;
+    write_frame(stream, req).map_err(|err| CollectError::Io(err.to_string()))?;
+    match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
+        Ok(Some(ServerMessage::Pong { nonce: got, .. })) if got == nonce => {}
         Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
         Ok(Some(_)) => return Err(CollectError::Parse(String::from("unexpected ping reply"))),
         Ok(None) => return Err(CollectError::Io(String::from("peer closed during ping"))),
         Err(err) => return Err(CollectError::Io(err.to_string())),
     }
+    read_frame_until::<_, ServerMessage>(stream, deadline, None)
+        .map_err(|err| CollectError::Io(err.to_string()))
+}
 
-    match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
-        Ok(Some(ServerMessage::History(HistoryReply::SessionInfo(info)))) => Ok(DaemonBounds {
+/// Fetches lightweight `SessionInfo` from one endpoint without transferring full snapshots.
+fn query_single_session_info(
+    ep: &Endpoint,
+    deadline: Instant,
+) -> Result<DaemonBounds, CollectError> {
+    let mut stream = connect_ep_with_deadline(ep, deadline)?;
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::SessionInfo,
+    };
+    match send_ping_and_request(&mut stream, SESSION_INFO_NONCE, &req, deadline)? {
+        Some(ServerMessage::History(HistoryReply::SessionInfo(info))) => Ok(DaemonBounds {
             endpoint: ep.clone(),
             host_id: info.host_id.as_str().to_owned(),
             tick_ms: info.tick_ms.max(1),
             history_len: info.history_len,
+            history_capacity: info.history_capacity.max(info.history_len).max(1),
             oldest_ts_ms: info.oldest_ts_ms,
             latest_ts_ms: info.latest_ts_ms,
         }),
-        Ok(Some(ServerMessage::Error { message })) if !is_legacy_unsupported(&message) => {
+        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
             Err(CollectError::Io(message))
         }
-        Ok(Some(ServerMessage::Error { .. }) | None) => query_legacy_summary_bounds(ep),
-        Ok(Some(_)) => Err(CollectError::Parse(String::from(
+        Some(ServerMessage::Error { .. }) | None => {
+            if deadline_expired(Some(deadline)) {
+                return Err(CollectError::Io(String::from("timed out")));
+            }
+            query_legacy_summary_bounds(ep)
+        }
+        Some(_) => Err(CollectError::Parse(String::from(
             "expected session info reply",
         ))),
-        Err(err) => Err(CollectError::Io(err.to_string())),
     }
 }
 
@@ -342,6 +430,7 @@ fn query_legacy_summary_bounds(ep: &Endpoint) -> Result<DaemonBounds, CollectErr
             host_id: summary.host_id.as_str().to_owned(),
             tick_ms: SIM_CADENCE_MS,
             history_len: summary.sample_count,
+            history_capacity: summary.sample_count.max(1),
             oldest_ts_ms: (summary.sample_count > 0).then_some(summary.first_ms),
             latest_ts_ms: (summary.sample_count > 0).then_some(summary.last_ms),
         }),
@@ -350,11 +439,114 @@ fn query_legacy_summary_bounds(ep: &Endpoint) -> Result<DaemonBounds, CollectErr
             host_id: String::new(),
             tick_ms: SIM_CADENCE_MS,
             history_len: 0,
+            history_capacity: 1,
             oldest_ts_ms: None,
             latest_ts_ms: None,
         }),
         Err(HistoryFetchError::Transport(err)) => Err(err),
         Err(other) => Err(CollectError::Parse(other.to_string())),
+    }
+}
+
+fn read_decoded_backfill_until(
+    stream: &mut BarodStream,
+    deadline: Instant,
+) -> Result<Vec<SystemSnapshot>, CollectError> {
+    let mut decoder = DeltaDecoder::new();
+    let mut frames = Vec::new();
+    loop {
+        match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
+            Ok(Some(ServerMessage::Backfill {
+                frames: batch,
+                done,
+            })) => {
+                for frame in batch {
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    frames.push(snap);
+                }
+                if done {
+                    return Ok(frames);
+                }
+            }
+            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
+            Ok(None) => return Ok(frames),
+            Ok(Some(_)) => {}
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        }
+    }
+}
+
+/// Fetches a bounded history window respecting `deadline`, falling back to `fetch_backfill_window`
+/// only for legacy daemons when time remains.
+fn fetch_window_with_deadline(
+    ep: &Endpoint,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+    deadline: Instant,
+) -> Result<Vec<SystemSnapshot>, CollectError> {
+    let mut stream = connect_ep_with_deadline(ep, deadline)?;
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query: HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    };
+    match send_ping_and_request(&mut stream, WINDOW_NONCE, &req, deadline)? {
+        Some(ServerMessage::Hello {
+            protocol_version, ..
+        }) if protocol_version == PROTOCOL_VERSION => {
+            read_decoded_backfill_until(&mut stream, deadline)
+        }
+        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
+            Err(CollectError::Io(message))
+        }
+        Some(ServerMessage::Error { .. }) | None => {
+            if deadline_expired(Some(deadline)) {
+                return Err(CollectError::Io(String::from("timed out")));
+            }
+            fetch_backfill_window(std::slice::from_ref(ep), from_ms, to_ms, max_frames)
+                .map(|batch| batch.frames)
+        }
+        Some(ServerMessage::History(HistoryReply::Rejected(rej))) => Err(CollectError::Parse(
+            format!("history window rejected: {rej:?}"),
+        )),
+        Some(_) => Err(CollectError::Parse(String::from("expected server hello"))),
+    }
+}
+
+/// Fetches the single latest snapshot respecting `deadline`.
+fn fetch_latest_with_deadline(
+    ep: &Endpoint,
+    deadline: Instant,
+) -> Result<SystemSnapshot, CollectError> {
+    let mut stream = connect_ep_with_deadline(ep, deadline)?;
+    let req = ClientRequest::RequestLatest {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    match send_ping_and_request(&mut stream, LATEST_NONCE, &req, deadline)? {
+        Some(ServerMessage::Hello {
+            protocol_version, ..
+        }) if protocol_version == PROTOCOL_VERSION => {
+            read_decoded_backfill_until(&mut stream, deadline)?
+                .into_iter()
+                .last()
+                .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots")))
+        }
+        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
+            Err(CollectError::Io(message))
+        }
+        Some(ServerMessage::Error { .. }) | None => {
+            if deadline_expired(Some(deadline)) {
+                return Err(CollectError::Io(String::from("timed out")));
+            }
+            fetch_latest_snapshot(std::slice::from_ref(ep))
+        }
+        Some(_) => Err(CollectError::Parse(String::from("expected server hello"))),
     }
 }
 
@@ -367,23 +559,21 @@ fn select_endpoint_bounds(
 ) -> Result<DaemonBounds, AutomationError> {
     let mut last_err = CollectError::Io(String::from("no endpoints configured"));
     for ep in endpoints {
+        check_pair_policy(target, ep)?;
         match query_single_session_info(ep, deadline) {
             Ok(bounds) => return Ok(bounds),
             Err(err) if is_permission_or_policy_error(&err.to_string()) => {
                 return Err(permission_denied_error(target));
             }
-            Err(err) => last_err = err,
+            Err(err) => {
+                last_err = err;
+                if deadline_expired(Some(deadline)) {
+                    break;
+                }
+            }
         }
     }
     Err(transport_error(target, &last_err))
-}
-
-fn bounded_frame_cap(from_ms: u64, to_ms: u64, tick_ms: u64, history_len: usize) -> usize {
-    let span_ms = to_ms.saturating_sub(from_ms);
-    let est = usize::try_from(span_ms / tick_ms.max(1))
-        .unwrap_or(usize::MAX)
-        .saturating_add(4);
-    est.min(history_len.max(1)).max(1)
 }
 
 /// Loads retained samples from `target`, validated for one host and increasing time.
@@ -394,21 +584,22 @@ pub fn load_samples(target: &TelemetryTarget) -> Result<Vec<SystemSnapshot>, Aut
     let samples = match target {
         TelemetryTarget::Demo(scenario) => demo_collector(*scenario).1,
         TelemetryTarget::Daemon { endpoints, .. } => {
-            let bounds = select_endpoint_bounds(target, endpoints, Instant::now() + RPC_DEADLINE)?;
+            let deadline = Instant::now() + RPC_DEADLINE;
+            let bounds = select_endpoint_bounds(target, endpoints, deadline)?;
             let (Some(oldest), Some(latest)) = (bounds.oldest_ts_ms, bounds.latest_ts_ms) else {
                 return Err(AutomationError::new(
                     ErrorCode::NoRetainedHistory,
                     "No samples retained by the selected daemon yet. Wait for a tick and retry.",
                 ));
             };
-            fetch_backfill_window(
-                &[bounds.endpoint],
+            fetch_window_with_deadline(
+                &bounds.endpoint,
                 Some(oldest),
                 Some(latest),
-                Some(bounds.history_len.max(1)),
+                Some(bounds.retention_cap()),
+                deadline,
             )
             .map_err(|err| transport_error(target, &err))?
-            .frames
         }
     };
     validate_samples(&samples)?;
@@ -416,7 +607,7 @@ pub fn load_samples(target: &TelemetryTarget) -> Result<Vec<SystemSnapshot>, Aut
 }
 
 /// Runs `baro query` against `target`, bounding daemon backfill RPCs from lightweight
-/// `SessionInfo` metadata rather than transferring the entire retained ring.
+/// `SessionInfo` metadata without ever truncating valid samples due to configured `tick_ms`.
 ///
 /// # Errors
 /// Returns a transport, permission or history error; unresolved sessions and empty ranges are
@@ -434,7 +625,8 @@ pub fn execute_query(
         TelemetryTarget::Daemon {
             endpoints, source, ..
         } => {
-            let bounds = select_endpoint_bounds(target, endpoints, Instant::now() + RPC_DEADLINE)?;
+            let deadline = Instant::now() + RPC_DEADLINE;
+            let bounds = select_endpoint_bounds(target, endpoints, deadline)?;
             let (Some(oldest_ms), Some(latest_ms)) = (bounds.oldest_ts_ms, bounds.latest_ts_ms)
             else {
                 return Err(AutomationError::new(
@@ -442,39 +634,31 @@ pub fn execute_query(
                     "No samples retained by the selected daemon yet. Wait for a tick and retry.",
                 ));
             };
+            let cap = bounds.retention_cap();
             let fetch_bounds = match request.time {
                 TimeSelection::Between { from_ms, to_ms } => {
                     if to_ms < oldest_ms || from_ms > latest_ms {
                         None
                     } else {
-                        let cap = bounded_frame_cap(
-                            from_ms.max(oldest_ms),
-                            to_ms.min(latest_ms),
-                            bounds.tick_ms,
-                            bounds.history_len,
-                        );
                         Some((from_ms, to_ms, cap))
                     }
                 }
                 TimeSelection::Window { secs } => {
                     let from_ms = latest_ms.saturating_sub(secs.saturating_mul(1_000));
-                    let cap = bounded_frame_cap(
-                        from_ms.max(oldest_ms),
-                        latest_ms,
-                        bounds.tick_ms,
-                        bounds.history_len,
-                    );
                     Some((from_ms, latest_ms, cap))
                 }
-                TimeSelection::Retained => Some((oldest_ms, latest_ms, bounds.history_len.max(1))),
+                TimeSelection::Retained => Some((oldest_ms, latest_ms, cap)),
             };
             let frames = match fetch_bounds {
                 None => Vec::new(),
-                Some((from_ms, to_ms, cap)) => {
-                    fetch_backfill_window(&[bounds.endpoint], Some(from_ms), Some(to_ms), Some(cap))
-                        .map_err(|err| transport_error(target, &err))?
-                        .frames
-                }
+                Some((from_ms, to_ms, max_frames)) => fetch_window_with_deadline(
+                    &bounds.endpoint,
+                    Some(from_ms),
+                    Some(to_ms),
+                    Some(max_frames),
+                    deadline,
+                )
+                .map_err(|err| transport_error(target, &err))?,
             };
             run_query_with_retention(
                 &bounds.host_id,
@@ -546,6 +730,209 @@ fn remaining_until(deadline: Option<Instant>) -> Option<Duration> {
 fn deadline_expired(deadline: Option<Instant>) -> bool {
     remaining_until(deadline).is_some_and(|r| r.is_zero())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Bounded deadline-aware NDJSON writer thread (prevents paused stdout pipes from hanging past timeout)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum WriteOutcome {
+    Written,
+    Closed,
+    TimedOut,
+}
+
+#[derive(Debug)]
+struct WriterState {
+    pending: Option<Vec<u8>>,
+    in_flight: bool,
+    eof: bool,
+    closed: bool,
+    io_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct WriterShared {
+    state: Mutex<WriterState>,
+    has_work: Condvar,
+    drained: Condvar,
+}
+
+struct BoundedWriter {
+    shared: Arc<WriterShared>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BoundedWriter {
+    fn spawn<W: Write + Send + 'static>(mut out: W) -> Result<Self, AutomationError> {
+        let shared = Arc::new(WriterShared {
+            state: Mutex::new(WriterState {
+                pending: None,
+                in_flight: false,
+                eof: false,
+                closed: false,
+                io_error: None,
+            }),
+            has_work: Condvar::new(),
+            drained: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name(String::from("baro-events-writer"))
+            .spawn(move || writer_loop(&worker_shared, &mut out))
+            .map_err(|err| {
+                AutomationError::new(ErrorCode::Io, format!("Cannot start event writer: {err}"))
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(
+        &self,
+        event: &EventEnvelope,
+        deadline: Option<Instant>,
+    ) -> Result<WriteOutcome, AutomationError> {
+        let mut buf = serde_json::to_vec(event).map_err(|err| {
+            AutomationError::new(ErrorCode::Io, format!("Cannot encode event: {err}"))
+        })?;
+        buf.push(b'\n');
+
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = st.io_error.take() {
+            return Err(AutomationError::new(
+                ErrorCode::Io,
+                format!("Cannot write events: {err}"),
+            ));
+        }
+        if st.closed {
+            return Ok(WriteOutcome::Closed);
+        }
+        if deadline_expired(deadline) {
+            return Ok(WriteOutcome::TimedOut);
+        }
+        st.pending = Some(buf);
+        drop(st);
+        self.shared.has_work.notify_one();
+
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while (st.pending.is_some() || st.in_flight) && !st.closed && st.io_error.is_none() {
+            if let Some(d) = deadline {
+                let rem = d.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(WriteOutcome::TimedOut);
+                }
+                st = self
+                    .shared
+                    .drained
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            } else {
+                st = self
+                    .shared
+                    .drained
+                    .wait(st)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        if let Some(err) = st.io_error.take() {
+            Err(AutomationError::new(
+                ErrorCode::Io,
+                format!("Cannot write events: {err}"),
+            ))
+        } else if st.closed {
+            Ok(WriteOutcome::Closed)
+        } else {
+            Ok(WriteOutcome::Written)
+        }
+    }
+
+    /// Signals EOF and joins the writer thread unless it is blocked mid-write past `deadline`,
+    /// in which case it is detached so timeout cancellation returns promptly.
+    fn finish(mut self, deadline: Option<Instant>) {
+        let should_join = {
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.eof = true;
+            if deadline_expired(deadline) && st.in_flight {
+                st.pending = None;
+                false
+            } else {
+                true
+            }
+        };
+        self.shared.has_work.notify_one();
+        if should_join && let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn writer_loop(shared: &WriterShared, out: &mut impl Write) {
+    loop {
+        let line = {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while st.pending.is_none() && !st.eof {
+                st = shared
+                    .has_work
+                    .wait(st)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if let Some(bytes) = st.pending.take() {
+                st.in_flight = true;
+                bytes
+            } else {
+                break;
+            }
+        };
+        let res = out.write_all(&line).and_then(|()| out.flush());
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.in_flight = false;
+        match res {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::WriteZero
+                ) =>
+            {
+                st.closed = true;
+                st.pending = None;
+                drop(st);
+                shared.drained.notify_all();
+                break;
+            }
+            Err(err) => {
+                st.io_error = Some(err.to_string());
+                st.pending = None;
+                drop(st);
+                shared.drained.notify_all();
+                break;
+            }
+        }
+        drop(st);
+        shared.drained.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Producer / consumer shared queue
+// ---------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct QueueState {
@@ -675,37 +1062,33 @@ impl Shared {
     }
 }
 
-/// Writes one NDJSON line, treating a closed reader as graceful cancellation.
-fn write_line(out: &mut impl Write, event: &EventEnvelope) -> Result<bool, AutomationError> {
-    let result = serde_json::to_writer(&mut *out, event)
-        .map_err(io::Error::from)
-        .and_then(|()| writeln!(out))
-        .and_then(|()| out.flush());
-    match result {
-        Ok(()) => Ok(true),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::WriteZero
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(AutomationError::new(
-            ErrorCode::Io,
-            format!("Cannot write events: {err}"),
-        )),
-    }
-}
-
 struct InitialEventsSource {
     host: String,
     samples: Vec<SystemSnapshot>,
     interval_ms: u64,
     demo_sim: Option<SimCollector>,
     pinned_endpoint: Option<Endpoint>,
+}
+
+fn median_interval_ms(samples: &[SystemSnapshot], fallback_ms: u64) -> u64 {
+    if samples.len() < 2 {
+        return fallback_ms.max(1);
+    }
+    let mut deltas: Vec<u64> = samples
+        .iter()
+        .zip(samples.iter().skip(1))
+        .map(|(a, b)| b.timestamp_ms.saturating_sub(a.timestamp_ms))
+        .filter(|d| *d > 0)
+        .collect();
+    if deltas.is_empty() {
+        return fallback_ms.max(1);
+    }
+    deltas.sort_unstable();
+    deltas
+        .get(deltas.len() / 2)
+        .copied()
+        .unwrap_or(fallback_ms)
+        .max(1)
 }
 
 fn load_initial_events_source(
@@ -747,13 +1130,33 @@ fn load_initial_events_source(
             if let Some(cursor) = &opts.cursor {
                 cursor.ensure_host(&bounds.host_id)?;
             }
-            let samples =
-                fetch_initial_event_samples(target, &bounds, (oldest_ms, latest_ms), opts)?;
+            let samples = fetch_initial_event_samples(
+                target,
+                &bounds,
+                (oldest_ms, latest_ms),
+                opts,
+                rpc_end,
+            )?;
             validate_samples(&samples)?;
+            // Validate every initial sample against the established SessionInfo host identity
+            // BEFORE resolving sessions or emitting `hello` (even when `--max-events 1`).
+            if let Some(first) = samples.first()
+                && first.host.id.as_str() != bounds.host_id
+            {
+                return Err(AutomationError::new(
+                    ErrorCode::HostMismatch,
+                    format!(
+                        "Stream opened for host {}, but initial backfill returned host {}. Refusing to mix machines.",
+                        bounds.host_id,
+                        first.host.id.as_str()
+                    ),
+                ));
+            }
+            let interval_ms = median_interval_ms(&samples, bounds.tick_ms);
             Ok(InitialEventsSource {
                 host: bounds.host_id,
                 samples,
-                interval_ms: bounds.tick_ms,
+                interval_ms,
                 demo_sim: None,
                 pinned_endpoint: Some(bounds.endpoint),
             })
@@ -766,31 +1169,58 @@ fn fetch_initial_event_samples(
     bounds: &DaemonBounds,
     retained: (u64, u64),
     opts: &EventOptions,
+    deadline: Instant,
 ) -> Result<Vec<SystemSnapshot>, AutomationError> {
-    let ep = std::slice::from_ref(&bounds.endpoint);
+    let ep = &bounds.endpoint;
     if opts.session.is_none() && opts.cursor.is_none() {
-        let latest = fetch_latest_snapshot(ep).map_err(|err| transport_error(target, &err))?;
+        let latest = fetch_latest_with_deadline(ep, deadline)
+            .map_err(|err| transport_error(target, &err))?;
         return Ok(vec![latest]);
     }
-    let (from_ms, to_ms) = if let Some(cursor) = &opts.cursor
+    if let Some(cursor) = &opts.cursor
         && opts.session.is_none()
     {
-        // Include up to two ticks before the cursor so baseline health/workloads are restored.
-        let lookback = bounds.tick_ms.max(1).saturating_mul(2);
-        (
-            cursor
-                .sample_ms
-                .saturating_sub(lookback)
-                .clamp(retained.0, retained.1),
-            retained.1,
-        )
-    } else {
-        retained
-    };
-    let cap = bounded_frame_cap(from_ms, to_ms, bounds.tick_ms, bounds.history_len);
-    fetch_backfill_window(ep, Some(from_ms), Some(to_ms), Some(cap))
-        .map(|batch| batch.frames)
-        .map_err(|err| transport_error(target, &err))
+        // Fetch the true immediately preceding retained sample strictly before `cursor.sample_ms`
+        // regardless of configured `tick_ms`, then append all retained samples from `cursor` onward.
+        let mut combined = Vec::new();
+        if cursor.sample_ms > retained.0 {
+            let pred = fetch_window_with_deadline(
+                ep,
+                None,
+                Some(cursor.sample_ms.saturating_sub(1)),
+                Some(1),
+                deadline,
+            )
+            .map_err(|err| transport_error(target, &err))?;
+            combined.extend(pred);
+        }
+        let tail_from = cursor.sample_ms.max(retained.0);
+        if tail_from <= retained.1 {
+            let tail = fetch_window_with_deadline(
+                ep,
+                Some(tail_from),
+                None,
+                Some(bounds.retention_cap()),
+                deadline,
+            )
+            .map_err(|err| transport_error(target, &err))?;
+            let last_ts = combined.last().map(|s| s.timestamp_ms);
+            for frame in tail {
+                if last_ts.is_none_or(|prev| frame.timestamp_ms > prev) {
+                    combined.push(frame);
+                }
+            }
+        }
+        return Ok(combined);
+    }
+    fetch_window_with_deadline(
+        ep,
+        Some(retained.0),
+        Some(retained.1),
+        Some(bounds.retention_cap()),
+        deadline,
+    )
+    .map_err(|err| transport_error(target, &err))
 }
 
 /// Streams `baro.events.v1` NDJSON to `out` until `max_events`, `timeout`, reader close, or a
@@ -800,13 +1230,13 @@ fn fetch_initial_event_samples(
 /// Returns a transport, permission, host-mismatch, cursor or output error. An unresolved
 /// `--session` is reported in the `hello` line and ends the stream with
 /// [`StopReason::SessionUnresolved`].
-pub fn run_events(
+pub fn run_events<W: Write + Send + 'static>(
     target: &TelemetryTarget,
     opts: &EventOptions,
     caller: &CallerContext,
-    out: &mut impl Write,
+    out: W,
 ) -> Result<EventsOutcome, AutomationError> {
-    // One absolute deadline covers setup, replay, live streaming and cancellation.
+    // One absolute deadline covers setup, replay, live streaming, writer flushing and cancellation.
     let deadline = opts.timeout.map(|t| Instant::now() + t);
     let initial = load_initial_events_source(target, opts, deadline)?;
     let session = opts
@@ -826,14 +1256,28 @@ pub fn run_events(
         },
         now_ms(),
     );
-    if !write_line(out, &hello)? {
-        return Ok(EventsOutcome {
-            delivered: 0,
-            dropped: 0,
-            stop: StopReason::ReaderClosed,
-        });
+    let writer = BoundedWriter::spawn(out)?;
+    match writer.submit(&hello, deadline)? {
+        WriteOutcome::Closed => {
+            writer.finish(deadline);
+            return Ok(EventsOutcome {
+                delivered: 0,
+                dropped: 0,
+                stop: StopReason::ReaderClosed,
+            });
+        }
+        WriteOutcome::TimedOut => {
+            writer.finish(deadline);
+            return Ok(EventsOutcome {
+                delivered: 0,
+                dropped: 0,
+                stop: StopReason::Timeout,
+            });
+        }
+        WriteOutcome::Written => {}
     }
     if unresolved {
+        writer.finish(deadline);
         return Ok(EventsOutcome {
             delivered: 1,
             dropped: 0,
@@ -841,6 +1285,7 @@ pub fn run_events(
         });
     }
     if opts.max_events == Some(1) {
+        writer.finish(deadline);
         return Ok(EventsOutcome {
             delivered: 1,
             dropped: 0,
@@ -848,6 +1293,7 @@ pub fn run_events(
         });
     }
     if deadline_expired(deadline) {
+        writer.finish(deadline);
         return Ok(EventsOutcome {
             delivered: 1,
             dropped: 0,
@@ -864,9 +1310,10 @@ pub fn run_events(
         initial,
         deadline,
     )?;
-    let result = consume(&shared, opts, deadline, out);
+    let result = consume(&shared, opts, deadline, &writer);
     shared.signal_stop();
     let _ = producer.join();
+    writer.finish(deadline);
     let dropped = shared
         .state
         .lock()
@@ -959,7 +1406,7 @@ fn consume(
     shared: &Shared,
     opts: &EventOptions,
     deadline: Option<Instant>,
-    out: &mut impl Write,
+    writer: &BoundedWriter,
 ) -> Result<(u64, StopReason), AutomationError> {
     let mut delivered = 0_u64;
     let limit = opts.max_events.map(|n| n.saturating_sub(1));
@@ -997,10 +1444,11 @@ fn consume(
             continue;
         };
         let event = item?;
-        if !write_line(out, &event)? {
-            return Ok((delivered, StopReason::ReaderClosed));
+        match writer.submit(&event, deadline)? {
+            WriteOutcome::Written => delivered = delivered.saturating_add(1),
+            WriteOutcome::Closed => return Ok((delivered, StopReason::ReaderClosed)),
+            WriteOutcome::TimedOut => return Ok((delivered, StopReason::Timeout)),
         }
-        delivered = delivered.saturating_add(1);
     }
 }
 
@@ -1062,6 +1510,10 @@ fn produce_daemon(
     let TelemetryTarget::Daemon { label, .. } = target else {
         return;
     };
+    if let Err(err) = check_pair_policy(target, &pinned_endpoint) {
+        shared.fail(err);
+        return;
+    }
     let mut cfg = opts.manager;
     if let Some(rem) = remaining_until(deadline) {
         let cap = rem.max(Duration::from_millis(10));
@@ -1101,8 +1553,12 @@ fn produce_daemon(
             break;
         }
     }
-    manager.signal_shutdown();
-    drop(manager);
+    if deadline_expired(deadline) {
+        manager.detach_without_joining();
+    } else {
+        manager.signal_shutdown();
+        drop(manager);
+    }
 }
 
 fn apply_daemon_update(
@@ -1180,6 +1636,12 @@ mod tests {
             "permission_denied: peer_revoked",
             "policy_disabled: remote pairing off",
             "remote_pairing_enabled is false",
+            "pair: path is not a regular file",
+            "pair: opened descriptor is not a regular file",
+            "pair: refusing to open symlink",
+            "pair: insecure file permissions 0o666",
+            "pair: unable to inspect policy file: EACCES",
+            "pair: relay url `https://x` is not allowlisted by device-policy.jsonc",
             "Permission denied (os error 13)",
             "unauthorized grant",
             policy_disabled.as_str(),
@@ -1198,10 +1660,11 @@ mod tests {
     }
 
     #[test]
-    fn malformed_host_with_credentials_is_never_echoed() {
+    fn malformed_and_unknown_hosts_never_echo_untrusted_values() {
         let local = Endpoint::Unix("/nonexistent".into());
         for raw in [
             "ssh:user:dummy@host",
+            "token=dummy",
             "user:secret@10.0.0.1",
             "tcp:127.0.0.1:7878",
             "http:token@example.com/path",

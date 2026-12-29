@@ -98,6 +98,16 @@ fn attribution_distinguishes_every_kind_and_never_assumes_cwd_proves_environ() {
     assert!(confirmed.is_standalone());
     assert_eq!(confirmed.summary(), "Standalone · no session");
 
+    // ConfirmedReadable must rely exclusively on EnvReadability, never on `cwd.is_some()`.
+    let confirmed_no_cwd = attribute_workload_with_env(
+        group_for(&groups, 20).expect("group without cwd"),
+        &processes,
+        EnvReadability::ConfirmedReadable,
+    );
+    assert_eq!(confirmed_no_cwd.kind, AttributionKind::ConfirmedAbsent);
+    assert_eq!(confirmed_no_cwd.source, AttributionSource::ProcessTree);
+    assert_eq!(confirmed_no_cwd.summary(), "Standalone · no session");
+
     let unknown = attr(20);
     assert_eq!(unknown.kind, AttributionKind::Unknown);
     assert_eq!(unknown.source, AttributionSource::UnreadableEnvironment);
@@ -524,6 +534,71 @@ fn active_run_scope_resolves_parent_lineage_and_never_leaks_other_runs() {
     assert_eq!(
         snap.workload_count, 0,
         "disjoint PID reusing tag must never leak into --session self stream"
+    );
+}
+
+#[test]
+fn adjacent_pid_swap_with_same_tag_splits_runs_and_rejects_exited_caller() {
+    let base = demo(SimScenario::MlDataloader);
+    let base = base.first().expect("base");
+    let mine = |pid| process(pid, 1, "agent", Some("/srv/me"), Some("tmux:%3"));
+    let other = process(7, 1, "other", Some("/srv/x"), None);
+    // Samples 0..5 have PID 500, samples 5..10 immediately swap to unrelated PID 800 with NO gap.
+    let samples: Vec<SystemSnapshot> = (0_u64..10)
+        .map(|i| {
+            let pid = if i < 5 { 500 } else { 800 };
+            with_processes(base, 3_000_000 + i * 1_000, vec![other.clone(), mine(pid)])
+        })
+        .collect();
+    let grouped = group_samples(&samples);
+
+    // Exited PID 500 must NOT claim PID 800's active run even though the tag was continuously present.
+    let old_caller = CallerContext {
+        pid: 500,
+        ppid: None,
+        session_tag: Some(String::from("tmux:%3")),
+        telemetry_is_local: true,
+    };
+    let old_res = resolve_session(&SessionFilter::Caller, &grouped, &old_caller);
+    assert_eq!(old_res.status, ResolutionStatus::Unresolved);
+    assert_eq!(
+        old_res.reason,
+        Some(UnresolvedReason::CallerLifetimeUnverified)
+    );
+
+    // Active PID 800 resolves ONLY samples 5..10 (excluding PID 500's adjacent samples 0..5).
+    let cur_caller = CallerContext {
+        pid: 800,
+        ppid: None,
+        session_tag: Some(String::from("tmux:%3")),
+        telemetry_is_local: true,
+    };
+    let report = run_query(
+        &samples,
+        SourceKind::LocalDaemon,
+        &QueryRequest {
+            time: TimeSelection::Retained,
+            session: Some(SessionFilter::Caller),
+        },
+        &cur_caller,
+    )
+    .expect("query");
+    assert_eq!(report.status, QueryStatus::Ok);
+    let session = report.session.as_ref().expect("session");
+    let life = session.lifetime.as_ref().expect("lifetime");
+    assert_eq!(life.runs, 2);
+    assert_eq!(life.first_seen_ms, 3_005_000);
+    assert_eq!(life.sample_count, 5);
+    assert_eq!(life.pids, vec![800]);
+    let present_ts: Vec<u64> = report
+        .samples
+        .iter()
+        .filter(|s| s.session_present == Some(true))
+        .map(|s| s.timestamp_ms)
+        .collect();
+    assert_eq!(
+        present_ts,
+        vec![3_005_000, 3_006_000, 3_007_000, 3_008_000, 3_009_000]
     );
 }
 
