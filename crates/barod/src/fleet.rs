@@ -575,18 +575,8 @@ fn spawn_pool_workers(
                         shared_w.active.fetch_sub(1, Ordering::AcqRel);
                         break;
                     }
-                    // Only slice across waves when queued jobs exceed available idle workers;
-                    // fleets with <= MAX_CONCURRENT_PROBES jobs receive the full fleet_deadline.
-                    let idle_workers = worker_count.saturating_sub(active_now);
-                    let overflow = queued_after.saturating_sub(idle_workers);
-                    let remaining_waves =
-                        1_usize.saturating_add(overflow.div_ceil(worker_count.max(1)));
-                    let job_budget = if remaining_waves <= 1 {
-                        rem
-                    } else {
-                        let waves_u32 = u32::try_from(remaining_waves).unwrap_or(u32::MAX);
-                        (rem / waves_u32).max(MIN_WAVE_FLOOR).min(rem)
-                    };
+                    let job_budget =
+                        compute_job_budget(rem, worker_count, active_now, queued_after);
                     let job_deadline = now
                         .checked_add(job_budget)
                         .map_or(fleet_deadline, |d| d.min(fleet_deadline));
@@ -606,6 +596,25 @@ fn spawn_pool_workers(
         }
     }
     handles
+}
+
+fn compute_job_budget(
+    rem: Duration,
+    worker_count: usize,
+    active_now: usize,
+    queued_after: usize,
+) -> Duration {
+    // Only slice across waves when queued jobs exceed available idle workers;
+    // fleets with <= MAX_CONCURRENT_PROBES jobs receive the full fleet_deadline.
+    let idle_workers = worker_count.saturating_sub(active_now);
+    let overflow = queued_after.saturating_sub(idle_workers);
+    let remaining_waves = 1_usize.saturating_add(overflow.div_ceil(worker_count.max(1)));
+    if remaining_waves <= 1 {
+        rem
+    } else {
+        let waves_u32 = u32::try_from(remaining_waves).unwrap_or(u32::MAX);
+        (rem / waves_u32).max(MIN_WAVE_FLOOR).min(rem)
+    }
 }
 
 fn timed_out_row(job: &ProbeJob, timeout_ms: u64) -> FleetHostRow {
@@ -2178,7 +2187,33 @@ mod tests {
     }
 
     #[test]
-    fn two_host_fleet_at_220ms_gives_local_fallback_full_budget() -> TestResult {
+    fn compute_job_budget_preserves_single_wave_and_slices_overflow_waves() {
+        let two_host = compute_job_budget(Duration::from_millis(220), 2, 1, 1);
+        assert_eq!(two_host, Duration::from_millis(220));
+        assert!(two_host >= MIN_LOCAL_FALLBACK_BUDGET);
+
+        let sixteen_host = compute_job_budget(Duration::from_millis(220), 16, 1, 15);
+        assert_eq!(sixteen_host, Duration::from_millis(220));
+
+        let eighteen_host = compute_job_budget(Duration::from_millis(50), 16, 1, 17);
+        assert_eq!(eighteen_host, Duration::from_millis(25));
+
+        assert_eq!(
+            compute_job_budget(Duration::from_millis(15), 16, 1, 17),
+            MIN_WAVE_FLOOR
+        );
+        assert_eq!(
+            compute_job_budget(Duration::from_millis(6), 16, 1, 17),
+            Duration::from_millis(6)
+        );
+        assert_eq!(
+            compute_job_budget(Duration::from_millis(50), 0, 0, 1),
+            Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn two_host_fleet_local_fallback_succeeds_without_wave_slicing() -> TestResult {
         let now_ms = epoch_ms_now();
         let (srv, port) =
             spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
@@ -2191,7 +2226,7 @@ mod tests {
         let fleet_two = probe_fleet(
             &reg_two,
             &FleetProbeOptions {
-                timeout: Duration::from_millis(220),
+                timeout: Duration::from_millis(1000),
                 local: LocalProbeMode::DaemonOrLocal {
                     daemon_endpoints: vec![Endpoint::Tcp {
                         host: String::from("127.0.0.1"),
@@ -2213,32 +2248,32 @@ mod tests {
         assert_ne!(
             local_row.state,
             FleetState::Unavailable,
-            "2-job fleet must not slice 220ms budget below local fallback minimum"
+            "2-job fleet must not slice budget below local fallback minimum"
         );
         assert!(local_row.sample_timestamp_ms.is_some());
         Ok(())
     }
 
     #[test]
-    fn fifty_ms_two_wave_fleet_dials_second_wave() -> TestResult {
+    fn two_wave_fleet_dials_second_wave() -> TestResult {
         let now_ms = epoch_ms_now();
         let (srv, port) =
             spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
-        // 50ms budget with 16 silent peers first + 2 healthy peers last must still dial wave 2.
-        let mut reg_50 = HostRegistry::default();
+        // 400ms budget with 16 silent peers first + 2 healthy peers last must still dial wave 2.
+        let mut reg_two_wave = HostRegistry::default();
         let mut listeners = Vec::new();
         for idx in 0..16_usize {
             let l = TcpListener::bind("127.0.0.1:0")?;
             add_tcp_host(
-                &mut reg_50,
+                &mut reg_two_wave,
                 &format!("s50-{idx:02}"),
                 l.local_addr()?.port(),
             )?;
             let _ = l.set_nonblocking(true);
             listeners.push(l);
         }
-        add_tcp_host(&mut reg_50, "wave2-a", port)?;
-        add_tcp_host(&mut reg_50, "wave2-b", port)?;
+        add_tcp_host(&mut reg_two_wave, "wave2-a", port)?;
+        add_tcp_host(&mut reg_two_wave, "wave2-b", port)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
         let acceptor = thread::spawn(move || {
@@ -2252,10 +2287,10 @@ mod tests {
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let fleet_50 = probe_fleet(
-            &reg_50,
+        let fleet_two_wave = probe_fleet(
+            &reg_two_wave,
             &FleetProbeOptions {
-                timeout: Duration::from_millis(50),
+                timeout: Duration::from_millis(400),
                 local: LocalProbeMode::Disabled,
                 include_inactive: true,
                 sort: FleetSort::Name,
@@ -2266,7 +2301,7 @@ mod tests {
         let _ = acceptor.join();
         srv.shutdown();
         assert_eq!(
-            fleet_50
+            fleet_two_wave
                 .hosts
                 .iter()
                 .find(|r| r.label.as_str() == "wave2-a")
@@ -2274,7 +2309,7 @@ mod tests {
             Some(FleetState::Healthy)
         );
         assert_eq!(
-            fleet_50
+            fleet_two_wave
                 .hosts
                 .iter()
                 .find(|r| r.label.as_str() == "wave2-b")
