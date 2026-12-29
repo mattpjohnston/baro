@@ -366,9 +366,46 @@ fn gpui_view_fleet_overview_drilldown_and_return_preserves_context() -> TestResu
         Some(String::from("registry:win-gaming"))
     );
 
+    verify_reopen_clears_return_on_escape(&view, &mut vcx);
+
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
     Ok(())
+}
+
+fn verify_reopen_clears_return_on_escape(
+    view: &gpui::Entity<BaroGuiView>,
+    vcx: &mut VisualTestContext,
+) {
+    // Manually reopening Fleet (`enter -> f -> d -> escape -> escape -> escape`) must clear
+    // `return_on_escape` so the final Escape does not reopen Fleet Overview.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(view, |v, _| v.active_modal_name()), None);
+    vcx.simulate_keystrokes("f");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(view, |v, _| v.active_modal_name()),
+        Some("fleet_overview")
+    );
+    vcx.simulate_keystrokes("d");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(view, |v, _| v.active_modal_name()),
+        Some("diagnostics")
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(view, |v, _| v.active_modal_name()),
+        Some("fleet_overview")
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(view, |v, _| v.active_modal_name()), None);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(view, |v, _| v.active_modal_name()), None);
 }
 
 #[test]

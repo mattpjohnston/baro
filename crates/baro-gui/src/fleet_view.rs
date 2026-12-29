@@ -62,6 +62,7 @@ impl FleetOverviewModal {
     /// returning preserves the user's selected host, sort, filter, and scroll position.
     pub fn open(&mut self, active_origin_key: Option<String>, snapshot: &FleetSnapshot) {
         self.open = true;
+        self.view.return_on_escape = false;
         self.view.filter_editing = false;
         self.last_synced_selection = None;
         if self.view.selected_origin.is_none() {

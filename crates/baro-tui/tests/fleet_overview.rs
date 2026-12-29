@@ -812,3 +812,95 @@ fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
     assert_eq!(non_fleet_out, Vec::<u8>::new());
     Ok(())
 }
+
+#[test]
+fn tui_reopening_fleet_clears_return_on_escape_and_rejects_replaced_diagnostics_host() -> TestResult
+{
+    let mut state = build_mixed_tui_state()?;
+
+    // Reopening Fleet manually (`F -> Enter -> F -> d -> Esc -> Esc -> Esc`) must clear
+    // `return_on_escape` so the final Escape does not unexpectedly reopen Fleet Overview.
+    let _ = press(&mut state, KeyCode::Char('F'));
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    let _ = press(&mut state, KeyCode::Enter);
+    assert_eq!(state.input_mode, InputMode::Normal);
+    let _ = press(&mut state, KeyCode::Char('F'));
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    let _ = press(&mut state, KeyCode::Char('d'));
+    assert_eq!(state.input_mode, InputMode::Diagnostics);
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::Normal);
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::Normal);
+
+    // Replacing an inactive saved host's endpoint after opening Fleet Diagnostics must fail closed
+    // on refresh (`r`) instead of silently retargeting the replacement machine.
+    let _ = press(&mut state, KeyCode::Char('F'));
+    let _ = press(&mut state, KeyCode::Char('s'));
+    let _ = press(&mut state, KeyCode::Char('g'));
+    assert_eq!(
+        state.fleet.selected_origin.as_deref(),
+        Some("registry:dormant-box")
+    );
+    let _ = press(&mut state, KeyCode::Char('d'));
+    let initial = state
+        .diagnostics
+        .take_job()
+        .ok_or("expected initial inactive-host diagnostics job")?;
+    assert!(!initial.request.dial_inactive);
+
+    state.host_manager.registry = registry_with_tcp_peers(&[
+        ("ml-rig", 47621, false),
+        ("mac-dev", 47622, false),
+        ("dormant-box", 49999, true),
+    ])?;
+    let _ = press(&mut state, KeyCode::Char('r'));
+    assert!(
+        state.diagnostics.take_job().is_none(),
+        "refresh must not queue a job for a replaced inactive saved host"
+    );
+    let replaced_inactive = render_to_string(&state, 110, 32);
+    assert!(
+        replaced_inactive.contains("replaced or removed"),
+        "{replaced_inactive}"
+    );
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+
+    // Same guard for an active saved host (`mac-dev`) replaced in the registry from another client.
+    let _ = press(&mut state, KeyCode::Char('g'));
+    let _ = press(&mut state, KeyCode::Char('j'));
+    let _ = press(&mut state, KeyCode::Char('j'));
+    assert_eq!(
+        state.fleet.selected_origin.as_deref(),
+        Some("registry:mac-dev")
+    );
+    let _ = press(&mut state, KeyCode::Char('d'));
+    let active_initial = state
+        .diagnostics
+        .take_job()
+        .ok_or("expected initial active-host diagnostics job")?;
+    assert_eq!(
+        active_initial.request.target,
+        barod::diagnostics::DiagnosticsTarget::Host(String::from("mac-dev"))
+    );
+
+    state.host_manager.registry = registry_with_tcp_peers(&[
+        ("ml-rig", 47621, false),
+        ("mac-dev", 49888, false),
+        ("dormant-box", 49999, true),
+    ])?;
+    let _ = press(&mut state, KeyCode::Char('r'));
+    assert!(
+        state.diagnostics.take_job().is_none(),
+        "refresh must not queue a job for a replaced active saved host"
+    );
+    let replaced_active = render_to_string(&state, 110, 32);
+    assert!(
+        replaced_active.contains("replaced or removed"),
+        "{replaced_active}"
+    );
+    Ok(())
+}

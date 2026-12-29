@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use baro_core::comparison::{self, Comparison};
 use baro_core::fleet::{
     ClockSkewTracker, FleetSnapshot, FleetViewState, LivePeerFleetInput, build_live_fleet_snapshot,
-    epoch_ms_now,
+    endpoint_fingerprint_for, epoch_ms_now,
 };
 use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
@@ -2000,6 +2000,7 @@ impl AppState {
         if self.offline_only {
             return false;
         }
+        self.fleet.return_on_escape = false;
         if self.fleet.selected_origin.is_none()
             && let Some(slot) = self.peers.get(self.active_host)
         {
@@ -2772,6 +2773,7 @@ impl AppState {
             return false;
         };
         let origin_key = slot.origin.preference_key();
+        let fp = peer_endpoint_fingerprint(&self.host_manager.registry, slot);
         let label = slot.label.as_str().to_owned();
         let display_label = match slot.origin {
             PeerOrigin::CliAdHoc { .. } => {
@@ -2780,7 +2782,7 @@ impl AppState {
             _ => label.clone(),
         };
         self.diagnostics
-            .open_with_target(&origin_key, &label, &display_label, origin, focus);
+            .open_with_target(&origin_key, fp, &label, &display_label, origin, focus);
         self.input_mode = InputMode::Diagnostics;
         self.refresh_diagnostics();
         true
@@ -2804,10 +2806,12 @@ impl AppState {
             );
         }
         if let Some(reg_key) = origin_key.strip_prefix("registry:")
-            && self.host_manager.registry.get(reg_key).is_some()
+            && let Some(entry) = self.host_manager.registry.get(reg_key)
         {
+            let fp = endpoint_fingerprint_for(&entry.endpoints);
             self.diagnostics.open_with_target(
                 origin_key,
+                fp,
                 reg_key,
                 reg_key,
                 DiagnosticsOrigin::FleetOverview,
@@ -2824,6 +2828,7 @@ impl AppState {
     /// read-only diagnose call for the worker thread.
     fn refresh_diagnostics(&mut self) {
         let label = self.diagnostics.host_label().to_owned();
+        let expected_fp = self.diagnostics.endpoint_fingerprint().map(str::to_owned);
         let peer_idx = match self.diagnostics.origin_key() {
             Some(key) => self
                 .peers
@@ -2837,8 +2842,16 @@ impl AppState {
                     .diagnostics
                     .origin_key()
                     .and_then(|k| k.strip_prefix("registry:"))
-                && self.host_manager.registry.get(reg_key).is_some()
+                && let Some(entry) = self.host_manager.registry.get(reg_key)
             {
+                if let Some(expected) = expected_fp.as_deref()
+                    && endpoint_fingerprint_for(&entry.endpoints).as_deref() != Some(expected)
+                {
+                    self.diagnostics.show_error(
+                        "This host was replaced or removed. Close and choose another host.",
+                    );
+                    return;
+                }
                 let request = DiagnoseRequest {
                     target: DiagnosticsTarget::Host(reg_key.to_owned()),
                     max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
@@ -2853,6 +2866,19 @@ impl AppState {
                 .show_error("This host is no longer in the host list");
             return;
         };
+        if let Some(expected) = expected_fp.as_deref()
+            && let Some(slot) = self.peers.get(idx)
+            && !diagnostics_peer_fingerprint_matches(
+                &self.host_manager.registry,
+                self.settings.demo_mode,
+                slot,
+                expected,
+            )
+        {
+            self.diagnostics
+                .show_error("This host was replaced or removed. Close and choose another host.");
+            return;
+        }
         let snapshot = if idx == self.active_host {
             self.history.latest()
         } else {
@@ -3456,5 +3482,37 @@ impl AppState {
         if !still_exists {
             self.selected_workload_id = rows.first().map(|w| w.group.id.clone());
         }
+    }
+}
+
+fn peer_endpoint_fingerprint(registry: &HostRegistry, slot: &PeerSlot) -> Option<String> {
+    if !slot.endpoints.is_empty() {
+        return endpoint_fingerprint_for(&slot.endpoints);
+    }
+    match &slot.origin {
+        PeerOrigin::Registry { key } => registry
+            .get(key.as_str())
+            .and_then(|entry| endpoint_fingerprint_for(&entry.endpoints)),
+        _ => None,
+    }
+}
+
+fn diagnostics_peer_fingerprint_matches(
+    registry: &HostRegistry,
+    demo_mode: bool,
+    slot: &PeerSlot,
+    expected: &str,
+) -> bool {
+    if peer_endpoint_fingerprint(registry, slot).as_deref() != Some(expected) {
+        return false;
+    }
+    if demo_mode {
+        return true;
+    }
+    match &slot.origin {
+        PeerOrigin::Registry { key } => registry.get(key.as_str()).is_none_or(|entry| {
+            endpoint_fingerprint_for(&entry.endpoints).as_deref() == Some(expected)
+        }),
+        _ => true,
     }
 }

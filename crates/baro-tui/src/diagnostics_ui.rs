@@ -102,6 +102,7 @@ struct Viewport {
 #[derive(Debug, Default)]
 pub struct DiagnosticsUiState {
     origin_key: Option<String>,
+    endpoint_fingerprint: Option<String>,
     host_label: String,
     display_label: String,
     origin: DiagnosticsOrigin,
@@ -137,6 +138,7 @@ impl DiagnosticsUiState {
         self.cancel_slot.cancel();
         *self = Self {
             origin_key: None,
+            endpoint_fingerprint: None,
             host_label: host_label.to_owned(),
             display_label: display_label.to_owned(),
             origin,
@@ -146,11 +148,12 @@ impl DiagnosticsUiState {
         };
     }
 
-    /// Resets the view with an explicit peer origin key so lookups never conflate distinct peers
-    /// or fall back to an unrelated saved host sharing the same label.
+    /// Resets the view with an explicit peer origin key and endpoint fingerprint so refreshes
+    /// never conflate distinct peers or silently retarget a replaced saved host.
     pub fn open_with_target(
         &mut self,
         origin_key: &str,
+        endpoint_fingerprint: Option<String>,
         host_label: &str,
         display_label: &str,
         origin: DiagnosticsOrigin,
@@ -159,6 +162,7 @@ impl DiagnosticsUiState {
         self.cancel_slot.cancel();
         *self = Self {
             origin_key: Some(origin_key.to_owned()),
+            endpoint_fingerprint,
             host_label: host_label.to_owned(),
             display_label: display_label.to_owned(),
             origin,
@@ -181,6 +185,12 @@ impl DiagnosticsUiState {
     #[must_use]
     pub fn origin_key(&self) -> Option<&str> {
         self.origin_key.as_deref()
+    }
+
+    /// Endpoint fingerprint captured when opening the view, if available.
+    #[must_use]
+    pub fn endpoint_fingerprint(&self) -> Option<&str> {
+        self.endpoint_fingerprint.as_deref()
     }
 
     /// Raw peer label used internally to look up the peer slot.

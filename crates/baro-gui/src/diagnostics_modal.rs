@@ -61,6 +61,7 @@ pub(crate) enum DiagnosticsOutcome {
 pub(crate) struct DiagnosticsSubject {
     pub(crate) label: String,
     pub(crate) origin: PeerOrigin,
+    pub(crate) endpoint_fingerprint: Option<String>,
 }
 
 /// Where closing the diagnostics drawer should return.
@@ -218,6 +219,11 @@ impl DiagnosticsModal {
 
     pub(crate) const fn report(&self) -> Option<&DiagnosticsReport> {
         self.report.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     pub(crate) fn filter(&self) -> &str {
@@ -1161,6 +1167,7 @@ mod tests {
         DiagnosticsSubject {
             label: label.to_owned(),
             origin: PeerOrigin::Local,
+            endpoint_fingerprint: None,
         }
     }
 
