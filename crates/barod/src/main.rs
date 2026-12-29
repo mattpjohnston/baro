@@ -380,13 +380,8 @@ fn spawn_windows_self_restart(cli: &Cli) -> Result<(), Box<dyn std::error::Error
             });
     }
     #[cfg(windows)]
-    {
-        baro_collectors::windows::prevent_stdio_pipe_inheritance()?;
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut cmd,
-            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-        );
-    }
+    let _child = barod::client::spawn_detached_windows_command(&mut cmd)?;
+    #[cfg(not(windows))]
     let _child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

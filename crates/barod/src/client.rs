@@ -15,7 +15,9 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+};
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
@@ -806,26 +808,55 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
         .spawn()
 }
 
+/// Spawns a detached Windows child without inheriting redirected pipe or disk-file stdio handles.
+///
+/// Attempts `CREATE_BREAKAWAY_FROM_JOB` so wrappers like PowerShell `Start-Process -Wait` return
+/// once the launcher exits, falling back without breakaway when a caller Job Object forbids it.
+///
+/// # Errors
+/// Returns an `io::Error` if clearing handle inheritance or spawning the child fails.
+#[cfg(windows)]
+// REASON(2026-12-29): Shared detached Windows spawn helper isolates daemon and pairing helpers from caller stdio and Job Objects.
+#[allow(clippy::disallowed_types)]
+pub fn spawn_detached_windows_command(command: &mut std::process::Command) -> io::Result<Child> {
+    baro_collectors::windows::prevent_stdio_handle_inheritance()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    match command
+        .creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(child) => Ok(child),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            command.creation_flags(base_flags).spawn()
+        }
+        Err(err) => Err(err),
+    }
+}
+
 // REASON(2026-12-10): `--autostart` spawns a detached sibling `barod` daemon on first TUI launch.
 #[allow(clippy::disallowed_types)]
 fn spawn_local_daemon_command(bin: &Path, socket_path: &Path) -> io::Result<Child> {
     // The detached child cannot report a malformed configuration to the caller.
     crate::settings::load(&crate::settings::default_path())?;
     let mut command = std::process::Command::new(bin);
+    command.arg("--socket").arg(socket_path);
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
     #[cfg(windows)]
     {
-        baro_collectors::windows::prevent_stdio_pipe_inheritance()?;
-        command.creation_flags(CREATE_NO_WINDOW);
+        spawn_detached_windows_command(&mut command)
     }
-    command
-        .arg("--socket")
-        .arg(socket_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
 }
 
 #[cfg(windows)]

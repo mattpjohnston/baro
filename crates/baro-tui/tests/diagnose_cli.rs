@@ -659,3 +659,235 @@ fn local_diagnose_cli_uses_authenticated_loopback_when_remote_policy_disabled() 
     );
     Ok(())
 }
+
+#[cfg(windows)]
+mod windows_handle_inheritance_tests {
+    use super::*;
+    use baro_core::diagnostics::DiagnosticsAccess;
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::thread;
+
+    struct ServerStopGuard<'a> {
+        sb: &'a Sandbox,
+        active: bool,
+    }
+
+    impl Drop for ServerStopGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.sb.baro_with_env(&["server", "stop"]);
+            }
+        }
+    }
+
+    impl Sandbox {
+        // REASON(2026-12-29): Shared isolated env helper for Windows regression sub-checks.
+        #[expect(clippy::disallowed_types)]
+        fn apply_env(&self, cmd: &mut Command) {
+            cmd.env("LOCALAPPDATA", self.root.join("localappdata"))
+                .env("APPDATA", self.root.join("appdata"))
+                .env("XDG_CONFIG_HOME", self.root.join("config"))
+                .env("XDG_RUNTIME_DIR", &self.root)
+                .env("HOME", &self.root)
+                .env("BARO_HOSTS_PATH", self.root.join("hosts.json"))
+                .env("BARO_LENSES_PATH", self.root.join("lenses.json"))
+                .env("BARO_GUI_PREFS_PATH", self.root.join("gui-prefs"))
+                .env(
+                    "BARO_DEVICE_POLICY_PATH",
+                    self.root.join("device-policy.jsonc"),
+                );
+        }
+
+        // REASON(2026-12-29): Black-box Windows CLI test runs the built `baro.exe` binary inside an isolated config root.
+        #[expect(clippy::disallowed_types)]
+        fn baro_command(&self, args: &[&str]) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_baro"));
+            cmd.args(args);
+            self.apply_env(&mut cmd);
+            cmd
+        }
+
+        fn baro_with_env(&self, args: &[&str]) -> io::Result<Output> {
+            self.baro_command(args).output()
+        }
+    }
+
+    fn ps_single_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    fn assert_exclusive_file_released(
+        path: &std::path::Path,
+        expect_listening: bool,
+    ) -> TestResult {
+        // `share_mode(0)` fails with ERROR_SHARING_VIOLATION if detached `barod.exe` kept the handle open.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .map_err(|err| {
+                format!(
+                    "{} still held open after baro exited: {err}",
+                    path.display()
+                )
+            })?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        drop(file);
+        if expect_listening {
+            assert!(
+                text.contains("barod listening"),
+                "unexpected stdout in {}: {text:?}",
+                path.display()
+            );
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    fn assert_disk_file_redirection(sb: &Sandbox) -> TestResult {
+        let out_path = sb.root.join("disk-start.out");
+        let err_path = sb.root.join("disk-start.err");
+        let out_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&out_path)?;
+        let err_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&err_path)?;
+        let status = sb
+            .baro_command(&["server", "start"])
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file))
+            .status()?;
+        let mut guard = ServerStopGuard { sb, active: true };
+        assert_eq!(status.code(), Some(0), "disk server start: {status:?}");
+
+        let diag = sb.baro_with_env(&["diagnose", "--json"])?;
+        assert!(
+            matches!(diag.status.code(), Some(0 | 3)),
+            "diagnose while running: {diag:?}"
+        );
+        let parsed = report(&diag)?;
+        assert_eq!(
+            parsed.daemon.as_ref().map(|d| d.access),
+            Some(DiagnosticsAccess::Local)
+        );
+
+        // Must succeed while detached `barod.exe` is still running (no inherited disk handles).
+        assert_exclusive_file_released(&out_path, true)?;
+        assert_exclusive_file_released(&err_path, false)?;
+
+        let stop = sb.baro_with_env(&["server", "stop"])?;
+        assert_eq!(stop.status.code(), Some(0), "disk server stop: {stop:?}");
+        guard.active = false;
+        Ok(())
+    }
+
+    fn read_pipe_with_timeout<R: Read + Send + 'static>(reader: R, label: &str) -> TestResult {
+        let (tx, rx) = mpsc::channel();
+        let _handle = thread::spawn(move || {
+            let mut r = reader;
+            let mut buf = String::new();
+            let res = r.read_to_string(&mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        });
+        let content = rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|err| format!("{label} did not reach EOF within 15s: {err}"))??;
+        if label == "stdout" {
+            assert!(
+                content.contains("barod listening"),
+                "unexpected piped stdout: {content:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_pipe_redirection(sb: &Sandbox) -> TestResult {
+        let mut child = sb
+            .baro_command(&["server", "start"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut guard = ServerStopGuard { sb, active: true };
+        let stdout = child.stdout.take().ok_or("missing piped stdout")?;
+        let stderr = child.stderr.take().ok_or("missing piped stderr")?;
+        read_pipe_with_timeout(stdout, "stdout")?;
+        read_pipe_with_timeout(stderr, "stderr")?;
+        let status = child.wait()?;
+        assert_eq!(status.code(), Some(0), "pipe server start: {status:?}");
+
+        let stop = sb.baro_with_env(&["server", "stop"])?;
+        assert_eq!(stop.status.code(), Some(0), "pipe server stop: {stop:?}");
+        guard.active = false;
+        Ok(())
+    }
+
+    fn assert_powershell_start_process_wait(sb: &Sandbox) -> TestResult {
+        let out_path = sb.root.join("ps-start.out");
+        let err_path = sb.root.join("ps-start.err");
+        let script = format!(
+            "$p = Start-Process -FilePath {} -ArgumentList 'server','start' -NoNewWindow -Wait -PassThru -RedirectStandardOutput {} -RedirectStandardError {}; exit $p.ExitCode",
+            ps_single_quote(env!("CARGO_BIN_EXE_baro")),
+            ps_single_quote(&out_path.to_string_lossy()),
+            ps_single_quote(&err_path.to_string_lossy()),
+        );
+        // REASON(2026-12-29): Black-box regression test invokes PowerShell `Start-Process -Wait -RedirectStandardOutput`.
+        #[expect(clippy::disallowed_types)]
+        let mut ps_cmd = Command::new("powershell.exe");
+        ps_cmd
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        sb.apply_env(&mut ps_cmd);
+        let mut child = ps_cmd.spawn()?;
+        let mut guard = ServerStopGuard { sb, active: true };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("PowerShell Start-Process -Wait hung beyond 15s".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(0), "PowerShell start exited {status:?}");
+        assert_exclusive_file_released(&out_path, true)?;
+        assert_exclusive_file_released(&err_path, false)?;
+
+        let stop = sb.baro_with_env(&["server", "stop"])?;
+        assert_eq!(stop.status.code(), Some(0), "ps server stop: {stop:?}");
+        guard.active = false;
+        Ok(())
+    }
+
+    #[test]
+    fn detached_barod_does_not_inherit_redirected_stdio_or_block_start_process_wait() -> TestResult
+    {
+        let sb = Sandbox::create("win-stdio")?;
+        fs::create_dir_all(sb.root.join("localappdata"))?;
+        fs::create_dir_all(sb.root.join("appdata"))?;
+        fs::write(
+            sb.root.join("device-policy.jsonc"),
+            r#"{"remote_pairing_enabled": false}"#,
+        )?;
+
+        assert_disk_file_redirection(&sb)?;
+        assert_pipe_redirection(&sb)?;
+        assert_powershell_start_process_wait(&sb)?;
+        Ok(())
+    }
+}
