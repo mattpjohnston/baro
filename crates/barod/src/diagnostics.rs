@@ -8,6 +8,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use baro_core::collector::CollectError;
@@ -22,7 +24,7 @@ use baro_core::hosts::{Endpoint, HostRegistry};
 use baro_core::protocol::PROTOCOL_VERSION;
 use baro_core::types::{HostId, SystemSnapshot};
 
-use crate::client::{DiagnosticsFetch, fetch_diagnostics, fetch_latest_snapshot};
+use crate::client::{DiagnosticsFetch, fetch_diagnostics_cancellable};
 
 /// Number of recent daemon log entries retained in memory.
 const DAEMON_LOG_CAPACITY: usize = 128;
@@ -124,6 +126,7 @@ pub(crate) struct DaemonFacts {
     pub(crate) history_capacity: usize,
     pub(crate) uptime_secs: u64,
     pub(crate) latest: Option<SystemSnapshot>,
+    pub(crate) collector_hints: Vec<(MetricId, MetricDiagnosticStatus, String)>,
     pub(crate) access: DiagnosticsAccess,
 }
 
@@ -167,7 +170,11 @@ pub(crate) fn build_daemon_payload(
             message: e.message.clone(),
         })
         .collect();
-    let metrics = daemon_metric_diagnoses(facts.latest.as_ref(), observed_at_ms);
+    let metrics = daemon_metric_diagnoses(
+        facts.latest.as_ref(),
+        &facts.collector_hints,
+        observed_at_ms,
+    );
     DaemonDiagnosticsPayload {
         health: DaemonHealthSummary {
             observed_at_ms,
@@ -194,10 +201,11 @@ pub(crate) fn build_daemon_payload(
     }
 }
 
-/// Classifies daemon capabilities from the newest sample, refined by read-only platform probes
-/// on real (non-simulated) Linux hosts.
+/// Classifies daemon capabilities from the newest sample, refined by real collector backend
+/// hints and (on non-simulated Linux hosts) read-only kernel counter probes.
 fn daemon_metric_diagnoses(
     latest: Option<&SystemSnapshot>,
+    collector_hints: &[(MetricId, MetricDiagnosticStatus, String)],
     observed_at_ms: u64,
 ) -> Vec<MetricDiagnosis> {
     let Some(snap) = latest else {
@@ -219,6 +227,14 @@ fn daemon_metric_diagnoses(
     if !snap.host.hardware_summary.ends_with("(simulated)") {
         baro_collectors::refine_platform_metrics(&mut metrics);
     }
+    for (metric, status, detail) in collector_hints {
+        if let Some(slot) = metrics.iter_mut().find(|m| m.metric == *metric)
+            && slot.status != MetricDiagnosticStatus::Available
+        {
+            slot.status = *status;
+            slot.detail = redact_diagnostic_text(detail);
+        }
+    }
     metrics
 }
 
@@ -231,6 +247,39 @@ pub enum DiagnosticsTarget {
     Tcp(String),
     /// A saved host label or endpoint URI.
     Host(String),
+    /// Explicit ordered failover endpoints for a live ad-hoc or aliased peer.
+    Endpoints {
+        label: String,
+        endpoints: Vec<Endpoint>,
+    },
+}
+
+/// Single-owner cancellation slot shared by interactive TUI and GUI diagnostics views.
+#[derive(Debug, Default)]
+pub struct DiagnosticsCancelSlot {
+    active: Option<Arc<AtomicBool>>,
+}
+
+impl DiagnosticsCancelSlot {
+    /// Signals any active diagnostics request to stop and clears the slot.
+    pub fn cancel(&mut self) {
+        if let Some(flag) = self.active.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Cancels any previous request and returns a fresh cancellation flag for a new run.
+    pub fn arm(&mut self) -> Arc<AtomicBool> {
+        self.cancel();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active = Some(Arc::clone(&flag));
+        flag
+    }
+
+    /// Clears the slot after a run finishes normally without cancelling it.
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
 }
 
 /// One read-only diagnostics request.
@@ -287,16 +336,29 @@ fn resolve(
             inactive: false,
         }),
         DiagnosticsTarget::Tcp(raw) => {
-            let normalized = if raw.contains("://") {
-                raw.clone()
+            let trimmed = raw.trim();
+            if trimmed.contains("://") && !trimmed.starts_with("tcp://") {
+                return Err(DiagnoseTargetError(String::from(
+                    "invalid `--tcp` endpoint address: expected host:port or tcp://host:port",
+                )));
+            }
+            let normalized = if trimmed.starts_with("tcp://") {
+                trimmed.to_owned()
             } else {
-                format!("tcp://{raw}")
+                format!("tcp://{trimmed}")
             };
             let ep = Endpoint::parse(&normalized).map_err(|_| {
                 DiagnoseTargetError(String::from("invalid `--tcp` endpoint address"))
             })?;
-            let loopback = matches!(&ep, Endpoint::Tcp { host, .. }
-                if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+            let Endpoint::Tcp { ref host, .. } = ep else {
+                return Err(DiagnoseTargetError(String::from(
+                    "invalid `--tcp` endpoint address: expected TCP endpoint",
+                )));
+            };
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
             let (label, kind) = if loopback {
                 (String::from("local"), TargetKind::Local)
             } else {
@@ -309,11 +371,18 @@ fn resolve(
                 inactive: false,
             })
         }
-        DiagnosticsTarget::Host(spec) if spec.eq_ignore_ascii_case("local") => {
-            resolve(&DiagnosticsTarget::Local { socket: None }, registry)
-        }
         DiagnosticsTarget::Host(spec) => {
-            let inactive = registry.get(spec).is_some() && registry.is_inactive(spec);
+            if let Some(entry) = registry.get(spec) {
+                return Ok(ResolvedTarget {
+                    label: entry.label.as_str().to_owned(),
+                    kind: TargetKind::Remote,
+                    endpoints: entry.endpoints.clone(),
+                    inactive: registry.is_inactive(spec),
+                });
+            }
+            if spec.eq_ignore_ascii_case("local") {
+                return resolve(&DiagnosticsTarget::Local { socket: None }, registry);
+            }
             let (label, endpoints) = crate::client::resolve_target_endpoints(spec, registry)
                 .map_err(|_| {
                     DiagnoseTargetError(String::from(
@@ -324,7 +393,20 @@ fn resolve(
                 label: label.as_str().to_owned(),
                 kind: TargetKind::Remote,
                 endpoints,
-                inactive,
+                inactive: false,
+            })
+        }
+        DiagnosticsTarget::Endpoints { label, endpoints } => {
+            if endpoints.is_empty() {
+                return Err(DiagnoseTargetError(String::from(
+                    "no endpoints configured for target",
+                )));
+            }
+            Ok(ResolvedTarget {
+                label: label.clone(),
+                kind: TargetKind::Remote,
+                endpoints: endpoints.clone(),
+                inactive: false,
             })
         }
     }
@@ -370,6 +452,18 @@ pub fn diagnose(
     request: &DiagnoseRequest,
     registry: &HostRegistry,
 ) -> Result<DiagnosticsReport, DiagnoseTargetError> {
+    diagnose_cancellable(request, registry, None)
+}
+
+/// Like [`diagnose`], stopping early when `cancel` becomes `true`.
+///
+/// # Errors
+/// Returns [`DiagnoseTargetError`] when the target label or URI cannot be resolved.
+pub fn diagnose_cancellable(
+    request: &DiagnoseRequest,
+    registry: &HostRegistry,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiagnosticsReport, DiagnoseTargetError> {
     let resolved = resolve(&request.target, registry)?;
     let transport = transport_kind(&resolved.endpoints);
     let cached = request.cached_snapshot.as_ref();
@@ -381,9 +475,10 @@ pub fn diagnose(
             ConnectionState::InactiveHost,
         )
         .with_transport(transport);
-        return Ok(build(client, None, cached));
+        return Ok(build(client, None, cached, request.max_log_entries, None));
     }
-    let fetched = fetch_diagnostics(&resolved.endpoints, request.max_log_entries);
+    let fetched =
+        fetch_diagnostics_cancellable(&resolved.endpoints, request.max_log_entries, cancel);
     let observed = now_unix_ms();
     let report = match fetched {
         Ok(DiagnosticsFetch::Supported {
@@ -399,10 +494,18 @@ pub fn diagnose(
             )
             .with_transport(TransportKind::from_label(&label).or(transport));
             client.rtt_ms = Some(rtt_ms);
-            build(client, Some(*payload), cached)
+            build(
+                client,
+                Some(*payload),
+                cached,
+                request.max_log_entries,
+                None,
+            )
         }
-        Ok(DiagnosticsFetch::Legacy { probe }) => {
-            let latest = fetch_latest_snapshot(&resolved.endpoints).ok();
+        Ok(DiagnosticsFetch::Legacy {
+            probe,
+            latest_snapshot,
+        }) => {
             let mut client = ClientObservedFacts::new(
                 observed,
                 &resolved.label,
@@ -411,10 +514,23 @@ pub fn diagnose(
             )
             .with_transport(TransportKind::from_label(&probe.transport).or(transport));
             client.rtt_ms = Some(probe.rtt_ms);
-            build(client, None, latest.as_ref().or(cached))
+            build(
+                client,
+                None,
+                latest_snapshot.as_deref(),
+                request.max_log_entries,
+                None,
+            )
         }
         Err(err) => {
             let message = err.to_string();
+            let capability_note = message
+                .contains("read_only_deferred:")
+                .then(|| {
+                    String::from(
+                        "Pairing helper was not running or had stale targets; read-only diagnostics did not start or restart it",
+                    )
+                });
             let client = ClientObservedFacts::new(
                 observed,
                 &resolved.label,
@@ -423,7 +539,13 @@ pub fn diagnose(
             )
             .with_transport(transport)
             .with_error(&message);
-            build(client, None, cached)
+            build(
+                client,
+                None,
+                cached,
+                request.max_log_entries,
+                capability_note,
+            )
         }
     };
     Ok(report)
@@ -433,12 +555,16 @@ fn build(
     client: ClientObservedFacts,
     daemon: Option<DaemonDiagnosticsPayload>,
     cached: Option<&SystemSnapshot>,
+    max_log_entries: u16,
+    capability_note: Option<String>,
 ) -> DiagnosticsReport {
     DiagnosticsReport::build(DiagnosticsInput {
         generated_at_ms: client.observed_at_ms,
         client,
         daemon,
         cached_snapshot: cached,
+        max_log_entries,
+        capability_note,
     })
 }
 

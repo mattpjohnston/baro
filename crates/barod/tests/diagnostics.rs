@@ -486,3 +486,269 @@ fn diagnostics_are_read_only_for_settings_policy_and_daemon_lifecycle() -> TestR
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn remote_diagnostics_request_over_local_socket_still_enforces_daemon_policy() -> TestResult {
+    let dir = scratch_dir("remote-over-uds")?;
+    let policy = write_policy(&dir, r#"{"remote_pairing_enabled": false}"#)?;
+    let sock = dir.join("b.sock");
+    let srv = spawn_sim(Some(policy), None)?;
+    let _h = srv.serve_unix(&sock)?;
+
+    // Local RequestDiagnostics succeeds on the local Unix socket, while RequestRemoteDiagnostics
+    // (sent by the SSH stdio proxy) must enforce the daemon's own denying policy and fail closed.
+    let mut local_stream = std::os::unix::net::UnixStream::connect(&sock)?;
+    write_frame(
+        &mut local_stream,
+        &ClientRequest::RequestRemoteDiagnostics {
+            protocol_version: PROTOCOL_VERSION,
+            max_log_entries: 8,
+        },
+    )?;
+    let reply =
+        read_frame_bounded::<_, ServerMessage>(&mut local_stream, Duration::from_secs(3), None)?;
+    match reply {
+        Some(ServerMessage::Error { message }) => {
+            assert!(
+                message.contains("permission_denied"),
+                "expected permission_denied, got {message}"
+            );
+        }
+        other => {
+            assert!(
+                matches!(other, Some(ServerMessage::Error { .. })),
+                "expected policy denial error, got {other:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct HintedCollector {
+    inner: SimCollector,
+}
+
+#[cfg(unix)]
+impl Collector for HintedCollector {
+    fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
+        let mut snap = self.inner.collect()?;
+        snap.frame = None;
+        snap.cpu.power_w = None;
+        Ok(snap)
+    }
+
+    fn diagnostic_hints(
+        &self,
+    ) -> Vec<(
+        baro_core::diagnostics::MetricId,
+        MetricDiagnosticStatus,
+        String,
+    )> {
+        vec![
+            (
+                baro_core::diagnostics::MetricId::FramePacing,
+                MetricDiagnosticStatus::DisabledProvider,
+                String::from("PresentMon service is disabled"),
+            ),
+            (
+                baro_core::diagnostics::MetricId::CpuPower,
+                MetricDiagnosticStatus::UnsupportedSensor,
+                String::from("IOReport did not report CPU power"),
+            ),
+        ]
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn collector_diagnostic_hints_flow_into_daemon_report_without_fabrication() -> TestResult {
+    let dir = scratch_dir("hints")?;
+    let sock = dir.join("b.sock");
+    let srv = DaemonServer::spawn(
+        HintedCollector {
+            inner: SimCollector::with_scenario(9, SimScenario::GamingStutter),
+        },
+        DaemonConfig::default(),
+    )?;
+    let _h = srv.serve_unix(&sock)?;
+
+    let report = run(DiagnosticsTarget::Local {
+        socket: Some(sock.clone()),
+    })?;
+    let frame = report
+        .metric(baro_core::diagnostics::MetricId::FramePacing)
+        .ok_or("frame pacing")?;
+    assert_eq!(frame.status, MetricDiagnosticStatus::DisabledProvider);
+    assert!(frame.detail.contains("PresentMon"));
+    let power = report
+        .metric(baro_core::diagnostics::MetricId::CpuPower)
+        .ok_or("cpu power")?;
+    assert_eq!(power.status, MetricDiagnosticStatus::UnsupportedSensor);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn explicit_target_validation_respects_inactive_local_tcp_scheme_and_failover_routes() -> TestResult
+{
+    // 1. Inactive saved host named "Local" must report InactiveHost, never dial local Unix daemon.
+    let mut registry = HostRegistry::default();
+    registry.upsert(baro_core::hosts::HostEntry {
+        label: HostId::new("Local")?,
+        endpoints: vec![baro_core::hosts::Endpoint::parse("tcp://192.0.2.1:47621")?],
+        icon: None,
+    });
+    registry.mark_inactive("Local");
+    let inactive_report = diagnose(
+        &request(DiagnosticsTarget::Host(String::from("Local"))),
+        &registry,
+    )?;
+    assert_eq!(
+        inactive_report.client.connection,
+        ConnectionState::InactiveHost
+    );
+    assert!(inactive_report.daemon.is_none());
+
+    // 2. --tcp must reject non-TCP schemes such as unix://.
+    let bad_tcp = diagnose(
+        &request(DiagnosticsTarget::Tcp(String::from(
+            "unix:///example/absent.sock",
+        ))),
+        &HostRegistry::default(),
+    );
+    assert!(bad_tcp.is_err(), "unix:// must be rejected under --tcp");
+
+    // 3. Explicit multi-endpoint targets preserve failover routes (dead route 0 -> live route 1).
+    let dir = scratch_dir("failover")?;
+    let policy = dir.join("missing-policy.jsonc");
+    let srv = spawn_sim(Some(policy), None)?;
+    let (live_addr, _h) = srv.serve_tcp("127.0.0.1:0")?;
+    let dead_listener = TcpListener::bind("127.0.0.1:0")?;
+    let dead_addr = dead_listener.local_addr()?;
+    drop(dead_listener);
+    let report = diagnose(
+        &request(DiagnosticsTarget::Endpoints {
+            label: String::from("alias-rig"),
+            endpoints: vec![
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{dead_addr}"))?,
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{live_addr}"))?,
+            ],
+        }),
+        &HostRegistry::default(),
+    )?;
+    report.validate()?;
+    assert_eq!(report.client.connection, ConnectionState::Connected);
+    assert_eq!(report.verdict, DiagnosticsVerdict::Healthy);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn legacy_fallback_uses_single_connection_and_never_masks_denial_with_cache() -> TestResult {
+    // 1. Endpoint 0 fails on attempt 1 (and would serve a DIFFERENT host on attempt 2 if re-tried),
+    //    while Endpoint 1 is a legacy daemon. Diagnostics must fetch probe + snapshot from Endpoint 1 alone.
+    let mut sim_legacy = SimCollector::with_scenario(5, SimScenario::AgentsMemory);
+    let legacy_frames = sim_legacy.preseed_history(2);
+    let expected_ts = legacy_frames.last().ok_or("legacy frame")?.timestamp_ms;
+    let (legacy_addr, legacy_h) = spawn_legacy_peer(legacy_frames)?;
+
+    let flaky_listener = TcpListener::bind("127.0.0.1:0")?;
+    let flaky_addr = flaky_listener.local_addr()?;
+    let flaky_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flaky_conns_srv = std::sync::Arc::clone(&flaky_conns);
+    let flaky_h = std::thread::spawn(move || {
+        let _ = flaky_listener.set_nonblocking(true);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let Ok((sock, _)) = flaky_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = flaky_conns_srv.fetch_add(1, Ordering::AcqRel);
+            // Drop immediately on attempt 1 so diagnostics fails over to Endpoint 1.
+            drop(sock);
+            break;
+        }
+    });
+
+    let report = diagnose(
+        &request(DiagnosticsTarget::Endpoints {
+            label: String::from("legacy-failover"),
+            endpoints: vec![
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{flaky_addr}"))?,
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{legacy_addr}"))?,
+            ],
+        }),
+        &HostRegistry::default(),
+    )?;
+    report.validate()?;
+    assert_eq!(
+        report.client.daemon_capability,
+        DaemonCapability::LegacyUnsupported
+    );
+    assert_eq!(report.client.last_sample_ms, Some(expected_ts));
+    assert_eq!(
+        flaky_conns.load(Ordering::Acquire),
+        1,
+        "endpoint 0 must not be re-dialed after endpoint 1 answered legacy probe"
+    );
+    let _ = flaky_h.join();
+    let _ = legacy_h.join();
+
+    // 2. Legacy peer denying backfill with permission_denied must return Denied and NOT cached metrics.
+    let deny_listener = TcpListener::bind("127.0.0.1:0")?;
+    let deny_addr = deny_listener.local_addr()?;
+    let deny_h = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let Ok((mut sock, _)) = deny_listener.accept() else {
+                break;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(3), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestDiagnostics { .. } if attempt == 0 => break,
+                    _ => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Error {
+                                message: String::from("permission_denied: revoked"),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut cached_sim = SimCollector::new(1);
+    let cached_snap = cached_sim.preseed_history(1).pop();
+    let denied_report = diagnose(
+        &DiagnoseRequest {
+            target: DiagnosticsTarget::Tcp(deny_addr.to_string()),
+            max_log_entries: 8,
+            dial_inactive: false,
+            cached_snapshot: cached_snap,
+        },
+        &HostRegistry::default(),
+    )?;
+    denied_report.validate()?;
+    assert_eq!(denied_report.verdict, DiagnosticsVerdict::Denied);
+    assert_eq!(denied_report.metrics, Vec::new());
+    let _ = deny_h.join();
+    Ok(())
+}

@@ -9,8 +9,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::report_redact::{contains_private_or_cmdline_token, is_safe_host_alias};
@@ -24,6 +26,12 @@ pub const DEFAULT_DIAGNOSTIC_LOG_ENTRIES: u16 = 32;
 pub const MAX_DIAGNOSTIC_LOG_ENTRIES: u16 = 64;
 /// Maximum characters in any redacted free-text diagnostics field.
 pub const MAX_DIAGNOSTIC_TEXT_CHARS: usize = 160;
+/// Maximum UTF-8 bytes accepted for any single wire string inside a diagnostics payload.
+const MAX_WIRE_STRING_BYTES: usize = MAX_DIAGNOSTIC_TEXT_CHARS * 4;
+/// Maximum metric rows accepted in one diagnostics payload.
+const MAX_WIRE_METRICS: usize = MetricId::ALL.len();
+/// Maximum log entries accepted in one wire diagnostics payload.
+const MAX_WIRE_LOGS: usize = MAX_DIAGNOSTIC_LOG_ENTRIES as usize;
 /// Placeholder substituted for redacted words.
 pub const REDACTED_WORD: &str = "[redacted]";
 
@@ -42,6 +50,77 @@ pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn deserialize_bounded_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedStrVisitor;
+
+    impl Visitor<'_> for BoundedStrVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a string of at most {MAX_WIRE_STRING_BYTES} bytes")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if v.len() > MAX_WIRE_STRING_BYTES {
+                return Err(E::custom("diagnostic wire string exceeds byte limit"));
+            }
+            Ok(v.to_owned())
+        }
+    }
+
+    deserializer.deserialize_str(BoundedStrVisitor)
+}
+
+fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedVecVisitor<T, const MAX: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for BoundedVecVisitor<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a sequence of at most {MAX} items")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if seq.size_hint().is_some_and(|hint| hint > MAX) {
+                return Err(de::Error::custom("diagnostic wire sequence exceeds limit"));
+            }
+            let cap = seq.size_hint().unwrap_or(0).min(MAX);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element()? {
+                if out.len() >= MAX {
+                    return Err(de::Error::custom("diagnostic wire sequence exceeds limit"));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(PhantomData))
+}
+
+fn deserialize_bounded_metrics<'de, D>(deserializer: D) -> Result<Vec<MetricDiagnosis>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, MetricDiagnosis, MAX_WIRE_METRICS>(deserializer)
+}
+
+fn deserialize_bounded_logs<'de, D>(deserializer: D) -> Result<Vec<DiagnosticLogEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, DiagnosticLogEntry, MAX_WIRE_LOGS>(deserializer)
 }
 
 /// Who observed a diagnostics fact.
@@ -226,6 +305,7 @@ pub struct MetricDiagnosis {
     pub status: MetricDiagnosticStatus,
     pub source: FactSource,
     pub observed_at_ms: u64,
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     pub detail: String,
 }
 
@@ -300,6 +380,7 @@ pub struct DiagnosticLogEntry {
     pub timestamp_ms: u64,
     pub level: LogLevel,
     pub category: LogCategory,
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     pub message: String,
 }
 
@@ -357,7 +438,9 @@ impl DiagnosticsAccess {
 pub struct DaemonHealthSummary {
     pub observed_at_ms: u64,
     pub source: FactSource,
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     pub host_label: String,
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     pub daemon_version: String,
     pub protocol_version: u32,
     pub instance_id: u64,
@@ -393,7 +476,9 @@ impl DaemonHealthSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonDiagnosticsPayload {
     pub health: DaemonHealthSummary,
+    #[serde(deserialize_with = "deserialize_bounded_metrics")]
     pub metrics: Vec<MetricDiagnosis>,
+    #[serde(deserialize_with = "deserialize_bounded_logs")]
     pub logs: Vec<DiagnosticLogEntry>,
     pub logs_omitted: u64,
 }
@@ -741,6 +826,10 @@ pub struct DiagnosticsInput<'a> {
     pub daemon: Option<DaemonDiagnosticsPayload>,
     /// Newest snapshot this client already holds (live cache or legacy fetch).
     pub cached_snapshot: Option<&'a SystemSnapshot>,
+    /// Caller's requested maximum number of log entries (clamped to `MAX_DIAGNOSTIC_LOG_ENTRIES`).
+    pub max_log_entries: u16,
+    /// Optional client-observed capability note (for example read-only deferral when a helper is idle).
+    pub capability_note: Option<String>,
 }
 
 /// Complete read-only `baro.diagnostics.v1` report.
@@ -823,12 +912,14 @@ impl DiagnosticsReport {
             mut client,
             daemon,
             cached_snapshot,
+            max_log_entries,
+            capability_note,
         } = input;
         client.source = FactSource::ClientLocal;
         if client.last_sample_ms.is_none() {
             client.last_sample_ms = cached_snapshot.map(|s| s.timestamp_ms);
         }
-        match client.connection {
+        let mut report = match client.connection {
             ConnectionState::AuthorizationDenied | ConnectionState::AccessRevoked => {
                 Self::denied(generated_at_ms, client)
             }
@@ -836,10 +927,16 @@ impl DiagnosticsReport {
                 Self::offline(generated_at_ms, client, cached_snapshot)
             }
             ConnectionState::Connected => match daemon {
-                Some(payload) => Self::connected(generated_at_ms, client, payload),
+                Some(payload) => Self::connected(generated_at_ms, client, payload, max_log_entries),
                 None => Self::legacy(generated_at_ms, client, cached_snapshot),
             },
+        };
+        if report.capability_note.is_none()
+            && let Some(note) = capability_note
+        {
+            report.capability_note = Some(redact_diagnostic_text(&note));
         }
+        report
     }
 
     fn empty(generated_at_ms: u64, client: ClientObservedFacts) -> Self {
@@ -962,9 +1059,11 @@ impl DiagnosticsReport {
         generated_at_ms: u64,
         mut client: ClientObservedFacts,
         payload: DaemonDiagnosticsPayload,
+        max_log_entries: u16,
     ) -> Self {
         client.daemon_capability = DaemonCapability::Full;
-        let payload = payload.sanitized(MAX_DIAGNOSTIC_LOG_ENTRIES);
+        let bound = max_log_entries.clamp(1, MAX_DIAGNOSTIC_LOG_ENTRIES);
+        let payload = payload.sanitized(bound);
         let health = payload.health;
         let mut metrics = payload.metrics;
         let stale = health.sample_is_stale();
@@ -974,6 +1073,8 @@ impl DiagnosticsReport {
                 "Daemon is running but its newest sample is old",
             );
         }
+        let incomplete_metrics = metrics.len() < MetricId::ALL.len()
+            || !metrics.iter().any(|m| m.metric == MetricId::CpuUsage);
         let mut recovery = Vec::new();
         if stale {
             recovery.push(RecoveryGuidance::new(RecoveryCode::CollectorStalled, &[]));
@@ -986,7 +1087,10 @@ impl DiagnosticsReport {
             ));
         }
         recovery.extend(recovery_for_metrics(&metrics));
-        let degraded = stale || recent_errors || metrics.iter().any(|m| m.status.is_missing());
+        let degraded = stale
+            || recent_errors
+            || incomplete_metrics
+            || metrics.iter().any(|m| m.status.is_missing());
         let mut report = Self::empty(generated_at_ms, client);
         report.verdict = if degraded {
             DiagnosticsVerdict::Degraded
@@ -997,6 +1101,11 @@ impl DiagnosticsReport {
         report.metrics = metrics;
         report.logs = payload.logs;
         report.logs_omitted = payload.logs_omitted;
+        if incomplete_metrics {
+            report.capability_note = Some(String::from(
+                "The daemon returned an incomplete metric list",
+            ));
+        }
         report.recovery = recovery;
         report
     }
@@ -1039,10 +1148,28 @@ impl DiagnosticsReport {
         )
     }
 
+    /// Human-readable source and observation timestamp for the metrics section.
+    #[must_use]
+    pub fn metrics_provenance_label(&self) -> Option<String> {
+        let first = self.metrics.first()?;
+        let source = if self.metrics.iter().all(|m| m.source == first.source) {
+            first.source.label()
+        } else {
+            "Mixed sources"
+        };
+        let newest = self
+            .metrics
+            .iter()
+            .map(|m| m.observed_at_ms)
+            .max()
+            .unwrap_or(self.generated_at_ms);
+        Some(format!("{source}, {}", format_utc_timestamp_ms(newest)))
+    }
+
     /// Service health fact rows shared by every interface.
     #[must_use]
     pub fn health_rows(&self) -> Vec<DiagnosticRow> {
-        let mut rows = Vec::with_capacity(10);
+        let mut rows = Vec::with_capacity(12);
         let transport = self.client.transport.map_or("", |t| t.label());
         let kind = match self.client.target_kind {
             TargetKind::Local => "local",
@@ -1080,23 +1207,47 @@ impl DiagnosticsReport {
         if let Some(d) = &self.daemon {
             self.push_daemon_rows(&mut rows, d);
         } else {
-            let service = match self.client.daemon_capability {
-                DaemonCapability::LegacyUnsupported => "Running, diagnostics unsupported",
-                _ => "Not reachable",
-            };
-            rows.push(DiagnosticRow::new(
-                "Service",
-                service,
-                DiagnosticTone::Muted,
-            ));
-            let last = format_last_sample(self.client.last_sample_age_ms());
-            rows.push(DiagnosticRow::new(
-                "Last sample",
-                last,
-                DiagnosticTone::Muted,
-            ));
+            self.push_client_only_rows(&mut rows);
         }
         rows
+    }
+
+    fn push_client_only_rows(&self, rows: &mut Vec<DiagnosticRow>) {
+        let (service, service_tone) = match (self.client.connection, self.client.daemon_capability)
+        {
+            (ConnectionState::AuthorizationDenied, _) => ("Access refused", DiagnosticTone::Error),
+            (ConnectionState::AccessRevoked, _) => ("Access revoked", DiagnosticTone::Error),
+            (ConnectionState::InactiveHost, _) => {
+                ("Not contacted (inactive host)", DiagnosticTone::Muted)
+            }
+            (_, DaemonCapability::LegacyUnsupported) => {
+                ("Running, diagnostics unsupported", DiagnosticTone::Muted)
+            }
+            _ => ("Not reachable", DiagnosticTone::Error),
+        };
+        rows.push(DiagnosticRow::new("Service", service, service_tone));
+        rows.push(DiagnosticRow::new(
+            "Observed",
+            format!(
+                "{} ({})",
+                format_utc_timestamp_ms(self.client.observed_at_ms),
+                self.client.source.label().to_lowercase()
+            ),
+            DiagnosticTone::Muted,
+        ));
+        let last = match (self.client.last_sample_ms, self.client.last_sample_age_ms()) {
+            (Some(ts), Some(age)) => format!(
+                "{} ago (cached {})",
+                format_duration_ms(age),
+                format_utc_timestamp_ms(ts)
+            ),
+            _ => String::from("No samples"),
+        };
+        rows.push(DiagnosticRow::new(
+            "Last sample",
+            last,
+            DiagnosticTone::Muted,
+        ));
     }
 
     fn push_daemon_rows(&self, rows: &mut Vec<DiagnosticRow>, d: &DaemonHealthSummary) {
@@ -1112,6 +1263,15 @@ impl DiagnosticsReport {
                 format_duration_secs(d.uptime_secs)
             ),
             DiagnosticTone::Normal,
+        ));
+        rows.push(DiagnosticRow::new(
+            "Observed",
+            format!(
+                "{} ({})",
+                format_utc_timestamp_ms(d.observed_at_ms),
+                d.source.label().to_lowercase()
+            ),
+            DiagnosticTone::Muted,
         ));
         rows.push(DiagnosticRow::new(
             "Version",
@@ -1256,6 +1416,20 @@ impl DiagnosticsReport {
         if full != self.daemon.is_some() {
             return Err(DiagnosticsError::Inconsistent("daemon capability"));
         }
+        if self.verdict == DiagnosticsVerdict::Healthy {
+            let Some(d) = &self.daemon else {
+                return Err(DiagnosticsError::Inconsistent("healthy without daemon"));
+            };
+            if self.metrics.len() < MetricId::ALL.len()
+                || self.metrics.iter().any(|m| m.status.is_missing())
+                || d.sample_is_stale()
+                || d.has_recent_collector_errors()
+            {
+                return Err(DiagnosticsError::Inconsistent(
+                    "healthy verdict with incomplete or degraded facts",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1389,11 +1563,10 @@ impl OsFamily {
     }
 }
 
-/// Classifies every metric from one snapshot using platform semantics.
+/// Classifies every metric from one snapshot conservatively.
 ///
-/// A missing CPU power reading means a permission-gated counter on Linux (RAPL) and macOS
-/// (`powermetrics`); missing frame pacing on Windows means the opt-in `PresentMon` provider is
-/// off. Everything else missing is an unsupported sensor.
+/// Snapshot-only classification never fabricates permission errors or disabled providers;
+/// real daemon collectors override missing entries with observed backend outcomes.
 #[must_use]
 pub fn classify_snapshot_metrics(
     snap: &SystemSnapshot,
@@ -1428,26 +1601,22 @@ pub fn classify_snapshot_metrics(
         .collect()
 }
 
-/// Platform reason for a metric absent from a snapshot.
+/// Conservative reason for a metric absent from a snapshot when no collector hint is available.
 #[must_use]
 pub const fn missing_metric_reason(
     metric: MetricId,
     os: OsFamily,
     has_gpu: bool,
 ) -> (MetricDiagnosticStatus, &'static str) {
-    use MetricDiagnosticStatus::{DisabledProvider, InsufficientPermissions, UnsupportedSensor};
+    use MetricDiagnosticStatus::UnsupportedSensor;
     match (metric, os) {
-        (MetricId::CpuPower, OsFamily::Linux) => (
-            InsufficientPermissions,
-            "Energy counters exist but need elevated read access",
-        ),
-        (MetricId::CpuPower, OsFamily::MacOs) => (
-            InsufficientPermissions,
-            "Power sampling needs administrator access on macOS",
+        (MetricId::CpuPower, OsFamily::Linux | OsFamily::MacOs) => (
+            UnsupportedSensor,
+            "CPU power was not reported in this sample",
         ),
         (MetricId::FramePacing, OsFamily::Windows) => (
-            DisabledProvider,
-            "The PresentMon frame timing provider is turned off",
+            UnsupportedSensor,
+            "No active frame pacing stream was reported",
         ),
         (MetricId::FramePacing, _) => (
             UnsupportedSensor,
@@ -1489,6 +1658,32 @@ pub const fn missing_metric_reason(
     }
 }
 
+fn introduces_credential_value(word: &str) -> bool {
+    let trimmed = word
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | ':'))
+        .to_ascii_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "authorization"
+            | "bearer"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "apikey"
+            | "api_key"
+            | "cookie"
+            | "jwt"
+    )
+}
+
+fn is_chained_auth_scheme(word: &str) -> bool {
+    let trimmed = word
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | ':'))
+        .to_ascii_lowercase();
+    matches!(trimmed.as_str(), "bearer" | "basic" | "digest" | "token")
+}
+
 /// Redacts credentials, flags and their values, paths, endpoint URIs, emails, IPs, hostnames
 /// and private IDs word by word, collapses whitespace and bounds length. Falls back to a
 /// generic placeholder when the result still trips the strict incident-report detector.
@@ -1501,12 +1696,18 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             && word
                 .trim_start_matches('-')
                 .starts_with(|c: char| c.is_ascii_alphabetic());
-        if redact_next || is_flag || contains_private_or_cmdline_token(word) {
+        let matched_sensitive =
+            is_flag || contains_private_or_cmdline_token(word) || introduces_credential_value(word);
+        if redact_next || matched_sensitive {
             if out.last() != Some(&REDACTED_WORD) {
                 out.push(REDACTED_WORD);
             }
-            // A flagged flag (`--token`) or credential key (`password:`) also hides its value.
-            redact_next = (is_flag && !word.contains('=')) || word.ends_with(':');
+            // A flagged flag (`--token`), credential key (`password:`, `Bearer`), or chained
+            // auth scheme (`Authorization: Basic <val>`) also hides the following token.
+            redact_next = (is_flag && !word.contains('='))
+                || (matched_sensitive
+                    && (word.ends_with(':') || introduces_credential_value(word)))
+                || (redact_next && is_chained_auth_scheme(word));
             continue;
         }
         redact_next = false;
@@ -1552,6 +1753,28 @@ pub fn format_duration_ms(ms: u64) -> String {
     } else {
         format_duration_secs(ms / 1_000)
     }
+}
+
+/// Formats Unix milliseconds as `YYYY-MM-DD HH:MM:SS UTC` (no external time crate needed).
+#[must_use]
+pub fn format_utc_timestamp_ms(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar, epoch 1970-01-01).
+    let z = (total_secs / 86_400).saturating_add(719_468);
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// Compact human duration for seconds (`12s`, `3m 4s`, `2h 5m`, `3d 4h`).
@@ -1610,6 +1833,24 @@ pub fn demo_report(
     target_kind: TargetKind,
     snap: &SystemSnapshot,
 ) -> DiagnosticsReport {
+    demo_report_with_max_logs(
+        scenario,
+        host_label,
+        target_kind,
+        snap,
+        DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+    )
+}
+
+/// Builds a deterministic demo report enforcing the caller's requested `max_log_entries` bound.
+#[must_use]
+pub fn demo_report_with_max_logs(
+    scenario: DemoDiagnosticsScenario,
+    host_label: &str,
+    target_kind: TargetKind,
+    snap: &SystemSnapshot,
+    max_log_entries: u16,
+) -> DiagnosticsReport {
     use DemoDiagnosticsScenario as S;
     let now = snap.timestamp_ms.saturating_add(400);
     let connection = match scenario {
@@ -1634,6 +1875,8 @@ pub fn demo_report(
         client,
         daemon,
         cached_snapshot: cached,
+        max_log_entries,
+        capability_note: None,
     })
 }
 
@@ -1671,7 +1914,7 @@ fn demo_payload(
     if scenario == DemoDiagnosticsScenario::Degraded {
         if let Some(m) = metrics.iter_mut().find(|m| m.metric == MetricId::CpuPower) {
             m.status = MetricDiagnosticStatus::InsufficientPermissions;
-            m.detail = String::from("Power sampling needs administrator access on macOS");
+            m.detail = String::from("Host energy counter denied read access");
         }
         errors = 3;
         let at = now.saturating_sub(12_000);
@@ -1799,6 +2042,7 @@ mod tests {
             Some(RecoveryCode::CheckRemoteConnection)
         );
 
+        // Snapshot-only classification never fabricates disabled providers or permission errors.
         let mut win = sim_snapshot(SimScenario::GamingStutter);
         win.frame = None;
         let metrics = classify_snapshot_metrics(&win, 1, FactSource::ClientLocal);
@@ -1806,7 +2050,16 @@ mod tests {
             .iter()
             .find(|m| m.metric == MetricId::FramePacing)
             .map(|m| m.status);
-        assert_eq!(frame, Some(MetricDiagnosticStatus::DisabledProvider));
+        assert_eq!(frame, Some(MetricDiagnosticStatus::UnsupportedSensor));
+
+        let mut mac = sim_snapshot(SimScenario::AgentsMemory);
+        mac.cpu.power_w = None;
+        let mac_metrics = classify_snapshot_metrics(&mac, 1, FactSource::ClientLocal);
+        let mac_power = mac_metrics
+            .iter()
+            .find(|m| m.metric == MetricId::CpuPower)
+            .map(|m| m.status);
+        assert_eq!(mac_power, Some(MetricDiagnosticStatus::UnsupportedSensor));
     }
 
     #[test]
@@ -1830,11 +2083,19 @@ mod tests {
                     10,
                 )),
                 cached_snapshot: Some(&snap),
+                max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+                capability_note: None,
             });
             assert!(report.daemon.is_none());
             assert_eq!(report.metrics, Vec::new());
             assert_eq!(report.logs, Vec::new());
             assert_eq!(report.recovery.first().map(|r| r.code), Some(code));
+            let service_row = report
+                .health_rows()
+                .into_iter()
+                .find(|r| r.label == "Service")
+                .map(|r| r.value);
+            assert_ne!(service_row.as_deref(), Some("Not reachable"));
             report.validate().expect("denied report validates");
         }
     }
@@ -1848,6 +2109,8 @@ mod tests {
             client,
             daemon: None,
             cached_snapshot: None,
+            max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+            capability_note: None,
         });
         assert_eq!(report.verdict, DiagnosticsVerdict::Degraded);
         assert_eq!(report.exit_code(), 3);
@@ -1866,6 +2129,10 @@ mod tests {
             "spawn barod --token sk-abc123def456 failed",
             "open /home/alice/.config/baro/hosts.json: denied",
             "Authorization: Bearer abcdef0123456789",
+            "Authorization: Bearer DEMO_VALUE",
+            "Bearer DEMO_VALUE",
+            "Authorization: Basic DEMO_VALUE",
+            "token DEMO_VALUE",
             "python train.py --api-key=hunter2 -p 8080",
             "password: hunter2",
         ];
@@ -1882,6 +2149,7 @@ mod tests {
                 "/home",
                 "hunter2",
                 "abcdef0123456789",
+                "DEMO_VALUE",
                 "8080",
                 "--token",
             ] {
@@ -1892,8 +2160,8 @@ mod tests {
             }
         }
         assert_eq!(
-            redact_diagnostic_text("Collector ready, sampling every 1000 ms"),
-            "Collector ready, sampling every 1000 ms"
+            redact_diagnostic_text("Collector ready, basic sensor readings every 1000 ms"),
+            "Collector ready, basic sensor readings every 1000 ms"
         );
         assert_eq!(safe_target_label("lab"), "lab");
         assert_eq!(safe_target_label("10.0.0.5"), REDACTED_LABEL);
@@ -1924,6 +2192,8 @@ mod tests {
             client,
             daemon: Some(payload),
             cached_snapshot: None,
+            max_log_entries: MAX_DIAGNOSTIC_LOG_ENTRIES,
+            capability_note: None,
         });
         report.validate().expect("sanitized report validates");
         assert_eq!(report.logs.len(), usize::from(MAX_DIAGNOSTIC_LOG_ENTRIES));
@@ -1935,6 +2205,98 @@ mod tests {
         assert!(!json.contains("/etc/shadow"));
         assert!(!json.contains("alice"));
         assert!(!json.contains("--evil"));
+    }
+
+    #[test]
+    fn caller_max_logs_and_wire_deserialization_bounds_are_enforced() {
+        let snap = sim_snapshot(SimScenario::MlDataloader);
+        for scenario in [
+            DemoDiagnosticsScenario::Healthy,
+            DemoDiagnosticsScenario::Degraded,
+        ] {
+            let report =
+                demo_report_with_max_logs(scenario, "linux-ml", TargetKind::Local, &snap, 1);
+            assert_eq!(report.logs.len(), 1, "{scenario:?}");
+            assert!(report.logs_omitted >= 2, "{scenario:?}");
+            report.validate().expect("bounded demo report validates");
+        }
+
+        // Live payload is bounded to caller's requested max_log_entries (e.g. 2), not hardcoded 64.
+        let payload = demo_payload(DemoDiagnosticsScenario::Degraded, "lab", &snap, 10);
+        let client =
+            ClientObservedFacts::new(10, "lab", TargetKind::Remote, ConnectionState::Connected);
+        let live_bounded = DiagnosticsReport::build(DiagnosticsInput {
+            generated_at_ms: 10,
+            client,
+            daemon: Some(payload.clone()),
+            cached_snapshot: None,
+            max_log_entries: 2,
+            capability_note: None,
+        });
+        assert_eq!(live_bounded.logs.len(), 2);
+        assert_eq!(live_bounded.logs_omitted, 2);
+
+        // Oversized wire vectors and strings are rejected during deserialization.
+        let mut oversized_logs = payload.clone();
+        oversized_logs.logs = (0..=usize::from(MAX_DIAGNOSTIC_LOG_ENTRIES))
+            .map(|i| DiagnosticLogEntry::new(i as u64, LogLevel::Info, LogCategory::Daemon, "ok"))
+            .collect();
+        let bytes = postcard::to_stdvec(&oversized_logs).expect("encode oversized logs");
+        assert!(postcard::from_bytes::<DaemonDiagnosticsPayload>(&bytes).is_err());
+
+        let mut oversized_str = payload;
+        oversized_str.health.host_label = "a".repeat(MAX_WIRE_STRING_BYTES + 1);
+        let str_bytes = postcard::to_stdvec(&oversized_str).expect("encode oversized str");
+        assert!(postcard::from_bytes::<DaemonDiagnosticsPayload>(&str_bytes).is_err());
+    }
+
+    #[test]
+    fn incomplete_metric_payloads_cannot_be_healthy_and_provenance_is_visible() {
+        let snap = sim_snapshot(SimScenario::MlDataloader);
+        let mut empty_metrics = demo_payload(DemoDiagnosticsScenario::Healthy, "lab", &snap, 10);
+        empty_metrics.metrics.clear();
+        let client =
+            ClientObservedFacts::new(10, "lab", TargetKind::Remote, ConnectionState::Connected);
+        let report = DiagnosticsReport::build(DiagnosticsInput {
+            generated_at_ms: 10,
+            client,
+            daemon: Some(empty_metrics),
+            cached_snapshot: None,
+            max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+            capability_note: None,
+        });
+        assert_eq!(report.verdict, DiagnosticsVerdict::Degraded);
+        assert!(report.capability_note.is_some());
+        report
+            .validate()
+            .expect("degraded incomplete report validates");
+
+        // Tampering an incomplete report to Healthy must fail validation.
+        let mut tampered = report;
+        tampered.verdict = DiagnosticsVerdict::Healthy;
+        assert!(matches!(
+            tampered.validate(),
+            Err(DiagnosticsError::Inconsistent(_))
+        ));
+
+        // Offline report exposes both observation time and cached sample timestamp + source.
+        let offline = demo_report(
+            DemoDiagnosticsScenario::Disconnected,
+            "lab",
+            TargetKind::Remote,
+            &snap,
+        );
+        let rows = offline.health_rows();
+        assert!(rows.iter().any(|r| r.label == "Observed"
+            && r.value.contains("UTC")
+            && r.value.contains("observed by this client")));
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Last sample" && r.value.contains("cached"))
+        );
+        let prov = offline.metrics_provenance_label().expect("provenance");
+        assert!(prov.contains("Observed by this client") && prov.contains("UTC"));
+        assert_eq!(format_utc_timestamp_ms(0), "1970-01-01 00:00:00 UTC");
     }
 
     #[test]
@@ -2009,6 +2371,7 @@ mod tests {
             "Status",
             "Connection",
             "Service",
+            "Observed",
             "Version",
             "Last sample",
             "Collector errors",

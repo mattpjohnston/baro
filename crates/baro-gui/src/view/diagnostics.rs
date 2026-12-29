@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use baro_core::diagnostics::MetricId;
 use baro_core::hosts::{Endpoint, PeerOrigin, PeerStatus};
 use baro_core::types::HostId;
@@ -64,8 +67,8 @@ impl BaroGuiView {
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
-        let generation = self.diagnostics.open(subject, metric);
-        self.start_diagnostics(generation, cx);
+        let (generation, cancel) = self.diagnostics.open(subject, metric);
+        self.start_diagnostics(generation, cancel, cx);
     }
 
     /// Opens diagnostics for the active host.
@@ -81,11 +84,18 @@ impl BaroGuiView {
         if self.diagnostics.subject().is_none() {
             return;
         }
-        let generation = self.diagnostics.begin_refresh();
-        self.start_diagnostics(generation, cx);
+        let Some((generation, cancel)) = self.diagnostics.begin_refresh() else {
+            return;
+        };
+        self.start_diagnostics(generation, cancel, cx);
     }
 
-    fn start_diagnostics(&mut self, generation: u64, cx: &mut Context<Self>) {
+    fn start_diagnostics(
+        &mut self,
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(subject) = self.diagnostics.subject().cloned() else {
             return;
         };
@@ -139,8 +149,9 @@ impl BaroGuiView {
                 let _ = self.diagnostics.finish(generation, result.map(|r| *r));
             }
             DiagnosticsJob::Live(request, registry) => {
-                let task =
-                    cx.background_spawn(async move { run_diagnostics_job(&request, &registry) });
+                let task = cx.background_spawn(async move {
+                    run_diagnostics_job(&request, &registry, &cancel)
+                });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |view, cx| {

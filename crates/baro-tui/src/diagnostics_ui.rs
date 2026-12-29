@@ -7,6 +7,8 @@
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -19,10 +21,10 @@ use ratatui::widgets::Paragraph;
 
 use baro_core::diagnostics::{
     DiagnosticLogEntry, DiagnosticTone, DiagnosticsReport, LogLevel, MetricDiagnosis,
-    MetricDiagnosticStatus, MetricId,
+    MetricDiagnosticStatus, MetricId, redact_diagnostic_text, safe_target_label,
 };
 use baro_core::hosts::HostRegistry;
-use barod::diagnostics::{DiagnoseRequest, diagnose};
+use barod::diagnostics::{DiagnoseRequest, DiagnosticsCancelSlot, diagnose_cancellable};
 
 use crate::app::AppState;
 use crate::theme::ThemePalette;
@@ -62,6 +64,7 @@ pub struct DiagnosticsJob {
     pub generation: u64,
     pub request: DiagnoseRequest,
     pub registry: HostRegistry,
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// Worker answer tagged with its request generation so superseded answers are dropped.
@@ -106,6 +109,7 @@ pub struct DiagnosticsUiState {
     loading: bool,
     generation: u64,
     pending_job: Option<DiagnosticsJob>,
+    cancel_slot: DiagnosticsCancelSlot,
     filter: String,
     editing_filter: bool,
     viewport: Cell<Viewport>,
@@ -113,21 +117,40 @@ pub struct DiagnosticsUiState {
 }
 
 impl DiagnosticsUiState {
-    /// Resets the view for `host_label`, keeping the generation counter so late answers drop.
+    /// Resets the view for `host_label`, cancelling any in-flight call and advancing generation.
     pub fn open(&mut self, host_label: &str, origin: DiagnosticsOrigin, focus: DiagnosticsFocus) {
+        self.cancel_slot.cancel();
         *self = Self {
             host_label: host_label.to_owned(),
             origin,
             focus,
-            generation: self.generation,
+            generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
     }
 
-    /// Host whose diagnostics are shown.
+    /// Cancels any in-flight or queued background call when closing the view.
+    pub fn close(&mut self) {
+        self.cancel_slot.cancel();
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = false;
+        self.pending_job = None;
+        self.editing_filter = false;
+    }
+
+    /// Raw peer label used internally to look up the peer slot.
     #[must_use]
     pub fn host_label(&self) -> &str {
         &self.host_label
+    }
+
+    /// Redacted host label safe for every rendered header and loading status line.
+    #[must_use]
+    pub fn display_host_label(&self) -> String {
+        self.report.as_ref().map_or_else(
+            || safe_target_label(&self.host_label),
+            |r| r.client.target_label.clone(),
+        )
     }
 
     /// Where the view was opened from.
@@ -178,8 +201,9 @@ impl DiagnosticsUiState {
         self.viewport.get().scroll
     }
 
-    /// Queues a live diagnose call; the previous report stays visible until the answer arrives.
+    /// Queues a live diagnose call; cancels any prior call while keeping the last report visible.
     pub fn request_live(&mut self, request: DiagnoseRequest, registry: HostRegistry) {
+        let cancel = self.cancel_slot.arm();
         self.generation = self.generation.wrapping_add(1);
         self.loading = true;
         self.error = None;
@@ -187,11 +211,13 @@ impl DiagnosticsUiState {
             generation: self.generation,
             request,
             registry,
+            cancel,
         });
     }
 
     /// Shows a locally built report (demo sessions), superseding any call in flight.
     pub fn show_report(&mut self, report: DiagnosticsReport) {
+        self.cancel_slot.cancel();
         self.generation = self.generation.wrapping_add(1);
         self.pending_job = None;
         self.apply_outcome(Ok(report));
@@ -199,6 +225,7 @@ impl DiagnosticsUiState {
 
     /// Shows why no report could be produced, superseding any call in flight.
     pub fn show_error(&mut self, message: impl Into<String>) {
+        self.cancel_slot.cancel();
         self.generation = self.generation.wrapping_add(1);
         self.pending_job = None;
         self.apply_outcome(Err(message.into()));
@@ -232,7 +259,7 @@ impl DiagnosticsUiState {
                 self.report = Some(report);
                 self.error = None;
             }
-            Err(message) => self.error = Some(message),
+            Err(message) => self.error = Some(redact_diagnostic_text(&message)),
         }
     }
 
@@ -382,7 +409,15 @@ impl DiagnosticsWorker {
                     while let Ok(newer) = job_rx.try_recv() {
                         job = newer;
                     }
-                    let outcome = diagnose(&job.request, &job.registry).map_err(|e| e.0);
+                    if job.cancel.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let outcome =
+                        diagnose_cancellable(&job.request, &job.registry, Some(&job.cancel))
+                            .map_err(|e| e.0);
+                    if job.cancel.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let result = DiagnosticsResult {
                         generation: job.generation,
                         outcome,
@@ -451,12 +486,7 @@ pub(crate) fn render_diagnostics(
     let width = usize::from(area.width);
     if let Some(hdr) = chrome.hdr {
         let status = if state.loading { "  checking…" } else { "" };
-        let label = state
-            .report
-            .as_ref()
-            .map_or(state.host_label.as_str(), |r| {
-                r.client.target_label.as_str()
-            });
+        let label = state.display_host_label();
         let suffix = format!("  host: {label}{status}");
         render_modal_header(frame, hdr, "Diagnostics", Some(&suffix), palette);
     }
@@ -609,7 +639,10 @@ fn body_layout(state: &DiagnosticsUiState, width: usize, palette: &ThemePalette)
         }
         return layout;
     };
-    section_title(&mut layout.lines, "Metrics", "", width, palette);
+    let metrics_extra = report
+        .metrics_provenance_label()
+        .map_or_else(String::new, |prov| format!("  {prov}"));
+    section_title(&mut layout.lines, "Metrics", &metrics_extra, width, palette);
     for diagnosis in &report.metrics {
         let focused = state.focused_metric == Some(diagnosis.metric);
         if focused {
@@ -648,7 +681,7 @@ fn push_health(
     }
     let Some(report) = state.report.as_ref() else {
         if state.loading {
-            let text = format!("Checking {}…", state.host_label);
+            let text = format!("Checking {}…", state.display_host_label());
             muted_lines(lines, &text, width, palette.text_secondary);
         }
         return;
@@ -1281,5 +1314,50 @@ mod tests {
         let job = app.diagnostics.take_job().expect("live diagnose job");
         assert!(!job.request.dial_inactive);
         assert!(job.request.cached_snapshot.is_some());
+        assert!(!job.cancel.load(Ordering::Acquire));
+
+        // Closing diagnostics cancels the active job and stops background loading.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(!app.diagnostics.is_loading());
+        assert!(!app.has_pending_background_work());
+        assert!(job.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn adhoc_ip_labels_are_redacted_while_loading_and_offline_provenance_is_visible() {
+        let mut state = DiagnosticsUiState::default();
+        state.open(
+            "10.0.0.5:47621",
+            DiagnosticsOrigin::Dashboard,
+            DiagnosticsFocus::Overview,
+        );
+        state.request_live(
+            DiagnoseRequest {
+                target: barod::diagnostics::DiagnosticsTarget::Local { socket: None },
+                max_log_entries: 8,
+                dial_inactive: false,
+                cached_snapshot: None,
+            },
+            HostRegistry::default(),
+        );
+        let loading_screen = render(&state, 110, 24);
+        assert!(!loading_screen.contains("10.0.0.5"), "{loading_screen}");
+        assert!(loading_screen.contains("redacted-host"), "{loading_screen}");
+
+        // Offline report visibly displays observation timestamp and client source.
+        state.show_report(demo_report(
+            DemoDiagnosticsScenario::Disconnected,
+            "lab",
+            TargetKind::Remote,
+            &snapshot(),
+        ));
+        let offline_screen = render(&state, 110, 32);
+        assert!(offline_screen.contains("Observed"), "{offline_screen}");
+        assert!(
+            offline_screen.contains("observed by this client"),
+            "{offline_screen}"
+        );
+        assert!(offline_screen.contains("UTC"), "{offline_screen}");
     }
 }

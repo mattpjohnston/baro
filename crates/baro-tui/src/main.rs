@@ -42,7 +42,10 @@ use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::backup_cli::{BackupAction, BackupCliError, run_backup_action};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
-use baro_tui::diagnostics_cli::{DiagnoseArgs, DiagnoseCliError, run_diagnose};
+use baro_tui::diagnostics_cli::{
+    DiagnoseArgs, DiagnoseCliError, EXIT_UNREACHABLE, EXIT_USAGE, run_diagnose,
+    sanitize_clap_diagnose_error, write_diagnose_json_error,
+};
 use baro_tui::diagnostics_ui::DiagnosticsWorker;
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
@@ -679,6 +682,19 @@ fn load_host_registry_sanitized(path: &Path) -> Result<HostRegistry, String> {
     })
 }
 
+const ROOT_VALUE_TAKING_FLAGS: &[&str] = &[
+    "-S",
+    "--host",
+    "--peer",
+    "--demo-scenario",
+    "--debug-state-out",
+    "--theme",
+    "--theme-file",
+    "--tick-ms",
+    "--markers-file",
+    "--open-report",
+];
+
 fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let mut expects_value = false;
     let mut found_baro_uri = false;
@@ -693,18 +709,7 @@ fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::
         if text == "--" {
             break;
         }
-        if matches!(
-            text,
-            "-S" | "--host"
-                | "--peer"
-                | "--demo-scenario"
-                | "--debug-state-out"
-                | "--theme"
-                | "--theme-file"
-                | "--tick-ms"
-                | "--markers-file"
-                | "--open-report"
-        ) {
+        if ROOT_VALUE_TAKING_FLAGS.contains(&text) {
             expects_value = true;
             continue;
         }
@@ -732,8 +737,44 @@ fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::
     rewritten
 }
 
+/// Returns `Some(json_requested)` when the invocation targets the `diagnose` subcommand,
+/// or `None` for any other subcommand or root invocation (including `--host diagnose`).
+fn detect_diagnose_invocation(raw_args: &[std::ffi::OsString]) -> Option<bool> {
+    let mut saw_diagnose = false;
+    let mut saw_json = false;
+    let mut expects_root_value = false;
+    for arg in raw_args.iter().skip(1) {
+        let Some(text) = arg.to_str() else {
+            expects_root_value = false;
+            continue;
+        };
+        if !saw_diagnose {
+            if expects_root_value {
+                expects_root_value = false;
+                continue;
+            }
+            if text == "--" {
+                return None;
+            }
+            if ROOT_VALUE_TAKING_FLAGS.contains(&text) {
+                expects_root_value = true;
+                continue;
+            }
+            if text == "diagnose" {
+                saw_diagnose = true;
+            } else if !text.starts_with('-') {
+                return None;
+            }
+        } else if text == "--json" {
+            saw_json = true;
+        }
+    }
+    saw_diagnose.then_some(saw_json)
+}
+
 fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
     let raw_args = normalize_positional_handoff_args(std::env::args_os().collect());
+    let diagnose_invocation = detect_diagnose_invocation(&raw_args);
     let matches = match Cli::command().try_get_matches_from(&raw_args) {
         Ok(matches) => matches,
         Err(err) => {
@@ -743,6 +784,19 @@ fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
             ) && let Some(inv) = automation_cli::detect_automation_command(&raw_args)
             {
                 return Err(automation_cli::emit_parse_error(inv, &err));
+            }
+            if let Some(json_requested) = diagnose_invocation
+                && err.use_stderr()
+            {
+                let message = sanitize_clap_diagnose_error(&err);
+                if json_requested {
+                    let mut out = io::stdout().lock();
+                    let _ = write_diagnose_json_error(&mut out, EXIT_USAGE, "usage", &message);
+                }
+                return Err(Box::new(DiagnoseCliError {
+                    exit_code: EXIT_USAGE,
+                    message,
+                }));
             }
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
                 let rendered = err.to_string();
@@ -951,12 +1005,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(run_backup_action(&action, &mut out)?);
             }
             Command::Diagnose(args) => {
+                let mut out = io::stdout().lock();
                 let registry = if args.demo {
                     HostRegistry::default()
                 } else {
-                    load_host_registry_sanitized(&default_hosts_registry_path())?
+                    match load_host_registry_sanitized(&default_hosts_registry_path()) {
+                        Ok(reg) => reg,
+                        Err(msg) => {
+                            if args.json {
+                                let _ = write_diagnose_json_error(
+                                    &mut out,
+                                    EXIT_UNREACHABLE,
+                                    "config",
+                                    &msg,
+                                );
+                            }
+                            return Err(Box::new(DiagnoseCliError {
+                                exit_code: EXIT_UNREACHABLE,
+                                message: msg,
+                            }));
+                        }
+                    }
                 };
-                let mut out = io::stdout().lock();
                 return Ok(run_diagnose(&args, &registry, &mut out)?);
             }
         }

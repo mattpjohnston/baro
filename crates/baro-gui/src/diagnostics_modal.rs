@@ -2,16 +2,21 @@
 //! guidance and bounded redacted Baro logs, built from the shared `baro.diagnostics.v1` report.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use baro_core::diagnostics::{
-    DEFAULT_DIAGNOSTIC_LOG_ENTRIES, DemoDiagnosticsScenario, DiagnosticLogEntry, DiagnosticTone,
-    DiagnosticsReport, FactSource, LogLevel, MetricDiagnosis, MetricId, RecoveryGuidance,
-    TargetKind, demo_report,
+    ConnectionState, DEFAULT_DIAGNOSTIC_LOG_ENTRIES, DaemonCapability, DemoDiagnosticsScenario,
+    DiagnosticLogEntry, DiagnosticTone, DiagnosticsReport, DiagnosticsVerdict, FactSource,
+    LogLevel, MetricDiagnosis, MetricId, RecoveryGuidance, TargetKind, demo_report,
+    redact_diagnostic_text, safe_target_label,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin};
 use baro_core::profiles::Metric;
 use baro_core::types::SystemSnapshot;
-use barod::diagnostics::{DiagnoseRequest, DiagnosticsTarget, diagnose};
+use barod::diagnostics::{
+    DiagnoseRequest, DiagnosticsCancelSlot, DiagnosticsTarget, diagnose_cancellable,
+};
 use gpui::{
     Context, Div, Hsla, MouseButton, ScrollHandle, SharedString, Stateful, div, point, prelude::*,
     px,
@@ -68,6 +73,7 @@ pub(crate) struct DiagnosticsModal {
     loading: bool,
     error: Option<String>,
     generation: u64,
+    cancel_slot: DiagnosticsCancelSlot,
     focus: DiagnosticsControl,
     pub(crate) status_epoch: u64,
     pub(crate) scroll: ScrollHandle,
@@ -95,18 +101,21 @@ impl DiagnosticsModal {
             loading: false,
             error: None,
             generation: 0,
+            cancel_slot: DiagnosticsCancelSlot::default(),
             focus: DiagnosticsControl::Filter,
             status_epoch: 0,
             scroll: ScrollHandle::new(),
         }
     }
 
-    /// Opens the drawer for `subject` and starts a run; returns the run generation.
+    /// Opens the drawer for `subject` and starts a run; cancels any prior run and returns its
+    /// generation and cancellation handle.
     pub(crate) fn open(
         &mut self,
         subject: DiagnosticsSubject,
         focus_metric: Option<MetricId>,
-    ) -> u64 {
+    ) -> (u64, Arc<AtomicBool>) {
+        self.cancel_slot.cancel();
         if self.subject.as_ref() != Some(&subject) {
             self.report = None;
             self.filter.clear();
@@ -116,16 +125,24 @@ impl DiagnosticsModal {
         self.open = true;
         self.focus = DiagnosticsControl::Filter;
         self.scroll = ScrollHandle::new();
-        self.begin_refresh()
+        self.start_run()
     }
 
-    /// Starts a new run, superseding any in flight; returns its generation.
-    pub(crate) fn begin_refresh(&mut self) -> u64 {
+    /// Starts a refresh run, coalescing redundant triggers while a live fetch is already running.
+    pub(crate) fn begin_refresh(&mut self) -> Option<(u64, Arc<AtomicBool>)> {
+        if self.loading {
+            return None;
+        }
+        Some(self.start_run())
+    }
+
+    fn start_run(&mut self) -> (u64, Arc<AtomicBool>) {
+        let cancel = self.cancel_slot.arm();
         self.generation = self.generation.wrapping_add(1);
         self.loading = true;
         self.error = None;
         self.status_epoch = self.status_epoch.wrapping_add(1);
-        self.generation
+        (self.generation, cancel)
     }
 
     /// Applies a finished run. Stale generations and results after close are dropped.
@@ -138,22 +155,37 @@ impl DiagnosticsModal {
             return false;
         }
         self.loading = false;
+        self.cancel_slot.clear();
         self.status_epoch = self.status_epoch.wrapping_add(1);
         match result {
             Ok(report) => {
                 self.report = Some(report);
                 self.error = None;
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => self.error = Some(redact_diagnostic_text(&err)),
         }
         true
     }
 
-    /// Closes the drawer and abandons any run in flight.
+    /// Closes the drawer and cancels any run in flight.
     pub(crate) fn close(&mut self) {
+        self.cancel_slot.cancel();
         self.open = false;
         self.loading = false;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Redacted host label safe for every header, subtitle, and loading message.
+    pub(crate) fn display_host_label(&self) -> String {
+        self.report.as_ref().map_or_else(
+            || {
+                self.subject.as_ref().map_or_else(
+                    || String::from("this host"),
+                    |s| safe_target_label(&s.label),
+                )
+            },
+            |r| r.client.target_label.clone(),
+        )
     }
 
     pub(crate) const fn subject(&self) -> Option<&DiagnosticsSubject> {
@@ -196,10 +228,7 @@ impl DiagnosticsModal {
 
     /// Live status text and tone for the strip under the header.
     pub(crate) fn status_line(&self) -> (String, DiagnosticTone) {
-        let host = self
-            .subject
-            .as_ref()
-            .map_or("this host", |s| s.label.as_str());
+        let host = self.display_host_label();
         if let Some(err) = &self.error {
             return (format!("Diagnostics failed: {err}"), DiagnosticTone::Error);
         }
@@ -209,22 +238,7 @@ impl DiagnosticsModal {
                 DiagnosticTone::Muted,
             ),
             (Some(_), true) => (format!("Refreshing {host}…"), DiagnosticTone::Muted),
-            (Some(report), false) => {
-                let missing = report.missing_metrics().count();
-                let text = if missing == 0 {
-                    format!(
-                        "{} · every expected reading is arriving",
-                        report.verdict.label()
-                    )
-                } else {
-                    format!(
-                        "{} · {missing} of {} readings need attention",
-                        report.verdict.label(),
-                        report.metrics.len()
-                    )
-                };
-                (text, report.verdict.tone())
-            }
+            (Some(report), false) => (report_status_summary(report), report.verdict.tone()),
         }
     }
 
@@ -360,12 +374,39 @@ pub(crate) fn plan_diagnostics_job(ctx: &DiagnosticsContext<'_>) -> DiagnosticsJ
     )
 }
 
-/// Runs a live diagnostics pass; blocks for up to the transport deadline.
+/// Runs a live diagnostics pass; stops early if `cancel` becomes `true`.
 pub(crate) fn run_diagnostics_job(
     request: &DiagnoseRequest,
     registry: &HostRegistry,
+    cancel: &AtomicBool,
 ) -> Result<DiagnosticsReport, String> {
-    diagnose(request, registry).map_err(|err| err.to_string())
+    diagnose_cancellable(request, registry, Some(cancel)).map_err(|err| err.to_string())
+}
+
+fn report_status_summary(report: &DiagnosticsReport) -> String {
+    match report.verdict {
+        DiagnosticsVerdict::Healthy => String::from("Healthy · every expected reading is arriving"),
+        DiagnosticsVerdict::Denied => format!(
+            "{} · no host details were shared",
+            report.client.connection.label()
+        ),
+        DiagnosticsVerdict::Unreachable => String::from("Unreachable · daemon did not answer"),
+        DiagnosticsVerdict::Degraded => {
+            let missing = report.missing_metrics().count();
+            if report.client.connection == ConnectionState::InactiveHost {
+                String::from("Degraded · restored host is inactive and was not contacted")
+            } else if missing > 0 {
+                format!(
+                    "Degraded · {missing} of {} readings need attention",
+                    report.metrics.len()
+                )
+            } else if report.client.daemon_capability == DaemonCapability::LegacyUnsupported {
+                String::from("Degraded · daemon predates diagnostics")
+            } else {
+                String::from("Degraded · check service health and logs")
+            }
+        }
+    }
 }
 
 /// Deterministic demo report for a simulated host (`mbp-m4` degraded, others healthy).
@@ -402,11 +443,16 @@ pub(crate) fn diagnostics_target(
             _ => DiagnosticsTarget::Local { socket: None },
         },
         PeerOrigin::Registry { key } => DiagnosticsTarget::Host(key.as_str().to_owned()),
-        PeerOrigin::CliAlias { .. } | PeerOrigin::CliAdHoc { .. } => DiagnosticsTarget::Host(
-            endpoints
-                .first()
-                .map_or_else(|| label.to_owned(), ToString::to_string),
-        ),
+        PeerOrigin::CliAlias { .. } | PeerOrigin::CliAdHoc { .. } => {
+            if endpoints.is_empty() {
+                DiagnosticsTarget::Host(label.to_owned())
+            } else {
+                DiagnosticsTarget::Endpoints {
+                    label: label.to_owned(),
+                    endpoints: endpoints.to_vec(),
+                }
+            }
+        }
     }
 }
 
@@ -477,7 +523,7 @@ pub(crate) fn render_diagnostics_modal(
     chrome: PlatformChrome,
     cx: &mut Context<BaroGuiView>,
 ) -> Stateful<Div> {
-    let host = modal.subject().map_or("host", |s| s.label.as_str());
+    let host = modal.display_host_label();
     let subtitle = format!("{host} · Read-only, never changes settings, access or services");
     let (status_text, status_tone) = modal.status_line();
     let radius = chrome.control_radius_px;
@@ -685,7 +731,39 @@ fn render_recovery(report: &DiagnosticsReport, pal: &GuiPalette) -> Stateful<Div
 }
 
 fn render_metrics(modal: &DiagnosticsModal, pal: &GuiPalette) -> Stateful<Div> {
-    let mut metrics = section("diagnostics-metrics", "Readings", false, pal);
+    let provenance = modal
+        .report()
+        .and_then(DiagnosticsReport::metrics_provenance_label);
+    let mut metrics = div()
+        .id("diagnostics-metrics")
+        .role(gpui::Role::Group)
+        .aria_label("Readings")
+        .pt_2()
+        .pb_1()
+        .border_t_1()
+        .border_color(pal.border_hairline)
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .pb_0p5()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_secondary)
+                        .child("Readings"),
+                )
+                .when_some(provenance, |el, prov| {
+                    el.child(muted_line("diagnostics-metrics-provenance", &prov, pal))
+                }),
+        );
     for row in modal.metric_rows() {
         let focused = Some(row.metric) == modal.focus_metric;
         let label = row.metric.label();
@@ -1030,6 +1108,7 @@ fn muted_line(id: &'static str, text: &str, pal: &GuiPalette) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use baro_core::diagnostics::{DiagnosticsVerdict, MetricDiagnosticStatus, RecoveryCode};
     use baro_core::sim::{SimCollector, SimScenario};
@@ -1053,7 +1132,7 @@ mod tests {
 
     fn opened(label: &str, metric: Option<MetricId>) -> (DiagnosticsModal, u64) {
         let mut modal = DiagnosticsModal::new();
-        let generation = modal.open(subject(label), metric);
+        let (generation, _) = modal.open(subject(label), metric);
         (modal, generation)
     }
 
@@ -1088,26 +1167,80 @@ mod tests {
     }
 
     #[test]
-    fn refresh_keeps_last_report_and_drops_stale_results() {
+    fn refresh_keeps_last_report_coalesces_inflight_and_cancels_on_close() {
         let snap = snapshot();
         let (mut modal, first) = opened("linux-ml", None);
+        // Redundant refresh while initial fetch is still loading is coalesced.
+        assert!(modal.begin_refresh().is_none());
+
         let report = demo_diagnostics_report("linux-ml", false, &snap);
         assert!(modal.finish(first, Ok(report.clone())));
 
-        let second = modal.begin_refresh();
+        let (second, second_cancel) = modal.begin_refresh().expect("refresh starts when idle");
+        assert!(
+            modal.begin_refresh().is_none(),
+            "coalesces while refreshing"
+        );
         assert!(modal.report().is_some(), "layout keeps the last report");
         assert_eq!(modal.status_line().0, "Refreshing linux-ml…");
         assert!(!modal.finish(first, Err(String::from("late"))));
+        assert!(!second_cancel.load(Ordering::Acquire));
         assert!(modal.finish(second, Err(String::from("timed out"))));
         assert_eq!(modal.status_line().0, "Diagnostics failed: timed out");
         assert_eq!(modal.status_line().1, DiagnosticTone::Error);
 
-        let third = modal.begin_refresh();
+        let (third, third_cancel) = modal.begin_refresh().expect("third refresh");
         modal.close();
+        assert!(
+            third_cancel.load(Ordering::Acquire),
+            "close cancels in-flight fetch"
+        );
         assert!(
             !modal.finish(third, Ok(report)),
             "closed drawer ignores results"
         );
+    }
+
+    #[test]
+    fn adhoc_labels_are_redacted_and_denied_or_offline_status_never_claims_healthy() {
+        let mut modal = DiagnosticsModal::new();
+        let (first_gen, _) = modal.open(subject("10.0.0.5:47621"), None);
+        assert_eq!(modal.display_host_label(), "redacted-host");
+        let loading = modal.status_line().0;
+        assert!(!loading.contains("10.0.0.5"), "{loading}");
+        assert!(loading.contains("redacted-host"), "{loading}");
+
+        let snap = snapshot();
+        for (scenario, expected_prefix) in [
+            (
+                DemoDiagnosticsScenario::Denied,
+                "Access denied · no host details",
+            ),
+            (
+                DemoDiagnosticsScenario::Revoked,
+                "Access revoked · no host details",
+            ),
+            (
+                DemoDiagnosticsScenario::Disconnected,
+                "Unreachable · daemon did not answer",
+            ),
+            (DemoDiagnosticsScenario::Legacy, "Degraded ·"),
+        ] {
+            let report = demo_report(scenario, "lab", TargetKind::Remote, &snap);
+            let _ = modal.open(subject("lab"), None);
+            let active_gen = modal.generation;
+            assert!(modal.finish(active_gen, Ok(report)));
+            let (status, _) = modal.status_line();
+            assert!(
+                status.starts_with(expected_prefix),
+                "{scenario:?}: expected {expected_prefix:?}, got {status:?}"
+            );
+            assert!(
+                !status.contains("every expected reading is arriving"),
+                "{scenario:?} must never claim readings are arriving: {status}"
+            );
+        }
+        assert_ne!(first_gen, modal.generation);
     }
 
     #[test]
@@ -1265,6 +1398,7 @@ mod tests {
         let registry = HostRegistry::default();
         let key = HostId::new("lab").expect("host id");
         let tcp = Endpoint::parse("tcp://10.0.0.5:7070").expect("tcp endpoint");
+        let backup_tcp = Endpoint::parse("tcp://10.0.0.6:7070").expect("backup tcp endpoint");
         let sock = PathBuf::from("/tmp/baro-test.sock");
         let unix = Endpoint::Unix(sock.clone());
         let cases = [
@@ -1290,8 +1424,11 @@ mod tests {
             ),
             (
                 PeerOrigin::CliAlias { label: key },
-                vec![tcp],
-                DiagnosticsTarget::Host(String::from("tcp://10.0.0.5:7070")),
+                vec![tcp.clone(), backup_tcp.clone()],
+                DiagnosticsTarget::Endpoints {
+                    label: String::from("lab"),
+                    endpoints: vec![tcp, backup_tcp],
+                },
             ),
         ];
         for (origin, endpoints, expected) in cases {

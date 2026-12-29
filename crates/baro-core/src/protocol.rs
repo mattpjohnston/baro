@@ -357,6 +357,13 @@ pub enum ClientRequest {
         protocol_version: u32,
         max_log_entries: u16,
     },
+    /// Same read-only diagnostics query, explicitly marked as forwarded by an SSH stdio proxy so
+    /// the persistent daemon enforces remote read-only device policy and strips local access logs
+    /// regardless of the proxy's environment (appended to preserve v3 discriminants).
+    RequestRemoteDiagnostics {
+        protocol_version: u32,
+        max_log_entries: u16,
+    },
 }
 
 /// Command sent over the capability-gated `baro-admin` remote configuration channel.
@@ -1232,6 +1239,19 @@ mod tests {
         assert_eq!(
             decoded,
             ClientRequest::RequestDiagnostics {
+                protocol_version: PROTOCOL_VERSION,
+                max_log_entries: 8,
+            }
+        );
+        let remote_diag = encode_message(&ClientRequest::RequestRemoteDiagnostics {
+            protocol_version: PROTOCOL_VERSION,
+            max_log_entries: 8,
+        })
+        .expect("remote diagnostics");
+        assert_eq!(remote_diag.first(), Some(&11));
+        assert_eq!(
+            decode_message::<ClientRequest>(&remote_diag).expect("decode remote"),
+            ClientRequest::RequestRemoteDiagnostics {
                 protocol_version: PROTOCOL_VERSION,
                 max_log_entries: 8,
             }

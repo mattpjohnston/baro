@@ -159,3 +159,256 @@ fn live_local_daemon_is_healthy_over_its_socket() -> TestResult {
     assert_eq!(daemon.instance_id, srv.instance_id());
     Ok(())
 }
+
+#[test]
+fn json_usage_errors_are_structured_and_redact_private_uris() -> TestResult {
+    let sb = Sandbox::create("json-usage")?;
+    for args in [
+        &["diagnose", "--max-logs", "0", "--json"][..],
+        &["diagnose", "--max-logs", "bad", "--json"][..],
+        &["diagnose", "--unknown-flag", "--json"][..],
+        &["diagnose", "--demo", "--demo-scenario", "nope", "--json"][..],
+        &["diagnose", "nope", "--json"][..],
+        &["diagnose", "--tcp", "unix:///example/absent.sock", "--json"][..],
+    ] {
+        let out = sb.baro(args)?;
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(
+            val.get("schema").and_then(serde_json::Value::as_str),
+            Some("baro.diagnostics.error.v1"),
+            "{args:?}"
+        );
+        assert_eq!(
+            val.get("exit_code").and_then(serde_json::Value::as_u64),
+            Some(2),
+            "{args:?}"
+        );
+        assert_eq!(
+            val.get("read_only").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "{args:?}"
+        );
+    }
+
+    // Repro: --demo ssh://example.invalid --json never echoes the private URI on stdout or stderr.
+    let uri_out = sb.baro(&["diagnose", "--demo", "ssh://example.invalid", "--json"])?;
+    assert_eq!(uri_out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&uri_out.stdout);
+    let stderr = String::from_utf8_lossy(&uri_out.stderr);
+    assert!(
+        !stdout.contains("example.invalid") && !stdout.contains("ssh://"),
+        "{stdout}"
+    );
+    assert!(
+        !stderr.contains("example.invalid") && !stderr.contains("ssh://"),
+        "{stderr}"
+    );
+    let val: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(
+        val.get("schema").and_then(serde_json::Value::as_str),
+        Some("baro.diagnostics.error.v1")
+    );
+
+    // Repro: --demo --json --max-logs 1 honors the requested cap in both healthy and degraded modes.
+    for args in [
+        &["diagnose", "--demo", "--json", "--max-logs", "1"][..],
+        &["diagnose", "mbp-m4", "--demo", "--json", "--max-logs", "1"][..],
+    ] {
+        let out = sb.baro(args)?;
+        let parsed = report(&out)?;
+        assert_eq!(parsed.logs.len(), 1, "{args:?}");
+        assert!(parsed.logs_omitted >= 2, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn inactive_saved_host_named_local_is_not_dialed_as_local_daemon() -> TestResult {
+    let sb = Sandbox::create("inactive-local")?;
+    fs::write(
+        sb.root.join("hosts.json"),
+        r#"{"hosts":[{"label":"Local","endpoints":[{"Tcp":{"host":"192.0.2.1","port":47621}}],"icon":null}],"inactive_hosts":["Local"]}"#,
+    )?;
+    let out = sb.baro(&["diagnose", "Local", "--json"])?;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let parsed = report(&out)?;
+    assert_eq!(parsed.client.connection, ConnectionState::InactiveHost);
+    assert!(parsed.daemon.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    let sb = Sandbox::create("pair-readonly")?;
+    let state_dir = sb.root.join("pair-state");
+    fs::create_dir_all(&state_dir)?;
+    // Write a stale helper_runtime.json whose recorded target disagrees with barod_tcp_target.
+    // On the ordinary dial path, PairHelperClient would send `helper.shutdown` and restart.
+    fs::write(
+        state_dir.join("helper_runtime.json"),
+        r#"{"pid":999999,"target":"127.0.0.1:41111","admin_target":null,"relay_url":null}"#,
+    )?;
+    fs::write(state_dir.join("barod_tcp_target"), "127.0.0.1:42222\n")?;
+
+    let helper_sock = sb.root.join("pair-helper.sock");
+    let listener = UnixListener::bind(&helper_sock)?;
+    listener.set_nonblocking(true)?;
+    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let methods_srv = Arc::clone(&methods);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let helper_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => continue,
+            });
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok()
+                && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
+            {
+                let method = req
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Ok(mut guard) = methods_srv.lock() {
+                    guard.push(method.clone());
+                }
+                let resp = if method == "status" {
+                    r#"{"ok":true,"status":200,"payload":{"endpoint_online":true,"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","relay_url":null,"direct_addrs":[],"grants":[],"pending":[]}}"#
+                } else {
+                    r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#
+                };
+                let _ = writeln!(stream, "{resp}");
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    // REASON(2026-12-29): Black-box CLI test runs the built `baro` binary with isolated pair helper env vars.
+    #[expect(clippy::disallowed_types)]
+    let out = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .args([
+            "diagnose",
+            "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--json",
+        ])
+        .env("XDG_CONFIG_HOME", sb.root.join("config"))
+        .env("XDG_RUNTIME_DIR", &sb.root)
+        .env("HOME", &sb.root)
+        .env("BARO_HOSTS_PATH", sb.root.join("hosts.json"))
+        .env("BARO_LENSES_PATH", sb.root.join("lenses.json"))
+        .env(
+            "BARO_DEVICE_POLICY_PATH",
+            sb.root.join("absent-policy.jsonc"),
+        )
+        .env("BARO_PAIR_HELPER_SOCK", &helper_sock)
+        .env("BARO_PAIR_STATE_DIR", &state_dir)
+        .output()?;
+
+    stop.store(true, Ordering::Release);
+    let _ = helper_thread.join();
+
+    let seen = methods.lock().map_or_default(|g| g.clone());
+    assert!(
+        seen.iter().any(|m| m == "status"),
+        "expected read-only status probe, saw {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|m| m == "helper.shutdown" || m == "dial"),
+        "diagnostics must NEVER shutdown/restart or dial stale helper; saw {seen:?}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let parsed = report(&out)?;
+    assert!(parsed.read_only);
+    assert!(
+        parsed
+            .capability_note
+            .as_deref()
+            .is_some_and(|n| n.contains("did not start or restart")),
+        "expected read-only deferral note: {parsed:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn clap_error_never_leaks_bearer_value_and_root_host_diagnose_is_not_hijacked() -> TestResult {
+    let sb = Sandbox::create("clap-redact-and-host")?;
+
+    let leaked_probe = sb.baro(&[
+        "diagnose",
+        "--demo",
+        "--demo-scenario",
+        "bad Authorization: Bearer DEMO_VALUE",
+        "--json",
+    ])?;
+    assert_eq!(leaked_probe.status.code(), Some(2), "{leaked_probe:?}");
+    let stdout = String::from_utf8_lossy(&leaked_probe.stdout);
+    let stderr = String::from_utf8_lossy(&leaked_probe.stderr);
+    assert!(!stdout.contains("DEMO_VALUE"), "stdout leaked: {stdout}");
+    assert!(!stderr.contains("DEMO_VALUE"), "stderr leaked: {stderr}");
+    assert!(
+        stderr.contains("--demo-scenario"),
+        "expected exact flag name in stderr: {stderr}"
+    );
+    let val: serde_json::Value = serde_json::from_slice(&leaked_probe.stdout)?;
+    assert_eq!(
+        val.get("schema").and_then(serde_json::Value::as_str),
+        Some("baro.diagnostics.error.v1")
+    );
+    assert_eq!(
+        val.get("exit_code").and_then(serde_json::Value::as_u64),
+        Some(2)
+    );
+
+    // Plain-text Clap errors (without `--json`) must also never echo raw values.
+    let plain_probe = sb.baro(&[
+        "diagnose",
+        "--demo",
+        "--demo-scenario",
+        "bad Authorization: Bearer DEMO_VALUE",
+    ])?;
+    assert_eq!(plain_probe.status.code(), Some(2), "{plain_probe:?}");
+    let plain_stdout = String::from_utf8_lossy(&plain_probe.stdout);
+    let plain_stderr = String::from_utf8_lossy(&plain_probe.stderr);
+    assert!(
+        !plain_stdout.contains("DEMO_VALUE"),
+        "plain stdout leaked: {plain_stdout}"
+    );
+    assert!(
+        !plain_stderr.contains("DEMO_VALUE"),
+        "plain stderr leaked: {plain_stderr}"
+    );
+    assert!(
+        plain_stderr.contains("--demo-scenario"),
+        "expected exact flag name in plain stderr: {plain_stderr}"
+    );
+
+    let root_host = sb.baro(&["--host", "diagnose", "--once", "--peer", "abc", "--json"])?;
+    assert_eq!(root_host.status.code(), Some(2), "{root_host:?}");
+    let root_stdout = String::from_utf8_lossy(&root_host.stdout);
+    let root_stderr = String::from_utf8_lossy(&root_host.stderr);
+    assert!(
+        !root_stdout.contains("baro.diagnostics.error.v1"),
+        "--host diagnose was hijacked as `baro diagnose`: {root_stdout}"
+    );
+    assert!(
+        root_stderr.contains("cannot combine `--peer` with `--once`"),
+        "expected root --peer/--once conflict error, got: {root_stderr}"
+    );
+    Ok(())
+}

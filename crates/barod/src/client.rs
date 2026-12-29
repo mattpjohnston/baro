@@ -1418,52 +1418,291 @@ pub enum DiagnosticsFetch {
         transport: String,
         rtt_ms: u32,
     },
-    /// A live legacy daemon that predates diagnostics; only its probe facts are available.
-    Legacy { probe: EndpointProbe },
+    /// A live legacy daemon that predates diagnostics; both probe metadata and the latest
+    /// snapshot come from the same legacy connection.
+    Legacy {
+        probe: EndpointProbe,
+        latest_snapshot: Option<Box<SystemSnapshot>>,
+    },
 }
 
-/// Requests read-only daemon diagnostics, falling back to a legacy probe when the daemon
-/// predates `RequestDiagnostics` (it closes the stream on the unknown request).
+fn read_small_text_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 4_096 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn pair_helper_runtime_is_stale(cfg: &crate::pairing::PairHelperConfig) -> bool {
+    let Some(raw) = read_small_text_file(&cfg.state_dir.join("helper_runtime.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let rt_target = val.get("target").and_then(serde_json::Value::as_str);
+    let rt_admin = val.get("admin_target").and_then(serde_json::Value::as_str);
+    let desired_target = cfg
+        .baro_tcp_target
+        .clone()
+        .or_else(|| read_small_text_file(&cfg.state_dir.join("barod_tcp_target")));
+    let desired_admin = cfg
+        .baro_admin_target
+        .clone()
+        .or_else(|| {
+            cfg.baro_admin_socket
+                .as_deref()
+                .map(|p| format!("unix:{}", p.display()))
+        })
+        .or_else(|| read_small_text_file(&cfg.state_dir.join("barod_admin_target")));
+    desired_target
+        .as_deref()
+        .is_some_and(|wanted| rt_target != Some(wanted))
+        || desired_admin
+            .as_deref()
+            .is_some_and(|wanted| rt_admin != Some(wanted))
+}
+
+/// Read-only preflight before dialing a `pair://` endpoint for diagnostics.
+///
+/// Guarantees diagnostics never spawns a stopped helper and never triggers a stale-target
+/// `helper.shutdown` + restart cycle.
+fn preflight_readonly_pair(relay_url: Option<&str>) -> io::Result<()> {
+    let cfg = crate::pairing::PairHelperConfig::from_env();
+    let client = crate::pairing::PairHelperClient::new(cfg.clone());
+    let eval = client.evaluate_policy();
+    if !eval.effective.remote_pairing_enabled {
+        let reason = eval
+            .error
+            .unwrap_or_else(|| String::from("remote_pairing_enabled is false"));
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("pairing disabled by device policy: {reason}"),
+        ));
+    }
+    if let Some(relay) = relay_url
+        && !eval.effective.allows_relay_url(relay)
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "pairing disabled by device policy: relay url is not allowlisted",
+        ));
+    }
+    match client.status() {
+        Ok(status) => match status.availability {
+            crate::pairing::PairAvailability::PolicyDisabled { reason } => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("pairing disabled by device policy: {reason}"),
+            )),
+            crate::pairing::PairAvailability::NotSupported { reason } => {
+                Err(io::Error::other(format!("read_only_deferred: {reason}")))
+            }
+            crate::pairing::PairAvailability::Idle => Err(io::Error::other(
+                "read_only_deferred: pairing helper is not running; diagnostics stay read-only and will not start it",
+            )),
+            crate::pairing::PairAvailability::Online if !status.endpoint_online => {
+                Err(io::Error::other(
+                    "read_only_deferred: pairing helper is not online; diagnostics stay read-only and will not start it",
+                ))
+            }
+            crate::pairing::PairAvailability::Online => {
+                if pair_helper_runtime_is_stale(&cfg) {
+                    return Err(io::Error::other(
+                        "read_only_deferred: pairing helper targets changed; diagnostics stay read-only and will not restart it",
+                    ));
+                }
+                Ok(())
+            }
+        },
+        Err(
+            crate::pairing::PairHelperError::PolicyDisabled(msg)
+            | crate::pairing::PairHelperError::PermissionDenied(msg),
+        ) => Err(io::Error::new(ErrorKind::PermissionDenied, msg)),
+        Err(err) => Err(io::Error::other(format!(
+            "read_only_deferred: pairing helper status unavailable: {err}"
+        ))),
+    }
+}
+
+fn connect_diagnostics_endpoint(
+    endpoint: &Endpoint,
+    resolved_tcp_addrs: Option<&[SocketAddr]>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<(BarodStream, String)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "diagnostics cancelled",
+        ));
+    }
+    match endpoint {
+        Endpoint::Pair {
+            endpoint_id,
+            relay_url,
+            host_id: _,
+            direct_addrs,
+        } => {
+            preflight_readonly_pair(relay_url.as_deref())?;
+            connect_pair(
+                endpoint_id,
+                relay_url.as_deref(),
+                direct_addrs,
+                cancel,
+                Some(deadline),
+            )
+        }
+        Endpoint::Ssh {
+            target,
+            port,
+            remote_bin,
+        } => connect_ssh(target, *port, remote_bin.as_deref(), None, cancel),
+        _ => connect_latest_endpoint(endpoint, resolved_tcp_addrs, deadline),
+    }
+}
+
+/// Queries a legacy daemon's probe metadata and newest buffered snapshot over ONE connection so
+/// multi-endpoint fallbacks can never combine facts from different daemons or mask denials.
+fn legacy_diagnostics_on_stream(
+    stream: &mut BarodStream,
+    transport: &str,
+    deadline: Option<Instant>,
+) -> Result<DiagnosticsFetch, RpcStreamError> {
+    if let Some(dl) = deadline {
+        let rem = remaining_deadline(dl).map_err(RpcStreamError::Retryable)?;
+        let _ = stream.set_write_timeout(Some(rem));
+        let _ = stream.set_read_timeout(Some(rem));
+    }
+    let t0 = Instant::now();
+    write_frame(stream, &ClientRequest::Ping { nonce: 1 })
+        .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?;
+    let pong = match deadline {
+        Some(dl) => read_server_msg_with_deadline(stream, dl)
+            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
+        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
+    };
+    match pong {
+        Some(ServerMessage::Pong { nonce: 1, .. }) => {}
+        Some(ServerMessage::Error { message }) => {
+            return Err(RpcStreamError::from_server_error(message));
+        }
+        _ => {
+            return Err(RpcStreamError::Retryable(CollectError::Parse(
+                String::from("unexpected ping response"),
+            )));
+        }
+    }
+    let rtt_ms = t0.elapsed().as_millis() as u32;
+
+    write_frame(
+        stream,
+        &ClientRequest::RequestBackfill {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+        },
+    )
+    .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?;
+
+    let details = read_hello_rpc_with_deadline(stream, deadline)?;
+    let (frames, _) = read_backfill_frames_with_deadline(stream, deadline, None)?;
+    let latest_snapshot = frames.into_iter().last().map(Box::new);
+    Ok(DiagnosticsFetch::Legacy {
+        probe: EndpointProbe {
+            host_id: details.host_id,
+            transport: transport.to_string(),
+            rtt_ms,
+            tick_ms: details.tick_ms,
+            history_len: details.history_len,
+            history_capacity: details.history_capacity,
+            instance_id: None,
+            persistent_daemon: None,
+        },
+        latest_snapshot,
+    })
+}
+
+/// Requests read-only daemon diagnostics, falling back to a single-connection legacy probe when
+/// the daemon predates `RequestDiagnostics`. Never starts or restarts `baro-net-pair`.
 ///
 /// # Errors
-/// Returns [`CollectError`] on connection failure, timeout, or a denial/revocation reply.
+/// Returns [`CollectError`] on connection failure, timeout, cancellation, or a denial/revocation reply.
 pub fn fetch_diagnostics(
     endpoints: &[Endpoint],
     max_log_entries: u16,
 ) -> Result<DiagnosticsFetch, CollectError> {
+    fetch_diagnostics_cancellable(endpoints, max_log_entries, None)
+}
+
+/// Like [`fetch_diagnostics`], stopping early whenever `cancel` becomes `true`.
+///
+/// # Errors
+/// Returns [`CollectError`] on connection failure, timeout, cancellation, or a denial/revocation reply.
+pub fn fetch_diagnostics_cancellable(
+    endpoints: &[Endpoint],
+    max_log_entries: u16,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiagnosticsFetch, CollectError> {
     const DIAGNOSTICS_NONCE: u64 = 0x4449_4147;
+    if endpoints.is_empty() {
+        return Err(CollectError::Io(String::from("no endpoints configured")));
+    }
     let req = ClientRequest::RequestDiagnostics {
         protocol_version: PROTOCOL_VERSION,
         max_log_entries,
     };
-    run_pipelined_rpc_with_fallback(
-        endpoints,
-        RPC_TIMEOUT,
-        |stream, transport, deadline| match send_pipelined_probe_and_read_first(
-            stream,
-            DIAGNOSTICS_NONCE,
-            &req,
-            deadline,
+    let mut last_err = CollectError::Io(String::from("no endpoint succeeded"));
+    for ep in endpoints {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(CollectError::Io(String::from("diagnostics cancelled")));
+        }
+        let single = std::slice::from_ref(ep);
+        match run_pipelined_rpc_with_connector(
+            single,
+            RPC_TIMEOUT,
+            |ep, resolved_tcp, deadline| {
+                connect_diagnostics_endpoint(ep, resolved_tcp, deadline, cancel)
+            },
+            |stream, transport, deadline| match send_pipelined_probe_and_read_first(
+                stream,
+                DIAGNOSTICS_NONCE,
+                &req,
+                deadline,
+            ) {
+                PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
+                    PipelinedRpcAttempt::Ok(DiagnosticsFetch::Supported {
+                        payload,
+                        transport: transport.to_string(),
+                        rtt_ms,
+                    })
+                }
+                PipelinedRpcAttempt::Ok(_) => PipelinedRpcAttempt::Failed(CollectError::Parse(
+                    String::from("expected diagnostics reply"),
+                )),
+                PipelinedRpcAttempt::FallbackNeeded(err) => {
+                    PipelinedRpcAttempt::FallbackNeeded(err)
+                }
+                PipelinedRpcAttempt::Failed(err) => PipelinedRpcAttempt::Failed(err),
+                PipelinedRpcAttempt::Terminal(err) => PipelinedRpcAttempt::Terminal(err),
+            },
+            legacy_diagnostics_on_stream,
         ) {
-            PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
-                PipelinedRpcAttempt::Ok(DiagnosticsFetch::Supported {
-                    payload,
-                    transport: transport.to_string(),
-                    rtt_ms,
-                })
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                let text = err.to_string();
+                if is_terminal_policy_or_auth_error(&text)
+                    || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                {
+                    return Err(err);
+                }
+                last_err = err;
             }
-            PipelinedRpcAttempt::Ok(_) => PipelinedRpcAttempt::Failed(CollectError::Parse(
-                String::from("expected diagnostics reply"),
-            )),
-            PipelinedRpcAttempt::FallbackNeeded(err) => PipelinedRpcAttempt::FallbackNeeded(err),
-            PipelinedRpcAttempt::Failed(err) => PipelinedRpcAttempt::Failed(err),
-            PipelinedRpcAttempt::Terminal(err) => PipelinedRpcAttempt::Terminal(err),
-        },
-        |stream, transport, deadline| {
-            legacy_probe_on_stream(stream, transport, deadline)
-                .map(|probe| DiagnosticsFetch::Legacy { probe })
-        },
-    )
+        }
+    }
+    Err(last_err)
 }
 
 fn build_validated_history(frames: Vec<SystemSnapshot>) -> Result<HistoryStore, HistoryFetchError> {

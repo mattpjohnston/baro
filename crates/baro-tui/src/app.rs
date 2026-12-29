@@ -2713,10 +2713,11 @@ impl AppState {
             PeerOrigin::Registry { key } if !key.as_str().eq_ignore_ascii_case("local") => {
                 DiagnosticsTarget::Host(key.as_str().to_owned())
             }
-            _ => slot.endpoints.first().map_or_else(
-                || DiagnosticsTarget::Host(slot.label.as_str().to_owned()),
-                |ep| DiagnosticsTarget::Host(ep.to_string()),
-            ),
+            _ if !slot.endpoints.is_empty() => DiagnosticsTarget::Endpoints {
+                label: slot.label.as_str().to_owned(),
+                endpoints: slot.endpoints.clone(),
+            },
+            _ => DiagnosticsTarget::Host(slot.label.as_str().to_owned()),
         }
     }
 
@@ -2724,12 +2725,16 @@ impl AppState {
         match self.diagnostics.handle_key(key) {
             DiagnosticsKeyOutcome::Ignore => LoopAction::Ignore,
             DiagnosticsKeyOutcome::Redraw => LoopAction::Redraw,
-            DiagnosticsKeyOutcome::Quit => LoopAction::Quit,
+            DiagnosticsKeyOutcome::Quit => {
+                self.diagnostics.close();
+                LoopAction::Quit
+            }
             DiagnosticsKeyOutcome::Refresh => {
                 self.refresh_diagnostics();
                 LoopAction::Redraw
             }
             DiagnosticsKeyOutcome::Close => {
+                self.diagnostics.close();
                 self.input_mode = match self.diagnostics.origin() {
                     DiagnosticsOrigin::Dashboard => InputMode::Normal,
                     DiagnosticsOrigin::HostSwitcher => InputMode::HostSwitcher,

@@ -122,6 +122,7 @@ struct PresentMonState {
     quarantined_exited: Option<Arc<AtomicBool>>,
     next_retry: Option<Instant>,
     backoff_step: u32,
+    last_outcome: crate::PresentMonOutcome,
 }
 
 impl PresentMonState {
@@ -131,6 +132,7 @@ impl PresentMonState {
             quarantined_exited: None,
             next_retry: None,
             backoff_step: 0,
+            last_outcome: crate::PresentMonOutcome::IdleNoTarget,
         }
     }
 
@@ -149,6 +151,11 @@ impl PresentMonState {
         if let Some(pm) = self.sampler.as_mut() {
             pm.clear_target();
         }
+        if self.last_outcome != crate::PresentMonOutcome::Unavailable
+            && self.last_outcome != crate::PresentMonOutcome::SessionBroken
+        {
+            self.last_outcome = crate::PresentMonOutcome::IdleNoTarget;
+        }
     }
 
     fn sample_target(
@@ -161,6 +168,7 @@ impl PresentMonState {
         if let Some(ref exited) = self.quarantined_exited {
             if !exited.load(Ordering::Acquire) {
                 // Keep a hung native worker quarantined until it exits so retries never accumulate threads.
+                self.last_outcome = crate::PresentMonOutcome::SessionBroken;
                 return None;
             }
             self.quarantined_exited = None;
@@ -174,6 +182,7 @@ impl PresentMonState {
                 self.sampler = Some(pm);
                 self.next_retry = None;
             } else {
+                self.last_outcome = crate::PresentMonOutcome::Unavailable;
                 self.schedule_retry(now);
                 return None;
             }
@@ -183,11 +192,16 @@ impl PresentMonState {
         match outcome {
             PresentMonPollOutcome::Sample(fm) => {
                 self.backoff_step = 0;
+                self.last_outcome = crate::PresentMonOutcome::ActiveSample;
                 Some(fm)
             }
-            PresentMonPollOutcome::NoData => None,
+            PresentMonPollOutcome::NoData => {
+                self.last_outcome = crate::PresentMonOutcome::RunningNoData;
+                None
+            }
             PresentMonPollOutcome::SessionBroken(exited) => {
                 self.sampler = None;
+                self.last_outcome = crate::PresentMonOutcome::SessionBroken;
                 if !exited.load(Ordering::Acquire) {
                     self.quarantined_exited = Some(exited);
                 }
@@ -670,6 +684,25 @@ fn fallback_proc_meta(name: Arc<str>) -> ResolvedProcMeta {
 }
 
 impl Collector for WindowsCollector {
+    fn diagnostic_hints(
+        &self,
+    ) -> Vec<(
+        baro_core::diagnostics::MetricId,
+        baro_core::diagnostics::MetricDiagnosticStatus,
+        String,
+    )> {
+        crate::presentmon_diagnostic_hint(self.presentmon.last_outcome)
+            .map(|(status, detail)| {
+                (
+                    baro_core::diagnostics::MetricId::FramePacing,
+                    status,
+                    String::from(detail),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
         let start = Instant::now();
         self.tick_seq = self.tick_seq.saturating_add(1);

@@ -23,7 +23,9 @@ use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::comparison::{partial_processes, peak_pair};
-use baro_core::diagnostics::{DiagnosticsAccess, LogCategory, LogLevel};
+use baro_core::diagnostics::{
+    DiagnosticsAccess, LogCategory, LogLevel, MetricDiagnosticStatus, MetricId,
+};
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
@@ -93,6 +95,7 @@ struct DaemonState {
     history: HistoryStore,
     seq: u64,
     host_id: HostId,
+    collector_hints: Vec<(MetricId, MetricDiagnosticStatus, String)>,
 }
 
 #[derive(Debug)]
@@ -269,6 +272,7 @@ impl DaemonServer {
                 history,
                 seq: 1,
                 host_id,
+                collector_hints: collector.diagnostic_hints(),
             }),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
@@ -564,6 +568,7 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
                     Err(p) => p.into_inner(),
                 };
                 guard.host_id = snap.host.id.clone();
+                guard.collector_hints = collector.diagnostic_hints();
                 guard.history.push(snap);
                 guard.history.compact_aged_processes(
                     AGED_FULL_RECENT_FRAMES,
@@ -1057,13 +1062,8 @@ fn serve_stream<R: Read, W: Write>(
                 return handle_shutdown_request(&mut writer, shared, privilege);
             }
             ClientRequest::PairingMutation { .. } | ClientRequest::RemoteConfigMutation { .. } => {
-                let msg = restricted_mutation_error(&req, privilege);
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Error {
-                        message: String::from(msg),
-                    },
-                )?;
+                let message = String::from(restricted_mutation_error(&req, privilege));
+                write_frame(&mut writer, &ServerMessage::Error { message })?;
                 return Ok(());
             }
             ClientRequest::RemoteConfig {
@@ -1125,7 +1125,8 @@ fn serve_stream<R: Read, W: Write>(
                 )?;
                 return Ok(());
             }
-            ClientRequest::RequestDiagnostics { .. } => {
+            ClientRequest::RequestDiagnostics { .. }
+            | ClientRequest::RequestRemoteDiagnostics { .. } => {
                 send_diagnostics(&mut writer, shared, privilege, persistent_daemon, &req)?;
             }
         }
@@ -1253,15 +1254,23 @@ fn send_diagnostics<W: Write>(
     persistent_daemon: bool,
     req: &ClientRequest,
 ) -> Result<(), ProtocolError> {
-    let ClientRequest::RequestDiagnostics {
-        protocol_version,
-        max_log_entries,
-    } = *req
-    else {
-        return Ok(());
+    let (protocol_version, max_log_entries, effective_privilege) = match *req {
+        ClientRequest::RequestDiagnostics {
+            protocol_version,
+            max_log_entries,
+        } => (protocol_version, max_log_entries, privilege),
+        ClientRequest::RequestRemoteDiagnostics {
+            protocol_version,
+            max_log_entries,
+        } => (
+            protocol_version,
+            max_log_entries,
+            ClientPrivilege::RemoteReadOnly,
+        ),
+        _ => return Ok(()),
     };
     check_request_protocol_version(writer, protocol_version)?;
-    let access = match diagnostics_access(shared, privilege) {
+    let access = match diagnostics_access(shared, effective_privilege) {
         Ok(access) => access,
         Err(message) => {
             shared.diag_log().record(
@@ -1291,6 +1300,7 @@ fn send_diagnostics<W: Write>(
             history_capacity: guard.history.capacity(),
             uptime_secs: shared.started_at.elapsed().as_secs(),
             latest: guard.history.latest().cloned(),
+            collector_hints: guard.collector_hints.clone(),
             access,
         }
     };
@@ -2117,7 +2127,8 @@ fn stdio_proxy_blocked_reason(req: &ClientRequest) -> Option<&'static str> {
         ClientRequest::RemoteConfigMutation { .. } | ClientRequest::RemoteConfig { .. } => Some(
             "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations over stdio proxy",
         ),
-        ClientRequest::RequestDiagnostics { .. } => {
+        ClientRequest::RequestDiagnostics { .. }
+        | ClientRequest::RequestRemoteDiagnostics { .. } => {
             let policy =
                 crate::pairing::evaluate_policy_file(&crate::pairing::default_policy_path());
             if policy
@@ -2138,25 +2149,81 @@ fn stdio_proxy_blocked_reason(req: &ClientRequest) -> Option<&'static str> {
     }
 }
 
-/// Downgrades a `Diagnostics` frame returned by the local Unix socket when proxying over SSH stdio
-/// so remote peers never receive `DiagnosticsAccess::Local` or `LogCategory::Access` entries.
+/// Outcome of verifying a server frame while at least one proxied diagnostics request is pending.
 #[cfg(unix)]
-fn downgrade_proxied_diagnostics_frame(payload: &[u8]) -> Option<([u8; 4], Vec<u8>)> {
-    let Ok(ServerMessage::Diagnostics(mut diag)) =
-        baro_core::protocol::decode_message::<ServerMessage>(payload)
-    else {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum ProxiedFrameAction {
+    /// Non-diagnostics control reply (such as pipelined `Pong`); forward unchanged without decrementing.
+    Passthrough,
+    /// Terminal server error reply to the diagnostics request; forward unchanged and decrement pending.
+    ConsumedPassthrough,
+    /// Verified and downgraded `Diagnostics` frame; forward rewritten bytes and decrement pending.
+    Rewritten([u8; 4], Vec<u8>),
+    /// Malformed, un-encodable, or unexpected frame; fail closed and emit an error frame instead.
+    Deny(&'static str),
+}
+
+/// Verifies and downgrades frames received while proxying diagnostics over SSH stdio.
+///
+/// Fails closed (returns [`ProxiedFrameAction::Deny`]) whenever decoding or re-encoding fails or
+/// an unexpected frame arrives so an unverified local diagnostics frame can never pass through.
+#[cfg(unix)]
+fn verify_proxied_diagnostics_frame(payload: &[u8]) -> ProxiedFrameAction {
+    let Ok(msg) = baro_core::protocol::decode_message::<ServerMessage>(payload) else {
+        return ProxiedFrameAction::Deny(
+            "permission_denied: refused unverified proxied diagnostics response",
+        );
     };
-    diag.health.access = DiagnosticsAccess::MonitoringReadOnly;
-    let before = diag.logs.len();
-    diag.logs
-        .retain(|entry| entry.category != LogCategory::Access);
-    diag.logs_omitted = diag
-        .logs_omitted
-        .saturating_add((before - diag.logs.len()) as u64);
-    let encoded = baro_core::protocol::encode_message(&ServerMessage::Diagnostics(diag)).ok()?;
-    let len = u32::try_from(encoded.len()).ok()?;
-    Some((len.to_be_bytes(), encoded))
+    match msg {
+        ServerMessage::Pong { .. } => ProxiedFrameAction::Passthrough,
+        ServerMessage::Error { .. } => ProxiedFrameAction::ConsumedPassthrough,
+        ServerMessage::Diagnostics(mut diag) => {
+            diag.health.access = DiagnosticsAccess::MonitoringReadOnly;
+            let before = diag.logs.len();
+            diag.logs
+                .retain(|entry| entry.category != LogCategory::Access);
+            diag.logs_omitted = diag
+                .logs_omitted
+                .saturating_add((before - diag.logs.len()) as u64);
+            let Ok(encoded) =
+                baro_core::protocol::encode_message(&ServerMessage::Diagnostics(diag))
+            else {
+                return ProxiedFrameAction::Deny(
+                    "permission_denied: failed to encode filtered diagnostics response",
+                );
+            };
+            let Ok(len) = u32::try_from(encoded.len()) else {
+                return ProxiedFrameAction::Deny(
+                    "permission_denied: filtered diagnostics response exceeds wire limit",
+                );
+            };
+            ProxiedFrameAction::Rewritten(len.to_be_bytes(), encoded)
+        }
+        _ => ProxiedFrameAction::Deny(
+            "permission_denied: unexpected response to proxied diagnostics request",
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn rewrite_stdio_proxy_request(req: ClientRequest) -> (ClientRequest, bool) {
+    match req {
+        ClientRequest::RequestDiagnostics {
+            protocol_version,
+            max_log_entries,
+        }
+        | ClientRequest::RequestRemoteDiagnostics {
+            protocol_version,
+            max_log_entries,
+        } => (
+            ClientRequest::RequestRemoteDiagnostics {
+                protocol_version,
+                max_log_entries,
+            },
+            true,
+        ),
+        other => (other, false),
+    }
 }
 
 /// Proxies stdin/stdout over an already-connected local Unix socket with explicit flushes after every read chunk.
@@ -2193,10 +2260,11 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     }
                     continue;
                 }
-                if matches!(req, ClientRequest::RequestDiagnostics { .. }) {
+                let (forwarded, is_diag) = rewrite_stdio_proxy_request(req);
+                if is_diag {
                     let _ = in_pending_diagnostics.fetch_add(1, Ordering::AcqRel);
                 }
-                if write_frame(&mut write_sock, &req).is_err() {
+                if write_frame(&mut write_sock, &forwarded).is_err() {
                     break;
                 }
             }
@@ -2215,12 +2283,34 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
             Err(_) if stdout_broken.load(Ordering::Acquire) => break,
             Err(err) => return Err(err),
         };
-        if pending_diagnostics.load(Ordering::Acquire) > 0
-            && let Some((new_header, new_payload)) = downgrade_proxied_diagnostics_frame(&payload)
-        {
-            let _ = pending_diagnostics.fetch_sub(1, Ordering::AcqRel);
-            header = new_header;
-            payload = new_payload;
+        let mut fail_closed = false;
+        if pending_diagnostics.load(Ordering::Acquire) > 0 {
+            match verify_proxied_diagnostics_frame(&payload) {
+                ProxiedFrameAction::Passthrough => {}
+                ProxiedFrameAction::ConsumedPassthrough => {
+                    let _ = pending_diagnostics.fetch_sub(1, Ordering::AcqRel);
+                }
+                ProxiedFrameAction::Rewritten(new_header, new_payload) => {
+                    let _ = pending_diagnostics.fetch_sub(1, Ordering::AcqRel);
+                    header = new_header;
+                    payload = new_payload;
+                }
+                ProxiedFrameAction::Deny(message) => {
+                    let _ = pending_diagnostics.fetch_sub(1, Ordering::AcqRel);
+                    fail_closed = true;
+                    let _guard = stdout_lock.lock();
+                    let mut stdout = io::stdout().lock();
+                    let _ = write_frame(
+                        &mut stdout,
+                        &ServerMessage::Error {
+                            message: String::from(message),
+                        },
+                    );
+                }
+            }
+        }
+        if fail_closed {
+            break;
         }
         let _guard = stdout_lock.lock();
         let mut stdout = io::stdout().lock();
@@ -2412,8 +2502,13 @@ mod tests {
         let raw =
             baro_core::protocol::encode_message(&ServerMessage::Diagnostics(Box::new(payload)))
                 .expect("encode");
-        let (hdr, downgraded) =
-            downgrade_proxied_diagnostics_frame(&raw).expect("downgrade diagnostics");
+        let (hdr, downgraded) = match verify_proxied_diagnostics_frame(&raw) {
+            ProxiedFrameAction::Rewritten(hdr, bytes) => (hdr, bytes),
+            other => {
+                assert!(matches!(other, ProxiedFrameAction::Rewritten(_, _)));
+                return;
+            }
+        };
         assert_eq!(u32::from_be_bytes(hdr) as usize, downgraded.len());
         let decoded: ServerMessage =
             baro_core::protocol::decode_message(&downgraded).expect("decode");
@@ -2431,5 +2526,46 @@ mod tests {
             Some(LogCategory::Daemon)
         );
         assert_eq!(diag.logs_omitted, 3);
+
+        // Pipelined Pong passes through; Error consumes pending; malformed or unexpected frames fail closed.
+        let pong = baro_core::protocol::encode_message(&ServerMessage::Pong {
+            nonce: 7,
+            server_ts_ms: 1,
+        })
+        .expect("pong");
+        assert_eq!(
+            verify_proxied_diagnostics_frame(&pong),
+            ProxiedFrameAction::Passthrough
+        );
+        let err = baro_core::protocol::encode_message(&ServerMessage::Error {
+            message: String::from("denied"),
+        })
+        .expect("err");
+        assert_eq!(
+            verify_proxied_diagnostics_frame(&err),
+            ProxiedFrameAction::ConsumedPassthrough
+        );
+        assert!(matches!(
+            verify_proxied_diagnostics_frame(&[0xff, 0xff, 0xff]),
+            ProxiedFrameAction::Deny(_)
+        ));
+        let ack = baro_core::protocol::encode_message(&ServerMessage::ShutdownAck { pid: 1 })
+            .expect("ack");
+        assert!(matches!(
+            verify_proxied_diagnostics_frame(&ack),
+            ProxiedFrameAction::Deny(_)
+        ));
+        let (rewritten, is_diag) = rewrite_stdio_proxy_request(ClientRequest::RequestDiagnostics {
+            protocol_version: PROTOCOL_VERSION,
+            max_log_entries: 8,
+        });
+        assert!(is_diag);
+        assert_eq!(
+            rewritten,
+            ClientRequest::RequestRemoteDiagnostics {
+                protocol_version: PROTOCOL_VERSION,
+                max_log_entries: 8,
+            }
+        );
     }
 }

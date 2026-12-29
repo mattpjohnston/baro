@@ -77,6 +77,7 @@ pub struct MacosCollector {
     proc_meta: HashMap<ProcKey, CachedMacosProcMeta>,
     denied_pids: HashSet<i32>,
     procargs_scratch: Vec<u8>,
+    last_cpu_power_outcome: crate::MacosPowerOutcome,
 }
 
 const _: fn() = || {
@@ -141,6 +142,7 @@ impl MacosCollector {
             proc_meta: HashMap::with_capacity(256),
             denied_pids: HashSet::with_capacity(256),
             procargs_scratch: Vec::with_capacity(16_384),
+            last_cpu_power_outcome: crate::MacosPowerOutcome::Priming,
         }
     }
 
@@ -261,14 +263,21 @@ impl MacosCollector {
         }
 
         let cpu_power_w = if power_raw.priming {
+            self.last_cpu_power_outcome = crate::MacosPowerOutcome::Priming;
             None
         } else {
-            resolve_macos_cpu_power_w(
+            let resolved = resolve_macos_cpu_power_w(
                 power_raw.cpu_w,
                 power_raw.cpu_alive,
                 power_raw.gpu_w,
                 smc_cpu_power,
-            )
+            );
+            self.last_cpu_power_outcome = if resolved.is_some() {
+                crate::MacosPowerOutcome::Available
+            } else {
+                crate::MacosPowerOutcome::Unavailable
+            };
+            resolved
         };
         (cpu_power_w, power_raw.gpu_w, temps, fan_rpm)
     }
@@ -281,6 +290,25 @@ impl Default for MacosCollector {
 }
 
 impl Collector for MacosCollector {
+    fn diagnostic_hints(
+        &self,
+    ) -> Vec<(
+        baro_core::diagnostics::MetricId,
+        baro_core::diagnostics::MetricDiagnosticStatus,
+        String,
+    )> {
+        crate::macos_power_diagnostic_hint(self.last_cpu_power_outcome)
+            .map(|(status, detail)| {
+                (
+                    baro_core::diagnostics::MetricId::CpuPower,
+                    status,
+                    String::from(detail),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
         let start = Instant::now();
         self.tick_counter = self.tick_counter.saturating_add(1);
