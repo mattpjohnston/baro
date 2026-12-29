@@ -90,10 +90,6 @@ fn exit_error(exit_code: u8, message: impl Into<String>) -> Box<dyn std::error::
     })
 }
 
-/// Minimum grace for writing a small JSON error document after an upstream transport timeout on
-/// a normal (non-blocked) pipe, while still bounding a blocked stdout pipe tightly.
-const ERROR_WRITE_FLOOR: Duration = Duration::from_millis(15);
-
 /// Writes `baro.error.v1` to stdout for machine readers, then fails with the stable exit code.
 fn fail(
     out: &mut impl Write,
@@ -109,8 +105,9 @@ fn fail(
     exit_error(err.exit_code(), err.message.clone())
 }
 
-/// Writes `baro.error.v1` to stdout bounded by `deadline` when `deadline` is set so a full
-/// stdout pipe never hangs past `--timeout-ms`, then returns the exact CLI exit error.
+/// Writes `baro.error.v1` to stdout bounded strictly by `deadline` (granting zero extra grace
+/// once `deadline` has expired) so a full stdout pipe never hangs past `--timeout-ms`, then
+/// returns the exact CLI exit error.
 fn fail_stdout_bounded(
     command: &str,
     json: bool,
@@ -120,8 +117,7 @@ fn fail_stdout_bounded(
     if json && let Ok(mut bytes) = serde_json::to_vec(&err.report(command)) {
         bytes.push(b'\n');
         if let Some(d) = deadline {
-            let write_deadline = d.max(Instant::now() + ERROR_WRITE_FLOOR);
-            let _ = write_bytes_bounded(io::stdout(), bytes, Some(write_deadline));
+            let _ = write_bytes_bounded(io::stdout(), bytes, Some(d));
         } else {
             let mut out = io::stdout().lock();
             let _ = out.write_all(&bytes);
@@ -519,13 +515,21 @@ pub(super) fn run_events_cmd(args: &EventsArgs) -> Result<(), Box<dyn std::error
     match outcome {
         Ok(outcome) if outcome.stop == StopReason::SessionUnresolved => Err(exit_error(
             baro_core::automation::EXIT_NO_MATCH,
-            "Session filter could not be resolved; see the hello line. Nothing was widened.",
+            if outcome.delivered > 0 {
+                "Session filter could not be resolved; see the hello line. Nothing was widened."
+            } else {
+                "Session filter could not be resolved; nothing was widened."
+            },
         )),
         Ok(_) => Ok(()),
         Err(err) => {
-            // Do not attempt a second stdout write when stdout itself timed out (may be mid-line
-            // or blocked on a full pipe); exit promptly with the exact non-zero error status.
-            if err.code == ErrorCode::Io && err.message.contains("timed out") {
+            // Do not attempt a second stdout write when stdout itself timed out or broke
+            // mid-record (which could block again or corrupt an already-truncated line).
+            let stdout_failed = err.code == ErrorCode::Io
+                && (err.message.contains("timed out")
+                    || err.message.contains("mid-record")
+                    || err.message.contains("flush failed"));
+            if stdout_failed {
                 return Err(exit_error(err.exit_code(), err.message));
             }
             Err(fail_stdout_bounded("events", true, &err, deadline))

@@ -25,7 +25,8 @@ use baro_core::collector::{CollectError, Collector};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_components};
 use baro_core::protocol::{
     ClientRequest, DaemonSessionMeta, DeltaDecoder, HistoryQuery, HistoryQueryRejection,
-    HistoryReply, PROTOCOL_VERSION, ServerMessage, read_frame_until, write_frame,
+    HistoryReply, HistorySampleSummary, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES, PROTOCOL_VERSION,
+    ServerMessage, read_frame_until, write_frame,
 };
 use baro_core::sim::{SIM_CADENCE_MS, SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
@@ -46,6 +47,7 @@ const REPLAY_BACKPRESSURE_GRACE: Duration = Duration::from_millis(5);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_AUTOMATION_BACKFILL_FRAMES: usize = 16_384;
 const MAX_AUTOMATION_BACKFILL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_AUTOMATION_SUMMARY_SAMPLES: usize = 65_536;
 const MAX_AUTOMATION_DNS_LOOKUPS: usize = 8;
 const SSH_DROP_JOIN_GRACE: Duration = Duration::from_millis(50);
 const SESSION_INFO_NONCE: u64 = 0x4134_3453;
@@ -656,6 +658,14 @@ impl Drop for BoundedSshStream {
         drop(self.stdin.take());
         drop(self.rx.take());
         if let Some(mut child) = self.child.take() {
+            // Kill the entire spawned process group on Unix so descendants holding inherited
+            // stdout open terminate immediately and cannot block reader cleanup.
+            #[cfg(unix)]
+            if let Ok(raw_pid) = i32::try_from(child.id())
+                && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+            {
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -687,9 +697,7 @@ impl Drop for BoundedSshStream {
     }
 }
 
-/// Deadline-aware RPC transport covering every `barod` endpoint type without starting fresh
-/// fallback timeout budgets or leaving SSH reads unbounded.
-enum AutomationStream {
+enum AutomationTransport {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
     Tcp(TcpStream),
@@ -697,66 +705,108 @@ enum AutomationStream {
     Ssh(BoundedSshStream),
 }
 
-impl Read for AutomationStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(s) => s.read(buf),
-            Self::Tcp(s) => s.read(buf),
-            Self::Pair(s) => s.read(buf),
-            Self::Ssh(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for AutomationStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(s) => s.write(buf),
-            Self::Tcp(s) => s.write(buf),
-            Self::Pair(s) => s.write(buf),
-            Self::Ssh(s) => s.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(s) => s.flush(),
-            Self::Tcp(s) => s.flush(),
-            Self::Pair(s) => s.flush(),
-            Self::Ssh(s) => s.flush(),
-        }
-    }
-}
-
-impl AutomationStream {
-    fn refresh_timeouts(&mut self, deadline: Instant) -> Result<(), CollectError> {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(CollectError::Io(String::from("timed out")));
-        }
-        let slice = Some(rem.max(Duration::from_millis(1)));
+impl AutomationTransport {
+    fn set_read_timeout(&mut self, timeout: Duration, deadline: Instant) {
+        let slice = Some(timeout.max(Duration::from_millis(1)));
         match self {
             #[cfg(unix)]
             Self::Unix(s) => {
                 let _ = s.set_read_timeout(slice);
-                let _ = s.set_write_timeout(slice);
             }
             Self::Tcp(s) => {
                 let _ = s.set_read_timeout(slice);
-                let _ = s.set_write_timeout(slice);
             }
             Self::Pair(s) => {
                 let _ = s.set_read_timeout(slice);
+            }
+            Self::Ssh(s) => {
+                s.deadline = deadline;
+            }
+        }
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration, deadline: Instant) {
+        let slice = Some(timeout.max(Duration::from_millis(1)));
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_write_timeout(slice);
+            }
+            Self::Tcp(s) => {
+                let _ = s.set_write_timeout(slice);
+            }
+            Self::Pair(s) => {
                 let _ = s.set_write_timeout(slice);
             }
             Self::Ssh(s) => {
                 s.deadline = deadline;
             }
         }
-        Ok(())
+    }
+}
+
+/// Deadline-aware RPC transport that recomputes remaining time and updates the underlying
+/// socket/stdio timeout before EVERY single read and write syscall.
+struct AutomationStream {
+    transport: AutomationTransport,
+    deadline: Instant,
+}
+
+impl Read for AutomationStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC deadline exceeded",
+            ));
+        }
+        self.transport.set_read_timeout(rem, self.deadline);
+        match &mut self.transport {
+            #[cfg(unix)]
+            AutomationTransport::Unix(s) => s.read(buf),
+            AutomationTransport::Tcp(s) => s.read(buf),
+            AutomationTransport::Pair(s) => s.read(buf),
+            AutomationTransport::Ssh(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for AutomationStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC deadline exceeded",
+            ));
+        }
+        self.transport.set_write_timeout(rem, self.deadline);
+        match &mut self.transport {
+            #[cfg(unix)]
+            AutomationTransport::Unix(s) => s.write(buf),
+            AutomationTransport::Tcp(s) => s.write(buf),
+            AutomationTransport::Pair(s) => s.write(buf),
+            AutomationTransport::Ssh(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC deadline exceeded",
+            ));
+        }
+        self.transport.set_write_timeout(rem, self.deadline);
+        match &mut self.transport {
+            #[cfg(unix)]
+            AutomationTransport::Unix(s) => s.flush(),
+            AutomationTransport::Tcp(s) => s.flush(),
+            AutomationTransport::Pair(s) => s.flush(),
+            AutomationTransport::Ssh(s) => s.flush(),
+        }
     }
 }
 
@@ -775,7 +825,7 @@ fn is_legacy_unsupported(message: &str) -> bool {
 }
 
 /// Connects to one endpoint respecting `deadline` across DNS lookup, TCP/pair/SSH connect,
-/// and socket/stdio I/O timeouts.
+/// and per-syscall socket/stdio I/O timeouts.
 fn connect_ep_with_deadline(
     ep: &Endpoint,
     deadline: Instant,
@@ -783,13 +833,13 @@ fn connect_ep_with_deadline(
     if deadline_expired(Some(deadline)) {
         return Err(CollectError::Io(String::from("timed out")));
     }
-    let mut stream = match ep {
+    let transport = match ep {
         Endpoint::Unix(path) => {
             #[cfg(unix)]
             {
                 let sock = std::os::unix::net::UnixStream::connect(path)
                     .map_err(|e| map_connect_io_err(&e))?;
-                AutomationStream::Unix(sock)
+                AutomationTransport::Unix(sock)
             }
             #[cfg(not(unix))]
             {
@@ -810,7 +860,7 @@ fn connect_ep_with_deadline(
                 }
                 match TcpStream::connect_timeout(&addr, slice) {
                     Ok(sock) => {
-                        connected = Some(AutomationStream::Tcp(sock));
+                        connected = Some(AutomationTransport::Tcp(sock));
                         break;
                     }
                     Err(err) => last_err = err,
@@ -832,7 +882,7 @@ fn connect_ep_with_deadline(
                 Some(deadline),
             )
             .map_err(|e| map_connect_io_err(&e))?;
-            AutomationStream::Pair(sock)
+            AutomationTransport::Pair(sock)
         }
         Endpoint::Ssh {
             target,
@@ -841,11 +891,16 @@ fn connect_ep_with_deadline(
         } => {
             let ssh =
                 BoundedSshStream::connect_ssh(target, *port, remote_bin.as_deref(), deadline)?;
-            AutomationStream::Ssh(ssh)
+            AutomationTransport::Ssh(ssh)
         }
     };
-    stream.refresh_timeouts(deadline)?;
-    Ok(stream)
+    if deadline_expired(Some(deadline)) {
+        return Err(CollectError::Io(String::from("timed out")));
+    }
+    Ok(AutomationStream {
+        transport,
+        deadline,
+    })
 }
 
 fn send_ping_and_request(
@@ -854,11 +909,9 @@ fn send_ping_and_request(
     req: &ClientRequest,
     deadline: Instant,
 ) -> Result<Option<ServerMessage>, CollectError> {
-    stream.refresh_timeouts(deadline)?;
     let ping = ClientRequest::Ping { nonce };
     write_frame(stream, &ping).map_err(|err| CollectError::Io(err.to_string()))?;
     write_frame(stream, req).map_err(|err| CollectError::Io(err.to_string()))?;
-    stream.refresh_timeouts(deadline)?;
     match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
         Ok(Some(ServerMessage::Pong { nonce: got, .. })) if got == nonce => {}
         Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
@@ -866,7 +919,6 @@ fn send_ping_and_request(
         Ok(None) => return Err(CollectError::Io(String::from("peer closed during ping"))),
         Err(err) => return Err(CollectError::Io(err.to_string())),
     }
-    stream.refresh_timeouts(deadline)?;
     read_frame_until::<_, ServerMessage>(stream, deadline, None)
         .map_err(|err| CollectError::Io(err.to_string()))
 }
@@ -970,7 +1022,6 @@ fn read_decoded_backfill_until(
     deadline: Instant,
     max_frames_cap: Option<usize>,
 ) -> Result<DecodedBackfill, CollectError> {
-    stream.refresh_timeouts(deadline)?;
     let max_frames = max_frames_cap.map_or(MAX_AUTOMATION_BACKFILL_FRAMES, |cap| {
         cap.min(MAX_AUTOMATION_BACKFILL_FRAMES)
     });
@@ -1014,7 +1065,6 @@ fn fetch_legacy_backfill_filtered(
                 )));
             }
         };
-    stream.refresh_timeouts(deadline)?;
     let retained_cap = max_frames.map_or(MAX_AUTOMATION_BACKFILL_FRAMES, |cap| {
         cap.min(MAX_AUTOMATION_BACKFILL_FRAMES)
     });
@@ -1113,6 +1163,176 @@ fn query_single_session_info(
     }
 }
 
+struct SummaryChunkFields {
+    host_id: HostId,
+    first_ms: u64,
+    last_ms: u64,
+    total_count: usize,
+    samples: Vec<HistorySampleSummary>,
+    done: bool,
+}
+
+/// Streaming validator for `HistoryReply::SummaryChunk` replies checking host ID consistency,
+/// range bounds, sample cap, monotonic timestamps, and exact delivered sample count.
+struct SummaryValidator {
+    host_id: HostId,
+    first_ms: u64,
+    last_ms: u64,
+    total_count: usize,
+    delivered: usize,
+    first_delivered_ms: Option<u64>,
+    last_delivered_ms: Option<u64>,
+}
+
+impl SummaryValidator {
+    fn from_first(first: &SummaryChunkFields) -> Result<Self, CollectError> {
+        if first.total_count > MAX_AUTOMATION_SUMMARY_SAMPLES {
+            return Err(CollectError::Parse(format!(
+                "history summary total {} exceeds client limit {MAX_AUTOMATION_SUMMARY_SAMPLES}",
+                first.total_count
+            )));
+        }
+        if first.total_count == 0 && (!first.samples.is_empty() || !first.done) {
+            return Err(CollectError::Parse(String::from(
+                "malformed empty history summary chunk",
+            )));
+        }
+        if first.total_count > 0 && first.first_ms > first.last_ms {
+            return Err(CollectError::Parse(String::from(
+                "malformed history summary range",
+            )));
+        }
+        let mut validator = Self {
+            host_id: first.host_id.clone(),
+            first_ms: first.first_ms,
+            last_ms: first.last_ms,
+            total_count: first.total_count,
+            delivered: 0,
+            first_delivered_ms: None,
+            last_delivered_ms: None,
+        };
+        validator.ingest(first)?;
+        Ok(validator)
+    }
+
+    fn ingest(&mut self, chunk: &SummaryChunkFields) -> Result<(), CollectError> {
+        if chunk.samples.len() > MAX_HISTORY_SUMMARY_CHUNK_SAMPLES {
+            return Err(CollectError::Parse(format!(
+                "history summary chunk exceeds {MAX_HISTORY_SUMMARY_CHUNK_SAMPLES} samples"
+            )));
+        }
+        if chunk.host_id != self.host_id
+            || chunk.first_ms != self.first_ms
+            || chunk.last_ms != self.last_ms
+            || chunk.total_count != self.total_count
+        {
+            return Err(CollectError::Parse(String::from(
+                "inconsistent metadata across history summary chunks",
+            )));
+        }
+        if self.delivered.saturating_add(chunk.samples.len()) > self.total_count {
+            return Err(CollectError::Parse(String::from(
+                "history summary samples exceed advertised total count",
+            )));
+        }
+        for row in &chunk.samples {
+            if self
+                .last_delivered_ms
+                .is_some_and(|prev| row.timestamp_ms <= prev)
+            {
+                return Err(CollectError::Parse(String::from(
+                    "history summary timestamps are not strictly increasing",
+                )));
+            }
+            if row.timestamp_ms < self.first_ms || row.timestamp_ms > self.last_ms {
+                return Err(CollectError::Parse(String::from(
+                    "history summary sample outside advertised range",
+                )));
+            }
+            if self.first_delivered_ms.is_none() {
+                self.first_delivered_ms = Some(row.timestamp_ms);
+            }
+            self.last_delivered_ms = Some(row.timestamp_ms);
+        }
+        self.delivered = self.delivered.saturating_add(chunk.samples.len());
+        if chunk.done {
+            if self.delivered != self.total_count {
+                return Err(CollectError::Parse(String::from(
+                    "history summary final count does not match advertised total",
+                )));
+            }
+            if self.total_count > 0
+                && (self.first_delivered_ms != Some(self.first_ms)
+                    || self.last_delivered_ms != Some(self.last_ms))
+            {
+                return Err(CollectError::Parse(String::from(
+                    "history summary bounds do not match delivered samples",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn into_bounds(self, endpoint: Endpoint) -> DaemonBounds {
+        DaemonBounds {
+            endpoint,
+            host_id: self.host_id.as_str().to_owned(),
+            tick_ms: SIM_CADENCE_MS,
+            history_len: self.total_count,
+            history_capacity: self.total_count.max(1),
+            oldest_ts_ms: (self.total_count > 0).then_some(self.first_ms),
+            latest_ts_ms: (self.total_count > 0).then_some(self.last_ms),
+            last_evicted_ts_ms: None,
+        }
+    }
+}
+
+fn validate_summary_stream<R: Read>(
+    ep: &Endpoint,
+    first: &SummaryChunkFields,
+    stream: &mut R,
+    deadline: Instant,
+) -> Result<DaemonBounds, CollectError> {
+    let mut validator = SummaryValidator::from_first(first)?;
+    let mut done = first.done;
+    while !done {
+        match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
+            Ok(Some(ServerMessage::History(HistoryReply::SummaryChunk {
+                host_id,
+                first_ms,
+                last_ms,
+                total_count,
+                samples,
+                done: chunk_done,
+            }))) => {
+                let chunk = SummaryChunkFields {
+                    host_id,
+                    first_ms,
+                    last_ms,
+                    total_count,
+                    samples,
+                    done: chunk_done,
+                };
+                validator.ingest(&chunk)?;
+                done = chunk_done;
+            }
+            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
+            Ok(None) => {
+                return Err(CollectError::Parse(String::from(
+                    "peer closed before history summary completed",
+                )));
+            }
+            Ok(Some(_)) => {
+                return Err(CollectError::Parse(String::from(
+                    "unexpected message during history summary",
+                )));
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        }
+    }
+    Ok(validator.into_bounds(ep.clone()))
+}
+
 fn query_legacy_summary_bounds(
     ep: &Endpoint,
     deadline: Instant,
@@ -1131,49 +1351,21 @@ fn query_legacy_summary_bounds(
             first_ms,
             last_ms,
             total_count,
+            samples,
             done,
-            ..
-        })) => {
-            if !done {
-                stream.refresh_timeouts(deadline)?;
-                loop {
-                    match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
-                        Ok(Some(ServerMessage::History(HistoryReply::SummaryChunk {
-                            done: chunk_done,
-                            ..
-                        }))) => {
-                            if chunk_done {
-                                break;
-                            }
-                        }
-                        Ok(Some(ServerMessage::Error { message })) => {
-                            return Err(CollectError::Io(message));
-                        }
-                        Ok(None) => {
-                            return Err(CollectError::Parse(String::from(
-                                "peer closed before history summary completed",
-                            )));
-                        }
-                        Ok(Some(_)) => {
-                            return Err(CollectError::Parse(String::from(
-                                "unexpected message during history summary",
-                            )));
-                        }
-                        Err(err) => return Err(CollectError::Io(err.to_string())),
-                    }
-                }
-            }
-            Ok(DaemonBounds {
-                endpoint: ep.clone(),
-                host_id: host_id.as_str().to_owned(),
-                tick_ms: SIM_CADENCE_MS,
-                history_len: total_count,
-                history_capacity: total_count.max(1),
-                oldest_ts_ms: (total_count > 0).then_some(first_ms),
-                latest_ts_ms: (total_count > 0).then_some(last_ms),
-                last_evicted_ts_ms: None,
-            })
-        }
+        })) => validate_summary_stream(
+            ep,
+            &SummaryChunkFields {
+                host_id,
+                first_ms,
+                last_ms,
+                total_count,
+                samples,
+                done,
+            },
+            &mut stream,
+            deadline,
+        ),
         Some(ServerMessage::History(HistoryReply::Rejected(HistoryQueryRejection::Empty))) => {
             Ok(DaemonBounds {
                 endpoint: ep.clone(),
@@ -1702,6 +1894,59 @@ pub fn write_bytes_bounded<W: Write + Send + 'static>(
     written
 }
 
+enum RecordWriteError {
+    CleanClose,
+    PartialOrIo(String),
+}
+
+/// Writes one complete NDJSON line, classifying `BrokenPipe`/`ConnectionReset`/`WriteZero` as a
+/// clean reader close ONLY at a record boundary (`written == 0`). A partial mid-line break
+/// returns an explicit error so truncated JSON never exits 0.
+fn write_record(out: &mut impl Write, line: &[u8]) -> Result<(), RecordWriteError> {
+    let mut written = 0_usize;
+    while written < line.len() {
+        let Some(rest) = line.get(written..) else {
+            break;
+        };
+        match out.write(rest) {
+            Ok(0) => {
+                return Err(if written == 0 {
+                    RecordWriteError::CleanClose
+                } else {
+                    RecordWriteError::PartialOrIo(format!(
+                        "output closed mid-record after {written}/{} bytes",
+                        line.len()
+                    ))
+                });
+            }
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if written == 0
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+            {
+                return Err(RecordWriteError::CleanClose);
+            }
+            Err(err) => {
+                return Err(RecordWriteError::PartialOrIo(if written > 0 {
+                    format!(
+                        "output interrupted mid-record after {written}/{} bytes: {err}",
+                        line.len()
+                    )
+                } else {
+                    err.to_string()
+                }));
+            }
+        }
+    }
+    out.flush().map_err(|err| {
+        RecordWriteError::PartialOrIo(format!("flush failed after writing record: {err}"))
+    })
+}
+
 fn writer_loop(shared: &WriterShared, out: &mut impl Write) {
     loop {
         let line = {
@@ -1722,27 +1967,20 @@ fn writer_loop(shared: &WriterShared, out: &mut impl Write) {
             st.in_flight = true;
             bytes
         };
-        let res = out.write_all(&line).and_then(|()| out.flush());
+        let res = write_record(out, &line);
         let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.in_flight = false;
         match res {
             Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::WriteZero
-                ) =>
-            {
+            Err(RecordWriteError::CleanClose) => {
                 st.closed = true;
                 st.pending = None;
                 drop(st);
                 shared.drained.notify_all();
                 break;
             }
-            Err(err) => {
-                st.io_error = Some(err.to_string());
+            Err(RecordWriteError::PartialOrIo(msg)) => {
+                st.io_error = Some(msg);
                 st.pending = None;
                 drop(st);
                 shared.drained.notify_all();
@@ -2072,7 +2310,11 @@ pub fn run_events_with_deadline<W: Write + Send + 'static>(
             return Ok(EventsOutcome {
                 delivered: 0,
                 dropped: 0,
-                stop: StopReason::ReaderClosed,
+                stop: if unresolved {
+                    StopReason::SessionUnresolved
+                } else {
+                    StopReason::ReaderClosed
+                },
             });
         }
         WriteOutcome::ExpiredBeforeQueue => {
@@ -2080,7 +2322,11 @@ pub fn run_events_with_deadline<W: Write + Send + 'static>(
             return Ok(EventsOutcome {
                 delivered: 0,
                 dropped: 0,
-                stop: StopReason::Timeout,
+                stop: if unresolved {
+                    StopReason::SessionUnresolved
+                } else {
+                    StopReason::Timeout
+                },
             });
         }
         WriteOutcome::TimedOutStalled => {
@@ -2653,11 +2899,13 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // Spawn a shell WITH a background descendant holding inherited stdout open;
+            // Drop must kill the whole process group so neither child nor descendant blocks cleanup.
             let started = Instant::now();
             let ssh_deadline = started + Duration::from_millis(50);
             let mut stream = BoundedSshStream::spawn_command(
                 "/bin/sh",
-                &[String::from("-c"), String::from("sleep 30")],
+                &[String::from("-c"), String::from("sleep 30 & wait")],
                 ssh_deadline,
             )
             .expect("spawn child");
@@ -2668,41 +2916,217 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             drop(stream);
             assert!(
-                started.elapsed() < Duration::from_millis(500),
-                "ssh read + drop/reap took too long: {:?}",
+                started.elapsed() < Duration::from_millis(400),
+                "ssh read + process-group kill/join took too long: {:?}",
                 started.elapsed()
             );
         }
     }
 
     #[test]
-    fn bounded_writer_cancels_pending_line_and_joins_cleanly() {
-        use std::sync::atomic::AtomicBool;
-        struct CountingWriter(Arc<AtomicBool>);
-        impl Write for CountingWriter {
+    fn mid_line_broken_pipe_fails_while_line_boundary_close_succeeds() {
+        struct PartialPipe {
+            allow: usize,
+            written: usize,
+        }
+        impl Write for PartialPipe {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.store(true, Ordering::Release);
-                Ok(buf.len())
+                let rem = self.allow.saturating_sub(self.written);
+                if rem == 0 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+                }
+                let take = rem.min(buf.len());
+                self.written += take;
+                Ok(take)
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let called = Arc::new(AtomicBool::new(false));
-        let writer = BoundedWriter::spawn(CountingWriter(Arc::clone(&called))).expect("spawn");
-        // Seed an unstarted pending line under the mutex, then call finish immediately.
+
+        // Line-boundary BrokenPipe (0 bytes written for this record) is a clean close.
+        let mut closed = PartialPipe {
+            allow: 0,
+            written: 0,
+        };
+        assert!(matches!(
+            write_record(&mut closed, b"{\"seq\":1}\n"),
+            Err(RecordWriteError::CleanClose)
+        ));
+
+        // Partial mid-line BrokenPipe (4 bytes written of 10) MUST fail as PartialOrIo.
+        let mut truncated = PartialPipe {
+            allow: 4,
+            written: 0,
+        };
+        assert!(matches!(
+            write_record(&mut truncated, b"{\"seq\":1}\n"),
+            Err(RecordWriteError::PartialOrIo(msg)) if msg.contains("mid-record")
+        ));
+    }
+
+    #[test]
+    fn legacy_summary_validation_rejects_inconsistent_chunks_and_bad_counts() {
+        let ep = Endpoint::parse("tcp://127.0.0.1:7878").expect("ep");
+        let host_a = HostId::new("host-a").expect("host-a");
+        let host_b = HostId::new("host-b").expect("host-b");
+        let sample = |ts| HistorySampleSummary {
+            timestamp_ms: ts,
+            health: baro_core::types::HealthState::Healthy,
+            partial: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // Host mismatch across chunks must fail.
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &ServerMessage::History(HistoryReply::SummaryChunk {
+                host_id: host_b,
+                first_ms: 1_000,
+                last_ms: 2_000,
+                total_count: 2,
+                samples: vec![sample(2_000)],
+                done: true,
+            }),
+        )
+        .expect("encode");
+        let first = SummaryChunkFields {
+            host_id: host_a.clone(),
+            first_ms: 1_000,
+            last_ms: 2_000,
+            total_count: 2,
+            samples: vec![sample(1_000)],
+            done: false,
+        };
+        let err = validate_summary_stream(&ep, &first, &mut wire.as_slice(), deadline)
+            .expect_err("mismatched host chunk must fail");
+        assert!(err.to_string().contains("inconsistent metadata"), "{err}");
+
+        // Advertised count mismatch on done: true must fail.
+        let bad_count = SummaryChunkFields {
+            host_id: host_a,
+            first_ms: 1_000,
+            last_ms: 2_000,
+            total_count: 2,
+            samples: vec![sample(1_000)],
+            done: true,
+        };
+        let err = validate_summary_stream(&ep, &bad_count, &mut [].as_slice(), deadline)
+            .expect_err("count mismatch must fail");
+        assert!(err.to_string().contains("final count"), "{err}");
+    }
+
+    struct GatedWriter {
+        entered_first: Arc<(Mutex<bool>, Condvar)>,
+        release_first: Arc<(Mutex<bool>, Condvar)>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes.fetch_add(1, Ordering::AcqRel) == 0 {
+                let mut entered = self
+                    .entered_first
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *entered = true;
+                self.entered_first.1.notify_all();
+                drop(entered);
+                let mut released = self
+                    .release_first
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while !*released {
+                    released = self
+                        .release_first
+                        .1
+                        .wait(released)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bounded_writer_cancels_pending_line_and_joins_cleanly() {
+        let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let writer = BoundedWriter::spawn(GatedWriter {
+            entered_first: Arc::clone(&entered_first),
+            release_first: Arc::clone(&release_first),
+            writes: Arc::clone(&write_count),
+        })
+        .expect("spawn");
+
         {
             let mut st = writer
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.pending = Some(b"should-never-write\n".to_vec());
+            st.pending = Some(b"first\n".to_vec());
         }
-        writer.finish(Some(Instant::now()));
-        assert!(
-            !called.load(Ordering::Acquire),
-            "cancelled pending write must never reach underlying writer"
+        writer.shared.has_work.notify_one();
+        let mut entered = entered_first
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !*entered {
+            entered = entered_first
+                .1
+                .wait(entered)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(entered);
+
+        {
+            let mut st = writer
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(st.in_flight);
+            st.pending = Some(b"must-be-cancelled\n".to_vec());
+        }
+
+        let shared_for_releaser = Arc::clone(&writer.shared);
+        let release_for_releaser = Arc::clone(&release_first);
+        let releaser = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if shared_for_releaser
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .cancelled
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut rel = release_for_releaser
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *rel = true;
+            release_for_releaser.1.notify_all();
+        });
+
+        writer.finish(Some(Instant::now() + Duration::from_secs(2)));
+        let _ = releaser.join();
+        assert_eq!(
+            write_count.load(Ordering::Acquire),
+            1,
+            "pending line 2 must be dropped on cancellation and never written"
         );
     }
 }

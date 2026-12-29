@@ -1753,3 +1753,70 @@ fn legacy_fallback_shares_single_absolute_deadline() {
         "legacy fallback started fresh budget instead of sharing 60ms deadline: {elapsed:?}"
     );
 }
+
+#[test]
+fn unresolved_session_with_tiny_timeout_still_returns_unresolved() {
+    let opts = EventOptions {
+        session: Some(SessionFilter::parse("missing-session").expect("filter")),
+        timeout: Some(Duration::from_millis(1)),
+        ..EventOptions::default()
+    };
+    let outcome = run_events(
+        &TelemetryTarget::Demo(SimScenario::MlDataloader),
+        &opts,
+        &remote_caller(),
+        SharedWriter::default(),
+    )
+    .expect("unresolved session must return SessionUnresolved, not error");
+    assert_eq!(
+        outcome.stop,
+        StopReason::SessionUnresolved,
+        "unresolved session with --timeout-ms 1 must never report StopReason::Timeout"
+    );
+}
+
+#[test]
+fn trickle_daemon_honors_single_absolute_deadline_per_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            // Trickle 1 byte every 25ms forever; a per-batch timeout would reset on every byte,
+            // whereas per-read remaining-deadline recomputation aborts cleanly at 60ms.
+            for _ in 0..40 {
+                if stop_srv.load(Ordering::Acquire) || stream.write_all(&[0x00]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let err = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            timeout: Some(Duration::from_millis(60)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        SharedWriter::default(),
+    )
+    .expect_err("trickle peer must hit absolute 60ms deadline");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+    assert_eq!(err.code, ErrorCode::TransportUnavailable);
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "trickle peer outlived 60ms deadline: {elapsed:?}"
+    );
+}

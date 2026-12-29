@@ -1974,6 +1974,19 @@ pub enum SessionScope {
 }
 
 impl SessionScope {
+    fn invalidate_on_gap(&mut self, to_ms: u64) {
+        if let Self::ActiveRun {
+            first_seen_ms,
+            seeded,
+            ended,
+            ..
+        } = self
+            && (*seeded || to_ms > *first_seen_ms)
+        {
+            *ended = true;
+        }
+    }
+
     /// Derives the stream scope from a resolved [`SessionResolution`].
     #[must_use]
     pub fn from_resolution(
@@ -2169,6 +2182,7 @@ impl EventStream {
     }
 
     pub fn gap(&mut self, from_ms: u64, to_ms: u64, cause: GapCause) -> EventEnvelope {
+        self.scope.invalidate_on_gap(to_ms);
         self.envelope(
             to_ms,
             Event::Gap(GapData {
@@ -2352,18 +2366,43 @@ impl EventStream {
                     && let Some(prev) = samples.get(pos - 2)
                 {
                     self.absorb_baseline(prev);
-                }
-                let raw = self.build_sample_events(anchor);
-                self.last_sample_ms = Some(anchor.timestamp_ms);
-                let mut highest_idx = resume_idx;
-                for (idx, event) in raw {
-                    if idx > resume_idx {
-                        self.last_event_idx = Some(idx);
-                        highest_idx = idx;
-                        initial_events.push(self.envelope(anchor.timestamp_ms, event));
+                    let raw = self.build_sample_events(anchor);
+                    self.last_sample_ms = Some(anchor.timestamp_ms);
+                    let mut highest_idx = resume_idx;
+                    for (idx, event) in raw {
+                        if idx > resume_idx {
+                            self.last_event_idx = Some(idx);
+                            highest_idx = idx;
+                            initial_events.push(self.envelope(anchor.timestamp_ms, event));
+                        }
                     }
+                    self.last_event_idx = Some(highest_idx);
+                } else if let Some(evicted) =
+                    last_evicted_ts_ms.filter(|ev| *ev < anchor.timestamp_ms)
+                {
+                    // The cursor's own sample survived, but its predecessor was evicted so
+                    // baseline transitions on `anchor` cannot be reconstructed honestly.
+                    self.last_sample_ms = Some(anchor.timestamp_ms);
+                    self.last_event_idx = Some(resume_idx);
+                    initial_events.push(self.gap(
+                        evicted,
+                        anchor.timestamp_ms,
+                        GapCause::CursorExpired,
+                    ));
+                    self.absorb_baseline(anchor);
+                } else {
+                    let raw = self.build_sample_events(anchor);
+                    self.last_sample_ms = Some(anchor.timestamp_ms);
+                    let mut highest_idx = resume_idx;
+                    for (idx, event) in raw {
+                        if idx > resume_idx {
+                            self.last_event_idx = Some(idx);
+                            highest_idx = idx;
+                            initial_events.push(self.envelope(anchor.timestamp_ms, event));
+                        }
+                    }
+                    self.last_event_idx = Some(highest_idx);
                 }
-                self.last_event_idx = Some(highest_idx);
             } else {
                 self.absorb_baseline(anchor);
                 self.last_sample_ms = Some(cursor.sample_ms);

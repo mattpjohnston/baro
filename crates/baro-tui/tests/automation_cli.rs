@@ -559,9 +559,91 @@ fn non_socket_pair_helper_refuses_without_failover() -> TestResult {
 }
 
 #[cfg(unix)]
+fn fill_pipe_nonblocking(pipe_w: &mut io::PipeWriter) -> io::Result<()> {
+    use std::io::Write as _;
+    let chunk = [b'x'; 4_096];
+    for _ in 0..4_096 {
+        let mut fds = [rustix::event::PollFd::new(
+            &*pipe_w,
+            rustix::event::PollFlags::OUT,
+        )];
+        let ready = rustix::event::poll(
+            &mut fds,
+            Some(&rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+        if ready == 0
+            || !fds
+                .first()
+                .is_some_and(|fd| fd.revents().contains(rustix::event::PollFlags::OUT))
+        {
+            break;
+        }
+        pipe_w.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unresolved_tiny_timeout_and_mid_line_broken_pipe_exit_nonzero() -> TestResult {
+    use std::process::Stdio;
+    use std::thread;
+
+    let cli = Cli::new("unresolved-and-midpipe")?;
+    let tiny = cli.run(&[
+        "events",
+        "--demo",
+        "--session",
+        "missing",
+        "--timeout-ms",
+        "1",
+    ])?;
+    assert_eq!(
+        tiny.status.code(),
+        Some(3),
+        "unresolved session with --timeout-ms 1 must exit 3: {tiny:?}"
+    );
+
+    // Mid-line BrokenPipe (reader closes while oversized line is partially written) must exit 1.
+    let long_session = "a".repeat(70_000);
+    let (mid_r, mid_w) = io::pipe()?;
+    // REASON(2026-12-29): Black-box CLI test proving mid-line BrokenPipe exits non-zero (1).
+    #[expect(clippy::disallowed_types)]
+    let mut mid_child = Command::new(env!("CARGO_BIN_EXE_baro"))
+        .env("XDG_RUNTIME_DIR", &cli.0)
+        .env("XDG_CONFIG_HOME", &cli.0)
+        .env("BARO_HOSTS_PATH", cli.0.join("hosts.json"))
+        .env("BARO_LENSES_PATH", cli.0.join("lenses.json"))
+        .env("NO_COLOR", "1")
+        .args([
+            "events",
+            "--demo",
+            "--session",
+            &long_session,
+            "--timeout-ms",
+            "5000",
+        ])
+        .stdout(Stdio::from(mid_w))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    thread::sleep(Duration::from_millis(40));
+    drop(mid_r);
+    let mid_status = mid_child.wait()?;
+    assert_eq!(
+        mid_status.code(),
+        Some(1),
+        "mid-line broken pipe must exit 1, never 0"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> TestResult {
-    use std::io::Write as _;
     use std::process::Stdio;
 
     struct PipeErrorCase<'a> {
@@ -573,6 +655,7 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
     let cli = Cli::new("pipe-timeout")?;
     let pair_host = "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    // Paused OS stdout pipe with an oversized line (>64 KiB) must NOT exit 0 on timeout.
     let long_session = "a".repeat(70_000);
     let (reader, writer) = io::pipe()?;
     let started = Instant::now();
@@ -627,7 +710,7 @@ fn full_stdout_pipe_exits_nonzero_on_truncation_and_honors_error_timeout() -> Te
     ];
     for case in cases {
         let (pipe_r, mut pipe_w) = io::pipe()?;
-        pipe_w.write_all(&vec![b'x'; 65_536])?;
+        fill_pipe_nonblocking(&mut pipe_w)?;
         let started = Instant::now();
         // REASON(2026-12-29): Black-box CLI test verifying error output honors --timeout-ms on a full pipe.
         #[expect(clippy::disallowed_types)]

@@ -1115,3 +1115,117 @@ fn begin_replay_with_eviction_reports_cursor_expired_on_single_sample_eviction()
         plan.initial_events
     );
 }
+
+#[test]
+fn mid_sample_cursor_with_evicted_predecessor_emits_cursor_expired_gap() {
+    let ml = demo(SimScenario::MlDataloader);
+    // Pick the exact pressure transition sample at index 78 (1765320078000), drop its
+    // predecessor (index 77), and tell EventStream that index 77 was evicted.
+    let evicted_ts = ml.get(77).expect("pred").timestamp_ms;
+    let survived: Vec<SystemSnapshot> = ml.get(78..82).expect("tail").to_vec();
+    let anchor_ts = survived.first().expect("anchor").timestamp_ms;
+    let host = survived
+        .first()
+        .expect("anchor")
+        .host
+        .id
+        .as_str()
+        .to_owned();
+    let cursor = EventCursor {
+        host: host.clone(),
+        sample_ms: anchor_ts,
+        event_idx: Some(0),
+    };
+    let mut stream = EventStream::new(host, None);
+    let plan = stream
+        .begin_replay_with_eviction(&survived, Some(&cursor), 1_000, Some(evicted_ts))
+        .expect("plan");
+    assert_eq!(plan.next_index, 1);
+    assert!(
+        plan.initial_events.iter().any(|e| matches!(
+            &e.event,
+            Event::Gap(g) if g.cause == GapCause::CursorExpired
+                && g.from_ms == evicted_ts
+                && g.to_ms == anchor_ts
+        )),
+        "evicted predecessor on mid-sample cursor must report cursor_expired gap: {:?}",
+        plan.initial_events
+    );
+}
+
+#[test]
+fn active_run_scope_invalidates_pid_continuity_across_stream_gap() {
+    let base = demo(SimScenario::MlDataloader).remove(0);
+    let host = base.host.id.as_str().to_owned();
+    let t0 = 1_765_600_000_000_u64;
+    let samples = vec![
+        with_processes(
+            &base,
+            t0,
+            vec![process(
+                500,
+                1,
+                "agent",
+                Some("/srv/a"),
+                Some("baro:self-gap"),
+            )],
+        ),
+        with_processes(
+            &base,
+            t0 + 1_000,
+            vec![process(
+                500,
+                1,
+                "agent",
+                Some("/srv/a"),
+                Some("baro:self-gap"),
+            )],
+        ),
+    ];
+    let caller = CallerContext {
+        pid: 500,
+        ppid: Some(1),
+        session_tag: Some(String::from("baro:self-gap")),
+        telemetry_is_local: true,
+    };
+    let resolution = resolve_session(&SessionFilter::Caller, &group_samples(&samples), &caller);
+    assert!(resolution.is_resolved());
+
+    let mut stream = EventStream::with_scope(
+        host,
+        SessionScope::from_resolution(Some(&resolution), &caller),
+    );
+    let initial = stream.replay(&samples, None, 1_000).expect("replay");
+    assert!(initial.iter().any(|e| matches!(
+        &e.event,
+        Event::Snapshot(d) if d.workloads.len() == 1
+    )));
+
+    // A disconnect gap occurs; after the gap, an unrelated process reuses PID 500 and the same tag.
+    let _gap = stream.gap(t0 + 1_000, t0 + 15_000, GapCause::Disconnect);
+    let reused_pid_after_gap = with_processes(
+        &base,
+        t0 + 15_000,
+        vec![process(
+            500,
+            1,
+            "new-proc",
+            Some("/srv/b"),
+            Some("baro:self-gap"),
+        )],
+    );
+    let after = stream
+        .ingest(&reused_pid_after_gap)
+        .expect("ingest after gap");
+    let snap = after
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::Snapshot(d) => Some(d),
+            _ => None,
+        })
+        .expect("snapshot after gap");
+    assert!(
+        snap.workloads.is_empty(),
+        "PID continuity must be invalidated across a stream gap so reused PID 500 cannot leak in"
+    );
+}
