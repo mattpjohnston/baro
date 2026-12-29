@@ -259,8 +259,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         accept_handles.push(handle);
         owns_default_daemon = sock_path == default_sock;
+        let auth_path = barod::server::local_auth_path_for(&abs_sock_path);
+        let (_local_auth_addr, local_auth_handle) =
+            server.serve_local_tcp_authenticated(&auth_path)?;
+        accept_handles.push(local_auth_handle);
         PidFileGuard::write(&sock_path)
     } else {
+        if cli.socket.is_some() {
+            let auth_path = barod::server::local_auth_path_for(&abs_sock_path);
+            let (_local_auth_addr, local_auth_handle) =
+                server.serve_local_tcp_authenticated(&auth_path)?;
+            accept_handles.push(local_auth_handle);
+        }
         None
     };
 

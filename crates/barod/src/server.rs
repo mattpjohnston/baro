@@ -174,7 +174,9 @@ pub struct DaemonServer {
 /// Authorization privilege bound to the transport listener serving a `barod` client stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientPrivilege {
-    /// Local OS-protected `0600` Unix domain socket: allows local `Shutdown` and telemetry.
+    /// Local OS-protected `0600` Unix domain socket (or owner-only token-authenticated local
+    /// loopback TCP on non-Unix builds): allows local diagnostics, `Shutdown`, and telemetry,
+    /// while still forbidding `RemoteConfig` and `PairingMutation`.
     LocalUnix,
     /// Capability-gated `baro-admin` Unix socket bridged solely for `BaroRemoteConfig`:
     /// allows `RemoteConfig` inspection/save/reset/restart, still forbids `Shutdown` and pairing admin.
@@ -182,6 +184,22 @@ enum ClientPrivilege {
     /// Remote TCP, paired `BaroReadOnly` tunnel, or SSH stdio stream: read-only telemetry & backfill.
     RemoteReadOnly,
 }
+
+/// Authenticated loopback endpoint and 32-byte secret read from `<stem>-local.auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTcpAuth {
+    pub addr: SocketAddr,
+    pub secret: [u8; 32],
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalTcpAuthFile {
+    addr: String,
+    token: String,
+}
+
+const MAX_LOCAL_AUTH_FILE_BYTES: u64 = 512;
 
 impl DaemonServer {
     /// Spawns a daemon collector loop seeding either `config.preseed` or one immediate live snapshot.
@@ -449,9 +467,69 @@ impl DaemonServer {
         let handle = thread::Builder::new()
             .name(String::from("barod-admin-tcp-accept"))
             .spawn(move || {
-                accept_admin_tcp_loop(&listener, &shared, secret);
+                accept_authenticated_tcp_loop(
+                    &listener,
+                    &shared,
+                    secret,
+                    ClientPrivilege::RemoteAdmin,
+                    "barod-admin-tcp-client",
+                );
                 let _ = fs::remove_file(&owned_token_path);
             })?;
+        Ok((bound, handle))
+    }
+
+    /// Binds a token-authenticated loopback TCP listener (`ClientPrivilege::LocalUnix`) and
+    /// atomically writes `{addr, token}` to `auth_path` for local diagnostics and graceful shutdown.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if generating the secret, binding loopback TCP, writing `auth_path`,
+    /// or spawning the accept thread fails.
+    pub fn serve_local_tcp_authenticated(
+        &self,
+        auth_path: &Path,
+    ) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+        let auth_lock = Arc::new(acquire_local_auth_lock(auth_path)?);
+        ensure_local_auth_path_available(auth_path)?;
+
+        let mut secret = [0_u8; 32];
+        getrandom::fill(&mut secret).map_err(|err| io::Error::other(err.to_string()))?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let bound = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let payload = serde_json::to_string(&LocalTcpAuthFile {
+            addr: bound.to_string(),
+            token: encode_hex_lower(&secret),
+        })
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        write_admin_token_file(auth_path, format!("{payload}\n").as_bytes())?;
+
+        let shared = Arc::clone(&self.shared);
+        let owned_auth_path = auth_path.to_path_buf();
+        let thread_lock = Arc::clone(&auth_lock);
+        let handle = match thread::Builder::new()
+            .name(String::from("barod-local-tcp-accept"))
+            .spawn(move || {
+                // Keep the per-path lock until owned descriptor cleanup finishes so concurrent
+                // starts with different TCP ports cannot race on `auth_path`.
+                let _auth_lock = thread_lock;
+                accept_authenticated_tcp_loop(
+                    &listener,
+                    &shared,
+                    secret,
+                    ClientPrivilege::LocalUnix,
+                    "barod-local-tcp-client",
+                );
+                remove_local_auth_if_owned(&owned_auth_path, bound, &secret);
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                remove_local_auth_if_owned(auth_path, bound, &secret);
+                return Err(err);
+            }
+        };
         Ok((bound, handle))
     }
 
@@ -542,6 +620,237 @@ pub fn admin_token_path_for(socket_path: &Path) -> PathBuf {
         .filter(|s| !s.is_empty())
         .unwrap_or("barod");
     socket_path.with_file_name(format!("{stem}-admin.token"))
+}
+
+/// Companion local authenticated loopback TCP descriptor path placed beside `socket_path`.
+#[must_use]
+pub fn local_auth_path_for(socket_path: &Path) -> PathBuf {
+    let stem = socket_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("barod");
+    socket_path.with_file_name(format!("{stem}-local.auth"))
+}
+
+/// Reads and strictly validates a `<stem>-local.auth` file written by
+/// [`DaemonServer::serve_local_tcp_authenticated`].
+///
+/// # Errors
+/// Returns `PermissionDenied` for symlinks, non-regular files, or loose Unix permissions, and
+/// `InvalidData` for oversized files, malformed JSON, non-loopback addresses, or invalid tokens.
+pub fn read_local_auth_file(path: &Path) -> io::Result<LocalTcpAuth> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing non-regular local auth file {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if (meta.permissions().mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("unsafe permissions on local auth file {}", path.display()),
+        ));
+    }
+    if meta.len() > MAX_LOCAL_AUTH_FILE_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "local auth file exceeds maximum size",
+        ));
+    }
+
+    let file = OpenOptions::new().read(true).open(path)?;
+    let mut raw = Vec::new();
+    let _ = file
+        .take(MAX_LOCAL_AUTH_FILE_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_LOCAL_AUTH_FILE_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "local auth file exceeds maximum size",
+        ));
+    }
+
+    let parsed: LocalTcpAuthFile = serde_json::from_slice(&raw).map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid local auth JSON: {err}"),
+        )
+    })?;
+    let addr: SocketAddr = parsed.addr.parse().map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid local auth addr: {err}"),
+        )
+    })?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "local auth address must be non-zero loopback",
+        ));
+    }
+    let secret = decode_hex_32(&parsed.token)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid local auth token"))?;
+    Ok(LocalTcpAuth { addr, secret })
+}
+
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim().as_bytes();
+    let (pairs, remainder) = trimmed.as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() != 32 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_tcp_listener_closed_within(addr: SocketAddr, timeout: Duration) -> bool {
+    matches!(
+        TcpStream::connect_timeout(&addr, timeout),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::NotFound
+            )
+    )
+}
+
+fn acquire_local_auth_lock(auth_path: &Path) -> io::Result<fs::File> {
+    let mut os = auth_path.as_os_str().to_os_string();
+    os.push(".lock");
+    let lock_path = PathBuf::from(os);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-regular local auth lock {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut opts = OpenOptions::new();
+    let _ = opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "local auth endpoint already active: {}",
+                auth_path.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn ensure_local_auth_path_available(auth_path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(auth_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-regular local auth file {}",
+                    auth_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+    match read_local_auth_file(auth_path) {
+        Ok(existing) => {
+            let stale_probe = if cfg!(unix) {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(3)
+            };
+            if is_tcp_listener_closed_within(existing.addr, stale_probe) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!(
+                        "local auth endpoint already active: {}",
+                        auth_path.display()
+                    ),
+                ))
+            }
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn probe_local_auth_live(path: &Path) -> bool {
+    const READY_NONCE: u64 = 0x5245_4144;
+    let Ok(auth) = read_local_auth_file(path) else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&auth.addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    if stream.write_all(&auth.secret).is_err()
+        || write_frame(&mut stream, &ClientRequest::Ping { nonce: READY_NONCE }).is_err()
+        || stream.flush().is_err()
+    {
+        return false;
+    }
+    matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_millis(250), None),
+        Ok(Some(ServerMessage::Pong {
+            nonce: READY_NONCE,
+            ..
+        }))
+    )
+}
+
+fn remove_local_auth_if_owned(path: &Path, expected_addr: SocketAddr, expected_secret: &[u8; 32]) {
+    let Ok(current) = read_local_auth_file(path) else {
+        return;
+    };
+    if current.addr == expected_addr && bool::from(current.secret.ct_eq(expected_secret)) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Default loopback TCP address string.
@@ -732,12 +1041,18 @@ fn accept_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>) {
     });
 }
 
-fn accept_admin_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>, secret: [u8; 32]) {
+fn accept_authenticated_tcp_loop(
+    listener: &TcpListener,
+    shared: &Arc<DaemonShared>,
+    secret: [u8; 32],
+    privilege: ClientPrivilege,
+    thread_name: &'static str,
+) {
     let handle_conn = |(stream, peer): (TcpStream, SocketAddr)| {
         if !peer.ip().is_loopback() {
             return;
         }
-        spawn_admin_tcp_client(stream, Arc::clone(shared), secret);
+        spawn_authenticated_tcp_client(stream, Arc::clone(shared), secret, privilege, thread_name);
     };
     #[cfg(unix)]
     run_accept_loop(listener, shared, TcpListener::accept, handle_conn);
@@ -745,7 +1060,13 @@ fn accept_admin_tcp_loop(listener: &TcpListener, shared: &Arc<DaemonShared>, sec
     run_tcp_accept_loop(listener, shared, handle_conn);
 }
 
-fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secret: [u8; 32]) {
+fn spawn_authenticated_tcp_client(
+    mut stream: TcpStream,
+    shared: Arc<DaemonShared>,
+    secret: [u8; 32],
+    privilege: ClientPrivilege,
+    thread_name: &'static str,
+) {
     let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&shared), true) else {
         return;
     };
@@ -753,7 +1074,7 @@ fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secr
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(CLIENT_SOCKET_WRITE_TIMEOUT));
     let _ = thread::Builder::new()
-        .name(String::from("barod-admin-tcp-client"))
+        .name(String::from(thread_name))
         .spawn(move || {
             let _guard = slot;
             let mut provided = [0_u8; 32];
@@ -769,14 +1090,7 @@ fn spawn_admin_tcp_client(mut stream: TcpStream, shared: Arc<DaemonShared>, secr
             let _ = stream.set_read_timeout(Some(client_read_timeout(shared.client_idle_timeout)));
             let idle = Some(shared.client_idle_timeout);
             let persistent = is_persistent_daemon(&shared);
-            let _ = serve_stream(
-                stream,
-                writer,
-                &shared,
-                ClientPrivilege::RemoteAdmin,
-                persistent,
-                idle,
-            );
+            let _ = serve_stream(stream, writer, &shared, privilege, persistent, idle);
         });
 }
 
@@ -2567,5 +2881,134 @@ mod tests {
                 max_log_entries: 8,
             }
         );
+    }
+
+    #[test]
+    fn local_auth_rejects_active_overwrite_and_preserves_replacement_on_cleanup() {
+        let dir = std::env::temp_dir().join(format!("bauthown_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let auth_path = dir.join("barod-local.auth");
+
+        let sim1 = baro_core::sim::SimCollector::with_scenario(
+            1,
+            baro_core::sim::SimScenario::MlDataloader,
+        );
+        let srv1 = DaemonServer::spawn(sim1, DaemonConfig::default()).expect("srv1");
+        let (addr1, h1) = srv1
+            .serve_local_tcp_authenticated(&auth_path)
+            .expect("first local auth");
+        let orig = fs::read_to_string(&auth_path).expect("orig");
+        let orig_auth = read_local_auth_file(&auth_path).expect("orig parsed");
+
+        // Second daemon targeting the same auth path must fail with AddrInUse without clobbering.
+        let sim2 = baro_core::sim::SimCollector::with_scenario(
+            2,
+            baro_core::sim::SimScenario::MlDataloader,
+        );
+        let srv2 = DaemonServer::spawn(sim2, DaemonConfig::default()).expect("srv2");
+        let err = srv2
+            .serve_local_tcp_authenticated(&auth_path)
+            .expect_err("active overwrite rejected");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse);
+        assert_eq!(fs::read_to_string(&auth_path).expect("intact"), orig);
+
+        // Cleanup from an earlier generation must not remove a replacement descriptor.
+        let wrong_secret = [0xaa_u8; 32];
+        remove_local_auth_if_owned(&auth_path, addr1, &wrong_secret);
+        assert!(auth_path.exists());
+        let other_addr = SocketAddr::from(([127, 0, 0, 1], addr1.port().wrapping_add(1).max(1)));
+        remove_local_auth_if_owned(&auth_path, other_addr, &orig_auth.secret);
+        assert!(auth_path.exists());
+
+        // Even when all MAX_UNIX_CLIENTS local slots are saturated (so ping probe fails),
+        // srv2 must still refuse to overwrite srv1's active descriptor.
+        let mut held_slots = Vec::with_capacity(MAX_UNIX_CLIENTS);
+        for _ in 0..MAX_UNIX_CLIENTS {
+            let mut s = TcpStream::connect(addr1).expect("saturate local auth slot");
+            s.write_all(&orig_auth.secret).expect("write secret");
+            s.flush().expect("flush secret");
+            held_slots.push(s);
+        }
+        let sat_deadline = Instant::now() + Duration::from_secs(2);
+        while probe_local_auth_live(&auth_path) && Instant::now() < sat_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !probe_local_auth_live(&auth_path),
+            "expected readiness probe to fail while local slots are saturated"
+        );
+        let sat_err = srv2
+            .serve_local_tcp_authenticated(&auth_path)
+            .expect_err("saturated active daemon must not be overwritten");
+        assert_eq!(sat_err.kind(), ErrorKind::AddrInUse);
+        assert_eq!(
+            fs::read_to_string(&auth_path).expect("intact saturated"),
+            orig
+        );
+        drop(held_slots);
+
+        // Matching owner removes it cleanly.
+        remove_local_auth_if_owned(&auth_path, addr1, &orig_auth.secret);
+        assert!(!auth_path.exists());
+
+        srv2.shutdown();
+        srv1.shutdown();
+        let _ = h1.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_local_auth_starts_allow_exactly_one_winner() {
+        let dir = std::env::temp_dir().join(format!("bauthrace_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let auth_path = dir.join("barod-local.auth");
+
+        let sim1 = baro_core::sim::SimCollector::with_scenario(
+            1,
+            baro_core::sim::SimScenario::MlDataloader,
+        );
+        let sim2 = baro_core::sim::SimCollector::with_scenario(
+            2,
+            baro_core::sim::SimScenario::MlDataloader,
+        );
+        let srv1 = Arc::new(DaemonServer::spawn(sim1, DaemonConfig::default()).expect("srv1"));
+        let srv2 = Arc::new(DaemonServer::spawn(sim2, DaemonConfig::default()).expect("srv2"));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let spawn_attempt = |srv: Arc<DaemonServer>, path: PathBuf, b: Arc<std::sync::Barrier>| {
+            thread::spawn(move || {
+                b.wait();
+                srv.serve_local_tcp_authenticated(&path)
+            })
+        };
+        let t1 = spawn_attempt(Arc::clone(&srv1), auth_path.clone(), Arc::clone(&barrier));
+        let t2 = spawn_attempt(Arc::clone(&srv2), auth_path.clone(), Arc::clone(&barrier));
+        let r1 = t1.join().expect("t1");
+        let r2 = t2.join().expect("t2");
+
+        let mut ok_handles = Vec::new();
+        let mut addr_in_use = 0_usize;
+        for res in [r1, r2] {
+            match res {
+                Ok((_addr, h)) => ok_handles.push(h),
+                Err(err) => {
+                    assert_eq!(err.kind(), ErrorKind::AddrInUse, "unexpected error: {err}");
+                    addr_in_use += 1;
+                }
+            }
+        }
+        assert_eq!(ok_handles.len(), 1);
+        assert_eq!(addr_in_use, 1);
+        assert!(probe_local_auth_live(&auth_path));
+
+        srv1.shutdown();
+        srv2.shutdown();
+        for h in ok_handles {
+            let _ = h.join();
+        }
+        assert!(!auth_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

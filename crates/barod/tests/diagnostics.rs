@@ -1036,3 +1036,295 @@ fn adhoc_endpoint_uris_never_leak_hostnames_even_on_success() -> TestResult {
     let _ = srv.join();
     Ok(())
 }
+
+#[test]
+fn authenticated_local_tcp_diagnostics_bypass_remote_policy_and_include_access_logs() -> TestResult
+{
+    use baro_core::protocol::{RemoteConfigCommand, RemoteConfigReply};
+    use barod::client::{
+        DiagnosticsFetch, fetch_local_authenticated_diagnostics_cancellable,
+        stop_authenticated_local_tcp,
+    };
+    use barod::server::{local_auth_path_for, read_local_auth_file};
+    use std::io::Write as _;
+
+    let dir = scratch_dir("local-tcp-auth")?;
+    let policy = write_policy(&dir, r#"{"remote_pairing_enabled": false}"#)?;
+    let srv = spawn_sim(Some(policy), None)?;
+    let (tcp_addr, tcp_h) = srv.serve_tcp("127.0.0.1:0")?;
+    let fake_sock = dir.join("barod.sock");
+    let auth_path = local_auth_path_for(&fake_sock);
+    let (_auth_addr, auth_h) = srv.serve_local_tcp_authenticated(&auth_path)?;
+    assert!(auth_path.is_file(), "local auth file must exist");
+
+    // Unauthenticated TCP remains strictly denied and records a refused shutdown access event.
+    let mut raw = std::net::TcpStream::connect(tcp_addr)?;
+    write_frame(&mut raw, &ClientRequest::Shutdown)?;
+    let raw_reply = read_frame_bounded::<_, ServerMessage>(&mut raw, Duration::from_secs(3), None)?;
+    assert!(matches!(raw_reply, Some(ServerMessage::Error { .. })));
+    drop(raw);
+
+    let unauthed = run(DiagnosticsTarget::Tcp(tcp_addr.to_string()))?;
+    assert_eq!(
+        unauthed.client.connection,
+        ConnectionState::AuthorizationDenied
+    );
+    assert_eq!(unauthed.exit_code(), 1);
+    let unauthed_json = serde_json::to_string(&unauthed)?;
+    assert!(
+        !unauthed_json.contains("linux-ml"),
+        "denied TCP diagnostics leaked host identity: {unauthed_json}"
+    );
+    let unauthed_err = unauthed.client.error.unwrap_or_default();
+    assert!(
+        !unauthed_err.contains("collector I/O error: tcp: collector I/O error:"),
+        "stacked error prefix: {unauthed_err}"
+    );
+
+    let auth = read_local_auth_file(&auth_path)?;
+    let inspect = ClientRequest::RemoteConfig {
+        protocol_version: PROTOCOL_VERSION,
+        command: RemoteConfigCommand::Inspect,
+    };
+    assert_local_auth_rejects_bad_tokens(auth.addr, &inspect)?;
+
+    // Valid token still forbids RemoteConfig and PairingMutation.
+    let mut authed = std::net::TcpStream::connect(auth.addr)?;
+    authed.set_read_timeout(Some(Duration::from_secs(2)))?;
+    authed.write_all(&auth.secret)?;
+    authed.flush()?;
+    write_frame(&mut authed, &inspect)?;
+    let rc_reply =
+        read_frame_bounded::<_, ServerMessage>(&mut authed, Duration::from_secs(2), None)?;
+    assert!(
+        matches!(
+            rc_reply,
+            Some(ServerMessage::RemoteConfig(
+                RemoteConfigReply::Denied { .. }
+            ))
+        ),
+        "expected RemoteConfig Denied on local auth listener, got {rc_reply:?}"
+    );
+    write_frame(
+        &mut authed,
+        &ClientRequest::PairingMutation {
+            action: String::from("confirm"),
+        },
+    )?;
+    let pm_reply =
+        read_frame_bounded::<_, ServerMessage>(&mut authed, Duration::from_secs(2), None)?;
+    assert!(matches!(pm_reply, Some(ServerMessage::Error { .. })));
+    drop(authed);
+
+    // Local authenticated diagnostics succeed with DiagnosticsAccess::Local and access logs.
+    let fetch = fetch_local_authenticated_diagnostics_cancellable(&auth_path, 32, None)?;
+    let DiagnosticsFetch::Supported { payload, .. } = fetch else {
+        return Err("expected DiagnosticsFetch::Supported".into());
+    };
+    assert_eq!(payload.health.access, DiagnosticsAccess::Local);
+    assert!(
+        payload
+            .logs
+            .iter()
+            .any(|e| e.category == LogCategory::Access),
+        "expected access log entries on local authenticated diagnostics: {:?}",
+        payload.logs
+    );
+
+    // Local authenticated shutdown stops the daemon, returns PID, and removes auth_path.
+    let stopped_pid = stop_authenticated_local_tcp(&auth_path)?;
+    assert_eq!(stopped_pid, std::process::id());
+    let _ = auth_h.join();
+    let _ = tcp_h.join();
+    assert!(
+        !auth_path.exists(),
+        "local auth file must be removed on exit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn assert_local_auth_rejects_bad_tokens(addr: SocketAddr, inspect: &ClientRequest) -> TestResult {
+    use std::io::Write as _;
+
+    // Wrong 32-byte token must disconnect without replying.
+    let mut wrong = std::net::TcpStream::connect(addr)?;
+    wrong.set_read_timeout(Some(Duration::from_secs(2)))?;
+    wrong.write_all(&[0_u8; 32])?;
+    wrong.flush()?;
+    let _ = write_frame(&mut wrong, inspect);
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut wrong, Duration::from_secs(2), None),
+        Ok(None) | Err(_)
+    ));
+
+    // Short token must disconnect without replying.
+    let mut short = std::net::TcpStream::connect(addr)?;
+    short.set_read_timeout(Some(Duration::from_secs(2)))?;
+    short.write_all(&[1_u8; 8])?;
+    short.flush()?;
+    short.shutdown(std::net::Shutdown::Write)?;
+    assert!(matches!(
+        read_frame_bounded::<_, ServerMessage>(&mut short, Duration::from_secs(2), None),
+        Ok(None) | Err(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn read_local_auth_file_rejects_symlinks_non_loopback_and_invalid_tokens() -> TestResult {
+    use barod::server::read_local_auth_file;
+    use std::io::ErrorKind;
+
+    let dir = scratch_dir("local-auth-validate")?;
+    let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let write_case = |name: &str, body: &str| -> TestResult<PathBuf> {
+        let path = dir.join(name);
+        std::fs::write(&path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(path)
+    };
+
+    let bad_ip = write_case(
+        "non_loopback.auth",
+        &format!(r#"{{"addr":"10.0.0.1:47621","token":"{valid_token}"}}"#),
+    )?;
+    assert_eq!(
+        read_local_auth_file(&bad_ip)
+            .expect_err("non-loopback")
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    let port_zero = write_case(
+        "port_zero.auth",
+        &format!(r#"{{"addr":"127.0.0.1:0","token":"{valid_token}"}}"#),
+    )?;
+    assert_eq!(
+        read_local_auth_file(&port_zero)
+            .expect_err("port zero")
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    let bad_hex = write_case(
+        "bad_hex.auth",
+        r#"{"addr":"127.0.0.1:47621","token":"zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+    )?;
+    assert_eq!(
+        read_local_auth_file(&bad_hex).expect_err("bad hex").kind(),
+        ErrorKind::InvalidData
+    );
+
+    let short_hex = write_case(
+        "short_hex.auth",
+        r#"{"addr":"127.0.0.1:47621","token":"0123"}"#,
+    )?;
+    assert_eq!(
+        read_local_auth_file(&short_hex)
+            .expect_err("short hex")
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    let unknown_field = write_case(
+        "unknown.auth",
+        &format!(r#"{{"addr":"127.0.0.1:47621","token":"{valid_token}","extra":true}}"#),
+    )?;
+    assert_eq!(
+        read_local_auth_file(&unknown_field)
+            .expect_err("unknown field")
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    let oversized = write_case("oversized.auth", &"x".repeat(513))?;
+    assert_eq!(
+        read_local_auth_file(&oversized)
+            .expect_err("oversized")
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let valid = write_case(
+            "valid.auth",
+            &format!(r#"{{"addr":"127.0.0.1:47621","token":"{valid_token}"}}"#),
+        )?;
+        let link = dir.join("link.auth");
+        symlink(&valid, &link)?;
+        assert_eq!(
+            read_local_auth_file(&link).expect_err("symlink").kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let loose = write_case(
+            "loose.auth",
+            &format!(r#"{{"addr":"127.0.0.1:47621","token":"{valid_token}"}}"#),
+        )?;
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            read_local_auth_file(&loose).expect_err("0644 mode").kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn transport_and_protocol_errors_do_not_stack_io_prefixes() -> TestResult {
+    use std::io::Write as _;
+
+    // 1. Server replies with policy error: no double "collector I/O error: tcp: collector I/O error:".
+    let (err_addr, err_h) =
+        spawn_erroring_peer("permission_denied: device policy does not allow remote diagnostics")?;
+    let denied = run(DiagnosticsTarget::Tcp(err_addr.to_string()))?;
+    let denied_msg = denied.client.error.ok_or("expected denied error")?;
+    assert!(
+        !denied_msg.contains("collector I/O error: tcp: collector I/O error:"),
+        "stacked collector error prefix: {denied_msg}"
+    );
+    assert!(err_h.join().is_ok());
+
+    // 2. Peer accepts, answers Ping, then writes a truncated frame and closes (protocol I/O / EOF).
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let trunc_addr = listener.local_addr()?;
+    let trunc_h = std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        if let Ok(Some(ClientRequest::Ping { nonce })) =
+            read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+        {
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Pong {
+                    nonce,
+                    server_ts_ms: 1,
+                },
+            );
+            let _ = sock.write_all(&[0_u8, 0_u8, 0_u8, 16_u8, 1_u8, 2_u8]);
+            let _ = sock.flush();
+        }
+    });
+    let trunc = run(DiagnosticsTarget::Tcp(trunc_addr.to_string()))?;
+    let trunc_msg = trunc.client.error.ok_or("expected truncation error")?;
+    assert!(
+        !trunc_msg.contains("collector I/O error: tcp: collector I/O error:")
+            && !trunc_msg.contains("protocol I/O error:"),
+        "stacked protocol/collector error prefix: {trunc_msg}"
+    );
+    assert!(trunc_h.join().is_ok());
+    Ok(())
+}

@@ -845,6 +845,93 @@ fn stop_pid_signal(pid: NonZeroU32) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, not(unix)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsPidLiveness {
+    Running,
+    Exited,
+    Unknown,
+}
+
+#[cfg(any(test, not(unix)))]
+fn parse_csv_first_two_quoted(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('"')?;
+    let (first, after_first) = rest.split_once('"')?;
+    let after_comma = after_first.strip_prefix(',')?;
+    let pid_rest = after_comma.strip_prefix('"')?;
+    let (second, _) = pid_rest.split_once('"')?;
+    Some((first, second))
+}
+
+#[cfg(any(test, not(unix)))]
+fn parse_windows_tasklist_barod_liveness(
+    stdout: &str,
+    pid: NonZeroU32,
+    self_pid: u32,
+) -> WindowsPidLiveness {
+    let pid_str = pid.get().to_string();
+    let self_pid_str = self_pid.to_string();
+    let mut saw_self = false;
+    for line in stdout.lines() {
+        let row = line.trim();
+        if let Some((image, row_pid)) = parse_csv_first_two_quoted(row) {
+            if row_pid == self_pid_str {
+                saw_self = true;
+            }
+            if row_pid == pid_str {
+                return if image.eq_ignore_ascii_case("barod.exe") {
+                    WindowsPidLiveness::Running
+                } else {
+                    WindowsPidLiveness::Exited
+                };
+            }
+        }
+    }
+    if saw_self {
+        WindowsPidLiveness::Exited
+    } else {
+        WindowsPidLiveness::Unknown
+    }
+}
+
+#[cfg(windows)]
+// REASON(2026-12-29): Confirms whether a recorded Windows barod.exe PID exited before removing stale PID/auth files.
+#[expect(clippy::disallowed_types)]
+fn windows_barod_pid_liveness(pid: NonZeroU32) -> WindowsPidLiveness {
+    let Ok(output) = std::process::Command::new("tasklist")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return WindowsPidLiveness::Unknown;
+    };
+    if !output.status.success() || !output.stderr.is_empty() {
+        return WindowsPidLiveness::Unknown;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_tasklist_barod_liveness(&stdout, pid, std::process::id())
+}
+
+/// Checks whether `<stem>-local.auth` points at a live authenticated local `barod` listener.
+#[must_use]
+pub fn local_auth_ready(auth_path: &Path) -> bool {
+    crate::server::probe_local_auth_live(auth_path)
+}
+
+#[cfg(not(unix))]
+fn wait_for_ready_within(ready: &impl Fn() -> bool, budget: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if ready() {
+            return true;
+        }
+        if started.elapsed() >= budget {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Ensures a local `barod` daemon is running (`socket_path` on Unix or default TCP on Windows) when `autostart` is enabled.
 ///
 /// # Errors
@@ -858,9 +945,33 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
         .map_err(io::Error::other)?;
     #[cfg(not(unix))]
     let listening = || TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok();
+    #[cfg(not(unix))]
+    let auth_path = crate::server::local_auth_path_for(socket_path);
+    #[cfg(not(unix))]
+    let ready = || listening() && local_auth_ready(&auth_path);
 
+    #[cfg(unix)]
     if listening() {
         return Ok(());
+    }
+    #[cfg(not(unix))]
+    if listening() {
+        let started = Instant::now();
+        loop {
+            if ready() {
+                return Ok(());
+            }
+            if !listening() {
+                break;
+            }
+            if started.elapsed() >= DAEMON_START_TIMEOUT {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "barod is listening on TCP but its local auth endpoint is not ready",
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
     if !autostart {
         #[cfg(unix)]
@@ -876,10 +987,18 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
     let mut child = spawn_local_daemon_command(&resolve_barod_binary(), socket_path)?;
     let started = Instant::now();
     loop {
-        if listening() {
+        #[cfg(unix)]
+        let is_ready = listening();
+        #[cfg(not(unix))]
+        let is_ready = ready();
+        if is_ready {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
+            #[cfg(not(unix))]
+            if wait_for_ready_within(&ready, Duration::from_secs(2)) {
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "barod exited prematurely during startup ({status})"
             )));
@@ -895,6 +1014,12 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+const LOCAL_SHUTDOWN_WAIT_TIMEOUT: Duration = if cfg!(unix) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Stops the local daemon. On Unix only the listener may remove its own socket.
 ///
@@ -937,20 +1062,63 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
     #[cfg(not(unix))]
     {
         let pid_file = crate::server::pid_path_for_socket(socket_path);
+        let auth_path = crate::server::local_auth_path_for(socket_path);
+        let companion_tcp = (socket_path == crate::server::default_socket_path())
+            .then(|| crate::server::default_tcp_addr().parse::<SocketAddr>())
+            .transpose()
+            .map_err(io::Error::other)?;
+        match stop_authenticated_local_tcp_and_wait(
+            &auth_path,
+            companion_tcp,
+            LOCAL_SHUTDOWN_WAIT_TIMEOUT,
+        ) {
+            Ok(pid) => {
+                let _ = remove_pid_file_if_matches(&pid_file, pid);
+                return Ok(pid);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::InvalidData | ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+
         let raw = fs::read_to_string(&pid_file)?;
         let pid = parse_nonzero_pid(&raw)?;
         let ep = Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
             .map_err(|err| io::Error::other(err.to_string()))?;
-        if probe_endpoints(&[ep]).is_err() {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                "pid file present but local TCP barod is not responding",
-            ));
+        if let Err(probe_err) = probe_endpoints(&[ep]) {
+            #[cfg(windows)]
+            let liveness = windows_barod_pid_liveness(pid);
+            #[cfg(not(windows))]
+            let liveness = WindowsPidLiveness::Unknown;
+            if liveness == WindowsPidLiveness::Exited {
+                let removed_pid = remove_pid_file_if_matches(&pid_file, pid.get())?;
+                let removed_auth = if local_auth_ready(&auth_path) {
+                    false
+                } else {
+                    remove_regular_checked(&auth_path)?
+                };
+                let msg = match (removed_pid, removed_auth) {
+                    (true, true) => "local barod is not running (removed stale pid and auth files)",
+                    (true, false) => "local barod is not running (removed stale pid file)",
+                    (false, true) => "local barod is not running (removed stale local auth file)",
+                    (false, false) => "local barod is not running",
+                };
+                return Err(io::Error::new(ErrorKind::NotFound, msg));
+            }
+            return Err(io::Error::other(format!(
+                "local TCP barod probe failed while daemon state is uncertain: {probe_err}"
+            )));
         }
         stop_pid_signal(pid)?;
         for _ in 0..100 {
             if TcpStream::connect(crate::server::default_tcp_addr()).is_err() {
-                let _ = fs::remove_file(&pid_file);
+                let _ = remove_pid_file_if_matches(&pid_file, pid.get());
                 return Ok(pid.get());
             }
             thread::sleep(Duration::from_millis(20));
@@ -962,7 +1130,170 @@ pub fn stop_local_daemon(socket_path: &Path) -> io::Result<u32> {
     }
 }
 
-#[cfg(not(unix))]
+/// Requests graceful shutdown of a local daemon via its owner-only `<stem>-local.auth` endpoint.
+///
+/// # Errors
+/// Returns an `io::Error` if reading or validating `auth_path` fails, the daemon rejects shutdown
+/// or omits `ShutdownAck`, or `auth_path`/listeners remain open after waiting.
+pub fn stop_authenticated_local_tcp(auth_path: &Path) -> io::Result<u32> {
+    stop_authenticated_local_tcp_and_wait(auth_path, None, LOCAL_SHUTDOWN_WAIT_TIMEOUT)
+}
+
+/// Requests graceful shutdown over `<stem>-local.auth` and waits until the auth file, auth
+/// listener, and optional `companion_tcp` listener have all closed before `timeout`.
+///
+/// # Errors
+/// Returns `TimedOut` if any listener or `auth_path` remains reachable/present after `timeout`.
+pub fn stop_authenticated_local_tcp_and_wait(
+    auth_path: &Path,
+    companion_tcp: Option<SocketAddr>,
+    timeout: Duration,
+) -> io::Result<u32> {
+    let auth = crate::server::read_local_auth_file(auth_path)?;
+    let mut stream = TcpStream::connect_timeout(&auth.addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(&auth.secret)?;
+    write_frame(&mut stream, &ClientRequest::Shutdown).map_err(io::Error::other)?;
+    stream.flush()?;
+    let ack_pid =
+        match read_frame_bounded::<_, ServerMessage>(&mut stream, Duration::from_secs(2), None) {
+            Ok(Some(ServerMessage::ShutdownAck { pid })) => parse_nonzero_u32(pid)?,
+            Ok(Some(ServerMessage::Error { message })) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "missing daemon shutdown acknowledgement",
+                ));
+            }
+        };
+    drop(stream);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !auth_path.try_exists()? {
+            break;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "local auth file still present after shutdown",
+            ));
+        };
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "local auth file still present after shutdown",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20).min(rem));
+    }
+    let closed = if let Some(comp) = companion_tcp {
+        thread::scope(|s| {
+            let auth_task = s.spawn(|| wait_tcp_closed_until(auth.addr, deadline));
+            let comp_closed = wait_tcp_closed_until(comp, deadline);
+            let auth_closed = auth_task.join().unwrap_or(false);
+            auth_closed && comp_closed
+        })
+    } else {
+        wait_tcp_closed_until(auth.addr, deadline)
+    };
+    if !closed {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "local daemon still listening after shutdown",
+        ));
+    }
+    Ok(ack_pid.get())
+}
+
+fn wait_tcp_closed_until(addr: SocketAddr, deadline: Instant) -> bool {
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if rem.is_zero() {
+            return false;
+        }
+        if crate::server::is_tcp_listener_closed_within(addr, rem) {
+            return true;
+        }
+        let Some(after) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if after.is_zero() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20).min(after));
+    }
+}
+
+#[cfg(any(test, not(unix)))]
+fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(pid_file) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to remove non-regular file {}", pid_file.display()),
+        ));
+    }
+    let raw = match fs::read_to_string(pid_file) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let Ok(file_pid) = parse_nonzero_pid(&raw) else {
+        return Ok(false);
+    };
+    if file_pid.get() != expected_pid {
+        return Ok(false);
+    }
+    remove_regular_checked(pid_file)
+}
+
+#[cfg(any(test, not(unix)))]
+fn remove_regular_checked(path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to remove non-regular file {}", path.display()),
+        ));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_error_detail(err: &CollectError) -> &str {
+    match err {
+        CollectError::Io(msg) | CollectError::Parse(msg) | CollectError::Unsupported(msg) => msg,
+    }
+}
+
+fn format_transport_error(transport_label: &str, err: &CollectError) -> String {
+    format!("{transport_label}: {}", collect_error_detail(err))
+}
+
+fn protocol_error_to_collect_error(err: ProtocolError) -> CollectError {
+    match err {
+        ProtocolError::Io(msg) => CollectError::Io(msg),
+        other => CollectError::Io(other.to_string()),
+    }
+}
+
+#[cfg(any(test, not(unix)))]
 fn parse_nonzero_pid(raw: &str) -> io::Result<NonZeroU32> {
     let val = raw
         .trim()
@@ -1021,10 +1352,13 @@ fn try_endpoints_rpc<T>(
                 match action(&mut stream, &transport, Some(deadline)) {
                     Ok(res) => return Ok(res),
                     Err(RpcStreamError::Terminal(err)) => {
-                        return Err(CollectError::Io(format!("{transport_label}: {err}")));
+                        return Err(CollectError::Io(format_transport_error(
+                            transport_label,
+                            &err,
+                        )));
                     }
                     Err(RpcStreamError::Retryable(err)) => {
-                        last_err = format!("{transport_label}: {err}");
+                        last_err = format_transport_error(transport_label, &err);
                     }
                 }
             }
@@ -1316,16 +1650,18 @@ fn send_pipelined_probe_and_read_first_cancel(
         )));
     }
     let Ok(rem) = remaining_deadline(deadline) else {
-        return PipelinedRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
+        return PipelinedRpcAttempt::Failed(protocol_error_to_collect_error(
+            ProtocolError::TimedOut,
+        ));
     };
     let _ = stream.set_write_timeout(Some(rem));
 
     let t0 = Instant::now();
     if let Err(err) = write_frame(stream, &ClientRequest::Ping { nonce }) {
-        return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
+        return PipelinedRpcAttempt::Failed(protocol_error_to_collect_error(err));
     }
     if let Err(err) = write_frame(stream, request) {
-        return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
+        return PipelinedRpcAttempt::Failed(protocol_error_to_collect_error(err));
     }
 
     match read_server_msg_with_deadline_cancel(stream, deadline, cancel) {
@@ -1345,7 +1681,7 @@ fn send_pipelined_probe_and_read_first_cancel(
                 "peer closed before ping acknowledgement",
             )));
         }
-        Err(err) => return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string())),
+        Err(err) => return PipelinedRpcAttempt::Failed(protocol_error_to_collect_error(err)),
     }
     let rtt_ms = t0.elapsed().as_millis() as u32;
 
@@ -1361,7 +1697,7 @@ fn send_pipelined_probe_and_read_first_cancel(
         Ok(None) => PipelinedRpcAttempt::FallbackNeeded(CollectError::Io(String::from(
             "legacy daemon closed on extended request",
         ))),
-        Err(err) => PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string())),
+        Err(err) => PipelinedRpcAttempt::Failed(protocol_error_to_collect_error(err)),
     }
 }
 
@@ -1400,6 +1736,67 @@ fn run_pipelined_rpc_with_connector<T>(
         primary_action,
         fallback_action,
     )
+}
+
+enum FallbackOutcome<T> {
+    Done(Result<T, CollectError>),
+    RetryNext(String),
+}
+
+// REASON(2026-12-29): Extracted fallback reconnect helper keeps `run_pipelined_rpc_with_connector_cancellable` readable under clippy::too_many_lines.
+#[expect(clippy::too_many_arguments)]
+fn run_pipelined_fallback_attempt<T>(
+    ep: &Endpoint,
+    transport_label: &str,
+    resolved_tcp: Option<&[SocketAddr]>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    primary_err: &CollectError,
+    connect_ep: &mut impl FnMut(
+        &Endpoint,
+        Option<&[SocketAddr]>,
+        Instant,
+    ) -> io::Result<(BarodStream, String)>,
+    fallback_action: &mut impl FnMut(
+        &mut BarodStream,
+        &str,
+        Option<Instant>,
+    ) -> Result<T, RpcStreamError>,
+) -> FallbackOutcome<T> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return FallbackOutcome::Done(Err(CollectError::Io(String::from("diagnostics cancelled"))));
+    }
+    if let Err(err) = remaining_deadline(deadline) {
+        return FallbackOutcome::RetryNext(format_transport_error(transport_label, &err));
+    }
+    match connect_ep(ep, resolved_tcp, deadline) {
+        Err(err) => {
+            let base = format_connect_error(transport_label, &err);
+            let msg = format!("{base} ({})", collect_error_detail(primary_err));
+            if is_terminal_io_error(&err) || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                FallbackOutcome::Done(Err(CollectError::Io(base)))
+            } else {
+                FallbackOutcome::RetryNext(msg)
+            }
+        }
+        Ok((mut fallback_stream, fb_transport)) => {
+            match fallback_action(&mut fallback_stream, &fb_transport, Some(deadline)) {
+                Ok(val) => FallbackOutcome::Done(Ok(val)),
+                Err(RpcStreamError::Terminal(err)) => FallbackOutcome::Done(Err(CollectError::Io(
+                    format_transport_error(transport_label, &err),
+                ))),
+                Err(RpcStreamError::Retryable(err)) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        FallbackOutcome::Done(Err(CollectError::Io(String::from(
+                            "diagnostics cancelled",
+                        ))))
+                    } else {
+                        FallbackOutcome::RetryNext(format_transport_error(transport_label, &err))
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn run_pipelined_rpc_with_connector_cancellable<T>(
@@ -1461,58 +1858,33 @@ fn run_pipelined_rpc_with_connector_cancellable<T>(
                 match primary_action(&mut stream, &transport, deadline) {
                     PipelinedRpcAttempt::Ok(val) => return Ok(val),
                     PipelinedRpcAttempt::Terminal(err) => {
-                        return Err(CollectError::Io(format!("{transport_label}: {err}")));
+                        return Err(CollectError::Io(format_transport_error(
+                            transport_label,
+                            &err,
+                        )));
                     }
                     PipelinedRpcAttempt::Failed(err) => {
                         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                             return Err(CollectError::Io(String::from("diagnostics cancelled")));
                         }
-                        last_err = format!("{transport_label}: {err}");
+                        last_err = format_transport_error(transport_label, &err);
                     }
                     PipelinedRpcAttempt::FallbackNeeded(primary_err) => {
                         // Drop the primary stream before opening the legacy fallback stream so
                         // `pair://` helper locks never contend across two live streams.
                         drop(stream);
-                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                            return Err(CollectError::Io(String::from("diagnostics cancelled")));
-                        }
-                        if let Err(err) = remaining_deadline(deadline) {
-                            last_err = format!("{transport_label}: {err}");
-                            continue;
-                        }
-                        match connect_ep(ep, resolved_tcp.as_deref(), deadline) {
-                            Err(err) => {
-                                let base = format_connect_error(transport_label, &err);
-                                let msg = format!("{base} ({primary_err})");
-                                if is_terminal_io_error(&err)
-                                    || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-                                {
-                                    return Err(CollectError::Io(base));
-                                }
-                                last_err = msg;
-                            }
-                            Ok((mut fallback_stream, fb_transport)) => {
-                                match fallback_action(
-                                    &mut fallback_stream,
-                                    &fb_transport,
-                                    Some(deadline),
-                                ) {
-                                    Ok(val) => return Ok(val),
-                                    Err(RpcStreamError::Terminal(err)) => {
-                                        return Err(CollectError::Io(format!(
-                                            "{transport_label}: {err}"
-                                        )));
-                                    }
-                                    Err(RpcStreamError::Retryable(err)) => {
-                                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                                            return Err(CollectError::Io(String::from(
-                                                "diagnostics cancelled",
-                                            )));
-                                        }
-                                        last_err = format!("{transport_label}: {err}");
-                                    }
-                                }
-                            }
+                        match run_pipelined_fallback_attempt(
+                            ep,
+                            transport_label,
+                            resolved_tcp.as_deref(),
+                            deadline,
+                            cancel,
+                            &primary_err,
+                            &mut connect_ep,
+                            &mut fallback_action,
+                        ) {
+                            FallbackOutcome::Done(res) => return res,
+                            FallbackOutcome::RetryNext(err) => last_err = err,
                         }
                     }
                 }
@@ -2014,6 +2386,108 @@ pub fn fetch_diagnostics_cancellable(
             })
         },
     )
+}
+
+#[derive(Debug)]
+pub(crate) enum LocalAuthFetchError {
+    ConnectUnreachable(CollectError),
+    Substantive(CollectError),
+}
+
+impl LocalAuthFetchError {
+    fn into_collect_error(self) -> CollectError {
+        match self {
+            Self::ConnectUnreachable(err) | Self::Substantive(err) => err,
+        }
+    }
+}
+
+/// Requests read-only local diagnostics over the daemon's owner-only `<stem>-local.auth`
+/// loopback endpoint so local diagnostics succeed even when remote pairing policy is disabled.
+///
+/// # Errors
+/// Returns [`CollectError`] on auth-file validation, connection, timeout, cancellation, or server errors.
+pub fn fetch_local_authenticated_diagnostics_cancellable(
+    auth_path: &Path,
+    max_log_entries: u16,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiagnosticsFetch, CollectError> {
+    let auth = crate::server::read_local_auth_file(auth_path)
+        .map_err(|err| CollectError::Io(format!("tcp: {err}")))?;
+    fetch_local_authenticated_diagnostics_with_auth(&auth, max_log_entries, cancel)
+        .map_err(LocalAuthFetchError::into_collect_error)
+}
+
+pub(crate) fn fetch_local_authenticated_diagnostics_with_auth(
+    auth: &crate::server::LocalTcpAuth,
+    max_log_entries: u16,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiagnosticsFetch, LocalAuthFetchError> {
+    const DIAGNOSTICS_NONCE: u64 = 0x4449_4147;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(LocalAuthFetchError::Substantive(CollectError::Io(
+            String::from("diagnostics cancelled"),
+        )));
+    }
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    let tcp_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    let (mut stream, _transport) = connect_tcp_addrs_with_deadline_cancel(
+        "127.0.0.1",
+        auth.addr.port(),
+        &[auth.addr],
+        tcp_deadline,
+        cancel,
+    )
+    .map_err(|err| {
+        let msg = CollectError::Io(format_connect_error("tcp", &err));
+        if !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            && matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::NotFound
+            )
+        {
+            LocalAuthFetchError::ConnectUnreachable(msg)
+        } else {
+            LocalAuthFetchError::Substantive(msg)
+        }
+    })?;
+
+    let rem = remaining_deadline(deadline).map_err(|err| {
+        LocalAuthFetchError::Substantive(CollectError::Io(format_transport_error("tcp", &err)))
+    })?;
+    let _ = stream.set_write_timeout(Some(rem));
+    stream
+        .write_all(&auth.secret)
+        .and_then(|()| stream.flush())
+        .map_err(|err| LocalAuthFetchError::Substantive(CollectError::Io(format!("tcp: {err}"))))?;
+
+    let req = ClientRequest::RequestDiagnostics {
+        protocol_version: PROTOCOL_VERSION,
+        max_log_entries,
+    };
+    match send_pipelined_probe_and_read_first_cancel(
+        &mut stream,
+        DIAGNOSTICS_NONCE,
+        &req,
+        deadline,
+        cancel,
+    ) {
+        PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
+            Ok(DiagnosticsFetch::Supported {
+                payload,
+                transport: String::from("tcp"),
+                rtt_ms,
+            })
+        }
+        PipelinedRpcAttempt::Ok(_) => Err(LocalAuthFetchError::Substantive(CollectError::Parse(
+            String::from("expected diagnostics reply"),
+        ))),
+        PipelinedRpcAttempt::FallbackNeeded(err)
+        | PipelinedRpcAttempt::Failed(err)
+        | PipelinedRpcAttempt::Terminal(err) => Err(LocalAuthFetchError::Substantive(
+            CollectError::Io(format_transport_error("tcp", &err)),
+        )),
+    }
 }
 
 fn build_validated_history(frames: Vec<SystemSnapshot>) -> Result<HistoryStore, HistoryFetchError> {
@@ -5339,17 +5813,19 @@ impl WorkerLoopState {
                 self.promoted_stream = Some((endpoint_idx, next_stream, next_transport));
                 AttemptControl::RestartCycle
             }
-            StreamOutcome::HandshakeFailed(err) => {
-                AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()))
-            }
+            StreamOutcome::HandshakeFailed(err) => AttemptControl::TryNext(format!(
+                "{}: {}",
+                ep.transport_name(),
+                collect_error_detail(&err)
+            )),
             StreamOutcome::Disconnected(err) => {
                 self.ever_connected = self.collector.is_none();
                 self.last_working_idx = Some(idx);
                 let _ = self.supervisor.step(SupervisorEvent::ConnectionLost {
                     now_ms: supervisor_now_ms(self.origin),
-                    reason: err.to_string(),
+                    reason: collect_error_detail(&err).to_owned(),
                 });
-                AttemptControl::Backoff(format!("{}: {err}", ep.transport_name()))
+                AttemptControl::Backoff(format_transport_error(ep.transport_name(), &err))
             }
         }
     }
@@ -5616,7 +6092,7 @@ fn stream_endpoint(
         }
     };
     if let Err(err) = write_frame(stream, &sub_req) {
-        return StreamOutcome::HandshakeFailed(CollectError::Io(err.to_string()));
+        return StreamOutcome::HandshakeFailed(protocol_error_to_collect_error(err));
     }
 
     // Bound retries between fallback samples. A live-only subscription has no history to download.
@@ -6255,7 +6731,7 @@ fn read_msg_with_deadline_or_suspend<R: Read>(
                     )));
                 }
             }
-            Err(err) => return Err(CollectError::Io(err.to_string())),
+            Err(err) => return Err(protocol_error_to_collect_error(err)),
         }
     }
     Ok(ReadPoll::Eof)
@@ -6389,7 +6865,7 @@ fn read_msg_with_deadline<R: Read>(
                     )));
                 }
             }
-            Err(err) => return Err(CollectError::Io(err.to_string())),
+            Err(err) => return Err(protocol_error_to_collect_error(err)),
         }
     }
     Ok(None)
@@ -9043,5 +9519,280 @@ mod tests {
         let _ = srv.join();
         assert!(win.session_meta.is_none());
         assert_eq!(win.frames.len(), 3);
+    }
+
+    #[test]
+    fn local_auth_ready_distinguishes_live_wrong_secret_and_stale_files() {
+        let dir = std::env::temp_dir().join(format!("bready_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let auth_path = dir.join("barod-local.auth");
+        let sim = SimCollector::with_scenario(1, SimScenario::MlDataloader);
+        let server =
+            crate::server::DaemonServer::spawn(sim, crate::server::DaemonConfig::default())
+                .expect("spawn");
+        let (addr, handle) = server
+            .serve_local_tcp_authenticated(&auth_path)
+            .expect("serve auth");
+        assert!(local_auth_ready(&auth_path));
+
+        // Wrong secret on the live port must fail readiness.
+        let bad_secret = dir.join("bad-local.auth");
+        std::fs::write(
+            &bad_secret,
+            format!(
+                r#"{{"addr":"{addr}","token":"0000000000000000000000000000000000000000000000000000000000000000"}}"#
+            ),
+        )
+        .expect("write bad");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bad_secret, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        assert!(!local_auth_ready(&bad_secret));
+
+        let saved = std::fs::read_to_string(&auth_path).expect("read auth");
+        server.shutdown();
+        let _ = handle.join();
+
+        // Stale auth file pointing at the closed port must fail readiness.
+        std::fs::write(&auth_path, saved).expect("restore stale");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod stale");
+        }
+        assert!(!local_auth_ready(&auth_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasklist_liveness_parser_handles_running_reused_exited_and_unknown() {
+        let pid = NonZeroU32::new(4242).expect("pid");
+        let self_pid = 9001;
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness(
+                "\"barod.exe\",\"4242\",\"Console\",\"1\",\"12,344 K\"\n\"baro.exe\",\"9001\",\"Console\",\"1\",\"8,000 K\"",
+                pid,
+                self_pid,
+            ),
+            WindowsPidLiveness::Running
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness(
+                "\"BAROD.EXE\",\"4242\",\"Console\",\"1\",\"12,344 K\"\n\"baro.exe\",\"9001\",\"Console\",\"1\",\"8,000 K\"",
+                pid,
+                self_pid,
+            ),
+            WindowsPidLiveness::Running
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness(
+                "\"notepad.exe\",\"4242\",\"Console\",\"1\",\"8,000 K\"\n\"baro.exe\",\"9001\",\"Console\",\"1\",\"8,000 K\"",
+                pid,
+                self_pid,
+            ),
+            WindowsPidLiveness::Exited
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness(
+                "\"baro.exe\",\"9001\",\"Console\",\"1\",\"8,000 K\"\n",
+                pid,
+                self_pid,
+            ),
+            WindowsPidLiveness::Exited
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness(
+                "INFO: No tasks are running which match the specified criteria.",
+                pid,
+                self_pid,
+            ),
+            WindowsPidLiveness::Unknown
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness("Error: access denied", pid, self_pid),
+            WindowsPidLiveness::Unknown
+        );
+        assert_eq!(
+            parse_windows_tasklist_barod_liveness("", pid, self_pid),
+            WindowsPidLiveness::Unknown
+        );
+    }
+
+    #[test]
+    fn remove_pid_file_if_matches_preserves_replacement_pid() {
+        let dir = std::env::temp_dir().join(format!("bpidmatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pid_file = dir.join("barod.pid");
+        std::fs::write(&pid_file, "2002\n").expect("write");
+
+        assert!(!remove_pid_file_if_matches(&pid_file, 1001).expect("mismatch"));
+        assert_eq!(std::fs::read_to_string(&pid_file).expect("kept"), "2002\n");
+        assert!(remove_pid_file_if_matches(&pid_file, 2002).expect("match"));
+        assert!(!pid_file.exists());
+        assert!(!remove_pid_file_if_matches(&pid_file, 2002).expect("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_tcp_listener_closed_distinguishes_bound_from_refused() {
+        let timeout = if cfg!(unix) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(3)
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        assert!(!crate::server::is_tcp_listener_closed_within(addr, timeout));
+        drop(listener);
+        assert!(crate::server::is_tcp_listener_closed_within(addr, timeout));
+    }
+
+    #[test]
+    fn stop_authenticated_local_tcp_and_wait_times_out_when_companion_stays_open() {
+        let dir = std::env::temp_dir().join(format!("bstopto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let auth_path = dir.join("barod-local.auth");
+        let companion = std::net::TcpListener::bind("127.0.0.1:0").expect("companion");
+        let companion_addr = companion.local_addr().expect("companion addr");
+
+        let sim = SimCollector::with_scenario(2, SimScenario::MlDataloader);
+        let server =
+            crate::server::DaemonServer::spawn(sim, crate::server::DaemonConfig::default())
+                .expect("spawn");
+        let (_addr, handle) = server
+            .serve_local_tcp_authenticated(&auth_path)
+            .expect("serve auth");
+
+        let err = stop_authenticated_local_tcp_and_wait(
+            &auth_path,
+            Some(companion_addr),
+            Duration::from_millis(150),
+        )
+        .expect_err("must time out while companion remains open");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        let _ = handle.join();
+        drop(companion);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_auth_fetch_marks_post_connect_errors_substantive_not_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut secret = [0_u8; 32];
+                let _ = s.read_exact(&mut secret);
+                let _ =
+                    read_frame_bounded::<_, ClientRequest>(&mut s, Duration::from_secs(2), None);
+                let _ = write_frame(
+                    &mut s,
+                    &ServerMessage::Pong {
+                        nonce: 0x4449_4147,
+                        server_ts_ms: 1,
+                    },
+                );
+                let _ = s.write_all(&[0_u8, 0_u8, 0_u8, 8_u8, 0xff_u8, 0xff_u8]);
+                let _ = s.flush();
+            }
+        });
+        let auth = crate::server::LocalTcpAuth {
+            addr,
+            secret: [7_u8; 32],
+        };
+        let err = fetch_local_authenticated_diagnostics_with_auth(&auth, 8, None)
+            .expect_err("malformed reply must fail");
+        assert!(
+            matches!(err, LocalAuthFetchError::Substantive(_)),
+            "expected Substantive, got {err:?}"
+        );
+        let _ = srv.join();
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let closed_auth = crate::server::LocalTcpAuth {
+            addr: closed_addr,
+            secret: [7_u8; 32],
+        };
+        let closed_err = fetch_local_authenticated_diagnostics_with_auth(&closed_auth, 8, None)
+            .expect_err("closed port must fail");
+        assert!(
+            matches!(closed_err, LocalAuthFetchError::ConnectUnreachable(_)),
+            "expected ConnectUnreachable, got {closed_err:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_worker_error_does_not_stack_collector_or_protocol_prefixes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let rd = Duration::from_secs(2);
+            if let Some(mut s) = accept_tcp_with_stop(&listener, &stop_srv, rd) {
+                let _ = read_frame_bounded::<_, ClientRequest>(&mut s, rd, Some(&stop_srv));
+                let _ = write_frame(
+                    &mut s,
+                    &ServerMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_id: HostId::new("trunc-peer").expect("id"),
+                        tick_ms: 1_000,
+                        history_len: 0,
+                        history_capacity: 10,
+                    },
+                );
+                let _ = write_frame(
+                    &mut s,
+                    &ServerMessage::Backfill {
+                        frames: Vec::new(),
+                        done: true,
+                    },
+                );
+                let _ = s.write_all(&[0_u8, 0_u8, 0_u8, 32_u8, 1_u8, 2_u8]);
+                let _ = s.flush();
+            }
+        });
+        let ep = Endpoint::parse(&format!("tcp://{addr}")).expect("ep");
+        let manager = MultiHostManager::start(vec![PeerSpec::Remote {
+            label: HostId::new("trunc-peer").expect("id"),
+            endpoints: vec![ep],
+        }]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_msg = None;
+        while Instant::now() < deadline && saw_msg.is_none() {
+            for upd in manager.drain_updates() {
+                if let PeerUpdate::Status {
+                    status:
+                        PeerStatus::Reconnecting {
+                            last_error: Some(msg),
+                        },
+                    ..
+                } = upd
+                {
+                    saw_msg = Some(msg);
+                    break;
+                }
+            }
+            if saw_msg.is_none() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        stop.store(true, Ordering::Release);
+        drop(manager);
+        let _ = srv.join();
+        let msg = saw_msg.expect("expected Reconnecting last_error");
+        assert!(
+            !msg.contains("collector I/O error:") && !msg.contains("protocol I/O error:"),
+            "stacked prefix in reconnect banner: {msg}"
+        );
     }
 }
