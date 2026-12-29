@@ -384,10 +384,10 @@ fn gui_live_filter_drop_blocks_open_and_tracks_diagnostics_and_scroll() -> TestR
     let snap1 = state.fleet_snapshot_at(ts_now, modal.view.sort, "", false);
     modal.open(Some(String::from("registry:linux-ml")), &snap1);
 
-    // Filter to "healthy" while linux-ml is selected, and open diagnostics.
+    // Type "healthy" while staying in filter-edit mode, then a live tick transitions linux-ml to
+    // Pressured before the user presses Enter to commit the filter edit.
     modal.start_filter_edit();
     modal.paste_filter("healthy", &snap1);
-    let _ = modal.handle_key(&snap1, "enter", false, false, false, None);
     modal.select_row("registry:linux-ml", "linux-ml", &snap1);
     let _ = modal.toggle_diagnostics(&snap1);
     assert!(modal.view.diagnostics_open);
@@ -396,7 +396,7 @@ fn gui_live_filter_drop_blocks_open_and_tracks_diagnostics_and_scroll() -> TestR
         Some("linux-ml")
     );
 
-    // Live tick transitions linux-ml to Pressured -> drops out of "healthy" filter.
+    // Live tick transitions linux-ml to Pressured -> drops out of "healthy" filter while editing.
     state.push_peer_snapshot(0, pressured);
     let snap2 = state.fleet_snapshot_at(ts_now + 1_000, modal.view.sort, "", false);
     modal.reconcile(&snap2);
@@ -406,7 +406,14 @@ fn gui_live_filter_drop_blocks_open_and_tracks_diagnostics_and_scroll() -> TestR
     );
     assert!(!modal.view.diagnostics_open);
     assert_eq!(modal.diagnostics_target(), None);
-    // Cancelling or committing an unchanged filter edit must NOT silently retarget selection.
+    // Pressing Enter to commit the active filter edit must NOT silently retarget selection.
+    let _ = modal.handle_key(&snap2, "enter", false, false, false, None);
+    assert!(!modal.view.filter_editing);
+    assert_eq!(
+        modal.view.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    // Cancelling or committing an unchanged filter edit must NOT silently retarget selection either.
     modal.start_filter_edit();
     let _ = modal.handle_key(&snap2, "escape", false, false, false, None);
     assert_eq!(

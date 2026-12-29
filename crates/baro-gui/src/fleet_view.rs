@@ -272,11 +272,10 @@ impl FleetOverviewModal {
     ) -> FleetGuiOutcome {
         match key {
             "enter" => {
-                if self.view.commit_filter_edit() {
-                    self.reconcile_after_filter_edit(snapshot);
-                } else {
-                    self.reconcile(snapshot);
-                }
+                // Typed characters already reconciled filter changes live; committing on Enter
+                // only exits edit mode and must never retarget a selection dropped by a live tick.
+                let _ = self.view.commit_filter_edit();
+                self.reconcile(snapshot);
                 FleetGuiOutcome::Changed
             }
             "escape" => {

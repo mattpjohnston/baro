@@ -204,11 +204,12 @@ fn validate_args(args: &FleetArgs) -> Result<(), FleetCliError> {
     Ok(())
 }
 
-/// Emits a structured `baro.error.v1` JSON usage error (exit `2`) when Clap fails to parse a
-/// `baro fleet ... --json` invocation, returning `Some(FleetCliError)` if handled.
+/// Handles Clap parse failures on `baro fleet ...` invocations (both `--json` and plain-text),
+/// returning a sanitized `Some(FleetCliError)` (exit `2`) without ever echoing raw untrusted
+/// argument values. When `--json` is present, also writes a `baro.error.v1` JSON document to `out`.
 ///
-/// Only matches when `fleet` is the actual subcommand token (never when `fleet` is a value passed
-/// to a top-level flag like `--host fleet`) and never echoes raw untrusted CLI argument values.
+/// Only matches when `fleet` is the actual subcommand token (`argv[1] == "fleet"`), never when
+/// `fleet` is a value passed to a top-level flag like `--host fleet`.
 pub fn maybe_emit_fleet_clap_error(
     raw_args: &[OsString],
     err: &clap::Error,
@@ -231,12 +232,11 @@ pub fn maybe_emit_fleet_clap_error(
         .skip(2)
         .take_while(|arg| arg.to_str() != Some("--"))
         .any(|arg| arg.to_str() == Some("--json"));
-    if !saw_json {
-        return None;
-    }
     let message = safe_clap_usage_message(err);
     let cli_err = FleetCliError::usage(message);
-    let _ = emit_error_json(out, &cli_err);
+    if saw_json {
+        let _ = emit_error_json(out, &cli_err);
+    }
     Some(cli_err)
 }
 

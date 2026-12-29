@@ -992,32 +992,44 @@ impl ClockSkewTracker {
 
     /// Records a live `PeerUpdate::Tick` received at client wall-clock `received_at_ms`.
     ///
-    /// Only calibrates a clock offset when consecutive sample timestamps advance in step with
-    /// real elapsed client wall time (rejecting burst-drained queued frames and frozen buffers).
+    /// Keeps the calibration anchor across fast sub-250ms ticks until at least 250ms of real
+    /// elapsed wall time has accumulated, while rejecting burst-drained queued frames and frozen
+    /// buffers.
     pub fn observe_live_tick(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
-        if let (Some(prev_ts), Some(prev_recv)) = (self.last_sample_ts, self.last_recv)
-            && sample_ts_ms > prev_ts
-        {
-            let delta_sample = sample_ts_ms.saturating_sub(prev_ts);
-            let delta_wall = received_at_ms.saturating_sub(prev_recv);
-            let max_jitter = (delta_sample / 4).clamp(150, 1_000);
-            if delta_sample >= 250
-                && delta_wall >= 250
-                && delta_sample <= 120_000
-                && delta_wall <= 120_000
-                && delta_wall.abs_diff(delta_sample) <= max_jitter
-            {
-                self.offset = Some(
-                    received_at_ms
-                        .cast_signed()
-                        .saturating_sub(sample_ts_ms.cast_signed()),
-                );
-            }
-        }
-        if self.last_sample_ts != Some(sample_ts_ms) {
+        let Some((prev_ts, prev_recv)) = self.last_sample_ts.zip(self.last_recv) else {
             self.last_sample_ts = Some(sample_ts_ms);
             self.last_recv = Some(received_at_ms);
+            return;
+        };
+        if sample_ts_ms <= prev_ts {
+            return;
         }
+        let delta_sample = sample_ts_ms.saturating_sub(prev_ts);
+        let delta_wall = received_at_ms.saturating_sub(prev_recv);
+        let max_jitter = (delta_sample / 4).clamp(150, 1_000);
+
+        if delta_wall < 250 {
+            // Burst-drained queued frames jump far ahead of elapsed wall time: re-anchor cleanly
+            // without calibrating. Otherwise keep the anchor so fast 50-249ms ticks accumulate.
+            if delta_sample > delta_wall.saturating_add(max_jitter) {
+                self.last_sample_ts = Some(sample_ts_ms);
+                self.last_recv = Some(received_at_ms);
+            }
+            return;
+        }
+
+        if (250..=120_000).contains(&delta_sample)
+            && delta_wall <= 120_000
+            && delta_wall.abs_diff(delta_sample) <= max_jitter
+        {
+            self.offset = Some(
+                received_at_ms
+                    .cast_signed()
+                    .saturating_sub(sample_ts_ms.cast_signed()),
+            );
+        }
+        self.last_sample_ts = Some(sample_ts_ms);
+        self.last_recv = Some(received_at_ms);
     }
 
     /// Explicitly sets an observed clock offset (`client_ms - peer_ms`).
@@ -2995,7 +3007,14 @@ mod tests {
         tracker.observe_live_tick(now_ms - 30_000, now_ms + 20);
         assert_eq!(tracker.offset_ms(), None);
 
-        // Real-time paced live ticks calibrate skew cleanly.
+        // Fast 100ms live ticks at 30s clock skew accumulate across >=250ms and calibrate cleanly.
+        let mut fast_tracker = ClockSkewTracker::default();
+        for step in 0_u64..=3 {
+            fast_tracker.observe_live_tick(now_ms - 30_000 + step * 100, now_ms + step * 100);
+        }
+        assert_eq!(fast_tracker.offset_ms(), Some(30_000));
+
+        // Real-time paced 1s live ticks calibrate skew cleanly.
         let mut live_tracker = ClockSkewTracker::default();
         live_tracker.observe_live_tick(now_ms - 30_000, now_ms);
         live_tracker.observe_live_tick(now_ms - 29_000, now_ms + 1_000);

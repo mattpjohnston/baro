@@ -175,13 +175,11 @@ fn handle_filter_key(
     let plain = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
     match key.code {
         KeyCode::Enter if is_press => {
-            let changed = fleet.commit_filter_edit();
+            // Typed characters already reconciled filter changes live; committing on Enter only
+            // exits edit mode and must never retarget a selection dropped by a live tick.
+            let _ = fleet.commit_filter_edit();
             let vis = fleet.project(&snapshot.hosts);
-            if changed {
-                fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
-            } else {
-                fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
-            }
+            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         KeyCode::Esc if is_press => {

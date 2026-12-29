@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt as _;
 use std::os::windows::process::CommandExt as _;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,15 +40,11 @@ use crate::client::{default_hosts_registry_path, load_host_registry};
 const MAX_CONCURRENT_PROBES: usize = 16;
 
 /// Maximum concurrent background DNS resolver helpers for fleet probing.
-const MAX_FLEET_DNS_HELPERS: usize = 8;
+const MAX_FLEET_DNS_HELPERS: usize = MAX_CONCURRENT_PROBES;
 
 /// Maximum concurrent background Unix-socket connect helpers for fleet probing.
 #[cfg(unix)]
-const MAX_FLEET_UNIX_HELPERS: usize = 8;
-
-static ACTIVE_FLEET_DNS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(unix)]
-static ACTIVE_FLEET_UNIX: AtomicUsize = AtomicUsize::new(0);
+const MAX_FLEET_UNIX_HELPERS: usize = MAX_CONCURRENT_PROBES;
 
 /// Nonce stamped on pipelined `Ping` + `RequestLatest` fleet probes.
 const FLEET_PROBE_NONCE: u64 = 0xF1EE_7001;
@@ -62,31 +58,78 @@ const LOCAL_FALLBACK_PRIME_INTERVAL: Duration = Duration::from_millis(80);
 /// Maximum socket read-timeout slice so cancelled workers wake promptly.
 const MAX_READ_SLICE: Duration = Duration::from_millis(50);
 
-/// Minimum per-wave budget floor when slicing a shared deadline across >16 queued peers.
-const MIN_WAVE_BUDGET: Duration = Duration::from_millis(50);
+/// Floor for per-wave deadline slices when >16 peers share a short overall timeout (e.g. 50ms).
+const MIN_WAVE_FLOOR: Duration = Duration::from_millis(10);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+struct PermitPool {
+    active: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+impl PermitPool {
+    const fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+            limit,
+        }
+    }
+}
+
 struct HelperPermit {
-    counter: &'static AtomicUsize,
+    pool: &'static PermitPool,
 }
 
 impl HelperPermit {
-    fn acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
-        counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < limit).then_some(cur + 1)
-            })
-            .ok()
-            .map(|_| Self { counter })
+    fn acquire_until(
+        pool: &'static PermitPool,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        let mut guard = pool
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if *guard < pool.limit {
+                *guard += 1;
+                return Ok(Self { pool });
+            }
+            let rem = remaining_or_timeout(deadline, cancel)?;
+            let (next_guard, _) = pool
+                .cv
+                .wait_timeout(guard, rem.min(MAX_READ_SLICE))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
     }
 }
 
 impl Drop for HelperPermit {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        let mut guard = self
+            .pool
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = guard.saturating_sub(1);
+        self.pool.cv.notify_one();
     }
+}
+
+fn dns_permit_pool() -> &'static PermitPool {
+    static POOL: OnceLock<PermitPool> = OnceLock::new();
+    POOL.get_or_init(|| PermitPool::new(MAX_FLEET_DNS_HELPERS))
+}
+
+#[cfg(unix)]
+fn unix_permit_pool() -> &'static PermitPool {
+    static POOL: OnceLock<PermitPool> = OnceLock::new();
+    POOL.get_or_init(|| PermitPool::new(MAX_FLEET_UNIX_HELPERS))
 }
 
 /// How the local machine is sampled during a fleet probe.
@@ -405,9 +448,9 @@ fn kill_and_reap_slot(slot: &Arc<Mutex<Option<ManagedChild>>>) {
     if let Ok(mut guard) = slot.lock()
         && let Some(mut managed) = guard.take()
     {
-        if matches!(managed.child.try_wait(), Ok(None) | Err(_)) {
-            managed.kill_tree();
-        }
+        // Always kill the spawned Unix process group even when the direct wrapper already exited,
+        // so surviving descendants holding stdout open are terminated promptly.
+        managed.kill_tree();
         let _ = managed.child.wait();
     }
 }
@@ -519,23 +562,30 @@ fn spawn_pool_workers(
                     }
                     let next = shared_w.queue.lock().ok().and_then(|mut q| {
                         let item = q.pop_front()?;
-                        Some((item, q.len()))
+                        let cur = shared_w.active.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = shared_w.peak.fetch_max(cur, Ordering::AcqRel);
+                        Some((item, q.len(), cur))
                     });
-                    let Some(((idx, job), queued_after)) = next else {
+                    let Some(((idx, job), queued_after, active_now)) = next else {
                         break;
                     };
                     let now = Instant::now();
                     let rem = fleet_deadline.saturating_duration_since(now);
                     if rem.is_zero() {
+                        shared_w.active.fetch_sub(1, Ordering::AcqRel);
                         break;
                     }
+                    // Only slice across waves when queued jobs exceed available idle workers;
+                    // fleets with <= MAX_CONCURRENT_PROBES jobs receive the full fleet_deadline.
+                    let idle_workers = worker_count.saturating_sub(active_now);
+                    let overflow = queued_after.saturating_sub(idle_workers);
                     let remaining_waves =
-                        1_usize.saturating_add(queued_after.div_ceil(worker_count.max(1)));
+                        1_usize.saturating_add(overflow.div_ceil(worker_count.max(1)));
                     let job_budget = if remaining_waves <= 1 {
                         rem
                     } else {
                         let waves_u32 = u32::try_from(remaining_waves).unwrap_or(u32::MAX);
-                        (rem / waves_u32).max(MIN_WAVE_BUDGET).min(rem)
+                        (rem / waves_u32).max(MIN_WAVE_FLOOR).min(rem)
                     };
                     let job_deadline = now
                         .checked_add(job_budget)
@@ -546,8 +596,6 @@ fn spawn_pool_workers(
                         children: &shared_w.children,
                         timeout_ms,
                     };
-                    let cur = shared_w.active.fetch_add(1, Ordering::AcqRel) + 1;
-                    let _ = shared_w.peak.fetch_max(cur, Ordering::AcqRel);
                     let row = execute_probe_job(&job, &ctx);
                     shared_w.active.fetch_sub(1, Ordering::AcqRel);
                     let _ = tx_w.send((idx, row));
@@ -1206,13 +1254,7 @@ fn connect_unix_bounded(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> io::Result<UnixStream> {
-    let _ = remaining_or_timeout(deadline, cancel)?;
-    let Some(permit) = HelperPermit::acquire(&ACTIVE_FLEET_UNIX, MAX_FLEET_UNIX_HELPERS) else {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "unix connect helper capacity reached",
-        ));
-    };
+    let permit = HelperPermit::acquire_until(unix_permit_pool(), deadline, cancel)?;
     let owned = path.to_path_buf();
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -1292,12 +1334,7 @@ fn resolve_tcp_addrs_bounded(
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let Some(permit) = HelperPermit::acquire(&ACTIVE_FLEET_DNS, MAX_FLEET_DNS_HELPERS) else {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "dns resolver helper capacity reached",
-        ));
-    };
+    let permit = HelperPermit::acquire_until(dns_permit_pool(), deadline, cancel)?;
     let owned_host = bare.to_owned();
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -2049,14 +2086,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn active_children_kill_and_reap_cancels_blocked_ssh_child_and_descendant() -> TestResult {
-        // REASON(2026-12-29): test spawns a process-grouped shell wrapper with a descendant holding stdout open to prove kill_process_group + poll avoid pipe hangs and clean up descendants.
+    fn active_children_kill_and_reap_cancels_early_exit_wrapper_and_descendant() -> TestResult {
+        // REASON(2026-12-29): test spawns an early-exiting wrapper whose detached child keeps stdout open to prove kill_process_group cleans up descendants even after parent exit.
         #[allow(clippy::disallowed_types)]
         let mut child = {
             let mut cmd = std::process::Command::new("sh");
             cmd.process_group(0)
                 .arg("-c")
-                .arg("sleep 30 & wait")
+                .arg("sleep 30 & exit 0")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             cmd.spawn()?
@@ -2067,6 +2104,8 @@ mod tests {
             .ok_or("missing pgid")?;
         let stdin = child.stdin.take().ok_or("missing stdin")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
+        // Wait briefly so the direct `sh` wrapper exits while `sleep 30` still holds stdout open.
+        thread::sleep(Duration::from_millis(60));
         let children = Arc::new(ActiveChildren::default());
         let slot = children.register(child)?;
         let mut stream = FleetStream::Ssh(SshFleetStream {
@@ -2075,15 +2114,8 @@ mod tests {
             child: slot,
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_c = Arc::clone(&cancel);
-        let killer_children = Arc::clone(&children);
-        let killer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
-            cancel_c.store(true, Ordering::Release);
-            killer_children.kill_all();
-        });
         let t0 = Instant::now();
-        let deadline = t0 + Duration::from_secs(2);
+        let deadline = t0 + Duration::from_millis(120);
         let mut reader = DeadlineReader {
             stream: &mut stream,
             deadline,
@@ -2092,19 +2124,163 @@ mod tests {
         let mut buf = [0_u8; 8];
         let _ = reader.read(&mut buf);
         let elapsed = t0.elapsed();
+        // Dropping stream invokes kill_and_reap_slot without prior kill_all, verifying it still
+        // kills the Unix process group even though `sh` already exited.
         drop(stream);
-        let _ = killer.join();
         assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
-        // Give the OS a brief moment to finish reaping the killed process group.
         let mut group_gone = false;
-        for _ in 0..20 {
+        for _ in 0..30 {
             if rustix::process::test_kill_process_group(pgid) == Err(rustix::io::Errno::SRCH) {
                 group_gone = true;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(group_gone, "descendant process group survived cancellation");
+        assert!(
+            group_gone,
+            "surviving descendant process group was not killed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thirty_two_localhost_probes_succeed_without_spurious_permit_timeouts() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let (srv, port) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
+        let mut registry = HostRegistry::default();
+        for idx in 0..32_usize {
+            registry.upsert(HostEntry {
+                label: HostId::new(format!("lh-{idx:02}"))?,
+                endpoints: vec![Endpoint::Tcp {
+                    host: String::from("localhost"),
+                    port,
+                }],
+                icon: None,
+            });
+        }
+        let fleet = probe_fleet(
+            &registry,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(2_000),
+                local: LocalProbeMode::Disabled,
+                include_inactive: true,
+                sort: FleetSort::Name,
+                filter: String::new(),
+            },
+        );
+        srv.shutdown();
+        assert_eq!(fleet.hosts.len(), 32);
+        assert_eq!(fleet.summary.healthy_hosts, 32);
+        assert_eq!(fleet.summary.unavailable_hosts, 0);
+        assert_eq!(fleet.recommended_exit_code(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn two_host_fleet_at_220ms_gives_local_fallback_full_budget() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let (srv, port) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
+        let unused_port = {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?.port()
+        };
+        let mut reg_two = HostRegistry::default();
+        add_tcp_host(&mut reg_two, "peer-one", port)?;
+        let fleet_two = probe_fleet(
+            &reg_two,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(220),
+                local: LocalProbeMode::DaemonOrLocal {
+                    daemon_endpoints: vec![Endpoint::Tcp {
+                        host: String::from("127.0.0.1"),
+                        port: unused_port,
+                    }],
+                    allow_direct_fallback: true,
+                },
+                include_inactive: true,
+                sort: FleetSort::Name,
+                filter: String::new(),
+            },
+        );
+        srv.shutdown();
+        let local_row = fleet_two
+            .hosts
+            .iter()
+            .find(|r| r.label.as_str() == "local")
+            .ok_or("missing local row")?;
+        assert_ne!(
+            local_row.state,
+            FleetState::Unavailable,
+            "2-job fleet must not slice 220ms budget below local fallback minimum"
+        );
+        assert!(local_row.sample_timestamp_ms.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn fifty_ms_two_wave_fleet_dials_second_wave() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let (srv, port) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
+        // 50ms budget with 16 silent peers first + 2 healthy peers last must still dial wave 2.
+        let mut reg_50 = HostRegistry::default();
+        let mut listeners = Vec::new();
+        for idx in 0..16_usize {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            add_tcp_host(
+                &mut reg_50,
+                &format!("s50-{idx:02}"),
+                l.local_addr()?.port(),
+            )?;
+            let _ = l.set_nonblocking(true);
+            listeners.push(l);
+        }
+        add_tcp_host(&mut reg_50, "wave2-a", port)?;
+        add_tcp_host(&mut reg_50, "wave2-b", port)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let acceptor = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                for l in &listeners {
+                    if let Ok((s, _)) = l.accept() {
+                        held.push(s);
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let fleet_50 = probe_fleet(
+            &reg_50,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(50),
+                local: LocalProbeMode::Disabled,
+                include_inactive: true,
+                sort: FleetSort::Name,
+                filter: String::new(),
+            },
+        );
+        stop.store(true, Ordering::Relaxed);
+        let _ = acceptor.join();
+        srv.shutdown();
+        assert_eq!(
+            fleet_50
+                .hosts
+                .iter()
+                .find(|r| r.label.as_str() == "wave2-a")
+                .map(|r| r.state),
+            Some(FleetState::Healthy)
+        );
+        assert_eq!(
+            fleet_50
+                .hosts
+                .iter()
+                .find(|r| r.label.as_str() == "wave2-b")
+                .map(|r| r.state),
+            Some(FleetState::Healthy)
+        );
         Ok(())
     }
 

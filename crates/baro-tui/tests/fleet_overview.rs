@@ -582,26 +582,26 @@ fn tui_help_opens_fleet_in_one_press_and_live_filter_drop_blocks_enter() -> Test
     let _ = press(&mut state, KeyCode::Char('F'));
     assert_eq!(state.input_mode, InputMode::FleetOverview);
 
-    // Select linux-ml, filter by "healthy", and open inline diagnostics.
+    // Select linux-ml, type "healthy" while staying in filter-edit mode, then let a live tick
+    // drop linux-ml out of the filter BEFORE pressing Enter to commit filter editing.
     let _ = press(&mut state, KeyCode::Char('g'));
     let _ = press(&mut state, KeyCode::Char('/'));
     for ch in "healthy".chars() {
         let _ = press(&mut state, KeyCode::Char(ch));
     }
-    let _ = press(&mut state, KeyCode::Enter);
-    let _ = press(&mut state, KeyCode::Char('d'));
-    assert!(state.fleet.diagnostics_open);
-    let frame_before = render_to_string(&state, 110, 32);
-    assert!(frame_before.contains("Diagnostics · linux-ml · Healthy"));
-
-    // Live tick pushes linux-ml to Pressured so it drops out of the "healthy" filter.
     state.push_peer_snapshot(0, pressured_a);
     assert_eq!(
         state.fleet.filtered_out_selection_label.as_deref(),
         Some("linux-ml")
     );
-    assert!(!state.fleet.diagnostics_open);
-    // Cancelling or committing an unchanged filter edit must NOT silently retarget to mbp-m4.
+    // Pressing Enter to commit filter edit must NOT silently retarget to mbp-m4.
+    let _ = press(&mut state, KeyCode::Enter);
+    assert!(!state.fleet.filter_editing);
+    assert_eq!(
+        state.fleet.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    // Cancelling or committing an unchanged filter edit must NOT silently retarget either.
     let _ = press(&mut state, KeyCode::Char('/'));
     let _ = press(&mut state, KeyCode::Esc);
     assert_eq!(
@@ -725,6 +725,27 @@ fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
             Some("usage")
         );
     }
+
+    // Plain-text Clap errors on `baro fleet` (without `--json`) must also hide raw values.
+    let plain_argv: Vec<std::ffi::OsString> = [
+        "baro",
+        "fleet",
+        "--sort",
+        "Authorization: Bearer DEMO_VALUE",
+    ]
+    .iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    let Err(plain_err) = TestCli::command().try_get_matches_from(&plain_argv) else {
+        return Err("expected plain clap parse error".into());
+    };
+    let mut plain_out = Vec::new();
+    let plain_handled = maybe_emit_fleet_clap_error(&plain_argv, &plain_err, &mut plain_out)
+        .ok_or("expected plain fleet clap error to be sanitized")?;
+    assert_eq!(plain_handled.exit_code, EXIT_USAGE);
+    assert_eq!(plain_out, Vec::<u8>::new());
+    assert!(!plain_handled.message.contains("DEMO_VALUE"));
+    assert!(plain_handled.message.contains("--sort"));
 
     // Top-level `--host fleet` must NOT be misclassified as the `baro fleet` subcommand.
     let non_fleet: Vec<std::ffi::OsString> = [
