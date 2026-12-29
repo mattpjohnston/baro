@@ -2773,7 +2773,11 @@ impl AppState {
             return false;
         };
         let origin_key = slot.origin.preference_key();
-        let fp = peer_endpoint_fingerprint(&self.host_manager.registry, slot);
+        let fp = if self.settings.demo_mode {
+            None
+        } else {
+            peer_endpoint_fingerprint(&self.host_manager.registry, slot)
+        };
         let label = slot.label.as_str().to_owned();
         let display_label = match slot.origin {
             PeerOrigin::CliAdHoc { .. } => {

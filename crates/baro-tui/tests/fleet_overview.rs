@@ -904,3 +904,39 @@ fn tui_reopening_fleet_clears_return_on_escape_and_rejects_replaced_diagnostics_
     );
     Ok(())
 }
+
+#[test]
+fn tui_demo_diagnostics_ignores_saved_host_with_matching_label() -> TestResult {
+    let ts_now = epoch_ms_now();
+    let healthy = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now)?;
+    let mut state = AppState::with_peers(
+        vec![(
+            HostId::new("linux-ml")?,
+            PeerStatus::Connected {
+                rtt_ms: Some(2),
+                transport: String::from("tcp"),
+            },
+        )],
+        0,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    )
+    .with_demo_mode(true)
+    .with_host_registry(registry_with_tcp_peers(&[("linux-ml", 47621, false)])?);
+    state.push_peer_snapshot(0, healthy);
+
+    let _ = press(&mut state, KeyCode::Char('F'));
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    let _ = press(&mut state, KeyCode::Char('d'));
+    assert_eq!(state.input_mode, InputMode::Diagnostics);
+    let initial = render_to_string(&state, 110, 32);
+    assert!(initial.contains("Healthy"), "{initial}");
+    assert!(!initial.contains("replaced or removed"), "{initial}");
+
+    // Mutate the unrelated saved host sharing the demo label and refresh.
+    state.host_manager.registry = registry_with_tcp_peers(&[("linux-ml", 49999, false)])?;
+    let _ = press(&mut state, KeyCode::Char('r'));
+    let refreshed = render_to_string(&state, 110, 32);
+    assert!(refreshed.contains("Healthy"), "{refreshed}");
+    assert!(!refreshed.contains("replaced or removed"), "{refreshed}");
+    Ok(())
+}
