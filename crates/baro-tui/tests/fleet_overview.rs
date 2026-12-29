@@ -205,6 +205,36 @@ fn registry_with_tcp_peers(
     Ok(registry)
 }
 
+fn spawn_fast_offline_tcp(
+    stop: &Arc<AtomicBool>,
+) -> std::io::Result<(u16, Option<thread::JoinHandle<()>>)> {
+    #[cfg(not(windows))]
+    {
+        let _ = stop;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        Ok((l.local_addr()?.port(), None))
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, a closed loopback port waits ~2s for TCP SYN retries before returning
+        // ConnectionRefused; accept-and-drop exercises immediate peer refusal inside 300ms.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let _ = listener.set_nonblocking(true);
+        let stop_c = Arc::clone(stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                if let Ok((sock, _)) = listener.accept() {
+                    drop(sock);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        Ok((port, Some(handle)))
+    }
+}
+
 #[test]
 fn mixed_fleet_probe_and_cross_interface_verdict_agreement() -> TestResult {
     let ts_now = epoch_ms_now();
@@ -221,10 +251,8 @@ fn mixed_fleet_probe_and_cross_interface_verdict_agreement() -> TestResult {
         },
     )?;
     let (pressured_addr, _pressured_handle) = pressured_srv.serve_tcp("127.0.0.1:0")?;
-    let refused_port = {
-        let l = TcpListener::bind("127.0.0.1:0")?;
-        l.local_addr()?.port()
-    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (refused_port, offline_watcher) = spawn_fast_offline_tcp(&stop)?;
     let blackhole = TcpListener::bind("127.0.0.1:0")?;
     let blackhole_port = blackhole.local_addr()?.port();
     let _blackhole_t = thread::spawn(move || {
@@ -237,7 +265,6 @@ fn mixed_fleet_probe_and_cross_interface_verdict_agreement() -> TestResult {
     let _ = inactive_listener.set_nonblocking(true);
     let inactive_dials = Arc::new(AtomicUsize::new(0));
     let dials_c = Arc::clone(&inactive_dials);
-    let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
     let watcher = thread::spawn(move || {
         while !stop_c.load(Ordering::Relaxed) {
@@ -278,6 +305,9 @@ fn mixed_fleet_probe_and_cross_interface_verdict_agreement() -> TestResult {
     let elapsed = t0.elapsed();
 
     stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = offline_watcher {
+        let _ = handle.join();
+    }
     let _ = watcher.join();
     pressured_srv.shutdown();
 

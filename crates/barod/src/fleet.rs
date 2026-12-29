@@ -61,6 +61,25 @@ const MAX_READ_SLICE: Duration = Duration::from_millis(50);
 /// Floor for per-wave deadline slices when >16 peers share a short overall timeout (e.g. 50ms).
 const MIN_WAVE_FLOOR: Duration = Duration::from_millis(10);
 
+/// Target remaining deadline reserved for primed direct local fallback when the local
+/// daemon is unreachable (e.g. closed loopback TCP port on Windows).
+const LOCAL_FALLBACK_RESERVE: Duration = Duration::from_millis(400);
+
+/// Maximum budget spent probing the local daemon when direct local fallback is enabled.
+const MAX_LOCAL_DAEMON_PROBE_WITH_FALLBACK: Duration = Duration::from_millis(300);
+
+/// Minimum probe slice given to a local daemon check when remaining budget exceeds
+/// `MIN_LOCAL_FALLBACK_BUDGET`.
+const MIN_LOCAL_DAEMON_PROBE_BUDGET: Duration = Duration::from_millis(25);
+
+/// Maximum connect wait on a non-final loopback address when multiple addresses exist
+/// (e.g. dual-stack `localhost` resolving `[::1, 127.0.0.1]` on Windows where a closed
+/// loopback port waits ~2s for SYN retries).
+const MAX_LOOPBACK_NON_FINAL_CONNECT: Duration = Duration::from_millis(200);
+
+/// Minimum per-address TCP connect budget when splitting a short remaining deadline.
+const MIN_ADDR_CONNECT_BUDGET: Duration = Duration::from_millis(25);
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -648,13 +667,57 @@ fn execute_probe_job(job: &ProbeJob, ctx: &PoolContext<'_>) -> FleetHostRow {
     }
 }
 
+fn local_daemon_probe_budget(rem: Duration, allow_direct_fallback: bool) -> Duration {
+    if !allow_direct_fallback || rem <= MIN_LOCAL_FALLBACK_BUDGET {
+        return rem;
+    }
+    let max_spend = rem.saturating_sub(MIN_LOCAL_FALLBACK_BUDGET);
+    let reserve = LOCAL_FALLBACK_RESERVE.min(
+        rem.saturating_sub(MIN_LOCAL_DAEMON_PROBE_BUDGET)
+            .max(MIN_LOCAL_FALLBACK_BUDGET),
+    );
+    rem.saturating_sub(reserve)
+        .min(MAX_LOCAL_DAEMON_PROBE_WITH_FALLBACK)
+        .max(MIN_LOCAL_DAEMON_PROBE_BUDGET)
+        .min(max_spend)
+}
+
+fn per_address_connect_budget(addr: SocketAddr, rem: Duration, remaining_addrs: usize) -> Duration {
+    if remaining_addrs <= 1 {
+        return rem;
+    }
+    let count = u32::try_from(remaining_addrs).unwrap_or(u32::MAX);
+    let fair_share = (rem / count).max(MIN_ADDR_CONNECT_BUDGET).min(rem);
+    if addr.ip().is_loopback() {
+        fair_share.min(MAX_LOOPBACK_NON_FINAL_CONNECT)
+    } else {
+        fair_share
+    }
+}
+
+fn local_daemon_ctx<'a>(ctx: &'a PoolContext<'a>, allow_direct_fallback: bool) -> PoolContext<'a> {
+    let now = Instant::now();
+    let rem = ctx.deadline.saturating_duration_since(now);
+    let daemon_budget = local_daemon_probe_budget(rem, allow_direct_fallback);
+    let daemon_deadline = now
+        .checked_add(daemon_budget)
+        .map_or(ctx.deadline, |d| d.min(ctx.deadline));
+    PoolContext {
+        deadline: daemon_deadline,
+        cancel: ctx.cancel,
+        children: ctx.children,
+        timeout_ms: ctx.timeout_ms,
+    }
+}
+
 fn execute_local_job(
     job: &ProbeJob,
     ctx: &PoolContext<'_>,
     allow_direct_fallback: bool,
 ) -> FleetHostRow {
     if !job.endpoints.is_empty() {
-        match probe_endpoints_latest(&job.endpoints, ctx) {
+        let daemon_ctx = local_daemon_ctx(ctx, allow_direct_fallback);
+        match probe_endpoints_latest(&job.endpoints, &daemon_ctx) {
             Ok(outcome) => {
                 let sample_age_ms = Some(compute_probe_age_ms(
                     &outcome.snapshot,
@@ -925,12 +988,21 @@ impl ProbeFailure {
             },
             ProtocolError::Io(msg) => {
                 let lower = msg.to_ascii_lowercase();
-                let kind = if lower.contains("timed out") || lower.contains("would block") {
+                let kind = if lower.contains("timed out")
+                    || lower.contains("would block")
+                    || lower.contains("did not properly respond")
+                    || lower.contains("os error 10060")
+                {
                     ProbeFailureKind::TimedOut
                 } else if lower.contains("refused")
                     || lower.contains("reset")
+                    || lower.contains("forcibly closed")
+                    || lower.contains("aborted")
                     || lower.contains("broken pipe")
                     || lower.contains("eof")
+                    || lower.contains("os error 10053")
+                    || lower.contains("os error 10054")
+                    || lower.contains("os error 10061")
                 {
                     ProbeFailureKind::Offline
                 } else {
@@ -1215,13 +1287,16 @@ fn connect_stream(endpoint: &Endpoint, ctx: &PoolContext<'_>) -> io::Result<Flee
         Endpoint::Tcp { host, port } => {
             let addrs = resolve_tcp_addrs_bounded(host, *port, ctx.deadline, ctx.cancel)?;
             let mut last_err = io::Error::new(ErrorKind::HostUnreachable, "no addresses resolved");
-            for addr in addrs {
+            for (idx, addr) in addrs.iter().copied().enumerate() {
+                let remaining_addrs = addrs.len().saturating_sub(idx);
                 let addr_rem = remaining_or_timeout(ctx.deadline, ctx.cancel)?;
-                match TcpStream::connect_timeout(&addr, addr_rem) {
+                let connect_budget = per_address_connect_budget(addr, addr_rem, remaining_addrs);
+                match TcpStream::connect_timeout(&addr, connect_budget) {
                     Ok(sock) => {
+                        let io_rem = remaining_or_timeout(ctx.deadline, ctx.cancel)?;
                         let _ = sock.set_nodelay(true);
-                        let _ = sock.set_read_timeout(Some(addr_rem.min(MAX_READ_SLICE)));
-                        let _ = sock.set_write_timeout(Some(addr_rem));
+                        let _ = sock.set_read_timeout(Some(io_rem.min(MAX_READ_SLICE)));
+                        let _ = sock.set_write_timeout(Some(io_rem));
                         return Ok(FleetStream::Tcp(sock));
                     }
                     Err(err) => last_err = err,
@@ -1425,7 +1500,14 @@ fn query_latest_on_stream(
                 transport, &message,
             )));
         }
-        _ => {
+        None => {
+            return Err(StreamQueryError::Failed(ProbeFailure {
+                kind: ProbeFailureKind::Offline,
+                transport: Some(transport.to_owned()),
+                detail: String::from("Connection closed"),
+            }));
+        }
+        Some(_) => {
             return Err(StreamQueryError::Failed(ProbeFailure {
                 kind: ProbeFailureKind::Unavailable,
                 transport: Some(transport.to_owned()),
@@ -1504,7 +1586,14 @@ fn query_legacy_backfill_on_stream(
             nonce,
             server_ts_ms,
         }) if nonce == FLEET_PROBE_NONCE => server_ts_ms,
-        _ => {
+        None => {
+            return Err(ProbeFailure {
+                kind: ProbeFailureKind::Offline,
+                transport: Some(transport.to_owned()),
+                detail: String::from("Connection closed"),
+            });
+        }
+        Some(_) => {
             return Err(ProbeFailure {
                 kind: ProbeFailureKind::Unavailable,
                 transport: Some(transport.to_owned()),
@@ -1547,7 +1636,12 @@ fn query_legacy_backfill_on_stream(
         Some(ServerMessage::Error { message }) => {
             Err(classify_server_msg_error(transport, &message))
         }
-        _ => Err(ProbeFailure {
+        None => Err(ProbeFailure {
+            kind: ProbeFailureKind::Offline,
+            transport: Some(transport.to_owned()),
+            detail: String::from("Connection closed"),
+        }),
+        Some(_) => Err(ProbeFailure {
             kind: ProbeFailureKind::Unavailable,
             transport: Some(transport.to_owned()),
             detail: String::from("Unexpected daemon hello"),
@@ -1784,6 +1878,36 @@ mod tests {
         );
     }
 
+    fn spawn_fast_offline_tcp(
+        stop: &Arc<AtomicBool>,
+    ) -> io::Result<(u16, Option<thread::JoinHandle<()>>)> {
+        #[cfg(not(windows))]
+        {
+            let _ = stop;
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            Ok((l.local_addr()?.port(), None))
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, a closed loopback port waits ~2s for TCP SYN retries before returning
+            // ConnectionRefused; accept-and-drop exercises immediate peer refusal inside 350ms.
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let _ = listener.set_nonblocking(true);
+            let stop_c = Arc::clone(stop);
+            let handle = thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    if let Ok((sock, _)) = listener.accept() {
+                        drop(sock);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            Ok((port, Some(handle)))
+        }
+    }
+
     #[test]
     fn mixed_fleet_handles_healthy_pressured_offline_blackholed_stale_and_inactive_within_timeout()
     -> TestResult {
@@ -1797,10 +1921,8 @@ mod tests {
             now_ms.saturating_sub(60_000),
         )?)?;
 
-        let refused_port = {
-            let l = TcpListener::bind("127.0.0.1:0")?;
-            l.local_addr()?.port()
-        };
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let (refused_port, offline_watcher) = spawn_fast_offline_tcp(&stop_watch)?;
         let blackhole = TcpListener::bind("127.0.0.1:0")?;
         let blackhole_port = blackhole.local_addr()?.port();
         let _blackhole_thread = thread::spawn(move || {
@@ -1814,7 +1936,6 @@ mod tests {
         let _ = inactive_listener.set_nonblocking(true);
         let inactive_dials = Arc::new(AtomicUsize::new(0));
         let dials_clone = Arc::clone(&inactive_dials);
-        let stop_watch = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_watch);
         let inactive_watcher = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
@@ -1859,6 +1980,9 @@ mod tests {
         let elapsed = t0.elapsed();
 
         stop_watch.store(true, Ordering::Relaxed);
+        if let Some(handle) = offline_watcher {
+            let _ = handle.join();
+        }
         let _ = inactive_watcher.join();
         pressured_srv.shutdown();
         stale_srv.shutdown();
@@ -2226,7 +2350,7 @@ mod tests {
         let fleet_two = probe_fleet(
             &reg_two,
             &FleetProbeOptions {
-                timeout: Duration::from_millis(1000),
+                timeout: Duration::from_millis(1_500),
                 local: LocalProbeMode::DaemonOrLocal {
                     daemon_endpoints: vec![Endpoint::Tcp {
                         host: String::from("127.0.0.1"),
@@ -2382,9 +2506,141 @@ mod tests {
             "saturated unix backlog escaped fleet deadline: {elapsed:?}"
         );
         let row = fleet.hosts.first().ok_or("missing unix-stalled")?;
-        assert_eq!(row.state, FleetState::Unavailable);
-        assert_eq!(row.connection.kind, FleetConnectionKind::TimedOut);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(row.state, FleetState::Unavailable);
+            assert_eq!(row.connection.kind, FleetConnectionKind::TimedOut);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // XNU `unp_connect` may return immediate `ECONNREFUSED` on a full Unix accept backlog.
+            assert!(
+                matches!(
+                    (row.state, row.connection.kind),
+                    (FleetState::Unavailable, FleetConnectionKind::TimedOut)
+                        | (FleetState::Offline, FleetConnectionKind::Offline)
+                ),
+                "unexpected macOS saturated backlog outcome: {:?} {:?}",
+                row.state,
+                row.connection.kind
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn per_address_connect_budget_caps_loopback_failover_and_preserves_single_and_wan_budgets() {
+        let loop_v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 47621);
+        let wan_v6 = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            47621,
+        );
+        assert_eq!(
+            per_address_connect_budget(loop_v6, Duration::from_millis(1_000), 1),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            per_address_connect_budget(loop_v6, Duration::from_millis(1_000), 0),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            per_address_connect_budget(loop_v6, Duration::from_millis(1_000), 2),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::from_millis(2_000), 2),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::from_millis(40), 2),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::from_millis(10), 2),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    fn local_daemon_probe_budget_reserves_direct_fallback_headroom() {
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(1_000), false),
+            Duration::from_millis(1_000)
+        );
+        for ms in [80_u64, 119, 120] {
+            assert_eq!(
+                local_daemon_probe_budget(Duration::from_millis(ms), true),
+                Duration::from_millis(ms)
+            );
+        }
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(130), true),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(220), true),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(500), true),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(1_000), true),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            local_daemon_probe_budget(Duration::from_millis(2_000), true),
+            Duration::from_millis(300)
+        );
+    }
+
+    #[test]
+    fn probe_failure_classifies_refused_and_windows_reset_errors_as_offline() {
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert_eq!(
+                ProbeFailure::from_io("tcp", &io::Error::new(kind, "err")).kind,
+                ProbeFailureKind::Offline
+            );
+        }
+        assert_eq!(
+            ProbeFailure::from_io("tcp", &io::Error::new(ErrorKind::TimedOut, "err")).kind,
+            ProbeFailureKind::TimedOut
+        );
+        assert_eq!(
+            ProbeFailure::from_protocol(
+                "tcp",
+                &ProtocolError::Io(String::from(
+                    "An existing connection was forcibly closed by the remote host. (os error 10054)"
+                )),
+            )
+            .kind,
+            ProbeFailureKind::Offline
+        );
+        assert_eq!(
+            ProbeFailure::from_protocol(
+                "tcp",
+                &ProtocolError::Io(String::from(
+                    "An established connection was aborted (os error 10053)"
+                )),
+            )
+            .kind,
+            ProbeFailureKind::Offline
+        );
+        assert_eq!(
+            ProbeFailure::from_protocol(
+                "tcp",
+                &ProtocolError::Io(String::from(
+                    "A connection attempt failed because the connected party did not properly respond (os error 10060)"
+                )),
+            )
+            .kind,
+            ProbeFailureKind::TimedOut
+        );
     }
 
     #[test]
