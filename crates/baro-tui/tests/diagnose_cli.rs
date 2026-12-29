@@ -24,7 +24,7 @@ impl Sandbox {
     fn create(name: &str) -> io::Result<Self> {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "bdiag-cli-{name}-{}-{}",
+            "bd-{name}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -303,7 +303,7 @@ fn spawn_fake_pair_helper(
 fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
 
-    let sb = Sandbox::create("pair-readonly")?;
+    let sb = Sandbox::create("pr")?;
     let state_dir = sb.root.join("pair-state");
     fs::create_dir_all(&state_dir)?;
     // Write 0600 files matching `save_helper_runtime` / `record_barod_tcp_target` with a stale
@@ -319,7 +319,7 @@ fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult
     fs::set_permissions(&rt_path, fs::Permissions::from_mode(0o600))?;
     fs::set_permissions(&tcp_target_path, fs::Permissions::from_mode(0o600))?;
 
-    let helper_sock = sb.root.join("pair-helper.sock");
+    let helper_sock = sb.root.join("h.sock");
     let (stop, methods, helper_thread) = spawn_fake_pair_helper(
         &helper_sock,
         String::from(
@@ -487,14 +487,14 @@ fn dual_route_disabled_policy_denial_is_not_masked_and_adhoc_uris_redact_labels(
 #[cfg(unix)]
 #[test]
 fn offline_policy_disabled_helper_denial_is_not_masked_by_route_two() -> TestResult {
-    let sb = Sandbox::create("helper-policy-disabled")?;
+    let sb = Sandbox::create("hpd")?;
     let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let state_dir = sb.root.join("pair-state");
     fs::create_dir_all(&state_dir)?;
     let policy_path = sb.root.join("device-policy.jsonc");
     fs::write(&policy_path, r#"{"remote_pairing_enabled": true}"#)?;
 
-    let helper_sock = sb.root.join("pair-helper.sock");
+    let helper_sock = sb.root.join("h.sock");
     let (stop, methods, helper_thread) = spawn_fake_pair_helper(
         &helper_sock,
         format!(
@@ -561,7 +561,7 @@ fn offline_policy_disabled_helper_denial_is_not_masked_by_route_two() -> TestRes
 
 #[test]
 fn invalid_device_policy_reports_authorization_denied() -> TestResult {
-    let sb = Sandbox::create("invalid-device-policy")?;
+    let sb = Sandbox::create("inv-pol")?;
     let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let bad_policy = sb.root.join("bad-device-policy.jsonc");
     fs::write(&bad_policy, "{not valid jsonc")?;
