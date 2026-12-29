@@ -73,6 +73,7 @@ impl BaroGuiView {
         }
         self.close_palette_view();
         self.close_report_modal();
+        self.diagnostics.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -139,6 +140,13 @@ impl BaroGuiView {
                 "enter" => {
                     self.state.keep_host_picker();
                     let _ = self.apply_pending_lenses_if_ready();
+                }
+                "d" if !event.is_held => {
+                    if let Some(Panel::Hosts { selected, .. }) = self.state.panel {
+                        self.open_diagnostics(selected, None, cx);
+                        cx.stop_propagation();
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -389,7 +397,9 @@ impl BaroGuiView {
             ),
             Panel::Hosts { .. } => (
                 "Switch host",
-                String::from("Use ↑ and ↓ to choose a host. Enter keeps it. Escape cancels."),
+                String::from(
+                    "Use ↑ and ↓ to choose a host. Enter keeps it. Press D to diagnose. Escape cancels.",
+                ),
             ),
             Panel::Changes(report)
                 if self.state.history().exact_index(report.before_ms).is_none() =>
@@ -559,20 +569,36 @@ impl BaroGuiView {
                     })),
             );
         } else if matches!(panel, Panel::Hosts { .. }) {
-            footer = footer.child(
-                div()
-                    .id("apply-host-choice")
-                    .role(gpui::Role::Button)
-                    .aria_label("Use host")
-                    .cursor_pointer()
-                    .text_color(pal.accent_text)
-                    .child("Use host")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.keep_host_picker();
-                        let _ = this.apply_pending_lenses_if_ready();
-                        cx.notify();
-                    })),
-            );
+            footer = footer
+                .child(
+                    div()
+                        .id("diagnose-host-choice")
+                        .debug_selector(|| String::from("baro-host-picker-diagnose"))
+                        .role(gpui::Role::Button)
+                        .aria_label("Diagnose selected host")
+                        .cursor_pointer()
+                        .text_color(pal.text_secondary)
+                        .child("Diagnose")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(Panel::Hosts { selected, .. }) = this.state.panel {
+                                this.open_diagnostics(selected, None, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .id("apply-host-choice")
+                        .role(gpui::Role::Button)
+                        .aria_label("Use host")
+                        .cursor_pointer()
+                        .text_color(pal.accent_text)
+                        .child("Use host")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.keep_host_picker();
+                            let _ = this.apply_pending_lenses_if_ready();
+                            cx.notify();
+                        })),
+                );
         }
         footer
     }

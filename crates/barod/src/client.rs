@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
 use baro_core::comparison::{BaselinePeriod, partial_processes, peak_pair};
+use baro_core::diagnostics::DaemonDiagnosticsPayload;
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
@@ -1406,6 +1407,63 @@ fn fetch_latest_snapshot_with_timeout(
                 .ok_or_else(|| CollectError::Parse(String::from("peer buffered zero snapshots"))))
         },
     )?
+}
+
+/// Outcome of [`fetch_diagnostics`].
+#[derive(Debug, Clone)]
+pub enum DiagnosticsFetch {
+    /// The daemon answered with a native `baro.diagnostics.v1` payload.
+    Supported {
+        payload: Box<DaemonDiagnosticsPayload>,
+        transport: String,
+        rtt_ms: u32,
+    },
+    /// A live legacy daemon that predates diagnostics; only its probe facts are available.
+    Legacy { probe: EndpointProbe },
+}
+
+/// Requests read-only daemon diagnostics, falling back to a legacy probe when the daemon
+/// predates `RequestDiagnostics` (it closes the stream on the unknown request).
+///
+/// # Errors
+/// Returns [`CollectError`] on connection failure, timeout, or a denial/revocation reply.
+pub fn fetch_diagnostics(
+    endpoints: &[Endpoint],
+    max_log_entries: u16,
+) -> Result<DiagnosticsFetch, CollectError> {
+    const DIAGNOSTICS_NONCE: u64 = 0x4449_4147;
+    let req = ClientRequest::RequestDiagnostics {
+        protocol_version: PROTOCOL_VERSION,
+        max_log_entries,
+    };
+    run_pipelined_rpc_with_fallback(
+        endpoints,
+        RPC_TIMEOUT,
+        |stream, transport, deadline| match send_pipelined_probe_and_read_first(
+            stream,
+            DIAGNOSTICS_NONCE,
+            &req,
+            deadline,
+        ) {
+            PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
+                PipelinedRpcAttempt::Ok(DiagnosticsFetch::Supported {
+                    payload,
+                    transport: transport.to_string(),
+                    rtt_ms,
+                })
+            }
+            PipelinedRpcAttempt::Ok(_) => PipelinedRpcAttempt::Failed(CollectError::Parse(
+                String::from("expected diagnostics reply"),
+            )),
+            PipelinedRpcAttempt::FallbackNeeded(err) => PipelinedRpcAttempt::FallbackNeeded(err),
+            PipelinedRpcAttempt::Failed(err) => PipelinedRpcAttempt::Failed(err),
+            PipelinedRpcAttempt::Terminal(err) => PipelinedRpcAttempt::Terminal(err),
+        },
+        |stream, transport, deadline| {
+            legacy_probe_on_stream(stream, transport, deadline)
+                .map(|probe| DiagnosticsFetch::Legacy { probe })
+        },
+    )
 }
 
 fn build_validated_history(frames: Vec<SystemSnapshot>) -> Result<HistoryStore, HistoryFetchError> {
@@ -5410,13 +5468,12 @@ fn stream_live_ticks(
         };
         probe_slot.maybe_spawn(ctx, endpoint_idx, active_route, &upgrade_actions);
 
-        let dl = Instant::now().checked_add(live_idle_timeout);
         let msg = match read_msg_with_deadline_or_suspend(
             stream,
             ctx.shutdown,
             ctx.signals,
             supervisor.always_on(),
-            dl,
+            Instant::now().checked_add(live_idle_timeout),
         ) {
             Ok(ReadPoll::Message(msg)) => msg,
             Ok(ReadPoll::Suspended) => return StreamOutcome::Suspended,
@@ -5474,7 +5531,8 @@ fn stream_live_ticks(
             | ServerMessage::ShutdownAck { .. }
             | ServerMessage::RemoteConfig(_)
             | ServerMessage::History(_)
-            | ServerMessage::SessionMeta(_) => {}
+            | ServerMessage::SessionMeta(_)
+            | ServerMessage::Diagnostics(_) => {}
         }
     }
     StreamOutcome::ChannelClosed

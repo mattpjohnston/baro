@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod backup_modal;
+mod diagnostics_modal;
 pub mod handoff;
 pub mod hud;
 pub mod manage;

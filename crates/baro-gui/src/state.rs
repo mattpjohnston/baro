@@ -1902,6 +1902,24 @@ impl GuiState {
         self.recompute_workloads(self.is_scrubbed());
     }
 
+    /// Newest cached sample for the peer at `host_idx`, used to seed diagnostics.
+    #[must_use]
+    pub fn latest_snapshot_for_host(&self, host_idx: usize) -> Option<&SystemSnapshot> {
+        if host_idx == self.active_host {
+            self.history.latest()
+        } else {
+            self.peers.get(host_idx)?.history.latest()
+        }
+    }
+
+    /// Configured routes for the peer at `host_idx` (empty when unknown).
+    #[must_use]
+    pub fn peer_endpoints(&self, host_idx: usize) -> &[Endpoint] {
+        self.peers
+            .get(host_idx)
+            .map_or(&[], |slot| slot.endpoints.as_slice())
+    }
+
     /// Active peer slot's stable [`PeerOrigin`], if available.
     #[must_use]
     pub fn active_peer_origin(&self) -> Option<&PeerOrigin> {
@@ -2369,6 +2387,7 @@ impl GuiState {
             | GuiAction::OpenManageLenses
             | GuiAction::OpenManageHosts
             | GuiAction::OpenSettingsBackup
+            | GuiAction::DiagnoseHost
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),

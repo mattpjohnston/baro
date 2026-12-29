@@ -22,6 +22,14 @@ use crate::view::{
     BaroGuiView, LiveStatusRegion, MONO_FONT, scroll_overflow_indicator, toolbar_btn,
 };
 
+/// Adjusts a modal scroll handle vertically by `delta_px` within its valid bounds.
+pub(crate) fn scroll_handle_by(scroll: &ScrollHandle, delta_px: f32) {
+    let cur = scroll.offset();
+    let max_y = (scroll.max_offset().y / px(1.0)).max(0.0);
+    let next_y = (cur.y / px(1.0) - delta_px).clamp(-max_y, 0.0);
+    scroll.set_offset(point(cur.x, px(next_y)));
+}
+
 /// Whether the dialog writes a new backup file or restores from one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackupMode {
@@ -300,10 +308,7 @@ impl BackupModal {
     }
 
     fn scroll_by(&self, delta_px: f32) {
-        let cur = self.scroll.offset();
-        let max_y = (self.scroll.max_offset().y / px(1.0)).max(0.0);
-        let next_y = (cur.y / px(1.0) - delta_px).clamp(-max_y, 0.0);
-        self.scroll.set_offset(point(cur.x, px(next_y)));
+        scroll_handle_by(&self.scroll, delta_px);
     }
 
     /// Handles one key press. `key` uses GPUI key names (`tab`, `enter`, `space`, …).

@@ -5,6 +5,8 @@ pub mod app;
 pub mod backup_cli;
 pub mod backup_ui;
 pub mod client_prefs;
+pub mod diagnostics_cli;
+pub mod diagnostics_ui;
 pub mod handoff_cli;
 pub mod host_manager;
 pub mod lens_manager;

@@ -113,6 +113,14 @@ Choose **Manage** on the desktop. In the terminal, press `v` then `m` for lenses
 
 All views consume the same normalized telemetry schema on Linux, macOS and Windows. Available metrics depend on OS APIs, hardware, drivers and process permissions. The Gaming HUD can operate with CPU and GPU telemetry while waiting for game frame timing.
 
+## Diagnose a daemon and missing metrics
+
+Read-only diagnostics (`baro.diagnostics.v1`) inspect a local or remote `barod` daemon and explain why metrics are missing, distinguishing available readings, unreachable daemons, stale cached data, unsupported sensors, insufficient permissions, and disabled providers. Diagnostics show daemon version, uptime, last sample age, collector errors, missing permissions, bounded redacted Baro logs, and recovery guidance. They never change settings or grants and never restart a service.
+
+- **Desktop** — Choose **Diagnose host** from the command palette, the host switcher, or an unavailable metric detail. Filter logs live or refresh without leaving the view.
+- **Terminal** — Press `d` in the host switcher (`h`) or inspector (`i`). Scroll with `j`/`k` or arrows, press `/` to filter logs, `r` to refresh, and Escape to close.
+- **Command line** — `baro diagnose [<host>] [--json] [--socket <path>] [--tcp <addr>] [--demo] [--demo-scenario <scenario>]`. Exit `0` means healthy, `3` means degraded/stale/missing/partial, `1` means unreachable or denied, and `2` means usage error.
+
 ## Back up and move settings
 
 A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only and marks newly restored hosts inactive until you enable them (`baro hosts enable <label>`, `c` in TUI Manage hosts, or **Connect** in GUI Manage hosts). Editing, renaming or pairing over an imported route keeps the host inactive. Importing never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.

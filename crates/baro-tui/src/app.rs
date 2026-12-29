@@ -23,9 +23,17 @@ use baro_core::types::{HealthState, HostId, Lens, SystemSnapshot};
 use baro_core::workloads::{StabilizedWorkload, WorkloadStabilizer, classify_historical_sorted};
 use barod::client::{LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec, PeerUpdate};
 
+use baro_core::diagnostics::{
+    DEFAULT_DIAGNOSTIC_LOG_ENTRIES, DemoDiagnosticsScenario, TargetKind, demo_report,
+};
+use barod::diagnostics::{DiagnoseRequest, DiagnosticsTarget};
+
 use crate::backup_ui::{BackupKeyOutcome, BackupUiState};
 use crate::client_prefs::{
     ClientPrefsCommand, ClientPrefsEditor, ClientPrefsEvent, ClientPrefsKeyOutcome,
+};
+use crate::diagnostics_ui::{
+    DiagnosticsFocus, DiagnosticsKeyOutcome, DiagnosticsOrigin, DiagnosticsUiState,
 };
 use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerState};
 use crate::lens_manager::{
@@ -67,6 +75,7 @@ pub enum InputMode {
     Help,
     ReportPreview,
     Backup,
+    Diagnostics,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -251,6 +260,7 @@ pub struct AppState {
     pub lens_manager: LensManagerState,
     pub host_manager: HostManagerState,
     pub backup_ui: BackupUiState,
+    pub diagnostics: DiagnosticsUiState,
     pub lens_notice: Option<String>,
     pub host_notice: Option<String>,
     pub debug_state_notice: Option<String>,
@@ -320,6 +330,7 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
+            diagnostics: DiagnosticsUiState::default(),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -411,6 +422,7 @@ impl AppState {
             lens_manager: LensManagerState::default(),
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
+            diagnostics: DiagnosticsUiState::default(),
             lens_notice: None,
             host_notice: None,
             debug_state_notice: None,
@@ -622,6 +634,7 @@ impl AppState {
             || self.client_prefs.pending
             || self.lens_manager.pending
             || self.host_manager.has_pending_work()
+            || self.diagnostics.is_loading()
     }
 
     /// Canonical host label displayed for per-host lens preferences (`"local"` in single-host mode).
@@ -669,6 +682,7 @@ impl AppState {
             },
             InputMode::Help => Some("help"),
             InputMode::Backup => Some("backup"),
+            InputMode::Diagnostics => Some("diagnostics"),
             InputMode::ReportPreview => {
                 if self.offline_only {
                     Some("report_offline")
@@ -2302,6 +2316,7 @@ impl AppState {
             InputMode::Help => return self.handle_help_key(key),
             InputMode::ReportPreview => return self.handle_report_preview_key(key),
             InputMode::Backup => return self.handle_backup_key(key),
+            InputMode::Diagnostics => return self.handle_diagnostics_key(key),
             InputMode::Normal => {}
         }
 
@@ -2313,6 +2328,15 @@ impl AppState {
             return self.handle_repeat_key(key.code);
         }
         if key.code == KeyCode::Char('b') && self.open_backup() {
+            return LoopAction::Redraw;
+        }
+        if key.code == KeyCode::Char('d')
+            && self.open_diagnostics(
+                self.active_host,
+                DiagnosticsOrigin::Dashboard,
+                DiagnosticsFocus::MissingMetric,
+            )
+        {
             return LoopAction::Redraw;
         }
         self.handle_normal_key(key.code)
@@ -2583,7 +2607,135 @@ impl AppState {
                 self.input_mode = InputMode::HostManager;
                 LoopAction::Redraw
             }
+            KeyCode::Char('d') if plain_mod && is_press => {
+                if self.host_picker_selection == HostPickerSelection::Removed {
+                    self.host_notice = Some(String::from(
+                        "Highlighted host was removed; select a host first",
+                    ));
+                    return LoopAction::Redraw;
+                }
+                let _ = self.open_diagnostics(
+                    self.host_picker_idx,
+                    DiagnosticsOrigin::HostSwitcher,
+                    DiagnosticsFocus::Overview,
+                );
+                LoopAction::Redraw
+            }
             _ => LoopAction::Ignore,
+        }
+    }
+
+    /// Opens read-only diagnostics for peer `idx`; unavailable while viewing an offline report.
+    fn open_diagnostics(
+        &mut self,
+        idx: usize,
+        origin: DiagnosticsOrigin,
+        focus: DiagnosticsFocus,
+    ) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        let Some(slot) = self.peers.get(idx) else {
+            return false;
+        };
+        let label = slot.label.as_str().to_owned();
+        self.diagnostics.open(&label, origin, focus);
+        self.input_mode = InputMode::Diagnostics;
+        self.refresh_diagnostics();
+        true
+    }
+
+    /// Rebuilds the report: demo sessions use the cached simulated sample, live sessions queue a
+    /// read-only diagnose call for the worker thread.
+    fn refresh_diagnostics(&mut self) {
+        let label = self.diagnostics.host_label().to_owned();
+        let Some(idx) = self.peers.iter().position(|s| s.label.as_str() == label) else {
+            self.diagnostics
+                .show_error("This host is no longer in the host list");
+            return;
+        };
+        let snapshot = if idx == self.active_host {
+            self.history.latest()
+        } else {
+            self.peers.get(idx).and_then(|slot| slot.history.latest())
+        };
+        let local = self.peers.get(idx).is_some_and(|slot| {
+            matches!(
+                slot.status,
+                PeerStatus::Local | PeerStatus::LocalFallback { .. }
+            )
+        });
+        if self.settings.demo_mode {
+            let kind = if local {
+                TargetKind::Local
+            } else {
+                TargetKind::Remote
+            };
+            let demo_label = if local && label == "local" {
+                snapshot.map_or(label.as_str(), |s| s.host.id.as_str())
+            } else {
+                label.as_str()
+            };
+            let scenario = DemoDiagnosticsScenario::for_demo_host(demo_label);
+            match snapshot {
+                Some(snap) => self
+                    .diagnostics
+                    .show_report(demo_report(scenario, demo_label, kind, snap)),
+                None => self
+                    .diagnostics
+                    .show_error("No simulated sample yet; refresh in a moment"),
+            }
+            return;
+        }
+        let request = DiagnoseRequest {
+            target: self.diagnostics_target(idx, local),
+            max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+            dial_inactive: false,
+            cached_snapshot: snapshot.cloned(),
+        };
+        let registry = self.host_manager.registry.clone();
+        self.diagnostics.request_live(request, registry);
+    }
+
+    /// Diagnose the route this session already uses for the peer.
+    fn diagnostics_target(&self, idx: usize, local: bool) -> DiagnosticsTarget {
+        let Some(slot) = self.peers.get(idx) else {
+            return DiagnosticsTarget::Local { socket: None };
+        };
+        if local || matches!(slot.origin, PeerOrigin::Local) {
+            let socket = slot.endpoints.iter().find_map(|ep| match ep {
+                Endpoint::Unix(path) => Some(path.clone()),
+                _ => None,
+            });
+            return DiagnosticsTarget::Local { socket };
+        }
+        match &slot.origin {
+            PeerOrigin::Registry { key } if !key.as_str().eq_ignore_ascii_case("local") => {
+                DiagnosticsTarget::Host(key.as_str().to_owned())
+            }
+            _ => slot.endpoints.first().map_or_else(
+                || DiagnosticsTarget::Host(slot.label.as_str().to_owned()),
+                |ep| DiagnosticsTarget::Host(ep.to_string()),
+            ),
+        }
+    }
+
+    fn handle_diagnostics_key(&mut self, key: KeyEvent) -> LoopAction {
+        match self.diagnostics.handle_key(key) {
+            DiagnosticsKeyOutcome::Ignore => LoopAction::Ignore,
+            DiagnosticsKeyOutcome::Redraw => LoopAction::Redraw,
+            DiagnosticsKeyOutcome::Quit => LoopAction::Quit,
+            DiagnosticsKeyOutcome::Refresh => {
+                self.refresh_diagnostics();
+                LoopAction::Redraw
+            }
+            DiagnosticsKeyOutcome::Close => {
+                self.input_mode = match self.diagnostics.origin() {
+                    DiagnosticsOrigin::Dashboard => InputMode::Normal,
+                    DiagnosticsOrigin::HostSwitcher => InputMode::HostSwitcher,
+                };
+                LoopAction::Redraw
+            }
         }
     }
 

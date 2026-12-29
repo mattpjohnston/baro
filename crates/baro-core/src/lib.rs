@@ -5,6 +5,7 @@ pub mod automation;
 pub mod backup;
 pub mod collector;
 pub mod comparison;
+pub mod diagnostics;
 pub mod handoff;
 pub mod history;
 pub mod hosts;

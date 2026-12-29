@@ -42,6 +42,8 @@ use baro_core::types::{HostId, Lens, SystemSnapshot, format_rate};
 use baro_tui::app::{AppState, LoopAction};
 use baro_tui::backup_cli::{BackupAction, BackupCliError, run_backup_action};
 use baro_tui::client_prefs::{ClientPrefsCommand, ClientPrefsEvent, PrefsFlushOutcome};
+use baro_tui::diagnostics_cli::{DiagnoseArgs, DiagnoseCliError, run_diagnose};
+use baro_tui::diagnostics_ui::DiagnosticsWorker;
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
     build_tui_debug_state, emit_debug_state, sync_tui_debug_state_write_result,
@@ -300,6 +302,9 @@ enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// Diagnose a local or remote daemon and missing metrics (read-only).
+    #[command(after_help = baro_tui::diagnostics_cli::DIAGNOSE_AFTER_HELP)]
+    Diagnose(DiagnoseArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -639,6 +644,9 @@ fn main() -> ExitCode {
             if let Some(backup_err) = err.downcast_ref::<BackupCliError>() {
                 return ExitCode::from(backup_err.exit_code);
             }
+            if let Some(diag_err) = err.downcast_ref::<DiagnoseCliError>() {
+                return ExitCode::from(diag_err.exit_code);
+            }
             if let Some(cli_err) = err.downcast_ref::<CliExitError>() {
                 return ExitCode::from(cli_err.exit_code);
             }
@@ -941,6 +949,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Backup { action } => {
                 let mut out = io::stdout().lock();
                 return Ok(run_backup_action(&action, &mut out)?);
+            }
+            Command::Diagnose(args) => {
+                let registry = if args.demo {
+                    HostRegistry::default()
+                } else {
+                    load_host_registry_sanitized(&default_hosts_registry_path())?
+                };
+                let mut out = io::stdout().lock();
+                return Ok(run_diagnose(&args, &registry, &mut out)?);
             }
         }
     }
@@ -3631,6 +3648,57 @@ fn pump_client_prefs_worker(state: &mut AppState, worker: &ClientPrefsWorker) ->
     changed
 }
 
+fn pump_diagnostics_worker(state: &mut AppState, worker: Option<&DiagnosticsWorker>) -> bool {
+    let Some(worker) = worker else {
+        let _ = state.diagnostics.take_job();
+        return false;
+    };
+    worker.pump(state)
+}
+
+struct TuiWorkers {
+    settings: Option<SettingsWorker>,
+    diagnostics: Option<DiagnosticsWorker>,
+    prefs: PrefsWorker,
+    client_prefs: ClientPrefsWorker,
+}
+
+impl TuiWorkers {
+    fn spawn(
+        demo_mode: bool,
+        initial_lenses: LensBook,
+        initial_hosts: HostRegistry,
+        initial_client_prefs: Result<ClientPreferences, String>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            settings: if demo_mode {
+                None
+            } else {
+                Some(SettingsWorker::spawn()?)
+            },
+            diagnostics: if demo_mode {
+                None
+            } else {
+                Some(DiagnosticsWorker::spawn()?)
+            },
+            prefs: PrefsWorker::spawn(initial_lenses, initial_hosts)?,
+            client_prefs: ClientPrefsWorker::spawn(initial_client_prefs)?,
+        })
+    }
+
+    fn pump(
+        &self,
+        state: &mut AppState,
+        live: Option<(&mut MultiHostManager, &LiveSessionConfig)>,
+    ) -> bool {
+        let mut changed = pump_settings_worker(state, self.settings.as_ref());
+        changed |= pump_diagnostics_worker(state, self.diagnostics.as_ref());
+        changed |= pump_prefs_worker(state, &self.prefs, live);
+        changed |= pump_client_prefs_worker(state, &self.client_prefs);
+        changed
+    }
+}
+
 fn run_tui(
     mut source: impl HostSource,
     mut state: AppState,
@@ -3648,13 +3716,12 @@ fn run_tui(
     if let Some(req) = initial_handoff {
         let _ = apply_handoff_to_tui_state(&mut state, req);
     }
-    let worker = if state.settings.demo_mode {
-        None
-    } else {
-        Some(SettingsWorker::spawn()?)
-    };
-    let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
-    let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
+    let workers = TuiWorkers::spawn(
+        state.settings.demo_mode,
+        initial_lenses,
+        initial_hosts,
+        initial_client_prefs,
+    )?;
     let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -3669,13 +3736,7 @@ fn run_tui(
     let mut debug_state_write_error: Option<String> = None;
 
     loop {
-        if pump_settings_worker(&mut state, worker.as_ref()) {
-            needs_redraw = true;
-        }
-        if pump_prefs_worker(&mut state, &prefs_worker, None) {
-            needs_redraw = true;
-        }
-        if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
+        if workers.pump(&mut state, None) {
             needs_redraw = true;
         }
         if needs_redraw {
@@ -3700,9 +3761,7 @@ fn run_tui(
                 Event::Key(key) => match state.handle_key(key) {
                     LoopAction::Quit => break,
                     LoopAction::Redraw => {
-                        let _ = pump_settings_worker(&mut state, worker.as_ref());
-                        let _ = pump_prefs_worker(&mut state, &prefs_worker, None);
-                        let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
+                        let _ = workers.pump(&mut state, None);
                         needs_redraw = true;
                     }
                     LoopAction::Ignore => {}
@@ -3723,8 +3782,9 @@ fn run_tui(
         }
     }
 
-    let flush_outcome =
-        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    let flush_outcome = workers
+        .client_prefs
+        .flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
     finish_tui_terminal(
         &mut state,
         terminal,
@@ -3799,13 +3859,12 @@ fn run_tui_multi(
             pending_handoff = None;
         }
     }
-    let worker = if state.settings.demo_mode {
-        None
-    } else {
-        Some(SettingsWorker::spawn()?)
-    };
-    let prefs_worker = PrefsWorker::spawn(initial_lenses, initial_hosts)?;
-    let client_prefs_worker = ClientPrefsWorker::spawn(initial_client_prefs)?;
+    let workers = TuiWorkers::spawn(
+        state.settings.demo_mode,
+        initial_lenses,
+        initial_hosts,
+        initial_client_prefs,
+    )?;
     let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -3825,15 +3884,8 @@ fn run_tui_multi(
             needs_redraw = true;
         }
         session_guard.update_streams(current_tui_stream_summary(&state));
-        if pump_settings_worker(&mut state, worker.as_ref()) {
-            needs_redraw = true;
-        }
-        if let Some(mgr) = session_guard.manager_mut()
-            && pump_prefs_worker(&mut state, &prefs_worker, session.map(|cfg| (mgr, cfg)))
-        {
-            needs_redraw = true;
-        }
-        if pump_client_prefs_worker(&mut state, &client_prefs_worker) {
+        let live = session_guard.manager_mut().zip(session);
+        if workers.pump(&mut state, live) {
             needs_redraw = true;
         }
 
@@ -3853,15 +3905,8 @@ fn run_tui_multi(
                 Event::Key(key) => match state.handle_key(key) {
                     LoopAction::Quit => break,
                     LoopAction::Redraw => {
-                        let _ = pump_settings_worker(&mut state, worker.as_ref());
-                        if let Some(mgr) = session_guard.manager_mut() {
-                            let _ = pump_prefs_worker(
-                                &mut state,
-                                &prefs_worker,
-                                session.map(|cfg| (mgr, cfg)),
-                            );
-                        }
-                        let _ = pump_client_prefs_worker(&mut state, &client_prefs_worker);
+                        let live = session_guard.manager_mut().zip(session);
+                        let _ = workers.pump(&mut state, live);
                         needs_redraw = true;
                     }
                     LoopAction::Ignore => {}
@@ -3874,8 +3919,9 @@ fn run_tui_multi(
 
     let shutdown_report = session_guard.detach(ShutdownReason::TuiQuit);
     state.record_shutdown(shutdown_report);
-    let flush_outcome =
-        client_prefs_worker.flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
+    let flush_outcome = workers
+        .client_prefs
+        .flush_pending_saves(&mut state, PREFS_QUIT_FLUSH_TIMEOUT);
     finish_tui_terminal(
         &mut state,
         terminal,

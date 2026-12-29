@@ -48,6 +48,7 @@ pub enum GuiAction {
     OpenManageLenses,
     OpenManageHosts,
     OpenSettingsBackup,
+    DiagnoseHost,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -201,6 +202,7 @@ pub fn build_palette_commands(
             GuiAction::OpenManageLenses,
         ),
         ("Host", "Manage hosts", "", GuiAction::OpenManageHosts),
+        ("Host", "Diagnose host", "", GuiAction::DiagnoseHost),
         ("Help", "Getting started", "?", GuiAction::Guide),
         ("Help", "About Baro", "", GuiAction::About),
     ] {

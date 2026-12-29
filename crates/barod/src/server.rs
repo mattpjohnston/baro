@@ -23,6 +23,7 @@ use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::comparison::{partial_processes, peak_pair};
+use baro_core::diagnostics::{DiagnosticsAccess, LogCategory, LogLevel};
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
@@ -37,6 +38,8 @@ use baro_core::protocol::{
 };
 use baro_core::settings::DaemonSettings;
 use baro_core::types::{HostId, Lens, SystemSnapshot};
+
+use crate::diagnostics::{DaemonDiagnosticsLog, DaemonFacts, build_daemon_payload};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
@@ -111,6 +114,17 @@ struct DaemonShared {
     client_idle_timeout: Duration,
     max_tcp_clients: usize,
     remote_config: Option<RemoteConfigRuntime>,
+    started_at: Instant,
+    diagnostics_log: Mutex<DaemonDiagnosticsLog>,
+}
+
+impl DaemonShared {
+    fn diag_log(&self) -> std::sync::MutexGuard<'_, DaemonDiagnosticsLog> {
+        match self.diagnostics_log.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
 }
 
 struct ClientSlotGuard {
@@ -247,6 +261,9 @@ impl DaemonServer {
         #[cfg(unix)]
         let (shutdown_pipe_rx, shutdown_pipe_tx) =
             io::pipe().map_err(|err| CollectError::Io(err.to_string()))?;
+        let started_at = Instant::now();
+        let diagnostics_log =
+            DaemonDiagnosticsLog::started(started_at, tick_ms, config.history_capacity.get());
         let shared = Arc::new(DaemonShared {
             state: Mutex::new(DaemonState {
                 history,
@@ -269,6 +286,8 @@ impl DaemonServer {
             client_idle_timeout: config.client_idle_timeout,
             max_tcp_clients: config.max_tcp_clients.get(),
             remote_config: config.remote_config,
+            started_at,
+            diagnostics_log: Mutex::new(diagnostics_log),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -538,21 +557,25 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        if let Ok(snap) = collector.collect() {
-            let mut guard = match shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.host_id = snap.host.id.clone();
-            guard.history.push(snap);
-            guard.history.compact_aged_processes(
-                AGED_FULL_RECENT_FRAMES,
-                AGED_COMPACT_MAX_PROCESSES,
-                None,
-            );
-            guard.seq = guard.seq.saturating_add(1);
-            drop(guard);
-            shared.changed.notify_all();
+        match collector.collect() {
+            Ok(snap) => {
+                let mut guard = match shared.state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.host_id = snap.host.id.clone();
+                guard.history.push(snap);
+                guard.history.compact_aged_processes(
+                    AGED_FULL_RECENT_FRAMES,
+                    AGED_COMPACT_MAX_PROCESSES,
+                    None,
+                );
+                guard.seq = guard.seq.saturating_add(1);
+                drop(guard);
+                shared.diag_log().note_sample();
+                shared.changed.notify_all();
+            }
+            Err(err) => shared.diag_log().note_collector_error(&err),
         }
     }
 }
@@ -1102,6 +1125,9 @@ fn serve_stream<R: Read, W: Write>(
                 )?;
                 return Ok(());
             }
+            ClientRequest::RequestDiagnostics { .. } => {
+                send_diagnostics(&mut writer, shared, privilege, persistent_daemon, &req)?;
+            }
         }
     }
     Ok(())
@@ -1143,6 +1169,11 @@ fn handle_shutdown_request<W: Write>(
     privilege: ClientPrivilege,
 ) -> Result<(), ProtocolError> {
     if privilege != ClientPrivilege::LocalUnix {
+        shared.diag_log().record(
+            LogLevel::Warning,
+            LogCategory::Access,
+            "Refused a shutdown request from a remote client",
+        );
         write_frame(
             writer,
             &ServerMessage::Error {
@@ -1184,6 +1215,87 @@ const fn restricted_mutation_error(
         }
         (_, ClientPrivilege::LocalUnix) => "unsupported local request",
     }
+}
+
+/// Remote policy gate for diagnostics: local sockets always pass; remote read-only and admin
+/// peers need device policy to allow their scope, failing closed on any policy error.
+fn diagnostics_access(
+    shared: &DaemonShared,
+    privilege: ClientPrivilege,
+) -> Result<DiagnosticsAccess, &'static str> {
+    let (access, scope) = match privilege {
+        ClientPrivilege::LocalUnix => return Ok(DiagnosticsAccess::Local),
+        ClientPrivilege::RemoteReadOnly => (
+            DiagnosticsAccess::MonitoringReadOnly,
+            AccessScope::MonitoringReadOnly,
+        ),
+        ClientPrivilege::RemoteAdmin => {
+            (DiagnosticsAccess::RemoteConfig, AccessScope::RemoteConfig)
+        }
+    };
+    let policy_path = shared
+        .remote_config
+        .as_ref()
+        .and_then(|r| r.policy_path.clone())
+        .unwrap_or_else(crate::pairing::default_policy_path);
+    let policy = crate::pairing::evaluate_policy_file(&policy_path);
+    if policy.effective.allows_scope(scope) {
+        Ok(access)
+    } else {
+        Err("permission_denied: device policy does not allow remote diagnostics")
+    }
+}
+
+fn send_diagnostics<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    privilege: ClientPrivilege,
+    persistent_daemon: bool,
+    req: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    let ClientRequest::RequestDiagnostics {
+        protocol_version,
+        max_log_entries,
+    } = *req
+    else {
+        return Ok(());
+    };
+    check_request_protocol_version(writer, protocol_version)?;
+    let access = match diagnostics_access(shared, privilege) {
+        Ok(access) => access,
+        Err(message) => {
+            shared.diag_log().record(
+                LogLevel::Warning,
+                LogCategory::Access,
+                "Refused diagnostics for a remote client not allowed by device policy",
+            );
+            return write_frame(
+                writer,
+                &ServerMessage::Error {
+                    message: String::from(message),
+                },
+            );
+        }
+    };
+    let facts = {
+        let guard = match shared.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        DaemonFacts {
+            host_id: guard.host_id.clone(),
+            instance_id: shared.instance_id,
+            persistent_daemon,
+            tick_ms: shared.tick_ms,
+            history_len: guard.history.len(),
+            history_capacity: guard.history.capacity(),
+            uptime_secs: shared.started_at.elapsed().as_secs(),
+            latest: guard.history.latest().cloned(),
+            access,
+        }
+    };
+    let payload = build_daemon_payload(&facts, &shared.diag_log(), max_log_entries);
+    write_frame(writer, &ServerMessage::Diagnostics(Box::new(payload)))
 }
 
 fn current_active_settings(shared: &DaemonShared) -> Result<DaemonSettings, String> {
@@ -1994,6 +2106,59 @@ fn stream_subscription<W: Write>(
     Ok(())
 }
 
+/// Checks whether a client request forwarded over an SSH stdio proxy must be refused.
+#[cfg(unix)]
+fn stdio_proxy_blocked_reason(req: &ClientRequest) -> Option<&'static str> {
+    match req {
+        ClientRequest::Shutdown => Some("shutdown is disabled over stdio proxy"),
+        ClientRequest::PairingMutation { .. } => {
+            Some("permission_denied: pairing and grant mutations are disabled over stdio proxy")
+        }
+        ClientRequest::RemoteConfigMutation { .. } | ClientRequest::RemoteConfig { .. } => Some(
+            "permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations over stdio proxy",
+        ),
+        ClientRequest::RequestDiagnostics { .. } => {
+            let policy =
+                crate::pairing::evaluate_policy_file(&crate::pairing::default_policy_path());
+            if policy
+                .effective
+                .allows_scope(AccessScope::MonitoringReadOnly)
+            {
+                None
+            } else {
+                Some("permission_denied: device policy does not allow remote diagnostics")
+            }
+        }
+        ClientRequest::Ping { .. }
+        | ClientRequest::RequestBackfill { .. }
+        | ClientRequest::RequestLatest { .. }
+        | ClientRequest::RequestHistory { .. }
+        | ClientRequest::Subscribe { .. }
+        | ClientRequest::SubscribeSession { .. } => None,
+    }
+}
+
+/// Downgrades a `Diagnostics` frame returned by the local Unix socket when proxying over SSH stdio
+/// so remote peers never receive `DiagnosticsAccess::Local` or `LogCategory::Access` entries.
+#[cfg(unix)]
+fn downgrade_proxied_diagnostics_frame(payload: &[u8]) -> Option<([u8; 4], Vec<u8>)> {
+    let Ok(ServerMessage::Diagnostics(mut diag)) =
+        baro_core::protocol::decode_message::<ServerMessage>(payload)
+    else {
+        return None;
+    };
+    diag.health.access = DiagnosticsAccess::MonitoringReadOnly;
+    let before = diag.logs.len();
+    diag.logs
+        .retain(|entry| entry.category != LogCategory::Access);
+    diag.logs_omitted = diag
+        .logs_omitted
+        .saturating_add((before - diag.logs.len()) as u64);
+    let encoded = baro_core::protocol::encode_message(&ServerMessage::Diagnostics(diag)).ok()?;
+    let len = u32::try_from(encoded.len()).ok()?;
+    Some((len.to_be_bytes(), encoded))
+}
+
 /// Proxies stdin/stdout over an already-connected local Unix socket with explicit flushes after every read chunk.
 ///
 /// # Errors
@@ -2005,29 +2170,15 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
     let in_stdout_lock = Arc::clone(&stdout_lock);
     let stdout_broken = Arc::new(AtomicBool::new(false));
     let in_stdout_broken = Arc::clone(&stdout_broken);
+    let pending_diagnostics = Arc::new(AtomicUsize::new(0));
+    let in_pending_diagnostics = Arc::clone(&pending_diagnostics);
     let _in_thread = thread::Builder::new()
         .name(String::from("barod-stdio-in"))
         .spawn(move || {
             use baro_core::protocol::read_frame;
             let mut stdin = io::stdin().lock();
             while let Ok(Some(req)) = read_frame::<_, ClientRequest>(&mut stdin) {
-                let blocked_msg = match req {
-                    ClientRequest::Shutdown => Some("shutdown is disabled over stdio proxy"),
-                    ClientRequest::PairingMutation { .. } => {
-                        Some("permission_denied: pairing and grant mutations are disabled over stdio proxy")
-                    }
-                    ClientRequest::RemoteConfigMutation { .. }
-                    | ClientRequest::RemoteConfig { .. } => {
-                        Some("permission_denied: MonitoringReadOnly (BaroReadOnly) scope forbids remote config mutations over stdio proxy")
-                    }
-                    ClientRequest::Ping { .. }
-                    | ClientRequest::RequestBackfill { .. }
-                    | ClientRequest::RequestLatest { .. }
-                    | ClientRequest::RequestHistory { .. }
-                    | ClientRequest::Subscribe { .. }
-                    | ClientRequest::SubscribeSession { .. } => None,
-                };
-                if let Some(message) = blocked_msg {
+                if let Some(message) = stdio_proxy_blocked_reason(&req) {
                     let _guard = in_stdout_lock.lock();
                     let mut stdout = io::stdout().lock();
                     let write_res = write_frame(
@@ -2042,6 +2193,9 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
                     }
                     continue;
                 }
+                if matches!(req, ClientRequest::RequestDiagnostics { .. }) {
+                    let _ = in_pending_diagnostics.fetch_add(1, Ordering::AcqRel);
+                }
                 if write_frame(&mut write_sock, &req).is_err() {
                     break;
                 }
@@ -2055,12 +2209,19 @@ pub fn proxy_stdio_to_unix_stream(mut read_sock: UnixStream) -> io::Result<()> {
         })?;
 
     loop {
-        let (header, payload) = match read_raw_frame(&mut read_sock) {
+        let (mut header, mut payload) = match read_raw_frame(&mut read_sock) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(_) if stdout_broken.load(Ordering::Acquire) => break,
             Err(err) => return Err(err),
         };
+        if pending_diagnostics.load(Ordering::Acquire) > 0
+            && let Some((new_header, new_payload)) = downgrade_proxied_diagnostics_frame(&payload)
+        {
+            let _ = pending_diagnostics.fetch_sub(1, Ordering::AcqRel);
+            header = new_header;
+            payload = new_payload;
+        }
         let _guard = stdout_lock.lock();
         let mut stdout = io::stdout().lock();
         match stdout
@@ -2209,5 +2370,66 @@ mod tests {
         let t_after = Instant::now();
         wait_nonblocking_accept_backoff(&srv.shared, Duration::from_secs(5));
         assert!(t_after.elapsed() < Duration::from_millis(100));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_proxy_downgrades_diagnostics_access_and_strips_access_logs() {
+        use baro_core::diagnostics::{
+            DaemonDiagnosticsPayload, DaemonHealthSummary, DiagnosticLogEntry, FactSource,
+        };
+
+        let payload = DaemonDiagnosticsPayload {
+            health: DaemonHealthSummary {
+                observed_at_ms: 1000,
+                source: FactSource::DaemonReported,
+                host_label: String::from("linux-ml"),
+                daemon_version: String::from(env!("CARGO_PKG_VERSION")),
+                protocol_version: PROTOCOL_VERSION,
+                instance_id: 1,
+                uptime_secs: 60,
+                persistent_daemon: true,
+                tick_ms: 1000,
+                history_len: 10,
+                history_capacity: 900,
+                last_sample_ms: Some(900),
+                collector_error_count: 0,
+                last_collector_error_ms: None,
+                access: DiagnosticsAccess::Local,
+            },
+            metrics: Vec::new(),
+            logs: vec![
+                DiagnosticLogEntry::new(900, LogLevel::Info, LogCategory::Daemon, "Daemon started"),
+                DiagnosticLogEntry::new(
+                    950,
+                    LogLevel::Warning,
+                    LogCategory::Access,
+                    "Refused remote shutdown",
+                ),
+            ],
+            logs_omitted: 2,
+        };
+        let raw =
+            baro_core::protocol::encode_message(&ServerMessage::Diagnostics(Box::new(payload)))
+                .expect("encode");
+        let (hdr, downgraded) =
+            downgrade_proxied_diagnostics_frame(&raw).expect("downgrade diagnostics");
+        assert_eq!(u32::from_be_bytes(hdr) as usize, downgraded.len());
+        let decoded: ServerMessage =
+            baro_core::protocol::decode_message(&downgraded).expect("decode");
+        let diag = match decoded {
+            ServerMessage::Diagnostics(diag) => diag,
+            other => {
+                assert!(matches!(other, ServerMessage::Diagnostics(_)));
+                return;
+            }
+        };
+        assert_eq!(diag.health.access, DiagnosticsAccess::MonitoringReadOnly);
+        assert_eq!(diag.logs.len(), 1);
+        assert_eq!(
+            diag.logs.first().map(|e| e.category),
+            Some(LogCategory::Daemon)
+        );
+        assert_eq!(diag.logs_omitted, 3);
     }
 }
