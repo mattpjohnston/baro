@@ -594,3 +594,68 @@ fn invalid_device_policy_reports_authorization_denied() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(not(unix))]
+#[test]
+fn local_diagnose_cli_uses_authenticated_loopback_when_remote_policy_disabled() -> TestResult {
+    use baro_core::diagnostics::{DiagnosticsAccess, LogCategory};
+    use baro_core::protocol::{ClientRequest, ServerMessage, read_frame_bounded, write_frame};
+    use baro_core::sim::SimCollector;
+    use barod::server::{DaemonConfig, DaemonServer, RemoteConfigRuntime, local_auth_path_for};
+
+    let sb = Sandbox::create("local-auth")?;
+    let policy_path = sb.root.join("device-policy.jsonc");
+    fs::write(&policy_path, r#"{"remote_pairing_enabled": false}"#)?;
+    let sock = sb.root.join("barod.sock");
+    let auth_path = local_auth_path_for(&sock);
+
+    let mut sim = SimCollector::new(7);
+    let preseed = sim.preseed_history(10);
+    let daemon = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 1_000,
+            preseed,
+            remote_config: Some(RemoteConfigRuntime {
+                settings_path: sb.root.join("daemon.json"),
+                persistent: true,
+                allow_restart: false,
+                policy_path: Some(policy_path),
+            }),
+            ..DaemonConfig::default()
+        },
+    )?;
+    let (tcp_addr, tcp_h) = daemon.serve_tcp("127.0.0.1:0")?;
+    let (_auth_addr, auth_h) = daemon.serve_local_tcp_authenticated(&auth_path)?;
+
+    // Record an access log entry via a refused unauthenticated TCP shutdown.
+    let mut raw = std::net::TcpStream::connect(tcp_addr)?;
+    write_frame(&mut raw, &ClientRequest::Shutdown)?;
+    let _ = read_frame_bounded::<_, ServerMessage>(&mut raw, Duration::from_secs(2), None)?;
+    drop(raw);
+
+    let out = sb.baro(&["diagnose", "--socket", &sock.to_string_lossy(), "--json"])?;
+    let stop_out = sb.baro(&["server", "stop", "--socket", &sock.to_string_lossy()])?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stop_out.status.code(), Some(0), "{stop_out:?}");
+    assert!(
+        !auth_path.exists(),
+        "local auth file must be cleaned up on stop"
+    );
+    let _ = auth_h.join();
+    let _ = tcp_h.join();
+    drop(daemon);
+    let parsed = report(&out)?;
+    assert_eq!(parsed.verdict, DiagnosticsVerdict::Healthy);
+    let daemon_facts = parsed.daemon.as_ref().ok_or("expected daemon facts")?;
+    assert_eq!(daemon_facts.access, DiagnosticsAccess::Local);
+    assert!(
+        parsed
+            .logs
+            .iter()
+            .any(|e| e.category == LogCategory::Access),
+        "expected access log entries in local diagnose CLI output: {:?}",
+        parsed.logs
+    );
+    Ok(())
+}

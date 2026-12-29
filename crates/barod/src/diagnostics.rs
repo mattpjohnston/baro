@@ -24,7 +24,10 @@ use baro_core::hosts::{Endpoint, HostRegistry};
 use baro_core::protocol::PROTOCOL_VERSION;
 use baro_core::types::{HostId, SystemSnapshot};
 
-use crate::client::{DiagnosticsFetch, fetch_diagnostics_cancellable};
+use crate::client::{
+    DiagnosticsFetch, LocalAuthFetchError, fetch_diagnostics_cancellable,
+    fetch_local_authenticated_diagnostics_with_auth,
+};
 
 /// Number of recent daemon log entries retained in memory.
 const DAEMON_LOG_CAPACITY: usize = 128;
@@ -311,18 +314,38 @@ struct ResolvedTarget {
     endpoints: Vec<Endpoint>,
     inactive: bool,
     redact_daemon_host_label: bool,
+    local_auth_path: Option<PathBuf>,
+    allow_unauthenticated_fallback: bool,
+}
+
+impl ResolvedTarget {
+    const fn standard(
+        label: String,
+        kind: TargetKind,
+        endpoints: Vec<Endpoint>,
+        inactive: bool,
+        redact_daemon_host_label: bool,
+    ) -> Self {
+        Self {
+            label,
+            kind,
+            endpoints,
+            inactive,
+            redact_daemon_host_label,
+            local_auth_path: None,
+            allow_unauthenticated_fallback: false,
+        }
+    }
 }
 
 fn local_endpoint(socket: Option<PathBuf>) -> Result<Endpoint, DiagnoseTargetError> {
-    if let Some(sock) = socket {
-        return Ok(Endpoint::Unix(sock));
-    }
     if cfg!(unix) {
-        Ok(Endpoint::Unix(crate::server::default_socket_path()))
-    } else {
-        Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
-            .map_err(|err| DiagnoseTargetError(err.to_string()))
+        return Ok(Endpoint::Unix(
+            socket.unwrap_or_else(crate::server::default_socket_path),
+        ));
     }
+    Endpoint::parse(&format!("tcp://{}", crate::server::default_tcp_addr()))
+        .map_err(|err| DiagnoseTargetError(err.to_string()))
 }
 
 fn resolve(
@@ -330,13 +353,29 @@ fn resolve(
     registry: &HostRegistry,
 ) -> Result<ResolvedTarget, DiagnoseTargetError> {
     match target {
-        DiagnosticsTarget::Local { socket } => Ok(ResolvedTarget {
-            label: String::from("local"),
-            kind: TargetKind::Local,
-            endpoints: vec![local_endpoint(socket.clone())?],
-            inactive: false,
-            redact_daemon_host_label: false,
-        }),
+        DiagnosticsTarget::Local { socket } => {
+            #[cfg(unix)]
+            let (local_auth_path, allow_unauthenticated_fallback) = (None, false);
+            #[cfg(not(unix))]
+            let (local_auth_path, allow_unauthenticated_fallback) = {
+                let default_sock = crate::server::default_socket_path();
+                let effective_sock = socket.clone().unwrap_or_else(|| default_sock.clone());
+                let allow_fallback = socket.as_ref().is_none_or(|s| s == &default_sock);
+                (
+                    Some(crate::server::local_auth_path_for(&effective_sock)),
+                    allow_fallback,
+                )
+            };
+            Ok(ResolvedTarget {
+                label: String::from("local"),
+                kind: TargetKind::Local,
+                endpoints: vec![local_endpoint(socket.clone())?],
+                inactive: false,
+                redact_daemon_host_label: false,
+                local_auth_path,
+                allow_unauthenticated_fallback,
+            })
+        }
         DiagnosticsTarget::Tcp(raw) => {
             let trimmed = raw.trim();
             if trimmed.contains("://") && !trimmed.starts_with("tcp://") {
@@ -358,23 +397,23 @@ fn resolve(
                 )));
             };
             let (label, kind) = redacted_adhoc_target_identity(std::slice::from_ref(&ep));
-            Ok(ResolvedTarget {
-                label: String::from(label),
+            Ok(ResolvedTarget::standard(
+                String::from(label),
                 kind,
-                endpoints: vec![ep],
-                inactive: false,
-                redact_daemon_host_label: true,
-            })
+                vec![ep],
+                false,
+                true,
+            ))
         }
         DiagnosticsTarget::Host(spec) => {
             if let Some(entry) = registry.get(spec) {
-                return Ok(ResolvedTarget {
-                    label: entry.label.as_str().to_owned(),
-                    kind: TargetKind::Remote,
-                    endpoints: entry.endpoints.clone(),
-                    inactive: registry.is_inactive(spec),
-                    redact_daemon_host_label: false,
-                });
+                return Ok(ResolvedTarget::standard(
+                    entry.label.as_str().to_owned(),
+                    TargetKind::Remote,
+                    entry.endpoints.clone(),
+                    registry.is_inactive(spec),
+                    false,
+                ));
             }
             if spec.eq_ignore_ascii_case("local") {
                 return resolve(&DiagnosticsTarget::Local { socket: None }, registry);
@@ -386,13 +425,13 @@ fn resolve(
                     ))
                 })?;
             let (label, kind) = redacted_adhoc_target_identity(&endpoints);
-            Ok(ResolvedTarget {
-                label: String::from(label),
+            Ok(ResolvedTarget::standard(
+                String::from(label),
                 kind,
                 endpoints,
-                inactive: false,
-                redact_daemon_host_label: true,
-            })
+                false,
+                true,
+            ))
         }
         DiagnosticsTarget::Endpoints { label, endpoints } => {
             if endpoints.is_empty() {
@@ -404,13 +443,13 @@ fn resolve(
                 label.as_str(),
                 "tcp-host" | "ssh-host" | "paired-host" | "remote-host"
             ) || label == redacted_adhoc_target_label(endpoints);
-            Ok(ResolvedTarget {
-                label: label.clone(),
-                kind: TargetKind::Remote,
-                endpoints: endpoints.clone(),
-                inactive: false,
+            Ok(ResolvedTarget::standard(
+                label.clone(),
+                TargetKind::Remote,
+                endpoints.clone(),
+                false,
                 redact_daemon_host_label,
-            })
+            ))
         }
     }
 }
@@ -512,8 +551,7 @@ pub fn diagnose_cancellable(
         .with_transport(transport);
         return Ok(build(client, None, cached, request.max_log_entries, None));
     }
-    let fetched =
-        fetch_diagnostics_cancellable(&resolved.endpoints, request.max_log_entries, cancel);
+    let fetched = fetch_for_target(&resolved, request.max_log_entries, cancel);
     let observed = now_unix_ms();
     let report = match fetched {
         Ok(DiagnosticsFetch::Supported {
@@ -587,6 +625,39 @@ pub fn diagnose_cancellable(
         }
     };
     Ok(report)
+}
+
+fn fetch_for_target(
+    resolved: &ResolvedTarget,
+    max_log_entries: u16,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiagnosticsFetch, CollectError> {
+    let Some(ref auth_path) = resolved.local_auth_path else {
+        return fetch_diagnostics_cancellable(&resolved.endpoints, max_log_entries, cancel);
+    };
+    match crate::server::read_local_auth_file(auth_path) {
+        Ok(auth) => {
+            match fetch_local_authenticated_diagnostics_with_auth(&auth, max_log_entries, cancel) {
+                Ok(fetch) => Ok(fetch),
+                Err(LocalAuthFetchError::ConnectUnreachable(_))
+                    if resolved.allow_unauthenticated_fallback =>
+                {
+                    fetch_diagnostics_cancellable(&resolved.endpoints, max_log_entries, cancel)
+                }
+                Err(
+                    LocalAuthFetchError::Substantive(err)
+                    | LocalAuthFetchError::ConnectUnreachable(err),
+                ) => Err(err),
+            }
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && resolved.allow_unauthenticated_fallback =>
+        {
+            fetch_diagnostics_cancellable(&resolved.endpoints, max_log_entries, cancel)
+        }
+        Err(err) => Err(CollectError::Io(format!("tcp: {err}"))),
+    }
 }
 
 fn build(
