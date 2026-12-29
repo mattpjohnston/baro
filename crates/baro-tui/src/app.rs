@@ -2771,6 +2771,7 @@ impl AppState {
         let Some(slot) = self.peers.get(idx) else {
             return false;
         };
+        let origin_key = slot.origin.preference_key();
         let label = slot.label.as_str().to_owned();
         let display_label = match slot.origin {
             PeerOrigin::CliAdHoc { .. } => {
@@ -2779,17 +2780,75 @@ impl AppState {
             _ => label.clone(),
         };
         self.diagnostics
-            .open_with_display_label(&label, &display_label, origin, focus);
+            .open_with_target(&origin_key, &label, &display_label, origin, focus);
         self.input_mode = InputMode::Diagnostics;
         self.refresh_diagnostics();
         true
+    }
+
+    /// Opens read-only diagnostics for a host selected in Fleet Overview (including inactive saved
+    /// hosts), returning to Fleet Overview on close.
+    fn open_diagnostics_from_fleet(&mut self, origin_key: &str) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        if let Some(idx) = self
+            .peers
+            .iter()
+            .position(|slot| slot.origin.preference_key() == origin_key)
+        {
+            return self.open_diagnostics(
+                idx,
+                DiagnosticsOrigin::FleetOverview,
+                DiagnosticsFocus::Overview,
+            );
+        }
+        if let Some(reg_key) = origin_key.strip_prefix("registry:")
+            && self.host_manager.registry.get(reg_key).is_some()
+        {
+            self.diagnostics.open_with_target(
+                origin_key,
+                reg_key,
+                reg_key,
+                DiagnosticsOrigin::FleetOverview,
+                DiagnosticsFocus::Overview,
+            );
+            self.input_mode = InputMode::Diagnostics;
+            self.refresh_diagnostics();
+            return true;
+        }
+        false
     }
 
     /// Rebuilds the report: demo sessions use the cached simulated sample, live sessions queue a
     /// read-only diagnose call for the worker thread.
     fn refresh_diagnostics(&mut self) {
         let label = self.diagnostics.host_label().to_owned();
-        let Some(idx) = self.peers.iter().position(|s| s.label.as_str() == label) else {
+        let peer_idx = match self.diagnostics.origin_key() {
+            Some(key) => self
+                .peers
+                .iter()
+                .position(|s| s.origin.preference_key() == key),
+            None => self.peers.iter().position(|s| s.label.as_str() == label),
+        };
+        let Some(idx) = peer_idx else {
+            if !self.settings.demo_mode
+                && let Some(reg_key) = self
+                    .diagnostics
+                    .origin_key()
+                    .and_then(|k| k.strip_prefix("registry:"))
+                && self.host_manager.registry.get(reg_key).is_some()
+            {
+                let request = DiagnoseRequest {
+                    target: DiagnosticsTarget::Host(reg_key.to_owned()),
+                    max_log_entries: DEFAULT_DIAGNOSTIC_LOG_ENTRIES,
+                    dial_inactive: false,
+                    cached_snapshot: None,
+                };
+                let registry = self.host_manager.registry.clone();
+                self.diagnostics.request_live(request, registry);
+                return;
+            }
             self.diagnostics
                 .show_error("This host is no longer in the host list");
             return;
@@ -2883,6 +2942,7 @@ impl AppState {
                 self.input_mode = match self.diagnostics.origin() {
                     DiagnosticsOrigin::Dashboard => InputMode::Normal,
                     DiagnosticsOrigin::HostSwitcher => InputMode::HostSwitcher,
+                    DiagnosticsOrigin::FleetOverview => InputMode::FleetOverview,
                 };
                 LoopAction::Redraw
             }
@@ -2906,6 +2966,14 @@ impl AppState {
                 } else {
                     self.fleet.notice = Some(String::from(
                         "Selected host is no longer connected; select another host",
+                    ));
+                }
+                LoopAction::Redraw
+            }
+            FleetKeyOutcome::OpenDiagnostics { origin_key, .. } => {
+                if !self.open_diagnostics_from_fleet(&origin_key) {
+                    self.fleet.notice = Some(String::from(
+                        "Selected host is no longer available; select another host",
                     ));
                 }
                 LoopAction::Redraw

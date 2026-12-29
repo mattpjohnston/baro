@@ -2669,6 +2669,8 @@ impl BaroGuiView {
         self.close_palette_view();
         self.close_report_modal();
         self.backup.close();
+        self.diagnostics.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let active_key = self
@@ -2790,6 +2792,9 @@ impl BaroGuiView {
                     ));
                     self.fleet.open = true;
                 }
+            }
+            FleetGuiOutcome::OpenDiagnostics { origin_key, .. } => {
+                self.open_diagnostics_from_fleet(&origin_key, cx);
             }
         }
         cx.notify();

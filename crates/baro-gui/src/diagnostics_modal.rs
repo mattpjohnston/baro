@@ -63,9 +63,18 @@ pub(crate) struct DiagnosticsSubject {
     pub(crate) origin: PeerOrigin,
 }
 
+/// Where closing the diagnostics drawer should return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DiagnosticsReturnTarget {
+    #[default]
+    Dashboard,
+    FleetOverview,
+}
+
 /// Drawer state. The last report stays visible while a refresh runs so the layout never jumps.
 pub(crate) struct DiagnosticsModal {
     pub(crate) open: bool,
+    return_target: DiagnosticsReturnTarget,
     subject: Option<DiagnosticsSubject>,
     focus_metric: Option<MetricId>,
     filter: String,
@@ -94,6 +103,7 @@ impl DiagnosticsModal {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
+            return_target: DiagnosticsReturnTarget::Dashboard,
             subject: None,
             focus_metric: None,
             filter: String::new(),
@@ -122,6 +132,7 @@ impl DiagnosticsModal {
         }
         self.subject = Some(subject);
         self.focus_metric = focus_metric;
+        self.return_target = DiagnosticsReturnTarget::Dashboard;
         self.open = true;
         self.focus = DiagnosticsControl::Filter;
         self.scroll = ScrollHandle::new();
@@ -167,12 +178,25 @@ impl DiagnosticsModal {
         true
     }
 
-    /// Closes the drawer and cancels any run in flight.
+    /// Records where closing the drawer should return.
+    pub(crate) fn set_return_target(&mut self, target: DiagnosticsReturnTarget) {
+        self.return_target = target;
+    }
+
+    /// Closes the drawer, cancels any run in flight, and resets the return target.
     pub(crate) fn close(&mut self) {
         self.cancel_slot.cancel();
         self.open = false;
+        self.return_target = DiagnosticsReturnTarget::Dashboard;
         self.loading = false;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Closes the drawer like [`Self::close`] and returns where the view should return.
+    pub(crate) fn close_returning(&mut self) -> DiagnosticsReturnTarget {
+        let target = self.return_target;
+        self.close();
+        target
     }
 
     /// Redacted host label safe for every header, subtitle, and loading message.

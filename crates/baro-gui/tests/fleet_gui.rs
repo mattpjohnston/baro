@@ -309,6 +309,24 @@ fn gpui_view_fleet_overview_drilldown_and_return_preserves_context() -> TestResu
     vcx.simulate_keystrokes("s / w i n enter d");
     vcx.run_until_parked();
     assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_modal_name()),
+        Some("diagnostics")
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v
+            .diagnostics_subject_label()
+            .map(str::to_owned)),
+        Some(String::from("win-gaming"))
+    );
+
+    // Closing #33 Diagnostics returns to Fleet Overview with sort, filter, and selection intact.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_modal_name()),
+        Some("fleet_overview")
+    );
+    assert_eq!(
         vcx.read_entity(&view, |v, _| v.fleet.view.sort),
         FleetSort::Name
     );
@@ -317,12 +335,8 @@ fn gpui_view_fleet_overview_drilldown_and_return_preserves_context() -> TestResu
         "win"
     );
     assert_eq!(
-        vcx.read_entity(&view, |v, _| {
-            v.fleet
-                .diagnostics_target()
-                .map(|t| t.label.as_str().to_owned())
-        }),
-        Some(String::from("win-gaming"))
+        vcx.read_entity(&view, |v, _| v.fleet.view.selected_origin.clone()),
+        Some(String::from("registry:win-gaming"))
     );
 
     vcx.simulate_keystrokes("enter");

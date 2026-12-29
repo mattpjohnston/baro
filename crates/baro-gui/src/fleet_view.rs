@@ -24,6 +24,7 @@ pub enum FleetGuiOutcome {
     Changed,
     Close,
     OpenHost { origin_key: String, label: HostId },
+    OpenDiagnostics { origin_key: String, label: String },
 }
 
 /// Interactive state for the desktop GPUI Fleet Overview overlay.
@@ -158,13 +159,18 @@ impl FleetOverviewModal {
         }
     }
 
-    /// Toggles the inline host diagnostics summary and updates the `#33` hook target.
+    /// Toggles host diagnostics and emits [`FleetGuiOutcome::OpenDiagnostics`] for `#33` wiring.
     pub fn toggle_diagnostics(&mut self, snapshot: &FleetSnapshot) -> FleetGuiOutcome {
         self.reconcile(snapshot);
         let visible = self.view.project(&snapshot.hosts);
-        let _ = self.view.trigger_diagnostics(&visible);
+        let target = self.view.trigger_diagnostics(&visible);
         self.status_epoch = self.status_epoch.wrapping_add(1);
-        FleetGuiOutcome::Changed
+        target.map_or(FleetGuiOutcome::Changed, |t| {
+            FleetGuiOutcome::OpenDiagnostics {
+                origin_key: t.origin_key,
+                label: t.label.as_str().to_owned(),
+            }
+        })
     }
 
     /// Activates inline filter editing.

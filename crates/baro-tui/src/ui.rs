@@ -5065,7 +5065,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 18] = [
+    let control_entries: [(&str, &str); 19] = [
         (", / a", "Local daemon settings; [a] client prefs"),
         ("b", "Back up or restore portable settings"),
         ("d / h -> d", "Diagnose this host or the highlighted host"),

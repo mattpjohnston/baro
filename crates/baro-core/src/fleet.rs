@@ -1833,9 +1833,7 @@ pub fn format_pct(pct: Option<Percent>) -> String {
 /// Current wall-clock UTC timestamp in epoch milliseconds.
 #[must_use]
 pub fn epoch_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    crate::diagnostics::now_unix_ms()
 }
 
 /// Formats epoch milliseconds as `YYYY-MM-DD HH:MM:SS UTC` without external date crates.

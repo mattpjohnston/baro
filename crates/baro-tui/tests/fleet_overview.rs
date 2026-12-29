@@ -466,12 +466,55 @@ fn tui_fleet_overview_keys_selection_stability_drilldown_and_58_col_render() -> 
     );
 
     let _ = press(&mut state, KeyCode::Char('d'));
-    assert!(state.fleet.diagnostics_open);
+    assert_eq!(state.input_mode, InputMode::Diagnostics);
+    assert_eq!(state.active_modal_name(), Some("diagnostics"));
     let diag_58 = render_to_string(&state, 58, 24);
     assert_narrow_58_frame(&diag_58);
     assert!(diag_58.contains("Diagnostics"), "{diag_58}");
+    assert!(diag_58.contains("mac-dev"), "{diag_58}");
     let _ = press(&mut state, KeyCode::Esc);
-    assert!(!state.fleet.diagnostics_open);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    assert_eq!(
+        state.fleet.selected_origin.as_deref(),
+        Some("registry:mac-dev")
+    );
+    assert_eq!(state.fleet.sort, FleetSort::Name);
+
+    // Inactive saved host `dormant-box`: pressing `d` opens #33 Diagnostics without dialing it.
+    let _ = press(&mut state, KeyCode::Char('g'));
+    let _ = press(&mut state, KeyCode::Char('d'));
+    assert_eq!(state.input_mode, InputMode::Diagnostics);
+    let diag_inactive = render_to_string(&state, 58, 24);
+    assert!(diag_inactive.contains("dormant-box"), "{diag_inactive}");
+    let job = state
+        .diagnostics
+        .take_job()
+        .ok_or("expected queued inactive-host diagnostics job")?;
+    assert!(!job.request.dial_inactive);
+    assert_eq!(
+        job.request.target,
+        barod::diagnostics::DiagnosticsTarget::Host(String::from("dormant-box"))
+    );
+    // Refreshing (`r`) inside diagnostics on an inactive host keeps `dial_inactive == false`.
+    let _ = press(&mut state, KeyCode::Char('r'));
+    let refreshed = state
+        .diagnostics
+        .take_job()
+        .ok_or("expected refreshed inactive-host diagnostics job")?;
+    assert!(!refreshed.request.dial_inactive);
+    assert_eq!(
+        refreshed.request.target,
+        barod::diagnostics::DiagnosticsTarget::Host(String::from("dormant-box"))
+    );
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    // Under Name sort (`dormant-box`, `local`, `mac-dev`, `ml-rig`), advance twice to `mac-dev`.
+    let _ = press(&mut state, KeyCode::Char('j'));
+    let _ = press(&mut state, KeyCode::Char('j'));
+    assert_eq!(
+        state.fleet.selected_origin.as_deref(),
+        Some("registry:mac-dev")
+    );
 
     let _ = press(&mut state, KeyCode::Char('/'));
     for ch in "mac".chars() {
@@ -618,15 +661,22 @@ fn tui_help_opens_fleet_in_one_press_and_live_filter_drop_blocks_enter() -> Test
     assert_eq!(state.input_mode, InputMode::FleetOverview);
     assert_eq!(state.active_host_label(), Some("mbp-m4"));
 
-    // Clear filter and verify live telemetry ticks refresh open inline diagnostics without keypress.
+    // Clear filter, open #33 Diagnostics for linux-ml, return to Fleet Overview preserving state,
+    // and verify live telemetry ticks update linux-ml from Pressured to Healthy.
     let _ = press_ctrl(&mut state, 'u');
     let _ = press(&mut state, KeyCode::Char('d'));
+    assert_eq!(state.input_mode, InputMode::Diagnostics);
+    let diag_frame = render_to_string(&state, 110, 32);
+    assert!(diag_frame.contains("Diagnostics"), "{diag_frame}");
+    assert!(diag_frame.contains("linux-ml"), "{diag_frame}");
+    let _ = press(&mut state, KeyCode::Esc);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
     let frame_pressured = render_to_string(&state, 110, 32);
-    assert!(frame_pressured.contains("Diagnostics · linux-ml · Pressured"));
+    assert!(frame_pressured.contains("Pressured"), "{frame_pressured}");
     let recovered = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now + 2_000)?;
     state.push_peer_snapshot(0, recovered);
     let frame_recovered = render_to_string(&state, 110, 32);
-    assert!(frame_recovered.contains("Diagnostics · linux-ml · Healthy"));
+    assert!(frame_recovered.contains("Healthy"), "{frame_recovered}");
     Ok(())
 }
 

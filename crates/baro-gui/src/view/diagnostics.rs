@@ -8,8 +8,8 @@ use gpui::{Context, KeyDownEvent, prelude::*};
 
 use super::BaroGuiView;
 use crate::diagnostics_modal::{
-    DiagnosticsContext, DiagnosticsControl, DiagnosticsJob, DiagnosticsOutcome, DiagnosticsSubject,
-    plan_diagnostics_job, run_diagnostics_job,
+    DiagnosticsContext, DiagnosticsControl, DiagnosticsJob, DiagnosticsOutcome,
+    DiagnosticsReturnTarget, DiagnosticsSubject, plan_diagnostics_job, run_diagnostics_job,
 };
 
 impl BaroGuiView {
@@ -71,11 +71,49 @@ impl BaroGuiView {
         self.close_palette_view();
         self.close_report_modal();
         self.backup.close();
+        self.fleet.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         let (generation, cancel) = self.diagnostics.open(subject, metric);
         self.start_diagnostics(generation, cancel, cx);
+    }
+
+    /// Opens `#33` Diagnostics for a host selected in Fleet Overview (including inactive saved
+    /// hosts) and restores Fleet Overview with its preserved state on close.
+    pub(super) fn open_diagnostics_from_fleet(&mut self, origin_key: &str, cx: &mut Context<Self>) {
+        self.fleet.view.close_diagnostics();
+        if let Some(peer) = self
+            .state
+            .peer_summaries()
+            .into_iter()
+            .find(|p| p.origin.preference_key() == origin_key)
+        {
+            self.open_diagnostics(peer.host_idx, None, cx);
+            if self.diagnostics.open {
+                self.diagnostics
+                    .set_return_target(DiagnosticsReturnTarget::FleetOverview);
+            }
+            return;
+        }
+        if let Some(reg_key) = origin_key.strip_prefix("registry:")
+            && let Some(entry_label) = self
+                .state
+                .host_registry()
+                .get(reg_key)
+                .map(|entry| entry.label.clone())
+        {
+            self.open_diagnostics_for_saved_host(entry_label, cx);
+            if self.diagnostics.open {
+                self.diagnostics
+                    .set_return_target(DiagnosticsReturnTarget::FleetOverview);
+            }
+            return;
+        }
+        self.fleet.open = true;
+        self.fleet.view.notice = Some(String::from(
+            "Selected host is no longer available; select another host",
+        ));
     }
 
     /// Opens diagnostics for the active host.
@@ -173,8 +211,22 @@ impl BaroGuiView {
         cx.notify();
     }
 
+    /// Host label currently shown in the diagnostics drawer, when open.
+    #[must_use]
+    pub fn diagnostics_subject_label(&self) -> Option<&str> {
+        self.diagnostics.open.then(|| {
+            self.diagnostics
+                .subject()
+                .map(|subject| subject.label.as_str())
+        })?
+    }
+
     pub(crate) fn close_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.diagnostics.close();
+        if self.diagnostics.close_returning() == DiagnosticsReturnTarget::FleetOverview {
+            let snapshot = self.current_fleet_snapshot();
+            self.fleet.open = true;
+            self.fleet.reconcile(&snapshot);
+        }
         cx.notify();
     }
 
@@ -216,7 +268,13 @@ impl BaroGuiView {
         match outcome {
             DiagnosticsOutcome::Ignored => return,
             DiagnosticsOutcome::Changed => {}
-            DiagnosticsOutcome::Close => self.diagnostics.close(),
+            DiagnosticsOutcome::Close => {
+                if self.diagnostics.close_returning() == DiagnosticsReturnTarget::FleetOverview {
+                    let snapshot = self.current_fleet_snapshot();
+                    self.fleet.open = true;
+                    self.fleet.reconcile(&snapshot);
+                }
+            }
             DiagnosticsOutcome::Refresh => self.refresh_diagnostics(cx),
         }
         cx.notify();

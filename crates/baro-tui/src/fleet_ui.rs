@@ -28,6 +28,7 @@ pub enum FleetKeyOutcome {
     Close,
     Quit,
     OpenHost { origin_key: String, label: HostId },
+    OpenDiagnostics { origin_key: String, label: String },
 }
 
 /// Processes one keyboard event for the Fleet Overview while preserving selection identity, sort,
@@ -126,8 +127,15 @@ fn handle_normal_fleet_key(
             FleetKeyOutcome::Redraw
         }
         KeyCode::Char('d') if is_press => {
-            let _ = fleet.trigger_diagnostics(visible);
-            FleetKeyOutcome::Redraw
+            if let Some(target) = fleet.trigger_diagnostics(visible) {
+                fleet.close_diagnostics();
+                FleetKeyOutcome::OpenDiagnostics {
+                    origin_key: target.origin_key,
+                    label: target.label.as_str().to_owned(),
+                }
+            } else {
+                FleetKeyOutcome::Redraw
+            }
         }
         KeyCode::Enter if is_press => match fleet.resolve_open_host(visible) {
             FleetOpenOutcome::Open { origin_key, label } => {
