@@ -16,15 +16,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use baro_core::collector::{CollectError, Collector};
 use baro_core::fleet::{
     FLEET_SNAPSHOT_SCHEMA, FleetConnection, FleetConnectionKind, FleetSnapshot, FleetSort,
-    epoch_ms_now,
+    FleetState, epoch_ms_now, format_utc_timestamp,
 };
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry, PeerOrigin, PeerStatus};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
 use baro_tui::app::{AppState, InputMode, LoopAction};
 use baro_tui::fleet_cli::{
-    CliFleetSort, EXIT_ATTENTION, EXIT_OK, EXIT_USAGE, FleetArgs, emit_fleet_snapshot,
-    run_fleet_action,
+    CliFleetSort, ERROR_SCHEMA, EXIT_ATTENTION, EXIT_OK, EXIT_USAGE, FleetArgs,
+    emit_fleet_snapshot, maybe_emit_fleet_clap_error, run_fleet_action,
 };
 use baro_tui::theme::{ThemeKind, ThemePalette};
 use barod::client::{LivePeerPlan, PeerSpec};
@@ -134,6 +134,8 @@ fn cli_demo_multi_host_json_text_sort_filter_and_validation() -> TestResult {
     )?;
     let text = String::from_utf8(text_out)?;
     assert!(text.contains("win-gaming"));
+    assert!(text.contains("Sample"));
+    assert!(text.contains("UTC"));
     assert!(!text.contains("linux-ml"));
     assert_no_box_corners(&text);
 
@@ -150,6 +152,10 @@ fn cli_demo_multi_host_json_text_sort_filter_and_validation() -> TestResult {
     );
     assert_eq!(bad_timeout.err().map(|e| e.exit_code), Some(EXIT_USAGE));
     let err_json: serde_json::Value = serde_json::from_slice(&err_out)?;
+    assert_eq!(
+        err_json.get("schema").and_then(serde_json::Value::as_str),
+        Some(ERROR_SCHEMA)
+    );
     assert_eq!(
         err_json
             .get("exit_code")
@@ -313,16 +319,47 @@ fn assert_tui_matches_cli_verdicts(
                     last_error: Some(String::from("Connection refused")),
                 },
             ),
+            (
+                HostId::new("slow-blackhole")?,
+                PeerStatus::Reconnecting {
+                    last_error: Some(String::from("Timed out after 300ms")),
+                },
+            ),
+            (
+                HostId::new("skewed-box")?,
+                PeerStatus::Connected {
+                    rtt_ms: Some(5),
+                    transport: String::from("tcp"),
+                },
+            ),
         ],
         0,
         ThemePalette::from_kind(ThemeKind::Dark),
     )
     .with_host_registry(reg);
-    tui.push_peer_snapshot(0, local_snap);
+    tui.push_peer_snapshot(0, local_snap.clone());
     tui.push_peer_snapshot(1, pressured_snap);
+
+    // Peer whose wall clock is 30s behind client, ticking live in step with real time.
+    let mut skewed_t1 = local_snap.clone();
+    skewed_t1.timestamp_ms = ts_now.saturating_sub(31_000);
+    let mut skewed_t2 = local_snap;
+    let skewed_t2_ts = ts_now.saturating_sub(30_000);
+    skewed_t2.timestamp_ms = skewed_t2_ts;
+    tui.observe_peer_live_tick_at(4, skewed_t1.timestamp_ms, ts_now.saturating_sub(1_000));
+    tui.push_peer_snapshot(4, skewed_t1);
+    tui.observe_peer_live_tick_at(4, skewed_t2_ts, ts_now);
+    tui.push_peer_snapshot(4, skewed_t2);
+
     let tui_fleet = tui.fleet_snapshot_at(ts_now);
 
-    for name in ["local", "pressured-box", "offline-box", "inactive-restored"] {
+    for name in [
+        "local",
+        "pressured-box",
+        "offline-box",
+        "slow-blackhole",
+        "inactive-restored",
+    ] {
         let cli_row = cli_fleet
             .hosts
             .iter()
@@ -338,6 +375,15 @@ fn assert_tui_matches_cli_verdicts(
         assert_eq!(cli_row.pressure.compact, tui_row.pressure.compact);
         assert_eq!(cli_row.cpu_pct, tui_row.cpu_pct);
     }
+    let skewed_row = tui_fleet
+        .hosts
+        .iter()
+        .find(|r| r.label.as_str() == "skewed-box")
+        .ok_or("missing skewed-box")?;
+    assert_eq!(skewed_row.state, FleetState::Healthy);
+    assert_eq!(skewed_row.sample_age_ms, Some(0));
+    let expected_ts = format_utc_timestamp(skewed_t2_ts);
+    assert!(tui_fleet.format_text().contains(&expected_ts));
     Ok(())
 }
 
@@ -502,5 +548,153 @@ fn verify_removed_host_guard(state: &mut AppState) -> TestResult {
     let _ = press(state, KeyCode::Char('F'));
     assert_eq!(state.input_mode, InputMode::Normal);
     assert_eq!(state.fleet.sort, FleetSort::Name);
+    Ok(())
+}
+
+#[test]
+fn tui_help_opens_fleet_in_one_press_and_live_filter_drop_blocks_enter() -> TestResult {
+    let ts_now = epoch_ms_now();
+    let healthy_a = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now)?;
+    let healthy_b = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now)?;
+    let mut pressured_a = tui_test_snapshot(SimScenario::AgentsMemory, 11, 80, ts_now + 1_000)?;
+    pressured_a.host.id = healthy_a.host.id.clone();
+
+    let mut state = AppState::with_peers(
+        vec![
+            (HostId::new("linux-ml")?, PeerStatus::Local),
+            (
+                HostId::new("mbp-m4")?,
+                PeerStatus::Connected {
+                    rtt_ms: Some(3),
+                    transport: String::from("tcp"),
+                },
+            ),
+        ],
+        1,
+        ThemePalette::from_kind(ThemeKind::Dark),
+    );
+    state.push_peer_snapshot(0, healthy_a);
+    state.push_peer_snapshot(1, healthy_b);
+
+    // One press of `F` from Help opens Fleet overview immediately.
+    let _ = press(&mut state, KeyCode::Char('?'));
+    assert_eq!(state.input_mode, InputMode::Help);
+    let _ = press(&mut state, KeyCode::Char('F'));
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+
+    // Select linux-ml, filter by "healthy", and open inline diagnostics.
+    let _ = press(&mut state, KeyCode::Char('g'));
+    let _ = press(&mut state, KeyCode::Char('/'));
+    for ch in "healthy".chars() {
+        let _ = press(&mut state, KeyCode::Char(ch));
+    }
+    let _ = press(&mut state, KeyCode::Enter);
+    let _ = press(&mut state, KeyCode::Char('d'));
+    assert!(state.fleet.diagnostics_open);
+    let frame_before = render_to_string(&state, 110, 32);
+    assert!(frame_before.contains("Diagnostics · linux-ml · Healthy"));
+
+    // Live tick pushes linux-ml to Pressured so it drops out of the "healthy" filter.
+    state.push_peer_snapshot(0, pressured_a);
+    assert_eq!(
+        state.fleet.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    assert!(!state.fleet.diagnostics_open);
+    let _ = press(&mut state, KeyCode::Enter);
+    assert_eq!(state.input_mode, InputMode::FleetOverview);
+    assert_eq!(state.active_host_label(), Some("mbp-m4"));
+
+    // Clear filter and verify live telemetry ticks refresh open inline diagnostics without keypress.
+    let _ = press_ctrl(&mut state, 'u');
+    let _ = press(&mut state, KeyCode::Char('d'));
+    let frame_pressured = render_to_string(&state, 110, 32);
+    assert!(frame_pressured.contains("Diagnostics · linux-ml · Pressured"));
+    let recovered = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now + 2_000)?;
+    state.push_peer_snapshot(0, recovered);
+    let frame_recovered = render_to_string(&state, 110, 32);
+    assert!(frame_recovered.contains("Diagnostics · linux-ml · Healthy"));
+    Ok(())
+}
+
+#[test]
+fn tui_fleet_keeps_selected_row_in_viewport_when_rows_reorder_live() -> TestResult {
+    let ts_now = epoch_ms_now();
+    let healthy = tui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now)?;
+    let stalled = tui_test_snapshot(SimScenario::MlDataloader, 7, 80, ts_now)?;
+
+    let mut peers = vec![(HostId::new("local")?, PeerStatus::Local)];
+    for i in 1..=16_usize {
+        peers.push((
+            HostId::new(format!("node-{i:02}"))?,
+            PeerStatus::Connected {
+                rtt_ms: Some(3),
+                transport: String::from("tcp"),
+            },
+        ));
+    }
+    let mut state = AppState::with_peers(peers, 0, ThemePalette::from_kind(ThemeKind::Dark));
+    for i in 0..=16_usize {
+        state.push_peer_snapshot(i, healthy.clone());
+    }
+    let _ = press(&mut state, KeyCode::Char('F'));
+    let _ = render_to_string(&state, 80, 14);
+    let _ = press(&mut state, KeyCode::Char('G'));
+    assert_eq!(
+        state.fleet.selected_origin.as_deref(),
+        Some("registry:node-16")
+    );
+    let frame_bottom = render_to_string(&state, 80, 14);
+    assert!(frame_bottom.contains("node-16"), "{frame_bottom}");
+
+    // Live telemetry spikes node-16 to Stalled so it jumps to index 0 (above current scroll).
+    state.push_peer_snapshot(16, stalled);
+    let frame_top = render_to_string(&state, 80, 14);
+    assert!(frame_top.contains("▸ node-16"), "{frame_top}");
+    Ok(())
+}
+
+#[test]
+fn cli_clap_parse_errors_emit_baro_error_v1_json_on_stdout() -> TestResult {
+    use clap::CommandFactory as _;
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: TestSub,
+    }
+    #[derive(clap::Subcommand)]
+    enum TestSub {
+        Fleet(FleetArgs),
+    }
+
+    for argv in [
+        vec!["baro", "fleet", "--timeout-ms", "bad", "--json"],
+        vec!["baro", "fleet", "--sort", "bogus", "--json"],
+        vec!["baro", "fleet", "--timeout-ms", "--json"],
+    ] {
+        let raw: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+        let Err(err) = TestCli::command().try_get_matches_from(&raw) else {
+            return Err("expected clap parse error".into());
+        };
+        let mut out = Vec::new();
+        let handled = maybe_emit_fleet_clap_error(&raw, &err, &mut out);
+        assert_eq!(handled.map(|e| e.exit_code), Some(EXIT_USAGE));
+        let parsed: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(
+            parsed.get("schema").and_then(serde_json::Value::as_str),
+            Some(ERROR_SCHEMA)
+        );
+        assert_eq!(
+            parsed.get("exit_code").and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            parsed
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(serde_json::Value::as_str),
+            Some("usage")
+        );
+    }
     Ok(())
 }

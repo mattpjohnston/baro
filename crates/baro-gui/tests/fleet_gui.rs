@@ -118,6 +118,7 @@ fn gui_state_fleet_snapshot_agrees_with_core_and_includes_inactive_hosts() -> Te
         }
         .preference_key(),
         label: HostId::new("gpu-box")?,
+        endpoint_fingerprint: None,
         connection: FleetConnection {
             kind: FleetConnectionKind::Connected,
             transport: Some(String::from("tcp")),
@@ -353,5 +354,79 @@ fn gpui_view_fleet_overview_drilldown_and_return_preserves_context() -> TestResu
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
+    Ok(())
+}
+
+#[test]
+fn gui_live_filter_drop_blocks_open_and_tracks_diagnostics_and_scroll() -> TestResult {
+    let ts_now = epoch_ms_now();
+    let healthy = gui_test_snapshot(SimScenario::MlDataloader, 7, 119, ts_now)?;
+    let mut pressured = gui_test_snapshot(SimScenario::AgentsMemory, 11, 80, ts_now + 1_000)?;
+    pressured.host.id = healthy.host.id.clone();
+    let stalled = gui_test_snapshot(SimScenario::MlDataloader, 7, 80, ts_now + 2_000)?;
+
+    let mut peers = vec![(HostId::new("linux-ml")?, PeerStatus::Local)];
+    for idx in 1..=15_usize {
+        peers.push((
+            HostId::new(format!("peer-{idx:02}"))?,
+            PeerStatus::Connected {
+                rtt_ms: Some(3),
+                transport: String::from("tcp"),
+            },
+        ));
+    }
+    let mut state = GuiState::with_peers(peers, 0, GuiThemeMode::Dark, Density::Comfortable, None);
+    for idx in 0..=15_usize {
+        state.push_peer_snapshot(idx, healthy.clone());
+    }
+
+    let mut modal = FleetOverviewModal::default();
+    let snap1 = state.fleet_snapshot_at(ts_now, modal.view.sort, "", false);
+    modal.open(Some(String::from("registry:linux-ml")), &snap1);
+
+    // Filter to "healthy" while linux-ml is selected, and open diagnostics.
+    modal.start_filter_edit();
+    modal.paste_filter("healthy", &snap1);
+    let _ = modal.handle_key(&snap1, "enter", false, false, false, None);
+    modal.select_row("registry:linux-ml", "linux-ml", &snap1);
+    let _ = modal.toggle_diagnostics(&snap1);
+    assert!(modal.view.diagnostics_open);
+    assert_eq!(
+        modal.diagnostics_target().map(|t| t.label.as_str()),
+        Some("linux-ml")
+    );
+
+    // Live tick transitions linux-ml to Pressured -> drops out of "healthy" filter.
+    state.push_peer_snapshot(0, pressured);
+    let snap2 = state.fleet_snapshot_at(ts_now + 1_000, modal.view.sort, "", false);
+    modal.reconcile(&snap2);
+    assert_eq!(
+        modal.view.filtered_out_selection_label.as_deref(),
+        Some("linux-ml")
+    );
+    assert!(!modal.view.diagnostics_open);
+    assert_eq!(modal.diagnostics_target(), None);
+    assert_eq!(modal.open_selected(&snap2), FleetGuiOutcome::Changed);
+    assert!(modal.open);
+
+    // Clear filter, select bottom host peer-15, open diagnostics, then move selection and reorder live.
+    modal.clear_filter(&snap2);
+    modal.select_row("registry:peer-15", "peer-15", &snap2);
+    assert!(modal.view.scroll > 0);
+    let _ = modal.toggle_diagnostics(&snap2);
+    assert_eq!(
+        modal.diagnostics_target().map(|t| t.label.as_str()),
+        Some("peer-15")
+    );
+
+    // Spiking peer-15 to Stalled moves it to row 0; reconcile scrolls back to 0 cleanly.
+    state.push_peer_snapshot(15, stalled);
+    let snap3 = state.fleet_snapshot_at(ts_now + 2_000, modal.view.sort, "", false);
+    modal.reconcile(&snap3);
+    assert_eq!(modal.view.scroll, 0);
+    assert_eq!(
+        modal.diagnostics_target().map(|t| t.state),
+        Some(FleetState::Stalled)
+    );
     Ok(())
 }

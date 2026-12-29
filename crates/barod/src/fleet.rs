@@ -4,13 +4,16 @@
 //! deadline so a slow or blackholed peer never delays healthy peers indefinitely. Imported
 //! inactive hosts from `hosts.json` are surfaced distinctly and never dialed.
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +21,8 @@ use baro_collectors::NativeCollector;
 use baro_core::collector::Collector;
 use baro_core::fleet::{
     DEFAULT_FLEET_TIMEOUT_MS, DEFAULT_STALE_THRESHOLD_MS, FleetConnection, FleetConnectionKind,
-    FleetHostRow, FleetRowInput, FleetSnapshot, FleetSort, effective_stale_threshold_ms,
-    epoch_ms_now, is_simulated_snapshot,
+    FleetHostRow, FleetRowInput, FleetSnapshot, FleetSort, compute_sample_age_ms,
+    effective_stale_threshold_ms, endpoint_fingerprint_for, epoch_ms_now, is_simulated_snapshot,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin};
 use baro_core::protocol::{
@@ -28,13 +31,25 @@ use baro_core::protocol::{
 };
 use baro_core::types::{HostId, SystemSnapshot};
 
-use crate::client::{default_hosts_registry_path, fetch_latest_snapshot, load_host_registry};
+use crate::client::{default_hosts_registry_path, load_host_registry};
 
-/// Maximum number of remote peer probes executed concurrently in one batch.
+/// Maximum number of concurrent peer probes allowed across a fleet snapshot.
 const MAX_CONCURRENT_PROBES: usize = 16;
 
 /// Nonce stamped on pipelined `Ping` + `RequestLatest` fleet probes.
 const FLEET_PROBE_NONCE: u64 = 0xF1EE_7001;
+
+/// Minimum remaining deadline budget required to collect a primed second local fallback sample.
+const MIN_LOCAL_FALLBACK_BUDGET: Duration = Duration::from_millis(120);
+
+/// Priming interval between discarded first and measured second direct local samples.
+const LOCAL_FALLBACK_PRIME_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Maximum socket read-timeout slice so cancelled workers wake promptly.
+const MAX_READ_SLICE: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How the local machine is sampled during a fleet probe.
 #[derive(Debug, Clone)]
@@ -131,25 +146,36 @@ pub fn probe_default_fleet(
     ))
 }
 
-/// Probes local telemetry and active saved hosts concurrently under a strict per-host timeout.
+/// Probes local telemetry and active saved hosts concurrently under ONE overall fleet deadline.
 ///
 /// Inactive restored entries in `registry` are never dialed and remain visible as `Inactive`.
 #[must_use]
 pub fn probe_fleet(registry: &HostRegistry, options: &FleetProbeOptions) -> FleetSnapshot {
+    probe_fleet_inner(registry, options).0
+}
+
+fn probe_fleet_inner(
+    registry: &HostRegistry,
+    options: &FleetProbeOptions,
+) -> (FleetSnapshot, usize) {
     let timeout = options.timeout.max(Duration::from_millis(1));
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let fleet_deadline = Instant::now() + timeout;
 
     let mut rows: Vec<FleetHostRow> = Vec::with_capacity(registry.list().len() + 1);
     let mut jobs: Vec<ProbeJob> = Vec::with_capacity(registry.list().len() + 1);
+    let mut reserved_labels: Vec<HostId> = Vec::with_capacity(registry.list().len() + 2);
 
     match &options.local {
         LocalProbeMode::DaemonOrLocal {
             daemon_endpoints,
             allow_direct_fallback,
         } => {
+            let local_label = HostId::new("local").unwrap_or_else(|_| HostId::localhost());
+            reserved_labels.push(local_label.clone());
             jobs.push(ProbeJob {
                 origin_key: PeerOrigin::Local.preference_key(),
-                label: HostId::new("local").unwrap_or_else(|_| HostId::localhost()),
+                label: local_label,
                 endpoints: daemon_endpoints.clone(),
                 kind: ProbeJobKind::Local {
                     allow_direct_fallback: *allow_direct_fallback,
@@ -161,15 +187,17 @@ pub fn probe_fleet(registry: &HostRegistry, options: &FleetProbeOptions) -> Flee
             snapshot,
             connection,
         } => {
+            reserved_labels.push(label.clone());
             let now = epoch_ms_now();
             let sample_age_ms = if is_simulated_snapshot(snapshot) {
                 Some(0)
             } else {
-                Some(now.saturating_sub(snapshot.timestamp_ms))
+                Some(compute_sample_age_ms(snapshot, now, None))
             };
             rows.push(FleetHostRow::from_observation(FleetRowInput {
                 origin_key: PeerOrigin::Local.preference_key(),
                 label: label.clone(),
+                endpoint_fingerprint: None,
                 connection: connection.clone(),
                 snapshot: Some(snapshot.as_ref()),
                 sample_age_ms,
@@ -182,38 +210,68 @@ pub fn probe_fleet(registry: &HostRegistry, options: &FleetProbeOptions) -> Flee
     }
 
     for entry in registry.list() {
+        if entry.label.as_str() != "local" {
+            reserved_labels.push(entry.label.clone());
+        }
+    }
+
+    for entry in registry.list() {
         let origin = PeerOrigin::Registry {
             key: entry.label.clone(),
         };
+        let display_label = if entry.label.as_str() == "local"
+            && !matches!(options.local, LocalProbeMode::Disabled)
+        {
+            let unique = next_unique_saved_label(&reserved_labels, &entry.label);
+            reserved_labels.push(unique.clone());
+            unique
+        } else {
+            entry.label.clone()
+        };
         if registry.is_inactive(entry.label.as_str()) {
             if options.include_inactive {
-                rows.push(FleetHostRow::inactive(
+                rows.push(FleetHostRow::inactive_with_fingerprint(
                     &origin,
-                    entry.label.clone(),
+                    display_label,
                     Endpoint::primary_transport(&entry.endpoints),
+                    endpoint_fingerprint_for(&entry.endpoints),
                 ));
             }
             continue;
         }
         jobs.push(ProbeJob {
             origin_key: origin.preference_key(),
-            label: entry.label.clone(),
+            label: display_label,
             endpoints: entry.endpoints.clone(),
             kind: ProbeJobKind::Remote,
         });
     }
 
-    for chunk in jobs.chunks(MAX_CONCURRENT_PROBES) {
-        rows.extend(run_probe_batch(chunk, timeout, timeout_ms));
-    }
+    let (probed_rows, peak_concurrency) = run_probe_pool(&jobs, fleet_deadline, timeout_ms);
+    rows.extend(probed_rows);
 
-    FleetSnapshot::from_rows(
+    let snapshot = FleetSnapshot::from_rows(
         epoch_ms_now(),
         options.sort,
         &options.filter,
         Some(timeout_ms),
         rows,
-    )
+    );
+    (snapshot, peak_concurrency)
+}
+
+fn next_unique_saved_label(reserved: &[HostId], base: &HostId) -> HostId {
+    if !reserved.iter().any(|existing| existing == base) {
+        return base.clone();
+    }
+    for n in 2_u32..10_000 {
+        if let Ok(candidate) = HostId::new(format!("{}-{n}", base.as_str()))
+            && !reserved.iter().any(|existing| existing == &candidate)
+        {
+            return candidate;
+        }
+    }
+    base.clone()
 }
 
 #[derive(Debug, Clone)]
@@ -230,31 +288,106 @@ struct ProbeJob {
     kind: ProbeJobKind,
 }
 
-fn run_probe_batch(jobs: &[ProbeJob], timeout: Duration, timeout_ms: u64) -> Vec<FleetHostRow> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<(usize, FleetHostRow)>();
-    let batch_deadline = Instant::now() + timeout;
+#[derive(Default)]
+struct ActiveChildren {
+    inner: Mutex<ActiveChildrenInner>,
+}
 
-    for (idx, job) in jobs.iter().cloned().enumerate() {
-        let tx_clone = tx.clone();
-        let cancel_clone = Arc::clone(&cancel);
-        let _ = thread::Builder::new()
-            .name(format!("baro-fleet-probe-{idx}"))
-            .spawn(move || {
-                let row = execute_probe_job(&job, batch_deadline, &cancel_clone, timeout_ms);
-                let _ = tx_clone.send((idx, row));
-            });
+#[derive(Default)]
+struct ActiveChildrenInner {
+    cancelled: bool,
+    children: Vec<Arc<Mutex<Option<Child>>>>,
+}
+
+impl ActiveChildren {
+    fn register(&self, child: Child) -> io::Result<Arc<Mutex<Option<Child>>>> {
+        let slot = Arc::new(Mutex::new(Some(child)));
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.cancelled {
+                drop(guard);
+                kill_and_reap_slot(&slot);
+                return Err(io::Error::new(ErrorKind::TimedOut, "probe cancelled"));
+            }
+            guard.children.push(Arc::clone(&slot));
+        }
+        Ok(slot)
     }
+
+    fn kill_all(&self) {
+        let slots = if let Ok(mut guard) = self.inner.lock() {
+            guard.cancelled = true;
+            std::mem::take(&mut guard.children)
+        } else {
+            return;
+        };
+        for slot in slots {
+            if let Ok(mut c) = slot.lock()
+                && let Some(child) = c.as_mut()
+            {
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
+fn kill_and_reap_slot(slot: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        if matches!(child.try_wait(), Ok(None) | Err(_)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+struct PoolContext<'a> {
+    deadline: Instant,
+    cancel: &'a AtomicBool,
+    children: &'a Arc<ActiveChildren>,
+    timeout_ms: u64,
+}
+
+struct PoolShared {
+    cancel: AtomicBool,
+    children: Arc<ActiveChildren>,
+    queue: Mutex<VecDeque<(usize, ProbeJob)>>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+fn run_probe_pool(
+    jobs: &[ProbeJob],
+    fleet_deadline: Instant,
+    timeout_ms: u64,
+) -> (Vec<FleetHostRow>, usize) {
+    if jobs.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let shared = Arc::new(PoolShared {
+        cancel: AtomicBool::new(false),
+        children: Arc::new(ActiveChildren::default()),
+        queue: Mutex::new(jobs.iter().cloned().enumerate().collect()),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel::<(usize, FleetHostRow)>();
+
+    let handles = spawn_pool_workers(
+        jobs.len().min(MAX_CONCURRENT_PROBES),
+        fleet_deadline,
+        timeout_ms,
+        &tx,
+        &shared,
+    );
     drop(tx);
 
     let mut results: Vec<Option<FleetHostRow>> = vec![None; jobs.len()];
     let mut received = 0_usize;
 
     while received < jobs.len() {
-        let remaining = batch_deadline.saturating_duration_since(Instant::now());
+        let remaining = fleet_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
@@ -271,10 +404,14 @@ fn run_probe_batch(jobs: &[ProbeJob], timeout: Duration, timeout_ms: u64) -> Vec
         }
     }
 
-    // Signal any straggling probes (e.g. pair/blackholed dialers) to cancel immediately.
-    cancel.store(true, Ordering::Relaxed);
+    // Cancel all straggling probes and kill any in-flight SSH child processes so workers exit cleanly.
+    shared.cancel.store(true, Ordering::Release);
+    shared.children.kill_all();
 
-    // Drain any responses that landed right at the deadline boundary.
+    for handle in handles {
+        let _ = handle.join();
+    }
+
     while let Ok((idx, row)) = rx.try_recv() {
         if let Some(slot) = results.get_mut(idx)
             && slot.is_none()
@@ -283,61 +420,103 @@ fn run_probe_batch(jobs: &[ProbeJob], timeout: Duration, timeout_ms: u64) -> Vec
         }
     }
 
-    jobs.iter()
+    let rows = jobs
+        .iter()
         .zip(results)
-        .map(|(job, maybe_row)| {
-            maybe_row.unwrap_or_else(|| {
-                FleetHostRow::from_observation(FleetRowInput {
-                    origin_key: job.origin_key.clone(),
-                    label: job.label.clone(),
-                    connection: FleetConnection {
-                        kind: FleetConnectionKind::TimedOut,
-                        transport: Endpoint::primary_transport(&job.endpoints).map(str::to_owned),
-                        rtt_ms: None,
-                        detail: Some(format!("Timed out after {timeout_ms}ms")),
-                    },
-                    snapshot: None,
-                    sample_age_ms: None,
-                    stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
-                    history_frames: None,
-                    openable: true,
-                })
-            })
-        })
-        .collect()
+        .map(|(job, maybe_row)| maybe_row.unwrap_or_else(|| timed_out_row(job, timeout_ms)))
+        .collect();
+    (rows, shared.peak.load(Ordering::Acquire))
 }
 
-fn execute_probe_job(
-    job: &ProbeJob,
-    deadline: Instant,
-    cancel: &AtomicBool,
+fn spawn_pool_workers(
+    worker_count: usize,
+    fleet_deadline: Instant,
     timeout_ms: u64,
-) -> FleetHostRow {
+    tx: &mpsc::Sender<(usize, FleetHostRow)>,
+    shared: &Arc<PoolShared>,
+) -> Vec<thread::JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(worker_count);
+    for worker_idx in 0..worker_count {
+        let tx_w = tx.clone();
+        let shared_w = Arc::clone(shared);
+        if let Ok(handle) = thread::Builder::new()
+            .name(format!("baro-fleet-worker-{worker_idx}"))
+            .spawn(move || {
+                let ctx = PoolContext {
+                    deadline: fleet_deadline,
+                    cancel: &shared_w.cancel,
+                    children: &shared_w.children,
+                    timeout_ms,
+                };
+                loop {
+                    if shared_w.cancel.load(Ordering::Acquire) || Instant::now() >= fleet_deadline {
+                        break;
+                    }
+                    let next = shared_w.queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((idx, job)) = next else {
+                        break;
+                    };
+                    let cur = shared_w.active.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = shared_w.peak.fetch_max(cur, Ordering::AcqRel);
+                    let row = execute_probe_job(&job, &ctx);
+                    shared_w.active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = tx_w.send((idx, row));
+                }
+            })
+        {
+            handles.push(handle);
+        }
+    }
+    handles
+}
+
+fn timed_out_row(job: &ProbeJob, timeout_ms: u64) -> FleetHostRow {
+    let fp = matches!(job.kind, ProbeJobKind::Remote)
+        .then(|| endpoint_fingerprint_for(&job.endpoints))
+        .flatten();
+    FleetHostRow::from_observation(FleetRowInput {
+        origin_key: job.origin_key.clone(),
+        label: job.label.clone(),
+        endpoint_fingerprint: fp,
+        connection: FleetConnection {
+            kind: FleetConnectionKind::TimedOut,
+            transport: Endpoint::primary_transport(&job.endpoints).map(str::to_owned),
+            rtt_ms: None,
+            detail: Some(format!("Timed out after {timeout_ms}ms")),
+        },
+        snapshot: None,
+        sample_age_ms: None,
+        stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+        history_frames: None,
+        openable: true,
+    })
+}
+
+fn execute_probe_job(job: &ProbeJob, ctx: &PoolContext<'_>) -> FleetHostRow {
     match job.kind {
         ProbeJobKind::Local {
             allow_direct_fallback,
-        } => execute_local_job(job, deadline, cancel, allow_direct_fallback, timeout_ms),
-        ProbeJobKind::Remote => execute_remote_job(job, deadline, cancel, timeout_ms),
+        } => execute_local_job(job, ctx, allow_direct_fallback),
+        ProbeJobKind::Remote => execute_remote_job(job, ctx),
     }
 }
 
 fn execute_local_job(
     job: &ProbeJob,
-    deadline: Instant,
-    cancel: &AtomicBool,
+    ctx: &PoolContext<'_>,
     allow_direct_fallback: bool,
-    timeout_ms: u64,
 ) -> FleetHostRow {
     if !job.endpoints.is_empty() {
-        match probe_endpoints_latest(&job.endpoints, deadline, cancel) {
+        match probe_endpoints_latest(&job.endpoints, ctx) {
             Ok(outcome) => {
-                let sample_age_ms = Some(compute_sample_age_ms(
+                let sample_age_ms = Some(compute_probe_age_ms(
                     &outcome.snapshot,
                     outcome.server_ts_ms,
                 ));
                 return FleetHostRow::from_observation(FleetRowInput {
                     origin_key: job.origin_key.clone(),
                     label: job.label.clone(),
+                    endpoint_fingerprint: None,
                     connection: FleetConnection {
                         kind: FleetConnectionKind::Local,
                         transport: Some(outcome.transport),
@@ -352,7 +531,7 @@ fn execute_local_job(
                 });
             }
             Err(err) if !allow_direct_fallback => {
-                return error_row(job, err, timeout_ms);
+                return error_row(job, err, ctx.timeout_ms);
             }
             Err(_) => {}
         }
@@ -362,6 +541,7 @@ fn execute_local_job(
         return FleetHostRow::from_observation(FleetRowInput {
             origin_key: job.origin_key.clone(),
             label: job.label.clone(),
+            endpoint_fingerprint: None,
             connection: FleetConnection {
                 kind: FleetConnectionKind::Offline,
                 transport: Endpoint::primary_transport(&job.endpoints).map(str::to_owned),
@@ -376,17 +556,18 @@ fn execute_local_job(
         });
     }
 
-    match collect_direct_local_snapshot(deadline, cancel) {
+    match collect_direct_local_snapshot(ctx.deadline, ctx.cancel) {
         Ok(snapshot) => {
             let now = epoch_ms_now();
             let sample_age_ms = if is_simulated_snapshot(&snapshot) {
                 Some(0)
             } else {
-                Some(now.saturating_sub(snapshot.timestamp_ms))
+                Some(compute_sample_age_ms(&snapshot, now, None))
             };
             FleetHostRow::from_observation(FleetRowInput {
                 origin_key: job.origin_key.clone(),
                 label: job.label.clone(),
+                endpoint_fingerprint: None,
                 connection: FleetConnection {
                     kind: FleetConnectionKind::LocalFallback,
                     transport: Some(String::from("local")),
@@ -403,6 +584,7 @@ fn execute_local_job(
         Err(detail) => FleetHostRow::from_observation(FleetRowInput {
             origin_key: job.origin_key.clone(),
             label: job.label.clone(),
+            endpoint_fingerprint: None,
             connection: FleetConnection {
                 kind: FleetConnectionKind::Unavailable,
                 transport: Some(String::from("local")),
@@ -418,21 +600,17 @@ fn execute_local_job(
     }
 }
 
-fn execute_remote_job(
-    job: &ProbeJob,
-    deadline: Instant,
-    cancel: &AtomicBool,
-    timeout_ms: u64,
-) -> FleetHostRow {
-    match probe_endpoints_latest(&job.endpoints, deadline, cancel) {
+fn execute_remote_job(job: &ProbeJob, ctx: &PoolContext<'_>) -> FleetHostRow {
+    match probe_endpoints_latest(&job.endpoints, ctx) {
         Ok(outcome) => {
-            let sample_age_ms = Some(compute_sample_age_ms(
+            let sample_age_ms = Some(compute_probe_age_ms(
                 &outcome.snapshot,
                 outcome.server_ts_ms,
             ));
             FleetHostRow::from_observation(FleetRowInput {
                 origin_key: job.origin_key.clone(),
                 label: job.label.clone(),
+                endpoint_fingerprint: endpoint_fingerprint_for(&job.endpoints),
                 connection: FleetConnection {
                     kind: FleetConnectionKind::Connected,
                     transport: Some(outcome.transport),
@@ -446,7 +624,7 @@ fn execute_remote_job(
                 openable: true,
             })
         }
-        Err(err) => error_row(job, err, timeout_ms),
+        Err(err) => error_row(job, err, ctx.timeout_ms),
     }
 }
 
@@ -459,9 +637,13 @@ fn error_row(job: &ProbeJob, err: ProbeFailure, timeout_ms: u64) -> FleetHostRow
         ),
         ProbeFailureKind::Unavailable => (FleetConnectionKind::Unavailable, err.detail),
     };
+    let fp = matches!(job.kind, ProbeJobKind::Remote)
+        .then(|| endpoint_fingerprint_for(&job.endpoints))
+        .flatten();
     FleetHostRow::from_observation(FleetRowInput {
         origin_key: job.origin_key.clone(),
         label: job.label.clone(),
+        endpoint_fingerprint: fp,
         connection: FleetConnection {
             kind,
             transport: err
@@ -482,23 +664,39 @@ fn collect_direct_local_snapshot(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<SystemSnapshot, String> {
-    if cancel.load(Ordering::Relaxed) || deadline <= Instant::now() {
+    if cancel.load(Ordering::Acquire) || deadline <= Instant::now() {
         return Err(String::from("Timed out before local sampling"));
     }
+    if deadline.saturating_duration_since(Instant::now()) < MIN_LOCAL_FALLBACK_BUDGET {
+        return Err(String::from(
+            "Timeout budget too short for primed local telemetry sample",
+        ));
+    }
     let mut collector = NativeCollector::new();
-    let first = collector
+    // Priming read initializes delta counters; never publish its placeholder 0% counters.
+    let _prime = collector
         .collect()
         .map_err(|_| String::from("Local system telemetry unavailable"))?;
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem >= Duration::from_millis(120) && !cancel.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(80));
-        if !cancel.load(Ordering::Relaxed)
-            && let Ok(second) = collector.collect()
-        {
-            return Ok(second);
+
+    let wake_at = Instant::now() + LOCAL_FALLBACK_PRIME_INTERVAL;
+    while Instant::now() < wake_at {
+        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(String::from("Timed out before local sampling completed"));
+        }
+        let step = wake_at
+            .saturating_duration_since(Instant::now())
+            .min(deadline.saturating_duration_since(Instant::now()))
+            .min(Duration::from_millis(10));
+        if !step.is_zero() {
+            thread::sleep(step);
         }
     }
-    Ok(first)
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return Err(String::from("Timed out before local sampling completed"));
+    }
+    collector
+        .collect()
+        .map_err(|_| String::from("Local system telemetry unavailable"))
 }
 
 struct ProbeOutcome {
@@ -619,8 +817,7 @@ impl ProbeFailure {
 
 fn probe_endpoints_latest(
     endpoints: &[Endpoint],
-    deadline: Instant,
-    cancel: &AtomicBool,
+    ctx: &PoolContext<'_>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
     if endpoints.is_empty() {
         return Err(ProbeFailure {
@@ -636,14 +833,14 @@ fn probe_endpoints_latest(
     };
 
     for ep in endpoints {
-        if cancel.load(Ordering::Relaxed) || deadline <= Instant::now() {
+        if ctx.cancel.load(Ordering::Acquire) || ctx.deadline <= Instant::now() {
             return Err(ProbeFailure {
                 kind: ProbeFailureKind::TimedOut,
                 transport: Some(ep.transport_name().to_owned()),
                 detail: String::from("Timed out"),
             });
         }
-        match probe_single_endpoint(ep, deadline, cancel) {
+        match probe_single_endpoint(ep, ctx) {
             Ok(outcome) => return Ok(outcome),
             Err(err) => {
                 let terminal_auth =
@@ -658,11 +855,47 @@ fn probe_endpoints_latest(
     Err(last_err)
 }
 
+struct SshFleetStream {
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for SshFleetStream {
+    fn drop(&mut self) {
+        let _ = self.stdin.take();
+        kill_and_reap_slot(&self.child);
+    }
+}
+
+impl Read for SshFleetStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stdout.read(buf)
+    }
+}
+
+impl Write for SshFleetStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "ssh stdin closed"))?
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "ssh stdin closed"))?
+            .flush()
+    }
+}
+
 enum FleetStream {
     #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
     Pair(crate::pairing::PairTransportStream),
+    Ssh(SshFleetStream),
 }
 
 impl FleetStream {
@@ -681,7 +914,12 @@ impl FleetStream {
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
             }
+            Self::Ssh(_) => {}
         }
+    }
+
+    const fn uses_sliced_timeout(&self) -> bool {
+        !matches!(self, Self::Ssh(_))
     }
 }
 
@@ -692,6 +930,7 @@ impl Read for FleetStream {
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
             Self::Pair(s) => s.read(buf),
+            Self::Ssh(s) => s.read(buf),
         }
     }
 }
@@ -703,6 +942,7 @@ impl Write for FleetStream {
             Self::Unix(s) => s.write(buf),
             Self::Tcp(s) => s.write(buf),
             Self::Pair(s) => s.write(buf),
+            Self::Ssh(s) => s.write(buf),
         }
     }
 
@@ -712,6 +952,7 @@ impl Write for FleetStream {
             Self::Unix(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
             Self::Pair(s) => s.flush(),
+            Self::Ssh(s) => s.flush(),
         }
     }
 }
@@ -724,69 +965,64 @@ struct DeadlineReader<'a> {
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(ErrorKind::TimedOut, "probe cancelled"));
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "probe cancelled"));
+            }
+            let rem = self.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(ErrorKind::TimedOut, "probe timed out"));
+            }
+            let slice = if self.stream.uses_sliced_timeout() {
+                rem.min(MAX_READ_SLICE)
+            } else {
+                rem
+            };
+            self.stream.set_timeouts(slice);
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        && self.stream.uses_sliced_timeout() =>
+                {
+                    if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+                        return Err(io::Error::new(ErrorKind::TimedOut, "probe timed out"));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(io::Error::new(ErrorKind::TimedOut, "probe timed out"));
-        }
-        self.stream.set_timeouts(rem);
-        self.stream.read(buf)
     }
 }
 
 fn probe_single_endpoint(
     endpoint: &Endpoint,
-    deadline: Instant,
-    cancel: &AtomicBool,
+    ctx: &PoolContext<'_>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
     let transport = endpoint.transport_name();
-    if matches!(endpoint, Endpoint::Ssh { .. }) {
-        let t0 = Instant::now();
-        return fetch_latest_snapshot(std::slice::from_ref(endpoint))
-            .map(|snapshot| ProbeOutcome {
-                snapshot,
-                transport: transport.to_owned(),
-                rtt_ms: Some(u32::try_from(t0.elapsed().as_millis()).unwrap_or(u32::MAX)),
-                server_ts_ms: epoch_ms_now(),
-                tick_ms: None,
-                history_len: None,
-            })
-            .map_err(|_| ProbeFailure {
-                kind: ProbeFailureKind::Offline,
-                transport: Some(transport.to_owned()),
-                detail: String::from("SSH peer unreachable"),
-            });
-    }
+    let mut stream =
+        connect_stream(endpoint, ctx).map_err(|err| ProbeFailure::from_io(transport, &err))?;
 
-    let mut stream = connect_stream(endpoint, deadline, cancel)
-        .map_err(|err| ProbeFailure::from_io(transport, &err))?;
-
-    match query_latest_on_stream(&mut stream, transport, deadline, cancel) {
+    match query_latest_on_stream(&mut stream, transport, ctx.deadline, ctx.cancel) {
         Ok(outcome) => Ok(outcome),
         Err(StreamQueryError::LegacyFallback) => {
             drop(stream);
-            let mut fb_stream = connect_stream(endpoint, deadline, cancel)
+            let mut fb_stream = connect_stream(endpoint, ctx)
                 .map_err(|err| ProbeFailure::from_io(transport, &err))?;
-            query_legacy_backfill_on_stream(&mut fb_stream, transport, deadline, cancel)
+            query_legacy_backfill_on_stream(&mut fb_stream, transport, ctx.deadline, ctx.cancel)
         }
         Err(StreamQueryError::Failed(failure)) => Err(failure),
     }
 }
 
-fn connect_stream(
-    endpoint: &Endpoint,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> io::Result<FleetStream> {
-    let rem = remaining_or_timeout(deadline, cancel)?;
+fn connect_stream(endpoint: &Endpoint, ctx: &PoolContext<'_>) -> io::Result<FleetStream> {
+    let rem = remaining_or_timeout(ctx.deadline, ctx.cancel)?;
     match endpoint {
         Endpoint::Unix(path) => {
             #[cfg(unix)]
             {
                 let sock = UnixStream::connect(path)?;
-                let _ = sock.set_read_timeout(Some(rem));
+                let _ = sock.set_read_timeout(Some(rem.min(MAX_READ_SLICE)));
                 let _ = sock.set_write_timeout(Some(rem));
                 Ok(FleetStream::Unix(sock))
             }
@@ -803,11 +1039,11 @@ fn connect_stream(
             let addrs = resolve_tcp_addrs(host, *port)?;
             let mut last_err = io::Error::new(ErrorKind::HostUnreachable, "no addresses resolved");
             for addr in addrs {
-                let addr_rem = remaining_or_timeout(deadline, cancel)?;
+                let addr_rem = remaining_or_timeout(ctx.deadline, ctx.cancel)?;
                 match TcpStream::connect_timeout(&addr, addr_rem) {
                     Ok(sock) => {
                         let _ = sock.set_nodelay(true);
-                        let _ = sock.set_read_timeout(Some(addr_rem));
+                        let _ = sock.set_read_timeout(Some(addr_rem.min(MAX_READ_SLICE)));
                         let _ = sock.set_write_timeout(Some(addr_rem));
                         return Ok(FleetStream::Tcp(sock));
                     }
@@ -826,18 +1062,74 @@ fn connect_stream(
                 endpoint_id,
                 relay_url.as_deref(),
                 direct_addrs,
-                Some(cancel),
-                Some(deadline),
+                Some(ctx.cancel),
+                Some(ctx.deadline),
             )?;
-            let _ = stream.set_read_timeout(Some(rem));
+            let _ = stream.set_read_timeout(Some(rem.min(MAX_READ_SLICE)));
             let _ = stream.set_write_timeout(Some(rem));
             Ok(FleetStream::Pair(stream))
         }
-        Endpoint::Ssh { .. } => Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "ssh uses dedicated path",
-        )),
+        Endpoint::Ssh {
+            target,
+            port,
+            remote_bin,
+        } => {
+            let bin = remote_bin.as_deref().unwrap_or("barod");
+            connect_ssh_stream(target, *port, bin, rem, ctx)
+        }
     }
+}
+
+// REASON(2026-12-29): fleet prober spawns a deadline-bounded `ssh --stdio` transport and kills/reaps it on timeout or cancel.
+#[allow(clippy::disallowed_types)]
+fn connect_ssh_stream(
+    target: &str,
+    port: Option<u16>,
+    remote_bin: &str,
+    rem: Duration,
+    ctx: &PoolContext<'_>,
+) -> io::Result<FleetStream> {
+    let connect_secs = rem.as_secs().clamp(1, 30);
+    let mut cmd = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg(format!("ConnectTimeout={connect_secs}"))
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
+        .arg("-T");
+    if let Some(p) = port {
+        cmd.arg("-p").arg(p.to_string());
+    }
+    cmd.arg("--").arg(target).arg(remote_bin).arg("--stdio");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("ssh stdin unavailable"));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("ssh stdout unavailable"));
+    };
+    let slot = ctx.children.register(child)?;
+    if ctx.cancel.load(Ordering::Acquire) || Instant::now() >= ctx.deadline {
+        kill_and_reap_slot(&slot);
+        return Err(io::Error::new(ErrorKind::TimedOut, "probe timed out"));
+    }
+    Ok(FleetStream::Ssh(SshFleetStream {
+        stdin: Some(stdin),
+        stdout,
+        child: slot,
+    }))
 }
 
 fn resolve_tcp_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -1039,6 +1331,7 @@ fn read_last_backfill_snapshot(
 ) -> Result<SystemSnapshot, ProbeFailure> {
     let mut decoder = DeltaDecoder::new();
     let mut latest: Option<SystemSnapshot> = None;
+    let mut saw_done = false;
     loop {
         match read_msg(stream, deadline, cancel)
             .map_err(|err| ProbeFailure::from_protocol(transport, &err))?
@@ -1051,6 +1344,7 @@ fn read_last_backfill_snapshot(
                     latest = Some(snap);
                 }
                 if done {
+                    saw_done = true;
                     break;
                 }
             }
@@ -1068,6 +1362,13 @@ fn read_last_backfill_snapshot(
             None => break,
         }
     }
+    if !saw_done {
+        return Err(ProbeFailure {
+            kind: ProbeFailureKind::Offline,
+            transport: Some(transport.to_owned()),
+            detail: String::from("Incomplete telemetry backfill"),
+        });
+    }
     latest.ok_or_else(|| ProbeFailure {
         kind: ProbeFailureKind::Unavailable,
         transport: Some(transport.to_owned()),
@@ -1080,7 +1381,7 @@ fn read_msg(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Option<ServerMessage>, ProtocolError> {
-    if cancel.load(Ordering::Relaxed) || deadline <= Instant::now() {
+    if cancel.load(Ordering::Acquire) || deadline <= Instant::now() {
         return Err(ProtocolError::TimedOut);
     }
     let mut reader = DeadlineReader {
@@ -1111,7 +1412,7 @@ fn classify_server_msg_error(transport: &str, message: &str) -> ProbeFailure {
 }
 
 fn remaining_or_timeout(deadline: Instant, cancel: &AtomicBool) -> io::Result<Duration> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(ErrorKind::TimedOut, "probe cancelled"));
     }
     let rem = deadline.saturating_duration_since(Instant::now());
@@ -1122,11 +1423,11 @@ fn remaining_or_timeout(deadline: Instant, cancel: &AtomicBool) -> io::Result<Du
     }
 }
 
-fn compute_sample_age_ms(snapshot: &SystemSnapshot, server_ts_ms: u64) -> u64 {
+fn compute_probe_age_ms(snapshot: &SystemSnapshot, server_ts_ms: u64) -> u64 {
     if is_simulated_snapshot(snapshot) {
         0
     } else {
-        server_ts_ms.saturating_sub(snapshot.timestamp_ms)
+        compute_sample_age_ms(snapshot, server_ts_ms, None)
     }
 }
 
@@ -1336,6 +1637,260 @@ mod tests {
         );
         assert_eq!(inactive_dials.load(Ordering::Relaxed), 0);
         assert_mixed_fleet_states(&fleet);
+        Ok(())
+    }
+
+    #[test]
+    fn more_than_sixteen_peers_share_single_deadline_and_bound_concurrency() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let (healthy_a, port_a) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
+        let (healthy_b, port_b) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::AgentsMemory, 11, 80, now_ms)?)?;
+
+        let mut registry = HostRegistry::default();
+        add_tcp_host(&mut registry, "healthy-a", port_a)?;
+        add_tcp_host(&mut registry, "healthy-b", port_b)?;
+
+        let mut silent_listeners = Vec::new();
+        for idx in 0..20_usize {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            add_tcp_host(&mut registry, &format!("silent-{idx:02}"), port)?;
+            let _ = listener.set_nonblocking(true);
+            silent_listeners.push(listener);
+        }
+        let stop_accept = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_accept);
+        let accept_t = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                for l in &silent_listeners {
+                    if let Ok((s, _)) = l.accept() {
+                        held.push(s);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let t0 = Instant::now();
+        let (fleet, peak_concurrency) = probe_fleet_inner(
+            &registry,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(250),
+                local: LocalProbeMode::Disabled,
+                include_inactive: true,
+                sort: FleetSort::Attention,
+                filter: String::new(),
+            },
+        );
+        let elapsed = t0.elapsed();
+
+        stop_accept.store(true, Ordering::Relaxed);
+        let _ = accept_t.join();
+        healthy_a.shutdown();
+        healthy_b.shutdown();
+
+        assert!(
+            peak_concurrency <= MAX_CONCURRENT_PROBES,
+            "concurrency exceeded {MAX_CONCURRENT_PROBES}: {peak_concurrency}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "22 peers exceeded single overall deadline: {elapsed:?}"
+        );
+        assert_eq!(fleet.hosts.len(), 22);
+        assert_eq!(
+            fleet
+                .hosts
+                .iter()
+                .find(|r| r.label.as_str() == "healthy-a")
+                .map(|r| r.state),
+            Some(FleetState::Healthy)
+        );
+        assert_eq!(
+            fleet
+                .hosts
+                .iter()
+                .find(|r| r.label.as_str() == "healthy-b")
+                .map(|r| r.state),
+            Some(FleetState::Pressured)
+        );
+        assert_eq!(fleet.summary.unavailable_hosts, 20);
+        Ok(())
+    }
+
+    #[test]
+    fn short_timeout_local_fallback_returns_unavailable_never_unprimed_idle() -> TestResult {
+        let unused_port = {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?.port()
+        };
+        let registry = HostRegistry::default();
+        for ms in [80_u64, 119_u64] {
+            let fleet = probe_fleet(
+                &registry,
+                &FleetProbeOptions {
+                    timeout: Duration::from_millis(ms),
+                    local: LocalProbeMode::DaemonOrLocal {
+                        daemon_endpoints: vec![Endpoint::Tcp {
+                            host: String::from("127.0.0.1"),
+                            port: unused_port,
+                        }],
+                        allow_direct_fallback: true,
+                    },
+                    include_inactive: true,
+                    sort: FleetSort::Attention,
+                    filter: String::new(),
+                },
+            );
+            let local_row = fleet.hosts.first().ok_or("missing local row")?;
+            assert_eq!(local_row.state, FleetState::Unavailable);
+            assert_eq!(local_row.cpu_pct, None);
+            assert_eq!(local_row.sample_timestamp_ms, None);
+            assert_eq!(fleet.recommended_exit_code(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_backfill_without_done_flag_is_rejected_not_healthy() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let snap = stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server_t = thread::spawn(move || -> io::Result<()> {
+            let (mut sock, _) = listener.accept()?;
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _ping = read_frame_until::<_, ClientRequest>(&mut sock, deadline, None);
+            let _req = read_frame_until::<_, ClientRequest>(&mut sock, deadline, None);
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Pong {
+                    nonce: FLEET_PROBE_NONCE,
+                    server_ts_ms: now_ms,
+                },
+            );
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: snap.host.id.clone(),
+                    history_len: 2,
+                    history_capacity: 16,
+                    tick_ms: 1_000,
+                },
+            );
+            let _ = write_frame(
+                &mut sock,
+                &ServerMessage::Backfill {
+                    frames: vec![baro_core::protocol::StreamFrame::Full(Box::new(snap))],
+                    done: false,
+                },
+            );
+            // Close immediately without ever sending `done: true`.
+            drop(sock);
+            Ok(())
+        });
+
+        let mut registry = HostRegistry::default();
+        add_tcp_host(&mut registry, "truncated-peer", port)?;
+        let fleet = probe_fleet(
+            &registry,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(800),
+                local: LocalProbeMode::Disabled,
+                include_inactive: true,
+                sort: FleetSort::Attention,
+                filter: String::new(),
+            },
+        );
+        let _ = server_t.join();
+        let row = fleet.hosts.first().ok_or("missing truncated-peer")?;
+        assert_eq!(row.state, FleetState::Offline);
+        assert_eq!(row.sample_timestamp_ms, None);
+        assert!(
+            row.connection
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("Incomplete telemetry backfill"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_host_named_local_is_disambiguated_in_cli_fleet() -> TestResult {
+        let now_ms = epoch_ms_now();
+        let (srv, port) =
+            spawn_fixed_tcp(stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?)?;
+        let mut registry = HostRegistry::default();
+        add_tcp_host(&mut registry, "local", port)?;
+        let local_snap = stamped_snapshot(SimScenario::MlDataloader, 7, 119, now_ms)?;
+
+        let fleet = probe_fleet(
+            &registry,
+            &FleetProbeOptions {
+                timeout: Duration::from_millis(800),
+                local: LocalProbeMode::StaticSnapshot {
+                    label: HostId::new("local")?,
+                    snapshot: Box::new(local_snap),
+                    connection: FleetConnection {
+                        kind: FleetConnectionKind::Local,
+                        transport: Some(String::from("local")),
+                        rtt_ms: None,
+                        detail: None,
+                    },
+                },
+                include_inactive: true,
+                sort: FleetSort::Name,
+                filter: String::new(),
+            },
+        );
+        srv.shutdown();
+
+        let labels: Vec<&str> = fleet.hosts.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["local", "local-2"]);
+        let origins: Vec<&str> = fleet.hosts.iter().map(|r| r.origin_key.as_str()).collect();
+        assert_eq!(origins, vec!["local", "registry:local"]);
+        let text = fleet.format_text();
+        assert!(text.contains("local-2"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_children_kill_and_reap_cancels_blocked_ssh_child_promptly() -> TestResult {
+        // REASON(2026-12-29): test spawns a short-lived `sleep` child to verify ActiveChildren kills and reaps hung SSH transports cleanly.
+        #[allow(clippy::disallowed_types)]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or("missing stdin")?;
+        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let children = Arc::new(ActiveChildren::default());
+        let slot = children.register(child)?;
+        let mut stream = SshFleetStream {
+            stdin: Some(stdin),
+            stdout,
+            child: slot,
+        };
+        let killer_children = Arc::clone(&children);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            killer_children.kill_all();
+        });
+        let t0 = Instant::now();
+        let mut buf = [0_u8; 8];
+        let n = stream.read(&mut buf)?;
+        let elapsed = t0.elapsed();
+        drop(stream);
+        let _ = killer.join();
+        assert_eq!(n, 0);
+        assert!(elapsed < Duration::from_secs(2), "elapsed: {elapsed:?}");
         Ok(())
     }
 }

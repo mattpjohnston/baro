@@ -358,12 +358,29 @@ pub struct FleetPressureSummary {
 pub struct FleetRowInput<'a> {
     pub origin_key: String,
     pub label: HostId,
+    /// Privacy-safe SHA-256 fingerprint of configured remote endpoints (when remote), used to
+    /// distinguish registry renames from label-reuse replacements without exposing raw addresses.
+    pub endpoint_fingerprint: Option<String>,
     pub connection: FleetConnection,
     pub snapshot: Option<&'a SystemSnapshot>,
     pub sample_age_ms: Option<u64>,
     pub stale_after_ms: u64,
     pub history_frames: Option<usize>,
     pub openable: bool,
+}
+
+/// Computes a deterministic, privacy-safe endpoint fingerprint for remote peer identity tracking.
+#[must_use]
+pub fn endpoint_fingerprint_for(endpoints: &[Endpoint]) -> Option<String> {
+    if endpoints.is_empty() {
+        return None;
+    }
+    Some(
+        PeerOrigin::CliAdHoc {
+            endpoints: endpoints.to_vec(),
+        }
+        .preference_key(),
+    )
 }
 
 /// Single host row inside a [`FleetSnapshot`].
@@ -376,6 +393,9 @@ pub struct FleetHostRow {
     /// Reported host identifier from telemetry when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
+    /// Privacy-safe endpoint fingerprint for rename vs replacement disambiguation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_fingerprint: Option<String>,
     /// Fleet health and reachability verdict.
     pub state: FleetState,
     /// Underlying telemetry health state when a snapshot is present.
@@ -417,13 +437,20 @@ impl FleetHostRow {
         let FleetRowInput {
             origin_key,
             label,
-            connection,
+            endpoint_fingerprint,
+            mut connection,
             snapshot,
             sample_age_ms,
             stale_after_ms,
             history_frames,
             openable,
         } = input;
+
+        connection.detail = connection
+            .detail
+            .as_deref()
+            .map(sanitize_status_detail)
+            .filter(|s| !s.is_empty());
 
         let evaluated = snapshot.map(evaluate_snapshot_for_fleet);
         let (state, pressure) = resolve_state_and_pressure(
@@ -437,6 +464,7 @@ impl FleetHostRow {
             origin_key,
             label,
             host_id: snapshot.map(|s| s.host.id.clone()),
+            endpoint_fingerprint,
             state,
             health: evaluated.as_ref().map(|ev| ev.health),
             pressure,
@@ -459,9 +487,21 @@ impl FleetHostRow {
         label: HostId,
         primary_transport: Option<&'static str>,
     ) -> Self {
+        Self::inactive_with_fingerprint(origin, label, primary_transport, None)
+    }
+
+    /// Builds a visible, never-dialed row for a saved inactive host carrying an endpoint fingerprint.
+    #[must_use]
+    pub fn inactive_with_fingerprint(
+        origin: &PeerOrigin,
+        label: HostId,
+        primary_transport: Option<&'static str>,
+        endpoint_fingerprint: Option<String>,
+    ) -> Self {
         Self::from_observation(FleetRowInput {
             origin_key: origin.preference_key(),
             label,
+            endpoint_fingerprint,
             connection: FleetConnection {
                 kind: FleetConnectionKind::Inactive,
                 transport: primary_transport.map(str::to_owned),
@@ -672,9 +712,11 @@ impl FleetSummary {
         if self.attention_hosts > 0 {
             parts.push(format!("{} attention", self.attention_hosts));
         }
-        let ok = self.healthy_hosts + self.idle_hosts;
-        if ok > 0 {
-            parts.push(format!("{ok} healthy"));
+        if self.healthy_hosts > 0 {
+            parts.push(format!("{} healthy", self.healthy_hosts));
+        }
+        if self.idle_hosts > 0 {
+            parts.push(format!("{} idle", self.idle_hosts));
         }
         if self.offline_hosts > 0 {
             parts.push(format!("{} offline", self.offline_hosts));
@@ -830,6 +872,7 @@ impl FleetSnapshot {
             rows.push(FleetHostRow::from_observation(FleetRowInput {
                 origin_key: origin.preference_key(),
                 label,
+                endpoint_fingerprint: None,
                 connection,
                 snapshot: Some(&snap),
                 sample_age_ms: Some(max_ts.saturating_sub(snap.timestamp_ms)),
@@ -885,13 +928,16 @@ impl FleetSnapshot {
 
         let _ = writeln!(
             out,
-            "{:<host_w$}  {:<state_w$}  {:>4}  {:>4}  {:<press_w$}  {:<conn_w$}  {:>6}",
+            "{:<host_w$}  {:<state_w$}  {:>4}  {:>4}  {:<press_w$}  {:<conn_w$}  {:>6}  Sample",
             "Host", "State", "CPU", "Mem", "Pressure", "Connection", "Age"
         );
         for row in &self.hosts {
+            let sample_ts = row
+                .sample_timestamp_ms
+                .map_or_else(|| String::from("--"), format_utc_timestamp);
             let _ = writeln!(
                 out,
-                "{:<host_w$}  {:<state_w$}  {:>4}  {:>4}  {:<press_w$}  {:<conn_w$}  {:>6}",
+                "{:<host_w$}  {:<state_w$}  {:>4}  {:>4}  {:<press_w$}  {:<conn_w$}  {:>6}  {}",
                 truncate_chars(row.label.as_str(), host_w),
                 row.state.label(),
                 format_pct(row.cpu_pct),
@@ -899,6 +945,7 @@ impl FleetSnapshot {
                 truncate_chars(&row.pressure.compact, press_w),
                 truncate_chars(&row.connection.display_label(), conn_w),
                 format_age_ms(row.sample_age_ms),
+                sample_ts,
             );
         }
         if self.summary.partial {
@@ -925,16 +972,102 @@ impl FleetSnapshot {
     }
 }
 
+/// Tracks verified clock offset (`client_now_ms - peer_snapshot_ts_ms`) from live advancing
+/// ticks without masking frozen or stale daemon buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClockSkewTracker {
+    last_sample_ts: Option<u64>,
+    last_recv: Option<u64>,
+    offset: Option<i64>,
+}
+
+impl ClockSkewTracker {
+    /// Seeds the baseline timestamp from a freshly received backfill without calibrating offset yet.
+    pub fn seed_backfill(&mut self, latest_sample_ts_ms: u64, received_at_ms: u64) {
+        if self.last_sample_ts.is_none() {
+            self.last_sample_ts = Some(latest_sample_ts_ms);
+            self.last_recv = Some(received_at_ms);
+        }
+    }
+
+    /// Records a live `PeerUpdate::Tick` received at client wall-clock `received_at_ms`.
+    ///
+    /// Only calibrates a clock offset when consecutive sample timestamps advance in step with
+    /// client wall time, proving the remote collector is actively ticking rather than replaying a
+    /// frozen stale timestamp.
+    pub fn observe_live_tick(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
+        if let (Some(prev_ts), Some(prev_recv)) = (self.last_sample_ts, self.last_recv)
+            && sample_ts_ms > prev_ts
+        {
+            let delta_sample = sample_ts_ms.saturating_sub(prev_ts);
+            let delta_wall = received_at_ms.saturating_sub(prev_recv);
+            if delta_sample <= 120_000
+                && delta_wall <= 120_000
+                && delta_wall.abs_diff(delta_sample) <= 5_000
+            {
+                self.offset = Some(
+                    received_at_ms
+                        .cast_signed()
+                        .saturating_sub(sample_ts_ms.cast_signed()),
+                );
+            }
+        }
+        if self.last_sample_ts != Some(sample_ts_ms) {
+            self.last_sample_ts = Some(sample_ts_ms);
+            self.last_recv = Some(received_at_ms);
+        }
+    }
+
+    /// Explicitly sets an observed clock offset (`client_ms - peer_ms`).
+    pub const fn set_offset_ms(&mut self, offset_ms: Option<i64>) {
+        self.offset = offset_ms;
+    }
+
+    /// Returns the verified clock offset (`client_ms - peer_ms`), if established.
+    #[must_use]
+    pub const fn offset_ms(self) -> Option<i64> {
+        self.offset
+    }
+}
+
+/// Canonical sample-age computation shared across CLI, TUI, and GUI.
+///
+/// When `clock_offset_ms` (`client_now_ms - remote_now_ms`) is known — from daemon `Pong` server
+/// time in CLI probes or advancing live ticks in interactive clients — computes age in the peer's
+/// own clock domain so legitimate host clock skew never causes false `Stale` verdicts across
+/// interfaces while genuinely frozen collectors still age into `Stale`.
+#[must_use]
+pub fn compute_sample_age_ms(
+    snapshot: &SystemSnapshot,
+    reference_now_ms: u64,
+    clock_offset_ms: Option<i64>,
+) -> u64 {
+    if is_simulated_snapshot(snapshot) {
+        return reference_now_ms.saturating_sub(snapshot.timestamp_ms);
+    }
+    let effective_peer_now_ms = match clock_offset_ms {
+        Some(offset) => reference_now_ms
+            .cast_signed()
+            .saturating_sub(offset)
+            .max(0)
+            .cast_unsigned(),
+        None => reference_now_ms,
+    };
+    effective_peer_now_ms.saturating_sub(snapshot.timestamp_ms)
+}
+
 /// Borrowed per-peer live state passed from TUI/GUI into [`build_live_fleet_snapshot`].
 #[derive(Debug)]
 pub struct LivePeerFleetInput<'a> {
     pub origin: &'a PeerOrigin,
     pub label: &'a HostId,
+    pub endpoints: &'a [Endpoint],
     pub status: &'a PeerStatus,
     pub primary_transport: Option<&'static str>,
     pub latest_snapshot: Option<&'a SystemSnapshot>,
     pub history_frames: usize,
     pub reported_tick_ms: Option<u64>,
+    pub clock_offset_ms: Option<i64>,
 }
 
 /// Builds a [`FleetSnapshot`] from live client peer slots plus any inactive saved registry entries.
@@ -965,17 +1098,17 @@ pub fn build_live_fleet_snapshot(
             peer.latest_snapshot.is_some(),
         );
         let sample_age_ms = peer.latest_snapshot.map(|snap| {
-            if is_simulated_snapshot(snap) {
-                sim_ref_ms
-                    .unwrap_or(snap.timestamp_ms)
-                    .saturating_sub(snap.timestamp_ms)
+            let ref_ms = if is_simulated_snapshot(snap) {
+                sim_ref_ms.unwrap_or(snap.timestamp_ms)
             } else {
-                now_ms.saturating_sub(snap.timestamp_ms)
-            }
+                now_ms
+            };
+            compute_sample_age_ms(snap, ref_ms, peer.clock_offset_ms)
         });
         rows.push(FleetHostRow::from_observation(FleetRowInput {
             origin_key,
             label: peer.label.clone(),
+            endpoint_fingerprint: endpoint_fingerprint_for(peer.endpoints),
             connection,
             snapshot: peer.latest_snapshot,
             sample_age_ms,
@@ -996,10 +1129,11 @@ pub fn build_live_fleet_snapshot(
             if seen_origins.contains(&origin.preference_key()) {
                 continue;
             }
-            rows.push(FleetHostRow::inactive(
+            rows.push(FleetHostRow::inactive_with_fingerprint(
                 &origin,
                 entry.label.clone(),
                 Endpoint::primary_transport(&entry.endpoints),
+                endpoint_fingerprint_for(&entry.endpoints),
             ));
         }
     }
@@ -1017,8 +1151,10 @@ pub fn build_live_fleet_snapshot(
 pub enum FleetOpenOutcome {
     /// Switch to the live peer matching `origin_key`.
     Open { origin_key: String, label: HostId },
-    /// Previously selected host vanished; refuse silent retargeting.
+    /// Previously selected host vanished or was replaced by a different machine; refuse silent retargeting.
     RemovedHost(String),
+    /// Previously selected host dropped out of the active filter during a live update; refuse silent retargeting.
+    FilteredOutHost(String),
     /// Selected host is an inactive restored registry entry and cannot be opened yet.
     InactiveHost(String),
     /// No host is visible under the current filter.
@@ -1035,9 +1171,15 @@ pub struct FleetViewState {
     /// Stable [`PeerOrigin::preference_key`] of the selected host.
     pub selected_origin: Option<String>,
     selected_label_hint: Option<String>,
+    selected_host_id: Option<HostId>,
+    selected_endpoint_fp: Option<String>,
     pre_filter_origin: Option<String>,
-    /// Set when the previously selected host was removed from the fleet, preventing silent retargeting.
+    pre_filter_host_id: Option<HostId>,
+    pre_filter_endpoint_fp: Option<String>,
+    /// Set when the previously selected host was removed or replaced, preventing silent retargeting.
     pub removed_selection_label: Option<String>,
+    /// Set when a live telemetry update caused the selected host to drop out of the active filter.
+    pub filtered_out_selection_label: Option<String>,
     pub scroll: usize,
     /// Whether the inline host diagnostics summary hook is open.
     pub diagnostics_open: bool,
@@ -1061,85 +1203,189 @@ impl FleetViewState {
         visible
     }
 
-    /// Reconciles stable selection identity (`origin_key`) across live updates, sorting, filtering,
-    /// host removal, and reconnect without ever silently retargeting an explicit selection.
+    /// Reconciles stable selection identity across live telemetry updates, sorting, registry
+    /// renames, label-reuse replacements, removals, and reconnects without ever silently
+    /// retargeting selection to another machine.
     pub fn reconcile(
         &mut self,
         all_rows: &[FleetHostRow],
         visible_rows: &[&FleetHostRow],
         viewport_rows: usize,
     ) {
+        self.reconcile_inner(all_rows, visible_rows, viewport_rows, false);
+    }
+
+    /// Reconciles selection immediately after an explicit user filter edit (typing, backspacing,
+    /// committing, cancelling, clearing, or pasting a filter query).
+    ///
+    /// Unlike background telemetry [`reconcile`](Self::reconcile), when a user explicitly edits
+    /// the filter so their previous selection is hidden, this focuses the first matching visible
+    /// row (remembering the pre-filter host so clearing the filter restores it).
+    pub fn reconcile_after_filter_edit(
+        &mut self,
+        all_rows: &[FleetHostRow],
+        visible_rows: &[&FleetHostRow],
+        viewport_rows: usize,
+    ) {
+        self.reconcile_inner(all_rows, visible_rows, viewport_rows, true);
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        all_rows: &[FleetHostRow],
+        visible_rows: &[&FleetHostRow],
+        viewport_rows: usize,
+        allow_filter_retarget: bool,
+    ) {
         if self.filter.is_empty()
             && let Some(saved_key) = self.pre_filter_origin.take()
-            && let Some(found) = all_rows.iter().find(|r| r.origin_key == saved_key)
         {
-            self.selected_origin = Some(found.origin_key.clone());
-            self.selected_label_hint = Some(found.label.as_str().to_owned());
-            self.removed_selection_label = None;
+            let saved_hid = self.pre_filter_host_id.take();
+            let saved_fp = self.pre_filter_endpoint_fp.take();
+            if let Some(found) = resolve_anchored_row(
+                all_rows,
+                &saved_key,
+                saved_hid.as_ref(),
+                saved_fp.as_deref(),
+            ) {
+                self.bind_to_row(found);
+                self.removed_selection_label = None;
+                self.filtered_out_selection_label = None;
+            }
         }
 
         if let Some(sel_key) = self.selected_origin.clone() {
-            if let Some(found_all) = all_rows.iter().find(|r| r.origin_key == sel_key) {
-                // Reconnected or still present: clear any removed-host guard and refresh label hint.
-                self.selected_label_hint = Some(found_all.label.as_str().to_owned());
-                if self.removed_selection_label.take().is_some()
-                    && self
-                        .notice
-                        .as_deref()
-                        .is_some_and(|n| n.contains("was removed"))
-                {
-                    self.notice = None;
-                }
-                // If an active user filter hides the previously selected (still-existing) host,
-                // remember it in `pre_filter_origin` and focus the first matching row so Enter/d
-                // work immediately without an extra arrow key press.
-                let visible_match = visible_rows.iter().any(|r| r.origin_key == sel_key);
-                if !visible_match
-                    && !self.filter.is_empty()
-                    && let Some(first_vis) = visible_rows.first()
-                {
-                    if self.pre_filter_origin.is_none() {
-                        self.pre_filter_origin = Some(sel_key);
-                    }
-                    self.selected_origin = Some(first_vis.origin_key.clone());
-                    self.selected_label_hint = Some(first_vis.label.as_str().to_owned());
-                }
-                if self.diagnostics_open
-                    && let Some(cur_key) = self.selected_origin.as_deref()
-                    && self
-                        .diagnostics_target
-                        .as_ref()
-                        .is_some_and(|d| d.origin_key == cur_key)
-                    && let Some(row) = all_rows.iter().find(|r| r.origin_key == cur_key)
-                {
-                    self.diagnostics_target = Some(row.diagnostics_target());
-                }
+            if let Some(found_all) = resolve_anchored_row(
+                all_rows,
+                &sel_key,
+                self.selected_host_id.as_ref(),
+                self.selected_endpoint_fp.as_deref(),
+            ) {
+                self.reconcile_present_row(found_all, visible_rows, allow_filter_retarget);
             } else {
-                // Host disappeared from the fleet: hold the removed sentinel so Enter/d never silently retarget.
-                if self.removed_selection_label.is_none() {
-                    let missing = self
-                        .selected_label_hint
-                        .clone()
-                        .unwrap_or_else(|| String::from("selected host"));
-                    self.notice = Some(format!(
-                        "Selected host '{missing}' was removed; select another host"
-                    ));
-                    self.removed_selection_label = Some(missing);
-                }
+                self.mark_selection_removed();
             }
         } else if let Some(first) = visible_rows.first() {
-            self.selected_origin = Some(first.origin_key.clone());
-            self.selected_label_hint = Some(first.label.as_str().to_owned());
+            self.bind_to_row(first);
             self.removed_selection_label = None;
+            self.filtered_out_selection_label = None;
         }
 
+        self.reconcile_diagnostics(visible_rows);
         self.clamp_scroll(visible_rows, viewport_rows);
+    }
+
+    fn bind_to_row(&mut self, row: &FleetHostRow) {
+        self.selected_origin = Some(row.origin_key.clone());
+        self.selected_label_hint = Some(row.label.as_str().to_owned());
+        if let Some(hid) = &row.host_id {
+            self.selected_host_id = Some(hid.clone());
+        }
+        if let Some(fp) = &row.endpoint_fingerprint {
+            self.selected_endpoint_fp = Some(fp.clone());
+        }
+    }
+
+    fn reconcile_present_row(
+        &mut self,
+        found_all: &FleetHostRow,
+        visible_rows: &[&FleetHostRow],
+        allow_filter_retarget: bool,
+    ) {
+        let prev_key = self.selected_origin.clone();
+        self.bind_to_row(found_all);
+        if self.removed_selection_label.take().is_some()
+            && self
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("was removed") || n.contains("was replaced"))
+        {
+            self.notice = None;
+        }
+
+        let current_key = found_all.origin_key.as_str();
+        let visible_match = visible_rows.iter().any(|r| r.origin_key == current_key);
+        if visible_match {
+            if self.filtered_out_selection_label.take().is_some()
+                && self
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("no longer matches filter"))
+            {
+                self.notice = None;
+            }
+            return;
+        }
+
+        if self.filter.is_empty() {
+            return;
+        }
+
+        if allow_filter_retarget {
+            if let Some(first_vis) = visible_rows.first() {
+                if self.pre_filter_origin.is_none() {
+                    self.pre_filter_origin =
+                        prev_key.or_else(|| Some(found_all.origin_key.clone()));
+                    self.pre_filter_host_id = self.selected_host_id.clone();
+                    self.pre_filter_endpoint_fp = self.selected_endpoint_fp.clone();
+                }
+                self.selected_host_id.clone_from(&first_vis.host_id);
+                self.selected_endpoint_fp
+                    .clone_from(&first_vis.endpoint_fingerprint);
+                self.bind_to_row(first_vis);
+                self.filtered_out_selection_label = None;
+            } else {
+                self.filtered_out_selection_label = Some(found_all.label.as_str().to_owned());
+            }
+        } else {
+            // Live update caused the selected host to stop matching the active filter:
+            // never silently retarget to another visible machine.
+            let label = found_all.label.as_str().to_owned();
+            if self.filtered_out_selection_label.as_deref() != Some(label.as_str()) {
+                self.notice = Some(format!(
+                    "Selected host '{label}' no longer matches filter '{}'; select another host or clear filter",
+                    self.filter
+                ));
+                self.filtered_out_selection_label = Some(label);
+            }
+        }
+    }
+
+    fn mark_selection_removed(&mut self) {
+        self.filtered_out_selection_label = None;
+        if self.removed_selection_label.is_none() {
+            let missing = self
+                .selected_label_hint
+                .clone()
+                .unwrap_or_else(|| String::from("selected host"));
+            self.notice = Some(format!(
+                "Selected host '{missing}' was removed or replaced; select another host"
+            ));
+            self.removed_selection_label = Some(missing);
+        }
+    }
+
+    fn reconcile_diagnostics(&mut self, visible_rows: &[&FleetHostRow]) {
+        if !self.diagnostics_open {
+            return;
+        }
+        if self.removed_selection_label.is_some() || self.filtered_out_selection_label.is_some() {
+            self.diagnostics_open = false;
+            self.diagnostics_target = None;
+            return;
+        }
+        if let Some(row) = self.selected_row(visible_rows) {
+            self.diagnostics_target = Some(row.diagnostics_target());
+        } else {
+            self.diagnostics_open = false;
+            self.diagnostics_target = None;
+        }
     }
 
     /// Visible index of `selected_origin`, if currently present in `visible_rows`.
     #[must_use]
     pub fn selected_index(&self, visible_rows: &[&FleetHostRow]) -> Option<usize> {
-        if self.removed_selection_label.is_some() {
+        if self.removed_selection_label.is_some() || self.filtered_out_selection_label.is_some() {
             return None;
         }
         let target = self.selected_origin.as_deref()?;
@@ -1153,7 +1399,27 @@ impl FleetViewState {
         visible_rows.get(idx).copied()
     }
 
-    /// Explicitly selects a host by `origin_key` (clearing any removed-host block).
+    /// Computes the scroll offset that keeps the currently selected visible row inside
+    /// `scroll .. scroll + viewport_rows`.
+    #[must_use]
+    pub fn effective_scroll(&self, visible_rows: &[&FleetHostRow], viewport_rows: usize) -> usize {
+        let len = visible_rows.len();
+        if len == 0 || viewport_rows == 0 {
+            return 0;
+        }
+        let max_scroll = len.saturating_sub(viewport_rows);
+        let mut scroll = self.scroll.min(max_scroll);
+        if let Some(sel) = self.selected_index(visible_rows) {
+            if sel < scroll {
+                scroll = sel;
+            } else if sel >= scroll + viewport_rows {
+                scroll = sel.saturating_add(1).saturating_sub(viewport_rows);
+            }
+        }
+        scroll
+    }
+
+    /// Explicitly selects a host by `origin_key` (clearing any removed or filtered-out block).
     pub fn select_origin(
         &mut self,
         origin_key: &str,
@@ -1164,12 +1430,25 @@ impl FleetViewState {
         self.selected_origin = Some(origin_key.to_owned());
         self.selected_label_hint = Some(label.to_owned());
         self.pre_filter_origin = None;
+        self.pre_filter_host_id = None;
+        self.pre_filter_endpoint_fp = None;
         self.removed_selection_label = None;
+        self.filtered_out_selection_label = None;
         self.notice = None;
-        if self.diagnostics_open
-            && let Some(row) = self.selected_row(visible_rows)
-        {
-            self.diagnostics_target = Some(row.diagnostics_target());
+        if let Some(row) = visible_rows.iter().find(|r| r.origin_key == origin_key) {
+            self.selected_host_id.clone_from(&row.host_id);
+            self.selected_endpoint_fp
+                .clone_from(&row.endpoint_fingerprint);
+            if self.diagnostics_open {
+                self.diagnostics_target = Some(row.diagnostics_target());
+            }
+        } else {
+            self.selected_host_id = None;
+            self.selected_endpoint_fp = None;
+            if self.diagnostics_open {
+                self.diagnostics_open = false;
+                self.diagnostics_target = None;
+            }
         }
         self.clamp_scroll(visible_rows, viewport_rows);
     }
@@ -1264,13 +1543,20 @@ impl FleetViewState {
         self.scroll = 0;
     }
 
-    /// Resolves opening the selected host, guarding against removed or inactive hosts.
+    /// Resolves opening the selected host, guarding against removed, filtered-out, or inactive hosts.
     pub fn resolve_open_host(&mut self, visible_rows: &[&FleetHostRow]) -> FleetOpenOutcome {
         if let Some(removed) = &self.removed_selection_label {
             self.notice = Some(format!(
-                "Selected host '{removed}' was removed; select another host first"
+                "Selected host '{removed}' was removed or replaced; select another host first"
             ));
             return FleetOpenOutcome::RemovedHost(removed.clone());
+        }
+        if let Some(hidden) = &self.filtered_out_selection_label {
+            self.notice = Some(format!(
+                "Selected host '{hidden}' no longer matches filter '{}'; select another host or clear filter",
+                self.filter
+            ));
+            return FleetOpenOutcome::FilteredOutHost(hidden.clone());
         }
         let Some(row) = self.selected_row(visible_rows) else {
             self.notice = Some(String::from(
@@ -1287,6 +1573,8 @@ impl FleetViewState {
         }
         self.notice = None;
         self.pre_filter_origin = None;
+        self.pre_filter_host_id = None;
+        self.pre_filter_endpoint_fp = None;
         self.return_on_escape = true;
         FleetOpenOutcome::Open {
             origin_key: row.origin_key.clone(),
@@ -1301,7 +1589,14 @@ impl FleetViewState {
     ) -> Option<FleetDiagnosticsTarget> {
         if let Some(removed) = &self.removed_selection_label {
             self.notice = Some(format!(
-                "Selected host '{removed}' was removed; select another host first"
+                "Selected host '{removed}' was removed or replaced; select another host first"
+            ));
+            return None;
+        }
+        if let Some(hidden) = &self.filtered_out_selection_label {
+            self.notice = Some(format!(
+                "Selected host '{hidden}' no longer matches filter '{}'; select another host or clear filter",
+                self.filter
             ));
             return None;
         }
@@ -1331,21 +1626,63 @@ impl FleetViewState {
     }
 
     fn clamp_scroll(&mut self, visible_rows: &[&FleetHostRow], viewport_rows: usize) {
-        let len = visible_rows.len();
-        if len == 0 || viewport_rows == 0 {
-            self.scroll = 0;
-            return;
-        }
-        let max_scroll = len.saturating_sub(viewport_rows);
-        self.scroll = self.scroll.min(max_scroll);
-        if let Some(sel) = self.selected_index(visible_rows) {
-            if sel < self.scroll {
-                self.scroll = sel;
-            } else if sel >= self.scroll + viewport_rows {
-                self.scroll = sel.saturating_add(1).saturating_sub(viewport_rows);
-            }
+        self.scroll = self.effective_scroll(visible_rows, viewport_rows);
+    }
+}
+
+fn has_identity_conflict(
+    row: &FleetHostRow,
+    anchored_host_id: Option<&HostId>,
+    anchored_endpoint_fp: Option<&str>,
+) -> bool {
+    if let (Some(expected_hid), Some(actual_hid)) = (anchored_host_id, row.host_id.as_ref())
+        && expected_hid != actual_hid
+    {
+        return true;
+    }
+    if let (Some(expected_fp), Some(actual_fp)) =
+        (anchored_endpoint_fp, row.endpoint_fingerprint.as_deref())
+        && expected_fp != actual_fp
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_anchored_row<'a>(
+    all_rows: &'a [FleetHostRow],
+    origin_key: &str,
+    anchored_host_id: Option<&HostId>,
+    anchored_endpoint_fp: Option<&str>,
+) -> Option<&'a FleetHostRow> {
+    if let Some(direct) = all_rows.iter().find(|r| r.origin_key == origin_key)
+        && !has_identity_conflict(direct, anchored_host_id, anchored_endpoint_fp)
+    {
+        return Some(direct);
+    }
+
+    // Never cross-match Local origin onto a remote registry row or vice versa.
+    if origin_key == "local" {
+        return None;
+    }
+
+    // Follow a registry rename only when the configured endpoint fingerprint uniquely matches
+    // the renamed entry without any reported host_id conflict.
+    if let Some(fp) = anchored_endpoint_fp {
+        let matches: Vec<&FleetHostRow> = all_rows
+            .iter()
+            .filter(|r| {
+                r.origin_key != "local"
+                    && r.endpoint_fingerprint.as_deref() == Some(fp)
+                    && !has_identity_conflict(r, anchored_host_id, Some(fp))
+            })
+            .collect();
+        if matches.len() == 1 {
+            return matches.first().copied();
         }
     }
+
+    None
 }
 
 /// Deterministic comparator shared across CLI, TUI, and GUI (`Attention` never jitters on metric noise).
@@ -1436,15 +1773,150 @@ pub fn is_simulated_snapshot(snapshot: &SystemSnapshot) -> bool {
     snapshot.host.hardware_summary.ends_with("(simulated)")
 }
 
-/// Strips control characters and collapses whitespace from a short status detail string.
+/// Maps known diagnostic/error strings to allowlisted privacy-safe phrases and redacts any
+/// embedded credentials, tokens, or URI userinfo before storing in fleet rows or diagnostics.
 #[must_use]
 pub fn sanitize_status_detail(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, 96)
+    let lower = cleaned.to_ascii_lowercase();
+
+    if let Some(allowlisted) = classify_safe_status_phrase(&cleaned, &lower) {
+        return allowlisted;
+    }
+
+    let mut out_tokens = Vec::new();
+    let mut redact_next = false;
+    for token in cleaned.split_whitespace() {
+        if redact_next {
+            out_tokens.push(String::from("[redacted]"));
+            redact_next = false;
+            continue;
+        }
+        let t_lower = token.to_ascii_lowercase();
+        if matches!(
+            t_lower.trim_end_matches(':'),
+            "bearer" | "basic" | "token" | "authorization" | "password" | "passwd" | "secret"
+        ) {
+            out_tokens.push(String::from("[redacted]"));
+            redact_next = true;
+            continue;
+        }
+        if contains_credential_or_uri_secret(token, &t_lower) {
+            out_tokens.push(String::from("[redacted]"));
+        } else {
+            out_tokens.push(token.to_owned());
+        }
+    }
+    truncate_chars(&out_tokens.join(" "), 96)
+}
+
+fn classify_safe_status_phrase(cleaned: &str, lower: &str) -> Option<String> {
+    if lower.contains("permission denied")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("remote_pairing_enabled")
+        || lower.contains("pairing disabled")
+        || lower.contains("policy")
+        || lower.contains("revoked")
+        || lower.contains("auth failed")
+    {
+        return Some(String::from("Permission denied"));
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.starts_with("Timed out after ") && !collapsed.contains(['@', '=', ':']) {
+            return Some(truncate_chars(&collapsed, 48));
+        }
+        return Some(String::from("Timed out"));
+    }
+    if lower.contains("connection refused") {
+        return Some(String::from("Connection refused"));
+    }
+    if lower.contains("socket not found") || lower.contains("no such file") {
+        return Some(String::from("Socket not found"));
+    }
+    if lower.contains("unreachable") {
+        return Some(String::from("Host unreachable"));
+    }
+    if lower.contains("version mismatch") || lower.contains("unsupported protocol") {
+        return Some(String::from("Protocol version mismatch"));
+    }
+    if lower.contains("incomplete telemetry backfill") {
+        return Some(String::from("Incomplete telemetry backfill"));
+    }
+    if lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+    {
+        return Some(String::from("Connection closed"));
+    }
+    None
+}
+
+fn contains_credential_or_uri_secret(token: &str, lower: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &[
+        "ssh:",
+        "tcp:",
+        "pair:",
+        "unix:",
+        "http:",
+        "https:",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "key=",
+        "api_key=",
+        "apikey=",
+        "auth=",
+        "bearer=",
+        "cookie=",
+        "session=",
+    ];
+    if token.contains("://") || token.contains('@') {
+        return true;
+    }
+    SECRET_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || (token.contains('=')
+            && [
+                "token", "secret", "pass", "key", "auth", "cookie", "session",
+            ]
+            .iter()
+            .any(|k| lower.contains(k)))
+}
+
+/// Canonical classification of a failed connection error without a cached snapshot, shared across
+/// CLI, TUI, and GUI so timeout-without-snapshot is always `TimedOut` (`Unavailable`), auth/policy/
+/// protocol failures are `Unavailable`, and reachability failures are `Offline`.
+#[must_use]
+pub fn classify_connection_error_kind(raw_error: &str) -> FleetConnectionKind {
+    let lower = raw_error.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("would block")
+    {
+        FleetConnectionKind::TimedOut
+    } else if lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("policy")
+        || lower.contains("revoked")
+        || lower.contains("unsupported")
+        || lower.contains("version mismatch")
+        || lower.contains("protocol")
+        || lower.contains("framing")
+        || lower.contains("unavailable")
+    {
+        FleetConnectionKind::Unavailable
+    } else {
+        FleetConnectionKind::Offline
+    }
 }
 
 fn cmp_opt_percent_desc(a: Option<Percent>, b: Option<Percent>) -> Ordering {
@@ -1508,8 +1980,8 @@ fn connection_from_peer_status(
             detail: Some(String::from("Waiting for initial reading")),
         },
         PeerStatus::Reconnecting { last_error } => {
-            let kind = if !has_cached_snapshot && last_error.is_some() {
-                FleetConnectionKind::Offline
+            let kind = if !has_cached_snapshot && let Some(err) = last_error.as_deref() {
+                classify_connection_error_kind(err)
             } else {
                 FleetConnectionKind::Reconnecting
             };
@@ -1925,6 +2397,7 @@ mod tests {
         Ok(FleetHostRow::from_observation(FleetRowInput {
             origin_key: origin.preference_key(),
             label: HostId::new(label)?,
+            endpoint_fingerprint: None,
             connection: FleetConnection {
                 kind,
                 transport: Some(String::from("tcp")),
@@ -2234,11 +2707,13 @@ mod tests {
         let peers = [LivePeerFleetInput {
             origin: &PeerOrigin::Local,
             label: &local_id,
+            endpoints: &[],
             status: &PeerStatus::Local,
             primary_transport: Some("local"),
             latest_snapshot: Some(&healthy),
             history_frames: 120,
             reported_tick_ms: Some(1_000),
+            clock_offset_ms: None,
         }];
         let snap = build_live_fleet_snapshot(&peers, Some(&reg), 0, FleetSort::Attention, "");
         assert_eq!(snap.hosts.len(), 2);
@@ -2253,6 +2728,233 @@ mod tests {
         );
         assert_eq!(snap.summary.inactive_hosts, 1);
         assert_eq!(snap.recommended_exit_code(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_filter_drop_refuses_silent_retarget_while_explicit_edit_focuses_match() -> TestResult {
+        let healthy = sample_at_tick(SimScenario::MlDataloader, 7, 119)?;
+        let mut pressured = sample_at_tick(SimScenario::AgentsMemory, 11, 80)?;
+        pressured.host.id = healthy.host.id.clone();
+        let ml_origin = reg_origin("linux-ml")?;
+        let mbp_origin = reg_origin("mbp-m4")?;
+
+        let rows_before = vec![
+            row_for(
+                &ml_origin,
+                "linux-ml",
+                FleetConnectionKind::Connected,
+                Some(&healthy),
+                Some(0),
+            )?,
+            row_for(
+                &mbp_origin,
+                "mbp-m4",
+                FleetConnectionKind::Connected,
+                Some(&healthy),
+                Some(0),
+            )?,
+        ];
+        let mut view = FleetViewState::default();
+        view.set_filter("healthy");
+        let vis_before = view.project(&rows_before);
+        view.reconcile_after_filter_edit(&rows_before, &vis_before, 10);
+        view.select_origin(&ml_origin.preference_key(), "linux-ml", &vis_before, 10);
+        let _ = view.trigger_diagnostics(&vis_before);
+        assert!(view.diagnostics_open);
+
+        // Background telemetry update pushes linux-ml to Pressured (no longer matches "healthy").
+        let rows_after = vec![
+            row_for(
+                &ml_origin,
+                "linux-ml",
+                FleetConnectionKind::Connected,
+                Some(&pressured),
+                Some(0),
+            )?,
+            row_for(
+                &mbp_origin,
+                "mbp-m4",
+                FleetConnectionKind::Connected,
+                Some(&healthy),
+                Some(0),
+            )?,
+        ];
+        let vis_after = view.project(&rows_after);
+        assert_eq!(vis_after.len(), 1);
+        assert_eq!(vis_after.first().map(|r| r.label.as_str()), Some("mbp-m4"));
+
+        view.reconcile(&rows_after, &vis_after, 10);
+        assert_eq!(
+            view.filtered_out_selection_label.as_deref(),
+            Some("linux-ml")
+        );
+        assert_eq!(view.selected_row(&vis_after), None);
+        assert!(!view.diagnostics_open);
+        assert_eq!(view.diagnostics_target, None);
+        assert_eq!(
+            view.resolve_open_host(&vis_after),
+            FleetOpenOutcome::FilteredOutHost(String::from("linux-ml"))
+        );
+
+        // Explicit filter edit to "mbp" focuses mbp-m4 cleanly.
+        view.set_filter("mbp");
+        let vis_mbp = view.project(&rows_after);
+        view.reconcile_after_filter_edit(&rows_after, &vis_mbp, 10);
+        assert_eq!(view.filtered_out_selection_label, None);
+        assert_eq!(
+            view.selected_row(&vis_mbp).map(|r| r.label.as_str()),
+            Some("mbp-m4")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_tracks_registry_rename_and_rejects_label_reuse_replacement() -> TestResult {
+        let mut snap_a = sample_at_tick(SimScenario::MlDataloader, 7, 119)?;
+        snap_a.host.id = HostId::new("node-a")?;
+        let mut snap_b = snap_a.clone();
+        snap_b.host.id = HostId::new("node-b")?;
+
+        let ep_a = vec![Endpoint::parse("tcp://10.0.0.10:47621")?];
+        let ep_b = vec![Endpoint::parse("tcp://10.0.0.99:47621")?];
+
+        let make_row = |label: &str,
+                        eps: &[Endpoint],
+                        snap: Option<&SystemSnapshot>|
+         -> Result<FleetHostRow, Box<dyn std::error::Error>> {
+            Ok(FleetHostRow::from_observation(FleetRowInput {
+                origin_key: reg_origin(label)?.preference_key(),
+                label: HostId::new(label)?,
+                endpoint_fingerprint: endpoint_fingerprint_for(eps),
+                connection: FleetConnection {
+                    kind: FleetConnectionKind::Connected,
+                    transport: Some(String::from("tcp")),
+                    rtt_ms: Some(4),
+                    detail: None,
+                },
+                snapshot: snap,
+                sample_age_ms: snap.map(|_| 0),
+                stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+                history_frames: Some(12),
+                openable: true,
+            }))
+        };
+
+        let mut view = FleetViewState::default();
+        let initial = vec![make_row("gpu-old", &ep_a, Some(&snap_a))?];
+        let vis0 = view.project(&initial);
+        view.reconcile(&initial, &vis0, 10);
+        view.select_origin("registry:gpu-old", "gpu-old", &vis0, 10);
+
+        // Rename gpu-old -> gpu-new (same machine & endpoint): selection follows seamlessly.
+        let renamed = vec![make_row("gpu-new", &ep_a, Some(&snap_a))?];
+        let renamed_vis = view.project(&renamed);
+        view.reconcile(&renamed, &renamed_vis, 10);
+        assert_eq!(view.removed_selection_label, None);
+        assert_eq!(view.selected_origin.as_deref(), Some("registry:gpu-new"));
+        assert_eq!(
+            view.selected_row(&renamed_vis).map(|r| r.label.as_str()),
+            Some("gpu-new")
+        );
+
+        // Replace gpu-new with a different machine reusing the same label: must NOT silently bind.
+        let replaced = vec![make_row("gpu-new", &ep_b, Some(&snap_b))?];
+        let replaced_vis = view.project(&replaced);
+        view.reconcile(&replaced, &replaced_vis, 10);
+        assert_eq!(view.removed_selection_label.as_deref(), Some("gpu-new"));
+        assert!(matches!(
+            view.resolve_open_host(&replaced_vis),
+            FleetOpenOutcome::RemovedHost(ref name) if name == "gpu-new"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_redacts_credentials_idle_summary_and_text_timestamps() -> TestResult {
+        let now_ms = 1_780_000_000_000;
+        let idle_a = make_idle_snapshot("quiet-a", now_ms)?;
+        let idle_b = make_idle_snapshot("quiet-b", now_ms)?;
+        let idle_fleet = FleetSnapshot::from_rows(
+            now_ms,
+            FleetSort::Attention,
+            "",
+            None,
+            vec![
+                row_for(
+                    &reg_origin("quiet-a")?,
+                    "quiet-a",
+                    FleetConnectionKind::Connected,
+                    Some(&idle_a),
+                    Some(0),
+                )?,
+                row_for(
+                    &reg_origin("quiet-b")?,
+                    "quiet-b",
+                    FleetConnectionKind::Connected,
+                    Some(&idle_b),
+                    Some(0),
+                )?,
+            ],
+        );
+        assert_eq!(idle_fleet.summary.compact_label(), "2 hosts · 2 idle");
+        assert_eq!(idle_fleet.recommended_exit_code(), 0);
+        let text = idle_fleet.format_text();
+        assert!(text.contains("Sample"));
+        assert!(text.contains(&format_utc_timestamp(now_ms)));
+
+        // Credential redaction across row, diagnostics, JSON, and text.
+        let secret_err =
+            "custom error Bearer sk-secret-999 ssh://alice:hunter2@10.0.0.5 token=tok_xyz";
+        let host_id = HostId::new("bad-peer")?;
+        let peers = [LivePeerFleetInput {
+            origin: &reg_origin("bad-peer")?,
+            label: &host_id,
+            endpoints: &[],
+            status: &PeerStatus::Reconnecting {
+                last_error: Some(String::from(secret_err)),
+            },
+            primary_transport: Some("ssh"),
+            latest_snapshot: None,
+            history_frames: 0,
+            reported_tick_ms: None,
+            clock_offset_ms: None,
+        }];
+        let snap = build_live_fleet_snapshot(&peers, None, now_ms, FleetSort::Attention, "");
+        let serialized = serde_json::to_string(&snap)?;
+        let rendered = snap.format_text();
+        let diag = snap
+            .hosts
+            .first()
+            .ok_or("missing bad-peer")?
+            .diagnostics_target()
+            .detail_lines()
+            .join("\n");
+        for needle in ["sk-secret-999", "hunter2", "alice", "tok_xyz"] {
+            assert!(!serialized.contains(needle), "leaked {needle} in JSON");
+            assert!(!rendered.contains(needle), "leaked {needle} in text");
+            assert!(!diag.contains(needle), "leaked {needle} in diagnostics");
+        }
+
+        // Timeout without snapshot agrees across CLI & interactive (Unavailable, not Offline).
+        assert_eq!(
+            classify_connection_error_kind("Timed out after 800ms"),
+            FleetConnectionKind::TimedOut
+        );
+        let mut tracker = ClockSkewTracker::default();
+        tracker.observe_live_tick(now_ms - 30_000, now_ms);
+        tracker.observe_live_tick(now_ms - 29_000, now_ms + 1_000);
+        assert_eq!(tracker.offset_ms(), Some(30_000));
+        let mut skewed = idle_a;
+        skewed.timestamp_ms = now_ms - 29_000;
+        assert_eq!(
+            compute_sample_age_ms(&skewed, now_ms + 1_200, tracker.offset_ms()),
+            200
+        );
+        assert_eq!(
+            compute_sample_age_ms(&skewed, now_ms + 11_000, tracker.offset_ms()),
+            10_000
+        );
         Ok(())
     }
 }

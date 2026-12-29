@@ -1,5 +1,6 @@
 //! Scriptable CLI (`baro fleet`) for bounded concurrent multi-host fleet inspection.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::time::Duration;
@@ -8,10 +9,13 @@ use clap::{Args, ValueEnum};
 use serde_json::json;
 
 use baro_core::fleet::{
-    DEFAULT_FLEET_TIMEOUT_MS, FLEET_SNAPSHOT_SCHEMA, FleetSnapshot, FleetSort,
-    MAX_FLEET_FILTER_CHARS, MAX_FLEET_TIMEOUT_MS, MIN_FLEET_TIMEOUT_MS,
+    DEFAULT_FLEET_TIMEOUT_MS, FleetSnapshot, FleetSort, MAX_FLEET_FILTER_CHARS,
+    MAX_FLEET_TIMEOUT_MS, MIN_FLEET_TIMEOUT_MS, sanitize_status_detail,
 };
 use barod::fleet::probe_default_fleet;
+
+/// Versioned schema identifier for structured JSON CLI error documents.
+pub const ERROR_SCHEMA: &str = "baro.error.v1";
 
 /// All reached hosts are healthy or idle (and no degraded/unreachable peers present).
 pub const EXIT_OK: u8 = 0;
@@ -199,10 +203,66 @@ fn validate_args(args: &FleetArgs) -> Result<(), FleetCliError> {
     Ok(())
 }
 
+/// Emits a structured `baro.error.v1` JSON usage error (exit `2`) when Clap fails to parse a
+/// `baro fleet ... --json` invocation, returning `Some(FleetCliError)` if handled.
+pub fn maybe_emit_fleet_clap_error(
+    raw_args: &[OsString],
+    err: &clap::Error,
+    out: &mut impl Write,
+) -> Option<FleetCliError> {
+    if matches!(
+        err.kind(),
+        clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+    ) {
+        return None;
+    }
+    let mut saw_fleet = false;
+    let mut saw_json = false;
+    for arg in raw_args.iter().skip(1) {
+        let Some(token) = arg.to_str() else {
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        if !saw_fleet {
+            if token == "fleet" {
+                saw_fleet = true;
+            }
+            continue;
+        }
+        if token == "--json" {
+            saw_json = true;
+            break;
+        }
+    }
+    if !(saw_fleet && saw_json) {
+        return None;
+    }
+    let first_line = err
+        .to_string()
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("Invalid arguments for `baro fleet`")
+        .trim()
+        .strip_prefix("error:")
+        .map_or_else(
+            || String::from("Invalid arguments for `baro fleet`"),
+            |rest| sanitize_status_detail(rest.trim()),
+        );
+    let cli_err = FleetCliError::usage(if first_line.is_empty() {
+        String::from("Invalid arguments for `baro fleet`")
+    } else {
+        first_line
+    });
+    let _ = emit_error_json(out, &cli_err);
+    Some(cli_err)
+}
+
 fn emit_error_json(out: &mut impl Write, err: &FleetCliError) -> Result<(), FleetCliError> {
     let payload = json!({
         "ok": false,
-        "schema": FLEET_SNAPSHOT_SCHEMA,
+        "schema": ERROR_SCHEMA,
         "exit_code": err.exit_code,
         "error": {
             "code": err.code,

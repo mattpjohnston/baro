@@ -7,7 +7,10 @@ use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use baro_core::fleet::{FleetSnapshot, FleetSort, LivePeerFleetInput, build_live_fleet_snapshot};
+use baro_core::fleet::{
+    ClockSkewTracker, FleetSnapshot, FleetSort, LivePeerFleetInput, build_live_fleet_snapshot,
+    epoch_ms_now,
+};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus};
 use baro_core::lens::EvaluatedView;
@@ -294,6 +297,7 @@ struct PeerSlot {
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
     reported_tick_ms: Option<u64>,
+    clock_skew: ClockSkewTracker,
     history: HistoryStore,
     markers: TaskMarkerStore,
     ribbon_frames: VecDeque<RibbonFrameSummary>,
@@ -329,6 +333,7 @@ impl PeerSlot {
             source_kind: None,
             reported_capacity: None,
             reported_tick_ms: None,
+            clock_skew: ClockSkewTracker::default(),
             history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             ribbon_frames: VecDeque::new(),
@@ -1671,6 +1676,11 @@ impl GuiState {
                     if frames.is_empty() {
                         continue;
                     }
+                    if let Some(last_ts) = frames.last().map(|s| s.timestamp_ms)
+                        && let Some(slot) = self.peers.get_mut(host_idx)
+                    {
+                        slot.clock_skew.seed_backfill(last_ts, epoch_ms_now());
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_backfill(host_idx, frames) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -1681,6 +1691,10 @@ impl GuiState {
                     snapshot,
                     status,
                 } => {
+                    if let Some(slot) = self.peers.get_mut(host_idx) {
+                        slot.clock_skew
+                            .observe_live_tick(snapshot.timestamp_ms, epoch_ms_now());
+                    }
                     self.set_peer_status(host_idx, status);
                     if let Some(scrubbed) = self.ingest_peer_snapshot(host_idx, *snapshot) {
                         active_dirty_scrubbed = Some(scrubbed);
@@ -2511,11 +2525,13 @@ impl GuiState {
                 LivePeerFleetInput {
                     origin: &slot.origin,
                     label: &slot.label,
+                    endpoints: &slot.endpoints,
                     status: &slot.status,
                     primary_transport: Endpoint::primary_transport(&slot.endpoints),
                     latest_snapshot: hist.latest(),
                     history_frames: hist.len(),
                     reported_tick_ms: slot.reported_tick_ms,
+                    clock_offset_ms: slot.clock_skew.offset_ms(),
                 }
             })
             .collect();

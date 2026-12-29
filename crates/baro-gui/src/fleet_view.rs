@@ -32,6 +32,7 @@ pub struct FleetOverviewModal {
     pub view: FleetViewState,
     pub scroll: ScrollHandle,
     pub status_epoch: u64,
+    last_synced_selection: Option<(String, usize)>,
 }
 
 impl Default for FleetOverviewModal {
@@ -41,6 +42,7 @@ impl Default for FleetOverviewModal {
             view: FleetViewState::default(),
             scroll: ScrollHandle::new(),
             status_epoch: 0,
+            last_synced_selection: None,
         }
     }
 }
@@ -60,11 +62,14 @@ impl FleetOverviewModal {
     pub fn open(&mut self, active_origin_key: Option<String>, snapshot: &FleetSnapshot) {
         self.open = true;
         self.view.filter_editing = false;
+        self.last_synced_selection = None;
         if self.view.selected_origin.is_none() {
             self.view.selected_origin = active_origin_key;
         }
-        self.reconcile(snapshot);
-        self.sync_scroll(snapshot);
+        let visible = self.view.project(&snapshot.hosts);
+        let vp = self.viewport_rows();
+        self.view.reconcile(&snapshot.hosts, &visible, vp);
+        self.sync_scroll(&visible);
     }
 
     /// Closes Fleet Overview without discarding selected host, sort, filter, or scroll.
@@ -73,10 +78,41 @@ impl FleetOverviewModal {
         self.view.filter_editing = false;
     }
 
-    /// Reconciles stable selection against live peer updates, sorting, filtering, and removals.
+    /// Estimates visible host rows from the live GPUI scroll viewport height (fallback `10`).
+    #[must_use]
+    pub fn viewport_rows(&self) -> usize {
+        let h_px: f32 = self.scroll.bounds().size.height.into();
+        if h_px >= 28.0 && h_px.is_finite() {
+            let mut rows = 1_usize;
+            for n in 2_u16..=128 {
+                if f32::from(n) * 30.0 <= h_px {
+                    rows = usize::from(n);
+                } else {
+                    break;
+                }
+            }
+            rows
+        } else {
+            10
+        }
+    }
+
+    /// Reconciles stable selection against live peer updates, sorting, removals, and reorders,
+    /// scrolling the selected row into view whenever its visible index shifts.
     pub fn reconcile(&mut self, snapshot: &FleetSnapshot) {
         let visible = self.view.project(&snapshot.hosts);
-        self.view.reconcile(&snapshot.hosts, &visible, 10);
+        let vp = self.viewport_rows();
+        self.view.reconcile(&snapshot.hosts, &visible, vp);
+        self.sync_scroll_if_moved(&visible);
+    }
+
+    /// Reconciles selection immediately after an explicit user filter edit.
+    pub fn reconcile_after_filter_edit(&mut self, snapshot: &FleetSnapshot) {
+        let visible = self.view.project(&snapshot.hosts);
+        let vp = self.viewport_rows();
+        self.view
+            .reconcile_after_filter_edit(&snapshot.hosts, &visible, vp);
+        self.sync_scroll(&visible);
     }
 
     /// Current typed diagnostics hook target ready for `#33`, if triggered.
@@ -88,15 +124,18 @@ impl FleetOverviewModal {
     /// Applies an explicit sort order while preserving `selected_origin`.
     pub fn set_sort(&mut self, sort: FleetSort, snapshot: &FleetSnapshot) {
         self.view.set_sort(sort);
-        self.reconcile(snapshot);
-        self.sync_scroll(snapshot);
+        let visible = self.view.project(&snapshot.hosts);
+        let vp = self.viewport_rows();
+        self.view.reconcile(&snapshot.hosts, &visible, vp);
+        self.sync_scroll(&visible);
     }
 
     /// Selects a host row explicitly by `origin_key`.
     pub fn select_row(&mut self, origin_key: &str, label: &str, snapshot: &FleetSnapshot) {
         let visible = self.view.project(&snapshot.hosts);
-        self.view.select_origin(origin_key, label, &visible, 10);
-        self.sync_scroll(snapshot);
+        let vp = self.viewport_rows();
+        self.view.select_origin(origin_key, label, &visible, vp);
+        self.sync_scroll(&visible);
     }
 
     /// Attempts to drill into the currently selected host.
@@ -110,6 +149,7 @@ impl FleetOverviewModal {
                 FleetGuiOutcome::OpenHost { origin_key, label }
             }
             FleetOpenOutcome::RemovedHost(_)
+            | FleetOpenOutcome::FilteredOutHost(_)
             | FleetOpenOutcome::InactiveHost(_)
             | FleetOpenOutcome::NoVisibleHost => {
                 self.status_epoch = self.status_epoch.wrapping_add(1);
@@ -135,8 +175,7 @@ impl FleetOverviewModal {
     /// Clears the active filter while preserving the remembered host selection.
     pub fn clear_filter(&mut self, snapshot: &FleetSnapshot) {
         self.view.clear_filter();
-        self.reconcile(snapshot);
-        self.sync_scroll(snapshot);
+        self.reconcile_after_filter_edit(snapshot);
     }
 
     /// Pastes text into the filter query while editing.
@@ -144,8 +183,7 @@ impl FleetOverviewModal {
         for ch in text.chars() {
             self.view.push_filter_char(ch);
         }
-        self.reconcile(snapshot);
-        self.sync_scroll(snapshot);
+        self.reconcile_after_filter_edit(snapshot);
     }
 
     /// Handles one keyboard event inside the Fleet Overview modal.
@@ -192,13 +230,15 @@ impl FleetOverviewModal {
                 FleetGuiOutcome::Close
             }
             "down" | "j" => {
-                self.view.move_selection(1, &visible, 10);
-                self.sync_scroll(snapshot);
+                let vp = self.viewport_rows();
+                self.view.move_selection(1, &visible, vp);
+                self.sync_scroll(&visible);
                 FleetGuiOutcome::Changed
             }
             "up" | "k" => {
-                self.view.move_selection(-1, &visible, 10);
-                self.sync_scroll(snapshot);
+                let vp = self.viewport_rows();
+                self.view.move_selection(-1, &visible, vp);
+                self.sync_scroll(&visible);
                 FleetGuiOutcome::Changed
             }
             "s" => {
@@ -207,8 +247,10 @@ impl FleetOverviewModal {
                 } else {
                     self.view.cycle_sort();
                 }
-                self.reconcile(snapshot);
-                self.sync_scroll(snapshot);
+                let next_vis = self.view.project(&snapshot.hosts);
+                let vp = self.viewport_rows();
+                self.view.reconcile(&snapshot.hosts, &next_vis, vp);
+                self.sync_scroll(&next_vis);
                 FleetGuiOutcome::Changed
             }
             "/" => {
@@ -231,32 +273,31 @@ impl FleetOverviewModal {
         match key {
             "enter" => {
                 self.view.commit_filter_edit();
-                self.reconcile(snapshot);
-                self.sync_scroll(snapshot);
+                self.reconcile_after_filter_edit(snapshot);
                 FleetGuiOutcome::Changed
             }
             "escape" => {
                 self.view.cancel_filter_edit();
-                self.reconcile(snapshot);
-                self.sync_scroll(snapshot);
+                self.reconcile_after_filter_edit(snapshot);
                 FleetGuiOutcome::Changed
             }
             "backspace" => {
                 self.view.pop_filter_char();
-                self.reconcile(snapshot);
-                self.sync_scroll(snapshot);
+                self.reconcile_after_filter_edit(snapshot);
                 FleetGuiOutcome::Changed
             }
             "down" => {
                 let visible = self.view.project(&snapshot.hosts);
-                self.view.move_selection(1, &visible, 10);
-                self.sync_scroll(snapshot);
+                let vp = self.viewport_rows();
+                self.view.move_selection(1, &visible, vp);
+                self.sync_scroll(&visible);
                 FleetGuiOutcome::Changed
             }
             "up" => {
                 let visible = self.view.project(&snapshot.hosts);
-                self.view.move_selection(-1, &visible, 10);
-                self.sync_scroll(snapshot);
+                let vp = self.viewport_rows();
+                self.view.move_selection(-1, &visible, vp);
+                self.sync_scroll(&visible);
                 FleetGuiOutcome::Changed
             }
             _ if !non_typing_mod => {
@@ -271,8 +312,7 @@ impl FleetOverviewModal {
                     }
                 }
                 if added {
-                    self.reconcile(snapshot);
-                    self.sync_scroll(snapshot);
+                    self.reconcile_after_filter_edit(snapshot);
                     FleetGuiOutcome::Changed
                 } else {
                     FleetGuiOutcome::Ignored
@@ -282,10 +322,25 @@ impl FleetOverviewModal {
         }
     }
 
-    fn sync_scroll(&self, snapshot: &FleetSnapshot) {
-        let visible = self.view.project(&snapshot.hosts);
-        if let Some(idx) = self.view.selected_index(&visible) {
+    fn sync_scroll(&mut self, visible: &[&FleetHostRow]) {
+        if let Some(idx) = self.view.selected_index(visible) {
             self.scroll.scroll_to_item(idx);
+            self.last_synced_selection = self.view.selected_origin.clone().map(|k| (k, idx));
+        } else {
+            self.last_synced_selection = None;
+        }
+    }
+
+    fn sync_scroll_if_moved(&mut self, visible: &[&FleetHostRow]) {
+        let next = self
+            .view
+            .selected_index(visible)
+            .and_then(|idx| self.view.selected_origin.clone().map(|k| (k, idx)));
+        if next != self.last_synced_selection {
+            if let Some((_, idx)) = &next {
+                self.scroll.scroll_to_item(*idx);
+            }
+            self.last_synced_selection = next;
         }
     }
 }
@@ -312,8 +367,9 @@ pub(crate) fn render_fleet_modal(
         subtitle.push_str(" · Partial");
     }
 
-    let can_open =
-        modal.view.removed_selection_label.is_none() && selected.is_some_and(|row| row.openable);
+    let can_open = modal.view.removed_selection_label.is_none()
+        && modal.view.filtered_out_selection_label.is_none()
+        && selected.is_some_and(|row| row.openable);
 
     div()
         .id("fleet-backdrop")
@@ -840,9 +896,9 @@ fn render_detail_strip(
     selected: Option<&FleetHostRow>,
     pal: &GuiPalette,
 ) -> Option<Stateful<Div>> {
-    if modal.view.diagnostics_open
-        && let Some(target) = &modal.view.diagnostics_target
-    {
+    if modal.view.diagnostics_open {
+        let row = selected?;
+        let target = row.diagnostics_target();
         let mut block = div()
             .id("fleet-diagnostics-region")
             .role(Role::Region)

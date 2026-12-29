@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use baro_core::comparison::{self, Comparison};
 use baro_core::fleet::{
-    FleetSnapshot, FleetViewState, LivePeerFleetInput, build_live_fleet_snapshot,
+    ClockSkewTracker, FleetSnapshot, FleetViewState, LivePeerFleetInput, build_live_fleet_snapshot,
+    epoch_ms_now,
 };
 use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
@@ -140,6 +141,7 @@ struct PeerSlot {
     source_kind: Option<ReplaySourceKind>,
     reported_capacity: Option<usize>,
     reported_tick_ms: Option<u64>,
+    clock_skew: ClockSkewTracker,
     history: HistoryStore,
     markers: TaskMarkerStore,
     stabilizer: WorkloadStabilizer,
@@ -173,6 +175,7 @@ impl PeerSlot {
             source_kind: None,
             reported_capacity: None,
             reported_tick_ms: None,
+            clock_skew: ClockSkewTracker::default(),
             history: HistoryStore::new(cap),
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
@@ -1742,6 +1745,7 @@ impl AppState {
                 slot.last_poll_error = err_msg;
             }
         }
+        self.reconcile_fleet_selection();
     }
 
     /// Appends one backfill batch into peer `host_idx` cleanly without displacing the active view.
@@ -1780,6 +1784,7 @@ impl AppState {
                     }
                 }
             }
+            self.reconcile_fleet_selection();
             return;
         }
         let Some(slot) = self.peers.get_mut(host_idx) else {
@@ -1798,6 +1803,7 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             pinned_ts,
         );
+        self.reconcile_fleet_selection();
     }
 
     /// Appends a live snapshot for peer `host_idx`.
@@ -1820,6 +1826,20 @@ impl AppState {
             AGED_COMPACT_MAX_PROCESSES,
             pinned_ts,
         );
+        self.reconcile_fleet_selection();
+    }
+
+    /// Records a live tick timestamp for peer clock-skew tracking (`client_ms - peer_ms`).
+    pub fn observe_peer_live_tick_at(
+        &mut self,
+        host_idx: usize,
+        sample_ts_ms: u64,
+        received_at_ms: u64,
+    ) {
+        if let Some(slot) = self.peers.get_mut(host_idx) {
+            slot.clock_skew
+                .observe_live_tick(sample_ts_ms, received_at_ms);
+        }
     }
 
     /// Applies a [`PeerUpdate`] received from `barod::client::MultiHostManager`.
@@ -1834,6 +1854,11 @@ impl AppState {
                 if frames.is_empty() {
                     return;
                 }
+                if let Some(last_ts) = frames.last().map(|s| s.timestamp_ms)
+                    && let Some(slot) = self.peers.get_mut(host_idx)
+                {
+                    slot.clock_skew.seed_backfill(last_ts, epoch_ms_now());
+                }
                 self.set_peer_status(host_idx, status);
                 self.push_peer_backfill(host_idx, frames);
             }
@@ -1842,6 +1867,7 @@ impl AppState {
                 snapshot,
                 status,
             } => {
+                self.observe_peer_live_tick_at(host_idx, snapshot.timestamp_ms, epoch_ms_now());
                 self.set_peer_status(host_idx, status);
                 self.push_peer_snapshot(host_idx, *snapshot);
             }
@@ -1930,11 +1956,13 @@ impl AppState {
                 LivePeerFleetInput {
                     origin: &slot.origin,
                     label: &slot.label,
+                    endpoints: &slot.endpoints,
                     status: &slot.status,
                     primary_transport: Endpoint::primary_transport(&slot.endpoints),
                     latest_snapshot: hist.latest(),
                     history_frames: hist.len(),
                     reported_tick_ms: slot.reported_tick_ms,
+                    clock_offset_ms: slot.clock_skew.offset_ms(),
                 }
             })
             .collect();
@@ -2046,6 +2074,7 @@ impl AppState {
                 }
             }
         }
+        self.reconcile_fleet_selection();
     }
 
     /// Index into [`HistoryStore`] currently displayed (resolved by timestamp when scrubbed).
@@ -2431,23 +2460,25 @@ impl AppState {
         {
             return LoopAction::Redraw;
         }
-        if key.code == KeyCode::Char('F') && self.open_fleet_overview() {
-            return LoopAction::Redraw;
-        }
         self.handle_normal_key(key.code)
+    }
+
+    fn open_daemon_settings(&mut self) {
+        let target = self.settings_target_for_peer(self.active_host);
+        self.settings_tab = SettingsTab::Daemon;
+        self.settings.open_for_target(target);
+        self.settings_daemon_bound = true;
+        self.input_mode = InputMode::Settings;
     }
 
     fn handle_normal_key(&mut self, code: KeyCode) -> LoopAction {
         match code {
             KeyCode::Char('q') => return LoopAction::Quit,
             KeyCode::Char(',') => {
-                let target = self.settings_target_for_peer(self.active_host);
-                self.settings_tab = SettingsTab::Daemon;
-                self.settings.open_for_target(target);
-                self.settings_daemon_bound = true;
-                self.input_mode = InputMode::Settings;
+                self.open_daemon_settings();
                 return LoopAction::Redraw;
             }
+            KeyCode::Char('F') if self.open_fleet_overview() => return LoopAction::Redraw,
             KeyCode::Char('a') => {
                 self.open_client_preferences();
                 return LoopAction::Redraw;

@@ -53,7 +53,7 @@ pub fn handle_fleet_key(
         if !fleet.filter.is_empty() {
             fleet.clear_filter();
             let next_vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &next_vis, viewport_rows.max(1));
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &next_vis, viewport_rows.max(1));
             return FleetKeyOutcome::Redraw;
         }
         return FleetKeyOutcome::Ignore;
@@ -134,6 +134,7 @@ fn handle_normal_fleet_key(
                 FleetKeyOutcome::OpenHost { origin_key, label }
             }
             FleetOpenOutcome::RemovedHost(_)
+            | FleetOpenOutcome::FilteredOutHost(_)
             | FleetOpenOutcome::InactiveHost(_)
             | FleetOpenOutcome::NoVisibleHost => FleetKeyOutcome::Redraw,
         },
@@ -176,31 +177,31 @@ fn handle_filter_key(
         KeyCode::Enter if is_press => {
             fleet.commit_filter_edit();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         KeyCode::Esc if is_press => {
             fleet.cancel_filter_edit();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         KeyCode::Backspace => {
             fleet.pop_filter_char();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
             fleet.clear_filter();
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         KeyCode::Char(ch) if plain && is_press => {
             fleet.push_filter_char(ch);
             let vis = fleet.project(&snapshot.hosts);
-            fleet.reconcile(&snapshot.hosts, &vis, viewport_rows);
+            fleet.reconcile_after_filter_edit(&snapshot.hosts, &vis, viewport_rows);
             FleetKeyOutcome::Redraw
         }
         _ => FleetKeyOutcome::Ignore,
@@ -306,8 +307,7 @@ fn render_fleet_body(
             list_area,
         );
     } else {
-        let max_scroll = visible.len().saturating_sub(viewport_rows);
-        let scroll = state.fleet.scroll.min(max_scroll);
+        let scroll = state.fleet.effective_scroll(visible, viewport_rows);
         let selected_idx = state.fleet.selected_index(visible);
         let mut lines = Vec::with_capacity(viewport_rows);
         for (offset, row) in visible.iter().skip(scroll).take(viewport_rows).enumerate() {
@@ -597,9 +597,11 @@ fn build_detail_lines(
     width: usize,
     palette: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    if state.fleet.diagnostics_open
-        && let Some(target) = &state.fleet.diagnostics_target
-    {
+    if state.fleet.diagnostics_open {
+        let Some(row) = selected else {
+            return Vec::new();
+        };
+        let target = row.diagnostics_target();
         let mut lines = vec![Line::styled(
             truncate(&format!(" {}", target.headline()), width),
             Style::default()
