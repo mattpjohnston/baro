@@ -1797,16 +1797,14 @@ fn read_streaming_latest_backfill_with_limits(
                         ))));
                     }
                     decoded_total = decoded_total.saturating_add(1);
+                    // Drop the previous snapshot before decoding its replacement so only `decoder`
+                    // and `snap` are live at once (never three copies of full process state).
+                    drop(latest.take());
                     let snap = decoder.decode(frame).map_err(|e| {
                         RpcStreamError::Retryable(CollectError::Parse(e.to_string()))
                     })?;
-                    // Both `decoder` and `latest` hold full process state across deltas, so bound
-                    // cumulative decoded state before overwriting `latest`.
                     let snap_bytes = estimate_snapshot_bytes(&snap);
-                    let latest_bytes = latest.as_ref().map_or(0, estimate_snapshot_bytes);
-                    if snap_bytes.saturating_add(latest_bytes) > max_bytes
-                        || snap_bytes.saturating_mul(2) > max_bytes
-                    {
+                    if snap_bytes.saturating_mul(2) > max_bytes {
                         return Err(RpcStreamError::Retryable(CollectError::Parse(
                             String::from("backfill decoded payload exceeds client memory limit"),
                         )));
