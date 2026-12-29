@@ -984,41 +984,54 @@ pub struct ClockSkewTracker {
 impl ClockSkewTracker {
     /// Seeds the baseline timestamp from a freshly received backfill without calibrating offset yet.
     pub fn seed_backfill(&mut self, latest_sample_ts_ms: u64, received_at_ms: u64) {
-        if self.last_sample_ts.is_none() {
+        if self
+            .last_sample_ts
+            .is_none_or(|prev| latest_sample_ts_ms < prev)
+        {
             self.last_sample_ts = Some(latest_sample_ts_ms);
             self.last_recv = Some(received_at_ms);
+            self.offset = None;
         }
     }
 
     /// Records a live `PeerUpdate::Tick` received at client wall-clock `received_at_ms`.
     ///
-    /// Keeps the calibration anchor across fast sub-250ms ticks until at least 250ms of real
-    /// elapsed wall time has accumulated, while rejecting burst-drained queued frames and frozen
-    /// buffers.
+    /// Keeps the calibration anchor across fast sub-250ms ticks and 250ms UI poll batches until
+    /// both elapsed sample and wall time reach 250ms, re-anchors on peer/client clock rollbacks,
+    /// and rejects burst-drained queued frames and frozen buffers.
     pub fn observe_live_tick(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
         let Some((prev_ts, prev_recv)) = self.last_sample_ts.zip(self.last_recv) else {
             self.last_sample_ts = Some(sample_ts_ms);
             self.last_recv = Some(received_at_ms);
             return;
         };
-        if sample_ts_ms <= prev_ts {
+        if sample_ts_ms == prev_ts {
             return;
         }
-        let delta_sample = sample_ts_ms.saturating_sub(prev_ts);
-        let delta_wall = received_at_ms.saturating_sub(prev_recv);
-        let max_jitter = (delta_sample / 4).clamp(150, 1_000);
+        if sample_ts_ms < prev_ts || received_at_ms < prev_recv {
+            self.last_sample_ts = Some(sample_ts_ms);
+            self.last_recv = Some(received_at_ms);
+            self.offset = None;
+            return;
+        }
+        let delta_sample = sample_ts_ms - prev_ts;
+        let delta_wall = received_at_ms - prev_recv;
+        let max_jitter = (delta_sample / 4).clamp(250, 1_000);
 
-        if delta_wall < 250 {
-            // Burst-drained queued frames jump far ahead of elapsed wall time: re-anchor cleanly
-            // without calibrating. Otherwise keep the anchor so fast 50-249ms ticks accumulate.
-            if delta_sample > delta_wall.saturating_add(max_jitter) {
+        if delta_wall < 250 || delta_sample < 250 {
+            // Keep the anchor across fast ticks and 250ms UI poll batches until both sample and
+            // wall deltas reach 250ms; re-anchor immediately on burst drains or stalls.
+            if delta_sample > 120_000
+                || delta_wall > 120_000
+                || delta_wall.abs_diff(delta_sample) > max_jitter
+            {
                 self.last_sample_ts = Some(sample_ts_ms);
                 self.last_recv = Some(received_at_ms);
             }
             return;
         }
 
-        if (250..=120_000).contains(&delta_sample)
+        if delta_sample <= 120_000
             && delta_wall <= 120_000
             && delta_wall.abs_diff(delta_sample) <= max_jitter
         {
@@ -3030,6 +3043,46 @@ mod tests {
             10_000
         );
         Ok(())
+    }
+
+    #[test]
+    fn clock_skew_tracker_calibrates_batched_fast_ticks_and_recovers_from_rollback() {
+        // 100ms live ticks drained in 250ms GUI batches must calibrate clock skew cleanly.
+        let mut batched = ClockSkewTracker::default();
+        for i in 0_u64..=600 {
+            let sample = 70_000 + i * 100;
+            let recv = 100_000 + (i * 100).div_ceil(250) * 250;
+            batched.observe_live_tick(sample, recv);
+        }
+        let batched_offset = batched.offset_ms();
+        assert!(
+            batched_offset.is_some_and(|off| (29_750..=30_250).contains(&off)),
+            "expected calibrated ~30_000ms offset on 250ms batched 100ms ticks, got {batched_offset:?}"
+        );
+
+        // Peer clock stepping backward by 30s must re-anchor and recalibrate cleanly.
+        let mut rollback = ClockSkewTracker::default();
+        rollback.observe_live_tick(100_000, 100_000);
+        rollback.observe_live_tick(101_000, 101_000);
+        assert_eq!(rollback.offset_ms(), Some(0));
+        for i in 1_u64..=10 {
+            rollback.observe_live_tick(71_000 + i * 1_000, 101_000 + i * 1_000);
+        }
+        assert_eq!(rollback.offset_ms(), Some(30_000));
+
+        // Burst-drained 100ms frames arriving in 0ms wall time must still refuse to calibrate.
+        let mut burst = ClockSkewTracker::default();
+        for i in 0_u64..=20 {
+            burst.observe_live_tick(70_000 + i * 100, 100_000);
+        }
+        assert_eq!(burst.offset_ms(), None);
+
+        // Backfill rollback re-anchors cleanly so following live ticks calibrate the new clock.
+        let mut bf = ClockSkewTracker::default();
+        bf.seed_backfill(101_000, 101_000);
+        bf.seed_backfill(71_000, 101_500);
+        bf.observe_live_tick(72_000, 102_500);
+        assert_eq!(bf.offset_ms(), Some(30_500));
     }
 
     #[test]
