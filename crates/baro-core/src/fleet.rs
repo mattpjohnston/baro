@@ -976,20 +976,32 @@ impl FleetSnapshot {
 /// ticks without masking frozen or stale daemon buffers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClockSkewTracker {
+    anchor_sample_ts: Option<u64>,
+    anchor_recv: Option<u64>,
     last_sample_ts: Option<u64>,
     last_recv: Option<u64>,
+    calibrated_at_recv: Option<u64>,
+    burst_at_recv: Option<u64>,
     offset: Option<i64>,
 }
 
 impl ClockSkewTracker {
+    const fn reset_anchor(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
+        self.anchor_sample_ts = Some(sample_ts_ms);
+        self.anchor_recv = Some(received_at_ms);
+        self.last_sample_ts = Some(sample_ts_ms);
+        self.last_recv = Some(received_at_ms);
+        self.calibrated_at_recv = None;
+    }
+
     /// Seeds the baseline timestamp from a freshly received backfill without calibrating offset yet.
     pub fn seed_backfill(&mut self, latest_sample_ts_ms: u64, received_at_ms: u64) {
         if self
             .last_sample_ts
             .is_none_or(|prev| latest_sample_ts_ms < prev)
         {
-            self.last_sample_ts = Some(latest_sample_ts_ms);
-            self.last_recv = Some(received_at_ms);
+            self.reset_anchor(latest_sample_ts_ms, received_at_ms);
+            self.burst_at_recv = None;
             self.offset = None;
         }
     }
@@ -997,52 +1009,76 @@ impl ClockSkewTracker {
     /// Records a live `PeerUpdate::Tick` received at client wall-clock `received_at_ms`.
     ///
     /// Keeps the calibration anchor across fast sub-250ms ticks and 250ms UI poll batches until
-    /// both elapsed sample and wall time reach 250ms, re-anchors on peer/client clock rollbacks,
-    /// and rejects burst-drained queued frames and frozen buffers.
+    /// both elapsed sample and wall time reach 250ms, holds the anchor steady within a poll
+    /// timestamp so multi-frame bursts invalidate tentative offsets, re-anchors on clock
+    /// rollbacks, and ignores frozen buffers.
     pub fn observe_live_tick(&mut self, sample_ts_ms: u64, received_at_ms: u64) {
         let Some((prev_ts, prev_recv)) = self.last_sample_ts.zip(self.last_recv) else {
-            self.last_sample_ts = Some(sample_ts_ms);
-            self.last_recv = Some(received_at_ms);
+            self.reset_anchor(sample_ts_ms, received_at_ms);
+            self.burst_at_recv = None;
             return;
         };
         if sample_ts_ms == prev_ts {
             return;
         }
         if sample_ts_ms < prev_ts || received_at_ms < prev_recv {
-            self.last_sample_ts = Some(sample_ts_ms);
-            self.last_recv = Some(received_at_ms);
+            self.reset_anchor(sample_ts_ms, received_at_ms);
+            self.burst_at_recv = None;
             self.offset = None;
             return;
         }
-        let delta_sample = sample_ts_ms - prev_ts;
-        let delta_wall = received_at_ms - prev_recv;
-        let max_jitter = (delta_sample / 4).clamp(250, 1_000);
 
-        if delta_wall < 250 || delta_sample < 250 {
-            // Keep the anchor across fast ticks and 250ms UI poll batches until both sample and
-            // wall deltas reach 250ms; re-anchor immediately on burst drains or stalls.
-            if delta_sample > 120_000
-                || delta_wall > 120_000
-                || delta_wall.abs_diff(delta_sample) > max_jitter
-            {
-                self.last_sample_ts = Some(sample_ts_ms);
-                self.last_recv = Some(received_at_ms);
-            }
+        // Remaining frames drained within an already-detected burst poll only advance the anchor.
+        if self.burst_at_recv == Some(received_at_ms) {
+            self.reset_anchor(sample_ts_ms, received_at_ms);
+            return;
+        }
+        self.burst_at_recv = None;
+
+        // Once wall time advances past a poll that calibrated, promote the end of that poll to
+        // become the next calibration anchor.
+        if received_at_ms > prev_recv && self.calibrated_at_recv == Some(prev_recv) {
+            self.anchor_sample_ts = Some(prev_ts);
+            self.anchor_recv = Some(prev_recv);
+            self.calibrated_at_recv = None;
+        }
+
+        let (anchor_ts, anchor_recv) = self
+            .anchor_sample_ts
+            .zip(self.anchor_recv)
+            .unwrap_or((prev_ts, prev_recv));
+        let delta_sample = sample_ts_ms.saturating_sub(anchor_ts);
+        let delta_wall = received_at_ms.saturating_sub(anchor_recv);
+        let max_jitter = (delta_sample / 4).clamp(249, 1_000);
+
+        self.last_sample_ts = Some(sample_ts_ms);
+        self.last_recv = Some(received_at_ms);
+
+        // Samples advancing faster than wall time + jitter indicate a burst-drained queue: clear
+        // any tentative offset and suppress calibration for the rest of this poll.
+        if delta_sample > delta_wall.saturating_add(max_jitter) {
+            self.reset_anchor(sample_ts_ms, received_at_ms);
+            self.burst_at_recv = Some(received_at_ms);
+            self.offset = None;
             return;
         }
 
-        if delta_sample <= 120_000
-            && delta_wall <= 120_000
-            && delta_wall.abs_diff(delta_sample) <= max_jitter
+        if delta_sample > 120_000
+            || delta_wall > 120_000
+            || delta_wall.abs_diff(delta_sample) > max_jitter
         {
+            self.reset_anchor(sample_ts_ms, received_at_ms);
+            return;
+        }
+
+        if delta_wall >= 250 && delta_sample >= 250 {
             self.offset = Some(
                 received_at_ms
                     .cast_signed()
                     .saturating_sub(sample_ts_ms.cast_signed()),
             );
+            self.calibrated_at_recv = Some(received_at_ms);
         }
-        self.last_sample_ts = Some(sample_ts_ms);
-        self.last_recv = Some(received_at_ms);
     }
 
     /// Explicitly sets an observed clock offset (`client_ms - peer_ms`).
@@ -3076,6 +3112,17 @@ mod tests {
             burst.observe_live_tick(70_000 + i * 100, 100_000);
         }
         assert_eq!(burst.offset_ms(), None);
+
+        // Two-poll burst drain (10 queued 100ms frames all drained at wall 100_250) must clear
+        // any tentative calibration and end uncalibrated, then recover on real-time ticks.
+        let mut two_poll_burst = ClockSkewTracker::default();
+        two_poll_burst.observe_live_tick(70_000, 100_000);
+        for i in 1_u64..=10 {
+            two_poll_burst.observe_live_tick(70_000 + i * 100, 100_250);
+        }
+        assert_eq!(two_poll_burst.offset_ms(), None);
+        two_poll_burst.observe_live_tick(72_000, 101_250);
+        assert_eq!(two_poll_burst.offset_ms(), Some(29_250));
 
         // Backfill rollback re-anchors cleanly so following live ticks calibrate the new clock.
         let mut bf = ClockSkewTracker::default();
