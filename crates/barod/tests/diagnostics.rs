@@ -1177,7 +1177,7 @@ fn read_local_auth_file_rejects_symlinks_non_loopback_and_invalid_tokens() -> Te
     use std::io::ErrorKind;
 
     let dir = scratch_dir("local-auth-validate")?;
-    let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let valid_token = "a".repeat(64);
 
     let write_case = |name: &str, body: &str| -> TestResult<PathBuf> {
         let path = dir.join(name);
@@ -1214,7 +1214,10 @@ fn read_local_auth_file_rejects_symlinks_non_loopback_and_invalid_tokens() -> Te
 
     let bad_hex = write_case(
         "bad_hex.auth",
-        r#"{"addr":"127.0.0.1:47621","token":"zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        &format!(
+            r#"{{"addr":"127.0.0.1:47621","token":"zz{}"}}"#,
+            "a".repeat(62)
+        ),
     )?;
     assert_eq!(
         read_local_auth_file(&bad_hex).expect_err("bad hex").kind(),
