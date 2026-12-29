@@ -332,6 +332,7 @@ struct JumpSimCollector {
     inner: SimCollector,
     host_id: HostId,
     offset_ms: std::sync::Arc<AtomicU64>,
+    post_jump_ticks: std::sync::Arc<AtomicU64>,
 }
 
 impl baro_core::collector::Collector for JumpSimCollector {
@@ -339,10 +340,12 @@ impl baro_core::collector::Collector for JumpSimCollector {
         &mut self,
     ) -> Result<baro_core::types::SystemSnapshot, baro_core::collector::CollectError> {
         let mut snap = self.inner.collect()?;
+        let offset = self.offset_ms.load(Ordering::Acquire);
         snap.host.id = self.host_id.clone();
-        snap.timestamp_ms = snap
-            .timestamp_ms
-            .saturating_add(self.offset_ms.load(Ordering::Acquire));
+        snap.timestamp_ms = snap.timestamp_ms.saturating_add(offset);
+        if offset > 0 {
+            self.post_jump_ticks.fetch_add(1, Ordering::Release);
+        }
         Ok(snap)
     }
 }
@@ -350,6 +353,7 @@ impl baro_core::collector::Collector for JumpSimCollector {
 fn spawn_jump_sim_daemon(
     host_label: &str,
     offset_ms: std::sync::Arc<AtomicU64>,
+    post_jump_ticks: std::sync::Arc<AtomicU64>,
 ) -> TestResult<(DaemonServer, SocketAddr, thread::JoinHandle<()>)> {
     let mut sim = SimCollector::with_scenario(17, SimScenario::MlDataloader);
     let mut preseed = sim.preseed_history(3);
@@ -362,6 +366,7 @@ fn spawn_jump_sim_daemon(
             inner: sim,
             host_id,
             offset_ms,
+            post_jump_ticks,
         },
         DaemonConfig {
             tick_ms: 100,
@@ -377,8 +382,12 @@ fn spawn_jump_sim_daemon(
 #[test]
 fn supervisor_recovers_after_suspend_wake_with_explicit_gap_and_upgrades_route() -> TestResult {
     let offset_ms = std::sync::Arc::new(AtomicU64::new(0));
-    let (server, addr, accept_h) =
-        spawn_jump_sim_daemon("wake-host", std::sync::Arc::clone(&offset_ms))?;
+    let post_jump_ticks = std::sync::Arc::new(AtomicU64::new(0));
+    let (server, addr, accept_h) = spawn_jump_sim_daemon(
+        "wake-host",
+        std::sync::Arc::clone(&offset_ms),
+        std::sync::Arc::clone(&post_jump_ticks),
+    )?;
     let manager = MultiHostManager::start_with_config(
         vec![PeerSpec::Remote {
             label: HostId::new("wake-host")?,
@@ -435,8 +444,17 @@ fn supervisor_recovers_after_suspend_wake_with_explicit_gap_and_upgrades_route()
     assert!(saw_suspended);
 
     // Simulate a 30-second sleep jump that exceeds history depth so wake produces an unbridged gap.
+    // Wait until a 3rd post-jump collect starts so both prior post-jump frames have evicted all
+    // pre-jump entries from the 2-slot daemon ring.
     offset_ms.store(30_000, Ordering::Release);
-    thread::sleep(Duration::from_millis(250));
+    let evict_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < evict_deadline && post_jump_ticks.load(Ordering::Acquire) < 3 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        post_jump_ticks.load(Ordering::Acquire) >= 3,
+        "daemon did not evict pre-jump ring entries before wake"
+    );
     manager.notify_system_wake();
 
     let mut post_wake_tick = None;
