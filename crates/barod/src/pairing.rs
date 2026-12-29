@@ -1297,6 +1297,15 @@ impl PairHelperClient {
         let check_conn =
             self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
         if let Some(relay) = relay_url {
+            let check_conn = if let Some(conn) = check_conn {
+                Some(conn)
+            } else {
+                // Failed reconciliation (e.g. a stale helper that could not be stopped) returns
+                // `Ok(None)`; reconnect so relay validation is never skipped before dialing.
+                let connect_timeout =
+                    live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+                probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+            };
             // Connecting may have used up the budget or outlasted the caller.
             let status_timeout = live_pair_timeout(deadline, shutdown, Duration::from_secs(2))?;
             if let Some(mut check_conn) = check_conn {
@@ -3563,6 +3572,53 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(methods, ["status"], "denied relay check must not dial");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_reconciliation_still_validates_relay_status_before_dial() {
+        let (dir, base) = test_client("pair_reconcile_relay");
+        let mut cfg = base.config.clone();
+        cfg.baro_tcp_target = Some(String::from("127.0.0.1:7002"));
+        let client = PairHelperClient::new(cfg);
+        // Stale target with pid 0 forces stop_verified_helper_under_lock to return false once
+        // helper.shutdown is refused, so ensure_helper_running_locked returns Ok(None).
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid: 0,
+                target: Some(String::from("127.0.0.1:7001")),
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let srv = spawn_fake_helper(
+            &client.config.socket_path,
+            std::sync::Arc::clone(&stop),
+            |method| match method {
+                "helper.shutdown" => r#"{"ok":false,"status":500,"error":"cannot stop"}"#,
+                "status" => {
+                    r#"{"ok":true,"status":200,"result":{"endpoint_id":"1111111111111111111111111111111111111111111111111111111111111111","endpoint_online":true,"relay_url":"https://other-relay.example.com/","direct_addrs":[],"policy_enabled":true,"active_peers":[],"pending_invites":[]}}"#
+                }
+                _ => r#"{"ok":true,"status":200,"result":{}}"#,
+            },
+        );
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let err = client
+            .dial_baro_stream(&peer, Some("https://relay.example.com/"), &[])
+            .expect_err("conflicting relay on unreconciled helper must fail before dial");
+        stop.store(true, Ordering::Release);
+        let methods = srv.join().expect("join helper");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(err, PairHelperError::InvalidArgument(ref msg) if msg.contains("conflicts with running baro-net-pair relay")),
+            "{err:?}"
+        );
+        assert_eq!(
+            methods,
+            ["helper.shutdown", "status"],
+            "failed reconciliation skipped relay validation or went on to dial: {methods:?}"
+        );
     }
 
     #[cfg(unix)]
