@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod automation_cli;
 #[cfg(unix)]
 mod hangup;
 mod history;
@@ -249,6 +250,12 @@ struct Cli {
 enum Command {
     /// List retained local samples or compare two samples with the Default lens.
     History(history::HistoryArgs),
+    /// Describe the automation contract: schemas, units, scopes, error and exit codes.
+    Capabilities(automation_cli::CapabilitiesArgs),
+    /// Query recorded telemetry over a bounded range, optionally scoped to one session.
+    Query(automation_cli::QueryArgs),
+    /// Stream read-only telemetry events as `baro.events.v1` NDJSON.
+    Events(automation_cli::EventsArgs),
     /// Manage saved workload lenses.
     Lenses {
         #[command(subcommand)]
@@ -719,9 +726,16 @@ fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::
 
 fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
     let raw_args = normalize_positional_handoff_args(std::env::args_os().collect());
-    let matches = match Cli::command().try_get_matches_from(raw_args) {
+    let matches = match Cli::command().try_get_matches_from(&raw_args) {
         Ok(matches) => matches,
         Err(err) => {
+            if !matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) && let Some(inv) = automation_cli::detect_automation_command(&raw_args)
+            {
+                return Err(automation_cli::emit_parse_error(inv, &err));
+            }
             if err.kind() == clap::error::ErrorKind::ArgumentConflict {
                 let rendered = err.to_string();
                 if rendered.contains("--open-report") && rendered.contains("--once") {
@@ -911,6 +925,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         reject_misplaced_top_level_flags(&cli)?;
         match cmd {
             Command::History(args) => return history::run(&args),
+            Command::Capabilities(args) => return automation_cli::run_capabilities(&args),
+            Command::Query(args) => return automation_cli::run_query(&args),
+            Command::Events(args) => return automation_cli::run_events_cmd(&args),
             Command::Lenses { action } => return Ok(lenses::run(action)?),
             Command::Hosts { action } => return handle_hosts_cmd(&action),
             Command::Pair { action } => return handle_pair_cmd(&action),

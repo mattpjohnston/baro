@@ -290,7 +290,7 @@ fn wide_unicode_cjk_names_keep_columns_aligned_and_multi_gpu_renders_indexed_lab
     assert!(rendered.contains("GPU 0"));
     assert!(rendered.contains("GPU 1"));
     assert!(rendered.contains("训练"));
-    assert!(rendered.contains("Session: baro:train"));
+    assert!(rendered.contains("Session: Declared · baro:train"));
     assert!(rendered.contains("1010"));
 
     // Confirm CJK workload row `%` sits at the exact same terminal cell x as ASCII workload row.

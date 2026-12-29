@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
+use baro_core::automation::attribute_workload;
 use baro_core::history::HistoryStore;
 use baro_core::hosts::{PeerStatus, PeerSummary};
 use baro_core::lens::{EvaluatedView, evaluate_frame_health, evaluate_gpu_health};
@@ -2927,6 +2928,7 @@ fn render_empty_inspector(
 fn push_inspector_metadata(
     lines: &mut Vec<Line<'static>>,
     wl: &StabilizedWorkload,
+    session: &str,
     meta_budget: usize,
     max_cols: usize,
     palette: &ThemePalette,
@@ -2961,13 +2963,13 @@ fn push_inspector_metadata(
     );
     // Decide metadata row count purely from pane geometry so live state/metric changes
     // (e.g. Active -> Pressured or 60% -> 680%) never shift `Process tree` rows vertically.
-    let has_session = wl.group.session_tag.is_some();
-    let split_state =
-        max_cols <= SPLIT_STATE_MAX_COLS && meta_budget >= 3 + usize::from(has_session);
+    // The session row is always present (standalone workloads say so), so whether a workload
+    // carries a tag never changes the layout either.
+    let split_state = max_cols <= SPLIT_STATE_MAX_COLS && meta_budget >= 4;
     let state_rows = if split_state { 2 } else { 1 };
     let extra_meta = meta_budget.saturating_sub(state_rows);
-    let show_session = has_session && extra_meta >= 1;
-    let show_dir = extra_meta > usize::from(show_session);
+    let show_session = extra_meta >= 1;
+    let show_dir = extra_meta >= 2;
     let sec = Style::default().fg(palette.text_secondary);
 
     if show_dir {
@@ -2976,9 +2978,9 @@ fn push_inspector_metadata(
             sec,
         )));
     }
-    if show_session && let Some(tag) = &wl.group.session_tag {
+    if show_session {
         lines.push(Line::from(Span::styled(
-            truncate(&format!(" Session: {tag}"), max_cols),
+            truncate(&format!(" Session: {session}"), max_cols),
             sec,
         )));
     }
@@ -3052,7 +3054,11 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
             .fg(palette.text_primary)
             .add_modifier(Modifier::BOLD),
     ))];
-    push_inspector_metadata(&mut lines, wl, meta_budget, max_cols, palette);
+    let processes = state
+        .active_snapshot()
+        .map_or(&[][..], |snap| snap.processes.as_slice());
+    let session = attribute_workload(&wl.group, processes).summary();
+    push_inspector_metadata(&mut lines, wl, &session, meta_budget, max_cols, palette);
     if lines.len() < height {
         lines.push(Line::from(Span::styled(
             " Process tree",

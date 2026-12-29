@@ -681,6 +681,6 @@ fn is_session_boundary(name: &str) -> bool {
     )
 }
 
-fn is_shell(name: &str) -> bool {
+pub(crate) fn is_shell(name: &str) -> bool {
     matches!(name, "bash" | "zsh" | "sh" | "dash" | "fish" | "nu")
 }
