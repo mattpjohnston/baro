@@ -7,10 +7,11 @@ use std::process::Output;
 
 use baro_core::markers::{MAX_MARKERS_PER_PRODUCER_WINDOW, MarkerKind};
 use baro_core::report::{
-    IncidentReport, MAX_REPORT_JSON_BYTES, REPORT_SCHEMA_ID, REPORT_SCHEMA_VERSION,
-    RedactedFieldCategory, ReplaySourceKind,
+    CoverageStatus, IncidentReport, MAX_REPORT_JSON_BYTES, REPORT_SCHEMA_ID, REPORT_SCHEMA_VERSION,
+    RedactedFieldCategory, ReplaySourceKind, SamplingGap,
 };
 use baro_core::sim::{SimCollector, SimScenario};
+use baro_core::types::HealthState;
 use barod::server::{DaemonConfig, DaemonServer};
 
 fn run_baro(args: &[&str], hosts_path: Option<&Path>) -> std::io::Result<Output> {
@@ -219,26 +220,29 @@ fn assert_exported_demo_report(report: &IncidentReport, exported_stdout: &str) {
 }
 
 #[test]
-fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
+fn cli_report_reopens_the_selected_slowdown_and_sampling_gap_after_daemon_shutdown() {
+    let baseline_ms = 1_765_320_067_000_u64;
+    let target_ms = 1_765_320_081_000_u64;
     let dir = std::env::temp_dir().join(format!("baro-cli-daemon-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create daemon test dir");
     let fake_hosts = dir.join("hosts.json");
     let report_file = dir.join("daemon-report.json");
 
-    let mut sim = SimCollector::with_scenario(9, SimScenario::AgentsMemory);
-    let preseed = sim.preseed_history(12);
+    let mut sim = SimCollector::new(7);
+    let mut preseed = sim.preseed_history(92);
+    // Keep both chosen readings but omit five samples between them.
+    drop(preseed.drain(70..75));
     let daemon = DaemonServer::spawn(
         sim,
         DaemonConfig {
+            tick_ms: 60_000,
             preseed,
             ..DaemonConfig::default()
         },
     )
     .expect("spawn daemon");
     let (addr, server_handle) = daemon.serve_tcp("127.0.0.1:0").expect("serve tcp");
-    assert!(daemon.snapshot_count() >= 12);
-
     let host_uri = format!("tcp://{addr}");
     let report_str = report_file.to_str().expect("report path");
     let out = run_baro(
@@ -247,6 +251,14 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
             "export",
             "--host",
             &host_uri,
+            "--from-ms",
+            "1765320060000",
+            "--to-ms",
+            "1765320090000",
+            "--baseline-ms",
+            &baseline_ms.to_string(),
+            "--at-ms",
+            &target_ms.to_string(),
             "--alias",
             "tcp-peer-1",
             "--output",
@@ -266,7 +278,19 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).expect("utf8");
-    let report = IncidentReport::from_json_str(&stdout).expect("valid daemon report");
+    let inspect = run_baro(
+        &["report", "inspect", report_str, "--json"],
+        Some(&fake_hosts),
+    )
+    .expect("offline inspect after daemon shutdown");
+    assert!(
+        inspect.status.success(),
+        "offline inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let reopened = String::from_utf8(inspect.stdout).expect("utf8 offline report");
+    assert_eq!(reopened, stdout);
+    let report = IncidentReport::from_json_str(&reopened).expect("valid offline report");
     assert_eq!(report.host_alias.as_str(), "tcp-peer-1");
     assert_eq!(
         report.provenance.source_kind,
@@ -278,15 +302,24 @@ fn cli_report_export_fetches_retained_history_from_live_tcp_barod_daemon() {
         DaemonConfig::default().history_capacity.get(),
         "CLI daemon export must report daemon handshake capacity rather than retrieved sample count"
     );
-    assert!(report.coverage.sample_count >= 2);
+    assert_eq!(report.baseline.selected_timestamp_ms, Some(baseline_ms));
+    assert_eq!(report.baseline.selected_health, Some(HealthState::Healthy));
+    let target = report
+        .target_measurements
+        .expect("selected incident reading");
+    assert_eq!(target.timestamp_ms, target_ms);
+    assert_eq!(target.health, HealthState::Stalled);
+    assert_eq!(report.coverage.status, CoverageStatus::Sparse);
+    assert_eq!(report.coverage.sample_count, 26);
+    assert_eq!(
+        report.coverage.sampling_gaps,
+        [SamplingGap {
+            from_ms: 1_765_320_069_000,
+            to_ms: 1_765_320_075_000,
+            gap_ms: 6_000,
+        }]
+    );
     assert!(!report.redaction.automatic_upload);
-
-    let inspect = run_baro(
-        &["report", "inspect", report_str, "--json"],
-        Some(&fake_hosts),
-    )
-    .expect("offline inspect after daemon shutdown");
-    assert!(inspect.status.success());
 
     let _ = fs::remove_dir_all(&dir);
 }
