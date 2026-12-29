@@ -883,7 +883,13 @@ impl PairHelperClient {
         if !self.has_active_persisted_grants() {
             return Ok(false);
         }
-        self.spawn_helper_under_lock(None, Some(&target_str), admin_owned.as_deref(), None, None)?;
+        let _ = self.spawn_helper_under_lock(
+            None,
+            Some(&target_str),
+            admin_owned.as_deref(),
+            None,
+            None,
+        )?;
         Ok(true)
     }
 
@@ -915,7 +921,7 @@ impl PairHelperClient {
         {
             return Ok(false);
         }
-        self.ensure_helper_running_locked(&policy.effective, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy.effective, None, None, None)?;
         Ok(true)
     }
 
@@ -949,7 +955,7 @@ impl PairHelperClient {
         }
         let effective_grant_ttl = policy.effective_grant_ttl(req.grant_ttl_secs);
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let params = serde_json::json!({
             "scope": req.scope.to_helper_wire_scope(),
             "ttl_secs": req.ttl_secs,
@@ -1005,7 +1011,7 @@ impl PairHelperClient {
         }
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let mut direct_addrs = req.direct_addrs.clone();
         if direct_addrs.is_empty() {
             direct_addrs.clone_from(&self.config.direct_addrs);
@@ -1147,7 +1153,7 @@ impl PairHelperClient {
             return Ok(false);
         }
         let _lock = self.acquire_helper_lock_with_deadline(None, None)?;
-        self.spawn_helper_under_lock(None, None, None, None, None)?;
+        let _ = self.spawn_helper_under_lock(None, None, None, None, None)?;
         let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
         Ok(resp.revoked)
     }
@@ -1165,7 +1171,7 @@ impl PairHelperClient {
     ) -> Result<BaroHelperReply, PairHelperError> {
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
         } else {
@@ -1288,14 +1294,12 @@ impl PairHelperClient {
             }
         }
         let _ = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
-        self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
+        let check_conn =
+            self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
         if let Some(relay) = relay_url {
-            let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
-            if let Some(mut check_conn) =
-                probe_existing_control_within(&self.config.socket_path, connect_timeout)?
-            {
-                // Connecting may have used up the budget or outlasted the caller.
-                let status_timeout = live_pair_timeout(deadline, shutdown, Duration::from_secs(2))?;
+            // Connecting may have used up the budget or outlasted the caller.
+            let status_timeout = live_pair_timeout(deadline, shutdown, Duration::from_secs(2))?;
+            if let Some(mut check_conn) = check_conn {
                 match send_rpc_on_stream::<HelperStatusWire>(
                     &mut check_conn.stream,
                     check_conn.auth_token.as_deref(),
@@ -1322,6 +1326,8 @@ impl PairHelperClient {
                     Err(_) => {}
                 }
             }
+        } else {
+            drop(check_conn);
         }
 
         let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
@@ -1459,7 +1465,7 @@ impl PairHelperClient {
         relay_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<(), PairHelperError> {
+    ) -> Result<Option<LocalControlConn>, PairHelperError> {
         if !policy.remote_pairing_enabled {
             return Err(PairHelperError::PolicyDisabled(String::from(
                 "remote pairing disabled by device-policy.jsonc",
@@ -1486,25 +1492,29 @@ impl PairHelperClient {
             .load_helper_runtime()
             .is_some_and(|rt| runtime_stale(&rt));
         let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
-        if probe_existing_control_within(&self.config.socket_path, connect_timeout)?.is_some()
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
             && !needs_target_reconcile
         {
-            return Ok(());
+            return Ok(Some(conn));
         }
         let _lock = self.acquire_helper_lock_with_deadline(deadline, shutdown)?;
         let mut preserved_relay: Option<String> = None;
         let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
-        if probe_existing_control_within(&self.config.socket_path, connect_timeout)?.is_some() {
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+        {
             let prev_runtime = self.load_helper_runtime();
             let stale_target = prev_runtime.as_ref().is_some_and(runtime_stale);
             if !stale_target {
-                return Ok(());
+                return Ok(Some(conn));
             }
+            drop(conn);
             preserved_relay = prev_runtime
                 .and_then(|rt| rt.relay_url)
                 .filter(|u| policy.allows_relay_url(u));
             if !self.stop_verified_helper_under_lock(deadline, shutdown) {
-                return Ok(());
+                return Ok(None);
             }
         }
         let effective_relay = relay_override.or(preserved_relay.as_deref());
@@ -1517,6 +1527,48 @@ impl PairHelperClient {
         )
     }
 
+    /// Refuses to spawn a second helper when a control path already exists on disk and runtime
+    /// metadata identifies a live (or unverifiable) helper — e.g. when macOS XNU or Windows
+    /// Winsock reports `ConnectionRefused` on a full accept queue.
+    fn ensure_no_live_helper_behind_socket(
+        &self,
+        deadline: Option<Instant>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), PairHelperError> {
+        let Ok(meta) = fs::symlink_metadata(&self.config.socket_path) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() {
+            return Err(PairHelperError::PermissionDenied(format!(
+                "refusing to connect to symlink {}",
+                self.config.socket_path.display()
+            )));
+        }
+        let Some(runtime) = self.load_helper_runtime() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        match pid_matches_helper_socket(runtime.pid, &self.config.socket_path, deadline, shutdown) {
+            Some(false) => Ok(()),
+            Some(true) => Err(PairHelperError::Transport(String::from(
+                "running baro-net-pair helper is busy or refusing connections; refusing to spawn a second helper",
+            ))),
+            None => {
+                let _ = live_pair_timeout(deadline, shutdown, HELPER_START_TIMEOUT)?;
+                Err(PairHelperError::Transport(String::from(
+                    "timed out verifying whether existing baro-net-pair helper is still running",
+                )))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Non-Unix builds have no safe std PID verification under `#![forbid(unsafe_code)]`;
+            // spawning remains serialized by the exclusive helper lock.
+            let _ = (runtime, deadline, shutdown);
+            Ok(())
+        }
+    }
+
     fn spawn_helper_under_lock(
         &self,
         relay_override: Option<&str>,
@@ -1524,11 +1576,14 @@ impl PairHelperClient {
         admin_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<(), PairHelperError> {
+    ) -> Result<Option<LocalControlConn>, PairHelperError> {
         let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
-        if probe_existing_control_within(&self.config.socket_path, connect_timeout)?.is_some() {
-            return Ok(());
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+        {
+            return Ok(Some(conn));
         }
+        self.ensure_no_live_helper_behind_socket(deadline, shutdown)?;
         let Some(bin) = self.config.helper_bin.as_ref() else {
             return Err(PairHelperError::NotSupported(String::from(
                 "baro-net-pair helper binary is not installed",
@@ -1571,15 +1626,15 @@ impl PairHelperClient {
                 .clamp(CHILD_POLL_SLICE, CONTROL_CONNECT_TIMEOUT);
             let denial =
                 match probe_existing_control_within(&self.config.socket_path, connect_timeout) {
-                    Ok(Some(_)) => {
+                    Ok(Some(conn)) => {
                         let _ = self.save_helper_runtime(&HelperRuntimeMeta {
                             pid,
                             target: effective_cfg.baro_tcp_target.clone(),
                             admin_target: effective_admin,
                             relay_url: effective_cfg.relay_url.clone(),
                         });
-                        reap_child_in_background(child, false);
-                        return Ok(());
+                        reap_child_in_background(child);
+                        return Ok(Some(conn));
                     }
                     Ok(None) => None,
                     Err(err) => Some(err),
@@ -2115,21 +2170,32 @@ fn connect_existing_control_within(path: &Path, timeout: Duration) -> io::Result
     })
 }
 
-/// Canonicalizes only the parent directory so equivalent spellings share one bucket without
-/// following a symlink at the control path itself.
+/// Normalizes `.` and internal `..` segments lexically with zero filesystem I/O, so permit
+/// acquisition cannot stall on a hung filesystem and leaf symlinks are never followed.
 #[cfg(unix)]
 fn connect_pool_key(path: &Path) -> PathBuf {
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_parent) = fs::canonicalize(dir) {
-            return canon_parent.join(name);
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    let _ = normalized.pop();
+                } else {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
         }
     }
-    path.to_path_buf()
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
 }
 
 #[cfg(unix)]
@@ -2615,7 +2681,7 @@ fn abort_child_output(
     if exit_status.is_none() {
         let _ = child.kill();
         // Reaped off-thread because a process stuck in the kernel can outlive its SIGKILL.
-        reap_child_in_background(child, true);
+        reap_child_in_background(child);
     }
     None
 }
@@ -2900,61 +2966,72 @@ impl ChildReaper {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn submit(&self, mut child: std::process::Child, blocking_fallback: bool, allow_spawn: bool) {
+    fn take_fallback(&self, into: &mut Vec<std::process::Child>) {
+        let mut state = self.lock();
+        into.append(&mut state.fallback_pending);
+    }
+
+    fn submit_with_limits(
+        &'static self,
+        mut child: std::process::Child,
+        allow_spawn: bool,
+        queue_cap: usize,
+        fallback_cap: usize,
+    ) {
         if !matches!(child.try_wait(), Ok(None)) {
             return;
         }
-        let mut fallback_wait = {
-            let mut state = self.lock();
-            state
-                .fallback_pending
-                .retain_mut(|pending| matches!(pending.try_wait(), Ok(None)));
-            if allow_spawn && state.tx.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel(MAX_REAPER_QUEUE);
-                if std::thread::Builder::new()
-                    .name(String::from("barod-pair-reap"))
-                    .spawn(move || run_child_reaper(&rx))
-                    .is_ok()
-                {
-                    let mut still_pending = Vec::new();
-                    for pending in state.fallback_pending.drain(..) {
-                        match tx.try_send(pending) {
-                            Ok(()) => {}
-                            Err(
-                                std::sync::mpsc::TrySendError::Full(c)
-                                | std::sync::mpsc::TrySendError::Disconnected(c),
-                            ) => still_pending.push(c),
-                        }
+        let mut state = self.lock();
+        state
+            .fallback_pending
+            .retain_mut(|pending| matches!(pending.try_wait(), Ok(None)));
+        if allow_spawn && state.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(queue_cap);
+            if std::thread::Builder::new()
+                .name(String::from("barod-pair-reap"))
+                .spawn(move || run_child_reaper(self, &rx))
+                .is_ok()
+            {
+                let mut still_pending = Vec::new();
+                for pending in state.fallback_pending.drain(..) {
+                    match tx.try_send(pending) {
+                        Ok(()) => {}
+                        Err(
+                            std::sync::mpsc::TrySendError::Full(c)
+                            | std::sync::mpsc::TrySendError::Disconnected(c),
+                        ) => still_pending.push(c),
                     }
-                    state.fallback_pending = still_pending;
-                    state.tx = Some(tx);
                 }
+                state.fallback_pending = still_pending;
+                state.tx = Some(tx);
             }
-            if let Some(ref tx) = state.tx {
-                match tx.try_send(child) {
-                    Ok(()) => return,
-                    Err(std::sync::mpsc::TrySendError::Disconnected(c)) => {
-                        state.tx = None;
-                        child = c;
-                    }
-                    Err(std::sync::mpsc::TrySendError::Full(c)) => child = c,
+        }
+        if let Some(ref tx) = state.tx {
+            match tx.try_send(child) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::TrySendError::Disconnected(c)) => {
+                    state.tx = None;
+                    child = c;
                 }
+                Err(std::sync::mpsc::TrySendError::Full(c)) => child = c,
             }
-            if state.fallback_pending.len() < MAX_REAPER_FALLBACK || !blocking_fallback {
-                state.fallback_pending.push(child);
-                return;
-            }
-            // Extreme saturation fallback: when no reaper thread can accept the killed child and
-            // the retry queue is full, wait synchronously rather than dropping it unreaped.
-            child
-        };
-        let _ = fallback_wait.wait();
+        }
+        if state.fallback_pending.len() < fallback_cap {
+            state.fallback_pending.push(child);
+        }
+        // When both the reaper channel and fallback_pending are saturated with live/wedged
+        // children (or thread creation failed with fallback_cap children retained), drop `child`
+        // non-blockingly rather than calling wait() on a D-state process or exceeding the bound.
     }
 }
 
-fn run_child_reaper(rx: &std::sync::mpsc::Receiver<std::process::Child>) {
+fn run_child_reaper(
+    reaper: &'static ChildReaper,
+    rx: &std::sync::mpsc::Receiver<std::process::Child>,
+) {
     let mut children: Vec<std::process::Child> = Vec::new();
     loop {
+        reaper.take_fallback(&mut children);
         if children.is_empty() {
             let Ok(child) = rx.recv() else {
                 return;
@@ -2970,12 +3047,13 @@ fn run_child_reaper(rx: &std::sync::mpsc::Receiver<std::process::Child>) {
         while let Ok(child) = rx.try_recv() {
             children.push(child);
         }
+        reaper.take_fallback(&mut children);
         children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 }
 
-fn reap_child_in_background(child: std::process::Child, blocking_fallback: bool) {
-    CHILD_REAPER.submit(child, blocking_fallback, true);
+fn reap_child_in_background(child: std::process::Child) {
+    CHILD_REAPER.submit_with_limits(child, true, MAX_REAPER_QUEUE, MAX_REAPER_FALLBACK);
 }
 
 fn send_rpc_on_stream<T: serde::de::DeserializeOwned>(
@@ -3447,6 +3525,7 @@ mod tests {
             );
             let err = client
                 .spawn_helper_under_lock(None, None, None, None, None)
+                .map(|_| ())
                 .expect_err("spawn must refuse untrusted control path");
             assert!(
                 matches!(err, PairHelperError::PermissionDenied(_)),
@@ -3824,31 +3903,21 @@ methods = []
 try:
     old, _ = s.accept()
     old.close()
-    s.settimeout(0.3)
-    end = time.monotonic() + 1.0
-    while time.monotonic() < end:
-        try:
-            conn, _ = s.accept()
-        except socket.timeout:
+    s.settimeout(0.5)
+    conn, _ = s.accept()
+    conn.settimeout(0.4)
+    buf = b''
+    while b'\\n' not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
             break
-        conn.settimeout(0.4)
-        buf = b''
-        while b'\\n' not in buf:
-            try:
-                chunk = conn.recv(4096)
-            except socket.timeout:
-                break
-            if not chunk:
-                break
-            buf += chunk
-        if buf.strip():
-            req = json.loads(buf.splitlines()[0])
-            methods.append(req.get('method', ''))
-            open(saw_path, 'w').close()
-            time.sleep(1.2)
-            conn.close()
-            break
-        conn.close()
+        buf += chunk
+    if buf.strip():
+        req = json.loads(buf.splitlines()[0])
+        methods.append(req.get('method', ''))
+        open(saw_path, 'w').close()
+        time.sleep(1.2)
+    conn.close()
 except Exception:
     pass
 with open(log_path, 'w') as f:
@@ -4077,33 +4146,113 @@ s.close()
 
     #[cfg(unix)]
     #[test]
-    // REASON(2026-12-29): Needs a real killed child to verify the reaper fallback retry queue without spawning threads.
+    // REASON(2026-12-29): Needs real child processes to prove the reaper thread sweeps fallback_pending and enforces its cap.
     #[allow(clippy::disallowed_types)]
-    fn child_reaper_tracks_and_reaps_via_fallback_queue_when_spawn_disabled() {
-        let reaper = ChildReaper::new();
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exec sleep 30"])
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("spawn child");
-        let pid = rustix::process::Pid::from_child(&child);
-        let _ = child.kill();
+    fn child_reaper_sweeps_fallback_queue_and_enforces_cap() {
+        static TEST_REAPER: ChildReaper = ChildReaper::new();
+        static CAPPED_REAPER: ChildReaper = ChildReaper::new();
+        let spawn_sleeper = || {
+            std::process::Command::new("sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn child")
+        };
 
-        reaper.submit(child, false, false);
+        // Start TEST_REAPER with one live child so its polling thread sweeps every 50 ms.
+        let live_filler = spawn_sleeper();
+        let live_pid = rustix::process::Pid::from_child(&live_filler);
+        TEST_REAPER.submit_with_limits(live_filler, true, 1, 2);
+
+        // Place a killed child directly in fallback_pending; the running reaper thread itself must
+        // sweep and reap it without any manual drain or subsequent submit().
+        let mut killed = spawn_sleeper();
+        let killed_pid = rustix::process::Pid::from_child(&killed);
+        let _ = killed.kill();
+        TEST_REAPER.lock().fallback_pending.push(killed);
         assert!(
             poll_teardown(None, None, || {
-                let mut state = reaper.lock();
-                state
-                    .fallback_pending
-                    .retain_mut(|pending| matches!(pending.try_wait(), Ok(None)));
-                state.fallback_pending.is_empty()
+                TEST_REAPER.lock().fallback_pending.is_empty()
+                    && rustix::process::test_kill_process(killed_pid).is_err()
             }),
-            "fallback queue did not reap exited child"
+            "running reaper thread did not sweep fallback_pending"
         );
+        // Clean up the live filler child via signal so TEST_REAPER reaps it too.
+        let _ = rustix::process::kill_process(live_pid, rustix::process::Signal::KILL);
+        assert!(poll_teardown(None, None, || {
+            rustix::process::test_kill_process(live_pid).is_err()
+        }));
+
+        // With spawning disabled, fallback_pending must strictly enforce its cap even for live children.
+        let mut pids = Vec::new();
+        for _ in 0..3 {
+            let child = spawn_sleeper();
+            pids.push(rustix::process::Pid::from_child(&child));
+            CAPPED_REAPER.submit_with_limits(child, false, 1, 2);
+        }
+        assert_eq!(CAPPED_REAPER.lock().fallback_pending.len(), 2);
+        for pid in pids {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        for mut pending in CAPPED_REAPER.lock().fallback_pending.drain(..) {
+            let _ = pending.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-29): Spawns a live fake helper process behind a stale socket file to simulate macOS/Windows ConnectionRefused backlog saturation.
+    #[allow(clippy::disallowed_types)]
+    fn connection_refused_with_live_helper_refuses_second_spawn() {
+        let (dir, base) = test_client("pair_connrefused_live");
+        let marker = dir.join("spawned");
+        let helper_bin = dir.join("fake-helper.sh");
+        fs::write(
+            &helper_bin,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .expect("write helper");
+        fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let mut cfg = base.config.clone();
+        cfg.helper_bin = Some(helper_bin);
+        let client = PairHelperClient::new(cfg);
+
+        // Dropping the listener leaves a socket path on disk whose connect returns ConnectionRefused.
+        drop(std::os::unix::net::UnixListener::bind(&client.config.socket_path).expect("bind"));
+        let mut live = std::process::Command::new("sh")
+            .args(["-c", "trap 'exit 0' INT; while :; do sleep 0.05; done"])
+            .args(["baro-net-pair", "--uds-path"])
+            .arg(&client.config.socket_path)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn live helper");
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid: live.id(),
+                target: None,
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+
+        let policy = DevicePolicy::default_workstation();
+        let err = client
+            .ensure_helper_running_locked(&policy, None, None, None)
+            .map(|_| ())
+            .expect_err("live helper behind ConnectionRefused must not trigger a second spawn");
+        assert!(matches!(err, PairHelperError::Transport(_)), "{err:?}");
+        assert!(!marker.exists(), "spawned a second helper over a live PID");
+        assert!(matches!(live.try_wait(), Ok(None)));
+
+        // Once the helper actually exits (ESRCH), spawning is allowed again.
+        let _ = live.kill();
+        let _ = live.wait();
         assert!(
-            rustix::process::test_kill_process(pid).is_err(),
-            "child was still unreaped after fallback drain"
+            client
+                .ensure_no_live_helper_behind_socket(None, None)
+                .is_ok()
         );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -4290,14 +4439,18 @@ s.close()
         assert_eq!(POOL.lock().total, 0);
         assert!(POOL.lock().by_path.is_empty());
 
-        // 2. Canonical pool keys collapse `.` segments without following a leaf symlink.
+        // 2. Lexical pool keys collapse `.` and internal `..` with zero I/O and never follow symlinks.
         let (key_dir, _) = test_client("pair_pool_key");
         let real = key_dir.join("real.sock");
         let link = key_dir.join("link.sock");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         assert_eq!(
             connect_pool_key(&real),
-            connect_pool_key(&key_dir.join(".").join("real.sock"))
+            connect_pool_key(&key_dir.join(".").join("sub").join("..").join("real.sock"))
+        );
+        assert_eq!(
+            connect_pool_key(Path::new("../a/./b.sock")),
+            PathBuf::from("../a/b.sock")
         );
         assert_ne!(connect_pool_key(&link), connect_pool_key(&real));
         let _ = fs::remove_dir_all(&key_dir);
