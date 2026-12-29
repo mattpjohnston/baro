@@ -11,6 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -51,9 +52,36 @@ const MAX_REASON_CHARS: usize = 160;
 const HELPER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_JOIN_TIMEOUT: Duration = Duration::from_secs(310);
 const HELPER_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// A healthy Unix connect is immediate, so this only bounds a stalled helper; it leaves room for a
+/// heavily loaded host because running out is reported as an error, not as an absent helper.
+#[cfg(unix)]
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(not(unix))]
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Unix connects allowed in flight at once across all paths, which caps the threads and
+/// descriptors that stalled helpers can pin.
+#[cfg(unix)]
+const MAX_CONTROL_CONNECTS: usize = 8;
+/// Unix connects allowed in flight per canonical path so one stalled socket cannot starve healthy
+/// unrelated sockets.
+#[cfg(unix)]
+const MAX_CONTROL_CONNECTS_PER_PATH: usize = 2;
+/// Longest a single `ps` ownership lookup may take, however generous the caller's deadline.
+#[cfg(unix)]
+const PID_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const MAX_PID_CHECK_OUTPUT_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+const MAX_PID_CHECK_STDERR_BYTES: usize = 64 * 1024;
+const MAX_REAPER_QUEUE: usize = 64;
+const MAX_REAPER_FALLBACK: usize = 64;
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CHILD_POLL_SLICE: Duration = Duration::from_millis(25);
 const HELPER_POLL_SLICE: Duration = Duration::from_millis(200);
 static PAIR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static CONTROL_CONNECTS: ConnectPool = ConnectPool::new();
+static CHILD_REAPER: ChildReaper = ChildReaper::new();
 
 /// Result of evaluating an OS-protected `device-policy.jsonc` file with fail-closed semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,16 +621,17 @@ impl PairHelperClient {
     /// Inspects pairing helper status and active grants WITHOUT spawning the helper when idle.
     ///
     /// # Errors
-    /// Returns [`PairHelperError::Transport`] only if an already-running helper returns malformed data.
+    /// Returns [`PairHelperError::PermissionDenied`] when the control socket is refused, or
+    /// [`PairHelperError::Transport`] when a running helper stalls or returns malformed data.
     pub fn status(&self) -> Result<PairingStatus, PairHelperError> {
         let policy = self.evaluate_policy();
         let policy_path = policy.path.display().to_string();
 
         if !policy.effective.remote_pairing_enabled {
-            return Ok(self.status_when_policy_disabled(&policy, policy_path));
+            return self.status_when_policy_disabled(&policy, policy_path);
         }
 
-        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path) {
+        if let Some(mut conn) = probe_existing_control(&self.config.socket_path)? {
             let wire: HelperStatusWire = send_rpc_on_stream(
                 &mut conn.stream,
                 conn.auth_token.as_deref(),
@@ -854,7 +883,13 @@ impl PairHelperClient {
         if !self.has_active_persisted_grants() {
             return Ok(false);
         }
-        self.spawn_helper_under_lock(None, Some(&target_str), admin_owned.as_deref(), None, None)?;
+        let _ = self.spawn_helper_under_lock(
+            None,
+            Some(&target_str),
+            admin_owned.as_deref(),
+            None,
+            None,
+        )?;
         Ok(true)
     }
 
@@ -886,7 +921,7 @@ impl PairHelperClient {
         {
             return Ok(false);
         }
-        self.ensure_helper_running_locked(&policy.effective, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy.effective, None, None, None)?;
         Ok(true)
     }
 
@@ -920,7 +955,7 @@ impl PairHelperClient {
         }
         let effective_grant_ttl = policy.effective_grant_ttl(req.grant_ttl_secs);
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let params = serde_json::json!({
             "scope": req.scope.to_helper_wire_scope(),
             "ttl_secs": req.ttl_secs,
@@ -976,7 +1011,7 @@ impl PairHelperClient {
         }
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let mut direct_addrs = req.direct_addrs.clone();
         if direct_addrs.is_empty() {
             direct_addrs.clone_from(&self.config.direct_addrs);
@@ -1095,12 +1130,13 @@ impl PairHelperClient {
     /// grant matches `peer_id`, returns `Ok(false)` without starting the helper.
     ///
     /// # Errors
-    /// Returns [`PairHelperError`] when the helper is unavailable or rejects revocation.
+    /// Returns [`PairHelperError`] when the control socket is refused, or the helper is unavailable
+    /// or rejects revocation.
     pub fn revoke_peer(&self, peer_id: &EndpointIdHex) -> Result<bool, PairHelperError> {
         let params = serde_json::json!({
             "peer_eid": peer_id.as_str(),
         });
-        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path) {
+        if let Some(mut conn) = probe_existing_control(&self.config.socket_path)? {
             let resp: RevokeWire = send_rpc_on_stream(
                 &mut conn.stream,
                 conn.auth_token.as_deref(),
@@ -1117,7 +1153,7 @@ impl PairHelperClient {
             return Ok(false);
         }
         let _lock = self.acquire_helper_lock_with_deadline(None, None)?;
-        self.spawn_helper_under_lock(None, None, None, None, None)?;
+        let _ = self.spawn_helper_under_lock(None, None, None, None, None)?;
         let resp: RevokeWire = self.call_rpc("pairing.revoke", params, HELPER_RPC_TIMEOUT)?;
         Ok(resp.revoked)
     }
@@ -1135,7 +1171,7 @@ impl PairHelperClient {
     ) -> Result<BaroHelperReply, PairHelperError> {
         let policy = self.enforce_policy_enabled()?;
 
-        self.ensure_helper_running_locked(&policy, None, None, None)?;
+        let _ = self.ensure_helper_running_locked(&policy, None, None, None)?;
         let addrs = if direct_addrs.is_empty() {
             &self.config.direct_addrs
         } else {
@@ -1258,10 +1294,21 @@ impl PairHelperClient {
             }
         }
         let _ = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
-        self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
+        let check_conn =
+            self.ensure_helper_running_locked(&policy, relay_url, shutdown, deadline)?;
         if let Some(relay) = relay_url {
-            let status_timeout = bounded_pair_timeout(deadline, Duration::from_secs(2))?;
-            if let Some(mut check_conn) = probe_existing_control(&self.config.socket_path)? {
+            let check_conn = if let Some(conn) = check_conn {
+                Some(conn)
+            } else {
+                // Failed reconciliation (e.g. a stale helper that could not be stopped) returns
+                // `Ok(None)`; reconnect so relay validation is never skipped before dialing.
+                let connect_timeout =
+                    live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+                probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+            };
+            // Connecting may have used up the budget or outlasted the caller.
+            let status_timeout = live_pair_timeout(deadline, shutdown, Duration::from_secs(2))?;
+            if let Some(mut check_conn) = check_conn {
                 match send_rpc_on_stream::<HelperStatusWire>(
                     &mut check_conn.stream,
                     check_conn.auth_token.as_deref(),
@@ -1288,16 +1335,17 @@ impl PairHelperClient {
                     Err(_) => {}
                 }
             }
+        } else {
+            drop(check_conn);
         }
 
-        let write_timeout = bounded_pair_timeout(deadline, HELPER_RPC_TIMEOUT)?;
-        let mut conn =
-            connect_existing_control(&self.config.socket_path).map_err(|err| match err.kind() {
-                io::ErrorKind::PermissionDenied => {
-                    PairHelperError::PermissionDenied(err.to_string())
-                }
-                _ => PairHelperError::Transport(format!("connect helper control: {err}")),
-            })?;
+        let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+        let mut conn = connect_existing_control_within(&self.config.socket_path, connect_timeout)
+            .map_err(|err| match err.kind() {
+            io::ErrorKind::PermissionDenied => PairHelperError::PermissionDenied(err.to_string()),
+            _ => PairHelperError::Transport(format!("connect helper control: {err}")),
+        })?;
+        let write_timeout = live_pair_timeout(deadline, shutdown, HELPER_RPC_TIMEOUT)?;
         let _ = conn.stream.set_write_timeout(Some(write_timeout));
 
         let addrs = if direct_addrs.is_empty() {
@@ -1347,21 +1395,20 @@ impl PairHelperClient {
         &self,
         policy: &PolicyEvaluation,
         policy_path: String,
-    ) -> PairingStatus {
+    ) -> Result<PairingStatus, PairHelperError> {
         let base_reason = policy
             .error
             .clone()
             .unwrap_or_else(|| String::from("remote_pairing_enabled is false"));
-        if let Ok(mut conn) = connect_existing_control(&self.config.socket_path)
-            && let Ok(wire) = send_rpc_on_stream::<HelperStatusWire>(
+        if let Some(mut conn) = probe_existing_control(&self.config.socket_path)? {
+            let wire: HelperStatusWire = send_rpc_on_stream(
                 &mut conn.stream,
                 conn.auth_token.as_deref(),
                 "status",
                 serde_json::json!({}),
                 HELPER_RPC_TIMEOUT,
                 None,
-            )
-        {
+            )?;
             let mut live = self.assemble_live_status(policy, wire);
             let reason = if live.endpoint_online {
                 format!(
@@ -1372,11 +1419,11 @@ impl PairHelperClient {
             };
             live.availability = PairAvailability::PolicyDisabled { reason };
             live.policy_enabled = false;
-            return live;
+            return Ok(live);
         }
 
         let persisted_grants = self.load_local_grants(None);
-        PairingStatus {
+        Ok(PairingStatus {
             availability: PairAvailability::PolicyDisabled {
                 reason: base_reason,
             },
@@ -1390,7 +1437,7 @@ impl PairHelperClient {
             direct_addrs: Vec::new(),
             grants: persisted_grants,
             pending_sessions: Vec::new(),
-        }
+        })
     }
 
     fn enforce_policy_enabled(&self) -> Result<DevicePolicy, PairHelperError> {
@@ -1427,7 +1474,7 @@ impl PairHelperClient {
         relay_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<(), PairHelperError> {
+    ) -> Result<Option<LocalControlConn>, PairHelperError> {
         if !policy.remote_pairing_enabled {
             return Err(PairHelperError::PolicyDisabled(String::from(
                 "remote pairing disabled by device-policy.jsonc",
@@ -1453,22 +1500,30 @@ impl PairHelperClient {
         let needs_target_reconcile = self
             .load_helper_runtime()
             .is_some_and(|rt| runtime_stale(&rt));
-        if probe_existing_control(&self.config.socket_path)?.is_some() && !needs_target_reconcile {
-            return Ok(());
+        let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+            && !needs_target_reconcile
+        {
+            return Ok(Some(conn));
         }
         let _lock = self.acquire_helper_lock_with_deadline(deadline, shutdown)?;
         let mut preserved_relay: Option<String> = None;
-        if probe_existing_control(&self.config.socket_path)?.is_some() {
+        let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+        {
             let prev_runtime = self.load_helper_runtime();
             let stale_target = prev_runtime.as_ref().is_some_and(runtime_stale);
             if !stale_target {
-                return Ok(());
+                return Ok(Some(conn));
             }
+            drop(conn);
             preserved_relay = prev_runtime
                 .and_then(|rt| rt.relay_url)
                 .filter(|u| policy.allows_relay_url(u));
             if !self.stop_verified_helper_under_lock(deadline, shutdown) {
-                return Ok(());
+                return Ok(None);
             }
         }
         let effective_relay = relay_override.or(preserved_relay.as_deref());
@@ -1481,6 +1536,48 @@ impl PairHelperClient {
         )
     }
 
+    /// Refuses to spawn a second helper when a control path already exists on disk and runtime
+    /// metadata identifies a live (or unverifiable) helper — e.g. when macOS XNU or Windows
+    /// Winsock reports `ConnectionRefused` on a full accept queue.
+    fn ensure_no_live_helper_behind_socket(
+        &self,
+        deadline: Option<Instant>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), PairHelperError> {
+        let Ok(meta) = fs::symlink_metadata(&self.config.socket_path) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() {
+            return Err(PairHelperError::PermissionDenied(format!(
+                "refusing to connect to symlink {}",
+                self.config.socket_path.display()
+            )));
+        }
+        let Some(runtime) = self.load_helper_runtime() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        match pid_matches_helper_socket(runtime.pid, &self.config.socket_path, deadline, shutdown) {
+            Some(false) => Ok(()),
+            Some(true) => Err(PairHelperError::Transport(String::from(
+                "running baro-net-pair helper is busy or refusing connections; refusing to spawn a second helper",
+            ))),
+            None => {
+                let _ = live_pair_timeout(deadline, shutdown, HELPER_START_TIMEOUT)?;
+                Err(PairHelperError::Transport(String::from(
+                    "timed out verifying whether existing baro-net-pair helper is still running",
+                )))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Non-Unix builds have no safe std PID verification under `#![forbid(unsafe_code)]`;
+            // spawning remains serialized by the exclusive helper lock.
+            let _ = (runtime, deadline, shutdown);
+            Ok(())
+        }
+    }
+
     fn spawn_helper_under_lock(
         &self,
         relay_override: Option<&str>,
@@ -1488,10 +1585,14 @@ impl PairHelperClient {
         admin_override: Option<&str>,
         shutdown: Option<&AtomicBool>,
         deadline: Option<Instant>,
-    ) -> Result<(), PairHelperError> {
-        if probe_existing_control(&self.config.socket_path)?.is_some() {
-            return Ok(());
+    ) -> Result<Option<LocalControlConn>, PairHelperError> {
+        let connect_timeout = live_pair_timeout(deadline, shutdown, CONTROL_CONNECT_TIMEOUT)?;
+        if let Some(conn) =
+            probe_existing_control_within(&self.config.socket_path, connect_timeout)?
+        {
+            return Ok(Some(conn));
         }
+        self.ensure_no_live_helper_behind_socket(deadline, shutdown)?;
         let Some(bin) = self.config.helper_bin.as_ref() else {
             return Err(PairHelperError::NotSupported(String::from(
                 "baro-net-pair helper binary is not installed",
@@ -1528,20 +1629,25 @@ impl PairHelperClient {
             }
             // A denial here can be transient while the new helper is still publishing its control
             // file, so keep polling and report it only if startup never succeeds.
-            let denial = match probe_existing_control(&self.config.socket_path) {
-                Ok(Some(_)) => {
-                    let _ = self.save_helper_runtime(&HelperRuntimeMeta {
-                        pid,
-                        target: effective_cfg.baro_tcp_target.clone(),
-                        admin_target: effective_admin,
-                        relay_url: effective_cfg.relay_url.clone(),
-                    });
-                    reap_child_in_background(child);
-                    return Ok(());
-                }
-                Ok(None) => None,
-                Err(err) => Some(err),
-            };
+            // The floor gives the last pass a real chance to connect.
+            let connect_timeout = start_deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(CHILD_POLL_SLICE, CONTROL_CONNECT_TIMEOUT);
+            let denial =
+                match probe_existing_control_within(&self.config.socket_path, connect_timeout) {
+                    Ok(Some(conn)) => {
+                        let _ = self.save_helper_runtime(&HelperRuntimeMeta {
+                            pid,
+                            target: effective_cfg.baro_tcp_target.clone(),
+                            admin_target: effective_admin,
+                            relay_url: effective_cfg.relay_url.clone(),
+                        });
+                        reap_child_in_background(child);
+                        return Ok(Some(conn));
+                    }
+                    Ok(None) => None,
+                    Err(err) => Some(err),
+                };
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(PairHelperError::Transport(format!(
                     "baro-net-pair exited during startup ({status})"
@@ -1557,7 +1663,7 @@ impl PairHelperClient {
                     ))
                 }));
             }
-            std::thread::sleep(Duration::from_millis(25).min(remaining));
+            std::thread::sleep(CHILD_POLL_SLICE.min(remaining));
         }
     }
 
@@ -1638,8 +1744,18 @@ impl PairHelperClient {
                 return false;
             }
             let stopped = poll_teardown(deadline, shutdown, || {
-                !pid_matches_helper_socket(runtime.pid, &self.config.socket_path)
-                    && connect_existing_control(&self.config.socket_path).is_err()
+                // Only a definite "gone" counts: a lookup or connect that ran out of time must not
+                // delete the socket of a live helper.
+                pid_matches_helper_socket(runtime.pid, &self.config.socket_path, deadline, shutdown)
+                    == Some(false)
+                    && live_pair_budget(deadline, shutdown, CONTROL_CONNECT_TIMEOUT).is_some_and(
+                        |timeout| {
+                            matches!(
+                                probe_existing_control_within(&self.config.socket_path, timeout),
+                                Ok(None)
+                            )
+                        },
+                    )
             });
             if stopped {
                 let _ = fs::remove_file(&self.config.socket_path);
@@ -1663,15 +1779,18 @@ impl PairHelperClient {
         params: Value,
         timeout: Duration,
     ) -> Result<T, PairHelperError> {
-        let mut conn = connect_existing_control(&self.config.socket_path).map_err(|err| {
-            if self.config.helper_bin.is_none() {
+        let Some(mut conn) = probe_existing_control(&self.config.socket_path)? else {
+            return Err(if self.config.helper_bin.is_none() {
                 PairHelperError::NotSupported(String::from(
                     "baro-net-pair helper is not installed or not running",
                 ))
             } else {
-                PairHelperError::Transport(format!("helper control socket unavailable: {err}"))
-            }
-        })?;
+                PairHelperError::Transport(format!(
+                    "helper control socket unavailable: no helper is listening on {}",
+                    self.config.socket_path.display()
+                ))
+            });
+        };
         send_rpc_on_stream(
             &mut conn.stream,
             conn.auth_token.as_deref(),
@@ -1848,16 +1967,25 @@ fn bounded_pair_timeout(
     }
 }
 
+/// Like [`bounded_pair_timeout`], but also fails once `shutdown` is set.
+fn live_pair_timeout(
+    deadline: Option<Instant>,
+    shutdown: Option<&AtomicBool>,
+    cap: Duration,
+) -> Result<Duration, PairHelperError> {
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(PairHelperError::Transport(String::from("dial cancelled")));
+    }
+    bounded_pair_timeout(deadline, cap)
+}
+
 /// Remaining budget capped at `cap`, or `None` once `deadline` has passed or `shutdown` is set.
 fn live_pair_budget(
     deadline: Option<Instant>,
     shutdown: Option<&AtomicBool>,
     cap: Duration,
 ) -> Option<Duration> {
-    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return None;
-    }
-    bounded_pair_timeout(deadline, cap).ok()
+    live_pair_timeout(deadline, shutdown, cap).ok()
 }
 
 /// Polls `done` until it holds, bounded by [`HELPER_START_TIMEOUT`], `deadline`, and `shutdown`.
@@ -1876,7 +2004,7 @@ fn poll_teardown(
         if remaining.is_zero() || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25).min(remaining));
+        std::thread::sleep(CHILD_POLL_SLICE.min(remaining));
     }
 }
 
@@ -2002,14 +2130,36 @@ struct LocalControlConn {
 /// Connects to a running helper, returning `Ok(None)` when none is listening.
 ///
 /// A refused control path (symlink, non-socket, or access denied) is an error rather than an
-/// absent helper, so callers never spawn over a path they must not trust.
+/// absent helper, so callers never spawn over a path they must not trust. So is a Unix connect
+/// that stalls, because something is listening there.
 fn probe_existing_control(path: &Path) -> Result<Option<LocalControlConn>, PairHelperError> {
-    match connect_existing_control(path) {
+    probe_existing_control_within(path, CONTROL_CONNECT_TIMEOUT)
+}
+
+fn probe_existing_control_within(
+    path: &Path,
+    timeout: Duration,
+) -> Result<Option<LocalControlConn>, PairHelperError> {
+    match connect_existing_control_within(path, timeout) {
         Ok(conn) => Ok(Some(conn)),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             Err(PairHelperError::PermissionDenied(err.to_string()))
         }
-        Err(_) => Ok(None),
+        Err(err) if is_absent_control_error(&err) => Ok(None),
+        Err(err) => Err(PairHelperError::Transport(format!(
+            "connect helper control: {err}"
+        ))),
+    }
+}
+
+fn is_absent_control_error(err: &io::Error) -> bool {
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => true,
+        // Windows loopback connects to a dead port time out rather than being refused, so there a
+        // timeout still means an absent helper.
+        #[cfg(not(unix))]
+        io::ErrorKind::TimedOut => true,
+        _ => false,
     }
 }
 
@@ -2017,16 +2167,166 @@ fn connect_existing_control(path: &Path) -> io::Result<LocalControlConn> {
     connect_existing_control_within(path, CONTROL_CONNECT_TIMEOUT)
 }
 
-/// `_timeout` applies only to the loopback TCP transport; a Unix socket connect takes no timeout.
 #[cfg(unix)]
-fn connect_existing_control_within(
-    path: &Path,
-    _timeout: Duration,
-) -> io::Result<LocalControlConn> {
+fn connect_existing_control_within(path: &Path, timeout: Duration) -> io::Result<LocalControlConn> {
+    let owned = path.to_path_buf();
+    let key = connect_pool_key(&owned);
     Ok(LocalControlConn {
-        stream: connect_existing_uds(path)?,
+        stream: run_connect_within(&CONTROL_CONNECTS, &key, timeout, move || {
+            connect_existing_uds(&owned)
+        })?,
         auth_token: None,
     })
+}
+
+/// Normalizes `.` and internal `..` segments lexically with zero filesystem I/O, so permit
+/// acquisition cannot stall on a hung filesystem and leaf symlinks are never followed.
+#[cfg(unix)]
+fn connect_pool_key(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    let _ = normalized.pop();
+                } else {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+#[cfg(unix)]
+struct ConnectPoolState {
+    total: usize,
+    by_path: BTreeMap<PathBuf, usize>,
+}
+
+/// Tracks in-flight Unix connects with both a global cap and a per-path cap so one stalled socket
+/// cannot starve unrelated healthy control sockets.
+#[cfg(unix)]
+struct ConnectPool(Mutex<ConnectPoolState>);
+
+#[cfg(unix)]
+impl ConnectPool {
+    const fn new() -> Self {
+        Self(Mutex::new(ConnectPoolState {
+            total: 0,
+            by_path: BTreeMap::new(),
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ConnectPoolState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_acquire(&'static self, key: &Path) -> Option<ConnectSlot> {
+        let mut state = self.lock();
+        if state.total >= MAX_CONTROL_CONNECTS {
+            return None;
+        }
+        let count = state.by_path.get(key).copied().unwrap_or(0);
+        if count >= MAX_CONTROL_CONNECTS_PER_PATH {
+            return None;
+        }
+        state.total += 1;
+        state.by_path.insert(key.to_path_buf(), count + 1);
+        Some(ConnectSlot {
+            pool: self,
+            key: key.to_path_buf(),
+        })
+    }
+
+    fn release(&self, key: &Path) {
+        let mut state = self.lock();
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.by_path.get_mut(key) {
+            if *count <= 1 {
+                state.by_path.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// One in-flight connect permit, released automatically on drop (including unwind).
+#[cfg(unix)]
+struct ConnectSlot {
+    pool: &'static ConnectPool,
+    key: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for ConnectSlot {
+    fn drop(&mut self) {
+        self.pool.release(&self.key);
+    }
+}
+
+/// Runs a blocking `connect` on a helper thread, giving up with `TimedOut` after `timeout`.
+///
+/// `std` cannot open a Unix socket without blocking while the listener's accept queue is full. An
+/// abandoned thread keeps its slot until the kernel ends the connect (the helper accepts, closes,
+/// or exits), then drops the late stream and frees the slot.
+#[cfg(unix)]
+fn run_connect_within<T: Send + 'static>(
+    pool: &'static ConnectPool,
+    key: &Path,
+    timeout: Duration,
+    connect: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out connecting to the helper control socket",
+        )
+    };
+    let deadline = Instant::now() + timeout;
+    let slot = loop {
+        if let Some(slot) = pool.try_acquire(key) {
+            break slot;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(5).min(remaining));
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(String::from("barod-pair-connect"))
+        .spawn(move || {
+            let result = connect();
+            drop(slot);
+            // Fails only when the caller has given up, which drops (closes) the stream here.
+            let _ = tx.send(result);
+        })
+        // Without a thread the helper's state is unknown, so report a timeout, not an absent helper.
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("start helper control connect: {err}"),
+            )
+        })?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "helper control connect failed unexpectedly",
+        )),
+    }
 }
 
 #[cfg(not(unix))]
@@ -2317,28 +2617,230 @@ fn read_loopback_addr_file(path: &Path) -> Option<SocketAddr> {
 }
 
 #[cfg(unix)]
+struct ChildOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr_nonempty: bool,
+}
+
+#[cfg(unix)]
+enum PipeStep {
+    Open,
+    Eof,
+    Failed,
+}
+
+/// Whether `pid` is the helper serving `socket_path`, or `None` when the lookup is inconclusive or
+/// could not finish before `deadline`, `shutdown`, or [`PID_CHECK_TIMEOUT`].
+#[cfg(unix)]
 // REASON(2026-12-23): Inspects POSIX `ps` argv strictly inside `barod` to verify PID ownership before signaling our own helper.
 #[allow(clippy::disallowed_types)]
-fn pid_matches_helper_socket(pid: u32, socket_path: &Path) -> bool {
+fn pid_matches_helper_socket(
+    pid: u32,
+    socket_path: &Path,
+    deadline: Option<Instant>,
+    shutdown: Option<&AtomicBool>,
+) -> Option<bool> {
     if pid == 0 {
-        return false;
+        return Some(false);
     }
-    let Ok(out) = std::process::Command::new("ps")
+    let end = Instant::now() + live_pair_budget(deadline, shutdown, PID_CHECK_TIMEOUT)?;
+    let raw_pid = i32::try_from(pid).ok()?;
+    let rpid = rustix::process::Pid::from_raw(raw_pid)?;
+    if matches!(
+        rustix::process::test_kill_process(rpid),
+        Err(rustix::io::Errno::SRCH)
+    ) {
+        return Some(false);
+    }
+    let ps = std::process::Command::new("ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let output = wait_for_output_until(ps, end, shutdown)?;
+    if !output.status.success() {
+        // Only treat an unsuccessful `ps` as absent when it cleanly exited with status 1, wrote
+        // nothing, and the kernel also confirms the PID is gone.
+        let confirmed_gone = output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && !output.stderr_nonempty
+            && matches!(
+                rustix::process::test_kill_process(rpid),
+                Err(rustix::io::Errno::SRCH)
+            );
+        return confirmed_gone.then_some(false);
     }
-    let cmdline = String::from_utf8_lossy(&out.stdout);
+    let cmdline = String::from_utf8_lossy(&output.stdout);
     let sock_str = socket_path.to_string_lossy();
-    cmdline.contains("--uds-path")
-        && cmdline.contains(sock_str.as_ref())
-        && (cmdline.contains("baro-net-pair") || cmdline.contains("pair-net-helper"))
+    Some(
+        cmdline.contains("--uds-path")
+            && cmdline.contains(sock_str.as_ref())
+            && (cmdline.contains("baro-net-pair") || cmdline.contains("pair-net-helper")),
+    )
+}
+
+#[cfg(unix)]
+fn abort_child_output(
+    mut child: std::process::Child,
+    exit_status: Option<std::process::ExitStatus>,
+) -> Option<ChildOutput> {
+    if exit_status.is_none() {
+        let _ = child.kill();
+        // Reaped off-thread because a process stuck in the kernel can outlive its SIGKILL.
+        reap_child_in_background(child);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn poll_child_pipes(
+    stdout: Option<&std::process::ChildStdout>,
+    stderr: Option<&std::process::ChildStderr>,
+    timeout: Duration,
+) -> io::Result<(rustix::event::PollFlags, rustix::event::PollFlags)> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let ts = Timespec::try_from(timeout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "poll timeout overflow"))?;
+    let mut fds = Vec::with_capacity(2);
+    let out_idx = stdout.map(|pipe| {
+        fds.push(PollFd::new(pipe, PollFlags::IN));
+        0
+    });
+    let err_idx = stderr.map(|pipe| {
+        let idx = fds.len();
+        fds.push(PollFd::new(pipe, PollFlags::IN));
+        idx
+    });
+    match poll(&mut fds, Some(&ts)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok((PollFlags::empty(), PollFlags::empty())),
+        Ok(_) => Ok((
+            out_idx
+                .and_then(|i| fds.get(i))
+                .map_or(PollFlags::empty(), PollFd::revents),
+            err_idx
+                .and_then(|i| fds.get(i))
+                .map_or(PollFlags::empty(), PollFd::revents),
+        )),
+        Err(err) => Err(io::Error::from(err)),
+    }
+}
+
+#[cfg(unix)]
+fn read_pipe_chunk<R: io::Read>(
+    pipe: &mut R,
+    revents: rustix::event::PollFlags,
+    buf: &mut [u8],
+    on_bytes: impl FnOnce(&[u8]) -> bool,
+) -> PipeStep {
+    use rustix::event::PollFlags;
+
+    if revents.contains(PollFlags::NVAL) {
+        return PipeStep::Failed;
+    }
+    if !revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+        return PipeStep::Open;
+    }
+    match pipe.read(buf) {
+        Ok(0) => PipeStep::Eof,
+        Ok(n) => {
+            if let Some(chunk) = buf.get(..n)
+                && on_bytes(chunk)
+            {
+                PipeStep::Open
+            } else {
+                PipeStep::Failed
+            }
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            PipeStep::Open
+        }
+        Err(_) => PipeStep::Failed,
+    }
+}
+
+/// Drains `child`'s piped stdout (and stderr, if piped) concurrently with polling its exit status,
+/// returning `None` on deadline expiry, `shutdown`, pipe error, or output-bound overflow.
+#[cfg(unix)]
+fn wait_for_output_until(
+    mut child: std::process::Child,
+    end: Instant,
+    shutdown: Option<&AtomicBool>,
+) -> Option<ChildOutput> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = 0_usize;
+    let mut exit_status = None;
+    let mut buf = [0_u8; 8 * 1024];
+
+    loop {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Ok(None) => {}
+                Err(_) => return abort_child_output(child, exit_status),
+            }
+        }
+        if stdout.is_none()
+            && stderr.is_none()
+            && let Some(status) = exit_status
+        {
+            return Some(ChildOutput {
+                status,
+                stdout: stdout_bytes,
+                stderr_nonempty: stderr_bytes > 0,
+            });
+        }
+        let Some(slice) = live_pair_budget(Some(end), shutdown, CHILD_POLL_SLICE) else {
+            return abort_child_output(child, exit_status);
+        };
+        if stdout.is_none() && stderr.is_none() {
+            std::thread::sleep(slice);
+            continue;
+        }
+        let Ok((out_revents, err_revents)) =
+            poll_child_pipes(stdout.as_ref(), stderr.as_ref(), slice)
+        else {
+            return abort_child_output(child, exit_status);
+        };
+        if let Some(ref mut pipe) = stdout {
+            match read_pipe_chunk(pipe, out_revents, &mut buf, |chunk| {
+                let next = stdout_bytes.len().saturating_add(chunk.len());
+                if next > MAX_PID_CHECK_OUTPUT_BYTES {
+                    return false;
+                }
+                stdout_bytes.extend_from_slice(chunk);
+                true
+            }) {
+                PipeStep::Open => {}
+                PipeStep::Eof => stdout = None,
+                PipeStep::Failed => return abort_child_output(child, exit_status),
+            }
+        }
+        if let Some(ref mut pipe) = stderr {
+            match read_pipe_chunk(pipe, err_revents, &mut buf, |chunk| {
+                let next = stderr_bytes.saturating_add(chunk.len());
+                if next > MAX_PID_CHECK_STDERR_BYTES {
+                    return false;
+                }
+                stderr_bytes = next;
+                true
+            }) {
+                PipeStep::Open => {}
+                PipeStep::Eof => stderr = None,
+                PipeStep::Failed => return abort_child_output(child, exit_status),
+            }
+        }
+    }
 }
 
 /// Sends SIGINT to `pid` if it is our helper and the caller is still live, returning whether it did.
@@ -2349,8 +2851,8 @@ fn interrupt_verified_helper(
     deadline: Option<Instant>,
     shutdown: Option<&AtomicBool>,
 ) -> bool {
-    // The `ps` lookup can block, so liveness is checked after it, right before signalling.
-    if !pid_matches_helper_socket(pid, socket_path)
+    // The `ps` lookup takes time, so liveness is checked again after it, right before signalling.
+    if pid_matches_helper_socket(pid, socket_path, deadline, shutdown) != Some(true)
         || live_pair_budget(deadline, shutdown, HELPER_START_TIMEOUT).is_none()
     {
         return false;
@@ -2452,12 +2954,115 @@ fn canonical_relay_url(raw: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
-fn reap_child_in_background(mut child: std::process::Child) {
-    let _ = std::thread::Builder::new()
-        .name(String::from("barod-pair-reap"))
-        .spawn(move || {
-            let _ = child.wait();
-        });
+struct ChildReaperState {
+    tx: Option<std::sync::mpsc::SyncSender<std::process::Child>>,
+    fallback_pending: Vec<std::process::Child>,
+}
+
+/// Single lazy-started background reaper with a bounded fallback queue polled on subsequent calls,
+/// so killed children are not silently dropped if thread creation fails.
+struct ChildReaper(Mutex<ChildReaperState>);
+
+impl ChildReaper {
+    const fn new() -> Self {
+        Self(Mutex::new(ChildReaperState {
+            tx: None,
+            fallback_pending: Vec::new(),
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ChildReaperState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_fallback(&self, into: &mut Vec<std::process::Child>) {
+        let mut state = self.lock();
+        into.append(&mut state.fallback_pending);
+    }
+
+    fn submit_with_limits(
+        &'static self,
+        mut child: std::process::Child,
+        allow_spawn: bool,
+        queue_cap: usize,
+        fallback_cap: usize,
+    ) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let mut state = self.lock();
+        state
+            .fallback_pending
+            .retain_mut(|pending| matches!(pending.try_wait(), Ok(None)));
+        if allow_spawn && state.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(queue_cap);
+            if std::thread::Builder::new()
+                .name(String::from("barod-pair-reap"))
+                .spawn(move || run_child_reaper(self, &rx))
+                .is_ok()
+            {
+                let mut still_pending = Vec::new();
+                for pending in state.fallback_pending.drain(..) {
+                    match tx.try_send(pending) {
+                        Ok(()) => {}
+                        Err(
+                            std::sync::mpsc::TrySendError::Full(c)
+                            | std::sync::mpsc::TrySendError::Disconnected(c),
+                        ) => still_pending.push(c),
+                    }
+                }
+                state.fallback_pending = still_pending;
+                state.tx = Some(tx);
+            }
+        }
+        if let Some(ref tx) = state.tx {
+            match tx.try_send(child) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::TrySendError::Disconnected(c)) => {
+                    state.tx = None;
+                    child = c;
+                }
+                Err(std::sync::mpsc::TrySendError::Full(c)) => child = c,
+            }
+        }
+        if state.fallback_pending.len() < fallback_cap {
+            state.fallback_pending.push(child);
+        }
+        // When both the reaper channel and fallback_pending are saturated with live/wedged
+        // children (or thread creation failed with fallback_cap children retained), drop `child`
+        // non-blockingly rather than calling wait() on a D-state process or exceeding the bound.
+    }
+}
+
+fn run_child_reaper(
+    reaper: &'static ChildReaper,
+    rx: &std::sync::mpsc::Receiver<std::process::Child>,
+) {
+    let mut children: Vec<std::process::Child> = Vec::new();
+    loop {
+        reaper.take_fallback(&mut children);
+        if children.is_empty() {
+            let Ok(child) = rx.recv() else {
+                return;
+            };
+            children.push(child);
+        } else {
+            match rx.recv_timeout(REAPER_POLL_INTERVAL) {
+                Ok(child) => children.push(child),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while let Ok(child) = rx.try_recv() {
+            children.push(child);
+        }
+        reaper.take_fallback(&mut children);
+        children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+fn reap_child_in_background(child: std::process::Child) {
+    CHILD_REAPER.submit_with_limits(child, true, MAX_REAPER_QUEUE, MAX_REAPER_FALLBACK);
 }
 
 fn send_rpc_on_stream<T: serde::de::DeserializeOwned>(
@@ -2861,6 +3466,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // REASON(2026-12-29): `mkfifo` creates a FIFO control-path fixture for denial tests without extra crate features.
+    #[allow(clippy::disallowed_types)]
+    fn untrusted_control_paths(dir: &Path) -> (std::os::unix::net::UnixListener, Vec<PathBuf>) {
+        let real_sock = dir.join("real.sock");
+        let real_listener = std::os::unix::net::UnixListener::bind(&real_sock).expect("bind real");
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real_sock, &link).expect("symlink");
+        let dangling = dir.join("dangling.sock");
+        std::os::unix::fs::symlink(dir.join("no-such-target.sock"), &dangling)
+            .expect("dangling symlink");
+        let regular = dir.join("regular.sock");
+        fs::write(&regular, b"not a socket").expect("write regular");
+        let subdir = dir.join("dir.sock");
+        fs::create_dir(&subdir).expect("mkdir subdir");
+        let fifo = dir.join("fifo.sock");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
+
+        let mut paths = vec![link, dangling, regular, subdir, fifo];
+        // Root bypasses POSIX mode 000 permission checks on Unix domain sockets.
+        if !rustix::process::geteuid().is_root() {
+            let mode000 = dir.join("mode000.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&mode000).expect("bind mode000");
+            fs::set_permissions(&mode000, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            drop(listener);
+            paths.push(mode000);
+        }
+        (real_listener, paths)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn untrusted_control_path_is_permission_denied_and_never_spawns() {
         let (dir, base) = test_client("pair_denied");
@@ -2870,19 +3509,17 @@ mod tests {
             .expect("write helper");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("chmod");
 
-        let real_sock = dir.join("real.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&real_sock).expect("bind");
-        let link = dir.join("link.sock");
-        std::os::unix::fs::symlink(&real_sock, &link).expect("symlink");
-        let regular = dir.join("regular.sock");
-        fs::write(&regular, b"not a socket").expect("write regular");
-
+        let (_real_listener, paths) = untrusted_control_paths(&dir);
         let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
-        for path in [link, regular] {
-            assert!(matches!(
-                probe_existing_control(&path),
-                Err(PairHelperError::PermissionDenied(_))
-            ));
+        for path in paths {
+            assert!(
+                matches!(
+                    probe_existing_control(&path),
+                    Err(PairHelperError::PermissionDenied(_))
+                ),
+                "probe on {}",
+                path.display()
+            );
             let mut cfg = base.config.clone();
             cfg.socket_path.clone_from(&path);
             cfg.helper_bin = Some(helper.clone());
@@ -2897,10 +3534,12 @@ mod tests {
             );
             let err = client
                 .spawn_helper_under_lock(None, None, None, None, None)
+                .map(|_| ())
                 .expect_err("spawn must refuse untrusted control path");
             assert!(
                 matches!(err, PairHelperError::PermissionDenied(_)),
-                "{err:?}"
+                "{}: {err:?}",
+                path.display()
             );
         }
         assert!(!marker.exists(), "helper was spawned over a denied path");
@@ -2933,6 +3572,53 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(methods, ["status"], "denied relay check must not dial");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_reconciliation_still_validates_relay_status_before_dial() {
+        let (dir, base) = test_client("pair_reconcile_relay");
+        let mut cfg = base.config.clone();
+        cfg.baro_tcp_target = Some(String::from("127.0.0.1:7002"));
+        let client = PairHelperClient::new(cfg);
+        // Stale target with pid 0 forces stop_verified_helper_under_lock to return false once
+        // helper.shutdown is refused, so ensure_helper_running_locked returns Ok(None).
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid: 0,
+                target: Some(String::from("127.0.0.1:7001")),
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let srv = spawn_fake_helper(
+            &client.config.socket_path,
+            std::sync::Arc::clone(&stop),
+            |method| match method {
+                "helper.shutdown" => r#"{"ok":false,"status":500,"error":"cannot stop"}"#,
+                "status" => {
+                    r#"{"ok":true,"status":200,"result":{"endpoint_id":"1111111111111111111111111111111111111111111111111111111111111111","endpoint_online":true,"relay_url":"https://other-relay.example.com/","direct_addrs":[],"policy_enabled":true,"active_peers":[],"pending_invites":[]}}"#
+                }
+                _ => r#"{"ok":true,"status":200,"result":{}}"#,
+            },
+        );
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let err = client
+            .dial_baro_stream(&peer, Some("https://relay.example.com/"), &[])
+            .expect_err("conflicting relay on unreconciled helper must fail before dial");
+        stop.store(true, Ordering::Release);
+        let methods = srv.join().expect("join helper");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(err, PairHelperError::InvalidArgument(ref msg) if msg.contains("conflicts with running baro-net-pair relay")),
+            "{err:?}"
+        );
+        assert_eq!(
+            methods,
+            ["helper.shutdown", "status"],
+            "failed reconciliation skipped relay validation or went on to dial: {methods:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -3091,7 +3777,7 @@ mod tests {
             .spawn()
             .expect("spawn fake helper");
         let pid = child.id();
-        let matched = pid_matches_helper_socket(pid, &sock);
+        let matched = pid_matches_helper_socket(pid, &sock, None, None) == Some(true);
         let cancelled = AtomicBool::new(true);
         let expired = interrupt_verified_helper(pid, &sock, Some(Instant::now()), None);
         let stopped = interrupt_verified_helper(pid, &sock, None, Some(&cancelled));
@@ -3099,7 +3785,9 @@ mod tests {
         let survived = matches!(child.try_wait(), Ok(None));
         // Control: the same process does exit once a live caller signals it.
         let signalled = interrupt_verified_helper(pid, &sock, None, None);
-        let exited = poll_teardown(None, None, || !pid_matches_helper_socket(pid, &sock));
+        let exited = poll_teardown(None, None, || {
+            pid_matches_helper_socket(pid, &sock, None, None) == Some(false)
+        });
         let _ = child.kill();
         let _ = child.wait();
         assert!(matched, "fake helper must pass the PID check");
@@ -3135,5 +3823,818 @@ mod tests {
             elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(800),
             "trickle deadline missed: {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_control_socket_is_permission_denied_for_every_rpc() {
+        let (dir, base) = test_client("pair_rpc_denied");
+        let disabled_policy = dir.join("disabled.jsonc");
+        fs::write(&disabled_policy, r#"{"remote_pairing_enabled": false}"#).expect("write policy");
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let sas = SasCode::parse("123456").expect("sas");
+
+        let (_real_listener, paths) = untrusted_control_paths(&dir);
+        for path in paths {
+            for helper_bin in [None, Some(dir.join("never-run"))] {
+                let mut cfg = base.config.clone();
+                cfg.socket_path.clone_from(&path);
+                cfg.helper_bin.clone_from(&helper_bin);
+                let client = PairHelperClient::new(cfg.clone());
+                for (call, err) in [
+                    ("status", client.status().err()),
+                    ("revoke", client.revoke_peer(&peer).err()),
+                    ("confirm", client.confirm_pairing("inv", &peer, &sas).err()),
+                    ("reject", client.reject_pairing("inv", None).err()),
+                ] {
+                    assert!(
+                        matches!(err, Some(PairHelperError::PermissionDenied(_))),
+                        "{call} on {}: {err:?}",
+                        path.display()
+                    );
+                }
+
+                cfg.policy_path.clone_from(&disabled_policy);
+                let disabled_client = PairHelperClient::new(cfg);
+                let err = disabled_client.status().err();
+                assert!(
+                    matches!(err, Some(PairHelperError::PermissionDenied(_))),
+                    "disabled-policy status on {}: {err:?}",
+                    path.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_or_dead_helper_is_not_a_denial() {
+        let (dir, base) = test_client("pair_absent");
+        let disabled_policy = dir.join("disabled.jsonc");
+        fs::write(&disabled_policy, r#"{"remote_pairing_enabled": false}"#).expect("write policy");
+        let dead = dir.join("dead.sock");
+        // The socket file outlives its listener, so connecting is refused.
+        drop(std::os::unix::net::UnixListener::bind(&dead).expect("bind"));
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+
+        for path in [dir.join("missing.sock"), dead] {
+            let mut cfg = base.config.clone();
+            cfg.socket_path = path;
+            let uninstalled = PairHelperClient::new(cfg.clone());
+            cfg.helper_bin = Some(dir.join("never-run"));
+            let installed = PairHelperClient::new(cfg.clone());
+
+            assert!(matches!(
+                uninstalled.status().expect("status").availability,
+                PairAvailability::NotSupported { .. }
+            ));
+            assert!(matches!(
+                installed.status().expect("status").availability,
+                PairAvailability::Idle
+            ));
+
+            cfg.policy_path.clone_from(&disabled_policy);
+            let disabled = PairHelperClient::new(cfg);
+            let disabled_status = disabled.status().expect("disabled status");
+            assert!(matches!(
+                disabled_status.availability,
+                PairAvailability::PolicyDisabled { .. }
+            ));
+            assert!(!disabled_status.endpoint_online);
+
+            for client in [&uninstalled, &installed] {
+                assert_eq!(client.revoke_peer(&peer), Ok(false));
+            }
+            assert!(matches!(
+                uninstalled.reject_pairing("inv", None),
+                Err(PairHelperError::NotSupported(_))
+            ));
+            assert!(matches!(
+                installed.reject_pairing("inv", None),
+                Err(PairHelperError::Transport(_))
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inconclusive_probe_errors_are_never_classified_as_absent() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!is_absent_control_error(&io::Error::from(kind)), "{kind:?}");
+        }
+        for errno in [rustix::io::Errno::MFILE, rustix::io::Errno::NFILE] {
+            let err = io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(!is_absent_control_error(&err), "{errno:?}: {err}");
+        }
+        assert!(is_absent_control_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(is_absent_control_error(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    const DELAYED_ACCEPT_SCRIPT: &str = "\
+import json, os, socket, sys, time
+sock_path, ready_path, release_path, saw_path, log_path = sys.argv[1:6]
+s = socket.socket(socket.AF_UNIX)
+s.bind(sock_path)
+s.listen(0)
+filler = socket.socket(socket.AF_UNIX)
+filler.connect(sock_path)
+open(ready_path, 'w').close()
+while not os.path.exists(release_path):
+    time.sleep(0.005)
+filler.close()
+methods = []
+try:
+    old, _ = s.accept()
+    old.close()
+    s.settimeout(0.5)
+    conn, _ = s.accept()
+    conn.settimeout(0.4)
+    buf = b''
+    while b'\\n' not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    if buf.strip():
+        req = json.loads(buf.splitlines()[0])
+        methods.append(req.get('method', ''))
+        open(saw_path, 'w').close()
+        time.sleep(1.2)
+    conn.close()
+except Exception:
+    pass
+with open(log_path, 'w') as f:
+    json.dump(methods, f)
+s.close()
+";
+
+    #[cfg(target_os = "linux")]
+    // REASON(2026-12-29): `std` cannot set listen(0) to hold connect() until release, so python3 provides deterministic backlog control.
+    #[allow(clippy::disallowed_types)]
+    fn run_delayed_accept_case(
+        name: &str,
+        release_after: Duration,
+        deadline: Option<Duration>,
+        cancel_after_release: bool,
+        cancel_on_rpc: bool,
+    ) -> (PairHelperError, Duration, Vec<String>) {
+        let (dir, client) = test_client(name);
+        let ready = dir.join("ready");
+        let release = dir.join("release");
+        let saw = dir.join("saw");
+        let log = dir.join("methods.json");
+        let mut srv = std::process::Command::new("python3")
+            .args(["-c", DELAYED_ACCEPT_SCRIPT])
+            .arg(&client.config.socket_path)
+            .arg(&ready)
+            .arg(&release)
+            .arg(&saw)
+            .arg(&log)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn delayed helper");
+        assert!(
+            poll_teardown(None, None, || ready.exists()),
+            "{name}: listener not ready"
+        );
+
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let cancelled = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let err = std::thread::scope(|scope| {
+            let dial = scope.spawn(|| {
+                client.dial_baro_stream_cancellable_with_deadline(
+                    &peer,
+                    Some("https://relay.example.com/"),
+                    &[],
+                    Some(&cancelled),
+                    deadline.map(|d| t0 + d),
+                )
+            });
+            std::thread::sleep(release_after);
+            if cancel_after_release {
+                cancelled.store(true, Ordering::Release);
+            }
+            fs::write(&release, b"go").expect("release backlog");
+            if cancel_on_rpc {
+                assert!(
+                    poll_teardown(None, None, || saw.exists()),
+                    "{name}: helper never saw status RPC"
+                );
+                cancelled.store(true, Ordering::Release);
+            }
+            dial.join().expect("join dial")
+        })
+        .expect_err("delayed helper dial must fail");
+        let elapsed = t0.elapsed();
+        let _ = srv.wait();
+        let methods: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&log).expect("read rpc log"))
+                .expect("parse rpc log");
+        let _ = fs::remove_dir_all(&dir);
+        (err, elapsed, methods)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relay_status_check_uses_only_the_remaining_deadline() {
+        // Case 1: connect consumes ~350 ms of an 800 ms deadline; if the relay status timeout had
+        // been computed before connect it would wait ~1150 ms instead of stopping near ~800 ms.
+        let (err, elapsed, methods) = run_delayed_accept_case(
+            "pair_relay_dl_recomp",
+            Duration::from_millis(350),
+            Some(Duration::from_millis(800)),
+            false,
+            false,
+        );
+        assert_eq!(pair_error_to_io(err).kind(), io::ErrorKind::TimedOut);
+        assert_eq!(methods, ["status"]);
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(1_050),
+            "relay check did not recompute remaining deadline after connect: {elapsed:?}"
+        );
+
+        // Case 2: cancellation set while blocked inside connect stops before any outgoing RPC.
+        let (err, elapsed, methods) = run_delayed_accept_case(
+            "pair_relay_cancel_pre",
+            Duration::from_millis(120),
+            None,
+            true,
+            false,
+        );
+        assert_eq!(
+            err,
+            PairHelperError::Transport(String::from("dial cancelled"))
+        );
+        assert!(
+            methods.is_empty(),
+            "cancelled dial sent RPCs after connect: {methods:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+        // Case 3: cancellation during relay status check never advances to `dial`.
+        let (err, elapsed, methods) = run_delayed_accept_case(
+            "pair_relay_cancel_mid",
+            Duration::from_millis(20),
+            None,
+            false,
+            true,
+        );
+        assert_eq!(
+            err,
+            PairHelperError::Transport(String::from("dial cancelled"))
+        );
+        assert_eq!(methods, ["status"], "cancelled relay check went on to dial");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn live_pair_timeout_shrinks_with_the_deadline_and_stops_on_shutdown() {
+        let cap = Duration::from_secs(2);
+        let flag = AtomicBool::new(false);
+        assert_eq!(live_pair_timeout(None, Some(&flag), cap), Ok(cap));
+        let soon = Some(Instant::now() + Duration::from_millis(500));
+        let left = live_pair_timeout(soon, Some(&flag), cap).expect("live");
+        assert!(left <= Duration::from_millis(500), "{left:?}");
+        let err = live_pair_timeout(Some(Instant::now()), None, cap).expect_err("expired");
+        assert_eq!(pair_error_to_io(err).kind(), io::ErrorKind::TimedOut);
+        flag.store(true, Ordering::Release);
+        assert!(live_pair_timeout(None, Some(&flag), cap).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-28): Needs a real child that never exits to prove it is killed and reaped.
+    #[allow(clippy::disallowed_types)]
+    fn stalled_child_is_killed_and_reaped_on_deadline_or_shutdown() {
+        let spawn = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn child")
+        };
+        let cancelled = AtomicBool::new(true);
+        let far = Duration::from_secs(20);
+        for (why, wait, shutdown) in [
+            ("deadline", Duration::from_millis(150), None),
+            ("shutdown", far, Some(&cancelled)),
+        ] {
+            let child = spawn("exec sleep 30");
+            let pid = rustix::process::Pid::from_child(&child);
+            let t0 = Instant::now();
+            assert!(
+                wait_for_output_until(child, t0 + wait, shutdown).is_none(),
+                "{why}"
+            );
+            assert!(t0.elapsed() < Duration::from_secs(5), "{why} ignored");
+            // Signal 0 still reaches a zombie, so an error proves the child was also reaped.
+            assert!(
+                poll_teardown(None, None, || {
+                    rustix::process::test_kill_process(pid).is_err()
+                }),
+                "{why}: child was left running or unreaped"
+            );
+        }
+
+        let output = wait_for_output_until(spawn("echo ok; exit 3"), Instant::now() + far, None)
+            .expect("quick child");
+        assert_eq!(
+            (output.status.code(), output.stdout.as_slice()),
+            (Some(3), &b"ok\n"[..])
+        );
+
+        // Oversized (>64 KiB pipe buffer) stdout must drain concurrently without deadlocking.
+        let oversized_len = 128 * 1024_usize;
+        let big = wait_for_output_until(
+            spawn(&format!(
+                "head -c {oversized_len} /dev/zero | tr '\\0' x; printf 'tail'"
+            )),
+            Instant::now() + far,
+            None,
+        )
+        .expect("oversized stdout child");
+        assert!(big.status.success());
+        assert_eq!(big.stdout.len(), oversized_len + 4);
+        assert!(big.stdout.ends_with(b"tail"));
+
+        // An exited wrapper whose descendant keeps inherited stdout open must still honor the
+        // deadline and shutdown instead of blocking forever on EOF.
+        let pid_file = std::env::temp_dir().join(format!("b_inherit_{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+        let wrapper = spawn(&format!(
+            "sleep 30 & echo $! > '{}'; printf partial; exit 0",
+            pid_file.display()
+        ));
+        let t0 = Instant::now();
+        assert!(
+            wait_for_output_until(wrapper, t0 + Duration::from_millis(180), None).is_none(),
+            "inherited stdout must time out"
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "inherited stdout ignored deadline: {elapsed:?}"
+        );
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(desc_pid) = raw.trim().parse::<u32>()
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &desc_pid.to_string()])
+                .status();
+        }
+        let _ = fs::remove_file(&pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-29): Needs real child processes to prove the reaper thread sweeps fallback_pending and enforces its cap.
+    #[allow(clippy::disallowed_types)]
+    fn child_reaper_sweeps_fallback_queue_and_enforces_cap() {
+        static TEST_REAPER: ChildReaper = ChildReaper::new();
+        static CAPPED_REAPER: ChildReaper = ChildReaper::new();
+        let spawn_sleeper = || {
+            std::process::Command::new("sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn child")
+        };
+
+        // Start TEST_REAPER with one live child so its polling thread sweeps every 50 ms.
+        let live_filler = spawn_sleeper();
+        let live_pid = rustix::process::Pid::from_child(&live_filler);
+        TEST_REAPER.submit_with_limits(live_filler, true, 1, 2);
+
+        // Place a killed child directly in fallback_pending; the running reaper thread itself must
+        // sweep and reap it without any manual drain or subsequent submit().
+        let mut killed = spawn_sleeper();
+        let killed_pid = rustix::process::Pid::from_child(&killed);
+        let _ = killed.kill();
+        TEST_REAPER.lock().fallback_pending.push(killed);
+        assert!(
+            poll_teardown(None, None, || {
+                TEST_REAPER.lock().fallback_pending.is_empty()
+                    && rustix::process::test_kill_process(killed_pid).is_err()
+            }),
+            "running reaper thread did not sweep fallback_pending"
+        );
+        // Clean up the live filler child via signal so TEST_REAPER reaps it too.
+        let _ = rustix::process::kill_process(live_pid, rustix::process::Signal::KILL);
+        assert!(poll_teardown(None, None, || {
+            rustix::process::test_kill_process(live_pid).is_err()
+        }));
+
+        // With spawning disabled, fallback_pending must strictly enforce its cap even for live children.
+        let mut pids = Vec::new();
+        for _ in 0..3 {
+            let child = spawn_sleeper();
+            pids.push(rustix::process::Pid::from_child(&child));
+            CAPPED_REAPER.submit_with_limits(child, false, 1, 2);
+        }
+        assert_eq!(CAPPED_REAPER.lock().fallback_pending.len(), 2);
+        for pid in pids {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        for mut pending in CAPPED_REAPER.lock().fallback_pending.drain(..) {
+            let _ = pending.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-29): Spawns a live fake helper process behind a stale socket file to simulate macOS/Windows ConnectionRefused backlog saturation.
+    #[allow(clippy::disallowed_types)]
+    fn connection_refused_with_live_helper_refuses_second_spawn() {
+        let (dir, base) = test_client("pair_connrefused_live");
+        let marker = dir.join("spawned");
+        let helper_bin = dir.join("fake-helper.sh");
+        fs::write(
+            &helper_bin,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .expect("write helper");
+        fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let mut cfg = base.config.clone();
+        cfg.helper_bin = Some(helper_bin);
+        let client = PairHelperClient::new(cfg);
+
+        // Dropping the listener leaves a socket path on disk whose connect returns ConnectionRefused.
+        drop(std::os::unix::net::UnixListener::bind(&client.config.socket_path).expect("bind"));
+        let mut live = std::process::Command::new("sh")
+            .args(["-c", "trap 'exit 0' INT; while :; do sleep 0.05; done"])
+            .args(["baro-net-pair", "--uds-path"])
+            .arg(&client.config.socket_path)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn live helper");
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid: live.id(),
+                target: None,
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+
+        let policy = DevicePolicy::default_workstation();
+        let err = client
+            .ensure_helper_running_locked(&policy, None, None, None)
+            .map(|_| ())
+            .expect_err("live helper behind ConnectionRefused must not trigger a second spawn");
+        assert!(matches!(err, PairHelperError::Transport(_)), "{err:?}");
+        assert!(!marker.exists(), "spawned a second helper over a live PID");
+        assert!(matches!(live.try_wait(), Ok(None)));
+
+        // Once the helper actually exits (ESRCH), spawning is allowed again.
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(
+            client
+                .ensure_no_live_helper_behind_socket(None, None)
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // REASON(2026-12-29): Runs an isolated child test binary with a fake `ps` in PATH to exercise inconclusive PID lookups without unsafe env mutation.
+    #[allow(clippy::disallowed_types)]
+    fn inconclusive_ps_failure_is_unknown_and_preserves_live_socket() {
+        let (dir, _base) = test_client("pair_ps_inconclusive");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let fake_ps = bin_dir.join("ps");
+        let mode_file = dir.join("mode");
+        let calls_file = dir.join("ps_calls");
+        fs::write(
+            &fake_ps,
+            format!(
+                "#!/bin/sh\nprintf 'x\\n' >> '{}'\nmode=$(cat '{}')\ncase \"$mode\" in\n\
+                 exit2) exit 2 ;;\n\
+                 exit127) exit 127 ;;\n\
+                 exit1_stderr) echo 'ps failed' >&2; exit 1 ;;\n\
+                 exit1_silent) exit 1 ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n",
+                calls_file.display(),
+                mode_file.display()
+            ),
+        )
+        .expect("write fake ps");
+        fs::set_permissions(&fake_ps, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "pairing::tests::inconclusive_ps_failure_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PATH", path_env)
+            .env("BARO_TEST_PS_DIR", &dir)
+            .status()
+            .expect("run child test");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(status.success(), "child test failed: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked by inconclusive_ps_failure_is_unknown_and_preserves_live_socket with fake ps in PATH"]
+    // REASON(2026-12-29): Spawns a live fake helper process to verify inconclusive teardown never unlinks its socket.
+    #[allow(clippy::disallowed_types)]
+    fn inconclusive_ps_failure_child() {
+        let dir = PathBuf::from(std::env::var_os("BARO_TEST_PS_DIR").expect("BARO_TEST_PS_DIR"));
+        let mode_file = dir.join("mode");
+        let calls_file = dir.join("ps_calls");
+        let sock = dir.join("live.sock");
+        let mut cfg = PairHelperConfig::from_env();
+        cfg.socket_path.clone_from(&sock);
+        cfg.state_dir = dir.clone();
+        cfg.policy_path = dir.join("missing-policy.jsonc");
+        cfg.helper_bin = None;
+        let client = PairHelperClient::new(cfg);
+
+        // Listener rejects helper.shutdown immediately without removing live.sock so teardown
+        // proceeds straight to the verified SIGINT / PID-check branch.
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let srv = spawn_fake_helper(
+            &sock,
+            std::sync::Arc::clone(&stop),
+            |_| r#"{"ok":false,"status":500,"error":"shutdown refused"}"#,
+        );
+        let mut helper = std::process::Command::new("sh")
+            .args(["-c", "trap 'exit 0' INT; while :; do sleep 0.05; done"])
+            .args(["baro-net-pair", "--uds-path"])
+            .arg(&sock)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn live helper");
+        let pid = helper.id();
+        client
+            .save_helper_runtime(&HelperRuntimeMeta {
+                pid,
+                target: Some(String::from("127.0.0.1:7001")),
+                admin_target: None,
+                relay_url: None,
+            })
+            .expect("save runtime");
+
+        for mode in ["exit2", "exit127", "exit1_stderr", "exit1_silent"] {
+            fs::write(&mode_file, mode).expect("write mode");
+            let _ = fs::remove_file(&calls_file);
+            assert_eq!(
+                pid_matches_helper_socket(pid, &sock, None, None),
+                None,
+                "{mode} must be inconclusive"
+            );
+            let _ = fs::remove_file(&calls_file);
+            let stopped = client.stop_verified_helper_under_lock(
+                Some(Instant::now() + Duration::from_secs(2)),
+                None,
+            );
+            assert!(!stopped, "{mode}: teardown must refuse inconclusive lookup");
+            assert!(
+                calls_file.exists(),
+                "{mode}: teardown returned before consulting ps"
+            );
+            assert!(sock.exists(), "{mode}: live helper socket was unlinked");
+            assert!(
+                client.helper_runtime_path().exists(),
+                "{mode}: helper runtime metadata was removed"
+            );
+            assert!(
+                matches!(helper.try_wait(), Ok(None)),
+                "{mode}: live helper was signaled"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unanswered_pid_check_is_unknown_not_gone() {
+        let sock = Path::new("/nonexistent/helper.sock");
+        let own = std::process::id();
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            pid_matches_helper_socket(own, sock, Some(Instant::now()), None),
+            None
+        );
+        assert_eq!(
+            pid_matches_helper_socket(own, sock, None, Some(&cancelled)),
+            None
+        );
+        assert_eq!(
+            pid_matches_helper_socket(own, sock, None, None),
+            Some(false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_connects_are_capped_isolated_and_recover_from_panic() {
+        use std::sync::atomic::AtomicUsize;
+
+        static POOL: ConnectPool = ConnectPool::new();
+        let started = std::sync::Arc::new(AtomicUsize::new(0));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Arc::new(Mutex::new(gate));
+        let live_streams = std::sync::Arc::new(());
+        let stalled = |key: &str, timeout: Duration| {
+            let (started, gate, stream) = (
+                std::sync::Arc::clone(&started),
+                std::sync::Arc::clone(&gate),
+                std::sync::Arc::clone(&live_streams),
+            );
+            run_connect_within(&POOL, Path::new(key), timeout, move || {
+                started.fetch_add(1, Ordering::AcqRel);
+                // Returns once `release` is dropped.
+                let _ = gate.lock().map(|rx| rx.recv());
+                Ok(stream)
+            })
+        };
+
+        // 1. Panic inside the connect closure returns an error and releases its permit.
+        let panic_err = run_connect_within(
+            &POOL,
+            Path::new("/tmp/panic.sock"),
+            Duration::from_secs(2),
+            // REASON(2026-12-29): Deliberately panics inside a test closure to verify ConnectPool slot release on unwind.
+            #[allow(clippy::panic)]
+            || -> io::Result<()> {
+                panic!("simulated connect panic");
+            },
+        )
+        .expect_err("panicking connect must fail");
+        assert_eq!(panic_err.kind(), io::ErrorKind::Other);
+        assert_eq!(POOL.lock().total, 0);
+        assert!(POOL.lock().by_path.is_empty());
+
+        // 2. Lexical pool keys collapse `.` and internal `..` with zero I/O and never follow symlinks.
+        let (key_dir, _) = test_client("pair_pool_key");
+        let real = key_dir.join("real.sock");
+        let link = key_dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            connect_pool_key(&real),
+            connect_pool_key(&key_dir.join(".").join("sub").join("..").join("real.sock"))
+        );
+        assert_eq!(
+            connect_pool_key(Path::new("../a/./b.sock")),
+            PathBuf::from("../a/b.sock")
+        );
+        assert_ne!(connect_pool_key(&link), connect_pool_key(&real));
+        let _ = fs::remove_dir_all(&key_dir);
+
+        // 3. Saturating stalled path A consumes only MAX_CONTROL_CONNECTS_PER_PATH slots and never
+        //    starves healthy unrelated path B.
+        for _ in 0..MAX_CONTROL_CONNECTS_PER_PATH + 3 {
+            let t0 = Instant::now();
+            let err = stalled("/tmp/stalled-a.sock", Duration::from_millis(40))
+                .expect_err("stalled connect A");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(t0.elapsed() < Duration::from_secs(2), "connect not bounded");
+        }
+        assert!(
+            poll_teardown(None, None, || started.load(Ordering::Acquire)
+                == MAX_CONTROL_CONNECTS_PER_PATH),
+            "path A should hold only its per-path share"
+        );
+        assert_eq!(POOL.lock().total, MAX_CONTROL_CONNECTS_PER_PATH);
+
+        let t0 = Instant::now();
+        let healthy = run_connect_within(
+            &POOL,
+            Path::new("/tmp/healthy-b.sock"),
+            Duration::from_millis(500),
+            || Ok(7),
+        );
+        assert_eq!(healthy.expect("healthy path B must not starve"), 7);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // 4. Across distinct stalled paths, total in-flight connects remain globally bounded.
+        let distinct_paths = MAX_CONTROL_CONNECTS / MAX_CONTROL_CONNECTS_PER_PATH;
+        for path_idx in 1..=distinct_paths {
+            let path = format!("/tmp/stalled-{path_idx}.sock");
+            for _ in 0..MAX_CONTROL_CONNECTS_PER_PATH {
+                let err = stalled(&path, Duration::from_millis(40)).expect_err("stalled connect");
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+        assert!(
+            poll_teardown(None, None, || started.load(Ordering::Acquire)
+                == MAX_CONTROL_CONNECTS),
+            "global cap should fill with MAX_CONTROL_CONNECTS"
+        );
+        assert_eq!(POOL.lock().total, MAX_CONTROL_CONNECTS);
+
+        drop(release);
+        assert!(
+            poll_teardown(None, None, || {
+                let state = POOL.lock();
+                state.total == 0
+                    && state.by_path.is_empty()
+                    && std::sync::Arc::strong_count(&live_streams) == 1
+            }),
+            "late connects leaked a slot or a stream"
+        );
+        assert_eq!(started.load(Ordering::Acquire), MAX_CONTROL_CONNECTS);
+        let ok = run_connect_within(
+            &POOL,
+            Path::new("/tmp/stalled-a.sock"),
+            Duration::from_secs(5),
+            || Ok(9),
+        );
+        assert_eq!(ok.expect("freed slot"), 9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    // REASON(2026-12-28): `std` cannot choose a listen backlog, so python3 provides a full accept queue.
+    #[allow(clippy::disallowed_types)]
+    fn full_accept_queue_times_out_and_never_spawns_a_second_helper() {
+        const STALLED_HELPER: &str = "import socket, sys, time\n\
+            s = socket.socket(socket.AF_UNIX)\n\
+            s.bind(sys.argv[1])\n\
+            s.listen(0)\n\
+            c = socket.socket(socket.AF_UNIX)\n\
+            c.connect(sys.argv[1])\n\
+            open(sys.argv[2], 'w').close()\n\
+            time.sleep(60)\n";
+        let (dir, base) = test_client("pair_backlog");
+        let ready = dir.join("ready");
+        let marker = dir.join("spawned");
+        let helper = dir.join("fake-helper.sh");
+        fs::write(&helper, format!("#!/bin/sh\n: > '{}'\n", marker.display()))
+            .expect("write helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let mut cfg = base.config.clone();
+        cfg.helper_bin = Some(helper);
+        let client = PairHelperClient::new(cfg);
+        let mut listener = std::process::Command::new("python3")
+            .args(["-c", STALLED_HELPER])
+            .arg(&client.config.socket_path)
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn stalled helper");
+        let listening = poll_teardown(None, None, || ready.exists());
+
+        let peer = EndpointIdHex::new("c".repeat(64)).expect("eid");
+        let t0 = Instant::now();
+        // Generous dial deadline (> CONTROL_CONNECT_TIMEOUT) so control probing finishes with
+        // budget left and reaches the spawn decision.
+        let dial = client.dial_baro_stream_cancellable_with_deadline(
+            &peer,
+            None,
+            &[],
+            None,
+            Some(t0 + Duration::from_secs(3)),
+        );
+        let dial_elapsed = t0.elapsed();
+        let status = client.status();
+        let elapsed = t0.elapsed();
+        let _ = listener.kill();
+        let _ = listener.wait();
+        let spawned = marker.exists();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(listening, "stalled helper never started");
+        let dial = dial.expect_err("stalled connect must fail the dial");
+        assert_eq!(pair_error_to_io(dial).kind(), io::ErrorKind::TimedOut);
+        assert!(
+            dial_elapsed >= Duration::from_millis(800)
+                && dial_elapsed < Duration::from_millis(2_800),
+            "connect did not reach CONTROL_CONNECT_TIMEOUT with dial budget remaining: {dial_elapsed:?}"
+        );
+        let status = status.expect_err("a stalled helper is not an absent one");
+        assert_eq!(pair_error_to_io(status).kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_secs(5), "status hung: {elapsed:?}");
+        assert!(!spawned, "spawned a second helper over a stalled one");
     }
 }
