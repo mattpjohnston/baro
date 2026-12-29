@@ -1977,11 +1977,10 @@ impl SessionScope {
     fn invalidate_on_gap(&mut self, to_ms: u64) {
         if let Self::ActiveRun {
             first_seen_ms,
-            seeded,
             ended,
             ..
         } = self
-            && (*seeded || to_ms > *first_seen_ms)
+            && to_ms > *first_seen_ms
         {
             *ended = true;
         }
@@ -2382,8 +2381,10 @@ impl EventStream {
                 {
                     // The cursor's own sample survived, but its predecessor was evicted so
                     // baseline transitions on `anchor` cannot be reconstructed honestly.
+                    // Clear `last_event_idx` (`v1:<ts>:<host>`) so the gap cursor advances past
+                    // `anchor` and a consumer resuming on it moves cleanly to `samples[1..]`.
                     self.last_sample_ms = Some(anchor.timestamp_ms);
-                    self.last_event_idx = Some(resume_idx);
+                    self.last_event_idx = None;
                     initial_events.push(self.gap(
                         evicted,
                         anchor.timestamp_ms,

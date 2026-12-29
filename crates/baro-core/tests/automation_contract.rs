@@ -1136,20 +1136,55 @@ fn mid_sample_cursor_with_evicted_predecessor_emits_cursor_expired_gap() {
         sample_ms: anchor_ts,
         event_idx: Some(0),
     };
-    let mut stream = EventStream::new(host, None);
+    let input_cursor_str = cursor.encode();
+    let mut stream = EventStream::new(host.clone(), None);
     let plan = stream
         .begin_replay_with_eviction(&survived, Some(&cursor), 1_000, Some(evicted_ts))
         .expect("plan");
     assert_eq!(plan.next_index, 1);
+    let gap_env = plan
+        .initial_events
+        .iter()
+        .find(|e| {
+            matches!(
+                &e.event,
+                Event::Gap(g) if g.cause == GapCause::CursorExpired
+                    && g.from_ms == evicted_ts
+                    && g.to_ms == anchor_ts
+            )
+        })
+        .expect("evicted predecessor on mid-sample cursor must report cursor_expired gap");
+
+    // The gap cursor must advance past the input mid-sample cursor so resuming on it progresses
+    // to newer samples instead of repeating the same gap forever.
+    let gap_cursor_str = gap_env.cursor.as_deref().expect("gap cursor");
+    assert_ne!(gap_cursor_str, input_cursor_str);
     assert!(
-        plan.initial_events.iter().any(|e| matches!(
-            &e.event,
-            Event::Gap(g) if g.cause == GapCause::CursorExpired
-                && g.from_ms == evicted_ts
-                && g.to_ms == anchor_ts
-        )),
-        "evicted predecessor on mid-sample cursor must report cursor_expired gap: {:?}",
-        plan.initial_events
+        gap_cursor_str > input_cursor_str.as_str(),
+        "gap cursor {gap_cursor_str} must advance past {input_cursor_str}"
+    );
+    let resumed_cursor = EventCursor::parse(gap_cursor_str).expect("parse gap cursor");
+    assert_eq!(resumed_cursor.sample_ms, anchor_ts);
+    assert_eq!(resumed_cursor.event_idx, None);
+
+    let mut next_stream = EventStream::new(host, None);
+    let next_plan = next_stream
+        .begin_replay_with_eviction(&survived, Some(&resumed_cursor), 1_000, Some(evicted_ts))
+        .expect("resume from gap cursor");
+    assert!(
+        next_plan.initial_events.is_empty(),
+        "resuming from gap cursor must not repeat cursor_expired: {:?}",
+        next_plan.initial_events
+    );
+    assert_eq!(next_plan.next_index, 1);
+    let next_events = next_stream
+        .ingest(survived.get(1).expect("s1"))
+        .expect("ingest next sample");
+    assert!(
+        next_events
+            .iter()
+            .any(|e| matches!(&e.event, Event::Snapshot(_))),
+        "resuming from gap cursor must deliver subsequent sample"
     );
 }
 
@@ -1227,5 +1262,73 @@ fn active_run_scope_invalidates_pid_continuity_across_stream_gap() {
     assert!(
         snap.workloads.is_empty(),
         "PID continuity must be invalidated across a stream gap so reused PID 500 cannot leak in"
+    );
+}
+
+#[test]
+fn historical_gap_before_verified_run_does_not_end_active_run() {
+    let base = demo(SimScenario::MlDataloader).remove(0);
+    let host = base.host.id.as_str().to_owned();
+    let t0 = 1_765_600_010_000_u64;
+    let samples = vec![
+        with_processes(
+            &base,
+            t0,
+            vec![process(
+                500,
+                1,
+                "agent",
+                Some("/srv/a"),
+                Some("baro:self-hist"),
+            )],
+        ),
+        with_processes(
+            &base,
+            t0 + 1_000,
+            vec![process(
+                500,
+                1,
+                "agent",
+                Some("/srv/a"),
+                Some("baro:self-hist"),
+            )],
+        ),
+    ];
+    let caller = CallerContext {
+        pid: 500,
+        ppid: Some(1),
+        session_tag: Some(String::from("baro:self-hist")),
+        telemetry_is_local: true,
+    };
+    let resolution = resolve_session(&SessionFilter::Caller, &group_samples(&samples), &caller);
+    assert!(resolution.is_resolved());
+
+    let mut stream = EventStream::with_scope(
+        host,
+        SessionScope::from_resolution(Some(&resolution), &caller),
+    );
+    let _hist_gap = stream.gap(t0 - 8_000, t0 - 2_000, GapCause::Disconnect);
+    let _boundary_gap = stream.gap(t0 - 2_000, t0, GapCause::CursorExpired);
+
+    let first_events = stream
+        .ingest(samples.first().expect("s0"))
+        .expect("ingest s0");
+    assert!(
+        first_events
+            .iter()
+            .any(|e| matches!(&e.event, Event::Snapshot(d) if d.workloads.len() == 1)),
+        "historical gaps before first_seen_ms must not kill verified ActiveRun"
+    );
+    // Even if a delayed historical gap with to_ms <= first_seen_ms arrives after seeding,
+    // it must still not terminate the verified ActiveRun.
+    let _late_hist = stream.gap(t0 - 5_000, t0, GapCause::BackfillExpired);
+    let second_events = stream
+        .ingest(samples.get(1).expect("s1"))
+        .expect("ingest s1");
+    assert!(
+        second_events
+            .iter()
+            .any(|e| matches!(&e.event, Event::Snapshot(d) if d.workloads.len() == 1)),
+        "historical gap with to_ms <= first_seen_ms must not end seeded ActiveRun"
     );
 }
