@@ -217,10 +217,11 @@ fn spawn_fast_offline_tcp(
     #[cfg(windows)]
     {
         // On Windows, a closed loopback port waits ~2s for TCP SYN retries before returning
-        // ConnectionRefused; accept-and-drop exercises immediate peer refusal inside 300ms.
+        // ConnectionRefused; accept-and-drop exercises immediate peer close/reset inside 300ms
+        // while unit tests cover ErrorKind::ConnectionRefused directly.
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let _ = listener.set_nonblocking(true);
+        listener.set_nonblocking(true)?;
         let stop_c = Arc::clone(stop);
         let handle = thread::spawn(move || {
             while !stop_c.load(Ordering::Relaxed) {

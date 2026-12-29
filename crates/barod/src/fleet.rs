@@ -77,9 +77,6 @@ const MIN_LOCAL_DAEMON_PROBE_BUDGET: Duration = Duration::from_millis(25);
 /// loopback port waits ~2s for SYN retries).
 const MAX_LOOPBACK_NON_FINAL_CONNECT: Duration = Duration::from_millis(200);
 
-/// Minimum per-address TCP connect budget when splitting a short remaining deadline.
-const MIN_ADDR_CONNECT_BUDGET: Duration = Duration::from_millis(25);
-
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -668,14 +665,12 @@ fn execute_probe_job(job: &ProbeJob, ctx: &PoolContext<'_>) -> FleetHostRow {
 }
 
 fn local_daemon_probe_budget(rem: Duration, allow_direct_fallback: bool) -> Duration {
-    if !allow_direct_fallback || rem <= MIN_LOCAL_FALLBACK_BUDGET {
+    let min_split = MIN_LOCAL_FALLBACK_BUDGET.saturating_add(MIN_LOCAL_DAEMON_PROBE_BUDGET);
+    if !allow_direct_fallback || rem < min_split {
         return rem;
     }
     let max_spend = rem.saturating_sub(MIN_LOCAL_FALLBACK_BUDGET);
-    let reserve = LOCAL_FALLBACK_RESERVE.min(
-        rem.saturating_sub(MIN_LOCAL_DAEMON_PROBE_BUDGET)
-            .max(MIN_LOCAL_FALLBACK_BUDGET),
-    );
+    let reserve = LOCAL_FALLBACK_RESERVE.min(rem.saturating_sub(MIN_LOCAL_DAEMON_PROBE_BUDGET));
     rem.saturating_sub(reserve)
         .min(MAX_LOCAL_DAEMON_PROBE_WITH_FALLBACK)
         .max(MIN_LOCAL_DAEMON_PROBE_BUDGET)
@@ -683,11 +678,11 @@ fn local_daemon_probe_budget(rem: Duration, allow_direct_fallback: bool) -> Dura
 }
 
 fn per_address_connect_budget(addr: SocketAddr, rem: Duration, remaining_addrs: usize) -> Duration {
-    if remaining_addrs <= 1 {
+    if rem.is_zero() || remaining_addrs <= 1 {
         return rem;
     }
     let count = u32::try_from(remaining_addrs).unwrap_or(u32::MAX);
-    let fair_share = (rem / count).max(MIN_ADDR_CONNECT_BUDGET).min(rem);
+    let fair_share = (rem / count).max(Duration::from_millis(1)).min(rem);
     if addr.ip().is_loopback() {
         fair_share.min(MAX_LOOPBACK_NON_FINAL_CONNECT)
     } else {
@@ -1890,10 +1885,11 @@ mod tests {
         #[cfg(windows)]
         {
             // On Windows, a closed loopback port waits ~2s for TCP SYN retries before returning
-            // ConnectionRefused; accept-and-drop exercises immediate peer refusal inside 350ms.
+            // ConnectionRefused; accept-and-drop exercises immediate peer close/reset inside 350ms
+            // while unit tests cover ErrorKind::ConnectionRefused directly.
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
-            let _ = listener.set_nonblocking(true);
+            listener.set_nonblocking(true)?;
             let stop_c = Arc::clone(stop);
             let handle = thread::spawn(move || {
                 while !stop_c.load(Ordering::Relaxed) {
@@ -2553,11 +2549,23 @@ mod tests {
         );
         assert_eq!(
             per_address_connect_budget(wan_v6, Duration::from_millis(40), 2),
-            Duration::from_millis(25)
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::from_millis(40), 4),
+            Duration::from_millis(10)
         );
         assert_eq!(
             per_address_connect_budget(wan_v6, Duration::from_millis(10), 2),
-            Duration::from_millis(10)
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::from_millis(1), 2),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            per_address_connect_budget(wan_v6, Duration::ZERO, 2),
+            Duration::ZERO
         );
     }
 
@@ -2567,15 +2575,15 @@ mod tests {
             local_daemon_probe_budget(Duration::from_millis(1_000), false),
             Duration::from_millis(1_000)
         );
-        for ms in [80_u64, 119, 120] {
+        for ms in [80_u64, 119, 120, 130, 144] {
             assert_eq!(
                 local_daemon_probe_budget(Duration::from_millis(ms), true),
                 Duration::from_millis(ms)
             );
         }
         assert_eq!(
-            local_daemon_probe_budget(Duration::from_millis(130), true),
-            Duration::from_millis(10)
+            local_daemon_probe_budget(Duration::from_millis(145), true),
+            Duration::from_millis(25)
         );
         assert_eq!(
             local_daemon_probe_budget(Duration::from_millis(220), true),
@@ -2591,6 +2599,10 @@ mod tests {
         );
         assert_eq!(
             local_daemon_probe_budget(Duration::from_millis(2_000), true),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            local_daemon_probe_budget(Duration::MAX, true),
             Duration::from_millis(300)
         );
     }
