@@ -28,6 +28,7 @@ enum Command {
     Probe,
     ActivateHost,
     HostSettings,
+    DiagnoseHost,
     Preview,
     Save,
     Cancel,
@@ -67,6 +68,7 @@ impl BaroGuiView {
         }
         self.close_palette_view();
         self.close_report_modal();
+        self.diagnostics.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -149,6 +151,7 @@ impl BaroGuiView {
             return;
         }
         self.backup.close();
+        self.diagnostics.close();
         if self.manager.open {
             if !self.manager.busy && !self.manager.editing() && !self.manager.pair.open {
                 self.manager.tab = tab;
@@ -1139,6 +1142,38 @@ impl BaroGuiView {
         }
     }
 
+    fn open_selected_managed_host_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self
+            .manager
+            .hosts
+            .list()
+            .get(self.manager.selected)
+            .cloned()
+        else {
+            return;
+        };
+        let label = host.label.as_str().to_owned();
+        let endpoints = host.endpoints;
+        self.manager.close();
+        self.restore_invalid_file_notices_on_manager_close();
+        self.open_settings_for_endpoints(&label, &endpoints, cx);
+    }
+
+    fn open_selected_managed_host_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self
+            .manager
+            .hosts
+            .list()
+            .get(self.manager.selected)
+            .cloned()
+        else {
+            return;
+        };
+        self.manager.close();
+        self.restore_invalid_file_notices_on_manager_close();
+        self.open_diagnostics_for_saved_host(host.label, cx);
+    }
+
     fn manage(&mut self, action: Command, cx: &mut Context<Self>) {
         if self.manager.busy {
             return;
@@ -1162,21 +1197,8 @@ impl BaroGuiView {
                     self.run_management(job, cx);
                 }
             }
-            Command::HostSettings => {
-                if let Some(host) = self
-                    .manager
-                    .hosts
-                    .list()
-                    .get(self.manager.selected)
-                    .cloned()
-                {
-                    let label = host.label.as_str().to_owned();
-                    let endpoints = host.endpoints;
-                    self.manager.close();
-                    self.restore_invalid_file_notices_on_manager_close();
-                    self.open_settings_for_endpoints(&label, &endpoints, cx);
-                }
-            }
+            Command::HostSettings => self.open_selected_managed_host_settings(cx),
+            Command::DiagnoseHost => self.open_selected_managed_host_diagnostics(cx),
             Command::Backup => self.open_settings_backup(cx),
             Command::Tab => {
                 self.manager.switch_tab();
@@ -1569,6 +1591,7 @@ impl BaroGuiView {
             actions.extend([
                 ("Edit", Command::Edit),
                 ("Daemon settings", Command::HostSettings),
+                ("Diagnose", Command::DiagnoseHost),
                 ("Test connection", Command::Probe),
                 ("Remove", Command::Remove),
             ]);

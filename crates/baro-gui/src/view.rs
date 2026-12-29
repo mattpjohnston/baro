@@ -1,4 +1,5 @@
 mod dashboard;
+mod diagnostics;
 mod investigation;
 mod management;
 
@@ -41,6 +42,9 @@ use crate::actions::{
     WorkspaceKeyOutcome, lens_shortcut, map_workspace_key,
 };
 use crate::backup_modal::{BackupModal, render_backup_modal};
+use crate::diagnostics_modal::{
+    DiagnosticsModal, render_diagnostics_modal, unavailable_metric_for_reading,
+};
 use crate::handoff::{
     DebugWindowMetrics, GuiDebugStateConfig, apply_handoff_to_gui_state, build_gui_debug_state,
     emit_gui_debug_state,
@@ -852,6 +856,8 @@ pub struct BaroGuiView {
     pub settings: SettingsEditor,
     /// Settings backup and restore dialog.
     pub backup: BackupModal,
+    /// Read-only host diagnostics drawer.
+    pub(crate) diagnostics: DiagnosticsModal,
     settings_backend: SettingsBackend,
     active_settings_backend: SettingsBackend,
     source: TelemetrySource,
@@ -971,6 +977,7 @@ impl BaroGuiView {
             state,
             settings: SettingsEditor::default(),
             backup: BackupModal::new(barod::backup::SettingsPaths::from_env()),
+            diagnostics: DiagnosticsModal::new(),
             active_settings_backend: init_backend.clone(),
             settings_backend: init_backend,
             source,
@@ -1202,6 +1209,9 @@ impl BaroGuiView {
         }
         if self.backup.open {
             return Some("backup");
+        }
+        if self.diagnostics.open {
+            return Some("diagnostics");
         }
         if self.state.is_report_modal_open() {
             return Some(if self.state.is_report_reopened() {
@@ -2167,6 +2177,7 @@ impl BaroGuiView {
                 cx.notify();
             }
             GuiAction::OpenSettingsBackup => self.open_settings_backup(cx),
+            GuiAction::DiagnoseHost => self.open_active_diagnostics(None, cx),
             GuiAction::OpenReportPreview => {
                 self.open_report_modal();
                 cx.notify();
@@ -2203,6 +2214,7 @@ impl BaroGuiView {
             return;
         }
         self.backup.close();
+        self.diagnostics.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -3201,6 +3213,9 @@ impl BaroGuiView {
         if self.backup.open && !self.state.palette_open {
             content = content.child(render_backup_modal(&self.backup, pal, chrome, cx));
         }
+        if self.diagnostics.open && !self.state.palette_open {
+            content = content.child(render_diagnostics_modal(&self.diagnostics, pal, chrome, cx));
+        }
         if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 ReportModalInput {
@@ -3525,6 +3540,11 @@ impl BaroGuiView {
                 _ => {}
             }
         }
+        if self.diagnostics.open {
+            self.diagnostics_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.backup.open {
             self.backup_key(ev, cx);
             cx.stop_propagation();
@@ -3544,6 +3564,7 @@ impl BaroGuiView {
     fn modal_open(&self) -> bool {
         self.manager.open
             || self.backup.open
+            || self.diagnostics.open
             || self.settings.open
             || self.prefs_ui.open
             || self.state.palette_open
@@ -4337,7 +4358,7 @@ impl BaroGuiView {
             .min_w(px(0.0))
             .overflow_y_scroll()
             .opacity(style.opacity)
-            .child(self.render_host_header(view, pal, pad_x, pad_y, short_viewport))
+            .child(self.render_host_header(view, pal, (pad_x, pad_y), short_viewport, cx))
             .child(Self::render_anomaly_banner(
                 status,
                 title,
@@ -4369,13 +4390,16 @@ impl BaroGuiView {
                     ev,
                     pal,
                     style.metrics,
-                    self.state.is_scrubbed() || self.state.waiting_for_reading(),
-                    short_viewport,
+                    (
+                        self.state.is_scrubbed() || self.state.waiting_for_reading(),
+                        short_viewport,
+                    ),
                     ws.network_layout,
+                    cx,
                 ))
                 .child(self.render_workloads_section(view, ev, &mut ws, pal, style, cx));
         } else if !expired {
-            col = col.child(self.render_waiting_placeholder(view, pal, pad_x));
+            col = col.child(self.render_waiting_placeholder(view, pal, pad_x, cx));
         }
 
         div()
@@ -4458,27 +4482,53 @@ impl BaroGuiView {
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
         pad_x: Pixels,
+        cx: &mut Context<Self>,
     ) -> Div {
         let status =
             format_peer_status_with_transport(view.peer_status, self.state.active_peer_transport());
+        let label = format!("Diagnose {}", view.host_label);
         div()
             .px(pad_x)
             .py_6()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
             .text_sm()
             .text_color(pal.text_secondary)
             .child(format!(
                 "Waiting for telemetry from {} ({status})...",
                 view.host_label
             ))
+            .child(
+                div()
+                    .id("waiting-diagnose-btn")
+                    .debug_selector(|| String::from("baro-waiting-diagnose-btn"))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .px_2()
+                    .py_1()
+                    .rounded(px(self.state.platform_chrome().control_radius_px))
+                    .border_1()
+                    .border_color(pal.border_hairline)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(pal.pressure)
+                    .hover(|s| s.bg(pal.bg_hover).border_color(pal.border_strong))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_active_diagnostics(None, cx);
+                    }))
+                    .child("Diagnose host"),
+            )
     }
 
     fn render_host_header(
         &self,
         view: &ActiveGuiView<'_>,
         pal: &GuiPalette,
-        pad_x: Pixels,
-        pad_y: Pixels,
+        (pad_x, pad_y): (Pixels, Pixels),
         short_viewport: bool,
+        cx: &mut Context<Self>,
     ) -> Div {
         let (hw, uptime) = view.snapshot.map_or_else(
             || (String::from("Collecting metadata"), String::from("--")),
@@ -4496,6 +4546,7 @@ impl BaroGuiView {
             || self.state.lenses.label(self.state.lens).to_string(),
             |ev| ev.label.clone(),
         );
+        let affected = view.peer_status.is_waiting() || view.last_poll_error.is_some();
 
         let left =
             Self::render_host_header_left(view.host_label, hw, lens_desc, pal, short_viewport);
@@ -4521,7 +4572,31 @@ impl BaroGuiView {
                     .items_center()
                     .gap_3()
                     .child(fixed_mono_cell(&uptime, 88.0, pal.text_secondary))
-                    .child(fixed_mono_cell(&watts, 132.0, pal.text_primary)),
+                    .child(fixed_mono_cell(&watts, 132.0, pal.text_primary))
+                    .child(
+                        div()
+                            .id("host-diagnose-btn")
+                            .debug_selector(|| String::from("baro-host-diagnose-btn"))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Diagnose {}", view.host_label))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if affected {
+                                pal.pressure
+                            } else {
+                                pal.text_secondary
+                            })
+                            .hover(|s| s.bg(pal.bg_hover).text_color(pal.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_active_diagnostics(None, cx);
+                            }))
+                            .child("Diagnose"),
+                    ),
             )
     }
 
@@ -6075,9 +6150,9 @@ fn render_subsystems_section(
     ev: &EvaluatedView,
     pal: &GuiPalette,
     metrics: DensityMetrics,
-    scrubbed: bool,
-    short_viewport: bool,
+    (scrubbed, short_viewport): (bool, bool),
     network_layout: NetworkRowLayout,
+    cx: &mut Context<BaroGuiView>,
 ) -> Div {
     let rows = build_subsystem_rows(snap, ev);
 
@@ -6101,7 +6176,16 @@ fn render_subsystems_section(
         ));
 
     for (idx, row) in rows.into_iter().enumerate() {
-        container = container.child(render_subsystem_row(idx, row, pal, metrics, network_layout));
+        let unavailable = unavailable_metric_for_reading(snap, row.metric, &row.primary);
+        container = container.child(render_subsystem_row(
+            idx,
+            row,
+            unavailable,
+            pal,
+            metrics,
+            network_layout,
+            cx,
+        ));
     }
 
     container
@@ -6205,9 +6289,11 @@ fn render_wrapped_network_row(
 fn render_subsystem_row(
     idx: usize,
     row: SubsystemRowView,
+    unavailable_metric: Option<baro_core::diagnostics::MetricId>,
     pal: &GuiPalette,
     metrics: DensityMetrics,
     network_layout: NetworkRowLayout,
+    cx: &mut Context<BaroGuiView>,
 ) -> Stateful<Div> {
     let fill_color = if row.state == HealthState::Healthy {
         pal.accent
@@ -6292,6 +6378,36 @@ fn render_subsystem_row(
                 .gap_2()
                 .children(context_children),
         )
+        .when_some(unavailable_metric, |el, metric| {
+            el.child(render_subsystem_diagnose_btn(idx, metric, pal, cx))
+        })
+}
+
+fn render_subsystem_diagnose_btn(
+    idx: usize,
+    metric: baro_core::diagnostics::MetricId,
+    pal: &GuiPalette,
+    cx: &mut Context<BaroGuiView>,
+) -> Stateful<Div> {
+    let label = metric.label();
+    div()
+        .id(SharedString::from(format!("subsys-diagnose-{idx}")))
+        .debug_selector(move || format!("baro-subsys-diagnose-{idx}"))
+        .role(gpui::Role::Button)
+        .aria_label(format!("Diagnose {label}"))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(pal.accent_text)
+        .hover(|s| s.bg(pal.bg_hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_active_diagnostics(Some(metric), cx);
+        }))
+        .child("Diagnose")
 }
 
 /// Builds subsystem utilization bar view models for one snapshot.
@@ -7574,6 +7690,7 @@ impl BaroGuiView {
         self.close_palette_view();
         self.close_report_modal();
         self.backup.close();
+        self.diagnostics.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -8659,6 +8776,7 @@ impl BaroGuiView {
         }
         self.close_report_modal();
         self.backup.close();
+        self.diagnostics.close();
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();
@@ -10122,6 +10240,45 @@ impl LiveStatusRegion {
             epoch,
             pal,
         )
+    }
+
+    pub(crate) fn diagnostics_status(
+        text: String,
+        tone: baro_core::diagnostics::DiagnosticTone,
+        epoch: u64,
+        pal: &GuiPalette,
+    ) -> Self {
+        use baro_core::diagnostics::DiagnosticTone;
+        let is_error = tone == DiagnosticTone::Error;
+        let color = match tone {
+            DiagnosticTone::Error => pal.stall,
+            DiagnosticTone::Warning => pal.pressure,
+            DiagnosticTone::Normal | DiagnosticTone::Muted => pal.text_secondary,
+        };
+        Self {
+            id: ("diagnostics-status", epoch).into(),
+            role: if is_error {
+                gpui::Role::Alert
+            } else {
+                gpui::Role::Status
+            },
+            live: if is_error {
+                accesskit::Live::Assertive
+            } else {
+                accesskit::Live::Polite
+            },
+            text: text.clone(),
+            content: div()
+                .debug_selector(|| String::from("baro-diagnostics-status"))
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(pal.border_hairline)
+                .bg(pal.bg_hover)
+                .text_xs()
+                .text_color(color)
+                .child(text),
+        }
     }
 
     /// Status strip under a modal header; `epoch` re-announces repeated text.

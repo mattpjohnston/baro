@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::diagnostics::{MetricDiagnosticStatus, MetricId};
 use crate::types::{HostId, SystemSnapshot};
 
 /// Failure returned by a platform telemetry collector or peer stream.
@@ -37,6 +38,13 @@ pub trait Collector {
     /// and should be discarded before retaining baseline telemetry.
     fn needs_priming(&self) -> bool {
         false
+    }
+
+    /// Optional per-metric diagnostic hints observed directly by this collector backend
+    /// (for example, Windows `PresentMon` state, macOS energy sensor availability, or Linux
+    /// counter permission outcomes).
+    fn diagnostic_hints(&self) -> Vec<(MetricId, MetricDiagnosticStatus, String)> {
+        Vec::new()
     }
 }
 

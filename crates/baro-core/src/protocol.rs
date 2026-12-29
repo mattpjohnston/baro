@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::comparison::BaselinePeriod;
+use crate::diagnostics::DaemonDiagnosticsPayload;
 use crate::pairing::AccessScope;
 use crate::settings::DaemonSettings;
 use crate::types::{
@@ -349,6 +350,20 @@ pub enum ClientRequest {
         since_ts_ms: Option<u64>,
         expected_instance_id: Option<u64>,
     },
+    /// Read-only `baro.diagnostics.v1` daemon health, capability and bounded redacted log query
+    /// (appended to preserve v3 discriminants; legacy daemons close the stream, which clients
+    /// treat as "diagnostics unsupported").
+    RequestDiagnostics {
+        protocol_version: u32,
+        max_log_entries: u16,
+    },
+    /// Same read-only diagnostics query, explicitly marked as forwarded by an SSH stdio proxy so
+    /// the persistent daemon enforces remote read-only device policy and strips local access logs
+    /// regardless of the proxy's environment (appended to preserve v3 discriminants).
+    RequestRemoteDiagnostics {
+        protocol_version: u32,
+        max_log_entries: u16,
+    },
 }
 
 /// Command sent over the capability-gated `baro-admin` remote configuration channel.
@@ -436,6 +451,8 @@ pub enum ServerMessage {
     /// [`ClientRequest::SubscribeSession`] and windowed [`ClientRequest::RequestHistory`]
     /// (appended to preserve v3 discriminants).
     SessionMeta(DaemonSessionMeta),
+    /// Reply to [`ClientRequest::RequestDiagnostics`] (appended to preserve v3 discriminants).
+    Diagnostics(Box<DaemonDiagnosticsPayload>),
 }
 
 /// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.
@@ -728,6 +745,17 @@ pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
         return Err(ProtocolError::FrameTooLarge(bytes.len()));
     }
     Ok(bytes)
+}
+
+/// Deserializes a compact `postcard` payload into a protocol message.
+///
+/// # Errors
+/// Returns [`ProtocolError::FrameTooLarge`] or [`ProtocolError::Codec`] on oversized or invalid bytes.
+pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(bytes.len()));
+    }
+    postcard::from_bytes(bytes).map_err(|e| ProtocolError::Codec(e.to_string()))
 }
 
 /// Writes one length-prefixed (`u32` big-endian) `postcard` frame and flushes `writer`.
@@ -1184,6 +1212,50 @@ mod tests {
             std::thread::sleep(self.eof_delay);
             Ok(0)
         }
+    }
+
+    #[test]
+    fn diagnostics_variants_append_without_shifting_v3_discriminants() {
+        let ping = encode_message(&ClientRequest::Ping { nonce: 1 }).expect("ping");
+        assert_eq!(ping.first(), Some(&2));
+        let history = encode_message(&ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query: HistoryQuery::SessionInfo,
+        })
+        .expect("history");
+        assert_eq!(history.first(), Some(&8));
+        let diag = encode_message(&ClientRequest::RequestDiagnostics {
+            protocol_version: PROTOCOL_VERSION,
+            max_log_entries: 8,
+        })
+        .expect("diagnostics");
+        assert_eq!(diag.first(), Some(&10));
+        let err = encode_message(&ServerMessage::Error {
+            message: String::from("x"),
+        })
+        .expect("error");
+        assert_eq!(err.first(), Some(&5));
+        let decoded: ClientRequest = postcard::from_bytes(&diag).expect("decode");
+        assert_eq!(
+            decoded,
+            ClientRequest::RequestDiagnostics {
+                protocol_version: PROTOCOL_VERSION,
+                max_log_entries: 8,
+            }
+        );
+        let remote_diag = encode_message(&ClientRequest::RequestRemoteDiagnostics {
+            protocol_version: PROTOCOL_VERSION,
+            max_log_entries: 8,
+        })
+        .expect("remote diagnostics");
+        assert_eq!(remote_diag.first(), Some(&11));
+        assert_eq!(
+            decode_message::<ClientRequest>(&remote_diag).expect("decode remote"),
+            ClientRequest::RequestRemoteDiagnostics {
+                protocol_version: PROTOCOL_VERSION,
+                max_log_entries: 8,
+            }
+        );
     }
 
     #[test]

@@ -64,6 +64,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         crate::backup_ui::render_backup(frame, area, &state.backup_ui, palette);
         return;
     }
+    if state.input_mode == InputMode::Diagnostics {
+        crate::diagnostics_ui::render_diagnostics(frame, area, &state.diagnostics, palette);
+        return;
+    }
 
     let Some(snap) = state.active_snapshot() else {
         if state.is_scrubbed()
@@ -3060,10 +3064,17 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
     let session = attribute_workload(&wl.group, processes).summary();
     push_inspector_metadata(&mut lines, wl, &session, meta_budget, max_cols, palette);
     if lines.len() < height {
-        lines.push(Line::from(Span::styled(
+        let mut header_spans = vec![Span::styled(
             " Process tree",
             Style::default().fg(palette.accent),
-        )));
+        )];
+        if max_cols >= 28 {
+            header_spans.push(Span::styled(
+                "  [d] Diagnose",
+                Style::default().fg(palette.text_secondary),
+            ));
+        }
+        lines.push(Line::from(header_spans));
     }
 
     let max_members = height.saturating_sub(lines.len());
@@ -3221,12 +3232,12 @@ fn render_footer(
     let line = if state.input_mode == InputMode::Filtering {
         filter_input_footer_line(&state.filter_text, width, palette)
     } else if state.input_mode == InputMode::HostSwitcher {
-        let hint = if width >= 92 {
-            "[j/k] Select  [Enter] Switch  [c] Config  [m] Manage  [Tab] Next  [Esc/h] Close"
+        let hint = if width >= 101 {
+            "[j/k] Select  [Enter] Switch  [c] Config  [d] Diagnose  [m] Manage  [Tab] Next  [Esc/h] Close"
         } else if width >= 56 {
-            "[j/k]Sel [Enter]Use [c]Cfg [m] Manage [Esc]"
+            "[j/k] [Enter] [c]Cfg [d]Diag [m] Manage [Esc]"
         } else {
-            "[j/k] [Enter] [c]Cfg [m]Mgr [Esc]"
+            "[j/k] [Enter] [c]Cfg [d]Diag [m]Mgr [Esc]"
         };
         Line::from(vec![
             Span::styled(" Hosts: ", Style::default().fg(palette.accent)),
@@ -3988,19 +3999,25 @@ fn empty_state_parts(
             Span::raw("  "),
             Span::styled(status_badge, Style::default().fg(status_color)),
         ]);
-        let footer = if width >= 56 {
-            " [h] Hosts  [Tab] Next  [,] Settings  [?] Help  [q] Quit"
+        let footer = if width >= 70 {
+            " [h] Hosts  [d] Diagnose  [Tab] Next  [,] Settings  [?] Help  [q] Quit"
+        } else if width >= 56 {
+            " [h] Hosts  [d] Diag  [,] Settings  [?] Help  [q] Quit"
         } else if width >= 40 {
-            " [h]Hosts [Tab] [,]Cfg [?]Help [q] Quit"
+            " [h]Hosts [d]Diag [,]Cfg [?] [q] Quit"
         } else {
             " [h] Hosts  [?] Help  [q] Quit"
         };
-        (header, "Press [h] then [m] to probe or edit hosts.", footer)
+        (
+            header,
+            "Press [h] then [m] to edit hosts, or [d] to diagnose.",
+            footer,
+        )
     } else {
         (
             Line::styled("Collecting initial telemetry...", palette.text_secondary),
-            "Press [,] to check the local daemon and [?] for help.",
-            " [,] Settings  [?] Help  [q] Quit",
+            "Press [d] to diagnose, [,] for local daemon settings, and [?] for help.",
+            " [d] Diagnose  [,] Settings  [?] Help  [q] Quit",
         )
     }
 }
@@ -5044,9 +5061,10 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 17] = [
+    let control_entries: [(&str, &str); 18] = [
         (", / a", "Local daemon settings; [a] client prefs"),
         ("b", "Back up or restore portable settings"),
+        ("d / h -> d", "Diagnose this host or the highlighted host"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
         ("h / Tab", "Choose a host or cycle through hosts"),
@@ -5072,13 +5090,13 @@ fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
     let recovery_entries: [(&str, &str); 8] = [
         ("CPU%", "100% per logical core for workloads"),
         ("Peer !", "A background host needs attention"),
-        ("Missing --", "No reading. Check sensor support and access"),
+        ("Missing --", "No reading. [d] shows why and how to recover"),
         (
             "Daemon",
             "[,] Settings, [s/x/r/g] start/stop/restart/reload",
         ),
         ("Fallback", "Local sampling continues without barod"),
-        ("Peer err", "[h] then [m] to check the connection"),
+        ("Peer err", "[h] then [d] to diagnose, [m] to manage"),
         ("History", "[l] returns to live readings"),
         ("Version", version_info.as_str()),
     ];
