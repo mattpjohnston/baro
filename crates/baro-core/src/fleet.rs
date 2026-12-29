@@ -1922,6 +1922,9 @@ fn classify_safe_status_phrase(cleaned: &str, lower: &str) -> Option<String> {
     }
     if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
         let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed == "Local daemon timed out; direct reading" {
+            return Some(collapsed);
+        }
         if let Some(rest) = collapsed.strip_prefix("Timed out after ")
             && let Some(digits) = rest.strip_suffix("ms")
             && !digits.is_empty()

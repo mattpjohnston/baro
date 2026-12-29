@@ -2614,22 +2614,41 @@ mod tests {
             local_daemon_probe_budget(Duration::MAX, true),
             Duration::from_millis(300)
         );
-        assert_eq!(
-            local_fallback_detail(None),
-            "Local daemon offline; direct reading"
-        );
-        assert_eq!(
-            local_fallback_detail(Some(ProbeFailureKind::Offline)),
-            "Local daemon offline; direct reading"
-        );
-        assert_eq!(
-            local_fallback_detail(Some(ProbeFailureKind::TimedOut)),
-            "Local daemon timed out; direct reading"
-        );
-        assert_eq!(
-            local_fallback_detail(Some(ProbeFailureKind::Unavailable)),
-            "Local daemon unavailable; direct reading"
-        );
+        for (failure, expected) in [
+            (None, "Local daemon offline; direct reading"),
+            (
+                Some(ProbeFailureKind::Offline),
+                "Local daemon offline; direct reading",
+            ),
+            (
+                Some(ProbeFailureKind::TimedOut),
+                "Local daemon timed out; direct reading",
+            ),
+            (
+                Some(ProbeFailureKind::Unavailable),
+                "Local daemon unavailable; direct reading",
+            ),
+        ] {
+            let detail = local_fallback_detail(failure);
+            assert_eq!(detail, expected);
+            let row = FleetHostRow::from_observation(FleetRowInput {
+                origin_key: String::from("local"),
+                label: HostId::localhost(),
+                endpoint_fingerprint: None,
+                connection: FleetConnection {
+                    kind: FleetConnectionKind::LocalFallback,
+                    transport: Some(String::from("local")),
+                    rtt_ms: None,
+                    detail: Some(String::from(detail)),
+                },
+                snapshot: None,
+                sample_age_ms: None,
+                stale_after_ms: DEFAULT_STALE_THRESHOLD_MS,
+                history_frames: Some(1),
+                openable: true,
+            });
+            assert_eq!(row.connection.detail.as_deref(), Some(expected));
+        }
     }
 
     #[test]
