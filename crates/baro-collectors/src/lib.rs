@@ -170,6 +170,16 @@ pub enum LinuxProbeOutcome {
     Readable,
 }
 
+/// Maps an OS I/O error kind from reading a Linux counter into a diagnostic probe outcome.
+#[must_use]
+pub const fn classify_io_error_kind(kind: std::io::ErrorKind) -> LinuxProbeOutcome {
+    match kind {
+        std::io::ErrorKind::NotFound => LinuxProbeOutcome::Missing,
+        std::io::ErrorKind::PermissionDenied => LinuxProbeOutcome::PermissionDenied,
+        _ => LinuxProbeOutcome::IoError,
+    }
+}
+
 /// Maps a read-only Linux counter probe result to an honest diagnostic status and detail.
 ///
 /// Notably, a `Readable` counter clears any prior permission diagnosis instead of keeping it.
@@ -197,27 +207,47 @@ pub const fn classify_linux_probe(
     }
 }
 
-/// Evaluates candidate counter paths via an injectable open/metadata probe distinguishing
+/// Performs a small bounded read on `path` so counters that open cleanly but fail on `read(2)`
+/// (e.g., `EIO`, `EACCES`, or `EISDIR`) are classified truthfully rather than treated as readable.
+///
+/// # Errors
+/// Returns the underlying `open(2)` or `read(2)` I/O error.
+pub fn probe_file_readable(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0_u8; 64];
+    loop {
+        match file.read(&mut buf) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Evaluates candidate counter paths via an injectable read probe distinguishing
 /// `NotFound`, `PermissionDenied`, other I/O errors, and readable counters.
 #[must_use]
 pub fn probe_paths_with(
     paths: &[&str],
-    mut try_open: impl FnMut(&str) -> std::io::Result<()>,
+    mut try_read: impl FnMut(&str) -> std::io::Result<()>,
 ) -> LinuxProbeOutcome {
     let mut outcome = LinuxProbeOutcome::Missing;
     for path in paths {
-        match try_open(path) {
+        match try_read(path) {
             Ok(()) => return LinuxProbeOutcome::Readable,
-            Err(err) => match err.kind() {
-                std::io::ErrorKind::NotFound => {}
-                std::io::ErrorKind::PermissionDenied => {
+            Err(err) => match classify_io_error_kind(err.kind()) {
+                LinuxProbeOutcome::Missing => {}
+                LinuxProbeOutcome::PermissionDenied => {
                     outcome = LinuxProbeOutcome::PermissionDenied;
                 }
-                _ => {
+                LinuxProbeOutcome::IoError => {
                     if outcome != LinuxProbeOutcome::PermissionDenied {
                         outcome = LinuxProbeOutcome::IoError;
                     }
                 }
+                LinuxProbeOutcome::Readable => return LinuxProbeOutcome::Readable,
             },
         }
     }
@@ -245,7 +275,7 @@ pub fn refine_platform_metrics(metrics: &mut [MetricDiagnosis]) {
                 ],
                 _ => continue,
             };
-            let outcome = probe_paths_with(paths, |p| std::fs::File::open(p).map(|_| ()));
+            let outcome = probe_paths_with(paths, |p| probe_file_readable(std::path::Path::new(p)));
             let (status, detail) = classify_linux_probe(outcome);
             m.status = status;
             m.detail = redact_diagnostic_text(detail);
@@ -268,10 +298,44 @@ mod diagnostics_probe_tests {
         assert_ne!(no_data, MetricDiagnosticStatus::DisabledProvider);
         let (idle, _) = presentmon_diagnostic_hint(PresentMonOutcome::IdleNoTarget).expect("hint");
         assert_ne!(idle, MetricDiagnosticStatus::DisabledProvider);
-        let (unavail, _) =
+        let (unavail, unavail_detail) =
             presentmon_diagnostic_hint(PresentMonOutcome::Unavailable).expect("hint");
         assert_eq!(unavail, MetricDiagnosticStatus::DisabledProvider);
+        assert!(!unavail_detail.to_ascii_lowercase().contains("reconnect"));
+        let (broken, broken_detail) =
+            presentmon_diagnostic_hint(PresentMonOutcome::SessionBroken).expect("hint");
+        assert_eq!(broken, MetricDiagnosticStatus::StaleCachedData);
+        assert!(broken_detail.to_ascii_lowercase().contains("reconnect"));
         assert!(presentmon_diagnostic_hint(PresentMonOutcome::ActiveSample).is_none());
+    }
+
+    #[test]
+    fn linux_probe_file_readable_catches_read_errors_after_successful_open() {
+        // A directory opens cleanly on Linux/Unix, while `read(2)` fails with `EISDIR` (`IoError`),
+        // proving `probe_file_readable` actually exercises `read(2)` instead of stopping at `open`.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!("baro-probe-read-test-{nanos}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create test dir");
+        let dir_err = probe_file_readable(&tmp).expect_err("reading a directory must fail");
+        assert_eq!(
+            classify_io_error_kind(dir_err.kind()),
+            LinuxProbeOutcome::IoError
+        );
+
+        let file_path = tmp.join("energy_uj");
+        std::fs::write(&file_path, "123456\n").expect("write test counter");
+        assert!(probe_file_readable(&file_path).is_ok());
+
+        let missing = tmp.join("missing");
+        let miss_err = probe_file_readable(&missing).expect_err("missing counter must fail");
+        assert_eq!(
+            classify_io_error_kind(miss_err.kind()),
+            LinuxProbeOutcome::Missing
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

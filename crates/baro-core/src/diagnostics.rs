@@ -1684,6 +1684,43 @@ fn is_chained_auth_scheme(word: &str) -> bool {
     matches!(trimmed.as_str(), "bearer" | "basic" | "digest" | "token")
 }
 
+/// Returns true when `word` leaves a credential value pending on the next whitespace token
+/// (e.g., `Authorization:`, `Authorization:Bearer`, `Authorization:Basic`, `token`, `=`, `:`).
+fn continues_credential_value(
+    word: &str,
+    is_flag: bool,
+    was_redact_next: bool,
+    matched_sensitive: bool,
+) -> bool {
+    let trimmed =
+        word.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ','));
+    if matches!(trimmed, "=" | ":") {
+        return was_redact_next;
+    }
+    if matched_sensitive {
+        if is_flag && (!trimmed.contains('=') || trimmed.ends_with('=')) {
+            return true;
+        }
+        if trimmed.ends_with(':') || trimmed.ends_with('=') || introduces_credential_value(trimmed)
+        {
+            return true;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(':')
+            && introduces_credential_value(lhs)
+            && (rhs.is_empty() || is_chained_auth_scheme(rhs))
+        {
+            return true;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && introduces_credential_value(lhs)
+            && rhs.is_empty()
+        {
+            return true;
+        }
+    }
+    was_redact_next && is_chained_auth_scheme(trimmed)
+}
+
 /// Redacts credentials, flags and their values, paths, endpoint URIs, emails, IPs, hostnames
 /// and private IDs word by word, collapses whitespace and bounds length. Falls back to a
 /// generic placeholder when the result still trips the strict incident-report detector.
@@ -1702,12 +1739,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             if out.last() != Some(&REDACTED_WORD) {
                 out.push(REDACTED_WORD);
             }
-            // A flagged flag (`--token`), credential key (`password:`, `Bearer`), or chained
-            // auth scheme (`Authorization: Basic <val>`) also hides the following token.
-            redact_next = (is_flag && !word.contains('='))
-                || (matched_sensitive
-                    && (word.ends_with(':') || introduces_credential_value(word)))
-                || (redact_next && is_chained_auth_scheme(word));
+            redact_next = continues_credential_value(word, is_flag, redact_next, matched_sensitive);
             continue;
         }
         redact_next = false;
@@ -2130,9 +2162,15 @@ mod tests {
             "open /home/alice/.config/baro/hosts.json: denied",
             "Authorization: Bearer abcdef0123456789",
             "Authorization: Bearer DEMO_VALUE",
+            "Authorization:Bearer DEMO_VALUE",
+            "Authorization:Basic DEMO_VALUE",
+            "Authorization : Bearer DEMO_VALUE",
             "Bearer DEMO_VALUE",
             "Authorization: Basic DEMO_VALUE",
             "token DEMO_VALUE",
+            "token = DEMO_VALUE",
+            "password : DEMO_VALUE",
+            "--token= DEMO_VALUE",
             "python train.py --api-key=hunter2 -p 8080",
             "password: hunter2",
         ];

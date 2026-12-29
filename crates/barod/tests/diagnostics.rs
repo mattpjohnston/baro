@@ -752,3 +752,197 @@ fn legacy_fallback_uses_single_connection_and_never_masks_denial_with_cache() ->
     let _ = deny_h.join();
     Ok(())
 }
+
+#[test]
+fn failover_preserves_terminal_policy_denial_over_secondary_route() -> TestResult {
+    // Route 1 returns a disabled-policy error; Route 2 is a healthy daemon. Failover MUST stop
+    // immediately at Route 1 and report Denied instead of masking the denial with Route 2.
+    let (policy_err_addr, policy_h) =
+        spawn_erroring_peer("pairing disabled by device policy: remote_pairing_enabled is false")?;
+    let healthy_srv = spawn_sim(None, None)?;
+    let (healthy_addr, _healthy_h) = healthy_srv.serve_tcp("127.0.0.1:0")?;
+
+    let report = diagnose(
+        &request(DiagnosticsTarget::Endpoints {
+            label: String::from("dual-route"),
+            endpoints: vec![
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{policy_err_addr}"))?,
+                baro_core::hosts::Endpoint::parse(&format!("tcp://{healthy_addr}"))?,
+            ],
+        }),
+        &HostRegistry::default(),
+    )?;
+    report.validate()?;
+    assert_eq!(
+        report.client.connection,
+        ConnectionState::AuthorizationDenied
+    );
+    assert_eq!(report.verdict, DiagnosticsVerdict::Denied);
+    assert!(report.daemon.is_none());
+    assert_eq!(report.metrics, Vec::new());
+    let _ = policy_h.join();
+    Ok(())
+}
+
+#[test]
+fn adhoc_endpoint_uris_never_leak_hostnames_or_pair_ids() -> TestResult {
+    let dir = scratch_dir("adhoc-redact")?;
+    let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let closed_tcp = TcpListener::bind("127.0.0.1:0")?;
+    let closed_port = closed_tcp.local_addr()?.port();
+    drop(closed_tcp);
+
+    // Ad-hoc `tcp://` and `ssh://` URIs derive generic labels, never exposing hostnames or pair IDs.
+    let cases = [
+        (format!("tcp://buildrunner:{closed_port}"), "tcp-host"),
+        (String::from("ssh://buildrunner"), "ssh-host"),
+        (format!("pair://{pair_eid}"), "paired-host"),
+    ];
+    for (uri, expected_label) in cases {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let report = barod::diagnostics::diagnose_cancellable(
+            &request(DiagnosticsTarget::Host(uri.clone())),
+            &HostRegistry::default(),
+            Some(&cancel),
+        )?;
+        report.validate()?;
+        assert_eq!(
+            report.client.target_label, expected_label,
+            "unexpected label for {uri}"
+        );
+        let json = serde_json::to_string(&report)?;
+        assert!(
+            !json.contains("buildrunner"),
+            "{uri} leaked hostname: {json}"
+        );
+        assert!(
+            !json.contains("0123456789"),
+            "{uri} leaked endpoint ID prefix: {json}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn in_flight_diagnostics_probe_cancels_promptly() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv_t = std::sync::Arc::clone(&stop_srv);
+    let srv = std::thread::spawn(move || {
+        let Ok((_sock, _)) = listener.accept() else {
+            return;
+        };
+        let until = Instant::now() + Duration::from_secs(4);
+        while !stop_srv_t.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_t = std::sync::Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_t.store(true, Ordering::Release);
+    });
+
+    let t0 = Instant::now();
+    let res = barod::client::fetch_diagnostics_cancellable(
+        &[baro_core::hosts::Endpoint::parse(&format!("tcp://{addr}"))?],
+        8,
+        Some(&cancel),
+    );
+    let elapsed = t0.elapsed();
+    stop_srv.store(true, Ordering::Release);
+    let _ = trigger.join();
+    let _ = srv.join();
+
+    assert!(res.is_err(), "cancelled probe must fail");
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "in-flight diagnostics read stalled past cancellation: {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_request_latest_fallback_never_downloads_full_history() -> TestResult {
+    let mut sim = SimCollector::with_scenario(9, SimScenario::MlDataloader);
+    let latest_snap = sim.preseed_history(1).pop().ok_or("sim snapshot")?;
+    let expected_ts = latest_snap.timestamp_ms;
+    let host_id = HostId::new("legacy-latest")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let latest_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backfill_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let latest_t = std::sync::Arc::clone(&latest_calls);
+    let backfill_t = std::sync::Arc::clone(&backfill_calls);
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut sock, _)) = listener.accept() else {
+                break;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            while let Ok(Some(req)) =
+                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(3), None)
+            {
+                match req {
+                    ClientRequest::Ping { nonce } => {
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Pong {
+                                nonce,
+                                server_ts_ms: 1,
+                            },
+                        );
+                    }
+                    ClientRequest::RequestLatest { .. } => {
+                        let _ = latest_t.fetch_add(1, Ordering::AcqRel);
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                host_id: host_id.clone(),
+                                history_len: 20_000,
+                                history_capacity: 20_000,
+                                tick_ms: 1_000,
+                            },
+                        );
+                        let _ = write_frame(
+                            &mut sock,
+                            &ServerMessage::Backfill {
+                                frames: vec![StreamFrame::Full(Box::new(latest_snap.clone()))],
+                                done: true,
+                            },
+                        );
+                        return;
+                    }
+                    ClientRequest::RequestBackfill { .. } => {
+                        let _ = backfill_t.fetch_add(1, Ordering::AcqRel);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let report = run(DiagnosticsTarget::Tcp(addr.to_string()))?;
+    let _ = srv.join();
+    assert_eq!(report.client.connection, ConnectionState::Connected);
+    assert_eq!(
+        report.client.daemon_capability,
+        DaemonCapability::LegacyUnsupported
+    );
+    assert_eq!(report.client.last_sample_ms, Some(expected_ts));
+    assert_eq!(latest_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        backfill_calls.load(Ordering::Acquire),
+        0,
+        "legacy fallback must use RequestLatest instead of downloading full history"
+    );
+    Ok(())
+}

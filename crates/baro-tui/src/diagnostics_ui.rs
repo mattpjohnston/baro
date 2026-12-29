@@ -101,6 +101,7 @@ struct Viewport {
 #[derive(Debug, Default)]
 pub struct DiagnosticsUiState {
     host_label: String,
+    display_label: String,
     origin: DiagnosticsOrigin,
     focus: DiagnosticsFocus,
     focused_metric: Option<MetricId>,
@@ -119,9 +120,22 @@ pub struct DiagnosticsUiState {
 impl DiagnosticsUiState {
     /// Resets the view for `host_label`, cancelling any in-flight call and advancing generation.
     pub fn open(&mut self, host_label: &str, origin: DiagnosticsOrigin, focus: DiagnosticsFocus) {
+        self.open_with_display_label(host_label, host_label, origin, focus);
+    }
+
+    /// Resets the view with a separate redacted display label (used for ad-hoc CLI URIs whose
+    /// internal peer slot label contains a derived hostname or pairing endpoint-ID prefix).
+    pub fn open_with_display_label(
+        &mut self,
+        host_label: &str,
+        display_label: &str,
+        origin: DiagnosticsOrigin,
+        focus: DiagnosticsFocus,
+    ) {
         self.cancel_slot.cancel();
         *self = Self {
             host_label: host_label.to_owned(),
+            display_label: display_label.to_owned(),
             origin,
             focus,
             generation: self.generation.wrapping_add(1),
@@ -148,7 +162,7 @@ impl DiagnosticsUiState {
     #[must_use]
     pub fn display_host_label(&self) -> String {
         self.report.as_ref().map_or_else(
-            || safe_target_label(&self.host_label),
+            || safe_target_label(&self.display_label),
             |r| r.client.target_label.clone(),
         )
     }
@@ -1359,5 +1373,107 @@ mod tests {
             "{offline_screen}"
         );
         assert!(offline_screen.contains("UTC"), "{offline_screen}");
+    }
+
+    #[test]
+    fn tui_diagnostics_respects_inactive_saved_host_named_local_and_redacts_adhoc_peers() {
+        use baro_core::hosts::{Endpoint, HostEntry, PeerOrigin, PeerStatus};
+        use baro_core::types::HostId;
+        use barod::client::{LivePeerPlan, PeerSpec};
+        use barod::diagnostics::{DiagnosticsTarget, diagnose};
+
+        use crate::app::{AppState, InputMode};
+
+        // 1. Saved inactive host named `Local` routes through `DiagnosticsTarget::Host("Local")`
+        //    so `diagnose` honors `inactive_hosts` instead of attempting a connection.
+        let mut reg = HostRegistry::default();
+        let tcp_ep = Endpoint::parse("tcp://192.0.2.1:47621").expect("tcp ep");
+        let local_id = HostId::new("Local").expect("Local");
+        reg.upsert(HostEntry {
+            label: local_id.clone(),
+            endpoints: vec![tcp_ep.clone()],
+            icon: None,
+        });
+        let _ = reg.inactive_hosts.insert(String::from("Local"));
+
+        let local_plan = LivePeerPlan {
+            specs: vec![PeerSpec::Remote {
+                label: local_id.clone(),
+                endpoints: vec![tcp_ep],
+            }],
+            initial_slots: vec![(
+                local_id.clone(),
+                PeerStatus::Reconnecting { last_error: None },
+            )],
+            origins: vec![PeerOrigin::Registry { key: local_id }],
+            active_idx: 0,
+        };
+        let mut app = AppState::with_peers(
+            local_plan.initial_slots.clone(),
+            local_plan.active_idx,
+            ThemePalette::from_kind(ThemeKind::Dark),
+        )
+        .with_plan_metadata(&local_plan);
+        app.host_manager.registry = reg;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Diagnostics);
+        let job = app.diagnostics.take_job().expect("live job for Local");
+        assert_eq!(
+            job.request.target,
+            DiagnosticsTarget::Host(String::from("Local"))
+        );
+        let report = diagnose(&job.request, &job.registry).expect("inactive report");
+        assert_eq!(
+            report.client.connection,
+            baro_core::diagnostics::ConnectionState::InactiveHost
+        );
+        assert!(report.daemon.is_none());
+
+        // 2. Ad-hoc CLI URIs (`ssh://buildrunner`, `pair://<eid>`) never expose derived labels.
+        let ssh_ep = Endpoint::parse("ssh://buildrunner").expect("ssh ep");
+        let pair_ep = Endpoint::parse(
+            "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("pair ep");
+        for (slot_label, ep, expected_display, secret) in [
+            ("buildrunner", ssh_ep, "ssh-host", "buildrunner"),
+            ("pair-0123456789", pair_ep, "paired-host", "0123456789"),
+        ] {
+            let slot_id = HostId::new(slot_label).expect("label");
+            let plan = LivePeerPlan {
+                specs: vec![PeerSpec::Remote {
+                    label: slot_id.clone(),
+                    endpoints: vec![ep.clone()],
+                }],
+                initial_slots: vec![(slot_id, PeerStatus::Connecting)],
+                origins: vec![PeerOrigin::CliAdHoc {
+                    endpoints: vec![ep],
+                }],
+                active_idx: 0,
+            };
+            let mut adhoc_app = AppState::with_peers(
+                plan.initial_slots.clone(),
+                plan.active_idx,
+                ThemePalette::from_kind(ThemeKind::Dark),
+            )
+            .with_plan_metadata(&plan);
+            adhoc_app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+            assert_eq!(adhoc_app.diagnostics.display_host_label(), expected_display);
+            let loading = render(&adhoc_app.diagnostics, 110, 24);
+            assert!(
+                !loading.contains(secret),
+                "loading leaked {secret}: {loading}"
+            );
+            let job = adhoc_app.diagnostics.take_job().expect("adhoc job");
+            assert!(
+                matches!(
+                    job.request.target,
+                    DiagnosticsTarget::Endpoints { ref label, .. } if label == expected_display
+                ),
+                "unexpected ad-hoc target: {:?}",
+                job.request.target
+            );
+        }
     }
 }

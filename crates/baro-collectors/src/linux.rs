@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use baro_core::collector::{CollectError, Collector};
+use baro_core::diagnostics::{MetricDiagnosticStatus, MetricId};
 use baro_core::network::InterfaceKind;
 use baro_core::types::{
     Bytes, Celsius, CpuMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, Millis,
@@ -258,7 +259,35 @@ pub struct LinuxCollector {
     drm_cards: Vec<DrmCardInfo>,
     nvml: Option<nvml_wrapper::Nvml>,
     host_info_cache: Option<(HostId, String, String)>,
+    counter_outcomes: LinuxCounterOutcomes,
     scratch: ScratchBuffers,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LinuxCounterOutcomes {
+    cpu_psi: Option<crate::LinuxProbeOutcome>,
+    irq_psi: Option<crate::LinuxProbeOutcome>,
+    mem_psi: Option<crate::LinuxProbeOutcome>,
+    io_psi: Option<crate::LinuxProbeOutcome>,
+    cpu_power: Option<crate::LinuxProbeOutcome>,
+}
+
+impl LinuxCounterOutcomes {
+    fn diagnostic_hints(self) -> Vec<(MetricId, MetricDiagnosticStatus, String)> {
+        [
+            (MetricId::CpuPressure, self.cpu_psi),
+            (MetricId::IrqPressure, self.irq_psi),
+            (MetricId::MemoryPressure, self.mem_psi),
+            (MetricId::StoragePressure, self.io_psi),
+            (MetricId::CpuPower, self.cpu_power),
+        ]
+        .into_iter()
+        .filter_map(|(metric, outcome)| {
+            let (status, detail) = crate::classify_linux_probe(outcome?);
+            Some((metric, status, String::from(detail)))
+        })
+        .collect()
+    }
 }
 
 impl std::fmt::Debug for LinuxCollector {
@@ -273,17 +302,29 @@ impl std::fmt::Debug for LinuxCollector {
 
 struct SystemPsi {
     cpu: Option<PsiMetric>,
+    cpu_err: Option<crate::LinuxProbeOutcome>,
     irq: Option<PsiMetric>,
+    irq_err: Option<crate::LinuxProbeOutcome>,
     memory: Option<PsiMetric>,
+    memory_err: Option<crate::LinuxProbeOutcome>,
     io: Option<PsiMetric>,
+    io_err: Option<crate::LinuxProbeOutcome>,
 }
 
 fn read_system_psi(scratch: &mut ScratchBuffers) -> SystemPsi {
+    let (cpu, cpu_err) = read_psi_file(scratch, Path::new("/proc/pressure/cpu"));
+    let (irq, irq_err) = read_psi_file(scratch, Path::new("/proc/pressure/irq"));
+    let (memory, memory_err) = read_psi_file(scratch, Path::new("/proc/pressure/memory"));
+    let (io, io_err) = read_psi_file(scratch, Path::new("/proc/pressure/io"));
     SystemPsi {
-        cpu: read_psi_file(scratch, Path::new("/proc/pressure/cpu")),
-        irq: read_psi_file(scratch, Path::new("/proc/pressure/irq")),
-        memory: read_psi_file(scratch, Path::new("/proc/pressure/memory")),
-        io: read_psi_file(scratch, Path::new("/proc/pressure/io")),
+        cpu,
+        cpu_err,
+        irq,
+        irq_err,
+        memory,
+        memory_err,
+        io,
+        io_err,
     }
 }
 
@@ -347,6 +388,7 @@ impl LinuxCollector {
             drm_cards,
             nvml,
             host_info_cache: None,
+            counter_outcomes: LinuxCounterOutcomes::default(),
             scratch: ScratchBuffers::new(),
         }
     }
@@ -372,14 +414,21 @@ impl LinuxCollector {
     }
 
     fn read_cpu_power(&mut self, now: Instant) -> Option<Watts> {
-        let path = self.rapl_energy_path.as_ref()?;
-        let energy_uj = self
-            .scratch
-            .read_small_str(path)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
+        let Some(path) = self.rapl_energy_path.as_ref() else {
+            self.counter_outcomes.cpu_power = None;
+            return None;
+        };
+        let text = match self.scratch.read_small_str(path) {
+            Ok(text) => {
+                self.counter_outcomes.cpu_power = None;
+                text
+            }
+            Err(err) => {
+                self.counter_outcomes.cpu_power = Some(crate::classify_io_error_kind(err.kind()));
+                return None;
+            }
+        };
+        let energy_uj = text.trim().parse::<u64>().ok()?;
         let out = self.prev_rapl.and_then(|(prev_uj, prev_at)| {
             let dt = now.duration_since(prev_at).as_secs_f64();
             if dt > 0.001 && energy_uj >= prev_uj {
@@ -436,6 +485,10 @@ impl Collector for LinuxCollector {
         let cpu_cores = cpu_raw.per_core.len().max(1);
 
         let psi = read_system_psi(&mut self.scratch);
+        self.counter_outcomes.cpu_psi = psi.cpu_err;
+        self.counter_outcomes.irq_psi = psi.irq_err;
+        self.counter_outcomes.mem_psi = psi.memory_err;
+        self.counter_outcomes.io_psi = psi.io_err;
 
         let disk_devices = self
             .scratch
@@ -513,6 +566,10 @@ impl Collector for LinuxCollector {
             compacted_omitted_procs: 0,
         })
     }
+
+    fn diagnostic_hints(&self) -> Vec<(MetricId, MetricDiagnosticStatus, String)> {
+        self.counter_outcomes.diagnostic_hints()
+    }
 }
 
 struct GpuCollectResult {
@@ -588,8 +645,14 @@ fn refresh_drm_discovery<T>(
     *has_dev_dri
 }
 
-fn read_psi_file(scratch: &mut ScratchBuffers, path: &Path) -> Option<PsiMetric> {
-    scratch.read_small_str(path).ok().and_then(parse_psi)
+fn read_psi_file(
+    scratch: &mut ScratchBuffers,
+    path: &Path,
+) -> (Option<PsiMetric>, Option<crate::LinuxProbeOutcome>) {
+    match scratch.read_small_str(path) {
+        Ok(text) => (parse_psi(text), None),
+        Err(err) => (None, Some(crate::classify_io_error_kind(err.kind()))),
+    }
 }
 
 fn build_memory_metrics(mem_raw: MemInfoRaw, mem_psi: Option<PsiMetric>) -> MemoryMetrics {

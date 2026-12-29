@@ -167,8 +167,8 @@ impl PresentMonState {
     ) -> Option<FrameMetrics> {
         if let Some(ref exited) = self.quarantined_exited {
             if !exited.load(Ordering::Acquire) {
-                // Keep a hung native worker quarantined until it exits so retries never accumulate threads.
-                self.last_outcome = crate::PresentMonOutcome::SessionBroken;
+                // Keep a hung native worker quarantined until it exits so retries never accumulate
+                // threads, preserving whether the failure was initial unavailability or a broken session.
                 return None;
             }
             self.quarantined_exited = None;
@@ -197,6 +197,15 @@ impl PresentMonState {
             }
             PresentMonPollOutcome::NoData => {
                 self.last_outcome = crate::PresentMonOutcome::RunningNoData;
+                None
+            }
+            PresentMonPollOutcome::Unavailable(exited) => {
+                self.sampler = None;
+                self.last_outcome = crate::PresentMonOutcome::Unavailable;
+                if !exited.load(Ordering::Acquire) {
+                    self.quarantined_exited = Some(exited);
+                }
+                self.schedule_retry(now);
                 None
             }
             PresentMonPollOutcome::SessionBroken(exited) => {

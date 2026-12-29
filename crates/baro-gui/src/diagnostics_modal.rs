@@ -443,7 +443,17 @@ pub(crate) fn diagnostics_target(
             _ => DiagnosticsTarget::Local { socket: None },
         },
         PeerOrigin::Registry { key } => DiagnosticsTarget::Host(key.as_str().to_owned()),
-        PeerOrigin::CliAlias { .. } | PeerOrigin::CliAdHoc { .. } => {
+        PeerOrigin::CliAdHoc { .. } => {
+            if endpoints.is_empty() {
+                DiagnosticsTarget::Host(label.to_owned())
+            } else {
+                DiagnosticsTarget::Endpoints {
+                    label: barod::diagnostics::redacted_adhoc_target_label(endpoints).to_owned(),
+                    endpoints: endpoints.to_vec(),
+                }
+            }
+        }
+        PeerOrigin::CliAlias { .. } => {
             if endpoints.is_empty() {
                 DiagnosticsTarget::Host(label.to_owned())
             } else {
@@ -1427,7 +1437,52 @@ mod tests {
                 vec![tcp.clone(), backup_tcp.clone()],
                 DiagnosticsTarget::Endpoints {
                     label: String::from("lab"),
-                    endpoints: vec![tcp, backup_tcp],
+                    endpoints: vec![tcp.clone(), backup_tcp],
+                },
+            ),
+            (
+                PeerOrigin::CliAdHoc {
+                    endpoints: vec![Endpoint::parse("ssh://buildrunner").expect("ssh endpoint")],
+                },
+                vec![Endpoint::parse("ssh://buildrunner").expect("ssh endpoint")],
+                DiagnosticsTarget::Endpoints {
+                    label: String::from("ssh-host"),
+                    endpoints: vec![Endpoint::parse("ssh://buildrunner").expect("ssh endpoint")],
+                },
+            ),
+            (
+                PeerOrigin::CliAdHoc {
+                    endpoints: vec![
+                        Endpoint::parse(
+                            "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        )
+                        .expect("pair endpoint"),
+                    ],
+                },
+                vec![
+                    Endpoint::parse(
+                        "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    )
+                    .expect("pair endpoint"),
+                ],
+                DiagnosticsTarget::Endpoints {
+                    label: String::from("paired-host"),
+                    endpoints: vec![
+                        Endpoint::parse(
+                            "pair://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        )
+                        .expect("pair endpoint"),
+                    ],
+                },
+            ),
+            (
+                PeerOrigin::CliAdHoc {
+                    endpoints: vec![tcp.clone()],
+                },
+                vec![tcp.clone()],
+                DiagnosticsTarget::Endpoints {
+                    label: String::from("tcp-host"),
+                    endpoints: vec![tcp],
                 },
             ),
         ];

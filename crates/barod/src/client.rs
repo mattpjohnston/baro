@@ -348,6 +348,28 @@ fn connect_latest_endpoint(
     }
 }
 
+fn connect_pair_existing_only(
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+    direct_addrs: &[String],
+    shutdown: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> io::Result<(BarodStream, String)> {
+    let stream = crate::pairing::connect_existing_pair_endpoint(
+        endpoint_id,
+        relay_url,
+        direct_addrs,
+        shutdown,
+        deadline,
+    )?;
+    let label = if relay_url.is_some() {
+        String::from("pair-relay")
+    } else {
+        String::from("pair")
+    };
+    Ok((BarodStream::Pair(stream), label))
+}
+
 fn connect_pair(
     endpoint_id: &str,
     relay_url: Option<&str>,
@@ -527,6 +549,9 @@ fn connect_ssh(
     children: Option<&ChildRegistry>,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(BarodStream, String)> {
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(ErrorKind::Interrupted, "shutting down"));
+    }
     let bin = remote_bin.unwrap_or("barod");
     validate_ssh_components(target, Some(bin))
         .map_err(|err| io::Error::new(ErrorKind::InvalidInput, err.to_string()))?;
@@ -544,15 +569,15 @@ fn connect_ssh(
     };
 
     let slot = Arc::new(Mutex::new(Some(child)));
-    if let Some(reg) = children {
-        if let Ok(mut list) = reg.lock() {
-            list.retain(|entry| entry.lock().is_ok_and(|guard| guard.is_some()));
-            list.push(Arc::clone(&slot));
-        }
-        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            kill_child_slot(&slot);
-            return Err(io::Error::new(ErrorKind::Interrupted, "shutting down"));
-        }
+    if let Some(reg) = children
+        && let Ok(mut list) = reg.lock()
+    {
+        list.retain(|entry| entry.lock().is_ok_and(|guard| guard.is_some()));
+        list.push(Arc::clone(&slot));
+    }
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        kill_child_slot(&slot);
+        return Err(io::Error::new(ErrorKind::Interrupted, "shutting down"));
     }
 
     let ssh_stream = match SshStream::new(Arc::clone(&slot), stdin, stdout) {
@@ -1012,13 +1037,8 @@ fn is_legacy_unsupported_request_error(message: &str) -> bool {
 }
 
 fn is_terminal_policy_or_auth_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("permission_denied")
-        || lower.contains("permission denied")
-        || lower.contains("policy_disabled")
-        || lower.contains("peer_revoked")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden")
+    crate::diagnostics::classify_connection_error(message)
+        != baro_core::diagnostics::ConnectionState::Unreachable
 }
 
 fn classify_server_error<T>(message: String) -> PipelinedRpcAttempt<T> {
@@ -1029,19 +1049,43 @@ fn classify_server_error<T>(message: String) -> PipelinedRpcAttempt<T> {
     }
 }
 
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
+
 struct StreamDeadlineReader<'a> {
     stream: &'a mut BarodStream,
     deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl Read for StreamDeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(io::Error::new(ErrorKind::TimedOut, "RPC deadline exceeded"));
+        loop {
+            if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "diagnostics cancelled",
+                ));
+            }
+            let rem = self.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(ErrorKind::TimedOut, "RPC deadline exceeded"));
+            }
+            let slice = if self.cancel.is_some() {
+                rem.min(CANCEL_POLL_SLICE)
+            } else {
+                rem
+            };
+            let _ = self.stream.set_read_timeout(Some(slice));
+            match self.stream.read(buf) {
+                Err(err)
+                    if self.cancel.is_some()
+                        && matches!(
+                            err.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) => {}
+                other => return other,
+            }
         }
-        let _ = self.stream.set_read_timeout(Some(rem));
-        self.stream.read(buf)
     }
 }
 
@@ -1049,11 +1093,26 @@ fn read_server_msg_with_deadline(
     stream: &mut BarodStream,
     deadline: Instant,
 ) -> Result<Option<ServerMessage>, ProtocolError> {
+    read_server_msg_with_deadline_cancel(stream, deadline, None)
+}
+
+fn read_server_msg_with_deadline_cancel(
+    stream: &mut BarodStream,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<ServerMessage>, ProtocolError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ProtocolError::Io(String::from("diagnostics cancelled")));
+    }
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(ProtocolError::TimedOut);
     }
-    let mut reader = StreamDeadlineReader { stream, deadline };
-    read_frame_until::<_, ServerMessage>(&mut reader, deadline, None)
+    let mut reader = StreamDeadlineReader {
+        stream,
+        deadline,
+        cancel,
+    };
+    read_frame_until::<_, ServerMessage>(&mut reader, deadline, cancel)
 }
 
 /// Pipelines `Ping` + `request` in one round trip so a verified `Pong` distinguishes a live
@@ -1065,6 +1124,21 @@ fn send_pipelined_probe_and_read_first(
     request: &ClientRequest,
     deadline: Instant,
 ) -> PipelinedRpcAttempt<(ServerMessage, u32)> {
+    send_pipelined_probe_and_read_first_cancel(stream, nonce, request, deadline, None)
+}
+
+fn send_pipelined_probe_and_read_first_cancel(
+    stream: &mut BarodStream,
+    nonce: u64,
+    request: &ClientRequest,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> PipelinedRpcAttempt<(ServerMessage, u32)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return PipelinedRpcAttempt::Failed(CollectError::Io(String::from(
+            "diagnostics cancelled",
+        )));
+    }
     let Ok(rem) = remaining_deadline(deadline) else {
         return PipelinedRpcAttempt::Failed(CollectError::Io(ProtocolError::TimedOut.to_string()));
     };
@@ -1078,7 +1152,7 @@ fn send_pipelined_probe_and_read_first(
         return PipelinedRpcAttempt::Failed(CollectError::Io(err.to_string()));
     }
 
-    match read_server_msg_with_deadline(stream, deadline) {
+    match read_server_msg_with_deadline_cancel(stream, deadline, cancel) {
         Ok(Some(ServerMessage::Pong {
             nonce: got_nonce, ..
         })) if got_nonce == nonce => {}
@@ -1099,7 +1173,7 @@ fn send_pipelined_probe_and_read_first(
     }
     let rtt_ms = t0.elapsed().as_millis() as u32;
 
-    match read_server_msg_with_deadline(stream, deadline) {
+    match read_server_msg_with_deadline_cancel(stream, deadline, cancel) {
         Ok(Some(ServerMessage::Error { message })) => {
             if is_legacy_unsupported_request_error(&message) {
                 PipelinedRpcAttempt::FallbackNeeded(CollectError::Io(message))
@@ -1121,9 +1195,10 @@ fn run_pipelined_rpc_with_fallback<T>(
     primary_action: impl FnMut(&mut BarodStream, &str, Instant) -> PipelinedRpcAttempt<T>,
     fallback_action: impl FnMut(&mut BarodStream, &str, Option<Instant>) -> Result<T, RpcStreamError>,
 ) -> Result<T, CollectError> {
-    run_pipelined_rpc_with_connector(
+    run_pipelined_rpc_with_connector_cancellable(
         endpoints,
         timeout,
+        None,
         connect_latest_endpoint,
         primary_action,
         fallback_action,
@@ -1133,6 +1208,28 @@ fn run_pipelined_rpc_with_fallback<T>(
 fn run_pipelined_rpc_with_connector<T>(
     endpoints: &[Endpoint],
     timeout: Duration,
+    connect_ep: impl FnMut(
+        &Endpoint,
+        Option<&[SocketAddr]>,
+        Instant,
+    ) -> io::Result<(BarodStream, String)>,
+    primary_action: impl FnMut(&mut BarodStream, &str, Instant) -> PipelinedRpcAttempt<T>,
+    fallback_action: impl FnMut(&mut BarodStream, &str, Option<Instant>) -> Result<T, RpcStreamError>,
+) -> Result<T, CollectError> {
+    run_pipelined_rpc_with_connector_cancellable(
+        endpoints,
+        timeout,
+        None,
+        connect_ep,
+        primary_action,
+        fallback_action,
+    )
+}
+
+fn run_pipelined_rpc_with_connector_cancellable<T>(
+    endpoints: &[Endpoint],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
     mut connect_ep: impl FnMut(
         &Endpoint,
         Option<&[SocketAddr]>,
@@ -1151,6 +1248,9 @@ fn run_pipelined_rpc_with_connector<T>(
 
     let mut last_err = String::from("no endpoint succeeded");
     for ep in endpoints {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(CollectError::Io(String::from("diagnostics cancelled")));
+        }
         let transport_label = ep.transport_name();
         let deadline = Instant::now() + timeout;
         if remaining_deadline(deadline).is_err() {
@@ -1173,7 +1273,7 @@ fn run_pipelined_rpc_with_connector<T>(
         match connect_ep(ep, resolved_tcp.as_deref(), deadline) {
             Err(err) => {
                 let msg = format!("{transport_label}: {err}");
-                if is_terminal_io_error(&err) {
+                if is_terminal_io_error(&err) || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err(CollectError::Io(msg));
                 }
                 last_err = msg;
@@ -1185,12 +1285,18 @@ fn run_pipelined_rpc_with_connector<T>(
                         return Err(CollectError::Io(format!("{transport_label}: {err}")));
                     }
                     PipelinedRpcAttempt::Failed(err) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(CollectError::Io(String::from("diagnostics cancelled")));
+                        }
                         last_err = format!("{transport_label}: {err}");
                     }
                     PipelinedRpcAttempt::FallbackNeeded(primary_err) => {
                         // Drop the primary stream before opening the legacy fallback stream so
                         // `pair://` helper locks never contend across two live streams.
                         drop(stream);
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(CollectError::Io(String::from("diagnostics cancelled")));
+                        }
                         if let Err(err) = remaining_deadline(deadline) {
                             last_err = format!("{transport_label}: {err}");
                             continue;
@@ -1198,7 +1304,9 @@ fn run_pipelined_rpc_with_connector<T>(
                         match connect_ep(ep, resolved_tcp.as_deref(), deadline) {
                             Err(err) => {
                                 let msg = format!("{transport_label}: {err} ({primary_err})");
-                                if is_terminal_io_error(&err) {
+                                if is_terminal_io_error(&err)
+                                    || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                                {
                                     return Err(CollectError::Io(format!(
                                         "{transport_label}: {err}"
                                     )));
@@ -1218,6 +1326,11 @@ fn run_pipelined_rpc_with_connector<T>(
                                         )));
                                     }
                                     Err(RpcStreamError::Retryable(err)) => {
+                                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                            return Err(CollectError::Io(String::from(
+                                                "diagnostics cancelled",
+                                            )));
+                                        }
                                         last_err = format!("{transport_label}: {err}");
                                     }
                                 }
@@ -1426,107 +1539,6 @@ pub enum DiagnosticsFetch {
     },
 }
 
-fn read_small_text_file(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 4_096 {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn pair_helper_runtime_is_stale(cfg: &crate::pairing::PairHelperConfig) -> bool {
-    let Some(raw) = read_small_text_file(&cfg.state_dir.join("helper_runtime.json")) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    let rt_target = val.get("target").and_then(serde_json::Value::as_str);
-    let rt_admin = val.get("admin_target").and_then(serde_json::Value::as_str);
-    let desired_target = cfg
-        .baro_tcp_target
-        .clone()
-        .or_else(|| read_small_text_file(&cfg.state_dir.join("barod_tcp_target")));
-    let desired_admin = cfg
-        .baro_admin_target
-        .clone()
-        .or_else(|| {
-            cfg.baro_admin_socket
-                .as_deref()
-                .map(|p| format!("unix:{}", p.display()))
-        })
-        .or_else(|| read_small_text_file(&cfg.state_dir.join("barod_admin_target")));
-    desired_target
-        .as_deref()
-        .is_some_and(|wanted| rt_target != Some(wanted))
-        || desired_admin
-            .as_deref()
-            .is_some_and(|wanted| rt_admin != Some(wanted))
-}
-
-/// Read-only preflight before dialing a `pair://` endpoint for diagnostics.
-///
-/// Guarantees diagnostics never spawns a stopped helper and never triggers a stale-target
-/// `helper.shutdown` + restart cycle.
-fn preflight_readonly_pair(relay_url: Option<&str>) -> io::Result<()> {
-    let cfg = crate::pairing::PairHelperConfig::from_env();
-    let client = crate::pairing::PairHelperClient::new(cfg.clone());
-    let eval = client.evaluate_policy();
-    if !eval.effective.remote_pairing_enabled {
-        let reason = eval
-            .error
-            .unwrap_or_else(|| String::from("remote_pairing_enabled is false"));
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("pairing disabled by device policy: {reason}"),
-        ));
-    }
-    if let Some(relay) = relay_url
-        && !eval.effective.allows_relay_url(relay)
-    {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "pairing disabled by device policy: relay url is not allowlisted",
-        ));
-    }
-    match client.status() {
-        Ok(status) => match status.availability {
-            crate::pairing::PairAvailability::PolicyDisabled { reason } => Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                format!("pairing disabled by device policy: {reason}"),
-            )),
-            crate::pairing::PairAvailability::NotSupported { reason } => {
-                Err(io::Error::other(format!("read_only_deferred: {reason}")))
-            }
-            crate::pairing::PairAvailability::Idle => Err(io::Error::other(
-                "read_only_deferred: pairing helper is not running; diagnostics stay read-only and will not start it",
-            )),
-            crate::pairing::PairAvailability::Online if !status.endpoint_online => {
-                Err(io::Error::other(
-                    "read_only_deferred: pairing helper is not online; diagnostics stay read-only and will not start it",
-                ))
-            }
-            crate::pairing::PairAvailability::Online => {
-                if pair_helper_runtime_is_stale(&cfg) {
-                    return Err(io::Error::other(
-                        "read_only_deferred: pairing helper targets changed; diagnostics stay read-only and will not restart it",
-                    ));
-                }
-                Ok(())
-            }
-        },
-        Err(
-            crate::pairing::PairHelperError::PolicyDisabled(msg)
-            | crate::pairing::PairHelperError::PermissionDenied(msg),
-        ) => Err(io::Error::new(ErrorKind::PermissionDenied, msg)),
-        Err(err) => Err(io::Error::other(format!(
-            "read_only_deferred: pairing helper status unavailable: {err}"
-        ))),
-    }
-}
-
 fn connect_diagnostics_endpoint(
     endpoint: &Endpoint,
     resolved_tcp_addrs: Option<&[SocketAddr]>,
@@ -1545,16 +1557,13 @@ fn connect_diagnostics_endpoint(
             relay_url,
             host_id: _,
             direct_addrs,
-        } => {
-            preflight_readonly_pair(relay_url.as_deref())?;
-            connect_pair(
-                endpoint_id,
-                relay_url.as_deref(),
-                direct_addrs,
-                cancel,
-                Some(deadline),
-            )
-        }
+        } => connect_pair_existing_only(
+            endpoint_id,
+            relay_url.as_deref(),
+            direct_addrs,
+            cancel,
+            Some(deadline),
+        ),
         Endpoint::Ssh {
             target,
             port,
@@ -1564,28 +1573,56 @@ fn connect_diagnostics_endpoint(
     }
 }
 
-/// Queries a legacy daemon's probe metadata and newest buffered snapshot over ONE connection so
-/// multi-endpoint fallbacks can never combine facts from different daemons or mask denials.
-fn legacy_diagnostics_on_stream(
+/// Streams backfill messages keeping only the newest decoded snapshot in O(1) memory so an
+/// ultra-old pre-`RequestLatest` daemon never exhausts the client's full-history buffer.
+fn read_streaming_latest_backfill(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Box<SystemSnapshot>>, RpcStreamError> {
+    let mut decoder = DeltaDecoder::new();
+    let mut latest: Option<SystemSnapshot> = None;
+    loop {
+        match read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)? {
+            ServerMessage::SessionMeta(_) => {}
+            ServerMessage::Backfill { frames, done } => {
+                for frame in frames {
+                    let snap = decoder.decode(frame).map_err(|e| {
+                        RpcStreamError::Retryable(CollectError::Parse(e.to_string()))
+                    })?;
+                    latest = Some(snap);
+                }
+                if done {
+                    break;
+                }
+            }
+            ServerMessage::Error { message } => {
+                return Err(RpcStreamError::from_server_error(message));
+            }
+            _ => {
+                return Err(RpcStreamError::Retryable(CollectError::Parse(
+                    String::from("expected backfill batch"),
+                )));
+            }
+        }
+    }
+    Ok(latest.map(Box::new))
+}
+
+fn legacy_backfill_only_on_stream(
     stream: &mut BarodStream,
     transport: &str,
-    deadline: Option<Instant>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> Result<DiagnosticsFetch, RpcStreamError> {
-    if let Some(dl) = deadline {
-        let rem = remaining_deadline(dl).map_err(RpcStreamError::Retryable)?;
-        let _ = stream.set_write_timeout(Some(rem));
-        let _ = stream.set_read_timeout(Some(rem));
-    }
+    let rem = remaining_deadline(deadline).map_err(RpcStreamError::Retryable)?;
+    let _ = stream.set_write_timeout(Some(rem));
     let t0 = Instant::now();
     write_frame(stream, &ClientRequest::Ping { nonce: 1 })
         .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?;
-    let pong = match deadline {
-        Some(dl) => read_server_msg_with_deadline(stream, dl)
-            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
-        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
-            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
-    };
-    match pong {
+    match read_server_msg_with_deadline_cancel(stream, deadline, cancel)
+        .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?
+    {
         Some(ServerMessage::Pong { nonce: 1, .. }) => {}
         Some(ServerMessage::Error { message }) => {
             return Err(RpcStreamError::from_server_error(message));
@@ -1597,7 +1634,6 @@ fn legacy_diagnostics_on_stream(
         }
     }
     let rtt_ms = t0.elapsed().as_millis() as u32;
-
     write_frame(
         stream,
         &ClientRequest::RequestBackfill {
@@ -1606,10 +1642,8 @@ fn legacy_diagnostics_on_stream(
         },
     )
     .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?;
-
-    let details = read_hello_rpc_with_deadline(stream, deadline)?;
-    let (frames, _) = read_backfill_frames_with_deadline(stream, deadline, None)?;
-    let latest_snapshot = frames.into_iter().last().map(Box::new);
+    let details = read_hello_rpc_with_deadline_cancel(stream, Some(deadline), cancel)?;
+    let latest_snapshot = read_streaming_latest_backfill(stream, Some(deadline), cancel)?;
     Ok(DiagnosticsFetch::Legacy {
         probe: EndpointProbe {
             host_id: details.host_id,
@@ -1625,8 +1659,74 @@ fn legacy_diagnostics_on_stream(
     })
 }
 
-/// Requests read-only daemon diagnostics, falling back to a single-connection legacy probe when
-/// the daemon predates `RequestDiagnostics`. Never starts or restarts `baro-net-pair`.
+/// Queries a legacy daemon's probe metadata and newest snapshot over ONE connection using
+/// `RequestLatest` first (1 frame, never downloading retained history), falling back to
+/// streaming O(1)-memory `RequestBackfill` only if the daemon predates `RequestLatest`.
+fn legacy_diagnostics_on_stream(
+    stream: &mut BarodStream,
+    transport: &str,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    reconnect_backfill: impl FnOnce() -> io::Result<(BarodStream, String)>,
+) -> Result<DiagnosticsFetch, RpcStreamError> {
+    let dl = deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT);
+    let latest_req = ClientRequest::RequestLatest {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    match send_pipelined_probe_and_read_first_cancel(stream, 1, &latest_req, dl, cancel) {
+        PipelinedRpcAttempt::Ok((
+            ServerMessage::Hello {
+                protocol_version,
+                host_id,
+                tick_ms,
+                history_len,
+                history_capacity,
+            },
+            rtt_ms,
+        )) => {
+            if protocol_version != PROTOCOL_VERSION {
+                return Err(RpcStreamError::Retryable(CollectError::Parse(format!(
+                    "protocol version {protocol_version} != {PROTOCOL_VERSION}"
+                ))));
+            }
+            let (frames, _) =
+                read_backfill_frames_with_deadline_cancel(stream, Some(dl), Some(1), cancel)?;
+            Ok(DiagnosticsFetch::Legacy {
+                probe: EndpointProbe {
+                    host_id,
+                    transport: transport.to_string(),
+                    rtt_ms,
+                    tick_ms,
+                    history_len,
+                    history_capacity,
+                    instance_id: None,
+                    persistent_daemon: None,
+                },
+                latest_snapshot: frames.into_iter().last().map(Box::new),
+            })
+        }
+        PipelinedRpcAttempt::Ok(_) => Err(RpcStreamError::Retryable(CollectError::Parse(
+            String::from("expected server hello"),
+        ))),
+        PipelinedRpcAttempt::Terminal(err) => Err(RpcStreamError::Terminal(err)),
+        PipelinedRpcAttempt::Failed(err) => Err(RpcStreamError::Retryable(err)),
+        PipelinedRpcAttempt::FallbackNeeded(_) => {
+            // Ultra-old daemon predating `RequestLatest`: reconnect once and stream `RequestBackfill`.
+            let (mut fb_stream, fb_transport) = reconnect_backfill().map_err(|err| {
+                if is_terminal_io_error(&err) {
+                    RpcStreamError::Terminal(CollectError::Io(err.to_string()))
+                } else {
+                    RpcStreamError::Retryable(CollectError::Io(err.to_string()))
+                }
+            })?;
+            legacy_backfill_only_on_stream(&mut fb_stream, &fb_transport, dl, cancel)
+        }
+    }
+}
+
+/// Requests read-only daemon diagnostics, falling back to a legacy probe (`RequestLatest` first,
+/// never downloading unbounded history) when the daemon predates `RequestDiagnostics`. Never
+/// starts or restarts `baro-net-pair`.
 ///
 /// # Errors
 /// Returns [`CollectError`] on connection failure, timeout, cancellation, or a denial/revocation reply.
@@ -1637,7 +1737,7 @@ pub fn fetch_diagnostics(
     fetch_diagnostics_cancellable(endpoints, max_log_entries, None)
 }
 
-/// Like [`fetch_diagnostics`], stopping early whenever `cancel` becomes `true`.
+/// Like [`fetch_diagnostics`], stopping promptly whenever `cancel` becomes `true`.
 ///
 /// # Errors
 /// Returns [`CollectError`] on connection failure, timeout, cancellation, or a denial/revocation reply.
@@ -1654,55 +1754,47 @@ pub fn fetch_diagnostics_cancellable(
         protocol_version: PROTOCOL_VERSION,
         max_log_entries,
     };
-    let mut last_err = CollectError::Io(String::from("no endpoint succeeded"));
-    for ep in endpoints {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(CollectError::Io(String::from("diagnostics cancelled")));
-        }
-        let single = std::slice::from_ref(ep);
-        match run_pipelined_rpc_with_connector(
-            single,
-            RPC_TIMEOUT,
-            |ep, resolved_tcp, deadline| {
-                connect_diagnostics_endpoint(ep, resolved_tcp, deadline, cancel)
-            },
-            |stream, transport, deadline| match send_pipelined_probe_and_read_first(
-                stream,
-                DIAGNOSTICS_NONCE,
-                &req,
-                deadline,
-            ) {
-                PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
-                    PipelinedRpcAttempt::Ok(DiagnosticsFetch::Supported {
-                        payload,
-                        transport: transport.to_string(),
-                        rtt_ms,
-                    })
-                }
-                PipelinedRpcAttempt::Ok(_) => PipelinedRpcAttempt::Failed(CollectError::Parse(
-                    String::from("expected diagnostics reply"),
-                )),
-                PipelinedRpcAttempt::FallbackNeeded(err) => {
-                    PipelinedRpcAttempt::FallbackNeeded(err)
-                }
-                PipelinedRpcAttempt::Failed(err) => PipelinedRpcAttempt::Failed(err),
-                PipelinedRpcAttempt::Terminal(err) => PipelinedRpcAttempt::Terminal(err),
-            },
-            legacy_diagnostics_on_stream,
+    let active_ep: std::cell::RefCell<Option<(Endpoint, Option<Vec<SocketAddr>>)>> =
+        std::cell::RefCell::new(None);
+    run_pipelined_rpc_with_connector_cancellable(
+        endpoints,
+        RPC_TIMEOUT,
+        cancel,
+        |ep, resolved_tcp, deadline| {
+            *active_ep.borrow_mut() = Some((ep.clone(), resolved_tcp.map(<[SocketAddr]>::to_vec)));
+            connect_diagnostics_endpoint(ep, resolved_tcp, deadline, cancel)
+        },
+        |stream, transport, deadline| match send_pipelined_probe_and_read_first_cancel(
+            stream,
+            DIAGNOSTICS_NONCE,
+            &req,
+            deadline,
+            cancel,
         ) {
-            Ok(res) => return Ok(res),
-            Err(err) => {
-                let text = err.to_string();
-                if is_terminal_policy_or_auth_error(&text)
-                    || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-                {
-                    return Err(err);
-                }
-                last_err = err;
+            PipelinedRpcAttempt::Ok((ServerMessage::Diagnostics(payload), rtt_ms)) => {
+                PipelinedRpcAttempt::Ok(DiagnosticsFetch::Supported {
+                    payload,
+                    transport: transport.to_string(),
+                    rtt_ms,
+                })
             }
-        }
-    }
-    Err(last_err)
+            PipelinedRpcAttempt::Ok(_) => PipelinedRpcAttempt::Failed(CollectError::Parse(
+                String::from("expected diagnostics reply"),
+            )),
+            PipelinedRpcAttempt::FallbackNeeded(err) => PipelinedRpcAttempt::FallbackNeeded(err),
+            PipelinedRpcAttempt::Failed(err) => PipelinedRpcAttempt::Failed(err),
+            PipelinedRpcAttempt::Terminal(err) => PipelinedRpcAttempt::Terminal(err),
+        },
+        |stream, transport, deadline| {
+            let saved = active_ep.borrow().clone();
+            let dl = deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT);
+            legacy_diagnostics_on_stream(stream, transport, deadline, cancel, move || {
+                let (ep, addrs) = saved
+                    .ok_or_else(|| io::Error::other("missing endpoint for legacy fallback"))?;
+                connect_diagnostics_endpoint(&ep, addrs.as_deref(), dl, cancel)
+            })
+        },
+    )
 }
 
 fn build_validated_history(frames: Vec<SystemSnapshot>) -> Result<HistoryStore, HistoryFetchError> {
@@ -2553,17 +2645,31 @@ fn read_backfill_msg_with_deadline(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
 ) -> Result<ServerMessage, RpcStreamError> {
+    read_backfill_msg_with_deadline_cancel(stream, deadline, None)
+}
+
+fn read_backfill_msg_with_deadline_cancel(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ServerMessage, RpcStreamError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(RpcStreamError::Retryable(CollectError::Io(String::from(
+            "diagnostics cancelled",
+        ))));
+    }
     let msg_opt = match deadline {
         Some(dl) => {
             let _ = remaining_deadline(dl).map_err(RpcStreamError::Retryable)?;
             let mut reader = StreamDeadlineReader {
                 stream,
                 deadline: dl,
+                cancel,
             };
-            read_frame_until::<_, ServerMessage>(&mut reader, dl, None)
+            read_frame_until::<_, ServerMessage>(&mut reader, dl, cancel)
                 .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?
         }
-        None => read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, None)
+        None => read_frame_bounded::<_, ServerMessage>(stream, MID_FRAME_TIMEOUT, cancel)
             .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
     };
     msg_opt.ok_or_else(|| {
@@ -2578,6 +2684,15 @@ fn read_backfill_frames_with_deadline(
     deadline: Option<Instant>,
     max_frames_cap: Option<usize>,
 ) -> Result<(Vec<SystemSnapshot>, Option<DaemonSessionMeta>), RpcStreamError> {
+    read_backfill_frames_with_deadline_cancel(stream, deadline, max_frames_cap, None)
+}
+
+fn read_backfill_frames_with_deadline_cancel(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+    max_frames_cap: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<SystemSnapshot>, Option<DaemonSessionMeta>), RpcStreamError> {
     let frame_cap = max_frames_cap.map_or(MAX_CLIENT_BACKFILL_FRAMES, |limit| {
         limit.min(MAX_CLIENT_BACKFILL_FRAMES)
     });
@@ -2586,7 +2701,7 @@ fn read_backfill_frames_with_deadline(
     let mut estimated_bytes = 0_usize;
     let mut session_meta = None;
     loop {
-        match read_backfill_msg_with_deadline(stream, deadline)? {
+        match read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)? {
             ServerMessage::SessionMeta(meta) => {
                 session_meta = Some(meta);
             }
@@ -2637,17 +2752,31 @@ fn read_hello_rpc_with_deadline(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
 ) -> Result<HelloDetails, RpcStreamError> {
+    read_hello_rpc_with_deadline_cancel(stream, deadline, None)
+}
+
+fn read_hello_rpc_with_deadline_cancel(
+    stream: &mut BarodStream,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HelloDetails, RpcStreamError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(RpcStreamError::Retryable(CollectError::Io(String::from(
+            "diagnostics cancelled",
+        ))));
+    }
     let msg_opt = match deadline {
         Some(dl) => {
             let _ = remaining_deadline(dl).map_err(RpcStreamError::Retryable)?;
             let mut reader = StreamDeadlineReader {
                 stream,
                 deadline: dl,
+                cancel,
             };
-            read_frame_until::<_, ServerMessage>(&mut reader, dl, None)
+            read_frame_until::<_, ServerMessage>(&mut reader, dl, cancel)
                 .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?
         }
-        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, None)
+        None => read_frame_bounded::<_, ServerMessage>(stream, RPC_TIMEOUT, cancel)
             .map_err(|e| RpcStreamError::Retryable(CollectError::Io(e.to_string())))?,
     };
     let Some(msg) = msg_opt else {

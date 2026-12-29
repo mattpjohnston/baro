@@ -350,22 +350,14 @@ fn resolve(
             let ep = Endpoint::parse(&normalized).map_err(|_| {
                 DiagnoseTargetError(String::from("invalid `--tcp` endpoint address"))
             })?;
-            let Endpoint::Tcp { ref host, .. } = ep else {
+            let Endpoint::Tcp { .. } = ep else {
                 return Err(DiagnoseTargetError(String::from(
                     "invalid `--tcp` endpoint address: expected TCP endpoint",
                 )));
             };
-            let loopback = host == "localhost"
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            let (label, kind) = if loopback {
-                (String::from("local"), TargetKind::Local)
-            } else {
-                (String::from("tcp-host"), TargetKind::Remote)
-            };
+            let (label, kind) = redacted_adhoc_target_identity(std::slice::from_ref(&ep));
             Ok(ResolvedTarget {
-                label,
+                label: String::from(label),
                 kind,
                 endpoints: vec![ep],
                 inactive: false,
@@ -383,15 +375,16 @@ fn resolve(
             if spec.eq_ignore_ascii_case("local") {
                 return resolve(&DiagnosticsTarget::Local { socket: None }, registry);
             }
-            let (label, endpoints) = crate::client::resolve_target_endpoints(spec, registry)
-                .map_err(|_| {
+            let (_derived_label, endpoints) =
+                crate::client::resolve_target_endpoints(spec, registry).map_err(|_| {
                     DiagnoseTargetError(String::from(
                         "unknown host (add it with `baro hosts add` or pass an endpoint URI)",
                     ))
                 })?;
+            let (label, kind) = redacted_adhoc_target_identity(&endpoints);
             Ok(ResolvedTarget {
-                label: label.as_str().to_owned(),
-                kind: TargetKind::Remote,
+                label: String::from(label),
+                kind,
                 endpoints,
                 inactive: false,
             })
@@ -422,6 +415,8 @@ pub fn classify_connection_error(message: &str) -> ConnectionState {
         || lower.contains("permission denied")
         || lower.contains("policy_disabled")
         || lower.contains("device policy")
+        || lower.contains("device-policy")
+        || lower.contains("not allowlisted")
         || lower.contains("pairing disabled")
         || lower.contains("remote_pairing_enabled")
         || lower.contains("grant expired")
@@ -432,6 +427,36 @@ pub fn classify_connection_error(message: &str) -> ConnectionState {
     } else {
         ConnectionState::Unreachable
     }
+}
+
+/// Returns a generic redacted target label (and local/remote kind) for ad-hoc endpoint URIs
+/// so private hostnames, SSH targets, socket paths, and pairing endpoint IDs never leak into
+/// diagnostic reports or interactive headers.
+#[must_use]
+pub fn redacted_adhoc_target_identity(endpoints: &[Endpoint]) -> (&'static str, TargetKind) {
+    match endpoints.first() {
+        Some(Endpoint::Tcp { host, .. }) => {
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if loopback {
+                ("local", TargetKind::Local)
+            } else {
+                ("tcp-host", TargetKind::Remote)
+            }
+        }
+        Some(Endpoint::Ssh { .. }) => ("ssh-host", TargetKind::Remote),
+        Some(Endpoint::Pair { .. }) => ("paired-host", TargetKind::Remote),
+        Some(Endpoint::Unix(_)) => ("local", TargetKind::Local),
+        None => ("remote-host", TargetKind::Remote),
+    }
+}
+
+/// Returns only the generic redacted label for an ad-hoc endpoint list.
+#[must_use]
+pub fn redacted_adhoc_target_label(endpoints: &[Endpoint]) -> &'static str {
+    redacted_adhoc_target_identity(endpoints).0
 }
 
 fn transport_kind(endpoints: &[Endpoint]) -> Option<TransportKind> {

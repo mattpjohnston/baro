@@ -2639,7 +2639,14 @@ impl AppState {
             return false;
         };
         let label = slot.label.as_str().to_owned();
-        self.diagnostics.open(&label, origin, focus);
+        let display_label = match slot.origin {
+            PeerOrigin::CliAdHoc { .. } => {
+                barod::diagnostics::redacted_adhoc_target_label(&slot.endpoints).to_owned()
+            }
+            _ => label.clone(),
+        };
+        self.diagnostics
+            .open_with_display_label(&label, &display_label, origin, focus);
         self.input_mode = InputMode::Diagnostics;
         self.refresh_diagnostics();
         true
@@ -2710,8 +2717,13 @@ impl AppState {
             return DiagnosticsTarget::Local { socket };
         }
         match &slot.origin {
-            PeerOrigin::Registry { key } if !key.as_str().eq_ignore_ascii_case("local") => {
-                DiagnosticsTarget::Host(key.as_str().to_owned())
+            PeerOrigin::Registry { key } => DiagnosticsTarget::Host(key.as_str().to_owned()),
+            PeerOrigin::CliAdHoc { .. } if !slot.endpoints.is_empty() => {
+                DiagnosticsTarget::Endpoints {
+                    label: barod::diagnostics::redacted_adhoc_target_label(&slot.endpoints)
+                        .to_owned(),
+                    endpoints: slot.endpoints.clone(),
+                }
             }
             _ if !slot.endpoints.is_empty() => DiagnosticsTarget::Endpoints {
                 label: slot.label.as_str().to_owned(),

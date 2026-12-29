@@ -32,8 +32,15 @@ impl BaroGuiView {
         else {
             return;
         };
+        let label = match peer.origin {
+            PeerOrigin::CliAdHoc { .. } => {
+                barod::diagnostics::redacted_adhoc_target_label(self.state.peer_endpoints(host_idx))
+                    .to_owned()
+            }
+            _ => peer.label.as_str().to_owned(),
+        };
         let subject = DiagnosticsSubject {
-            label: peer.label.as_str().to_owned(),
+            label,
             origin: peer.origin,
         };
         self.open_diagnostics_for_subject(subject, metric, cx);

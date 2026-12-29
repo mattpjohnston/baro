@@ -242,19 +242,25 @@ fn inactive_saved_host_named_local_is_not_dialed_as_local_daemon() -> TestResult
 #[test]
 fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult {
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex};
 
     let sb = Sandbox::create("pair-readonly")?;
     let state_dir = sb.root.join("pair-state");
     fs::create_dir_all(&state_dir)?;
-    // Write a stale helper_runtime.json whose recorded target disagrees with barod_tcp_target.
+    // Write 0600 files matching `save_helper_runtime` / `record_barod_tcp_target` with a stale
+    // helper_runtime.json whose recorded target disagrees with barod_tcp_target.
     // On the ordinary dial path, PairHelperClient would send `helper.shutdown` and restart.
+    let rt_path = state_dir.join("helper_runtime.json");
+    let tcp_target_path = state_dir.join("barod_tcp_target");
     fs::write(
-        state_dir.join("helper_runtime.json"),
+        &rt_path,
         r#"{"pid":999999,"target":"127.0.0.1:41111","admin_target":null,"relay_url":null}"#,
     )?;
-    fs::write(state_dir.join("barod_tcp_target"), "127.0.0.1:42222\n")?;
+    fs::write(&tcp_target_path, "127.0.0.1:42222\n")?;
+    fs::set_permissions(&rt_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&tcp_target_path, fs::Permissions::from_mode(0o600))?;
 
     let helper_sock = sb.root.join("pair-helper.sock");
     let listener = UnixListener::bind(&helper_sock)?;
@@ -289,7 +295,7 @@ fn readonly_pair_diagnostics_never_restarts_stale_pairing_helper() -> TestResult
                     guard.push(method.clone());
                 }
                 let resp = if method == "status" {
-                    r#"{"ok":true,"status":200,"payload":{"endpoint_online":true,"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","relay_url":null,"direct_addrs":[],"grants":[],"pending":[]}}"#
+                    r#"{"ok":true,"status":200,"result":{"endpoint_online":true,"endpoint_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","policy_enabled":true,"relay_url":null,"direct_addrs":[],"grants":[],"pending_invites":[]}}"#
                 } else {
                     r#"{"ok":false,"status":500,"error":"unexpected mutating rpc"}"#
                 };
@@ -409,6 +415,49 @@ fn clap_error_never_leaks_bearer_value_and_root_host_diagnose_is_not_hijacked() 
     assert!(
         root_stderr.contains("cannot combine `--peer` with `--once`"),
         "expected root --peer/--once conflict error, got: {root_stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dual_route_disabled_policy_denial_is_not_masked_and_adhoc_uris_redact_labels() -> TestResult {
+    let sb = Sandbox::create("dual-policy-and-adhoc")?;
+    let pair_eid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(
+        sb.root.join("device-policy.jsonc"),
+        r#"{"remote_pairing_enabled": false}"#,
+    )?;
+
+    // 1. Two-route saved host (`pair://` + closed secondary `tcp://`): disabled pairing policy
+    //    must fail closed as `authorization_denied` (`denied`), never masked to `unreachable`.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let closed_port = closed_listener.local_addr()?.port();
+    drop(closed_listener);
+    fs::write(
+        sb.root.join("hosts.json"),
+        format!(
+            r#"{{"hosts":[{{"label":"dual","endpoints":[{{"Pair":{{"endpoint_id":"{pair_eid}","relay_url":null,"host_id":null,"direct_addrs":[]}}}},{{"Tcp":{{"host":"127.0.0.1","port":{closed_port}}}}}],"icon":null}}]}}"#
+        ),
+    )?;
+    let dual_out = sb.baro(&["diagnose", "dual", "--json"])?;
+    assert_eq!(dual_out.status.code(), Some(1), "{dual_out:?}");
+    let dual_report = report(&dual_out)?;
+    assert_eq!(
+        dual_report.client.connection,
+        ConnectionState::AuthorizationDenied
+    );
+    assert_eq!(dual_report.verdict, DiagnosticsVerdict::Denied);
+
+    // 2. Ad-hoc `pair://` URI never exposes the endpoint-ID prefix anywhere on stdout/stderr.
+    let pair_out = sb.baro(&["diagnose", &format!("pair://{pair_eid}"), "--json"])?;
+    assert_eq!(pair_out.status.code(), Some(1), "{pair_out:?}");
+    let pair_report = report(&pair_out)?;
+    assert_eq!(pair_report.client.target_label, "paired-host");
+    let pair_stdout = String::from_utf8_lossy(&pair_out.stdout);
+    let pair_stderr = String::from_utf8_lossy(&pair_out.stderr);
+    assert!(
+        !pair_stdout.contains("0123456789") && !pair_stderr.contains("0123456789"),
+        "pair URI leaked endpoint ID prefix: stdout={pair_stdout} stderr={pair_stderr}"
     );
     Ok(())
 }

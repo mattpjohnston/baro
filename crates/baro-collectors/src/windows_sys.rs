@@ -2234,7 +2234,9 @@ type PmFreeFrameQueryFn = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(crate) enum PresentMonPollOutcome {
     Sample(FrameMetrics),
     NoData,
-    /// Session failed or timed out; carries the worker's `exited` flag so retries quarantine stuck threads.
+    /// `PresentMon` DLLs are missing or initial session setup failed before ever becoming ready.
+    Unavailable(Arc<AtomicBool>),
+    /// A previously running session failed or timed out; carries the worker's `exited` flag so retries quarantine stuck threads.
     SessionBroken(Arc<AtomicBool>),
 }
 
@@ -2249,6 +2251,7 @@ struct PmTarget {
 enum PmPhase {
     Starting,
     Ready,
+    Unavailable,
     Broken,
 }
 
@@ -2349,15 +2352,18 @@ impl PresentMonSampler {
         };
 
         match guard.phase {
+            PmPhase::Unavailable => {
+                return PresentMonPollOutcome::Unavailable(Arc::clone(&self.shared.exited));
+            }
             PmPhase::Broken => {
                 return PresentMonPollOutcome::SessionBroken(Arc::clone(&self.shared.exited));
             }
             PmPhase::Starting => {
                 if now.saturating_duration_since(guard.started_at) >= PM_STARTUP_TIMEOUT {
                     guard.shutdown = true;
-                    guard.phase = PmPhase::Broken;
+                    guard.phase = PmPhase::Unavailable;
                     self.shared.wake.notify_all();
-                    return PresentMonPollOutcome::SessionBroken(Arc::clone(&self.shared.exited));
+                    return PresentMonPollOutcome::Unavailable(Arc::clone(&self.shared.exited));
                 }
                 guard.desired_target = Some(PmTarget {
                     pid: target_pid,
@@ -2407,6 +2413,9 @@ impl PresentMonSampler {
             }
         }
 
+        if guard.phase == PmPhase::Unavailable {
+            return PresentMonPollOutcome::Unavailable(Arc::clone(&self.shared.exited));
+        }
         if guard.phase == PmPhase::Broken {
             return PresentMonPollOutcome::SessionBroken(Arc::clone(&self.shared.exited));
         }
@@ -2438,7 +2447,7 @@ fn presentmon_worker_loop(shared: &Arc<PresentMonShared>, dll_lease: PresentMonD
         .flatten()
     else {
         if let Ok(mut guard) = shared.state.lock() {
-            guard.phase = PmPhase::Broken;
+            guard.phase = PmPhase::Unavailable;
         }
         shared.wake.notify_all();
         return;
